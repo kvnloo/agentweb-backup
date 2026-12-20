@@ -145,13 +145,35 @@ function headerMap(headers: InboundMessage['headers']): Map<string, string> {
   return map;
 }
 
-/** Strip quoted history ("> ..." lines and everything after an "On ... wrote:" marker). */
+/** Outlook's reply divider: a line of nothing but underscores, ten or more ("________________________________"). */
+const DIVIDER_LINE = /^_{10,}$/;
+/** The first line of the header block Outlook writes under its divider, in the languages it writes it in ("From:", French "De :", German "Von:"). */
+const QUOTE_HEADER_LINE = /^(?:from|sent|de|von|van|da|från|fra|od|gesendet|envoyé|enviado)\s*:\s/i;
+/** How far under a divider a header line is looked for: the next few non-empty lines, inside a fixed window so a hostile body stays linear. */
+const HEADER_LOOKAHEAD_NON_EMPTY = 3;
+const HEADER_LOOKAHEAD_LINES = 10;
+
+/** Is `lines[i]` an Outlook divider with a quoted header block under it? A row of underscores a person typed as a separator has no header after it. */
+function startsOutlookQuote(lines: string[], i: number): boolean {
+  if (!DIVIDER_LINE.test(lines[i].trim())) return false;
+  let seen = 0;
+  for (let j = i + 1; j < lines.length && j <= i + HEADER_LOOKAHEAD_LINES; j++) {
+    const t = lines[j].trim();
+    if (t === '') continue;
+    if (QUOTE_HEADER_LINE.test(t)) return true;
+    if (++seen >= HEADER_LOOKAHEAD_NON_EMPTY) break;
+  }
+  return false;
+}
+
+/** Strip quoted history ("> ..." lines and everything after an "On ... wrote:" marker or an Outlook divider with a header under it). */
 export function stripQuotedText(body: string): string {
   const lines = body.replace(/\r\n/g, '\n').split('\n');
   const kept: string[] = [];
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     const t = line.trim();
-    if (/^on .+wrote:$/i.test(t) || /^-{2,}\s*original message\s*-{2,}$/i.test(t) || /^from:\s/i.test(t) && kept.length > 0) {
+    if (/^on .+wrote:$/i.test(t) || /^-{2,}\s*original message\s*-{2,}$/i.test(t) || /^from:\s/i.test(t) && kept.length > 0 || startsOutlookQuote(lines, i)) {
       break;
     }
     if (t.startsWith('>')) continue;
@@ -160,9 +182,10 @@ export function stripQuotedText(body: string): string {
   return kept.join('\n').trim();
 }
 
-/** The person's own words: the first part of the body, its quoted history left out. */
+/** The person's own words: the first part of the body, its quoted history left out. A text of nothing but divider lines is no words at all. */
 export function ownText(bodyText: unknown): string {
-  return stripQuotedText(capped(bodyText, MAX_BODY).split('\n').slice(0, MAX_BODY_LINES).join('\n'));
+  const text = stripQuotedText(capped(bodyText, MAX_BODY).split('\n').slice(0, MAX_BODY_LINES).join('\n'));
+  return text.split('\n').every((line) => line.trim() === '' || DIVIDER_LINE.test(line.trim())) ? '' : text;
 }
 
 const withoutTags = (subject: string): string => subject.replace(LEADING_TAGS, '');

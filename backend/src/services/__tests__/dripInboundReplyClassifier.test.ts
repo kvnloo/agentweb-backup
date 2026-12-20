@@ -84,6 +84,86 @@ describe('3. receipts (edge case 9)', () => {
   });
 });
 
+describe('3b. Outlook\'s reply divider is quoted history, not the person\'s words (ENG-3401, found in the production test of 2026-12-20)', () => {
+  const DIVIDER = '________________________________';
+  // What Outlook stores for a reply with nothing typed: the divider, the header block of our mail, then our mail.
+  const quoted = `${DIVIDER}\r\nFrom: Manan Varma <manan@agentweb.com>\r\nSent: Saturday, December 20, 2026 9:00 AM\r\nTo: Ana <ana@acme.com>\r\nSubject: Quick question\r\n\r\nHi Ana,\r\nquick question`;
+
+  it('a "Read:" reply with only the divider, the header block and our mail is a receipt, like any other receipt', () => {
+    expect(ownText(quoted)).toBe('');
+    expect(classifyReply({ ...human, subject: 'Read: Quick question', bodyText: quoted })).toMatchObject({ cls: 'receipt', signals: ['receipt_subject'] });
+    expect(classifyReply({ ...human, subject: 'Not read: Quick question', bodyText: quoted }).cls).toBe('receipt');
+    expect(classifyReply({ ...human, subject: 'Delivered: Quick question', ourSubject: 'Quick question', bodyText: quoted }).cls).toBe('receipt');
+  });
+
+  it('a reply with words typed above the divider is still human, and those words are the own text', () => {
+    expect(ownText(`Thanks, interested\r\n\r\n${quoted}`)).toBe('Thanks, interested');
+    expect(classifyReply({ ...human, subject: 'RE: Quick question', bodyText: `Thanks, interested\r\n\r\n${quoted}` })).toMatchObject({ cls: 'human', signals: ['human_body'] });
+    expect(cls({ ...human, subject: 'Read: Quick question', bodyText: `Thanks, interested\r\n\r\n${quoted}` })).toBe('human');
+  });
+
+  it('an Outlook reply with nothing typed and no receipt subject is unknown (it counts as a reply, like any quoted-only body)', () => {
+    expect(classifyReply({ ...human, subject: 'RE: Quick question', bodyText: quoted })).toMatchObject({ cls: 'unknown', signals: ['quoted_only'] });
+  });
+
+  it.each([
+    ['English', 'From: Manan Varma <manan@agentweb.com>'],
+    ['English, "Sent:" first', 'Sent: Saturday, December 20, 2026 9:00 AM'],
+    ['French (a space before the colon)', 'De : Manan Varma <manan@agentweb.com>'],
+    ['Spanish and Portuguese', 'De: Manan Varma <manan@agentweb.com>'],
+    ['German', 'Von: Manan Varma <manan@agentweb.com>'],
+    ['Italian', 'Da: Manan Varma <manan@agentweb.com>'],
+    ['Dutch', 'Van: Manan Varma <manan@agentweb.com>'],
+  ])('the header under the divider may be %s', (_n, header) => {
+    const body = `Yes, call me.\n\n${DIVIDER}\n${header}\nTo: Ana\nSubject: Quick question\n\nHi Ana`;
+    expect(ownText(body)).toBe('Yes, call me.');
+    expect(ownText(`${DIVIDER}\n${header}\nTo: Ana`)).toBe('');
+  });
+
+  it('the header may come after a blank line, and the divider may have blanks around it or be longer', () => {
+    expect(ownText(`ok\n  ${DIVIDER}${DIVIDER}  \n\nFrom: a@b.com\nSent: x`)).toBe('ok');
+  });
+
+  it('a row of underscores a person typed as a signature separator, with no header after it, is unchanged: it is their text', () => {
+    const body = `Thanks, call me Tuesday.\n\n${DIVIDER}\nManan Varma\nCEO, Acme\n\n> quoted line`;
+    expect(ownText(body)).toBe(`Thanks, call me Tuesday.\n\n${DIVIDER}\nManan Varma\nCEO, Acme`);
+    expect(classifyReply({ ...human, bodyText: body })).toMatchObject({ cls: 'human', signals: ['human_body'] });
+    // A header-like line further than the next few non-empty lines is not "under" the divider.
+    const far = `Thanks.\n${DIVIDER}\nManan\nCEO\nAcme\nFrom the road: sent from my phone`;
+    expect(ownText(far)).toBe(far);
+    // A row shorter than ten underscores is not a divider.
+    expect(ownText('Thanks\n_________\nManan\nSent: from my phone')).toBe('Thanks\n_________\nManan\nSent: from my phone');
+  });
+
+  it('a text of nothing but divider lines is never own text (the header was cut off or never there)', () => {
+    expect(ownText(DIVIDER)).toBe('');
+    expect(ownText(`\n${DIVIDER}\n\n  ${DIVIDER}  \n`)).toBe('');
+    expect(classifyReply({ ...human, subject: 'Read: Quick question', bodyText: DIVIDER })).toMatchObject({ cls: 'receipt', signals: ['receipt_subject'] });
+    expect(classifyReply({ ...human, subject: 'RE: Quick question', bodyText: DIVIDER })).toMatchObject({ cls: 'unknown', signals: ['quoted_only'] });
+    // A divider with words of the person next to it is still their text.
+    expect(ownText(`${DIVIDER}\nOk`)).toBe(`${DIVIDER}\nOk`);
+  });
+
+  it('an "Automatic reply:" subject with a divider-only body, with or without the header block, is still an automatic reply', () => {
+    expect(classifyReply({ ...human, subject: 'Automatic reply: Quick question', bodyText: DIVIDER })).toMatchObject({ cls: 'auto_reply', signals: ['ooo_subject'] });
+    expect(classifyReply({ ...human, subject: 'Automatic reply: Quick question', bodyText: quoted })).toMatchObject({ cls: 'auto_reply', signals: ['ooo_subject'] });
+    expect(classifyReply({ ...human, subject: 'Automatic reply: Quick question', bodyText: quoted, headers: { 'Auto-Submitted': 'auto-replied' } })).toMatchObject({ cls: 'auto_reply', signals: ['auto_submitted'] });
+  });
+
+  it('a calendar answer and a bounce are decided before the body, as before', () => {
+    expect(classifyReply({ ...human, subject: 'Accepted: Intro call', bodyText: quoted })).toMatchObject({ cls: 'human', signals: ['calendar_subject'] });
+    expect(cls({ ...human, from: 'postmaster@acme.com', bodyText: quoted })).toBe('bounce');
+  });
+
+  it('hostile input: thousands of dividers and giant lines stay fast', () => {
+    const t = Date.now();
+    ownText(`${DIVIDER}\n`.repeat(100_000));
+    ownText(`${DIVIDER}\n` + 'x'.repeat(100_000) + '\n' + `${DIVIDER}\n`.repeat(1_000));
+    ownText('_'.repeat(150_000) + 'x');
+    expect(Date.now() - t).toBeLessThan(1500);
+  });
+});
+
 describe('4. automatic-reply headers: a header beats the text', () => {
   it.each(['auto-replied', 'auto-generated', 'Auto-Notified'])('Auto-Submitted: %s', (v) => {
     expect(classifyReply({ ...human, headers: { 'Auto-Submitted': v } })).toMatchObject({ cls: 'auto_reply', signals: ['auto_submitted'] });
