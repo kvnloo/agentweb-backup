@@ -57,6 +57,7 @@ import { emmaToolRegistry } from '../../emma/registry';
 
 // Import tools.ts to ensure tools are registered.
 import '../../emma/tools';
+import { AGENT_MODE_SYSTEM_PROMPT } from '../../docs/agentModeSystemPrompt';
 
 const tool = emmaToolRegistry.getTool('email');
 if (!tool) throw new Error('email tool not registered');
@@ -411,6 +412,20 @@ describe('pause_outreach (ENG-3401)', () => {
     const r: any = await pauseTool.execute({ reason: 'customer asked' }, { ...context, isUnattendedRun } as any);
     expect(r).toEqual(expect.objectContaining({ success: true, paused: true }));
     expect(pauseModule.pauseOutreach).toHaveBeenCalledWith(CALLER_USER_ID, { userId: CALLER_USER_ID, kind: 'agent', via }, 'customer asked');
+  });
+
+  it('says an owner or admin may resume, in the tool description and in the result, not only "the account owner"', async () => {
+    const r = (await pauseTool.execute({ reason: 'customer asked' }, context as never)) as { message: string };
+    const { description } = pauseTool.definition as { description: string };
+    expect(description).toMatch(/until an owner or admin resumes it in Settings\..*only an owner or admin can\./);
+    expect(r.message).toMatch(/Only an owner or admin can resume outreach, in Settings; you cannot\.$/);
+    expect(JSON.stringify([description, r.message])).not.toMatch(/account owner/i);
+  });
+
+  it("Emma's standing instructions say an owner or admin may resume, not only the account owner", () => {
+    const line = AGENT_MODE_SYSTEM_PROMPT.split('\n').find((l) => l.includes('call `pause_outreach` at once'))!;
+    expect(line).toContain('You cannot resume outreach: only an owner or admin can, in Settings.');
+    expect(line).not.toMatch(/account owner/i);
   });
 
   it('needs a reason, refuses a share-link visitor, and offers no way to resume', async () => {

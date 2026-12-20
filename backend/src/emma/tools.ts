@@ -6942,7 +6942,7 @@ emmaToolRegistry.register({
   name: 'pause_outreach',
   definition: {
     name: 'pause_outreach',
-    description: 'Pause outreach for this whole account at once: emails to leads from AgentWeb (direct sends, CRM and group sends), LinkedIn invitations, messages and InMails, every sequence step, and adding leads to Smartlead or Lemlist all stop until the account owner resumes it in Settings. Use it when the user asks to stop, hold or pause outreach. You cannot resume it; only the account owner can. It does NOT stop campaigns already running inside Smartlead or Lemlist (pause those there) or X and WhatsApp messages: say so when they apply. Pausing an account that is already paused changes nothing.',
+    description: 'Pause outreach for this whole account at once: emails to leads from AgentWeb (direct sends, CRM and group sends), LinkedIn invitations, messages and InMails, every sequence step, and adding leads to Smartlead or Lemlist all stop until an owner or admin resumes it in Settings. Use it when the user asks to stop, hold or pause outreach. You cannot resume it; only an owner or admin can. It does NOT stop campaigns already running inside Smartlead or Lemlist (pause those there) or X and WhatsApp messages: say so when they apply. Pausing an account that is already paused changes nothing.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -6963,7 +6963,7 @@ emmaToolRegistry.register({
       success: true,
       paused: status.paused,
       ...(status.changed ? {} : { alreadyPaused: true }),
-      message: `${status.changed ? 'Outreach is now paused for this account' : 'Outreach was already paused for this account (nothing changed)'}: AgentWeb sends no email to leads, no LinkedIn invitation or message, runs no sequence step and adds no leads to Smartlead or Lemlist. Campaigns already running inside Smartlead or Lemlist keep sending until they are paused there. Only the account owner can resume outreach, in Settings; you cannot.`,
+      message: `${status.changed ? 'Outreach is now paused for this account' : 'Outreach was already paused for this account (nothing changed)'}: AgentWeb sends no email to leads, no LinkedIn invitation or message, runs no sequence step and adds no leads to Smartlead or Lemlist. Campaigns already running inside Smartlead or Lemlist keep sending until they are paused there. Only an owner or admin can resume outreach, in Settings; you cannot.`,
     };
   },
 });

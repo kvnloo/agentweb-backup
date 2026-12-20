@@ -25,7 +25,7 @@ import { settingsService } from './settingsService';
 import { SenderDailyLimitExceededError } from './senderUsageTracker';
 import { roleOf } from './orgAuthz';
 
-export const OUTREACH_PAUSED_MESSAGE = 'Outreach is paused for this account. Nothing was sent. Only the account owner can resume it in Settings.';
+export const OUTREACH_PAUSED_MESSAGE = 'Outreach is paused for this account. Nothing was sent. Only an owner or admin can resume it in Settings.';
 export const OUTREACH_PAUSE_UNVERIFIED_MESSAGE = 'Not sent: could not check whether outreach is paused for this account, so nothing was sent. Try again shortly.';
 
 /** How many changes the row keeps (oldest dropped first). Every change is also logged. */
@@ -47,6 +47,19 @@ export interface PauseAuditEntry {
   reason: string;
   /** The row could not be read before this change, so the earlier audit entries were lost. */
   previousUnreadable?: true;
+  /**
+   * Internal, never sent to the portal or an API caller (see `publicChange`): the org whose pause this entry carried onto a person who left it, was removed
+   * from it or whose org was deleted. The customer-facing `reason` says "your organization" and never holds this id.
+   */
+  carriedFromOrgId?: string;
+}
+
+/** A pause audit entry as a customer or an API caller may see it: without the internal fields. */
+export function publicChange(entry: PauseAuditEntry): Omit<PauseAuditEntry, 'carriedFromOrgId'> {
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+  const visible = { ...entry };
+  delete visible.carriedFromOrgId;
+  return visible;
 }
 
 export interface PauseRow {
@@ -216,7 +229,7 @@ const CAS_ATTEMPTS = 4;
  * both entries. Returns whether anything changed: an unpause of a row that is not paused, and a pause of a row that is already paused, change nothing
  * and are not audited, so the trail holds only transitions.
  */
-async function changeRow(scope: PauseScope, action: 'pause' | 'unpause', actor: Actor, reason: string): Promise<boolean> {
+async function changeRow(scope: PauseScope, action: 'pause' | 'unpause', actor: Actor, reason: string, carriedFromOrgId?: string): Promise<boolean> {
   const name = settingNameFor(scope);
   for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
     const read = await readRow(scope);
@@ -229,6 +242,7 @@ async function changeRow(scope: PauseScope, action: 'pause' | 'unpause', actor: 
     const entry: PauseAuditEntry = {
       at, action, actorUserId: actor.userId, ...(actor.email ? { actorEmail: actor.email } : {}), actorKind: actor.kind, via: actor.via, reason,
       ...(unreadable ? { previousUnreadable: true as const } : {}),
+      ...(carriedFromOrgId ? { carriedFromOrgId } : {}),
     };
     const next: PauseRow = { paused: action === 'pause', changedAt: at, audit: [...(read.row?.audit ?? []), entry].slice(-AUDIT_MAX) };
     const value = JSON.stringify(next);
@@ -243,7 +257,7 @@ async function changeRow(scope: PauseScope, action: 'pause' | 'unpause', actor: 
       if (error?.code === 'ConditionalCheckFailedException') continue; // changed meanwhile: read again
       throw error;
     }
-    console.log('[outreachPause]', JSON.stringify({ scope: name, at, action, actorUserId: actor.userId, actorKind: actor.kind, via: actor.via }));
+    console.log('[outreachPause]', JSON.stringify({ scope: name, at, action, actorUserId: actor.userId, actorKind: actor.kind, via: actor.via, ...(carriedFromOrgId ? { carriedFromOrgId } : {}) }));
     return true;
   }
   throw new Error('The outreach pause was being changed at the same time');
@@ -258,7 +272,12 @@ export async function pauseOutreach(userId: string, actor: Actor, reason: string
 /** Why a person stops being a member of an org (kept in the carried pause's reason). */
 export type OrgDeparture = 'left' | 'removed' | 'org_deleted';
 
-const DEPARTURE_WORDS: Record<OrgDeparture, string> = { left: 'left it', removed: 'was removed from it', org_deleted: 'it was deleted' };
+/** What the person reads as the reason on their own row: plain words, no internal ids (the org id goes in `carriedFromOrgId`). */
+const CARRIED_REASONS: Record<OrgDeparture, string> = {
+  left: 'Outreach was paused for your organization when you left it. Leaving an organization does not resume outreach.',
+  removed: 'Outreach was paused for your organization when you were removed from it. Being removed from an organization does not resume outreach.',
+  org_deleted: 'Outreach was paused for your organization when it was deleted. Deleting an organization does not resume outreach.',
+};
 
 /**
  * Before people stop being members of an org (they leave, are removed, or the org is deleted), an active pause of the org is copied onto each one's own
@@ -270,10 +289,10 @@ export async function carryOrgPauseToMembers(orgId: string, userIds: string[], a
   if (!isNonEmptyString(orgId)) return [];
   const orgRow = await withOneRetry(() => readRow({ kind: 'org', id: orgId }));
   if (!isPaused(orgRow)) return [];
-  const reason = `Carried over: outreach was paused for organization ${orgId} when this person ${DEPARTURE_WORDS[why]}. Leaving an organization does not resume outreach.`;
+  const reason = CARRIED_REASONS[why];
   const carried: string[] = [];
   for (const userId of [...new Set(userIds.filter(isNonEmptyString))]) {
-    if (await changeRow({ kind: 'user', id: userId }, 'pause', actor, reason)) carried.push(userId);
+    if (await changeRow({ kind: 'user', id: userId }, 'pause', actor, reason, orgId)) carried.push(userId);
   }
   return carried;
 }
@@ -322,7 +341,7 @@ export type UnpauseAllowance = { ok: true; scopes: PauseScope[] } | { ok: false;
 export async function unpauseAllowance(caller: UnpauseCaller): Promise<UnpauseAllowance> {
   const no = (message: string): UnpauseAllowance => ({ ok: false, message });
   if (caller.isSelfCall || caller.isDelegated || caller.restrictionProfile || caller.isOutsideAgentCall) {
-    return no('Only the account owner can resume outreach, signed in to AgentWeb themselves. Agents, API keys, scheduled runs and delegate sessions can pause outreach but cannot resume it.');
+    return no('Only an owner or admin can resume outreach, signed in to AgentWeb themselves. Agents, API keys, scheduled runs and delegate sessions can pause outreach but cannot resume it.');
   }
   const user = await userDb.getUserByIdConsistent(caller.userId);
   if (!user || user.userId !== caller.userId) return no('Could not read your account, so outreach was not resumed. Try again shortly.');

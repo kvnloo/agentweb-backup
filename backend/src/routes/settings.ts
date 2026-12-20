@@ -474,7 +474,7 @@ router.get('/:settingName', authenticateToken, requireAdmin, async (req, res) =>
 // ENG-3401: an account's outreach pause is changed only through /api/outreach-pause (who may resume, and the audit trail, are enforced there). An admin's
 // token here can belong to an agent, so the generic setting routes refuse those rows.
 const isOutreachPauseSetting = (name: unknown): boolean => String(name ?? '').startsWith('outreach_pause:');
-const OUTREACH_PAUSE_NOT_A_SETTING = { error: 'The outreach pause cannot be changed here. The account owner resumes it in their own settings.', code: 'outreach_pause_protected' };
+const OUTREACH_PAUSE_NOT_A_SETTING = { error: 'The outreach pause cannot be changed here. An owner or admin resumes it in their own settings.', code: 'outreach_pause_protected' };
 
 // Create or update a setting
 router.post('/', authenticateToken, requireAdmin, async (req, res) => {

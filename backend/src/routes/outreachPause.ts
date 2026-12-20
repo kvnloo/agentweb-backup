@@ -1,7 +1,7 @@
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import { authenticateToken, type AuthenticatedRequest } from '../middleware/auth';
-import { actorFromRequest, cleanReason, getPauseStatus, pauseOutreach, unpauseAllowance, unpauseOutreach, type Actor, type PauseStatus } from '../services/outreachPause';
+import { actorFromRequest, cleanReason, getPauseStatus, pauseOutreach, publicChange, unpauseAllowance, unpauseOutreach, type Actor, type PauseStatus } from '../services/outreachPause';
 
 /**
  * ENG-3401: the account-level outreach pause (services/outreachPause.ts has the rules).
@@ -35,7 +35,7 @@ const view = (status: PauseStatus, extra: Record<string, unknown> = {}) => ({
   scope: status.scope.kind,
   changedAt: status.changedAt ?? null,
   ...(status.unreadable ? { unreadable: true } : {}),
-  recentChanges: status.audit.slice(0, 20),
+  recentChanges: status.audit.slice(0, 20).map(publicChange),
   ...extra,
 });
 
