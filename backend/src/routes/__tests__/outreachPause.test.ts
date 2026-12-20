@@ -138,3 +138,34 @@ it('a delegate session has its own change limit: it cannot use up the owner\'s',
   expect((await call('pause', delegate)).status).toBe(429);
   expect((await call('pause', login('limited'))).status).toBe(200);
 });
+
+describe('GET: whether the caller may resume is a separate question from the pause state', () => {
+  const { orgDb, userDb } = jest.requireMock('../../services/db');
+  const get = (token: string) => request(app).get('/api/outreach-pause').set('Authorization', `Bearer ${token}`);
+
+  it.each([[false, 'not paused'], [true, 'paused']])('when only the org read fails, it answers 200 with the real state (paused %p) and canResume false, unknown', async (paused) => {
+    if (paused) await call('pause', login('owner'));
+    const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    orgDb.getOrgById.mockRejectedValueOnce(new Error('dynamo down'));
+    const r = await get(login('owner'));
+    error.mockRestore();
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual(expect.objectContaining({ paused, canResume: false, canResumeUnknown: true }));
+  });
+
+  it('when the allowance reads fine there is no unknown flag', async () => {
+    const r = await get(login('owner'));
+    expect(r.status).toBe(200);
+    expect(r.body.canResumeUnknown).toBeUndefined();
+    expect(r.body.canResume).toBe(true);
+  });
+
+  it('when the pause state itself cannot be read, 503', async () => {
+    const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    userDb.getUserByIdConsistent.mockRejectedValueOnce(new Error('dynamo down')).mockRejectedValueOnce(new Error('dynamo down'));
+    const r = await get(login('solo'));
+    error.mockRestore();
+    expect(r.status).toBe(503);
+    expect(r.body.code).toBe('outreach_pause_unavailable');
+  });
+});

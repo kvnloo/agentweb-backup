@@ -51,8 +51,18 @@ const wrap = (fn: (req: AuthenticatedRequest, res: express.Response) => Promise<
 };
 
 router.get('/', wrap(async (req, res) => {
-  const status = await getPauseStatus(req.user.userId);
-  res.json(view(status, { canResume: (await unpauseAllowance(caller(req))).ok }));
+  const status = await getPauseStatus(req.user.userId); // the pause state itself: when it cannot be read, 503 (wrap)
+  // Whether this caller may resume is a second question (the org and the caller's role). When only that cannot be read, the pause state is still
+  // reported as it is, with canResume false and canResumeUnknown, never as a 503 that would show sending as held when it is not.
+  let canResume = false;
+  let canResumeUnknown = false;
+  try {
+    canResume = (await unpauseAllowance(caller(req))).ok;
+  } catch (error) {
+    canResumeUnknown = true;
+    console.error('[outreachPause] could not tell whether the caller may resume:', (error as Error)?.message);
+  }
+  res.json(view(status, { canResume, ...(canResumeUnknown ? { canResumeUnknown: true } : {}) }));
 }));
 
 router.post('/pause', changeLimiter, wrap(async (req, res) => {
