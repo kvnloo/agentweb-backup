@@ -959,6 +959,8 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
     (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([]);
     (crmDb.findAllLeadsByEmail as jest.Mock).mockImplementation(async () => [{ ...lead }]);
+    // B1-S r2: a write lands on the lead the worker reads next, as the real table does (a mock that forgets the patch hides a hold that the next pass cannot read through)
+    (crmDb.updateLead as jest.Mock).mockImplementation(async (_listId: string, _leadId: string, patch: any) => { Object.assign(lead, patch); return { ...lead }; });
     setModes('mark');
   });
   afterEach(() => { setOutreachStoreClient(null); resetReplyStopModeCache(); });
@@ -1005,6 +1007,7 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     store = fakeOutreachStoreClient(); setOutreachStoreClient(store);
     setModes('detect', 'mark');
     (crmDb.updateLead as jest.Mock).mockClear(); db.exitEnrollment.mockClear(); mockSend.mockClear();
+    for (const k of Object.keys(lead)) if (/^contactStatus|^unsubscribedFromGroupEmail/.test(k)) delete lead[k]; // a fresh lead: the first part marked it do-not-contact
     enrollment = { ...enrollment, status: 'active', currentStep: 0, emailSends: undefined, lastEmailSentAt: undefined };
     await sendStep1ThenRunStep2();
     expect((crmDb.updateLead as jest.Mock).mock.calls[0][2]).toMatchObject({ contactStatus: 'do-not-contact' });
@@ -1013,23 +1016,47 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     expect([...store.items.keys()].filter((k: string) => /^outreach-(stop|stop-audit|scope)#/.test(k))).toEqual([]);
   });
 
-  it('ENG-3401 B1-S r1 A1: do-not-contact written but the stop row cannot be: nothing more is sent and the reply is read again (do-not-contact again, then the row)', async () => {
+  it('ENG-3401 B1-S r2: "please stop", mark, the stop row cannot be written once: nothing more is sent and the lead stays active (no do-not-contact yet); the next pass reads the reply again, writes asked_to_stop, THEN do-not-contact', async () => {
+    (userDb.getUserById as jest.Mock).mockImplementation(async (id: string) => ({ userId: id, orgId: 'org-x' }));
+    (orgDb.getOrgMembers as jest.Mock).mockResolvedValue([{ userId: 'user-1' }, { userId: 'mate' }]);
+    // what the stop store holds at the moment do-not-contact is written: the stop row must already be there
+    const stopWhenDncWritten: unknown[] = [];
+    (crmDb.updateLead as jest.Mock).mockImplementation(async (_l: string, _id: string, patch: any) => { stopWhenDncWritten.push(await getStop('org:org-x', LEAD)); Object.assign(lead, patch); return { ...lead }; });
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    replyWith('Please stop emailing me.');
+    await processDueEnrollments(); // step 1
+    store.fail.put = { code: 'InternalServerError', times: 1 };
+    await processDueEnrollments(); // step 2 comes due: the stop row cannot be written
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(db.snoozeEnrollment).toHaveBeenCalled();
+    expect(crmDb.updateLead).not.toHaveBeenCalled(); // do-not-contact is not written before the stop row: otherwise the next pass would end the enrollment without reading the reply again
+    expect(lead.contactStatus).toBeUndefined();
+    expect(await getStop('org:org-x', LEAD)).toBeNull();
+    await processDueEnrollments(); // the next pass reads the reply again (the real flow: the lead is still active)
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(await getStop('org:org-x', LEAD)).toMatchObject({ kind: 'asked_to_stop', replyId: 'gm-2' });
+    expect(lead.contactStatus).toBe('do-not-contact');
+    expect(stopWhenDncWritten.length).toBeGreaterThan(0);
+    expect(stopWhenDncWritten.every((row) => !!row && (row as any).kind === 'asked_to_stop')).toBe(true);
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'unsubscribed');
+    // the teammate's copy of the same person is refused as well
+    expect(await jest.requireActual('../services/outreachStop').isEnrollmentStopped({ enrollmentId: 'e-mate', userId: 'mate', listId: 'list-mate' }, { email: LEAD })).toBe(true);
+  }, 15_000);
+
+  it('ENG-3401 B1-S r2: "please stop", mark, the stop row written but do-not-contact keeps failing: the stop row alone keeps them out and the enrollment leaves as engagement with its cause', async () => {
     (userDb.getUserById as jest.Mock).mockImplementation(async (id: string) => ({ userId: id, orgId: 'org-x' }));
     (orgDb.getOrgMembers as jest.Mock).mockResolvedValue([{ userId: 'user-1' }, { userId: 'mate' }]);
     db.getSequence.mockResolvedValue(sequence([]) as any);
     replyWith('Please stop emailing me.');
     await processDueEnrollments(); // step 1
-    store.fail.put = { code: 'InternalServerError', times: 1 };
-    await processDueEnrollments(); // step 2 comes due: do-not-contact is written, the stop row is not
     expect(mockSend).toHaveBeenCalledTimes(1);
-    expect((crmDb.updateLead as jest.Mock).mock.calls.length).toBeGreaterThan(0);
-    expect(db.exitEnrollment).not.toHaveBeenCalled();
-    expect(db.snoozeEnrollment).toHaveBeenCalled();
-    expect(await getStop('org:org-x', LEAD)).toBeNull();
-    await processDueEnrollments(); // the next pass
+    (crmDb.updateLead as jest.Mock).mockRejectedValue(new Error('throttled'));
+    await processDueEnrollments(); // step 2 comes due
     expect(mockSend).toHaveBeenCalledTimes(1);
+    expect((crmDb.updateLead as jest.Mock).mock.calls.length).toBeGreaterThanOrEqual(3); // do-not-contact was tried three times
     expect(await getStop('org:org-x', LEAD)).toMatchObject({ kind: 'asked_to_stop', replyId: 'gm-2' });
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'unsubscribed');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'reply_rule', at: expect.any(String), stopAt: REPLIED_AT, stopKind: 'asked_to_stop', channel: 'gmail' });
   }, 15_000);
 
   it.each(['detect', 'off'])('ENG-3401 B1-S: with replies stopping nobody (%s), a reply writes no stop row and the exit is written exactly as before (no cause)', async (mode) => {

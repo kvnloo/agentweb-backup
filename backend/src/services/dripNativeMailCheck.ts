@@ -598,17 +598,20 @@ async function markOptedOut(enrollment: SequenceEnrollment, address: string, mes
 /**
  * A request to stop: do-not-contact. When replies stop outreach (`reply_stops_outreach_mode` = mark) the person is also kept out of automated outreach, as `asked_to_stop`
  * (only a person brings them back): do-not-contact marks the list owner's rows only, while the stop row covers everyone in the organisation, as a plain reply's does.
- * When that cannot be written this throws, so nothing more is sent and the reply is read again on the next pass (do-not-contact is written again, harmlessly). When
- * do-not-contact could not be written, that stop row alone keeps them out and the enrollment leaves as engagement. With the stop setting at anything else the enrollment
- * exits as before this setting: nothing else is written.
+ * In that mode the stop row is written FIRST: when it cannot be written this throws while the lead is still active, so the reply is read again on the next pass
+ * (written the other way round, a do-not-contact that had succeeded made the next pass end the enrollment before it re-read the reply, and the stop row was never written).
+ * When do-not-contact then cannot be written, the stop row alone keeps them out and the enrollment leaves as engagement. With the stop setting at anything else the
+ * enrollment exits as before this setting: do-not-contact only, nothing else is written.
  */
 async function optOutOrStop(enrollment: SequenceEnrollment, address: string, message: ThreadMessage, via: ReplyVia): Promise<RuleOutcome> {
-  const optedOut = await markOptedOut(enrollment, address, message);
-  if ((await getReplyStopMode()) !== 'mark') return { exit: 'unsubscribed' };
+  if ((await getReplyStopMode()) !== 'mark') {
+    await markOptedOut(enrollment, address, message);
+    return { exit: 'unsubscribed' };
+  }
   // B1-S: kept out as a request to stop (asked_to_stop), the strongest kind.
   const kept = await markOutreachStop(enrollment.userId, address, { receivedAt: message.receivedAt, kind: 'asked_to_stop', replyId: message.id, ...via });
   if (kept.failed) throw new StopNotRecordedError('a request to stop could not be recorded');
-  if (optedOut) return { exit: 'unsubscribed' };
+  if (await markOptedOut(enrollment, address, message)) return { exit: 'unsubscribed' };
   console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: do-not-contact could not be written; kept out of automated outreach instead`);
   return { exit: 'engagement', ...(!kept.lifted && !kept.skipped ? { stop: { at: String(message.receivedAt ?? ''), kind: 'asked_to_stop' as const, channel: via.channel } } : {}) };
 }

@@ -382,9 +382,13 @@ export async function resumeStop(row: StopRow, by: string, via = 'session'): Pro
   }
 }
 
+/** The most pages of a stop row's history one read follows (see getStopAudit). */
+const MAX_AUDIT_PAGES = 20;
+
 /**
  * ENG-3401 (B1-S): the history of one stop row, oldest first, the newest `limit` entries by the time each was written (a reply read late is listed when it was read, not when it arrived;
- * entries written at the same moment by their key). The entries are keyed by reply time, so every page is read, then cut: selecting and ordering use the same time. Throws when it cannot be read.
+ * entries written at the same moment by their key). The entries are keyed by reply time, so the pages are read, then cut: selecting and ordering use the same time. At most
+ * `MAX_AUDIT_PAGES` pages are read, newest reply first (a history that long is not a real one: one small entry per reply). Throws when it cannot be read.
  */
 export async function getStopAudit(scope: string, address: string, limit = 50): Promise<StopAuditEntry[]> {
   const email = stopAddress(address);
@@ -392,15 +396,16 @@ export async function getStopAudit(scope: string, address: string, limit = 50): 
   const pk = auditPk(stopKey(scope, email).pk);
   const found: Array<{ out: StopAuditEntry; sk: string }> = [];
   let start: AWS.DynamoDB.DocumentClient.Key | undefined;
+  let pages = 0;
   do {
-    const page = await db().query({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, KeyConditionExpression: 'pk = :pk', ExpressionAttributeValues: { ':pk': pk }, ...(start ? { ExclusiveStartKey: start } : {}) }).promise();
+    const page = await db().query({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, KeyConditionExpression: 'pk = :pk', ExpressionAttributeValues: { ':pk': pk }, ScanIndexForward: false, ...(start ? { ExclusiveStartKey: start } : {}) }).promise();
     for (const i of page.Items ?? []) {
       const out: StopAuditEntry = { event: i.event === 'restopped' || i.event === 'brought_back' ? i.event : 'stopped', at: String(i.at ?? ''), rev: Number(i.rev) || 0 };
       for (const f of ['by', 'via', 'replyId', 'replyAt', 'classifierVersion'] as const) if (typeof i[f] === 'string' && i[f]) out[f] = i[f];
       found.push({ out, sk: String(i.sk ?? '') });
     }
     start = page.LastEvaluatedKey;
-  } while (start);
+  } while (start && ++pages < MAX_AUDIT_PAGES);
   found.sort((a, b) => ((time(a.out.at) || 0) - (time(b.out.at) || 0)) || (a.sk < b.sk ? -1 : a.sk > b.sk ? 1 : 0));
   return (limit > 0 ? found.slice(-limit) : []).map((e) => e.out);
 }

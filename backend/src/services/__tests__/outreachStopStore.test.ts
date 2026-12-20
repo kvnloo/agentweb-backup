@@ -431,6 +431,16 @@ describe('ENG-3401 B1-S: stop kinds, where a reply came from, and the history of
     expect(db.calls.query).toBe(Math.ceil(56 / 7));
   });
 
+  it('r2: a history is read at most 20 pages deep, newest reply first: 25 entries one to a page give the newest ones, in 20 reads', async () => {
+    for (let i = 1; i <= 25; i++) { jest.setSystemTime(Date.parse(T(200 + i))); await mark(i, 'replied', `r${i}`); }
+    db.pageSize = 1;
+    db.calls.query = 0;
+    expect((await getStopAudit('org:org1', PAT, 3)).map((h) => h.replyId)).toEqual(['r23', 'r24', 'r25']);
+    expect(db.calls.query).toBe(20);
+    db.pageSize = 0;
+    expect((await getStopAudit('org:org1', PAT)).map((h) => h.replyId)).toHaveLength(25); // one read of all of it is not cut
+  });
+
   it('test 10 (documented rollback downgrade): the code before B1-S, run over a row written in mark, reads asked_to_stop as not_interested (still refused, still no card); a later reply it reads then rewrites the row as not_interested without the new fields', async () => {
     await mark(1, 'asked_to_stop', 'r1', { channel: 'gmail', viaAccount: 'me@ours.com', repliedToUserId: 'owner', answeredEnrollmentId: 'e1', classifierVersion: 'v2-2026-12' });
     const [[, written]] = stopRows();
