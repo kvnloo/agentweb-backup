@@ -10,8 +10,8 @@ import type { LemlistInboxMessage } from "./lemlistService";
  * A reply only counts when it is a person's. Lemlist's own out-of-office detection reports `outOfOffice` instead of `emailsReplied`; that type is
  * ignored here. For the replies that do arrive as `emailsReplied`, `looksLikeLemlistAutoReply` (below) drops an auto-reply or out-of-office on the
  * words of its subject or the start of its body. It is Lemlist's own filter: the shared classifier (dripInboundReplyClassifier.classifyReply) runs it
- * in its Lemlist mode instead of its own text rules, which are built for mail with headers (Lemlist sends none). A real reply is what stops a
- * sequence. A delivery with no reply text and a plain subject (including
+ * in its Lemlist mode instead of its own text rules, which are built for mail with headers (Lemlist sends none), and only overrides it for a calendar
+ * answer (owner decision D7: a calendar accept or decline is a reply). A real reply is what stops a sequence. A delivery with no reply text and a plain subject (including
  * "Re: <our subject>") IS a reply: Lemlist does not always include the text, the poll's activity rows never do, and a lead wrongly kept in a
  * sequence is worse than a lead wrongly paused (which Lemlist can resume). The out-of-office cross-check against Lemlist's own activity log
  * (lemlistEventService.ts) covers what the words miss.
@@ -567,7 +567,7 @@ export function parseLemlistEvent(body: unknown, opts: { expectedType?: string; 
     const raw = body.text ?? body.textBody ?? body.body ?? body.message ?? body.html;
     const bodyText = replyBody(raw);
     // The shared classifier in its Lemlist mode: Lemlist's own wording filter, then the sender (a mail-daemon address is a bounce, not a person). Its other
-    // text rules are not used.
+    // text rules are not used. A calendar answer is never dropped for its wording (owner decision D7).
     const { cls } = classifyReply({ from: email, subject, bodyText, source: "lemlist", vendorAutoReply: looksLikeLemlistAutoReply(subject, bodyText) });
     if (cls === "auto_reply") return { ok: false, reason: "out_of_office" };
     if (cls === "bounce") return { ok: false, reason: "bounce" };
