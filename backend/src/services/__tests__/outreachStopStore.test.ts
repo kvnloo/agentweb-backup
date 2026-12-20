@@ -397,10 +397,66 @@ describe('ENG-3401 B1-S: stop kinds, where a reply came from, and the history of
     expect(db.items.size).toBe(0);
   });
 
-  it('test 10 (documented rollback downgrade): the reader before B1-S reads asked_to_stop as not_interested, which is still refused', async () => {
-    await mark(1, 'asked_to_stop');
-    const [[, row]] = stopRows();
-    const beforeB1S = (item: any) => (item.stopKind === 'replied' ? 'replied' : 'not_interested'); // outreachStopStore.toStop on main before this change
-    expect(beforeB1S(row)).toBe('not_interested');
+  it('r1 A2: a new row and its history are listed under the scope before anything of them is written: a listing that fails leaves no history entry behind (so deleteScopeStops cannot miss one)', async () => {
+    const put = db.put;
+    const order: string[] = [];
+    const putFailingAt = (n: number | null) => { let seen = 0; db.put = (p: any) => { order.push(String(p.Item.pk).split('#')[0]); return ++seen === n ? { promise: async () => { throw Object.assign(new Error('x'), { code: 'InternalServerError' }); } } : put(p); }; };
+    for (const n of [1, 2]) { // the stop's listing, then the history's listing
+      order.length = 0;
+      putFailingAt(n);
+      await expect(mark(1)).rejects.toThrow();
+      expect(audit()).toHaveLength(0);
+      expect(stopRows()).toHaveLength(0);
+    }
+    order.length = 0;
+    putFailingAt(null);
+    expect(await mark(1)).toEqual({ changed: true });
+    expect(order).toEqual(['outreach-scope', 'outreach-scope', 'outreach-stop-audit', 'outreach-stop']); // listings, then the history, then the row
+    expect(await deleteScopeStops('org:org1')).toBe(1);
+    expect(db.items.size).toBe(0); // nothing is left that deleting the scope could not find
+  });
+
+  it('r1 A3: of a long history the newest 50 by the time they were written are kept, and listed in that order: a reply that arrived long ago and was read late is among them', async () => {
+    for (let i = 1; i <= 55; i++) { jest.setSystemTime(Date.parse(T(200 + i))); await mark(i, 'replied', `r${i}`); }
+    jest.setSystemTime(Date.parse(T(300)));
+    await mark(0.5, 'replied', 'late'); // keyed first (its reply time is the oldest), written last
+    const history = await getStopAudit('org:org1', PAT);
+    expect(history).toHaveLength(50);
+    expect(history.map((h) => h.replyId)).toEqual([...Array.from({ length: 49 }, (_, k) => `r${k + 7}`), 'late']); // r1..r6 are the oldest written
+    expect((await getStopAudit('org:org1', PAT, 3)).map((h) => h.replyId)).toEqual(['r54', 'r55', 'late']);
+    expect(await getStopAudit('org:org1', PAT, 0)).toEqual([]);
+    db.pageSize = 7; // read in pages: the same answer
+    db.calls.query = 0;
+    expect((await getStopAudit('org:org1', PAT)).map((h) => h.replyId)).toEqual(history.map((h) => h.replyId));
+    expect(db.calls.query).toBe(Math.ceil(56 / 7));
+  });
+
+  it('test 10 (documented rollback downgrade): the code before B1-S, run over a row written in mark, reads asked_to_stop as not_interested (still refused, still no card); a later reply it reads then rewrites the row as not_interested without the new fields', async () => {
+    await mark(1, 'asked_to_stop', 'r1', { channel: 'gmail', viaAccount: 'me@ours.com', repliedToUserId: 'owner', answeredEnrollmentId: 'e1', classifierVersion: 'v2-2026-12' });
+    const [[, written]] = stopRows();
+    // The code before B1-S, copied verbatim from outreachStopStore.ts at a0a3fef04^: toStop, and markStop's rule and Item for a later reply.
+    const oldToStop = (item: any, address: string) => {
+      if (!item) return null;
+      return {
+        scope: String(item.scope ?? ''), address, at: String(item.at ?? ''), kind: item.stopKind === 'replied' ? 'replied' : 'not_interested', // anything unreadable is the stronger stop
+        replyId: String(item.replyId ?? ''), rev: Number(item.rev) || 0,
+        ...(item.resumedAt ? { resumedAt: String(item.resumedAt), resumedBy: String(item.resumedBy ?? '') } : {}),
+        ...(item.seenAt ? { seenAt: String(item.seenAt) } : {}),
+      };
+    };
+    const old = oldToStop(written, PAT) as any;
+    expect(old).toMatchObject({ kind: 'not_interested', replyId: 'r1', rev: 1 });
+    expect(isActive(old)).toBe(true); // still in force: still refused, and a not_interested stop gets no card
+    const later = { at: T(2), kind: 'replied', replyId: 'r2' };
+    const next = { at: T(2), kind: old.kind === 'not_interested' || later.kind === 'not_interested' ? 'not_interested' : 'replied', replyId: 'r2' };
+    await db.put({
+      TableName: 'old', ConditionExpression: 'rev = :rev', ExpressionAttributeValues: { ':rev': old.rev },
+      Item: { pk: written.pk, sk: written.sk, scope: written.scope, at: next.at, stopKind: next.kind, replyId: next.replyId, rev: old.rev + 1, updatedAt: new Date().toISOString() },
+    }).promise();
+    const after = await getStop('org:org1', PAT);
+    expect(after).toMatchObject({ kind: 'not_interested', at: T(2), replyId: 'r2', rev: 2 }); // asked_to_stop was rewritten as not_interested
+    expect(after).not.toHaveProperty('channel'); // the new fields are dropped by that rewrite (only rows written in mark have them)
+    expect(after).not.toHaveProperty('classifierVersion');
+    expect(audit()).toHaveLength(1); // the history rows stay, ignored by the old code
   });
 });

@@ -195,6 +195,20 @@ describe('M1: after a Continue past a missing conversation, a reply found by sea
     mockFindInboundFrom.mockResolvedValue([leadMail('Please stop emailing me.')]);
     await expect(checkNativeMailbox(enrollment(excused), noExit, LEAD)).resolves.toMatchObject({ exit: 'unsubscribed' });
     expect(suppressAddress).toHaveBeenCalledWith(expect.objectContaining({ userId: 'u1', listId: 'l1', leadId: 'lead-1' }), LEAD, expect.objectContaining({ reason: 'opted-out' }));
+    // r1 A1: do-not-contact marks the owner's rows only; the stop row (organisation-wide, like a plain reply's) is written too
+    expect(markOutreachStop).toHaveBeenCalledTimes(1);
+    expect(markOutreachStop).toHaveBeenCalledWith('u1', LEAD, expect.objectContaining({ kind: 'asked_to_stop', replyId: 'r1', channel: 'gmail' }));
+  });
+
+  it('r1 A1: "please stop", opt-out mark, stop detect or off: do-not-contact as before, no stop row (nothing changes outside mark)', async () => {
+    for (const stop of ['detect', 'off']) {
+      (markOutreachStop as jest.Mock).mockClear(); (suppressAddress as jest.Mock).mockClear();
+      setModes(stop, 'mark');
+      mockFindInboundFrom.mockResolvedValue([leadMail('Please stop emailing me.')]);
+      await expect(checkNativeMailbox(enrollment(excused), noExit, LEAD)).resolves.toEqual({ exit: 'unsubscribed' });
+      expect(suppressAddress).toHaveBeenCalledTimes(1);
+      expect(markOutreachStop).not.toHaveBeenCalled();
+    }
   });
 
   it('"please stop", opt-out detect, stop mark: not marked do-not-contact, kept out of outreach as a request to stop (B1-S test 1: asked_to_stop, was not_interested)', async () => {

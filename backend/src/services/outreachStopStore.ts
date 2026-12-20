@@ -326,18 +326,18 @@ export async function markStop(scope: string, address: string, reply: StopReply)
       next = { at: later ? reply.at : row.at, kind: strongerKind(row.kind, reply.kind), replyId: later ? reply.replyId : row.replyId, meta: later ? metaOf(reply) : metaOf(row) };
     }
     const unchanged = !!row && !restopped && next.at === row.at && next.kind === row.kind;
-    // The history first: a row is never changed by a reply its history does not show.
+    // A new row and its history are listed under the scope first (a listing without a row or an entry is harmless), so no history entry is ever written that deleteScopeStops cannot find.
+    if (!row) {
+      await db().put({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, Item: { pk: scopeIndexPk(scope), sk: key.pk } }).promise();
+      await db().put({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, Item: { pk: scopeIndexPk(scope), sk: auditPk(key.pk) } }).promise();
+    }
+    // Then the history, before the row: a row is never changed by a reply its history does not show.
     await writeAudit(key.pk, `${reply.at}#r${replyTag(reply.replyId)}`, {
       event: restopped ? 'restopped' : 'stopped', at: new Date().toISOString(), rev: unchanged ? row!.rev : (row?.rev ?? 0) + 1,
       replyId: reply.replyId, replyAt: reply.at, ...(metaOf(reply).classifierVersion ? { classifierVersion: metaOf(reply).classifierVersion } : {}),
     });
     if (unchanged) return { changed: false };
     try {
-      // A new row is listed under its scope first (and so is its history), so both can be found when that scope's account is deleted (a listing without a row is harmless).
-      if (!row) {
-        await db().put({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, Item: { pk: scopeIndexPk(scope), sk: key.pk } }).promise();
-        await db().put({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, Item: { pk: scopeIndexPk(scope), sk: auditPk(key.pk) } }).promise();
-      }
       await db().put({
         TableName: SMARTLEAD_PUSH_RUNS_TABLE,
         Item: { ...key, scope, at: next.at, stopKind: next.kind, replyId: next.replyId, ...next.meta, rev: (row?.rev ?? 0) + 1, updatedAt: new Date().toISOString(),
@@ -382,20 +382,27 @@ export async function resumeStop(row: StopRow, by: string, via = 'session'): Pro
   }
 }
 
-/** ENG-3401 (B1-S): the history of one stop row, oldest first (at most `limit` entries, newest kept). Throws when it cannot be read. */
+/**
+ * ENG-3401 (B1-S): the history of one stop row, oldest first, the newest `limit` entries by the time each was written (a reply read late is listed when it was read, not when it arrived;
+ * entries written at the same moment by their key). The entries are keyed by reply time, so every page is read, then cut: selecting and ordering use the same time. Throws when it cannot be read.
+ */
 export async function getStopAudit(scope: string, address: string, limit = 50): Promise<StopAuditEntry[]> {
   const email = stopAddress(address);
   if (!email) return [];
-  const { Items } = await db().query({
-    TableName: SMARTLEAD_PUSH_RUNS_TABLE, KeyConditionExpression: 'pk = :pk', ExpressionAttributeValues: { ':pk': auditPk(stopKey(scope, email).pk) },
-    ScanIndexForward: false, Limit: limit,
-  }).promise();
-  // In the order they were written (a reply read late is listed when it was read); entries written at the same moment by their key.
-  return (Items ?? []).map((i) => {
-    const out: StopAuditEntry = { event: i.event === 'restopped' || i.event === 'brought_back' ? i.event : 'stopped', at: String(i.at ?? ''), rev: Number(i.rev) || 0 };
-    for (const f of ['by', 'via', 'replyId', 'replyAt', 'classifierVersion'] as const) if (typeof i[f] === 'string' && i[f]) out[f] = i[f];
-    return { out, sk: String(i.sk ?? '') };
-  }).sort((a, b) => ((time(a.out.at) || 0) - (time(b.out.at) || 0)) || (a.sk < b.sk ? -1 : a.sk > b.sk ? 1 : 0)).map((e) => e.out);
+  const pk = auditPk(stopKey(scope, email).pk);
+  const found: Array<{ out: StopAuditEntry; sk: string }> = [];
+  let start: AWS.DynamoDB.DocumentClient.Key | undefined;
+  do {
+    const page = await db().query({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, KeyConditionExpression: 'pk = :pk', ExpressionAttributeValues: { ':pk': pk }, ...(start ? { ExclusiveStartKey: start } : {}) }).promise();
+    for (const i of page.Items ?? []) {
+      const out: StopAuditEntry = { event: i.event === 'restopped' || i.event === 'brought_back' ? i.event : 'stopped', at: String(i.at ?? ''), rev: Number(i.rev) || 0 };
+      for (const f of ['by', 'via', 'replyId', 'replyAt', 'classifierVersion'] as const) if (typeof i[f] === 'string' && i[f]) out[f] = i[f];
+      found.push({ out, sk: String(i.sk ?? '') });
+    }
+    start = page.LastEvaluatedKey;
+  } while (start);
+  found.sort((a, b) => ((time(a.out.at) || 0) - (time(b.out.at) || 0)) || (a.sk < b.sk ? -1 : a.sk > b.sk ? 1 : 0));
+  return (limit > 0 ? found.slice(-limit) : []).map((e) => e.out);
 }
 
 /**

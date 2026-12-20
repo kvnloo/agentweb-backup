@@ -148,14 +148,16 @@ export async function sweepGmailOptOuts(
         if (answer === 'stop') outreach.stops++;
         if (answer === 'not_interested') outreach.notInterested++;
         const doNotContact = opts.mode === 'mark' && answer === 'stop';
-        if (stopMode === 'mark' && !(doNotContact && reading === 'opt_out')) { // a clear request was just marked above
-          let failed: number;
-          if (doNotContact) {
+        if (stopMode === 'mark') {
+          let failed = 0;
+          if (doNotContact && reading !== 'opt_out') { // a clear request was just marked above
             const r = await suppressAddress({ userId }, sender, { reason: 'opted-out', note: `Asked to stop in a reply to an outreach email sent from a connected Gmail mailbox (message ${reply.id})`, askedAt: reply.receivedAt });
             result.flagged += r.flagged;
             failed = r.failed;
-          } else {
-            // B1-S: a request to stop is kept as asked_to_stop, whatever reply_opt_out_mode says; the row keeps the mailbox the reply came into.
+          }
+          if (failed === 0) {
+            // B1-S: a request to stop is kept as asked_to_stop, whatever reply_opt_out_mode says, and also after do-not-contact was written (it marks the owner's rows only; the stop
+            // row covers the organisation, as a plain reply's does); the row keeps the mailbox the reply came into.
             const r = await markOutreachStop(userId, sender, {
               receivedAt: reply.receivedAt, kind: answer === 'other' ? 'replied' : answer === 'stop' ? 'asked_to_stop' : 'not_interested', replyId: reply.id,
               channel: 'gmail', viaAccount: accountId, classifierVersion: CLASSIFIER_VERSION,
