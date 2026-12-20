@@ -8,8 +8,14 @@ Rule: drop a message only on machine evidence; when unsure it counts as a reply.
 Evidence it accepts: a bounce (delivery report, mail-daemon/postmaster sender); a read/delivery receipt with no text of the person's own;
 Auto-Submitted with any value other than `no`; X-Autoreply / X-Autorespond; Precedence junk or auto_reply; an out-of-office subject (whole subject
 when our own subject was removed, otherwise only an exact mail-program prefix with its colon, such as `Automatic reply:`, `Out of Office:`,
-`Abwesenheitsnotiz:`). A calendar accept/decline always counts as a reply (owner decision D7). Words in the body never drop a message on their own;
-the stop rule reads a body label only when it opens the person's own text ("Automatic reply: ...", "This is an automated message").
+`Abwesenheitsnotiz:`). A calendar accept/decline always counts as a reply (owner decision D7). Words in the body never drop a message, on any path.
+
+The stop rule (drip stop path and Gmail inbox sweep: `isPersonalMail` for the headers, then `isAbsenceNotice`) decides "automatic" ONLY from machine
+evidence: the classifier's header signals and a mail program's exact subject prefix with our own subject's words taken out (`autoReplySubject`). An
+earlier body-label test was removed after it misjudged people three times ("Auto-reply: I'm not interested.", "This is an automated email. Please
+stop."); no list of words can tell a person typing a label from a responder. Consequence, agreed as the safe failure: an automatic reply with no
+automatic-reply header and no mail-program subject prefix (known only by its text) is treated as a reply and stops outreach to that person. Gmail
+vacation replies (Auto-Submitted) and Outlook automatic replies ("Automatic reply:" subject, Auto-Submitted) are still dropped.
 
 Deliberately NOT evidence (they are on mail people send): Precedence list or bulk, X-Auto-Response-Suppress (any value).
 
