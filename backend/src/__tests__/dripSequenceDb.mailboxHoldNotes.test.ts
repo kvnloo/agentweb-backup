@@ -143,6 +143,54 @@ describe('the owner claim per problem (a claim# row, not on the sequence)', () =
     expect((await dripSequenceDb.listActiveEnrollmentsForHoldCheck('s1')).items).toEqual([]);
   });
 
+  // Review round 2 (R2-M1): the end of a disconnection episode is written on the owner's claim, so a new disconnection is news after a day on any sequence.
+  it('a held disconnection ended by a clean read or a reconnect, with the owner given: endedAt on the owner\'s claim', async () => {
+    for (const endedBy of ['clean_read', 'reconnect'] as const) {
+      fake().tables.get(ENR).clear();
+      await dripSequenceDb.noteMailboxHold('s1', KEY, { since: '2026-12-19T00:00:00.000Z', label: 'a@x.com' });
+      await dripSequenceDb.clearMailboxHold('s1', KEY, endedBy, 'u1');
+      expect(claimRow()).toEqual({ enrollmentId: `claim#mailbox-hold#u1#${KEY}`, endedAt: new Date(Date.now()).toISOString() });
+    }
+  });
+
+  it.each([
+    ['a good read (a passing 401 reads fine again: not proof of an end)', KEY, 'good_read', 'u1', true],
+    ['a busy problem (only a disconnection is news again)', 'busy|gmail|a@x.com', 'clean_read', 'u1', true],
+    ['no owner given', KEY, 'clean_read', undefined, true],
+    ['an episode already over (no new end)', KEY, 'clean_read', 'u1', false],
+  ] as const)('no endedAt for %s', async (_what, key, endedBy, owner, held) => {
+    await dripSequenceDb.noteMailboxHold('s1', key, { since: '2026-12-19T00:00:00.000Z', label: 'a@x.com' });
+    await dripSequenceDb.markMailboxHoldsTold('s1', [key]);
+    if (!held) await dripSequenceDb.clearMailboxHold('s1', key, 'good_read');
+    jest.setSystemTime(Date.now() + DAY);
+    await dripSequenceDb.clearMailboxHold('s1', key, endedBy, owner);
+    expect(claimRow('u1', key)).toBeUndefined();
+  });
+
+  it('a claim told before the end is free again a day after the email (whatever window is asked); one told after the end waits its window', async () => {
+    const lease = (await dripSequenceDb.claimOwnerMailboxHoldEmail('u1', KEY, WEEK))!;
+    await dripSequenceDb.markOwnerMailboxHoldTold('u1', KEY, lease); // told at T0
+    jest.setSystemTime(Date.now() + 3600_000);
+    await dripSequenceDb.noteMailboxHold('s1', KEY, { since: '2026-12-19T00:00:00.000Z', label: 'a@x.com' });
+    await dripSequenceDb.clearMailboxHold('s1', KEY, 'clean_read', 'u1'); // ended at T0 + 1 h
+    jest.setSystemTime(Date.now() + 22 * 3600_000); // T0 + 23 h
+    expect(await dripSequenceDb.claimOwnerMailboxHoldEmail('u1', KEY, WEEK)).toBeNull();
+    jest.setSystemTime(Date.now() + 3600_000); // T0 + 24 h
+    const again = (await dripSequenceDb.claimOwnerMailboxHoldEmail('u1', KEY, WEEK))!;
+    expect(again).toBeTruthy();
+    await dripSequenceDb.markOwnerMailboxHoldTold('u1', KEY, again); // told again: now told after the end
+    jest.setSystemTime(Date.now() + 2 * DAY);
+    expect(await dripSequenceDb.claimOwnerMailboxHoldEmail('u1', KEY, WEEK)).toBeNull();
+    expect(claimRow()).toMatchObject({ endedAt: expect.any(String), toldAt: expect.any(String) });
+  });
+
+  it('hostile key text stays inside the claim row\'s id (no other owner\'s row is touched)', async () => {
+    const odd = 'disconnected|gmail|a#u2#x';
+    await dripSequenceDb.noteMailboxHold('s1', odd, { since: '2026-12-19T00:00:00.000Z', label: 'x' });
+    await dripSequenceDb.clearMailboxHold('s1', odd, 'clean_read', 'u1');
+    expect(fake().items(ENR).map((r: any) => r.enrollmentId)).toEqual([`claim#mailbox-hold#u1#${odd}`]);
+  });
+
   it('a sender-refusal email sent today does not stop the mailbox email (test 17)', async () => {
     expect(await dripSequenceDb.claimSenderRefusalEmail('s1')).toBeTruthy();
     expect(await dripSequenceDb.claimOwnerMailboxHoldEmail('u1', KEY, WEEK)).toBeTruthy();
@@ -169,6 +217,20 @@ describe('the confirm read of active leads', () => {
     out = await dripSequenceDb.listActiveEnrollmentsForHoldCheck('s1');
     expect(out.complete).toBe(false);
     expect(out.items).toHaveLength(10);
+  });
+
+  it('no page is read after the deadline: a read cut short is incomplete (review round 2, R2-4)', async () => {
+    let i = 0;
+    (global as any).__queryOverride = () => ({
+      promise: async () => { i++; jest.setSystemTime(Date.now() + 1000); return { Items: [{ enrollmentId: `e${i}` }], LastEvaluatedKey: { enrollmentId: `e${i}` } }; },
+    });
+    const out = await dripSequenceDb.listActiveEnrollmentsForHoldCheck('s1', 10, Date.now() + 2500);
+    expect(i).toBe(3);
+    expect(out).toEqual({ items: [{ enrollmentId: 'e1' }, { enrollmentId: 'e2' }, { enrollmentId: 'e3' }], complete: false });
+    i = 0;
+    const late = await dripSequenceDb.listActiveEnrollmentsForHoldCheck('s1', 10, Date.now() - 1);
+    expect(i).toBe(1); // the first page is always read
+    expect(late.complete).toBe(false);
   });
 });
 

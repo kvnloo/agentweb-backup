@@ -78,6 +78,11 @@ describe('row 3: the mailbox cannot be read (typed or by status: sure; by words 
   ])('words only: %j → disconnected / regex (no regression to unknown)', (message) => {
     expect(classifyMailFailure(err(message), 'outlook')).toEqual({ cls: 'disconnected', detail: 'regex' });
   });
+
+  // Review round 2 (R2-3): the bare word "inactive" is not a disconnection (an inactive lead, a campaign, a temporary state); only Microsoft's own phrase is.
+  it.each(['inactive', 'Recipient inactive', 'the thread is inactive', 'INACTIVE user', 'Mailbox inactive for 30 days, try later'])('%j alone is not a disconnection', (message) => {
+    expect(classifyMailFailure(err(message), 'outlook').cls).not.toBe('disconnected');
+  });
 });
 
 describe('rows 4 to 7', () => {

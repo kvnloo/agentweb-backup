@@ -197,11 +197,12 @@ function evaluateClause(
       return readConditionPath(item, match[1], names) === values[match[2]];
     }
 
-    match = clause.match(/^([#A-Za-z0-9_.[\]]+)\s*(<=|>=|<|>)\s*(:[A-Za-z0-9_]+)$/);
+    // The right side is a value (`:v`) or another attribute of the same item (`a > b`).
+    match = clause.match(/^([#A-Za-z0-9_.[\]]+)\s*(<=|>=|<|>)\s*(:[A-Za-z0-9_]+|[#A-Za-z][#A-Za-z0-9_.[\]]*)$/);
     if (match) {
       // As in DynamoDB: numbers compare as numbers and strings as strings (ISO times sort as text); different or missing types never match.
       const left = readConditionPath(item, match[1], names);
-      const right = values[match[3]];
+      const right = match[3].startsWith(':') ? values[match[3]] : readConditionPath(item, match[3], names);
       if (!((typeof left === 'number' && typeof right === 'number') || (typeof left === 'string' && typeof right === 'string'))) return false;
       return match[2] === '<' ? left < right : match[2] === '>' ? left > right : match[2] === '<=' ? left <= right : left >= right;
     }
