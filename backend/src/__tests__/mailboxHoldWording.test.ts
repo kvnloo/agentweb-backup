@@ -67,6 +67,27 @@ describe('subject and email (one paragraph per problem, naming every sequence it
     expect(mailboxHoldSubject([one('Q1', gmail('message')), one('Q2', { cls: 'reply_record_unavailable', provider: 'none', label: FALLBACK_MAILBOX_LABEL })]))
       .toBe('2 of your sequences are waiting: we can\'t check some leads for replies');
   });
+  // Live test, 2026-12-20: an email about a mailbox problem and a one-message problem on ANOTHER mailbox named only the first mailbox.
+  it('a mailbox is named only when it is the only mailbox the email is about', () => {
+    expect(mailboxHoldSubject([one('Q1', gmail('busy', 'mbx2@acme.com')), one('Q2', gmail('message', 'mbx3@acme.com'))]))
+      .toBe('2 of your sequences are waiting: we can\'t check your mailboxes for replies');
+    expect(mailboxHoldSubject([one('Q1', gmail('disconnected', 'mbx2@acme.com')), one('Q1', gmail('message', 'mbx3@acme.com'))]))
+      .toBe('Your sequence "Q1" is waiting: we can\'t check your mailboxes for replies');
+    // the same mailbox, our reply record, or a send whose mailbox is not known: still the one mailbox
+    expect(mailboxHoldSubject([one('Q1', gmail('busy', 'mbx2@acme.com')), one('Q2', gmail('message', 'mbx2@acme.com'))]))
+      .toBe('2 of your sequences are waiting: we can\'t check mbx2@acme.com for replies');
+    expect(mailboxHoldSubject([
+      one('Q1', gmail('disconnected', 'mbx2@acme.com')), one('Q1', { cls: 'reply_record_unavailable', provider: 'none', label: FALLBACK_MAILBOX_LABEL }),
+      one('Q1', gmail('message', FALLBACK_MAILBOX_LABEL)),
+    ])).toBe('Your sequence "Q1" is waiting: we can\'t check mbx2@acme.com for replies');
+    // one-message problems on two mailboxes and nothing else: no mailbox is named, as before
+    expect(mailboxHoldSubject([one('Q1', gmail('message', 'mbx2@acme.com')), one('Q2', gmail('message', 'mbx3@acme.com'))]))
+      .toBe('2 of your sequences are waiting: we can\'t check some leads for replies');
+    // a LinkedIn account and a mailbox are two
+    expect(mailboxHoldSubject([one('Q1', gmail('disconnected', 'mbx2@acme.com')), one('Q1', { cls: 'message', provider: 'linkedin', label: LINKEDIN_LABEL })]))
+      .toBe('Your sequence "Q1" is waiting: we can\'t check your mailboxes for replies');
+  });
+
   it('one problem in three sequences is one paragraph naming the three; past five, "and N more sequences" (not in the design)', () => {
     const { paragraphs } = mailboxHoldEmail([{ hold: gmail('disconnected'), sequenceNames: ['Q1', 'Q2', 'Q3'] }]);
     expect(paragraphs[0]).toMatch(/^Leads in "Q1", "Q2" and "Q3" that were emailed from owner@acme\.com are on hold/);
