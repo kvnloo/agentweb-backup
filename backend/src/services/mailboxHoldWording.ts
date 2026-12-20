@@ -78,11 +78,16 @@ const namesAccount = (h: MailboxHoldToTell) => h.provider !== 'none' && h.cls !=
  * problems name no mailbox ("…we can't check some leads for replies"), one sequence with several mailboxes ("…we can't check your mailboxes for replies"),
  * several sequences on one mailbox ("3 of your sequences are waiting: we can't check a@x.com for replies") and several sequences naming no mailbox
  * ("3 of your sequences are waiting: we can't check some leads for replies").
+ * A mailbox is named only when it is the only one the email is about: a one-message problem on another mailbox makes it "your mailboxes" too (live test,
+ * 2026-12-20). A message problem whose mailbox is not known (a send with no mailbox account) is not counted as another mailbox.
  */
 export function mailboxHoldSubject(problems: MailboxHoldProblem[]): string {
   const sequences = [...new Set(problems.flatMap((p) => p.sequenceNames))];
   const labels = [...new Set(problems.map((p) => p.hold).filter(namesAccount).map((h) => h.label))];
-  const what = labels.length === 1 ? labels[0] : labels.length === 0 ? 'some leads' : 'your mailboxes';
+  // Every mailbox the email is about, also those of one-message problems (which never name themselves in the subject).
+  const mailboxes = new Set([...labels, ...problems.map((p) => p.hold)
+    .filter((h) => h.cls === 'message' && h.provider !== 'none' && h.label !== FALLBACK_MAILBOX_LABEL).map((h) => h.label)]);
+  const what = labels.length === 0 ? 'some leads' : labels.length === 1 && mailboxes.size === 1 ? labels[0] : 'your mailboxes';
   if (sequences.length > 1) return `${sequences.length} of your sequences are waiting: we can't check ${what} for replies`;
   return `Your sequence "${sequences[0] ?? ''}" is waiting: we can't check ${what} for replies`;
 }
