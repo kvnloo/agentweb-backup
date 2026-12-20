@@ -95,10 +95,11 @@ export async function stoppedEmails(userIds: Array<string | undefined>, emails: 
  * from the lists. Null when the setting does not stop anybody. A failed lookup enrolls: the worker checks again before every send, and holds the step when it cannot.
  */
 export async function enrollmentStops(userId: string, inputs: Array<{ leadEmail: string; listId?: string }>): Promise<((input: { leadEmail: string; listId?: string }) => OutreachStopKind | null) | null> {
-  // CAN: nothing listed and the global setting not mark: nothing is read, exactly as before. Otherwise each list is judged in its own scopes (only mark leaves out).
-  if ((await getReplyStopModeForUsers([userId])) !== 'mark' && !(await markScopesListed())) return null;
   const byList = new Map<string, Map<string, StopRow>>();
   try {
+    // CAN: nothing listed and the global setting not mark: nothing is read, exactly as before. Otherwise each list is judged in its own scopes (only mark leaves out).
+    // A listed scope whose users' scopes cannot be read throws here: enrolled, as for any failed lookup (the worker holds every step it cannot judge).
+    if ((await getReplyStopModeForUsers([userId])) !== 'mark' && !(await markScopesListed())) return null;
     const groups = new Map<string, string[]>();
     for (const input of inputs) {
       const listId = typeof input.listId === 'string' ? input.listId : '';
@@ -382,8 +383,8 @@ export async function linkedInLeadRefusal(userId: string, listId: unknown, leadI
   const named = nonEmpty(listId) && nonEmpty(leadId);
   const url = nonEmpty(profileUrl) ? profileUrl.trim() : '';
   const refuse = (reason: string, error: string): ChannelRefusal => ({ success: false, blocked: true, reason, error });
-  if (!(await enforced([userId]))) return null; // off and detect: exactly as before this setting (getReplyStopModeForUsers never throws)
   try {
+    if (!(await enforced([userId]))) return null; // off and detect, nothing listed: exactly as before this setting (nothing is read, nothing throws)
     if (!named && !url) return refuse('replied_unverified', LINKEDIN_TEXT.noTarget);
     if (named && !url) return refuse('replied_unverified', LINKEDIN_TEXT.providerIdOnly); // the send goes to the provider id, which nothing ties to this lead
     const leads: any[] = [];

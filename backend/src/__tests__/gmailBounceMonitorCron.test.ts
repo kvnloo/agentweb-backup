@@ -9,12 +9,13 @@ jest.mock('../services/gmailOptOutSweep', () => ({ sweepGmailOptOuts: (...a: any
 const mockStopMode = jest.fn();
 const mockStopModeFor = jest.fn();
 const mockListed = jest.fn();
-jest.mock('../services/replyOptOutMode', () => ({ getReplyOptOutMode: () => mockMode(), getReplyStopMode: () => mockStopMode(), getReplyStopModeForUsers: (ids: string[]) => mockStopModeFor(ids), markScopesListed: () => mockListed() }));
+jest.mock('../services/replyOptOutMode', () => ({ getReplyOptOutMode: () => mockMode(), getReplyStopMode: () => mockStopMode(), getReplyStopModeForUsers: (ids: string[]) => mockStopModeFor(ids), markScopesListed: () => mockListed(), ReplyStopScopesUnreadableError: class ReplyStopScopesUnreadableError extends Error {} }));
 const mockCronEnabled = jest.fn();
 jest.mock('../utils/instanceState', () => ({ isCronEnabled: () => mockCronEnabled() }));
 jest.mock('../services/evaluationPolicy', () => ({ isEvaluationUser: (id: string) => id.startsWith('eval-') }));
 
 import { runGmailBounceMonitor, GMAIL_BOUNCE_WINDOW_MS, REPLY_CATCH_UP_MS } from '../cron/gmailBounceMonitorCron';
+import { ReplyStopScopesUnreadableError } from '../services/replyOptOutMode';
 
 const gmail = (id: string, scopes: string[] = ['gmail.send', 'gmail.readonly'], extra: Record<string, unknown> = {}) => ({ platform: 'gmail', account_id: id, config: { granted_scopes: scopes, ...extra } });
 
@@ -215,6 +216,28 @@ describe('ENG-3401 CAN: reply_stops_outreach_mark_scopes (temporary fitting)', (
   });
 
   it('nothing listed, both settings off: no reply pass at all, as before', async () => {
+    await runGmailBounceMonitor(new Date('2026-12-17T01:00:00Z'));
+    expect(mockOptOutSweep).not.toHaveBeenCalled();
+  });
+
+  it('r1 B1: a scope is listed and one owner\'s scopes cannot be read: that mailbox is left for the next run (not read, nothing marked seen, counted as failed); the other mailboxes are still read', async () => {
+    mockListed.mockResolvedValue(true);
+    mockMode.mockResolvedValue('detect');
+    mockStopMode.mockResolvedValue('detect');
+    mockStopModeFor.mockImplementation(async (ids: string[]) => { if (ids[0] === 'listed') throw new ReplyStopScopesUnreadableError(); return 'detect'; });
+    await runGmailBounceMonitor(new Date('2026-12-17T01:00:00Z'));
+    expect(mockOptOutSweep.mock.calls.map((c) => [c[0], c[3].stopMode])).toEqual([['other', 'detect']]);
+    expect((console.log as jest.Mock).mock.calls.map((c) => String(c[0])).join('\n')).toMatch(/failed=1/);
+    mockOptOutSweep.mockClear();
+    mockStopModeFor.mockImplementation(async (ids: string[]) => (ids[0] === 'listed' ? 'mark' : 'detect')); // readable again: the next run reads it (catch-up window)
+    await runGmailBounceMonitor(new Date('2026-12-17T01:05:00Z'));
+    expect(mockOptOutSweep.mock.calls.map((c) => [c[0], c[3].stopMode])).toEqual([['listed', 'mark'], ['other', 'detect']]);
+  });
+
+  it('r1 B1: any other failure of the read still ends the pass, as before', async () => {
+    mockListed.mockResolvedValue(true);
+    mockMode.mockResolvedValue('detect');
+    mockStopModeFor.mockRejectedValue(new Error('boom'));
     await runGmailBounceMonitor(new Date('2026-12-17T01:00:00Z'));
     expect(mockOptOutSweep).not.toHaveBeenCalled();
   });
