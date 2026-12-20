@@ -273,7 +273,8 @@ async function runDuePass(): Promise<DripPassStats> {
         // its current step, send nothing, and look again later. Checked before SenderDailyLimitExceededError, which it extends.
         const retryAt = new Date(Date.now() + (err.unverified ? OUTREACH_PAUSE_UNVERIFIED_SNOOZE_MS : OUTREACH_PAUSE_SNOOZE_MS + Math.floor(Math.random() * OUTREACH_PAUSE_JITTER_MS))).toISOString();
         // ENG-3261: only while this pass still holds the row (the guard); when another server moved it on, nothing is written.
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard).catch(() => {});
+        // A hold reason shown before the pause (a sender that may not be used, a mailbox that could not be read) is kept ('keep_hold'), not erased.
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, 'keep_hold', undefined, 'mailbox', guard).catch(() => {});
         console.log(`[dripWorker] Held enrollment ${enrollment.enrollmentId} until ${retryAt}: ${err.unverified ? 'the outreach pause could not be checked' : 'outreach is paused for this account'}`);
         continue;
       }
@@ -1319,9 +1320,11 @@ async function runLinkedInStep(
       enrollment, step, lead, msgVars,
       resolveAccount: () => resolveStepLinkedInAccount(enrollment, step),
       pace: (accountId) => paceDripLinkedInWrite(enrollment.userId, accountId, 'send-invite'),
-      stillWanted: () => stillWanted(enrollment, step),
+      // ENG-3401: the outreach pause is asked again right before the request (the exit checks before it can take seconds).
+      stillWanted: async () => { await assertOutreachNotPaused([enrollment.userId, sequence.userId], 'sequence'); return stillWanted(enrollment, step); },
     });
   } catch (err: any) {
+    if (err instanceof OutreachPausedError) throw err; // ENG-3401: a pause holds the step (processDueEnrollments); it is never a wait or a pass-over
     // ENG-3261: a message step done with now (the profile is gone or someone else's, the person cannot get messages, another refusal about them, a send
     // LinkedIn did not confirm).
     if (err instanceof LinkedInMessagePassOver) return { delivered: false, note: err.note };
@@ -1542,6 +1545,7 @@ async function sendLinkedInStep(
   };
 
   try {
+    await assertOutreachNotPaused([enrollment.userId], 'sequence'); // ENG-3401: asked again right before the message (the exit checks can take seconds)
     await holdClaimForSend(enrollment, 'LinkedIn message'); // ENG-3261: the last thing before the send
   } catch (err) {
     try { await releaseSlot(); } catch { /* the slot comes back with its window */ } // nothing was sent: the daily slot is given back

@@ -1115,8 +1115,11 @@ async function snoozeEnrollment(
    * ENG-3401: the retry is because the lead's profile (or, before B1-M, the sending mailbox) could not be read: 'continue' keeps the streak's start,
    * 'restart' begins a new streak now. With a guard, the hold writes are conditional twice over: on the guard and on the hold's reason; when the guard refuses,
    * nothing is written (see conditionalSnooze).
+   * 'keep_hold' (ENG-3401, the account-level outreach pause): only the next look and the claim change; a hold reason already shown (and when it began, with its
+   * detail, account and holdStartedAt) stays, so the pause never erases why a step was held before it. The unreadable streaks end, as with every other hold
+   * (this wait is not a run of failed reads).
    */
-  mailboxUnreadable?: 'continue' | 'restart' | boolean,
+  mailboxUnreadable?: 'continue' | 'restart' | 'keep_hold' | boolean,
   /** ENG-3401: the step is held for this reason (shown with the enrollment); any other snooze clears it. */
   heldReason?: SequenceEnrollment['heldReason'],
   /**
@@ -1134,6 +1137,14 @@ async function snoozeEnrollment(
    */
   hold: { detail?: MailFailureDetail; account?: HeldAccount; keepProfileStreak?: boolean; send?: HeldSend; busyCount?: number } = {},
 ): Promise<boolean> { // B1-M: whether it was written (false: the guard refused, the row moved on)
+  if (mailboxUnreadable === 'keep_hold') {
+    return updateEnrollment({
+      TableName: ENROLLMENTS_TABLE,
+      Key: { enrollmentId },
+      UpdateExpression: 'SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt',
+      ExpressionAttributeValues: { ':next': retryAt },
+    }, 'its hold', guard);
+  }
   const streak = mailboxUnreadable === true ? 'continue' : mailboxUnreadable || undefined;
   if (heldReason && !streak) {
     // Held: `heldAt` is when THIS reason began. The same reason again keeps it; a different (or no) earlier reason starts it now. Any hold ends the unreadable

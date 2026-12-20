@@ -284,7 +284,7 @@ import { MAILBOX_PROVIDERS, CrmSender, isMailboxSender } from '../services/crmSe
 import { sendAsSender, SenderDailyLimitExceededError, SenderSendTimeoutError } from '../services/sendAsSender';
 import { confirmEmailDomainClaim } from '../services/emailDomainClaimService';
 import { abandonEmailDomainRegistration, assertRegistrableDomain, carryOutEmailDomainPlan, claimForRegistration, domainStaysOnAccount, EmailDomainRefusedError, holderRowLetsRegister, letGoOfEmailDomain, letGoOfReplacedDomain, planEmailDomainRegistration } from '../services/emailDomainRegistration';
-import { OutreachPausedError } from '../services/outreachPause';
+import { OutreachPausedError, outreachPauseRefusal } from '../services/outreachPause';
 import { getPendingBatch, upsertPendingBatch, deletePendingBatch, PendingBatchConflictError, GroupEmailPendingBatch } from '../services/groupEmailPendingBatchService';
 import { randomUUID } from 'crypto';
 import { effectiveDailyLimit } from '../services/senderUsageTracker';
@@ -5378,6 +5378,12 @@ router.post('/lists/:listId/leads/:leadId/send-linkedin-message', async (req: Re
       return res.status(400).json({ message: 'Lead has no LinkedIn URL — add a LinkedIn profile URL first' });
     }
 
+    // ENG-3401: the account-level outreach pause covers LinkedIn messages to leads too (the caller's account and the list owner's).
+    {
+      const paused = await outreachPauseRefusal([userId, (list as any).userId]);
+      if (paused) return res.status(paused.status).json({ message: paused.message, code: paused.code });
+    }
+
     // ENG-2840: a message that names the list's lapsed account took it from the list.
     if (await isSendRefusedOnLapsedList(list as any, { kind: 'message', accountId: requestedAccountId })) {
       return res.status(400).json(LIST_ACCOUNT_UNAVAILABLE);
@@ -5514,6 +5520,12 @@ router.post('/lists/:listId/leads/:leadId/send-linkedin-invite', async (req: Req
     const leadLinkedIn = (lead.linkedin as string | undefined)?.trim();
     if (!leadLinkedIn) {
       return res.status(400).json({ message: 'Lead has no LinkedIn URL — add a LinkedIn profile URL first' });
+    }
+
+    // ENG-3401: the account-level outreach pause covers LinkedIn invitations to leads too (the caller's account and the list owner's).
+    {
+      const paused = await outreachPauseRefusal([userId, (list as any).userId]);
+      if (paused) return res.status(paused.status).json({ message: paused.message, code: paused.code });
     }
 
     // ENG-2840: once the list's assigned account has lapsed, nothing quietly sends in its place.
