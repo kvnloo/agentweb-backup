@@ -1744,9 +1744,16 @@ async function checkExitConditions(
       const wanted = exitConditions.onEmailEngagement;
       // ENG-2548: opens/clicks go through dripEngagementClassifier — link scanners and
       // image proxies no longer exit a lead. Replies always count.
-      const { trigger, suppressed } = selectEngagementExitTrigger(events, enrolledAt, wanted, {
+      const { trigger, suppressed, bounced } = selectEngagementExitTrigger(events, enrolledAt, wanted, {
         emailEverSent: !!(enrollment as any).lastEmailSentAt,
+        leadEmail: engagementKey,
       });
+      // ENG-3401 AR (Opslane run 3279 P2): a delivery report about this lead (dead address, or unreadable) ends it as bounced. The address is not marked
+      // do-not-contact here: an inbound report cannot be authenticated the way the connected-mailbox path authenticates Gmail's own notice.
+      if (bounced) {
+        console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: a delivery report about the lead (event ${(trigger as any)?.eventId})`);
+        return 'bounced';
+      }
       for (const s of suppressed) {
         // A reply a machine wrote (ENG-3401 AR) was logged once, when the webhook classified it (resendReplyClass): not again on every pass.
         if (s.event?.eventType === 'email.received') continue;

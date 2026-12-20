@@ -6,6 +6,7 @@ import { webhookService, ResendWebhookEvent } from '../services/webhookService';
 import { emitResendEngagementSignal } from '../services/serverSignalEmitter';
 import { emailEventsDb } from '../services/emailEventsDb';
 import { classifyResendReply } from '../services/resendReplyClass';
+import { classifyNativeBounceWithBasis } from '../services/dripNativeMailCheck';
 import { leadListAlertService } from '../services/leadListAlertService';
 import { crmDb, userDb, tempEmailDb } from '../services/db';
 import { dripSequenceDb } from '../services/dripSequenceDb';
@@ -413,7 +414,8 @@ router.post('/resend', async (req: express.Request, res: express.Response) => {
         if (!isEmmaEvent) {
           void classifyResendReply(eventId, event.data, {
             getReceivedEmail: (id, deadline) => resendService.getReceivedEmailForClassify(id, deadline),
-            setReplyClass: (id, verdict) => emailEventsDb.setReplyClass(id, verdict),
+            setReplyClass: (id, verdict, bounce) => emailEventsDb.setReplyClass(id, verdict, bounce),
+            readBounce: (message, to) => classifyNativeBounceWithBasis({ ...message, deliveryStatusText: message.deliveryStatusText ?? '' }, to),
             log: (line) => console.log(line),
           });
         }
