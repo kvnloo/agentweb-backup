@@ -12,8 +12,8 @@ import { replyForAlert } from './lemlistEvents';
 const MAX_HTML = 200 * 1024;
 
 export interface ResendReplyClassDeps {
-  /** One paced API call (resendService.getReceivedEmailForClassify). */
-  getReceivedEmail(emailId: string): Promise<{ text?: string; html?: string; headers?: Record<string, unknown> } | null>;
+  /** One API call that yields to sends and is not made after `deadline` (epoch ms) (resendService.getReceivedEmailForClassify). */
+  getReceivedEmail(emailId: string, deadline: number): Promise<{ text?: string; html?: string; headers?: Record<string, unknown> } | null>;
   setReplyClass(eventId: string, verdict: ReplyClassification): Promise<void>;
   log(line: string): void;
 }
@@ -33,7 +33,7 @@ export async function classifyResendReply(
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const content = await Promise.race([
-      deps.getReceivedEmail(emailId),
+      deps.getReceivedEmail(emailId, Date.now() + timeoutMs),
       new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), timeoutMs); }),
     ]);
     if (!content) {

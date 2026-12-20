@@ -137,8 +137,16 @@ export const OUT_OF_OFFICE_PATTERNS: RegExp[] = [...STRONG_OOO_PATTERNS, ...SUBJ
  * The person's own text OPENS with a machine's label (the stop rule's body test, optOutReply.isAbsenceNotice): the first non-empty line starts with the
  * label and a separator ("Automatic reply: ...", "Auto-Reply -", "Abwesenheitsnotiz" alone on its line) or with "This is an automated reply/message".
  * "Not interested. Is this an auto-reply bot?", "Please stop these auto-response emails" and "Auto-reply bots are annoying" are a person writing.
+ * opensWithMachineLabel adds two more guards: an opening line with a question mark, and a label followed by a person's answer (HUMAN_AFTER_LABEL).
  */
-const BODY_MACHINE_LABEL = /^\s*(?:(?:automatic reply|auto[- ]?reply|autoreply|auto[- ]?response|abwesenheitsnotiz|automatische antwort|réponse automatique|respuesta automática|risposta automatica|resposta automática|automatisch antwoord|自动回复|自動回覆|自動返信|不在通知)\s*(?:[:：\-–—.!]|$)|this is an automated (?:reply|response|message|e-?mail|notification)\b)/i;
+const BODY_MACHINE_LABEL = /^\s*(?:(?:automatic reply|auto[- ]?reply|autoreply|auto[- ]?response|abwesenheitsnotiz|automatische antwort|réponse automatique|respuesta automática|risposta automatica|resposta automática|automatisch antwoord|自动回复|自動回覆|自動返信|不在通知)\s*(?:[:：\-–—.!]|$)|this is an automated (?:reply|response|message|e-?mail|notification)\s*(?:[.:：!]|$))/i;
+
+/**
+ * What a person writes right after typing the label as a joke or a jab ("Auto-response: no thanks", "Autoreply.\nJust kidding", "Auto reply - nope, I
+ * am a human"). A responder's text after its label is a statement about absence ("I am out of the office", "Thank you for your email"), so these
+ * openings mean a person. Deliberately broad: when unsure, it is a reply.
+ */
+const HUMAN_AFTER_LABEL = /^(?:no\b(?!\s+longer)|nope|nah|not\s+interested|no\s+thanks|thanks?\b(?!\s+(?:you\s+)?for\s+(?:your|contacting|reaching|writing))|thank\s+you\b(?!\s+for\s+(?:your|contacting|reaching|writing))|yes\b|yeah|yep|yup|sure\b|ok\b|okay|lol|lmao|haha|hah?\b|just\s+kidding|kidding|jk\b|joking|stop\b|remove\b|unsubscribe|take\s+me\s+off|i\s*(?:am|'m|’m)\s+(?:a\s+|not\s+a\s+)?(?:real\s+)?(?:human|person|bot|robot)|not\s+a\s+(?:bot|robot)|wrong)/i;
 
 /** A mail program's own automatic-reply prefix, with its colon, at the start of a subject (rule 5 when our subject is not known). */
 const AUTO_REPLY_PREFIX = /^(?:automatic reply|auto[- ]?reply|autoreply|auto[- ]?response|out of (?:the )?office|abwesenheitsnotiz|automatische antwort|réponse automatique|respuesta automática|risposta automatica|resposta automática|automatisch antwoord|自动回复|自動回覆|自動返信)\s*[:：]/i;
@@ -224,8 +232,16 @@ export function calendarReplySignals(msg: Pick<InboundMessage, 'headers' | 'subj
  */
 function autoSubmitted(value: string | undefined): boolean {
   if (value === undefined) return false;
-  return value.split(',').some((part) => {
-    const word = part.replace(/\([^()]{0,200}\)/g, ' ').split(';')[0].trim().split(/\s+/)[0] ?? '';
+  // Comments first (they may hold commas, and nest): innermost out, a bounded number of passes, then any stray bracket or quote is dropped.
+  let v = value;
+  for (let i = 0; i < 20; i++) {
+    const next = v.replace(/\([^()]*\)/g, ' ');
+    if (next === v) break;
+    v = next;
+  }
+  v = v.replace(/[()"'`]/g, ' ');
+  return v.split(',').some((part) => {
+    const word = part.split(';')[0].trim().split(/\s+/)[0] ?? '';
     return word !== '' && word.toLowerCase() !== 'no';
   });
 }
@@ -248,8 +264,17 @@ function oooSubject(subject: string, scope: 'own' | 'unknown'): boolean {
 
 /** The person's own text opens with a machine's label ("Automatic reply", "This is an automated message"). Used by the stop rule. */
 export function opensWithMachineLabel(bodyText: unknown): boolean {
-  const first = ownText(bodyText).split('\n').find((l) => l.trim() !== '') ?? '';
-  return BODY_MACHINE_LABEL.test(first.slice(0, 500));
+  const own = ownText(bodyText);
+  const start = own.search(/\S/);
+  if (start < 0) return false;
+  const end = own.indexOf('\n', start);
+  const line = own.slice(start, end < 0 ? start + 500 : Math.min(end, start + 500));
+  // A responder's opening line states; it never asks. "This is an automated email, right? Remove me." is a person.
+  if (/[?？¿]/.test(line)) return false;
+  const m = BODY_MACHINE_LABEL.exec(line);
+  if (!m) return false;
+  const after = own.slice(start + m[0].length, start + m[0].length + 300).replace(/^[\s:：\-–—.!,]+/, '');
+  return !HUMAN_AFTER_LABEL.test(after);
 }
 
 const verdict = (cls: ReplyClass, signals: string[]): ReplyClassification => ({ cls, signals, classifierVersion: CLASSIFIER_VERSION });
