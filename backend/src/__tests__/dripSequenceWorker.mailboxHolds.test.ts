@@ -123,6 +123,9 @@ beforeEach(() => {
   (settingsService.getSetting as jest.Mock).mockResolvedValue(null);
   (settingsService.getSettingConsistent as jest.Mock).mockResolvedValue(null);
   for (const m of ['log', 'warn', 'error'] as const) jest.spyOn(console, m).mockImplementation(() => {});
+  // B2 (intended change): a busy mailbox backs off 30 min·2^n with a random 0.8-1.2 spread. The spread is held at exactly 1 here, so the passes these tests
+  // make every 6 hours still find the lead due once its back-off reaches the 6-hour cap (the timing of the emails is what these tests are about).
+  jest.spyOn(Math, 'random').mockReturnValue(0.5);
 });
 afterEach(() => { jest.useRealTimers(); jest.restoreAllMocks(); });
 
@@ -156,6 +159,57 @@ describe('the provider keeps failing (busy / unknown)', () => {
     expect(ownerEmails()).toHaveLength(1);
     expect(ownerEmails()[0].text).toContain(`have been on hold for over a day; the latest problem is that ${X}'s provider keeps failing`);
   });
+
+  // B2 (design v2.4 PR 3): the busy back-off. Math.random is 0.5 here (spread 1.0) unless a test says otherwise.
+  it.each(['busy', 'unknown'] as const)('%s looks in a row wait 30 min, 1 h, 2 h, 4 h, then 6 h; busyCount stops at 4; a good read removes it (tests 17, 18)', async (cls) => {
+    enroll('e1');
+    outcome.e1 = { cls, account: ACCOUNT_X };
+    let now = 0;
+    const waits: number[] = []; const counts: number[] = [];
+    for (let i = 0; i < 7; i++) {
+      at(now); await pass();
+      const next = Date.parse(rowOf('e1').nextSendAt) - T0;
+      waits.push((next - now) / 60_000); counts.push(rowOf('e1').busyCount);
+      now = next;
+    }
+    expect(waits).toEqual([30, 60, 120, 240, 360, 360, 360]);
+    expect(counts).toEqual([1, 2, 3, 4, 4, 4, 4]);
+    expect(rowOf('e1').heldReason).toBe(cls === 'busy' ? 'mailbox_busy' : 'mailbox_unknown_error');
+    outcome.e1 = null; // read fine: the step goes, and the count goes with the hold
+    at(now); await pass();
+    expect(rowOf('e1').heldReason).toBeUndefined();
+    expect(rowOf('e1').busyCount).toBeUndefined();
+  });
+
+  it('a busy look after another kind of hold starts the back-off again (any other outcome removes the count, test 18)', async () => {
+    enroll('e1');
+    outcome.e1 = { cls: 'busy', account: ACCOUNT_X };
+    at(0); await pass();
+    at(30 * 60_000); await pass();
+    expect(rowOf('e1').busyCount).toBe(2);
+    outcome.e1 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
+    at(90 * 60_000); await pass();
+    expect(rowOf('e1')).toMatchObject({ heldReason: 'mailbox_disconnected' });
+    expect(rowOf('e1').busyCount).toBeUndefined();
+    expect(Date.parse(rowOf('e1').nextSendAt) - T0).toBe(90 * 60_000 + 6 * H); // disconnected keeps its flat 6 h
+    outcome.e1 = { cls: 'busy', account: ACCOUNT_X };
+    at(90 * 60_000 + 6 * H); await pass();
+    expect(rowOf('e1').busyCount).toBe(1);
+    expect(Date.parse(rowOf('e1').nextSendAt) - T0).toBe(90 * 60_000 + 6 * H + 30 * 60_000);
+  });
+
+  it('500 leads on one busy mailbox come back spread over 24-36 min, not all at once (test 17)', async () => {
+    for (let i = 0; i < 500; i++) { enroll(`e${i}`); outcome[`e${i}`] = { cls: 'busy', account: ACCOUNT_X }; }
+    let k = 0;
+    (Math.random as jest.Mock).mockImplementation(() => (k++ % 500) / 499);
+    await pass();
+    const waits = fake().items(ENR).filter((r: any) => r.heldReason === 'mailbox_busy').map((r: any) => (Date.parse(r.nextSendAt) - T0) / 60_000);
+    expect(waits).toHaveLength(500);
+    expect(Math.min(...waits)).toBeGreaterThanOrEqual(24);
+    expect(Math.max(...waits)).toBeLessThanOrEqual(36);
+    expect(Math.max(...waits) - Math.min(...waits)).toBeGreaterThan(10);
+    expect(new Set(waits.map((w: number) => Math.floor(w))).size).toBeGreaterThanOrEqual(12); // spread across the window, minute by minute
+  }, 60_000);
 
   it('a lead alternating busy and unknown every 6 h for 30 h is emailed once, at 24 h; the paragraph once (test 32)', async () => {
     enroll('e1');
@@ -244,7 +298,7 @@ describe('disconnection episodes', () => {
     outcome.e1 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
     await pass();
     expect(sendEmail).toHaveBeenCalledTimes(1);
-    await dripSequenceDb.clearMailboxHold('s1', key, 'reconnect'); // B2's wakeHeldFor, after the token is saved
+    await dripSequenceDb.clearMailboxHold('s1', key, 'reconnect', 'u1'); // B2 (intended): exactly what wakeHeldFor calls after the token is saved (with the owner, so the claim row is stamped; the hook itself: mailboxReconnectWake.test.ts)
     outcome.e1 = null;
     at(H); await pass();
     outcome.e1 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
