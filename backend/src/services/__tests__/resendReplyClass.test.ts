@@ -1,9 +1,9 @@
-import { classifyResendReply } from '../resendReplyClass';
+import { classifyResendReply, readReplyBounce } from '../resendReplyClass';
 
 /** ENG-3401 AR: a Resend inbound email is classified after the webhook is answered; a failed read leaves it counting as a reply. */
 const deps = (content: any) => ({
   getReceivedEmail: jest.fn<Promise<any>, [string, number]>(typeof content === 'function' ? content : async () => content),
-  setReplyClass: jest.fn<Promise<void>, [string, any]>(async () => {}),
+  setReplyClass: jest.fn<Promise<void>, [string, any, any?]>(async () => {}),
   log: jest.fn<void, [string]>(),
 });
 const DATA = { email_id: 'em_1', from: 'Ana <ana@acme.com>', subject: 'Re: Quick question' };
@@ -14,7 +14,7 @@ describe('classifyResendReply', () => {
     expect(await classifyResendReply('evt_1', DATA, d)).toMatchObject({ cls: 'auto_reply', signals: ['auto_submitted'] });
     expect(d.getReceivedEmail).toHaveBeenCalledTimes(1);
     expect(d.getReceivedEmail).toHaveBeenCalledWith('em_1', expect.any(Number));
-    expect(d.setReplyClass).toHaveBeenCalledWith('evt_1', expect.objectContaining({ cls: 'auto_reply', classifierVersion: 'v2-2026-12' }));
+    expect(d.setReplyClass).toHaveBeenCalledWith('evt_1', expect.objectContaining({ cls: 'auto_reply', classifierVersion: 'v2-2026-12' }), undefined);
   });
 
   it('R2-M1: the read is given the classifier\'s own deadline, so it is never made after the verdict can no longer be used', async () => {
@@ -85,5 +85,47 @@ describe('classifyResendReply', () => {
     expect((await classifyResendReply('evt_1', { email_id: 'em_1', from: {}, subject: ['x'] }, d))?.cls).toBe('unknown');
     const big = deps({ text: 'ok', headers: { 'x-junk': 'x'.repeat(2_000_000), 'auto-submitted': ['no', 'auto-replied'] } });
     expect((await classifyResendReply('evt_1', DATA, big))?.cls).toBe('auto_reply');
+  });
+});
+
+describe('Opslane run 3279 P2: a delivery report is stored with what it says about whom', () => {
+  const DSN = (recipient: string, status: string, diag: string) =>
+    `This is the mail system at host mx.acme.com.\n\nReporting-MTA: dns; mx.acme.com\n\nFinal-Recipient: rfc822; ${recipient}\nAction: failed\nStatus: ${status}\nDiagnostic-Code: smtp; ${diag}`;
+  const readBounce = jest.fn((m: { bodyText: string }, _to: string) => ({ kind: /5\.1\.1/.test(m.bodyText) ? 'hard' as const : /4\.\d\.\d/.test(m.bodyText) ? 'soft' as const : /5\.7\.1/.test(m.bodyText) ? 'policy' as const : 'unknown' as const }));
+
+  it('a bounce verdict is stored with its kind and the recipients it names; the reader is asked about the sender\'s address', async () => {
+    const d = { ...deps({ text: DSN('Ana@Acme.com', '5.1.1', '550 5.1.1 user unknown'), headers: { 'content-type': 'multipart/report; report-type=delivery-status' } }), readBounce };
+    const v = await classifyResendReply('evt_b', { email_id: 'em_b', from: 'Ana <ana@acme.com>', subject: 'Undelivered Mail Returned to Sender' }, d);
+    expect(v?.cls).toBe('bounce');
+    expect(d.setReplyClass).toHaveBeenCalledWith('evt_b', expect.objectContaining({ cls: 'bounce' }), { kind: 'hard', recipients: ['ana@acme.com'] });
+    expect(readBounce.mock.calls[0][1]).toBe('ana@acme.com');
+  });
+  it('without a reader the kind is unknown (so it still ends the enrollment)', async () => {
+    const d = deps({ text: DSN('ana@acme.com', '5.1.1', '550'), headers: { 'content-type': 'multipart/report; report-type=delivery-status' } });
+    await classifyResendReply('evt_b', { email_id: 'em_b', from: 'ana@acme.com', subject: 'x' }, d);
+    expect(d.setReplyClass.mock.calls[0][2]).toEqual({ kind: 'unknown', recipients: ['ana@acme.com'] });
+  });
+  it('a non-bounce verdict stores no bounce detail', async () => {
+    const d = { ...deps({ text: 'Yes, call me.' }), readBounce };
+    await classifyResendReply('evt_h', DATA, d);
+    expect(d.setReplyClass.mock.calls[0][2]).toBeUndefined();
+  });
+  it.each([
+    ['a soft (4.2.2) report', DSN('ana@acme.com', '4.2.2', '452 4.2.2 mailbox full'), 'soft', ['ana@acme.com']],
+    ['a policy (5.7.1) report', DSN('ana@acme.com', '5.7.1', '550 5.7.1 blocked'), 'policy', ['ana@acme.com']],
+    ['a report about another recipient', DSN('bob@other.com', '5.1.1', '550 5.1.1 user unknown'), 'hard', ['bob@other.com']],
+    ['an unreadable report naming nobody', 'Delivery failed.', 'unknown', []],
+  ])('readReplyBounce: %s', (_n, text, kind, recipients) => {
+    expect(readReplyBounce({ text }, 'ana@acme.com', 'x', readBounce)).toEqual({ kind, recipients });
+  });
+  it('readReplyBounce reads X-Failed-Recipients, caps the list at 10, and survives a throwing reader and hostile input', () => {
+    expect(readReplyBounce({ text: '', headers: { 'X-Failed-Recipients': 'a@x.com, B@Y.com' } }, 'a@x.com', 'x', readBounce).recipients).toEqual(['a@x.com', 'b@y.com']);
+    const many = Array.from({ length: 50 }, (_, i) => `Final-Recipient: rfc822; r${i}@x.com`).join('\n');
+    expect(readReplyBounce({ text: many }, 'a@x.com', 'x', readBounce).recipients).toHaveLength(10);
+    expect(readReplyBounce({ text: 'x' }, 'a@x.com', 'x', () => { throw new Error('boom'); }).kind).toBe('unknown');
+    const t = Date.now();
+    readReplyBounce({ text: 'Final-Recipient: '.repeat(200_000) + 'a'.repeat(1_000_000), headers: { 'x-failed-recipients': ['x'.repeat(1_000_000)] } }, 'a@x.com', 'x', readBounce);
+    expect(readReplyBounce({ text: 5 as any, headers: 'h' as any }, 'a@x.com', 'x', undefined)).toEqual({ kind: 'unknown', recipients: [] });
+    expect(Date.now() - t).toBeLessThan(1500);
   });
 });
