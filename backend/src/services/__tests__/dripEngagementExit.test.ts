@@ -98,3 +98,20 @@ describe('selectEngagementExitTrigger (ENG-2548)', () => {
     expect(selectEngagementExitTrigger([e], ENROLLED, ['opened'], { emailEverSent: true }).trigger).toBe(e);
   });
 });
+
+describe('ENG-3401 AR: a Resend reply the classifier proved a machine wrote does not exit', () => {
+  const received = (createdAt: string, extra: Record<string, unknown> = {}) => ({ eventType: 'email.received', createdAt, data: { created_at: SENT }, ...extra });
+  it.each(['auto_reply', 'bounce', 'receipt'])('replyClass %s: no exit, reported suppressed (edge case 11)', (replyClass) => {
+    const e = received('2026-10-03T10:00:00Z', { replyClass });
+    expect(selectEngagementExitTrigger([e], ENROLLED, ['replied'])).toEqual({ trigger: null, suppressed: [{ event: e, reason: replyClass }] });
+  });
+  it.each([['human', 'human'], ['unknown', 'unknown'], ['no class (not read yet, or the read failed: edge case 10)', undefined], ['a value the classifier never writes', 'maybe']])('%s: exits', (_n, replyClass) => {
+    const e = received('2026-10-03T10:00:00Z', replyClass === undefined ? {} : { replyClass });
+    expect(selectEngagementExitTrigger([e], ENROLLED, ['replied']).trigger).toBe(e);
+  });
+  it('a person\'s reply after an automatic one still exits', () => {
+    const auto = received('2026-10-03T10:00:00Z', { replyClass: 'auto_reply' });
+    const real = received('2026-10-04T10:00:00Z', { replyClass: 'human' });
+    expect(selectEngagementExitTrigger([auto, real], ENROLLED, ['replied'])).toEqual({ trigger: real, suppressed: [{ event: auto, reason: 'auto_reply' }] });
+  });
+});

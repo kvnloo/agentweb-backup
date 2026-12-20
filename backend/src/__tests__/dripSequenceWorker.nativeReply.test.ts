@@ -972,6 +972,22 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
   });
 
+  it('ENG-3401 AR edge case 7: mark: "I\'m out of the office, but interested" is a reply the stop rule records (no machine label, no header)', async () => {
+    replyWith("I'm out of the office until Jan 5, but yes, interested.");
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(await getStop(SCOPE, LEAD)).toMatchObject({ at: REPLIED_AT, kind: 'replied', replyId: 'gm-2' });
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+  });
+
+  it('ENG-3401 AR: mark: an automatic reply known by a machine label in its text, or by a header, records no stop', async () => {
+    db.getSequence.mockResolvedValue(sequence([]) as any);
+    replyWith('This is an automated response: I am away until Monday.');
+    await sendStep1ThenRunStep2();
+    expect(await getStop(SCOPE, LEAD)).toBeNull();
+    expect(mockSend).toHaveBeenCalledTimes(2);
+  });
+
   it('mark: a bare "stop" is do-not-contact', async () => {
     replyWith('Stop');
     await sendStep1ThenRunStep2();
