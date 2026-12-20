@@ -177,11 +177,16 @@ export const ACCOUNT_CLASSES: readonly MailFailureCls[] = ['disconnected', 'busy
  * The key of a hold on the sequence (`mailboxHolds`): `<cls>|<provider>|<accountId>`, with `-` for a part there is none of (design v2.3, section 1.2): our
  * reply record is `reply_record_unavailable|-|-`; a send with no mailbox account is `message|<provider>|-`. Built from the class and the account alone, so the
  * same key comes from the failure and from the enrollment it held.
+ * Busy and unknown share one key per mailbox, `busy|<provider>|<accountId>` (coordinator's call, 2026-12-20): to the owner both are the same temporary or
+ * unclear problem with one wording, so a lead flapping between the two is one problem, told once. A disconnection keeps a key of its own.
  */
 export function mailboxHoldKey(cls: MailFailureCls, account?: { provider?: string | null; accountId?: string | null } | null): string {
   const clean = (s: string) => s.replace(/[|\s]/g, '_').slice(0, 200) || '-';
-  return `${cls}|${account?.provider ? clean(account.provider) : '-'}|${account?.accountId ? clean(account.accountId) : '-'}`;
+  return `${holdKeyClass(cls)}|${account?.provider ? clean(account.provider) : '-'}|${account?.accountId ? clean(account.accountId) : '-'}`;
 }
+
+/** The class part of a hold's key: unknown is keyed with busy (see mailboxHoldKey). */
+export const holdKeyClass = (cls: MailFailureCls): MailFailureCls => (cls === 'unknown' ? 'busy' : cls);
 
 /** The provider of the send a `send_record_incomplete` hold is about: the first mailbox send with no account (as checkNativeMailbox reads them, in order). */
 export function incompleteSendProvider(emailSends: ReadonlyArray<{ provider?: string; accountId?: string }> | undefined): MailFailureProvider | undefined {
