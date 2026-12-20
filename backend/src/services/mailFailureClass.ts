@@ -62,7 +62,7 @@ const NETWORK_CODES = /^(?:ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|ECONNREFUSED
  */
 const BUSY_TEXT = /\b(?:429|5\d\d)\b|backendError|rateLimitExceeded|userRateLimitExceeded|rate limit|quota exceeded|throttl|service is currently unavailable|service unavailable|temporarily unavailable|internal error encountered|backend error|try again|timed out|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket hang up/i;
 /** Row 3 in words: the pattern the check used before B1-M (ACCOUNT_LEVEL_PROBLEM) without "no mailbox account" (row 6), split by what fixes it. */
-const MISSING_TEXT = /not connected|mail service not enabled|mailbox is either inactive|inactive|soft-deleted|hosted on-premise|cannot read sent threads/i;
+const MISSING_TEXT = /not connected|mail service not enabled|mailbox is either inactive|soft-deleted|hosted on-premise|cannot read sent threads/i;
 const REVOKED_TEXT = /revoked|invalid_grant|unauthori[sz]ed|invalid (?:authentication )?credentials|reconnect|\b401\b/i;
 const SCOPE_TEXT = /insufficient|permission|Mail\.Read|forbidden|access is denied|\b403\b/i;
 const THREAD_MISSING_TEXT = /Gmail returned an empty thread|no conversation id|no thread id|Outlook sent item not found|Outlook returned an empty conversation|the sent message was not found|requested entity was not found/i;

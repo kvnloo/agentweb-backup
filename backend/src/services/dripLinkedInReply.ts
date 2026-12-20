@@ -69,6 +69,8 @@ export async function findLinkedInReply(
   chat?: { id: string; type?: number },
   /** The pass's member-id lookups (the reply watch has its own; the worker's by default). */
   memberIds?: MemberIdCache,
+  /** B1-M: told the accounts whose conversations with this lead were just read (the one read, and the one that wrote when that is another). */
+  onRead?: (accountIds: string[]) => void,
 ): Promise<LinkedInReply | null> {
   const invites = hasInviteStep(sequence.steps);
   const inTouch = !!enrollment.lastLinkedInSentAt || !!enrollment.linkedInAccountId;
@@ -102,15 +104,18 @@ export async function findLinkedInReply(
     }
     if (!providerId) return null;
     const enrolledAt = new Date(enrollment.enrolledAt).getTime();
+    const wasRead = () => { try { onRead?.([...new Set([accountId, accountThatWrote(enrollment, sequence)].filter((a): a is string => !!a))]); } catch { /* a listener never fails the read */ } };
     if (!invites) {
       // A sequence with messages only judges as before.
       const messages = await linkedInOutreachService.getMessagesWithContact(providerId, accountId);
+      wasRead();
       const replies = messages.filter((m) => m.is_sender === 0 && new Date(m.timestamp).getTime() > enrolledAt);
       return replies.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))[0] ?? null;
     }
     const messages = chat
       ? await linkedInOutreachService.getMessagesInChat(chat.id, chat.type)
       : await linkedInOutreachService.getMessagesWithContact(providerId, accountId, { oneToOne: true });
+    wasRead();
     // Our own LinkedIn member, as the account reading says now (what we wrote carries its id); the one stored when we wrote only when that lookup fails.
     // `is_sender` has been wrong before, so the sender decides.
     const live = await accountMemberId(accountId, memberIds);
