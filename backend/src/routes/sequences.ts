@@ -34,7 +34,7 @@ import {
   enrollmentIdentityCandidates,
 } from '../utils/leadReachability';
 import { INVITE_NOTE_MAX_CHARS, inviteStepProblem, withoutUnsetStepChoices } from '../utils/linkedInStep';
-import { ACTION_COPY, actorOf, isContinuable, mayAct, notContinuableMessage, plausibleId, stateOf } from '../services/heldEnrollmentActions';
+import { ACTION_COPY, actorOf, isContinuable, mayAct, notContinuableMessage, personOf, plausibleId, stateOf } from '../services/heldEnrollmentActions';
 
 /**
  * ENG-2127: the by-list enrol accepts a `lifecycle` filter and hands it to
@@ -777,9 +777,9 @@ router.delete(
   async (req: Request, res: Response) => {
     const { sequenceId, enrollmentId } = req.params;
     try {
-      if (!plausibleId(sequenceId)) return res.status(404).json({ error: ACTION_COPY.sequenceNotFound });
+      if (!plausibleId(sequenceId)) return res.status(404).json({ error: ACTION_COPY.sequenceNotFound, message: ACTION_COPY.sequenceNotFoundMessage });
       const sequence = await dripSequenceDb.getSequence(sequenceId);
-      if (!sequence) return res.status(404).json({ error: ACTION_COPY.sequenceNotFound });
+      if (!sequence) return res.status(404).json({ error: ACTION_COPY.sequenceNotFound, message: ACTION_COPY.sequenceNotFoundMessage });
       const allowed = mayAct('end', req, sequence);
       if (!allowed.ok) return res.status(403).json({ error: 'Forbidden', message: allowed.message });
 
@@ -813,9 +813,9 @@ router.post(
   async (req: Request, res: Response) => {
     const { sequenceId, enrollmentId } = req.params;
     try {
-      if (!plausibleId(sequenceId)) return res.status(404).json({ error: ACTION_COPY.sequenceNotFound });
+      if (!plausibleId(sequenceId)) return res.status(404).json({ error: ACTION_COPY.sequenceNotFound, message: ACTION_COPY.sequenceNotFoundMessage });
       const sequence = await dripSequenceDb.getSequence(sequenceId);
-      if (!sequence) return res.status(404).json({ error: ACTION_COPY.sequenceNotFound });
+      if (!sequence) return res.status(404).json({ error: ACTION_COPY.sequenceNotFound, message: ACTION_COPY.sequenceNotFoundMessage });
       const allowed = mayAct('continue', req, sequence);
       if (!allowed.ok) return res.status(403).json({ code: 'person_only', message: allowed.message });
 
@@ -824,27 +824,32 @@ router.post(
       const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
       const short = (v: unknown, max: number) => typeof v === 'string' && v.length > 0 && v.length <= max;
       const optional = (v: unknown, max: number) => v === undefined || short(v, max);
-      if (!short(body.heldReason, 64) || !short(body.heldDetail, 64) || !optional(body.heldAt, 64) || !optional(body.sendKey, 1024)) {
+      // heldDetail may be absent (a busy or unknown hold has none); sendKey is required below whenever the row names an email.
+      if (!short(body.heldReason, 64) || !optional(body.heldDetail, 64) || !optional(body.heldAt, 64) || !optional(body.sendKey, 1024)) {
         return res.status(400).json({ code: 'bad_request', message: ACTION_COPY.badRequest });
       }
 
       const read = () => dripSequenceDb.getEnrollment(enrollmentId, { consistentRead: true });
       let enrollment = await read();
       if (!enrollment || enrollment.sequenceId !== sequenceId) return notFound();
+      // In this order: ended; a hold Continue is not for (whatever the page sent: the sentence says what to do instead); a hold other than the one the page
+      // showed; the page did not say which email it showed although the row names one; a different email.
       const refuse = (e: NonNullable<typeof enrollment>) => {
         if (e.status !== 'active') {
           return res.status(409).json({ code: 'enrollment_already_ended', ...stateOf(e), message: ACTION_COPY.alreadyEnded(e.exitReason) });
         }
-        const same = e.heldReason === body.heldReason && e.heldDetail === body.heldDetail
-          && (body.heldAt === undefined || e.heldAt === body.heldAt) && (body.sendKey === undefined || e.heldSend?.sendKey === body.sendKey);
+        if (e.heldReason && !isContinuable(e.heldReason, e.heldDetail)) {
+          return res.status(409).json({ code: 'not_continuable', ...stateOf(e), message: notContinuableMessage(e) });
+        }
+        const same = e.heldReason === body.heldReason && e.heldDetail === body.heldDetail && (body.heldAt === undefined || e.heldAt === body.heldAt);
         if (!same) return res.status(409).json({ code: 'hold_changed', ...stateOf(e), message: ACTION_COPY.holdChanged });
+        const rowKey = e.heldSend?.sendKey;
+        if (rowKey && body.sendKey === undefined) return res.status(400).json({ code: 'send_key_required', message: ACTION_COPY.sendKeyMissing });
+        if (body.sendKey !== undefined && rowKey !== body.sendKey) return res.status(409).json({ code: 'hold_changed', ...stateOf(e), message: ACTION_COPY.holdChanged });
         return null;
       };
       const refused = refuse(enrollment);
       if (refused) return refused;
-      if (!isContinuable(enrollment.heldReason, enrollment.heldDetail)) {
-        return res.status(409).json({ code: 'not_continuable', ...stateOf(enrollment), message: notContinuableMessage(enrollment) });
-      }
       const expect = { heldReason: enrollment.heldReason as string, heldDetail: enrollment.heldDetail as string };
       if (enrollment.heldSend?.excusedAt) return res.json({ continued: true, alreadyContinued: true }); // a second Continue of the same hold writes nothing
       const notices = enrollment.heldSend?.noticeIds;
@@ -859,7 +864,7 @@ router.post(
       const written = await dripSequenceDb.excuseSend(enrollmentId, {
         sendKey: enrollment.heldSend.sendKey,
         ...(bounce ? { noticeIds: notices } : {}),
-      }, actorOf(req), expect);
+      }, personOf(req), expect);
       if (written === 'written') return res.json({ continued: true });
       // Refused: the row changed in between. Read it again and say where it stands (another Continue got there first: nothing more to do).
       enrollment = await read();

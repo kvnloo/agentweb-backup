@@ -12,7 +12,7 @@
  */
 import type { Request } from 'express';
 import { personRequest, type AuthenticatedRequest } from '../middleware/auth';
-import type { DripSequence, SequenceEnrollment } from './dripSequenceDb';
+import type { DripSequence, ExitActor, SequenceEnrollment } from './dripSequenceDb';
 import { isMailboxHoldReason } from './mailFailureClass';
 import { FALLBACK_MAILBOX_LABEL, LINKEDIN_LABEL } from './mailboxHoldWording';
 
@@ -34,11 +34,21 @@ export function mayAct(action: OwnerAction, req: Request, sequence: Pick<DripSeq
   return { ok: true };
 }
 
-/** Who did it, for the record: the staff member's own id when they act signed in as the customer (as bring-back does), else the person's. */
-export function actorOf(req: Request): string {
+/**
+ * Who ended it, for the record (exitCause): staff signed in as the customer -> their own id (as bring-back does); a call an MCP tool made (`_svc`: an agent, a
+ * share-link visitor, an outside agent) -> what it was, and no person (it was not the owner's own choice); otherwise the owner, by their id.
+ */
+export function actorOf(req: Request): { actor: ExitActor; by?: string } {
   const authReq = req as AuthenticatedRequest;
-  return authReq.delegateInfo?.adminUserId ?? authReq.user.userId;
+  if (authReq.isSelfCall === true || authReq.isOutsideAgentCall === true) {
+    return { actor: authReq.isOutsideAgentCall === true ? 'outside_agent' : authReq.restrictionProfile ? 'share_link_visitor' : 'agent' };
+  }
+  if (authReq.delegateInfo?.isDelegated && authReq.delegateInfo.adminUserId) return { actor: 'staff', by: authReq.delegateInfo.adminUserId };
+  return { actor: 'owner', by: authReq.user.userId };
 }
+
+/** The person who continued a lead (Continue is only ever a person signed in as themselves: mayAct('continue')). */
+export const personOf = (req: Request): string => (req as AuthenticatedRequest).user.userId;
 
 /** The holds Continue may move past: one sent email that cannot be found, or a delivery notice about it that cannot be read. */
 export const CONTINUABLE: Readonly<Record<string, readonly string[]>> = { message_unreadable: ['thread_missing', 'bounce_unclassified'] };
@@ -58,7 +68,7 @@ const ENDED_BECAUSE: Readonly<Record<string, string>> = {
   completed: 'every step was done',
   completed_no_sends: 'it finished without sending anything',
   converted: 'they converted',
-  manual: 'it was ended',
+  manual: 'someone ended it',
   not_messageable: "they can't be messaged",
   account_disconnected: 'the account it sent from was disconnected',
   reply_check_unavailable: "their LinkedIn profile couldn't be checked for replies",
@@ -77,15 +87,19 @@ export const ACTION_COPY = {
   /** Spec wording for a hold of the wrong class: `{mailbox}` is the held account's label. */
   cannotContinueUntilReadable: (mailbox: string): string => `This lead can't be continued until ${mailbox} can be read again.`,
   cannotContinueNotAnEmail: "This lead can't be continued from here: it isn't waiting on an email we couldn't check.",
+  cannotContinueIncompleteRecord: "This lead can't be continued: our record of the email it was sent is incomplete, so it can't be checked for a reply. You can end the sequence for this lead instead.",
+  sendKeyMissing: 'Reload the page to see which email this lead is waiting on, then try again.',
+  sequenceNotFoundMessage: "This sequence doesn't exist anymore.",
   holdNotIdentified: "We're still finding out which email this is about. Try again in a few minutes.",
   continueFailed: 'The sequence was not continued for this lead. Try again.',
   badRequest: 'Reload the page and try again.',
 } as const;
 
 /** The sentence for a Continue refused because of the hold's class. */
-export function notContinuableMessage(enrollment: Pick<SequenceEnrollment, 'heldReason' | 'heldAccount'>): string {
+export function notContinuableMessage(enrollment: Pick<SequenceEnrollment, 'heldReason' | 'heldDetail' | 'heldAccount'>): string {
   if (!isMailboxHoldReason(enrollment.heldReason)) return ACTION_COPY.cannotContinueNotAnEmail;
   if (enrollment.heldReason === 'reply_record_unavailable') return ACTION_COPY.cannotContinueNotAnEmail;
+  if (enrollment.heldDetail === 'send_record_incomplete') return ACTION_COPY.cannotContinueIncompleteRecord; // reconnecting does not fix our own record
   const label = enrollment.heldAccount?.provider === 'linkedin' || enrollment.heldReason === 'linkedin_account_unreadable'
     ? LINKEDIN_LABEL
     : (typeof enrollment.heldAccount?.label === 'string' && enrollment.heldAccount.label) || FALLBACK_MAILBOX_LABEL;

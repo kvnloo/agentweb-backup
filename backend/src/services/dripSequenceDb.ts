@@ -383,7 +383,12 @@ export interface ExitCause {
   stopKind?: string;
   channel?: string;
   by?: string;
+  /** B2 (owner_ended_held): who acted. `by` is set only for a person (the owner, or the staff member signed in as them); an agent's call names no person. */
+  actor?: ExitActor;
 }
+
+/** B2: who ended a lead (the owner in the app, staff signed in as them, or a call made by an agent, a share-link visitor or an outside agent for them). */
+export type ExitActor = 'owner' | 'staff' | 'agent' | 'share_link_visitor' | 'outside_agent';
 
 /** `hold`: told while the step waits (ENG-3261); the step's final note may still follow it. */
 export interface SequenceStepNote { stepNumber: number; stepName: string; note: string; at: string; hold?: boolean }
@@ -1759,11 +1764,11 @@ export type OwnerEndResult =
  * changed in between) the row is read again and the exit written for what it is now (at most three writes; the last never carries a cause).
  * `read`: the row as the caller read it (consistently).
  */
-async function endEnrollmentByOwner(sequenceId: string, read: SequenceEnrollment, by: string): Promise<OwnerEndResult> {
+async function endEnrollmentByOwner(sequenceId: string, read: SequenceEnrollment, who: { actor: ExitActor; by?: string }): Promise<OwnerEndResult> {
   let row: SequenceEnrollment = read;
   for (let attempt = 1; attempt <= 3; attempt++) {
     const heldReason = attempt < 3 && typeof row.heldReason === 'string' && row.heldReason ? row.heldReason : undefined;
-    const cause: ExitCause | undefined = heldReason ? { cause: 'owner_ended_held', at: now(), by } : undefined;
+    const cause: ExitCause | undefined = heldReason ? { cause: 'owner_ended_held', at: now(), actor: who.actor, ...(who.by ? { by: who.by } : {}) } : undefined;
     const write = completionWrite('manual', 'exited', 'email', false, undefined, cause);
     try {
       await dynamodb.update({
