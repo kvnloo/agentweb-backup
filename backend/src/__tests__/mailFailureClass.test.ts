@@ -5,7 +5,7 @@
  */
 import {
   classifyMailFailure, heldReasonFor, heldClassOf, mailboxHoldKey, mailboxHoldKeyOf, morePressing, retryAfterMs, isAccountWide, isMailboxHoldReason,
-  incompleteSendProvider, ACCOUNT_CLASSES, type MailFailure,
+  incompleteSendProvider, ACCOUNT_CLASSES, holdKeyClass, type MailFailure,
 } from '../services/mailFailureClass';
 
 const err = (message: string, extra: Record<string, unknown> = {}) => Object.assign(new Error(message), extra);
@@ -203,6 +203,16 @@ describe('keys (design v2.4, section 1.2)', () => {
     expect(mailboxHoldKey('message', { provider: 'outlook' })).toBe('message|outlook|-');
   });
 
+  it('busy and unknown share one key per mailbox; a disconnection keeps its own (coordinator, 2026-12-20)', () => {
+    const account = { provider: 'gmail', accountId: 'a@x.com' };
+    expect(mailboxHoldKey('unknown', account)).toBe('busy|gmail|a@x.com');
+    expect(mailboxHoldKey('busy', account)).toBe('busy|gmail|a@x.com');
+    expect(mailboxHoldKey('disconnected', account)).toBe('disconnected|gmail|a@x.com');
+    expect(mailboxHoldKey('unknown', { provider: 'linkedin', accountId: 'own-1' })).toBe('busy|linkedin|own-1');
+    expect(holdKeyClass('unknown')).toBe('busy');
+    expect(holdKeyClass('message')).toBe('message');
+  });
+
   it('an account id cannot forge another key (| and spaces are replaced) and is capped', () => {
     expect(mailboxHoldKey('busy', { provider: 'gmail', accountId: 'a|b c' })).toBe('busy|gmail|a_b_c');
     expect(mailboxHoldKey('busy', { provider: 'gmail', accountId: 'x'.repeat(500) }).length).toBe('busy|gmail|'.length + 200);
@@ -211,7 +221,7 @@ describe('keys (design v2.4, section 1.2)', () => {
   it('a held row gives the same key as the failure that held it; a row with no account is matched by reason and detail', () => {
     const account = { provider: 'gmail' as const, accountId: 'a@x.com', label: 'a@x.com' };
     expect(mailboxHoldKeyOf({ heldReason: 'mailbox_busy', heldAccount: account })).toBe(mailboxHoldKey('busy', account));
-    expect(mailboxHoldKeyOf({ heldReason: 'mailbox_unknown_error', heldAccount: account })).toBe('unknown|gmail|a@x.com');
+    expect(mailboxHoldKeyOf({ heldReason: 'mailbox_unknown_error', heldAccount: account })).toBe('busy|gmail|a@x.com'); // busy and unknown share a key
     expect(mailboxHoldKeyOf({ heldReason: 'reply_record_unavailable' })).toBe('reply_record_unavailable|-|-');
     const sends = [{ provider: 'resend' }, { provider: 'gmail', accountId: 'a@x.com' }, { provider: 'outlook' }];
     expect(incompleteSendProvider(sends)).toBe('outlook');

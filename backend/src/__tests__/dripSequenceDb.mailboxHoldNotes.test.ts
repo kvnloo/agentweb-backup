@@ -121,6 +121,24 @@ describe('the email lease (its own attribute)', () => {
     expect(await dripSequenceDb.claimMailboxHoldEmail('s1')).toBeTruthy();
   });
 
+  it('the disconnection lease is its own: taken while the other is, each released by its own email; a plain lease string is the other one', async () => {
+    const any = await dripSequenceDb.claimMailboxHoldEmail('s1');
+    const disc = await dripSequenceDb.claimMailboxHoldEmail('s1', 'disconnection');
+    expect(any).toBeTruthy();
+    expect(disc).toBeTruthy();
+    expect(await dripSequenceDb.claimMailboxHoldEmail('s1', 'disconnection')).toBeNull();
+    await dripSequenceDb.markMailboxHoldsTold('s1', { disconnection: disc! }, []);
+    expect(seqItem().mailboxHoldDisconnectEmailAt).toBe(new Date(Date.now() + DAY).toISOString());
+    expect(seqItem().mailboxHoldEmailAt).toBe(any); // untouched: still the hour's lease
+    await dripSequenceDb.markMailboxHoldsTold('s1', any!, []);
+    expect(seqItem().mailboxHoldEmailAt).toBe(new Date(Date.now() + DAY).toISOString());
+    // a stale lease (another instance's) never moves either
+    jest.setSystemTime(Date.now() + 2 * DAY);
+    const fresh = await dripSequenceDb.claimMailboxHoldEmail('s1', 'disconnection');
+    await dripSequenceDb.markMailboxHoldsTold('s1', { disconnection: disc!, any: any! }, []);
+    expect(seqItem().mailboxHoldDisconnectEmailAt).toBe(fresh);
+  });
+
   it('a sender-refusal email sent today does not stop the mailbox email (test 17)', async () => {
     const sender = await dripSequenceDb.claimSenderRefusalEmail('s1');
     expect(sender).toBeTruthy();

@@ -174,7 +174,7 @@ describe('the provider keeps failing (busy / unknown)', () => {
   });
 
   it.each(['busy', 'unknown'] as const)('%s flap (held, recovered, held again within 7 days): told once; again only once lastToldAt is over 7 days old (test 23)', async (cls) => {
-    const key = `${cls}|gmail|${X}`;
+    const key = `busy|gmail|${X}`; // busy and unknown share the key
     enroll('e1'); enroll('e2'); // e2 reads the account fine whenever e1 recovers
     outcome.e1 = { cls, account: ACCOUNT_X };
     for (let h = 0; h <= 24; h += 6) { at(h * H); await pass(); }
@@ -192,14 +192,19 @@ describe('the provider keeps failing (busy / unknown)', () => {
     expect(holds()[key]).toMatchObject({ held: true, since: new Date(T0 + 48 * H).toISOString() });
   });
 
-  it('busy and unknown are separate problems (the spec keys them apart): told about busy, a later unknown episode on the same mailbox is told on its own (open question)', async () => {
+  it('busy and unknown are one problem (one key per mailbox): told about busy, a later unknown episode within the week is not told again; after the week it is', async () => {
     enroll('e1'); enroll('e2');
     outcome.e1 = { cls: 'busy', account: ACCOUNT_X };
     for (let h = 0; h <= 24; h += 6) { at(h * H); await pass(); }
+    expect(sendEmail).toHaveBeenCalledTimes(1);
     outcome.e1 = null;
     at(30 * H); await pass();
     outcome.e1 = { cls: 'unknown', account: ACCOUNT_X };
-    for (let h = 48; h <= 72; h += 6) { at(h * H); await pass(); }
+    for (let h = 48; h <= 186; h += 6) { at(h * H); await pass(); }
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+    expect(Object.keys(holds())).toEqual([`busy|gmail|${X}`]);
+    expect(rowOf('e1').heldReason).toBe('mailbox_unknown_error'); // the lead still shows its own reason
+    at(192 * H); await pass();
     expect(sendEmail).toHaveBeenCalledTimes(2);
     expect(ownerEmails()[1].text).toContain(`the latest problem is that ${X}'s provider keeps failing`);
   });
@@ -236,6 +241,9 @@ describe('disconnection episodes', () => {
     expect(sendEmail).toHaveBeenCalledTimes(2);
   });
 
+  // Test 26 in B1-M alone (coordinator, 2026-12-20): a new disconnection is told at once only when the last episode ended by a clean confirm read. A
+  // reconnect without B2 ends the episode by a good read, which is not enough (test 40: Outlook raises its typed revoked error on passing 401s too); the
+  // reconnect case lands with B2's wake-on-reconnect hook, which ends the episode as 'reconnect' (test 41 below simulates it).
   it('an episode that ended by a clean confirm read (no lead held for it) is told at once when it comes back after a day (test 26, without the B2 hook)', async () => {
     enroll('e1'); enroll('e2', { emailSends: [] });
     outcome.e1 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
@@ -429,5 +437,105 @@ describe('two instances (test 16)', () => {
     outcome.e1 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
     await Promise.all([pass(), pass()]);
     expect(sendEmail).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('a disconnection is not held up by the daily email about another class (coordinator, 2026-12-20)', () => {
+  const Y = 'b@y.com';
+  const ACCOUNT_Y = { provider: 'gmail' as const, accountId: Y, label: 'your connected mailbox' };
+
+  it('busy told this morning; a sure disconnection later that day is emailed at once, once per episode', async () => {
+    enroll('e1'); enroll('e2', { emailSends: [{ provider: 'gmail', accountId: Y, messageId: 'm', threadId: 't', to: 'e2@lead.com' }] });
+    outcome.e1 = { cls: 'busy', account: ACCOUNT_X };
+    for (let h = 0; h <= 24; h += 6) { at(h * H); await pass(); }
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+    outcome.e2 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_Y };
+    at(26 * H); await pass();
+    expect(sendEmail).toHaveBeenCalledTimes(2);
+    expect(ownerEmails()[1].subject).toContain(Y);
+    expect(ownerEmails()[1].text).not.toContain('keeps failing'); // the busy problem was told this morning: not again
+    for (let h = 27; h <= 50; h += 1) { at(h * H); await pass(); }
+    expect(ownerEmails().filter((m) => m.text.includes(`reconnect ${Y}`))).toHaveLength(1);
+  });
+
+  it('a disconnection told this morning, another mailbox disconnected that afternoon: the second waits for the disconnection lease (one disconnection email a day)', async () => {
+    enroll('e1'); enroll('e2', { emailSends: [{ provider: 'gmail', accountId: Y, messageId: 'm', threadId: 't', to: 'e2@lead.com' }] });
+    outcome.e1 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
+    await pass();
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+    outcome.e2 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_Y };
+    at(6 * H); await pass();
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+    at(24 * H); await pass();
+    expect(sendEmail).toHaveBeenCalledTimes(2);
+    expect(ownerEmails()[1].text).toContain(`reconnect ${Y}`);
+    expect(ownerEmails()[1].text).not.toContain(`reconnect ${X}`); // X was told this episode
+  });
+
+  it('a disconnection told this morning does not hold up a busy problem due that day (the other lease)', async () => {
+    enroll('e1'); enroll('e2', { emailSends: [{ provider: 'gmail', accountId: Y, messageId: 'm', threadId: 't', to: 'e2@lead.com' }] });
+    outcome.e2 = { cls: 'busy', account: ACCOUNT_Y };
+    at(0); await pass();
+    outcome.e1 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
+    at(20 * H); await pass();
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+    at(24 * H); await pass();
+    expect(sendEmail).toHaveBeenCalledTimes(2);
+    expect(ownerEmails()[1].text).toContain('keeps failing');
+  });
+
+  it('both due on a fresh sequence: one email with both', async () => {
+    enroll('e1'); enroll('e2', { emailSends: [{ provider: 'gmail', accountId: Y, messageId: 'm', threadId: 't', to: 'e2@lead.com' }] });
+    outcome.e2 = { cls: 'busy', account: ACCOUNT_Y };
+    at(0); await pass();
+    outcome.e1 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
+    at(24 * H); await pass();
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+    expect(ownerEmails()[0].text).toContain(`reconnect ${X}`);
+    expect(ownerEmails()[0].text).toContain('keeps failing');
+  });
+
+  it('two instances at once on a new disconnection after a busy email that day: one disconnection email', async () => {
+    enroll('e1');
+    outcome.e1 = { cls: 'busy', account: ACCOUNT_X };
+    for (let h = 0; h <= 24; h += 6) { at(h * H); await pass(); }
+    outcome.e1 = { cls: 'disconnected', detail: 'revoked', account: ACCOUNT_X };
+    at(26 * H);
+    await Promise.all([pass(), pass()]);
+    expect(sendEmail).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('the test-only threshold (DRIP_MAILBOX_HOLD_ALERT_AFTER_MS)', () => {
+  const saved = { env: process.env.NODE_ENV, after: process.env.DRIP_MAILBOX_HOLD_ALERT_AFTER_MS };
+  afterEach(() => {
+    process.env.NODE_ENV = saved.env;
+    if (saved.after === undefined) delete process.env.DRIP_MAILBOX_HOLD_ALERT_AFTER_MS; else process.env.DRIP_MAILBOX_HOLD_ALERT_AFTER_MS = saved.after;
+  });
+  const busyFor = async (hours: number) => {
+    enroll('e1');
+    outcome.e1 = { cls: 'busy', account: ACCOUNT_X };
+    for (let h = 0; h <= hours; h += 6) { at(h * H); await pass(); }
+  };
+
+  it('outside production it lowers the wait (positive control)', async () => {
+    process.env.DRIP_MAILBOX_HOLD_ALERT_AFTER_MS = '0';
+    await busyFor(0);
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['production', 'Production', ' production '])('is ignored when NODE_ENV is %j: no email before the day', async (env) => {
+    process.env.NODE_ENV = env;
+    process.env.DRIP_MAILBOX_HOLD_ALERT_AFTER_MS = '0';
+    await busyFor(18);
+    expect(sendEmail).not.toHaveBeenCalled();
+    at(24 * H); await pass();
+    expect(sendEmail).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['', ' ', '-5', '1e3', 'abc', '0x10'])('a value that is not a plain number of milliseconds (%j) is ignored', async (value) => {
+    process.env.DRIP_MAILBOX_HOLD_ALERT_AFTER_MS = value;
+    await busyFor(18);
+    expect(sendEmail).not.toHaveBeenCalled();
   });
 });
