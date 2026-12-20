@@ -90,6 +90,7 @@ describe('4. automatic-reply headers: a header beats the text', () => {
   });
   it.each([
     ['no'], ['No'], ['NO'], ['  no  '], ['no (sent by a person)'], ['no; reason=x'], ['no, no'], ['No (x), no ; y'], ['(comment) no'],
+    ['no (a, b)'], ['"no"'], ["'no'"], ['((no))'], ['no ((nested) comment)'], ['(' .repeat(50) + 'no' + ')'.repeat(50)],
   ])('Auto-Submitted: %j is a person', (v) => {
     expect(cls({ ...human, headers: { 'auto-submitted': v } })).toBe('human');
   });
@@ -214,6 +215,14 @@ describe('the body alone never drops a message', () => {
     ['This is an automated message. I am away.', true], ['This is an automated reply', true], ['自动回复：我不在', true],
     ['Not interested. Is this an auto-reply bot?', false], ['Please stop these auto-response emails', false], ['Auto-reply bots are annoying', false],
     ['Sure. This is an automated world', false], ["I'm out of the office until Jan 5, but yes", false], ['Yes\n\n> Automatic reply: away', false], ['', false],
+    // R2-m1: an opening line that asks, or a label followed by a person's answer, is a person.
+    ['This is an automated email, right? Remove me.', false], ['This is an automated message?? not interested', false], ['Abwesenheitsnotiz? Nein, danke.', false],
+    ['Auto-response: no thanks', false], ['Auto reply - nope, I am a human. Not interested.', false], ['Autoreply.\nJust kidding, call me Monday.', false],
+    ['Automatic reply: lol', false], ['Auto-reply: yes, interested', false], ['Automatic reply: thanks but no', false], ["Auto-reply: I'm a real person, stop", false],
+    ['This is an automated email from a human who wants out', false], ['Autoreply: remove me', false],
+    // ...while a responder's statement after its label still opens a machine notice.
+    ['Automatic reply: Thank you for your email. I am out of the office until Jan 5.', true], ['Automatic reply: I am not in the office this week.', true],
+    ['Auto-Reply: No longer with the company. Please contact sales@acme.com.', true], ['This is an automated message.\nI am away until Monday.', true],
   ])('opensWithMachineLabel(%j) = %s', (body, expected) => {
     expect(opensWithMachineLabel(body)).toBe(expected);
   });

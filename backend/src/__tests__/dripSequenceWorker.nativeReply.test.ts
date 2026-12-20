@@ -983,6 +983,9 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
   it.each([
     ['"not interested" that asks about auto-reply bots', 'Not interested. Is this an auto-reply bot?'],
     ['a complaint about auto-responses', 'Please stop these auto-response emails'],
+    ['R2-m1: an opening line that asks', 'This is an automated email, right? Remove me.'],
+    ['R2-m1: a label followed by a person\'s answer', 'Auto-response: no thanks'],
+    ['R2-m1: "Just kidding" under the label', 'Autoreply.\nJust kidding, call me Monday.'],
   ])('ENG-3401 AR B1: mark: %s is a reply the stop rule records (the words do not open the text as a label)', async (_n, body) => {
     replyWith(body);
     await sendStep1ThenRunStep2();

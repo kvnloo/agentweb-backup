@@ -185,6 +185,9 @@ describe('ENG-3401 AR: isAbsenceNotice reads only a machine\'s label in the text
     ['the label opening the text after blank lines', '\n\n  Automatic reply\nI am away until Monday.', true],
     ['"Auto-Reply -" as an opening label', 'Auto-Reply - I will be back on Monday.', true],
     ['"This is an automated message"', 'This is an automated message. I am away.', true],
+    ['R2-m1: an opening line that asks', 'This is an automated email, right? Remove me.', false],
+    ['R2-m1: a label followed by a person\'s answer', 'Auto-response: no thanks', false],
+    ['R2-m1: "Just kidding" under the label', 'Autoreply.\nJust kidding, call me Monday.', false],
   ])('%s', (_n, body, expected) => expect(isAbsenceNotice('Re: Idea', 'Idea', body)).toBe(expected));
   it('a calendar answer is never an absence notice, whatever its subject or text (D7)', () => {
     expect(isAbsenceNotice('Accepted: Out of office planning', 'Out of office planning', 'Automatic reply')).toBe(false);
