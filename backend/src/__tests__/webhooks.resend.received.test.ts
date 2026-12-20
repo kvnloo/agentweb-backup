@@ -27,7 +27,7 @@ jest.mock('../services/emailEventsDb', () => ({
 }));
 jest.mock('../services/leadListAlertService', () => ({ leadListAlertService: { notifyForEmailEvent: jest.fn().mockResolvedValue(undefined) } }));
 jest.mock('../services/emmaEmailService', () => ({ emmaEmailService: { isEmmaRelatedEvent: jest.fn().mockReturnValue(false), isEmmaEmail: jest.fn().mockReturnValue(false) } }));
-jest.mock('../services/resendService', () => ({ resendService: { getReceivedEmailContent: jest.fn() } }));
+jest.mock('../services/resendService', () => ({ resendService: { getReceivedEmailForClassify: jest.fn(), getReceivedEmailContent: jest.fn() } }));
 
 const app = express();
 app.use(express.json());
@@ -47,7 +47,7 @@ beforeEach(() => {
 
 it('answers 200 without waiting for the read, then stores the class (an automatic reply)', async () => {
   let release: (v: any) => void = () => {};
-  (resendService.getReceivedEmailContent as jest.Mock).mockImplementation(() => new Promise((r) => { release = r; }));
+  (resendService.getReceivedEmailForClassify as jest.Mock).mockImplementation(() => new Promise((r) => { release = r; }));
   webhookService.verifyWebhook.mockReturnValue(received());
   const res = await request(app).post('/api/webhooks/resend').send({});
   expect(res.status).toBe(200); // answered while the read is still pending
@@ -55,10 +55,13 @@ it('answers 200 without waiting for the read, then stores the class (an automati
   release({ text: 'Away until Monday.', headers: { 'auto-submitted': 'auto-replied' } });
   await flush();
   expect(emailEventsDb.setReplyClass).toHaveBeenCalledWith('evt_received_001', expect.objectContaining({ cls: 'auto_reply', signals: ['auto_submitted'] }));
+  // One API call per inbound email: the classifier's paced read, never the content read (which adds an attachments call).
+  expect(resendService.getReceivedEmailForClassify).toHaveBeenCalledTimes(1);
+  expect(resendService.getReceivedEmailContent).not.toHaveBeenCalled();
 });
 
 it('a read that fails leaves the event without a class, so it counts as a reply; the webhook still answers 200', async () => {
-  (resendService.getReceivedEmailContent as jest.Mock).mockRejectedValue(new Error('timeout'));
+  (resendService.getReceivedEmailForClassify as jest.Mock).mockRejectedValue(new Error('timeout'));
   webhookService.verifyWebhook.mockReturnValue(received());
   expect((await request(app).post('/api/webhooks/resend').send({})).status).toBe(200);
   await flush();
@@ -70,7 +73,7 @@ it('an Emma-related email is not stored, so it is not classified either', async 
   webhookService.verifyWebhook.mockReturnValue(received());
   await request(app).post('/api/webhooks/resend').send({});
   await flush();
-  expect(resendService.getReceivedEmailContent).not.toHaveBeenCalled();
+  expect(resendService.getReceivedEmailForClassify).not.toHaveBeenCalled();
   expect(emailEventsDb.setReplyClass).not.toHaveBeenCalled();
 });
 
@@ -79,5 +82,5 @@ it('a duplicate delivery is not classified again', async () => {
   webhookService.verifyWebhook.mockReturnValue(received());
   await request(app).post('/api/webhooks/resend').send({});
   await flush();
-  expect(resendService.getReceivedEmailContent).not.toHaveBeenCalled();
+  expect(resendService.getReceivedEmailForClassify).not.toHaveBeenCalled();
 });

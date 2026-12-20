@@ -136,6 +136,23 @@ describe('drip engagement exit — the query must use a REAL partition key (ENG-
     expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
   });
 
+  // ENG-3401 AR: a reply the webhook classified as written by a machine does not exit, and is not logged again on every pass (it was logged once
+  // when it was classified).
+  it('does NOT exit on an automatic reply, and does not log it on every pass', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      (dripSequenceDb.getSequence as jest.Mock).mockResolvedValue(sequenceWith(['replied']));
+      mockEvents.mockResolvedValue([{ eventType: 'email.received', leadEmail: LEAD_EMAIL, createdAt: ENGAGED_AT, replyClass: 'auto_reply' }]);
+
+      await processDueEnrollments();
+
+      expect(dripSequenceDb.exitEnrollment).not.toHaveBeenCalledWith('e1', 'engagement');
+      expect(warn.mock.calls.some((c) => String(c[0]).includes('suspected_machine_engagement'))).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('does NOT exit when the event type is not one the sequence asked for', async () => {
     (dripSequenceDb.getSequence as jest.Mock).mockResolvedValue(sequenceWith(['clicked']));
     // valid timestamp — so this must be rejected on TYPE, not on time

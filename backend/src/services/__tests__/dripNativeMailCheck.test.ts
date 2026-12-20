@@ -299,9 +299,12 @@ describe('ENG-3401 review round 7', () => {
 describe('ENG-3401 review round 8', () => {
   const headersReply = (headers: Record<string, string>, body = 'Not interested') => msg({ id: 'x', headers: { 'in-reply-to': '<out-1@x>', ...headers }, bodyText: body });
 
-  it("only Precedence: list and an X-Auto-Response-Suppress that is not 'All' are ignored: an auto-responder's markers still count", () => {
-    for (const h of [{ precedence: 'auto_reply' }, { precedence: 'bulk' }, { precedence: 'junk' }, { 'x-auto-response-suppress': 'All' }] as Array<Record<string, string>>) {
+  it("an auto-responder's markers still drop; Precedence list/bulk and any X-Auto-Response-Suppress are on mail people send and count (ENG-3401 AR)", () => {
+    for (const h of [{ precedence: 'auto_reply' }, { precedence: 'junk' }] as Array<Record<string, string>>) {
       expect(evaluateSentThread([sent, headersReply(h)], LEAD).replied).toBe(false);
+    }
+    for (const h of [{ precedence: 'bulk' }, { 'x-auto-response-suppress': 'All' }] as Array<Record<string, string>>) {
+      expect(evaluateSentThread([sent, headersReply(h)], LEAD).replied).toBe(true);
     }
     expect(evaluateSentThread([sent, headersReply({ precedence: 'list' })], LEAD).replied).toBe(true);
     expect(evaluateSentThread([sent, headersReply({ 'x-auto-response-suppress': 'DR, RN, NRN, OOF, AutoReply' })], LEAD).replied).toBe(true);
@@ -783,10 +786,13 @@ describe('ENG-3401 AR: the sequence\'s own exit on reply, through the shared cla
     ['edge case 9: a "Read:" receipt with no text', { subject: 'Read: Hi', bodyText: '' }, false],
     ['a "Read:" receipt with Outlook\'s plain text', { subject: 'Read: Hi', bodyText: 'Your message\n\n  To: Lead\n  Subject: Hi\n\nwas read on 12/2/2026 9:05 AM.' }, false],
     ['an empty reply without a receipt subject (unknown, counted)', { bodyText: '' }, true],
-    ['Return-Path: <> (AR new signal)', { headers: { 'return-path': '<>' } }, false],
+    ['Return-Path: <> (no real sample yet: not evidence)', { headers: { 'return-path': '<>' } }, true],
+    ['Precedence: bulk (Mailman puts it on list posts: counted)', { headers: { precedence: 'bulk' } }, true],
+    ['X-Auto-Response-Suppress: All (helpdesks and CRMs put it on mail people send: counted)', { headers: { 'x-auto-response-suppress': 'All' } }, true],
+    ['Auto-Submitted: no (comment), twice', { headers: { 'auto-submitted': ['no (sent by Pat)', 'No'] } }, true],
     ['a Google Group copy of the lead\'s reply (Precedence: list, counted)', { headers: { precedence: 'list' } }, true],
     ['Outlook\'s ordinary X-Auto-Response-Suppress (counted)', { headers: { 'x-auto-response-suppress': 'DR, RN, NRN, OOF, AutoReply' } }, true],
-    ['Swedish automatic reply subject (AR new signal)', { subject: 'Automatiskt svar: Hi', bodyText: 'Jag är borta.' }, false],
+    ['a Swedish automatic-reply subject (no real sample yet, not on the list: counted)', { subject: 'Automatiskt svar: Hi', bodyText: 'Jag är borta.' }, true],
   ])('%s', (_n, over, expected) => expect(counts(over)).toBe(expected));
 
   it('edge case 4: a bounce that also reads like an out-of-office is a bounce, not an automatic reply', () => {
