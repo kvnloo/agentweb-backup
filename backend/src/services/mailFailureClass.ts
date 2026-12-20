@@ -224,13 +224,35 @@ export const MESSAGE_LONG_RETRY_MS = 6 * HOUR;
 /** A message-level hold older than this is looked at every six hours, not every half hour. */
 export const MESSAGE_LONG_AFTER_MS = 24 * HOUR;
 
+/** B2: the first look after a busy (or unknown) mailbox read; each look in a row that finds it so doubles it, up to BUSY_RETRY_MS. */
+export const BUSY_FIRST_RETRY_MS = 30 * MIN;
+/** B2: busyCount is kept at most this: 30 min·2^4 is already past the 6 h cap. */
+export const BUSY_COUNT_MAX = 4;
+
+/**
+ * B2 (design v2.4, PR 3): the wait before the next look at a mailbox whose provider was busy (row 2) or failed in a way we do not recognise (row 7, "as
+ * busy") `busyCount` looks in a row: min(6 h, 30 min·2^busyCount), times a random 0.8-1.2 so the leads of one busy mailbox do not all come back together.
+ */
+export function busyRetryMs(busyCount: number, random: () => number = Math.random): number {
+  const n = Number.isFinite(busyCount) && busyCount > 0 ? Math.min(Math.floor(busyCount), BUSY_COUNT_MAX) : 0;
+  const r = random();
+  const spread = 0.8 + 0.4 * (Number.isFinite(r) ? Math.min(Math.max(r, 0), 1) : 0.5);
+  return Math.round(Math.min(BUSY_RETRY_MS, BUSY_FIRST_RETRY_MS * 2 ** n) * spread);
+}
+
+/** B2: whether this failure waits by the busy back-off (a mailbox's busy or unknown failure; a LinkedIn account keeps its own retry time or 6 h, row L1). */
+export const backsOffAsBusy = (failure: MailFailure, provider: MailFailureProvider | 'none'): boolean =>
+  provider !== 'linkedin' && provider !== 'none' && (failure.cls === 'busy' || failure.cls === 'unknown');
+
 /**
  * When to look again. `heldForMs`: how long the enrollment has been held for this same reason (0 for a new hold). `retryMs`: a time the source itself gave
- * (a LinkedIn account's back-off), used for a LinkedIn account hold.
+ * (a LinkedIn account's back-off), used for a LinkedIn account hold. `busyCount` (B2): busy looks in a row before this one, for a mailbox's busy or unknown
+ * failure (see busyRetryMs); without it, the flat 6 h of B1-M.
  */
-export function retryAfterMs(failure: MailFailure, provider: MailFailureProvider | 'none', heldForMs: number, retryMs?: number): number {
+export function retryAfterMs(failure: MailFailure, provider: MailFailureProvider | 'none', heldForMs: number, retryMs?: number, busyCount?: number): number {
   if (failure.cls === 'reply_record_unavailable') return REPLY_RECORD_RETRY_MS;
   if (failure.cls === 'message') return heldForMs > MESSAGE_LONG_AFTER_MS ? MESSAGE_LONG_RETRY_MS : MESSAGE_RETRY_MS;
   if (provider === 'linkedin' && typeof retryMs === 'number' && Number.isFinite(retryMs) && retryMs > 0) return retryMs;
+  if (typeof busyCount === 'number' && backsOffAsBusy(failure, provider)) return busyRetryMs(busyCount);
   return failure.cls === 'disconnected' ? DISCONNECTED_RETRY_MS : BUSY_RETRY_MS;
 }
