@@ -25,7 +25,7 @@ jest.mock('../db', () => ({
 
 import {
   actorFromRequest, assertOutreachNotPaused, AUDIT_MAX, carryOrgPauseToMembers, cleanReason, getPauseStatus, READ_RETRY_BACKOFF_MS, OUTREACH_PAUSED_MESSAGE, OutreachPausedError, outreachPauseCode, outreachPauseRefusal,
-  pauseOutreach, settingNameFor, unpauseAllowance, unpauseOutreach, type Actor,
+  pauseOutreach, publicChange, settingNameFor, unpauseAllowance, unpauseOutreach, type Actor,
 } from '../outreachPause';
 import { SenderDailyLimitExceededError } from '../senderUsageTracker';
 
@@ -119,6 +119,14 @@ describe('who may resume', () => {
     expect((await unpauseAllowance({ userId: 'owner', ...mark })).ok).toBe(false);
   });
 
+  it.each([{ isSelfCall: true }, { isDelegated: true }, { isOutsideAgentCall: true }, { restrictionProfile: 'share_visitor' }])('the words refusing %p, and the paused message, name an owner or admin (the code lets both resume), not only "the account owner"', async (mark) => {
+    const refused = await unpauseAllowance({ userId: 'solo', ...mark });
+    expect(refused).toEqual({ ok: false, message: expect.stringMatching(/^Only an owner or admin can resume outreach, signed in to AgentWeb themselves\./) });
+    expect(JSON.stringify(refused)).not.toMatch(/account owner/i);
+    expect(OUTREACH_PAUSED_MESSAGE).toBe('Outreach is paused for this account. Nothing was sent. Only an owner or admin can resume it in Settings.');
+    expect(OUTREACH_PAUSED_MESSAGE).not.toMatch(/account owner/i);
+  });
+
   it('not a plain org member, nor an owner role left over from another org', async () => {
     await pauseOutreach('owner', person('owner'), 'hold');
     expect(await unpauseAllowance(session('member'))).toEqual({ ok: false, message: expect.stringMatching(/owner or admin/) });
@@ -200,15 +208,16 @@ describe('edge cases (ENG-3401)', () => {
     await expect(assertOutreachNotPaused(['owner'])).rejects.toBeInstanceOf(OutreachPausedError); // the org itself stays paused
     const { audit, scope } = await getPauseStatus('member');
     expect(scope).toEqual({ kind: 'user', id: 'member' });
-    expect(audit).toEqual([expect.objectContaining({ action: 'pause', actorUserId: 'member', reason: expect.stringMatching(/organization o1 when this person left it/) })]);
+    expect(audit).toEqual([expect.objectContaining({ action: 'pause', actorUserId: 'member', reason: 'Outreach was paused for your organization when you left it. Leaving an organization does not resume outreach.', carriedFromOrgId: 'o1' })]);
     // once out, the person may lift their own row (the org is no longer theirs)
     expect((await resume('member')).paused).toBe(false);
   });
 
   it.each([
-    ['removed', 'was removed from it'],
-    ['org_deleted', 'it was deleted'],
-  ] as const)('a carry for %s names the reason, for every person given', async (why, words) => {
+    ['left', 'Outreach was paused for your organization when you left it. Leaving an organization does not resume outreach.'],
+    ['removed', 'Outreach was paused for your organization when you were removed from it. Being removed from an organization does not resume outreach.'],
+    ['org_deleted', 'Outreach was paused for your organization when it was deleted. Deleting an organization does not resume outreach.'],
+  ] as const)('a carry for %s names the reason in plain words, for every person given', async (why, words) => {
     await pauseOutreach('owner', person('owner'), 'stop');
     expect((await carryOrgPauseToMembers('o1', ['owner', 'admin', 'member', 'member', ''], person('owner'), why)).sort()).toEqual(['admin', 'member', 'owner']);
     for (const id of ['owner', 'admin', 'member']) {
@@ -216,7 +225,35 @@ describe('edge cases (ENG-3401)', () => {
       expect((await getPauseStatus('solo')).paused).toBe(false);
     }
     const memberRow = JSON.parse(rows.get(settingNameFor({ kind: 'user', id: 'member' })));
-    expect(memberRow.audit[0].reason).toContain(words);
+    expect(memberRow.audit[0].reason).toBe(words);
+  });
+
+  it.each(['left', 'removed', 'org_deleted'] as const)('a carry for %s never puts the organization id in the words a customer reads; it is kept in an internal field', async (why) => {
+    const orgId = 'org_8f3a21c9';
+    orgs[orgId] = { orgId, ownerUserId: 'owner' };
+    users.owner = { userId: 'owner', orgId, orgRole: 'owner' };
+    await pauseOutreach('owner', person('owner'), 'stop');
+    expect(await carryOrgPauseToMembers(orgId, ['member'], person('owner'), why)).toEqual(['member']);
+    const entry = JSON.parse(rows.get(settingNameFor({ kind: 'user', id: 'member' }))!).audit[0];
+    expect(entry.reason).not.toContain(orgId);
+    expect(entry.reason).not.toMatch(/\borg_|\bo1\b|organization [A-Za-z0-9_-]+ when/);
+    expect(entry.reason).toMatch(/^Outreach was paused for your organization when /);
+    expect(entry.carriedFromOrgId).toBe(orgId);
+    // What a customer or an API caller is shown has no internal field, and the entry's other fields are kept.
+    const shown = publicChange(entry);
+    expect(shown).not.toHaveProperty('carriedFromOrgId');
+    expect(JSON.stringify(shown)).not.toContain(orgId);
+    const rest = { ...entry };
+    delete rest.carriedFromOrgId;
+    expect(shown).toEqual(rest);
+    // The org's own pause entry, and a person's own pause, carry no such field.
+    expect(JSON.parse(rows.get(settingNameFor({ kind: 'org', id: orgId }))!)?.audit?.[0]).not.toHaveProperty('carriedFromOrgId');
+  });
+
+  it('publicChange passes through an entry it cannot read as it is (a corrupt trail)', () => {
+    for (const odd of [null, undefined, 'x', 5, []] as unknown[]) expect(publicChange(odd as never)).toBe(odd);
+    const plain = { at: 'now', action: 'pause', actorUserId: 'u', actorKind: 'human', via: 'session', reason: 'r' } as const;
+    expect(publicChange(plain)).toEqual(plain);
   });
 
   it('a carry from an org that is not paused writes nothing', async () => {

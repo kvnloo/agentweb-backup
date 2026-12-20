@@ -36,6 +36,7 @@ jest.mock('../../services/agentModeService', () => ({ agentModeService: {} }));
 import { getJwtSecret } from '../../config/jwt';
 import { generateSelfCallToken } from '../../mcp/server/httpClient';
 import { mintDelegateToken } from '../../services/delegateAccessToken';
+import { carryOrgPauseToMembers } from '../../services/outreachPause';
 import outreachPauseRoutes from '../outreachPause';
 import settingsRoutes from '../settings';
 
@@ -119,6 +120,8 @@ it('the generic admin settings routes cannot write or delete a pause', async () 
   expect((await request(app).post('/api/settings').set(admin).send({ settingName: name, settingValue: off })).status).toBe(403);
   expect((await request(app).put(`/api/settings/${encodeURIComponent(name)}`).set(admin).send({ settingValue: off })).status).toBe(403);
   expect((await request(app).delete(`/api/settings/${encodeURIComponent(name)}`).set(admin)).status).toBe(403);
+  const refused = await request(app).post('/api/settings').set(admin).send({ settingName: name, settingValue: off });
+  expect(refused.body).toEqual({ error: 'The outreach pause cannot be changed here. An owner or admin resumes it in their own settings.', code: 'outreach_pause_protected' });
   expect(mockSetSetting).not.toHaveBeenCalled();
   expect(mockDeleteSetting).not.toHaveBeenCalled();
   expect((await request(app).put('/api/settings/some-setting').set(admin).send({ settingValue: 'x' })).status).toBe(200);
@@ -168,4 +171,21 @@ describe('GET: whether the caller may resume is a separate question from the pau
     expect(r.status).toBe(503);
     expect(r.body.code).toBe('outreach_pause_unavailable');
   });
+});
+
+it('the refusal for an agent says an owner or admin may resume, not only the account owner', async () => {
+  await call('pause', login('owner'));
+  const r = await call('unpause', generateSelfCallToken({ ...users.owner, isAdmin: false }));
+  expect(r.status).toBe(403);
+  expect(r.body.error).toMatch(/^Only an owner or admin can resume outreach, signed in to AgentWeb themselves\./);
+  expect(JSON.stringify(r.body)).not.toMatch(/account owner/i);
+});
+
+it('a pause carried to a person who left shows plain words and never the organization id, in the change list', async () => {
+  await call('pause', login('owner'), { reason: 'org-wide stop' });
+  expect(await carryOrgPauseToMembers('o1', ['solo'], { userId: 'solo', kind: 'human', via: 'session' }, 'left')).toEqual(['solo']);
+  const shown = await status(login('solo'));
+  expect(shown.recentChanges).toEqual([expect.objectContaining({ action: 'pause', reason: 'Outreach was paused for your organization when you left it. Leaving an organization does not resume outreach.' })]);
+  expect(JSON.stringify(shown)).not.toMatch(/carriedFromOrgId|"o1"/);
+  expect(JSON.parse(rows.get('outreach_pause:user:solo')!).audit[0].carriedFromOrgId).toBe('o1'); // kept on the stored row for support
 });
