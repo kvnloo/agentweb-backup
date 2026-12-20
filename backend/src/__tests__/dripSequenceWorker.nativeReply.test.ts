@@ -1122,3 +1122,91 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     expect(outreachRecordFailures()).toBe(1);
   });
 });
+
+// ENG-3401 B1-M (design v2.4, PR 2 tests 3, 7, 9, 10): which failure decides the hold, through the real mailbox check.
+describe('B1-M: which failure decides the hold', () => {
+  const held = (id: string) => db.snoozeEnrollment.mock.calls.filter((c) => c[0] === id).pop();
+  const status = (s: number, msg = `status ${s}`) => Object.assign(new Error(msg), { response: { status: s } });
+  /** e1 after step 1 went out (the real send), plus a copy of it as another enrollment of the same mailbox. */
+  const afterStep1 = async () => {
+    await processDueEnrollments();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    db.snoozeEnrollment.mockClear();
+    mockSend.mockClear();
+    return { e1: { ...enrollment }, e2: { ...enrollment, enrollmentId: 'e2' } };
+  };
+  const due = (...rows: any[]) => db.getAllDueEnrollments.mockResolvedValue(rows.map((r) => ({ ...r })));
+  let clock: jest.SpyInstance | undefined;
+  const later = (ms: number) => { const at = Date.now() + ms; clock = jest.spyOn(Date, 'now').mockReturnValue(at); };
+  afterEach(() => { clock?.mockRestore(); clock = undefined; });
+
+  it('a send recorded without its mailbox account is about that message (message|gmail|-); the other enrollments of the mailbox are still read (test 7)', async () => {
+    const { e1, e2 } = await afterStep1();
+    const { accountId: _drop, ...noAccount } = e1.emailSends[0];
+    due({ ...e1, emailSends: [noAccount] }, e2);
+    await processDueEnrollments();
+    expect(held('e1')!.slice(3)).toEqual(['message_unreadable', 'mailbox', expect.anything(), { detail: 'send_record_incomplete' }]);
+    expect(db.noteMailboxHold).toHaveBeenCalledWith('seq-1', 'message|gmail|-', { since: expect.any(String), label: 'your connected mailbox' });
+    expect(mockThreadGet).toHaveBeenCalledTimes(1); // e2's thread (step 1 read nothing): the incomplete record skipped no sibling
+    expect(held('e2')).toBeUndefined();
+    expect(mockSend).toHaveBeenCalledTimes(1); // e2 read fine and went on
+  });
+
+  it.each([
+    ['a deleted thread and a revoked mailbox', status(404, 'Requested entity was not found.'), status(401, 'Unauthorized'), 'mailbox_disconnected'],
+    ['a revoked mailbox and a deleted thread (order does not matter)', status(401, 'Unauthorized'), status(404, 'Requested entity was not found.'), 'mailbox_disconnected'],
+    ['a deleted thread and a busy provider', status(404, 'Requested entity was not found.'), status(503, 'Backend Error'), 'mailbox_busy'],
+    ['an unknown error and a deleted thread', new Error('something odd'), status(404, 'Requested entity was not found.'), 'mailbox_unknown_error'],
+  ])('two sends failing on one enrollment (%s): the priority rule picks the hold (test 9)', async (_n, first, second, reason) => {
+    const { e1 } = await afterStep1();
+    const send2 = { ...e1.emailSends[0], messageId: 'gm-9', threadId: 'th-9' };
+    due({ ...e1, emailSends: [e1.emailSends[0], send2] });
+    mockThreadGet.mockImplementation(async (p: any) => { throw p.id === 'th-9' ? second : first; });
+    await processDueEnrollments();
+    expect(held('e1')![3]).toBe(reason);
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['busy (a 503)', status(503, 'Backend Error'), 'mailbox_busy', undefined],
+    ['disconnected (a 401)', status(401, 'Unauthorized'), 'mailbox_disconnected', 'revoked'],
+  ])('a sibling read within 2 minutes of an account-wide failure is held for the same class, without reading (test 10): %s', async (_n, err, reason, detail) => {
+    const { e1, e2 } = await afterStep1();
+    due(e1);
+    mockThreadGet.mockRejectedValue(err);
+    await processDueEnrollments();
+    expect(held('e1')![3]).toBe(reason);
+    const reads = mockThreadGet.mock.calls.length;
+    due(e2);
+    later(60_000); // a minute later
+    await processDueEnrollments();
+    expect(mockThreadGet).toHaveBeenCalledTimes(reads);
+    expect(held('e2')![3]).toBe(reason);
+    expect(held('e2')![6]).toEqual({ ...(detail ? { detail } : {}), account: { provider: 'gmail', accountId: MAILBOX, label: MAILBOX } });
+  });
+
+  it('after the 2 minutes the sibling is read again', async () => {
+    const { e1, e2 } = await afterStep1();
+    due(e1);
+    mockThreadGet.mockRejectedValue(status(503, 'Backend Error'));
+    await processDueEnrollments();
+    mockThreadGet.mockResolvedValue({ data: { id: 'th-1', messages: [outbound] } });
+    due({ ...e2, currentStep: 3 }); // past the last step: read, then completed (a send at a moved clock would leave pacing state for later tests)
+    later(3 * 60_000);
+    await processDueEnrollments();
+    expect(mockThreadGet).toHaveBeenCalledTimes(2);
+    expect(held('e2')).toBeUndefined();
+    expect(db.completeEnrollment).toHaveBeenCalledWith('e2', 'completed', 'completed', 'email', false);
+  });
+
+  it("a 429 that is still a 429 after Gmail's own retry is busy, looked at in 6 hours (test 3)", async () => {
+    const { e1 } = await afterStep1();
+    due(e1);
+    mockThreadGet.mockRejectedValue(status(429, 'Too Many Requests'));
+    await processDueEnrollments();
+    expect(mockThreadGet).toHaveBeenCalledTimes(2); // the read and Gmail's one retry
+    const [, retryAt, , reason] = held('e1')!;
+    expect(reason).toBe('mailbox_busy');
+    expect(Math.round((Date.parse(retryAt as string) - Date.now()) / 3600_000)).toBe(6);
+  });
+});
