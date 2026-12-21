@@ -72,9 +72,10 @@ export function planContactWrite(
   defs: Map<string, PropertyDef | null>,
   config: Pick<ActivitySyncConfig, 'mapping' | 'timeZone'>,
   at: Date,
-): { properties: Record<string, string>; warnings: string[] } {
+): { properties: Record<string, string>; warnings: string[]; skippedExisting: string[] } {
   const properties: Record<string, string> = {};
   const warnings: string[] = [];
+  const skippedExisting: string[] = [];
   const target = decideLeadStatus(kind, current.hs_lead_status);
   if (target) {
     const def = defs.get('hs_lead_status');
@@ -86,8 +87,9 @@ export function planContactWrite(
     const mapped = planMappingWrite(current, defs, config, at);
     Object.assign(properties, mapped.properties);
     warnings.push(...mapped.warnings);
+    skippedExisting.push(...mapped.skippedExisting);
   }
-  return { properties, warnings };
+  return { properties, warnings, skippedExisting };
 }
 
 /** The mapped properties alone (the send's part of planContactWrite; also the backfill's whole write). Pure. */
@@ -96,18 +98,24 @@ export function planMappingWrite(
   defs: Map<string, PropertyDef | null>,
   config: Pick<ActivitySyncConfig, 'mapping' | 'timeZone'>,
   at: Date,
-): { properties: Record<string, string>; warnings: string[] } {
+): { properties: Record<string, string>; warnings: string[]; skippedExisting: string[] } {
   const properties: Record<string, string> = {};
   const warnings: string[] = [];
+  const skippedExisting: string[] = [];
   for (const m of config.mapping) {
     const r = mappedValue(m, defs.get(m.property) ?? null, config.timeZone, at);
     if ('warning' in r) { warnings.push(r.warning); continue; }
     const existing = String(current[m.property] ?? '');
-    if (m.mode === 'if_empty' && existing.trim()) continue;
+    if (m.mode !== 'overwrite' && existing.trim()) {
+      // if_empty: the same value is already there (nothing to do), or another one is (never replaced: someone else's attribution).
+      const same = r.multi ? existing.split(';').map((x) => x.trim()).includes(r.value) : existing.trim() === r.value.trim();
+      if (!same) skippedExisting.push(m.property);
+      continue;
+    }
     const value = r.multi && existing.trim() ? mergeMulti(existing, r.value) : r.value;
     if (existing !== value) properties[m.property] = value;
   }
-  return { properties, warnings };
+  return { properties, warnings, skippedExisting };
 }
 
 function mappedValue(m: PropertyMapping, def: PropertyDef | null, timeZone: string, at: Date): { value: string; multi: boolean } | { warning: string } {
@@ -363,11 +371,13 @@ async function processItem(item: QueueItem): Promise<string> {
     const contact = matches[0];
 
     const warnings: string[] = [];
+    const skippedExisting: string[] = [];
     let wrote = false;
     if (!item.statusDone) {
       const defs = await propertyDefs(svc, portal, ['hs_lead_status', ...mapped]);
       const plan = planContactWrite(item.kind, contact.properties, defs, config, new Date(Date.parse(item.at)));
       warnings.push(...plan.warnings);
+      skippedExisting.push(...plan.skippedExisting);
       if (Object.keys(plan.properties).length) {
         try {
           await svc.patchContactProperties(contact.id, plan.properties);
@@ -408,8 +418,8 @@ async function processItem(item: QueueItem): Promise<string> {
     }
 
     const outcome = warnings.includes('timeline_scope_missing') ? 'timeline_scope_missing' : wrote ? 'done' : 'unchanged';
-    await finishActivity(item.id, outcome, { contactId: contact.id, ...(timelineId ? { timelineId } : {}), ...(warnings.length ? { warnings: warnings.join(',').slice(0, 500) } : {}) });
-    await recordActivityOutcome(item.scope, outcome, { ...(timelineMode ? { timelineMode } : {}), ...(warnings.length ? { warnings } : {}) });
+    await finishActivity(item.id, outcome, { contactId: contact.id, ...(timelineId ? { timelineId } : {}), ...(warnings.length ? { warnings: warnings.join(',').slice(0, 500) } : {}), ...(skippedExisting.length ? { skippedExisting: skippedExisting.join(',').slice(0, 500) } : {}) });
+    await recordActivityOutcome(item.scope, outcome, { ...(timelineMode ? { timelineMode } : {}), ...(warnings.length ? { warnings } : {}), ...(skippedExisting.length ? { skippedExisting: skippedExisting.length } : {}) });
     if (warnings.length) console.warn(`[hubspotActivity] event ${item.id.slice(0, 12)}: ${outcome} with ${warnings.join(',')}`);
     return outcome;
   } catch (err) {

@@ -2587,6 +2587,34 @@ export class HubSpotService {
     return [...out.values()];
   }
 
+  /**
+   * Contacts a given app created (hs_object_source_id = the app id), with their addresses only. Read-only; pages through the search API
+   * (100 a page, HubSpot stops a search at 10,000 results: `capped` says so). Used by the activity-mapping backfill's report.
+   */
+  async listContactsCreatedBySource(sourceId: string): Promise<{ contacts: Array<{ id: string; addresses: string[] }>; capped: boolean }> {
+    const contacts: Array<{ id: string; addresses: string[] }> = [];
+    let after: string | undefined;
+    do {
+      const res = await axiosInstance.post(
+        `${HUBSPOT_API_BASE}/crm/v3/objects/contacts/search`,
+        {
+          filterGroups: [{ filters: [{ propertyName: 'hs_object_source_id', operator: 'EQ', value: sourceId }] }],
+          properties: ['email', 'hs_additional_emails'], limit: 100, sorts: [{ propertyName: 'hs_object_id', direction: 'ASCENDING' }],
+          ...(after ? { after } : {}),
+        },
+        { headers: await this.authHeaders() },
+      );
+      const d = res.data as any;
+      for (const r of d?.results ?? []) {
+        const addresses = [r?.properties?.email, ...String(r?.properties?.hs_additional_emails ?? '').split(';')].map((a) => String(a ?? '').trim().toLowerCase()).filter(Boolean);
+        contacts.push({ id: String(r?.id), addresses });
+      }
+      after = d?.paging?.next?.after ? String(d.paging.next.after) : undefined;
+      if (contacts.length >= 10000) return { contacts, capped: Boolean(after) };
+    } while (after);
+    return { contacts, capped: false };
+  }
+
   /** One contact property's definition, or null when the portal has no such property (404). */
   async getContactPropertyDefinition(name: string): Promise<{ name: string; type: string; fieldType?: string; readOnlyValue: boolean; calculated: boolean; archived: boolean; options: Array<{ value: string; label: string; hidden: boolean }> } | null> {
     try {
