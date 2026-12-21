@@ -15,6 +15,10 @@ import { safeTrackingCode } from './signupTrackingCode';
 export type { SignupPath };
 /** `path` is how the person signed up: "mcp" when an MCP client sent them through its connect page, otherwise "web" (the default). */
 export type SignupInput = { accountId: string; zoma: boolean; isNew: boolean; code?: unknown; cookies?: string; path?: SignupPath };
+export type SignupPayment = { accountId: string; paymentId: string; amount: number; currency: string; livemode: boolean; paidAt?: number };
+export type SignupRefund = { accountId: string; paymentId: string; refundId: string; amount: number };
+export type SignupPaymentResult = void | { ok: boolean };
+export type DailyKeyUsage = { accountId: string; keyId: string; day: string; calls: number };
 
 /** What the flow needs from a measurement service. Every method must be safe to call at any time and must not throw into registration. */
 export interface SignupAttributionSink {
@@ -30,9 +34,19 @@ export interface SignupAttributionSink {
   deliver(items: OutboxItem[]): Promise<string[]>;
   /** Shutdown: lets sends still running finish (a few seconds at most). */
   settle(): Promise<void>;
+  /** Resolves true when the key was reported; false when there was nothing to report (not a Zoma account, secrets not set, enough keys already reported). */
+  liveKey?(input: { accountId: string; keyId: string }): Promise<boolean | void>;
   /** A client read the MCP server's tool list. Optional: a service that does not count reads leaves it out. The service may skip a read
    *  it has just counted; the tool list is never changed by it. `headers` are the request's, for a service's own connection test. */
   toolListRead?(input: { headers?: Record<string, unknown> }): Promise<void>;
+  paid?(input: SignupPayment): Promise<SignupPaymentResult>;
+  refunded?(input: SignupRefund): Promise<SignupPaymentResult>;
+  /** Whole UTC-day count for one verified database key, not a delta. */
+  usage?(input: DailyKeyUsage): Promise<void>;
+  /** After a day's usage rows were queued: write and send them now (not on the kit's hourly timer, which dies with the instance on a deploy). */
+  usageDone?(): Promise<void>;
+  /** False when no usage could be recorded (kit off, connection key or secrets missing): the job then does nothing and claims nothing. */
+  usageReady?(): Promise<boolean>;
 }
 
 /** A lease on a pending record, long enough for one send; another server can take it after that. */
@@ -55,7 +69,7 @@ export interface SignupFlowDeps {
   enabled?: () => boolean;
 }
 
-const switchedOn = (): boolean => !['false', '0', 'off'].includes(String(process.env.SIGNUP_ATTRIBUTION_ENABLED ?? '').trim().toLowerCase());
+export const signupAttributionEnabled = (): boolean => !['false', '0', 'off'].includes(String(process.env.SIGNUP_ATTRIBUTION_ENABLED ?? '').trim().toLowerCase());
 
 export function createSignupAttributionFlow(deps: SignupFlowDeps) {
   const { sink } = deps;
@@ -63,7 +77,7 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
   const outbox = (): SignupOutbox => (box ??= new SignupAttributionOutbox());
   const now = deps.now ?? Date.now;
   const warn = deps.warn ?? ((line: string) => console.warn(line));
-  const enabled = deps.enabled ?? switchedOn;
+  const enabled = deps.enabled ?? signupAttributionEnabled;
   const said = new Set<string>();
   // Said once per kind until that kind works again: a failure that repeats must not repeat in the log. The error's code, never an id.
   const sayOnce = (kind: string, line: string, err?: unknown): void => {
@@ -159,6 +173,17 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
     }
   }
 
+  async function recordSignupLiveKey(input: { accountId: string; keyId: string }): Promise<void> {
+    try {
+      if (!enabled() || !sink.liveKey) return;
+      // Only a key that was really reported clears the say-once flag: a skipped one (not Zoma, no secrets) must not re-arm a warning that is said once.
+      if ((await track(sink.liveKey(input))) === true) worked('liveKey');
+    } catch (error) {
+      const name = error instanceof Error && /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(error.name) ? error.name : 'Error';
+      sayOnce('liveKey', 'a key issuance could not be reported (key issuance itself is unaffected)', { name });
+    }
+  }
+
   let recovering = false;
   /** One pass over the outbox: gives up on records too old for the service, takes a lease on the rest and delivers them. */
   async function recoverSignupAttribution(): Promise<{ delivered: number; expired: number }> {
@@ -214,5 +239,5 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
     } catch { /* shutdown goes on */ }
   }
 
-  return { recordSignupAttribution, recordToolListRead, recoverSignupAttribution, settleSignupAttribution };
+  return { recordSignupAttribution, recordSignupLiveKey, recordToolListRead, recoverSignupAttribution, settleSignupAttribution };
 }

@@ -63,6 +63,7 @@ import lumaAuthRoutes from "./routes/lumaAuth";
 import smartleadAuthRoutes from "./routes/smartleadAuth";
 import stackadaptAuthRoutes from "./routes/stackadaptAuth";
 import smartleadPushRoutes from "./routes/smartleadPush";
+import outreachPauseRoutes from "./routes/outreachPause";
 import smartleadWebhookRoutes, { smartleadWebhookPreParse } from "./routes/smartleadWebhook";
 import lemlistAuthRoutes from "./routes/lemlistAuth";
 import lemlistRoutes from "./routes/lemlist";
@@ -547,6 +548,7 @@ app.use("/api/crm", crmWebhookRoutes);  // per-list webhook URLs — must be aft
 // mounted BEFORE crmRoutes which applies authenticateToken to everything.
 import apolloWebhookRoutes from "./routes/apolloWebhook";
 app.use("/api/crm/webhooks/apollo", apolloWebhookRoutes);
+app.use("/api/outreach-pause", outreachPauseRoutes); // ENG-3401: account-level outreach pause (agents may pause; only an owner or admin resumes)
 app.use("/api/crm/smartlead-push", smartleadPushRoutes);  // before the main crm routes
 app.use("/api/crm/sequences", sequenceRoutes);
 app.use("/api/crm/companies", crmCompaniesRoutes);

@@ -8,7 +8,7 @@ import bcrypt from "bcryptjs";
 import { fetchPublicHtml, SsrfBlockedError } from "../utils/ssrfGuard";
 import { authenticateToken } from "../middleware/auth";
 import { isAdmin } from "../middleware/admin";
-import { userDb, taskDb, subscriberDb, crmDb, orgDb } from "../services/db";
+import { userDb, taskDb, subscriberDb, crmDb, orgDb, type User } from "../services/db";
 import { forgetSubscriberLookup } from "../services/subscriberLookup";
 import { mintDelegateToken, mintEvaluationDelegateToken } from "../services/delegateAccessToken";
 import { linkedInOutreachService } from "../services/linkedInOutreachService";
@@ -53,6 +53,7 @@ import { validateAnalyticsConfig } from "../services/analyticsConfigValidator";
 import { sweepUndeliverableDomains } from "../services/emailDeliverabilityService";
 import { isSessionList } from "../utils/sessionList";
 import { TABLE_PREFIX } from "../config/constants";
+import { plainAddressDomain } from "../services/senderAddressPolicy";
 
 const router = express.Router();
 
@@ -1407,14 +1408,49 @@ router.put("/users/:userId/email-sender", async (req, res) => {
       return res.status(404).json({ message: "User not found" });
     }
 
+    // ENG-3401: staff assigning a domain makes this account the one it is registered to. Taking it from another account or organization needs transfer: true.
+    let sender: { emailDomain?: string; resendDomainId?: string } = {};
+    let giveUpReplaced: (() => Promise<void>) | null = null;
+    if (emailDomain !== undefined) {
+      const domain = typeof emailDomain === 'string' ? emailDomain.trim().toLowerCase() : emailDomain === null ? '' : null;
+      if (domain === null || (domain && !plainAddressDomain(`x@${domain}`))) return res.status(400).json({ message: "Invalid domain format" });
+      const { assignEmailDomain, letGoOfReplacedDomain } = await import("../services/emailDomainRegistration");
+      sender = { emailDomain: domain };
+      // The stored Resend id belongs to the domain it was stored with. Looked up first: when Resend cannot be read, nothing is changed.
+      if (domain !== (user.emailDomain ?? '').trim().toLowerCase()) {
+        if (domain) {
+          const { resendService } = await import("../services/resendService");
+          const { readEmailProvider, EmailDomainRefusedError } = await import("../services/emailDomainRegistration");
+          let listed;
+          try {
+            listed = await readEmailProvider('the domain list', () => resendService.listDomains());
+          } catch (e) {
+            if (e instanceof EmailDomainRefusedError) return res.status(e.status).json({ code: e.code, message: e.message }); // the same answer as the customer routes
+            throw e;
+          }
+          sender.resendDomainId = listed.find((d) => d.name.toLowerCase() === domain)?.id ?? '';
+        } else {
+          sender.resendDomainId = '';
+        }
+      }
+      if (domain) {
+        const takenFrom = await assignEmailDomain(domain, user as User, req.body.transfer === true);
+        if (takenFrom.length > 0) console.warn('[admin] sending domain moved to another account', { domain, from: takenFrom, to: userId, by: (req as any).user?.userId });
+      }
+      giveUpReplaced = () => letGoOfReplacedDomain(user as User, domain);
+    }
+
     // Update the user's email sender configuration
     const updatedUser = await userDb.updateUser(userId, {
-      emailDomain,
+      ...sender,
       defaultSenderUsername,
       fromName
     });
+    // ENG-3401: the domain it replaces is given up only once the account no longer names it.
+    if (giveUpReplaced) await giveUpReplaced();
     res.json(sanitizeUserForResponse(updatedUser));
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.name === 'EmailDomainRefusedError') return res.status(error.status).json({ code: error.code, message: error.message });
     console.error("Error updating user email sender:", error);
     res.status(500).json({ message: "Error updating email sender" });
   }
@@ -3815,6 +3851,13 @@ router.delete("/users/:userId", async (req, res) => {
     const deleteResult = await userDb.deleteUserById(userId);
 
     if (deleteResult.success) {
+      // ENG-3401: the account's own "replied to outreach" stop rows go with it (an organisation's stay with the organisation). Best effort: logged when it fails.
+      try {
+        const { deleteScopeStops } = await import("../services/outreachStopStore");
+        await deleteScopeStops(`user:${userId}`);
+      } catch (err) {
+        console.error(`[admin] could not delete the outreach stop rows of deleted user ${userId}:`, (err as Error)?.name);
+      }
       res.status(200).json({ message: `User ${userId} deleted successfully.` });
     } else {
       res

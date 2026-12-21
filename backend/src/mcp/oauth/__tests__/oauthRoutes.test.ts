@@ -62,6 +62,8 @@ jest.mock('../../../middleware/auth', () => ({
 // Mock aws-sdk to prevent real AWS calls
 jest.mock('aws-sdk', () => ({
   __esModule: true,
+  // services/db constructs an S3 client at load; oauthRoutes reaches it through zomaBilling.
+  S3: jest.fn(() => ({})),
   default: {
     config: { update: jest.fn() },
     DynamoDB: {
@@ -755,7 +757,7 @@ describe('Hermes callback security boundaries (ENG-1869)', () => {
   it('preserves OAuth 2.1 exchange without a redundant redirect_uri', async () => {
     await request(app).post('/oauth/token').type('form').send({ grant_type: 'authorization_code',
       code: 'one-time-code', client_id: 'hermes', code_verifier: 'verifier' }).expect(200);
-    expect(mockConsumeAuthorizationCode).toHaveBeenCalledWith('one-time-code', 'hermes', undefined, 'verifier');
+    expect(mockConsumeAuthorizationCode).toHaveBeenCalledWith('one-time-code', 'hermes', undefined, 'verifier', false);
     expect(mockCreateTokenPair).toHaveBeenCalledWith(expect.objectContaining({ clientId: 'hermes' }));
   });
   it.each([

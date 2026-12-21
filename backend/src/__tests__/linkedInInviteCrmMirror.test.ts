@@ -188,6 +188,17 @@ describe('mirrorLinkedInInviteToCrm', () => {
     }), expect.objectContaining({ expectedUpdatedAt: expect.any(String) }));
   });
 
+  it('ENG-3261: from a sequence\'s own step (advanceStatus false) the status stays as it is; the invite is still stamped and logged', async () => {
+    findLeadByLinkedinInList.mockResolvedValue({
+      leadId: 'lead_existing', listId: LIST, status: 'new', updatedAt: '2026-07-31T10:00:00.000Z',
+    });
+    await mirrorLinkedInInviteToCrm({ listId: LIST, linkedinUrl: 'https://www.linkedin.com/in/david-yao', advanceStatus: false });
+    const call = updateLead.mock.calls[0];
+    expect(call[2]).not.toHaveProperty('status');
+    expect(call[2]).toHaveProperty('linkedInInviteSentAt');
+    expect(addLeadEngagement).toHaveBeenCalled();
+  });
+
   it('never regresses a lead already further along the funnel', async () => {
     findLeadByLinkedinInList.mockResolvedValue({ leadId: 'lead_hot', listId: LIST, status: 'meeting_booked' });
     await mirrorLinkedInInviteToCrm({
@@ -573,6 +584,75 @@ describe('mirrorLinkedInInviteToCrm', () => {
       });
       expect(res?.engagementLogged).toBe(false);
       expect(addLeadEngagement).not.toHaveBeenCalled();
+    });
+  });
+
+  // ENG-3261: a sequence's request carries its claim's key, whoever records it (the server that sent it, with Unipile's id, or one that found its
+  // claim after the answer was lost, without it). One key is one request.
+  describe('requestKey identity (ENG-3261)', () => {
+    const PROFILE = 'https://www.linkedin.com/in/ada-lovelace';
+    const leadWith = (eventData: Record<string, unknown>) => ({
+      leadId: 'lead_1', listId: LIST, status: 'new', linkedin: PROFILE, linkedInInviteSentAt: '2026-12-20T10:00:00.000Z',
+      updatedAt: '2026-12-20T10:00:00.000Z',
+      engagements: [{ eventType: 'linkedin.invite.sent', createdAt: '2026-12-20T10:00:00.000Z', eventData: { accountId: 'acct_1', linkedin: PROFILE, ...eventData } }],
+    });
+    const record = (over: Record<string, unknown> = {}) => mirrorLinkedInInviteToCrm({
+      listId: LIST, leadId: 'lead_1', linkedinUrl: PROFILE, accountId: 'acct_1', sentAt: '2026-12-20T10:11:00.000Z', advanceStatus: false, requestKey: 'claim-1', ...over,
+    });
+
+    it('reads the contact consistently and keeps the key on the record', async () => {
+      getLeadById.mockResolvedValue({ leadId: 'lead_1', listId: LIST, linkedin: PROFILE, updatedAt: 'u0' });
+      updateLead.mockResolvedValue({ updatedAt: 'u1' });
+      expect(await record({ invitationId: 'inv_1' })).toMatchObject({ engagementLogged: true });
+      expect(getLeadById).toHaveBeenCalledWith(LIST, 'lead_1', { consistentRead: true });
+      expect(addLeadEngagement).toHaveBeenCalledWith(LIST, 'lead_1', expect.objectContaining({
+        eventData: expect.objectContaining({ invitationId: 'inv_1', requestKey: 'claim-1' }),
+      }), { expectedUpdatedAt: 'u1' });
+    });
+
+    it.each([
+      ['recorded without the id first, then with it', { invitationId: '', requestKey: 'claim-1' }, 'inv_1'],
+      ['recorded with the id first, then without it', { invitationId: 'inv_1', requestKey: 'claim-1' }, ''],
+    ])('the same request %s: nothing is written, neither a second record nor its sent date', async (_n, recorded, invitationId) => {
+      getLeadById.mockResolvedValue(leadWith(recorded));
+      expect(await record({ invitationId })).toMatchObject({ engagementLogged: false });
+      expect(updateLead).not.toHaveBeenCalled();
+      expect(addLeadEngagement).not.toHaveBeenCalled();
+    });
+
+    it('a lost race to the same request: the loser re-reads, finds it and does not append', async () => {
+      getLeadById
+        .mockResolvedValueOnce({ leadId: 'lead_1', listId: LIST, linkedin: PROFILE, updatedAt: 'u0' })
+        .mockResolvedValueOnce(leadWith({ invitationId: '', requestKey: 'claim-1' }));
+      updateLead.mockResolvedValue({ updatedAt: 'u1' });
+      addLeadEngagement.mockRejectedValueOnce(Object.assign(new Error('changed'), { preconditionFailed: true }));
+      expect(await record({ invitationId: 'inv_1' })).toMatchObject({ engagementLogged: false });
+      expect(addLeadEngagement).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['', 'inv_2'])('a new request (another key) after one withdrawn is recorded, with or without its id (%p)', async (invitationId) => {
+      getLeadById.mockResolvedValue(leadWith({ invitationId: 'inv_1', requestKey: 'claim-0' }));
+      updateLead.mockResolvedValue({ updatedAt: 'u1' });
+      expect(await record({ invitationId })).toMatchObject({ engagementLogged: true });
+      expect(addLeadEngagement).toHaveBeenCalledWith(LIST, 'lead_1', expect.objectContaining({
+        eventData: expect.objectContaining({ invitationId, requestKey: 'claim-1' }),
+      }), expect.anything());
+    });
+
+    it('a record with no key (another path) counts as before: an id-less request is taken for it, one with a new id is not', async () => {
+      getLeadById.mockResolvedValue(leadWith({ invitationId: 'inv_1' }));
+      updateLead.mockResolvedValue({ updatedAt: 'u1' });
+      expect(await record({ invitationId: '' })).toMatchObject({ engagementLogged: false });
+      expect(addLeadEngagement).not.toHaveBeenCalled();
+      expect(await record({ invitationId: 'inv_2' })).toMatchObject({ engagementLogged: true });
+    });
+
+    it('without a key every caller is unchanged: a plain read, and no key on the record', async () => {
+      getLeadById.mockResolvedValue({ leadId: 'lead_1', listId: LIST, linkedin: PROFILE, updatedAt: 'u0' });
+      updateLead.mockResolvedValue({ updatedAt: 'u1' });
+      await record({ requestKey: undefined, invitationId: 'inv_1' });
+      expect(getLeadById).toHaveBeenCalledWith(LIST, 'lead_1');
+      expect(addLeadEngagement.mock.calls[0][2].eventData).not.toHaveProperty('requestKey');
     });
   });
 

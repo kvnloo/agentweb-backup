@@ -146,9 +146,10 @@ export function isZomaPublishWrite(platform: 'meta' | 'google_ads' | 'x_ads' | '
   if (platform === 'google_ads') return args?.status === 'ENABLED';
   // ENG-3142: creates are always PAUSED. The X write validator coerces `action` with String(), so the paywall
   // must classify the same coerced value: a non-string action (e.g. ["ACTIVATE"]) must not skip it.
-  if (platform === 'x_ads') return String(args?.action ?? '') === 'ACTIVATE';
+  // ENG-3463: safeText, not String(), so an action like {"toString":1} is "not a publish write" instead of a TypeError.
+  if (platform === 'x_ads') return safeText(args?.action ?? '') === 'ACTIVATE';
   if (platform === 'linkedin_ads') return safeText(args?.action) === 'ACTIVATE'; // creates are always DRAFT; coerced like the validator, but never throws
-  return String(args?.action ?? '').toUpperCase() === 'UPDATE' && args?.params?.status === 'ACTIVE';
+  return safeText(args?.action ?? '').toUpperCase() === 'UPDATE' && args?.params?.status === 'ACTIVE';
 }
 
 export type ZomaPlanStatus = 'none' | Stripe.Subscription.Status;
@@ -760,6 +761,76 @@ export async function reportZomaBillableCall(
 // ---------------------------------------------------------------------------------------------
 // Webhook
 // ---------------------------------------------------------------------------------------------
+
+type StripeAttributionDeps = Pick<import('../services/signupAttribution').SignupAttributionSink, 'paid' | 'refunded'> & {
+  /** False when nothing would be recorded (no connection key): the Stripe lookups are then skipped too. */
+  ready?: () => Promise<boolean>;
+  retrievePayment: (id: string) => Promise<Pick<Stripe.PaymentIntent, 'id' | 'customer'>>;
+  retrieveCustomer: (id: string) => Promise<Pick<Stripe.Customer, 'id' | 'metadata' | 'deleted'> | Stripe.DeletedCustomer>;
+};
+
+/** The events the measurement looks at. `payment_intent.succeeded` is observed only: it already had its own handling (the CRM mirror of a one-time payment) and keeps it unchanged. */
+export const ZOMA_MEASUREMENT_EVENT_TYPES: ReadonlySet<string> = new Set(['payment_intent.succeeded', 'refund.created', 'refund.updated', 'charge.refund.updated']);
+
+/** The refund events are new to this backend: nothing else handles them, so they are acknowledged after attribution and do not reach the CRM mirror (which can only log "no email" for them: a refund carries no customer) or the signal emitter. */
+export const ZOMA_REFUND_ONLY_EVENT_TYPES: ReadonlySet<string> = new Set(['refund.created', 'refund.updated', 'charge.refund.updated']);
+
+const stripeObjectId = (ref: unknown, prefix: string | readonly string[]): string | undefined => {
+  const id = typeof ref === 'object' && ref !== null && 'id' in ref ? ref.id : ref;
+  const prefixes = typeof prefix === 'string' ? [prefix] : prefix;
+  return typeof id === 'string' && prefixes.some((p) => id.startsWith(p) && id.length > p.length) && SAFE_ID.test(id) ? id : undefined;
+};
+const positiveCents = (amount: unknown): amount is number => typeof amount === 'number' && Number.isSafeInteger(amount) && amount > 0;
+
+/** Call only with a verified Stripe event. Stripe object IDs, not delivery IDs, identify sink records. */
+export async function recordZomaStripeAttribution(
+  event: { type: string; livemode?: unknown; created?: unknown; data: { object: any } },
+  deps: StripeAttributionDeps,
+): Promise<void> {
+  if (['false', '0', 'off'].includes(String(process.env.SIGNUP_ATTRIBUTION_ENABLED ?? '').trim().toLowerCase())) return;
+  if (!ZOMA_MEASUREMENT_EVENT_TYPES.has(event.type)) return;
+  if (deps.ready && !(await deps.ready())) return; // no connection key: nothing would be recorded, so no Stripe lookups either
+  const obj = event.data.object;
+  const checkDelivery = (result: import('../services/signupAttribution').SignupPaymentResult) => {
+    if (result && result.ok === false) {
+      const error = new Error('Attribution sink refused payment event');
+      error.name = 'SignupPaymentAttributionRefused';
+      throw error;
+    }
+  };
+  const accountFor = async (payment: Pick<Stripe.PaymentIntent, 'customer'>) => {
+    const customerId = stripeObjectId(payment.customer, 'cus_');
+    if (!customerId) return;
+    const customer = await deps.retrieveCustomer(customerId);
+    if (!customer.deleted && customer.id === customerId && customer.metadata?.product === ZOMA_PLAN_PRODUCT_TAG) return customer.metadata.zomaBillingUserId || undefined;
+  };
+  if (event.type === 'payment_intent.succeeded' && deps.paid) {
+    const paymentId = stripeObjectId(obj?.id, 'pi_');
+    const currency = typeof obj?.currency === 'string' ? obj.currency.toLowerCase() : '';
+    if (!paymentId || obj.object !== 'payment_intent' || obj.status !== 'succeeded' || !positiveCents(obj.amount_received) || !/^[a-z]{3}$/.test(currency)) return;
+    const accountId = await accountFor(obj);
+    // The envelope's `created` is when Stripe reported the payment succeeded (the PaymentIntent's own `created` is when it was opened: a renewal recovered by dunning days later would be dated days early), and it is the same on every redelivery.
+    const paidAt = typeof event.created === 'number' && Number.isSafeInteger(event.created) && event.created > 0 ? event.created * 1000 : undefined;
+    if (accountId) checkDelivery(await deps.paid({ accountId, paymentId, amount: obj.amount_received, currency, livemode: event.livemode === true, ...(paidAt ? { paidAt } : {}) }));
+  } else if (['refund.created', 'refund.updated', 'charge.refund.updated'].includes(event.type) && deps.refunded) {
+    // The kit's refunded() carries no live/test flag, so only a live-mode refund is reported (a test refund would otherwise count as real money).
+    if (event.livemode !== true) return;
+    const refundId = stripeObjectId(obj?.id, ['re_', 'pyr_']); // pyr_: the refund of a non-card (py_) payment
+    const paymentId = stripeObjectId(obj?.payment_intent, 'pi_');
+    if (!refundId || !paymentId || obj.object !== 'refund' || obj.status !== 'succeeded' || !positiveCents(obj.amount)) return;
+    const payment = await deps.retrievePayment(paymentId);
+    if (payment.id !== paymentId) return;
+    const accountId = await accountFor(payment);
+    if (accountId) checkDelivery(await deps.refunded({ accountId, paymentId, refundId, amount: obj.amount }));
+  }
+}
+
+/** Short and without retries: these lookups run for measurement only, so a slow Stripe must cost seconds, never minutes. */
+const ATTRIBUTION_LOOKUP = { timeout: 5000, maxNetworkRetries: 0 } as const;
+export const zomaStripeAttributionLookups = {
+  retrievePayment: (id: string) => stripe().paymentIntents.retrieve(id, {}, ATTRIBUTION_LOOKUP),
+  retrieveCustomer: (id: string) => stripe().customers.retrieve(id, {}, ATTRIBUTION_LOOKUP),
+};
 
 function subscriptionMetadataOfInvoice(invoice: any): Record<string, string> | undefined {
   return invoice?.parent?.subscription_details?.metadata ?? invoice?.subscription_details?.metadata ?? undefined;

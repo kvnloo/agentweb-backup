@@ -37,8 +37,15 @@ describe('ENG-2288 Meta Toolkit HTTP routes', () => {
   it('GET /tools returns 401 without a valid bearer and does not expose the manifest', async () => {
     mockAuthenticate.mockRejectedValue(new MockAuthError('Missing access token.', 401));
     const res = await request(app).get('/api/meta-toolkit/tools').expect(401);
-    expect(res.body).toEqual({ error: 'Missing access token.' });
+    expect(res.body.error).toBe('Missing access token.');
+    expect(res.body.next_step).toContain('Zoma is not connected');
     expect(mockManifest).not.toHaveBeenCalled();
+  });
+
+  it('a presented but rejected token gets no connect steps', async () => {
+    mockAuthenticate.mockRejectedValue(new MockAuthError('Invalid or revoked Zoma token.', 401));
+    const res = await request(app).get('/api/meta-toolkit/tools').set('Authorization', 'Bearer zoma_x').expect(401);
+    expect(res.body).toEqual({ error: 'Invalid or revoked Zoma token.' });
   });
 
   it('GET /tools returns the manifest for an authenticated caller', async () => {

@@ -331,7 +331,8 @@ describe('flag "true": both tools', () => {
     const tools: any[] = toolkitManifest(false);
     expect(tools.map((t) => t.name)).toEqual(expect.arrayContaining(['linkedin_ads_read', 'linkedin_ads_write']));
     expect(tools.find((t) => t.name === 'linkedin_ads_write').annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
-    expect(databricksToolView(tools).map((t) => t.name)).not.toContain('linkedin_ads_write');
+    // Databricks stage 1 lists the write tool; the gate refuses its spend-raising calls (zomaDatabricksReadOnly.ts).
+    expect(databricksToolView(tools).map((t) => t.name)).toContain('linkedin_ads_write');
   });
 
   it('the write tool is routed to the LinkedIn gateway (its own surface check answers, not the Meta path)', async () => {

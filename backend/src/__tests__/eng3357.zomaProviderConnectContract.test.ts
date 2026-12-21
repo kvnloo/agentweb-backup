@@ -312,9 +312,10 @@ describe('Zoma Databricks read-only guard contract', () => {
     expect(isDatabricksAllowedCall('call_meta_marketing_api', undefined)).toBe(false);
   });
 
-  it('tool view hides every tool the guard would refuse', () => {
-    const view = databricksToolView([{ name: 'zoma_status' }, { name: 'meta_ads_write' }, { name: 'some_future_tool' }]);
-    expect(view.map((t) => t.name)).toEqual(['zoma_status']);
-    for (const t of view) expect(isDatabricksAllowedCall(t.name, {})).toBe(true);
+  it('tool view hides every tool the guard would refuse; a stage-1 write tool is listed and gated per call', () => {
+    const view = databricksToolView([{ name: 'zoma_status' }, { name: 'meta_ads_write' }, { name: 'meta_ads_delete' }, { name: 'some_future_tool' }]);
+    expect(view.map((t) => t.name)).toEqual(['zoma_status', 'meta_ads_write']);
+    expect(isDatabricksAllowedCall('zoma_status', {})).toBe(true);
+    expect(isDatabricksAllowedCall('meta_ads_write', { action: 'UPDATE', params: { status: 'ACTIVE' } })).toBe(false);
   });
 });

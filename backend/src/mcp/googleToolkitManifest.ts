@@ -63,15 +63,20 @@ export function isGoogleToolkitTool(name: string): name is GoogleToolkitToolName
   return (GOOGLE_TOOLKIT_TOOL_NAMES as readonly string[]).includes(name);
 }
 
+/** ENG-3464: own-key lookup, so `constructor`/`__proto__` etc. find nothing instead of a built-in. */
+function ownActions(table: Record<string, readonly string[]>, entity: string): readonly string[] {
+  return Object.prototype.hasOwnProperty.call(table, entity) ? table[entity] : [];
+}
+
 export function isGoogleGuardedWrite(name: string, args: any): boolean {
   return name === 'call_google_ads_api'
-    && (GOOGLE_GUARDED_WRITES[String(args?.entity_type)] ?? []).includes(String(args?.action));
+    && ownActions(GOOGLE_GUARDED_WRITES, String(args?.entity_type)).includes(String(args?.action));
 }
 
 /** Any write (guarded or direct): needs the write key scope, the write gate, and is metered. */
 export function isGoogleToolkitWrite(name: string, args: any): boolean {
   return isGoogleGuardedWrite(name, args) || (name === 'call_google_ads_api'
-    && (GOOGLE_DIRECT_WRITES[String(args?.entity_type)] ?? []).includes(String(args?.action)));
+    && ownActions(GOOGLE_DIRECT_WRITES, String(args?.entity_type)).includes(String(args?.action)));
 }
 
 // Arguments an external caller may send to call_google_ads_api (schema is narrowed to these).
@@ -103,7 +108,7 @@ const GOOGLE_ADS_WRITE_DESCRIPTION =
   'CAMPAIGN/AD_GROUP UPDATE: status is sent alone; a rename, network change or ad-group max CPC change is its own preview showing current vs new (cpc_bid also in micros). ' +
   'CAMPAIGN_CONVERSION_GOAL UPDATE (resource_name from LIST, biddable boolean only): preview shows campaign, category, origin and current/new biddable. ' +
   `${GOOGLE_PREVIEW_CONFIRM} ` +
-  'New campaigns and ad groups are always created PAUSED; enabling (status=ENABLED) is its own separate preview and approval. ' +
+  'New campaigns and ad groups are always created PAUSED; enabling (status=ENABLED) is its own separate preview and approval. Check intended Search ad groups, keywords and ads or Performance Max asset groups separately. ENABLED is not proof of delivery; check impressions. ' +
   'Budgets are in MAJOR units of the account currency (amount: 50 = $50.00/day); the preview echoes the micros. ' +
   'A shared budget (explicitly_shared) caps every campaign attached to it; the preview names how many. ' +
   'KEYWORD ADD (ad_group_resource_name, keywords[{text, matchType BROAD|PHRASE|EXACT}]) / UPDATE (criterion_resource_name, status) / ' +
@@ -207,7 +212,7 @@ export function assertGoogleToolkitCall(name: string, args: any): void {
   if (name === 'call_google_ads_reporting_api') return;
   const entity = String(args?.entity_type ?? '');
   const action = String(args?.action ?? '');
-  if ((GOOGLE_READ_ACTIONS[entity] ?? []).includes(action)) return;
+  if (ownActions(GOOGLE_READ_ACTIONS, entity).includes(action)) return;
   if (isGoogleToolkitWrite(name, args)) return;
   throw new MetaToolkitRefusal(`${entity} ${action} is not part of the Google Ads toolkit surface.`);
 }

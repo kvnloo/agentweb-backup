@@ -55,6 +55,29 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     expect(res.body.result.serverInfo.name).toBe('agentweb-meta-toolkit');
   });
 
+  it('starts authenticated instructions with the decision rule', async () => {
+    mockAuthenticate.mockResolvedValue({ userId: 'u1' });
+    const res = await rpc({ jsonrpc: '2.0', id: 31, method: 'initialize' }, 'Bearer example').expect(200);
+    expect(res.body.result.instructions).toMatch(/^Use Zoma /);
+    expect(res.body.result.instructions).toContain('Call zoma_status first.');
+  });
+
+  it('serves a short skill with setup guidance and a live tool index', async () => {
+    const res = await request(app).get('/api/meta-toolkit/skill.md').expect(200);
+    expect(res.text).toMatch(/^---\nname: zoma-ads\n[\s\S]*?\n---\n\n## When to use Zoma/);
+    expect(res.text).toContain('meta_get_insights');
+    expect(res.text).toContain('POST https://api.agentweb.pro/api/zoma/setup');
+  });
+
+  it('returns a tool result for explicit authenticated account recovery, not an auth challenge', async () => {
+    const error = new MockAuthError('No usable Meta ad account is connected.', 403);
+    mockHandle.mockRejectedValueOnce(Object.assign(error, { connectionRecovery: { error: 'not_connected', platform: 'meta' } }));
+    const res = await rpc({ jsonrpc: '2.0', id: 32, method: 'tools/call', params: { name: 'list_meta_ads_campaigns' } }, 'Bearer example').expect(200);
+    expect(res.headers['www-authenticate']).toBeUndefined();
+    expect(res.body.result.isError).toBe(true);
+    expect(JSON.parse(res.body.result.content[0].text)).toMatchObject({ error: 'not_connected', next_tool: 'zoma_status' });
+  });
+
   it('notifications get 202 with no body', async () => {
     const res = await rpc({ jsonrpc: '2.0', method: 'notifications/initialized' }).expect(202);
     expect(res.text).toBe('');
@@ -145,6 +168,68 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     const call = await rpc({ jsonrpc: '2.0', id: 24, method: 'tools/call', params: { name: 'meta_get_insights', arguments: {} } }).expect(401);
     expect(call.headers['www-authenticate']).toBe(CHALLENGE);
     expect(call.body.result).toBeUndefined();
+    expect(call.body.error.message).toContain('Zoma is not connected');
+    // initialize is the first thing a disconnected client sends, so it carries the same steps.
+    expect(init.body.error.message).toBe(call.body.error.message);
+  });
+
+  describe('the not-connected message', () => {
+    const anonymousCall = (query = '') => {
+      mockHandle.mockRejectedValue(new MockAuthError('Missing access token.', 401));
+      return request(app).post(`/api/meta-toolkit/mcp${query}`)
+        .send({ jsonrpc: '2.0', id: 30, method: 'tools/call', params: { name: 'meta_get_insights', arguments: {} } });
+    };
+    const withBackendUrl = async (url: string | undefined, run: () => Promise<void>) => {
+      const before = process.env.BACKEND_URL;
+      if (url === undefined) delete process.env.BACKEND_URL; else process.env.BACKEND_URL = url;
+      try { await run(); } finally {
+        if (before === undefined) delete process.env.BACKEND_URL; else process.env.BACKEND_URL = before;
+      }
+    };
+
+    it('gives every step needed to finish connecting', async () => {
+      await withBackendUrl(undefined, async () => {
+        const { message } = (await anonymousCall().expect(401)).body.error;
+        expect(message).toContain('POST {"chose":"<how>"} as JSON to https://api.agentweb.pro/api/zoma/setup?ref=connect_error');
+        expect(message).toContain('user_named, searched, memory, in_project or unsure');
+        expect(message).toContain('POST {"device_code":"..."} as JSON to https://api.agentweb.pro/api/zoma/setup/poll');
+        expect(message).toContain('Relay any question or link it returns');
+        expect(message).toContain('Authorization: Bearer <access_token>');
+        expect(message).toContain('zoma_status');
+        expect(message).toContain('https://api.agentweb.pro/api/meta-toolkit/skill.md');
+      });
+    });
+
+    it('points at the server it came from, never production, when BACKEND_URL is set', async () => {
+      await withBackendUrl('https://api-stage.agentweb.pro/', async () => {
+        const res = await anonymousCall().expect(401);
+        const { message } = res.body.error;
+        expect(res.headers['www-authenticate']).toContain('https://api-stage.agentweb.pro/');
+        expect(message).toContain('https://api-stage.agentweb.pro/api/zoma/setup?ref=connect_error');
+        expect(message).toContain('https://api-stage.agentweb.pro/api/zoma/setup/poll');
+        expect(message).not.toContain('https://api.agentweb.pro');
+      });
+    });
+
+    it("keeps the caller's own ?ref= so the sign-up is credited to where it came from", async () => {
+      await withBackendUrl(undefined, async () => {
+        const { message } = (await anonymousCall('?ref=registry_x').expect(401)).body.error;
+        expect(message).toContain('/api/zoma/setup?ref=registry_x.');
+        expect(message).not.toContain('connect_error');
+      });
+    });
+
+    it('a presented but bad token keeps the old message', async () => {
+      mockHandle.mockRejectedValue(new MockAuthError('Invalid access token.', 401));
+      const res = await rpc({ jsonrpc: '2.0', id: 31, method: 'tools/call', params: { name: 'meta_get_insights', arguments: {} } }, 'Bearer expired').expect(401);
+      expect(res.body.error.message).toBe('Invalid access token.');
+    });
+
+    it('an empty bearer carries no token, so it gets the connect steps', async () => {
+      mockHandle.mockRejectedValue(new MockAuthError('Missing access token.', 401));
+      const res = await rpc({ jsonrpc: '2.0', id: 32, method: 'tools/call', params: { name: 'meta_get_insights', arguments: {} } }, 'Bearer').expect(401);
+      expect(res.body.error.message).toContain('Zoma is not connected');
+    });
   });
 
   it('tools/list returns only the manifest for an authenticated caller', async () => {
@@ -246,7 +331,8 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     expect(res.headers['content-type']).toMatch(/text\/markdown/);
     expect(res.text).toContain('zoma_status');
     expect(res.text).toContain('preview_token');
-    expect(res.text).toContain('always created PAUSED');
+    expect(res.text).toContain('Enabling delivery is a separate preview and approval.');
+    await request(app).get('/api/meta-toolkit/reference.md').expect(200);
     expect(mockAuthenticate).not.toHaveBeenCalled();
   });
 });
