@@ -311,7 +311,7 @@ describe('ENG-2747 Databricks tools/list view', () => {
 
   it('lists the same tools as every client (parity), including deletes, catalogs and the legacy tool', () => {
     const names = view.map((t) => t.name);
-    expect(names).toEqual(all.map((t) => t.name).filter((n) => !ZOMA_UNAVAILABLE_TOOLS.has(n)));
+    expect(names).toEqual(all.map((t) => t.name));
     for (const listed of ['meta_ads_write', 'google_ads_write', 'linkedin_ads_write', 'meta_ads_delete', 'google_ads_remove', 'list_meta_ads_campaigns']) {
       expect(names).toContain(listed);
     }
@@ -327,19 +327,11 @@ describe('ENG-2747 Databricks tools/list view', () => {
     expect((all as any[]).some((t) => 'approval_code' in (t.inputSchema?.properties ?? {}))).toBe(false);
   });
 
-  it('does not list reads that fail for every customer today, and keeps pixel health (ENG-3226)', () => {
-    const names = view.map((t) => t.name);
-    const known = all.map((t) => t.name);
-    // The loop below cannot notice a set that lost entries (a bad merge), so pin its size.
-    expect(ZOMA_UNAVAILABLE_TOOLS.size).toBe(33); // 32 + meta_catalog_delete
-    for (const name of ZOMA_UNAVAILABLE_TOOLS) {
-      expect(known).toContain(name); // a renamed tool must not silently come back
-      expect(names).not.toContain(name);
-    }
-    expect(names).toContain('meta_event_source_get_health');
-    for (const t of view) {
-      for (const gone of ZOMA_UNAVAILABLE_TOOLS) expect(JSON.stringify(t)).not.toMatch(new RegExp(`\\b${gone}\\b`));
-    }
+  it('keeps catalog tools when this user has them: the list it gets is already filtered per user (zomaUnavailableTools.ts)', () => {
+    // On env1 an admin (catalogs on) lost the catalog tools on Databricks only; the view must not filter again.
+    const withCatalogs = databricksToolView([{ name: 'meta_catalog_create', inputSchema: { type: 'object', properties: { confirm: {} } } }, { name: 'meta_list_catalogs' }]);
+    expect(withCatalogs.map((t) => t.name)).toEqual(['meta_catalog_create', 'meta_list_catalogs']);
+    expect(ZOMA_UNAVAILABLE_TOOLS.has('meta_catalog_create')).toBe(true);
     expect(zomaMcpInstructions(true, true, true)).not.toMatch(/competitor/i);
   });
 
