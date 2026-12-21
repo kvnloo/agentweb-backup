@@ -2290,6 +2290,40 @@ export const createSmartleadPushRunsTable = async () => {
 
 
 /**
+ * ENG-3386: sign-up attribution records waiting for the measurement service (services/signupAttributionOutbox.ts, which also says why).
+ * Must stay identical to SIGNUP_ATTRIBUTION_OUTBOX_TABLE_SPEC there, which is what the boot-time ensureCriticalTables creates;
+ * signupAttributionOutboxTable.test.ts fails if they differ. TTL (attribute `ttl`) is a separate call CreateTable cannot make.
+ */
+export const createSignupAttributionOutboxTable = async () => {
+  const params: AWS.DynamoDB.CreateTableInput = {
+    TableName: `${TABLE_PREFIX}AW-SignupAttributionOutbox`,
+    AttributeDefinitions: [
+      { AttributeName: 'pk', AttributeType: 'S' },
+      { AttributeName: 'accountId', AttributeType: 'S' },
+    ],
+    KeySchema: [
+      { AttributeName: 'pk', KeyType: 'HASH' },
+      { AttributeName: 'accountId', KeyType: 'RANGE' },
+    ],
+    BillingMode: 'PAY_PER_REQUEST',
+  };
+  try { await dynamodb.createTable(params).promise(); console.log(`Created ${params.TableName} table`); }
+  catch (error: any) { if (error.code !== 'ResourceInUseException') throw error; }
+  try {
+    await dynamodb.waitFor('tableExists', { TableName: params.TableName }).promise();
+    await dynamodb.updateTimeToLive({
+      TableName: params.TableName,
+      TimeToLiveSpecification: { Enabled: true, AttributeName: 'ttl' },
+    }).promise();
+    console.log(`Enabled TTL on ${params.TableName} (attribute: ttl)`);
+  } catch (error: any) {
+    if (!(error.code === 'ValidationException' && /already enabled/i.test(error.message || ''))) {
+      console.warn(`[create-tables] Could not enable TTL on ${params.TableName}: ${error.code || error.message}.`);
+    }
+  }
+};
+
+/**
  * ENG-2496: Zoma device-flow onboarding (mcp/zomaDeviceStore.ts, the only module that touches it). Single-table: PK `pk` (S), no sort key,
  * no GSI. Items are `device#<sha256>`, `usercode#<CODE>` and `token#<sha256>`; device and user-code items carry a `ttl` (epoch seconds).
  * The table was first created by hand, so this definition only matters for a fresh environment; an existing table is left as it is.
@@ -3048,6 +3082,7 @@ const main = async () => {
     await createLlmConnectionsTable();
     await createAttemptUsageTable();
     await createSmartleadPushRunsTable();
+    await createSignupAttributionOutboxTable();
     await createLandingPagesTable();
     await createAccountMemoryTable();
     await createOrgMemoryTable();
@@ -3090,6 +3125,7 @@ const main = async () => {
     await createEvaluationsTable();
     await createAccountCapabilityRequirementsTable();
     await createEvalGoldenCasesTable();
+    await createSentMessagesTable();
     await createCreativesTable();
     console.log('All tables created successfully');
   } catch (error) {
@@ -4060,6 +4096,34 @@ const createEvaluationsTable = async () => {
     console.log(`Created ${params.TableName} table:`, result);
   } catch (error: any) {
     if (error.code === 'ResourceInUseException') {
+      console.log(`${params.TableName} table already exists`);
+    } else {
+      throw error;
+    }
+  }
+};
+
+// ENG-3401 — one record per successful outreach send (services/sentMessageShadow.ts, observation only; scripts/count-reply-stop-exposure.ts
+// reads it). Matches production's AW-SentMessages: HASH orgId (an org id, or USER#/ACCOUNT# when there is none), RANGE sk = SENT#<iso>#<uuid>.
+const createSentMessagesTable = async () => {
+  const params: AWS.DynamoDB.CreateTableInput = {
+    TableName: `${TABLE_PREFIX}AW-SentMessages`,
+    AttributeDefinitions: [
+      { AttributeName: 'orgId', AttributeType: 'S' },
+      { AttributeName: 'sk', AttributeType: 'S' },
+    ],
+    KeySchema: [
+      { AttributeName: 'orgId', KeyType: 'HASH' },
+      { AttributeName: 'sk', KeyType: 'RANGE' },
+    ],
+    BillingMode: 'PAY_PER_REQUEST',
+  };
+
+  try {
+    const result = await dynamodb.createTable(params).promise();
+    console.log(`Created ${params.TableName} table:`, result);
+  } catch (error) {
+    if ((error as AWS.AWSError).code === 'ResourceInUseException') {
       console.log(`${params.TableName} table already exists`);
     } else {
       throw error;

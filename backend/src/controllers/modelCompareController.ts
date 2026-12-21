@@ -12,7 +12,7 @@ import { AuthenticatedRequest } from '../middleware/auth';
 import { MAX_MESSAGE_SIZE_PER_SESSION } from '../config';
 import { getJwtSecret } from '../config/jwt';
 import { chatbotDb } from '../services/chatbotService';
-import { agentModeService } from '../services/agentModeService';
+import { agentModeService, ADMIN_SKILL_TOOL_NAMES } from '../services/agentModeService';
 import { settingsService } from '../services/settingsService';
 import { checkTokenUsage, resolveBillingUserId, TURN_ADMISSION } from '../services/tokenUsageService';
 import { buildUsageBlockCopy } from '../utils/usageBlockCopy';
@@ -120,6 +120,7 @@ function compareDeps(): CompareDeps {
     checkUsage: (userId) => checkTokenUsage(userId, TURN_ADMISSION),
     buildUsageBlock: (month, paygBlock) => buildUsageBlockCopy({ month, paygBlock }),
     normalizeModelId: (model) => agentModeService.normalizeModelId(model),
+    adminToolNames: () => ADMIN_SKILL_TOOL_NAMES ?? [],
     resolveModel: (input) => resolveEffectiveModelForUser(input),
     getModelInfo: (model) => agentModeService.getModelCompareInfo(model),
     isPriced: (model) => getModelPrice(model) !== null,

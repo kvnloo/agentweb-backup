@@ -281,6 +281,21 @@ mcpToolRegistry.register({
 
 // ─── 3. Account status ──────────────────────────────────────────────────────
 
+/**
+ * `/api/subscription/usage` always carries `usageBlock`, the copy for "why am I paused and when does it lift" (the portal decides
+ * when to show it). An outside agent reads the whole object, so on an account that is NOT paused (`allowed: true`) a field that says
+ * "AI usage is paused" reads as a live block. Report it only while the account is actually blocked. Anything else (no `allowed`, a
+ * failed lookup) is passed through unchanged.
+ */
+export function usageWithoutBlockWhenAllowed(usage: unknown): unknown {
+  if (!usage || typeof usage !== 'object') return usage;
+  const fields = usage as Record<string, unknown>;
+  if (fields.allowed !== true || !('usageBlock' in fields)) return usage;
+  const rest = { ...fields };
+  delete rest.usageBlock;
+  return rest;
+}
+
 mcpToolRegistry.register({
   name: 'emma_get_account_status',
   requiresUserAccount: true,
@@ -316,7 +331,7 @@ mcpToolRegistry.register({
       // would otherwise report is_onboarded:false despite being fully
       // onboarded under the rules that applied when they signed up.
       is_onboarded: me?.hasBrandGuidelines ?? null,
-      usage: usage ?? null,
+      usage: usageWithoutBlockWhenAllowed(usage) ?? null,
     });
   },
 });

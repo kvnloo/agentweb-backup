@@ -18,8 +18,12 @@ jest.mock('../services/db', () => ({
     getUserById: jest.fn(),
     deactivateUser: jest.fn(),
     reactivateUser: jest.fn(),
+    deleteUserById: jest.fn(),
   },
 }));
+// ENG-3401: the account's own reply-stop rows go with it.
+const mockDeleteScopeStops = jest.fn();
+jest.mock('../services/outreachStopStore', () => ({ deleteScopeStops: (...a: any[]) => mockDeleteScopeStops(...a) }));
 
 import { userDb } from '../services/db';
 const mockUserDb = userDb as jest.Mocked<typeof userDb>;
@@ -89,5 +93,28 @@ describe('POST /api/admin/users/:userId/reactivate', () => {
     expect(res.status).toBe(200);
     expect(res.body.isActive).toBe(true);
     expect(mockUserDb.reactivateUser).toHaveBeenCalledWith('user-1');
+  });
+});
+
+describe('DELETE /api/admin/users/:userId: the account\'s own reply-stop rows go with it (ENG-3401)', () => {
+  it('deleted: its own scope\'s stop rows are deleted too; a failure there is logged and the deletion still answers 200', async () => {
+    mockUserDb.getUserById.mockResolvedValue({ userId: 'user-1', isAdmin: false } as any);
+    (mockUserDb as any).deleteUserById.mockResolvedValue({ success: true });
+    mockDeleteScopeStops.mockResolvedValue(2);
+    expect((await request(app).delete('/api/admin/users/user-1')).status).toBe(200);
+    expect(mockDeleteScopeStops).toHaveBeenCalledWith('user:user-1');
+    const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+    mockDeleteScopeStops.mockRejectedValue(new Error('down'));
+    expect((await request(app).delete('/api/admin/users/user-1')).status).toBe(200);
+    expect(error).toHaveBeenCalled();
+    error.mockRestore();
+  });
+  it('not deleted: nothing else is touched', async () => {
+    mockUserDb.getUserById.mockResolvedValue({ userId: 'user-1', isAdmin: false } as any);
+    (mockUserDb as any).deleteUserById.mockResolvedValue({ success: false });
+    await request(app).delete('/api/admin/users/user-1');
+    mockUserDb.getUserById.mockResolvedValue({ userId: 'admin-1', isAdmin: true } as any);
+    await request(app).delete('/api/admin/users/admin-1');
+    expect(mockDeleteScopeStops).not.toHaveBeenCalled();
   });
 });

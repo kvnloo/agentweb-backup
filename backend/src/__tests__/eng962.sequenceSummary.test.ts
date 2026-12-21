@@ -52,3 +52,27 @@ describe("summarizeSequence (AC3/AC4: honest is_sending + description)", () => {
     expect(summary.audience).toContain("list-1");
   });
 });
+
+describe('ENG-3401: an active sequence does not read as "everyone is being emailed"', () => {
+  const { summarizeSequence } = require('../services/crmSequenceRead');
+  it('says leads without a passing validation are held, unless the sequence allows unvalidated leads', () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] }); jest.setSystemTime(Date.parse('2026-12-18T00:00:00Z'));
+    try { runIt(); } finally { jest.useRealTimers(); }
+    // before the gate date nothing is held, so nothing is claimed
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] }); jest.setSystemTime(Date.parse('2026-12-16T00:00:00Z'));
+    try { expect(summarizeSequence({ sequenceId: 's', status: 'active', steps: [] }).sending_note).toBeUndefined(); } finally { jest.useRealTimers(); }
+    function runIt() {
+    const held = summarizeSequence({ sequenceId: 's', status: 'active', steps: [] });
+    expect(held.is_sending).toBe(true);
+    expect(held.allow_unvalidated).toBe(false);
+    expect(held.sending_note).toMatch(/held \(nothing is sent to them\)/);
+    expect(held.sending_note).toMatch(/enrolled before that date, or that came in by a form or webhook, are not held/);
+    expect(held.sending_note).toMatch(/17 Dec 2026/);
+    const open = summarizeSequence({ sequenceId: 's', status: 'active', steps: [], allowUnvalidated: true });
+    expect(open.allow_unvalidated).toBe(true);
+    expect(open.sending_note).toBeUndefined();
+    expect(summarizeSequence({ sequenceId: 's', status: 'draft', steps: [] }).sending_note).toBeUndefined();
+    }
+  });
+});
+

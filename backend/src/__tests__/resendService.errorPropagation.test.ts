@@ -119,16 +119,31 @@ describe('ResendService - error propagation (ENG-164 AC-2)', () => {
         create: jest.fn().mockResolvedValue({ data: null, error: domainsError }),
         get: jest.fn().mockResolvedValue({ data: null, error: domainsError }),
         verify: jest.fn().mockResolvedValue({ data: null, error: domainsError }),
-        list: jest.fn().mockResolvedValue({ data: null, error: domainsError }),
+        remove: jest.fn().mockResolvedValue({ data: null, error: domainsError }),
       },
+      get: jest.fn().mockResolvedValue({ data: null, error: domainsError }), // the domain list
     }));
 
     await expect(resendService.verifyDomain('dom-1')).resolves.toBe(false);
-    await expect(resendService.listDomains()).resolves.toEqual([]);
+    await expect(resendService.removeDomain('dom-1')).resolves.toBe(false);
+    // ENG-3401: the list is the exception. "Not in the list" decides who may register a domain, so a list that could not be read is not an empty one.
+    await expect(resendService.listDomains()).rejects.toThrow(/Resend domain list error/);
     await expect(resendService.createDomain('example.com')).resolves.toBeNull();
     await expect(resendService.getDomain('dom-1')).resolves.toBeNull();
     // ...while the send path on the very same instance still rejects.
     await expect(resendService.sendEmail(baseParams)).rejects.toThrow(/Resend API error/);
+  });
+
+  it('ENG-3401: the domain list is read to its end, and a page that fails fails the list', async () => {
+    const resendService = await importFreshService();
+    const page = (id: string, has_more: boolean) => ({ data: { data: [{ id, name: `${id}.com`, status: 'verified' }], has_more }, error: null });
+    const get = jest.fn().mockResolvedValueOnce(page('d1', true)).mockResolvedValueOnce(page('d2', false));
+    ((await import('resend')).Resend as jest.Mock).mockImplementation(() => ({ emails: { send: mockResendSend }, get }));
+    expect((await resendService.listDomains()).map((d: any) => d.name)).toEqual(['d1.com', 'd2.com']);
+    expect(get).toHaveBeenNthCalledWith(1, '/domains?limit=100');
+    expect(get).toHaveBeenNthCalledWith(2, '/domains?limit=100&after=d1');
+    get.mockResolvedValueOnce(page('d1', true)).mockResolvedValueOnce({ data: null, error: { statusCode: 400, message: 'bad' } });
+    await expect(resendService.listDomains()).rejects.toThrow(/Resend domain list error/);
   });
 
   it('still resolves with the Resend payload on success', async () => {

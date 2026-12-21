@@ -50,6 +50,15 @@ export const DETERMINISTIC_TOOLS: readonly string[] = Object.freeze([
   'get_smartlead_push_status',
   'pause_smartlead_push',
   'cancel_smartlead_push',
+  // ENG-2491: StackAdapt reporting reads StackAdapt directly; it never runs the agent.
+  'call_stackadapt_reporting_api',
+  // Lemlist MCP reads never start or resume an Emma agent run.
+  'list_lemlist_campaigns',
+  'get_lemlist_campaign_sequence',
+  'list_lemlist_senders',
+  'get_lemlist_campaign_stats',
+  'get_lemlist_campaign_reply_settings',
+  'preview_lemlist_push',
   'assess_client_health',
   'check_account_tracking_health',
   'read_client_meta_activity',

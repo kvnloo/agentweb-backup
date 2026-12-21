@@ -21,10 +21,32 @@ export const SERVER_OWNED_LEAD_KEYS: readonly string[] = [
   'firstTouch', 'lastTouch', 'utmSource', 'utmMedium', 'clickIds', 'metaFbp', 'clientIp', 'clientUserAgent',
   'linkedInInviteSentAt', 'linkedInInviteAcceptedAt', 'linkedinIdentityVerifiedAt', 'linkedinIdentityVerifiedUrl',
   'suppressConversionRelay', 'skipFieldNamesUpdate', 'customFieldsKeyMerge',
-  'contactStatusUpdatedBy', 'contactStatusUpdatedAt',
+  'contactStatusUpdatedBy', 'contactStatusUpdatedAt', 'outreachStop',
 ];
 
 const MAX_REPORTED_KEYS = 25;
+
+/**
+ * ENG-3401: keys of a NEW lead that only the server decides, dropped from a create body (POST /api/crm/lists/:listId/leads and its bulk import) whatever the
+ * client sends: whose lead it is (`userId`, `tenantId`: the list's owner decides, and outreach checks read ownership from the list), the row's key and the internal
+ * write flags of crmDb.createLead, the system sidecar (call consent), who changed the contact status, and the reply-stop display copy. No portal or tool sends
+ * them (the MCP add refuses them by name). Contact status itself, its reason and note, and every other field are kept as before.
+ */
+export const SERVER_OWNED_CREATE_KEYS: readonly string[] = [
+  'userId', 'tenantId', 'leadId', 'failIfExists', 'suppressSideEffects', 'skipEmailDuplicateCheck', 'deferCreatedNotification',
+  'emailUniqueCreate', 'phoneUniqueCreate', 'phoneUniqueIdSeed', 'system', 'contactStatusUpdatedBy', 'contactStatusUpdatedAt', 'outreachStop',
+];
+
+/** A copy of a create body without SERVER_OWNED_CREATE_KEYS (the same object when it has none, or is not an object). Logs the dropped key names only. Never throws. */
+export function stripServerOwnedCreateKeys<T>(body: T, where = 'lead create'): T {
+  if (!isBodyObject(body)) return body;
+  const dropped = SERVER_OWNED_CREATE_KEYS.filter((key) => Object.prototype.hasOwnProperty.call(body, key));
+  if (dropped.length === 0) return body;
+  const cleaned: Record<string, unknown> = { ...body };
+  for (const key of dropped) delete cleaned[key];
+  try { console.warn(`[crm-lead-create-guard] dropped server-owned keys from a ${where} body: ${dropped.join(', ')}`); } catch { /* never reaches the request */ }
+  return cleaned as T;
+}
 
 export function leadPutGuardMode(env: NodeJS.ProcessEnv = process.env): LeadPutGuardMode {
   const v = String(env.CRM_LEAD_PUT_GUARD ?? '').trim().toLowerCase();

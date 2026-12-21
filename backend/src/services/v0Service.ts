@@ -2008,7 +2008,9 @@ export async function commitFilesToRepoMain(
   commitMessage: string,
   maxAttempts = 4,
   branch = "main",
-  expectedBaseSha?: string
+  expectedBaseSha?: string,
+  /** The caller created `branch` just now: GitHub can still answer 404 for it, so that is retried. */
+  branchJustCreated = false
 ): Promise<{ pushedCommitSha: string; pushTimestampMs: number }> {
   const getMainSha = async (): Promise<string> => {
     const refRes = await axios.get<any>(
@@ -2100,7 +2102,8 @@ export async function commitFilesToRepoMain(
       }
 
       const { retryable, reason } = isRetryableGithubPushError(err);
-      if (!retryable || attempt === maxAttempts) {
+      const notVisibleYet = branchJustCreated && err?.response?.status === 404;
+      if ((!retryable && !notVisibleYet) || attempt === maxAttempts) {
         console.error(`[V0 SERVICE] commit to ${repoFullName} failed after ${attempt} attempt(s) (${reason}): ${err?.message}`);
         throw err;
       }

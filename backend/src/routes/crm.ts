@@ -1,8 +1,14 @@
+import { withStoredEmailValidation, emailTrust } from '../services/emailTrust';
+import { leadAddressVerdicts, recipientTrust } from '../services/contactGuard';
+import { doNotContactRefusal, isReplyToReceivedEmail, testRecipientRefusals, undeliverableRefusal } from '../services/crmSendGuard';
+import { outreachStopView, resumeOutreach, stoppedAmong, isStoppedLead } from '../services/outreachStop';
+/** ENG-3401: the group email preview and prepare when who replied to earlier outreach could not be read. */
+const REPLIED_UNVERIFIED_PREVIEW = 'Could not check who has replied to your earlier outreach, so nothing was prepared. Try again in a minute.';
 import express, { Request, Response } from 'express';
 import { STATUS_NOTE_MAX_CHARS } from '../utils/agentEngagementLimits';
 import { statusAfterReviewedSend, missingReviewDraftError, REVIEW_DRAFT_STATUS } from '../utils/leadSchema';
 import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
-import { crmDb, taskDb, subscriberDb, userDb, orgDb } from '../services/db';
+import { crmDb, taskDb, subscriberDb, userDb, orgDb, type User } from '../services/db';
 import { resolveOrgProfileField } from '../services/orgProfileResolver';
 import {
   canAccessCrmList,
@@ -21,11 +27,14 @@ import { probeIdForAccount } from '../utils/scheduledRunAccountGate';
 import { settingsService } from '../services/settingsService';
 import { resendService } from '../services/resendService';
 import { leadListAlertService } from '../services/leadListAlertService';
-import { substituteVariables, extractVariables, leadHasVariable, injectUnsubscribeUrl, checkEmailFormat, injectColorSchemeMeta } from '../utils/emailVariables';
+import { substituteVariables, extractVariables, leadHasVariable, injectUnsubscribeUrl, checkEmailFormat, injectColorSchemeMeta, appendMailingAddressText } from '../utils/emailVariables';
+import { getMailingAddress, getMailingAddressOrNull, mailingAddressRequiredMessage, MAILING_ADDRESS_UNVERIFIED_MESSAGE, MAILING_ADDRESS_MISSING_NOTE, normalizeMailingAddress, mailingAddressEditAllowance, mailingAddressScopeOf, setMailingAddress } from '../services/mailingAddress';
 import axios from 'axios';
 import { assertPublicHostname, SsrfBlockedError } from '../utils/ssrfGuard';
 import { signUnsubscribeUrl, signOneClickUnsubscribeUrl, listUnsubscribeHeaders } from '../utils/unsubscribeUrl';
+import { outreachFooterForLead } from '../services/directSendUnsubscribe';
 import multer from 'multer';
+import rateLimit from 'express-rate-limit';
 import { parse } from 'csv-parse/sync';
 import AdmZip from 'adm-zip';
 import { emailEventsDb } from '../services/emailEventsDb';
@@ -33,7 +42,8 @@ import { dynamodb } from '../config/aws';
 import { io } from '../server';
 import { isDoNotContact, getDoNotContactReason } from '../utils/leadContactStatus';
 import { isPushedToSmartlead } from '../services/smartleadMarkers';
-import { contactSuppressionAuditEnabled, contactSuppressionAuditEvent, guardLeadPutBody, leadWriteChannel, touchesContactSuppression } from '../utils/leadWriteGuard';
+import { isPushedToLemlist } from '../services/lemlistMarkers';
+import { contactSuppressionAuditEnabled, contactSuppressionAuditEvent, guardLeadPutBody, leadWriteChannel, stripServerOwnedCreateKeys, touchesContactSuppression } from '../utils/leadWriteGuard';
 import { suppressLeadSideEffects } from '../utils/sessionList';
 import { isLinkedInInfraError, LINKEDIN_UNAVAILABLE_MESSAGE } from '../utils/linkedInInfraError';
 import { isValidLeadLifecycle, LEAD_LIFECYCLES, isLeadListType, type LeadListType } from '../utils/leadSchema';
@@ -142,6 +152,8 @@ export async function autoEnrollLeadInSequences(
         leadId,
         leadEmail: identity,
         identityCandidates: enrollmentIdentityCandidates(leadObj),
+        // NOT marked autoEnrolled (ENG-3401): this copy runs for every lead created through the CRM, including the ones an agent adds (MCP manage_leads add, Emma) and the lead
+        // panel's Add lead: those are people nobody has validated, and they are held. Only the inbound webhook (a lead who sent their own address) is exempt.
       }]);
     }
   } catch (err) {
@@ -252,7 +264,7 @@ import { validateLeadEmailInBackground, validateLeadsInBackground } from '../ser
 import { applyLeadImportFollowups } from '../services/leadImportFollowups';
 
 /** ENG-2996: enrich.so validated this lead's email as deliverable. */
-const isValidatedDeliverable = (lead: any): boolean => lead?.customFields?.email_validation?.status === 'deliverable';
+const isValidatedDeliverable = (lead: any): boolean => emailTrust(lead) === 'deliverable'; // the result must be for THIS address (it was bound to the old one when the address changed); a catch-all is not a yes
 
 router.use(enrichSoSubRouter);
 
@@ -266,12 +278,17 @@ import {
   serializeSender,
   validateSender,
   senderSettingName,
-  resolveSenderForSend,
+  resolveSenderForRouteSend,
   normalizeSender,
 } from '../services/crmSenderService';
+import { ownedSendingDomains, sendSenderRefusal } from '../services/senderAddressPolicy';
+import { withoutAddresses } from '../utils/withoutAddresses';
 import { MAILBOX_PROVIDERS, CrmSender, isMailboxSender } from '../services/crmSenderTypes';
-import { sendAsSender, SenderDailyLimitExceededError } from '../services/sendAsSender';
-import { claimEmailDomain, releaseEmailDomainClaim, confirmEmailDomainClaim, EmailDomainAlreadyClaimedError } from '../services/emailDomainClaimService';
+import { sendAsSender, SenderDailyLimitExceededError, SenderSendTimeoutError } from '../services/sendAsSender';
+import { SenderLimitUnverifiedError } from '../services/senderUsageTracker';
+import { confirmEmailDomainClaim } from '../services/emailDomainClaimService';
+import { abandonEmailDomainRegistration, assertRegistrableDomain, carryOutEmailDomainPlan, claimForRegistration, domainStaysOnAccount, EmailDomainRefusedError, holderRowLetsRegister, letGoOfEmailDomain, letGoOfReplacedDomain, planEmailDomainRegistration } from '../services/emailDomainRegistration';
+import { OutreachPausedError, outreachPauseRefusal } from '../services/outreachPause';
 import { getPendingBatch, upsertPendingBatch, deletePendingBatch, PendingBatchConflictError, GroupEmailPendingBatch } from '../services/groupEmailPendingBatchService';
 import { randomUUID } from 'crypto';
 import { effectiveDailyLimit } from '../services/senderUsageTracker';
@@ -2233,7 +2250,8 @@ router.post('/lists/:listId/leads', async (req: Request, res: Response) => {
     const authReq = req as AuthenticatedRequest;
     const userId = authReq.user?.userId;
     const { listId } = req.params;
-    const leadData = req.body;
+    // ENG-3401: whose lead it is, its key and createLead's internal flags are the server's (utils/leadWriteGuard SERVER_OWNED_CREATE_KEYS).
+    const leadData = stripServerOwnedCreateKeys(req.body);
 
     // ENG-2966: a lead cannot be created straight into review without a draft (also MCP add).
     const createDraftError = missingReviewDraftError(leadData?.status, leadData);
@@ -2282,6 +2300,9 @@ router.post('/lists/:listId/leads', async (req: Request, res: Response) => {
     if (!(await canDestructiveCrmList(userId, list))) {
       return res.status(403).json({ message: CRM_EDITOR_REQUIRED_MESSAGE });
     }
+
+    // ENG-3401: a new lead carries no validation result of its own making (it is the validator's alone).
+    if (leadData?.customFields) leadData.customFields = withStoredEmailValidation(leadData.customFields, undefined);
 
     // Stamp an initial per-lead sync status when this list is connected to a
     // CRM (HubSpot or Attio). If auto-sync is on, the subsequent autoSyncLead
@@ -2361,7 +2382,7 @@ router.post('/lists/:listId/leads/bulk-import', async (req: Request, res: Respon
 
     // Normalize Unipile search result shape → CRM lead shape
     const normalizedLeads = leads.map((lead: any) => {
-      const { name, linkedin_url, public_profile_url, profile_url, public_identifier, current_role, headline, ...rest } = lead;
+      const { name, linkedin_url, public_profile_url, profile_url, public_identifier, current_role, headline, ...rest } = stripServerOwnedCreateKeys(lead, 'lead bulk import'); // ENG-3401
       const normalized: any = { ...rest };
 
       // Split Unipile full `name` field into firstName/lastName if not already split
@@ -2828,7 +2849,15 @@ router.get('/lists/:listId/leads/:leadId', async (req: Request, res: Response) =
       return res.status(404).json({ message: 'Lead not found' });
     }
 
-    res.json(sanitizeLeadForResponse(lead, userId));
+    // ENG-3401: why this person gets no automated outreach, in words (from the address's stop; only while the setting stops anybody). B1-S: whether that
+    // could be read, and every stop row of the address with its history, in any mode (each field only when there is something to say).
+    const stop = await outreachStopView([userId, list.userId], lead);
+    res.json({
+      ...sanitizeLeadForResponse(lead, userId),
+      ...(stop.notice ? { outreachStopNotice: stop.notice } : {}),
+      ...(stop.unverified ? { outreachStopUnverified: true } : {}),
+      ...(stop.records.length ? { outreachStopRecords: stop.records } : {}),
+    });
   } catch (error: any) {
     console.error('Error fetching lead:', error);
     res.status(500).json({ message: error.message || 'Failed to fetch lead' });
@@ -3042,6 +3071,12 @@ const updateLeadHandler = async (req: Request, res: Response) => {
     // ENG-2157: server-owned keys (sync ids, attribution, auto-send marker, write flags). Default mode only reports them.
     updates = guardLeadPutBody(req.body, { channel: leadWriteChannel(req), userId }).body;
 
+    // ENG-3401: the email validation result is the validator's alone. The UI sends the whole customFields map back, so the stored result is kept rather than refused.
+    if (updates?.customFields && typeof updates.customFields === 'object' && 'email_validation' in updates.customFields) {
+      const storedForValidation = await crmDb.getLeadById(listId, leadId);
+      updates.customFields = withStoredEmailValidation(updates.customFields, storedForValidation?.customFields);
+    }
+
     // `lifecycle` became a writable attribute on this route when updateLead grew an
     // explicit handler for it; before that the key was silently dropped. It outranks the
     // live computation in askCrmService permanently, so it is validated at the edge as a
@@ -3156,6 +3191,33 @@ const updateLeadHandler = async (req: Request, res: Response) => {
     res.status(500).json({ message: error.message || 'Failed to update lead' });
   }
 };
+/**
+ * @route POST /api/crm/lists/:listId/leads/:leadId/resume-outreach
+ * @desc ENG-3401: a person brings back somebody who replied to our outreach, in every list. Never an agent or an API key: those must not decide that a reply does not count.
+ *       Do-not-contact is separate and stays as it is. A sequence that already ended for them does not start again.
+ * @access Private
+ */
+router.post('/lists/:listId/leads/:leadId/resume-outreach', async (req: Request, res: Response) => {
+  try {
+    const authReq = req as AuthenticatedRequest;
+    const userId = authReq.user?.userId;
+    const { listId, leadId } = req.params;
+    if (!userId) return res.status(401).json({ message: 'Unauthorized' });
+    if (authReq.isSelfCall === true) return res.status(403).json({ code: 'person_only', message: 'Only a person can bring this contact back, on the contact page in the CRM.' });
+    const list = await crmDb.getLeadListById(listId);
+    if (!list) return res.status(404).json({ message: 'Lead list not found' });
+    if (!(await canDestructiveCrmList(userId, list))) return res.status(403).json({ message: CRM_EDITOR_REQUIRED_MESSAGE });
+    const lead = await crmDb.getLeadById(listId, leadId, { consistentRead: true });
+    if (!lead) return res.status(404).json({ message: 'Lead not found' });
+    const { resumed, failed } = await resumeOutreach([userId, list.userId], { ...lead, listId, leadId }, authReq.delegateInfo?.adminUserId ?? userId);
+    if (failed > 0) return res.status(503).json({ code: 'not_resumed', resumed, failed, message: 'This person is still kept out: not every copy of the contact could be updated, or a new reply just arrived. Look at the contact and try again.' });
+    return res.json({ resumed });
+  } catch (error: any) {
+    console.error('Error resuming outreach:', error?.name);
+    return res.status(500).json({ message: 'Could not bring this person back, so they are still kept out. Try again.' });
+  }
+});
+
 router.put('/lists/:listId/leads/:leadId', updateLeadHandler);
 router.patch('/lists/:listId/leads/:leadId', updateLeadHandler);
 
@@ -5327,6 +5389,12 @@ router.post('/lists/:listId/leads/:leadId/send-linkedin-message', async (req: Re
       return res.status(400).json({ message: 'Lead has no LinkedIn URL — add a LinkedIn profile URL first' });
     }
 
+    // ENG-3401: the account-level outreach pause covers LinkedIn messages to leads too (the caller's account and the list owner's).
+    {
+      const paused = await outreachPauseRefusal([userId, (list as any).userId]);
+      if (paused) return res.status(paused.status).json({ message: paused.message, code: paused.code });
+    }
+
     // ENG-2840: a message that names the list's lapsed account took it from the list.
     if (await isSendRefusedOnLapsedList(list as any, { kind: 'message', accountId: requestedAccountId })) {
       return res.status(400).json(LIST_ACCOUNT_UNAVAILABLE);
@@ -5463,6 +5531,12 @@ router.post('/lists/:listId/leads/:leadId/send-linkedin-invite', async (req: Req
     const leadLinkedIn = (lead.linkedin as string | undefined)?.trim();
     if (!leadLinkedIn) {
       return res.status(400).json({ message: 'Lead has no LinkedIn URL — add a LinkedIn profile URL first' });
+    }
+
+    // ENG-3401: the account-level outreach pause covers LinkedIn invitations to leads too (the caller's account and the list owner's).
+    {
+      const paused = await outreachPauseRefusal([userId, (list as any).userId]);
+      if (paused) return res.status(paused.status).json({ message: paused.message, code: paused.code });
     }
 
     // ENG-2840: once the list's assigned account has lapsed, nothing quietly sends in its place.
@@ -5909,6 +5983,76 @@ router.delete('/lists/:listId/leads/:leadId/engagements/:eventId', async (req: R
   }
 });
 
+// The company mailing address (CAN-SPAM; services/mailingAddress.ts has the rules). Changes per user and session kind, as the outreach pause counts them.
+const mailingAddressChangeLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: true, legacyHeaders: false, validate: { keyGeneratorIpFallback: false },
+  keyGenerator: (req: any) => `${String(req.user?.userId ?? 'anonymous')}:${req.isSelfCall === true ? 'agent' : req.delegateInfo?.isDelegated === true ? 'delegate' : 'ui'}`,
+  message: { error: 'Too many changes. Try again in a few minutes.', code: 'rate_limited' },
+});
+
+const mailingAddressCaller = (req: AuthenticatedRequest) => ({
+  userId: req.user!.userId,
+  isSelfCall: req.isSelfCall === true,
+  isDelegated: req.delegateInfo?.isDelegated === true,
+  restrictionProfile: req.restrictionProfile,
+  isOutsideAgentCall: req.isOutsideAgentCall === true,
+});
+
+/**
+ * @route GET /api/crm/mailing-address
+ * @desc The account's company mailing address (org-wide in an org), where it is kept, and whether this caller may change it
+ */
+router.get('/mailing-address', async (req: Request, res: Response) => {
+  const authReq = req as AuthenticatedRequest;
+  if (authReq.restrictionProfile) return res.status(403).json({ error: 'Not available in a shared session.', code: 'restricted' });
+  try {
+    const userId = authReq.user!.userId;
+    const [address, scope] = await Promise.all([getMailingAddress(userId), mailingAddressScopeOf(userId)]);
+    // Whether this caller may change it is a second question: when only that cannot be read, the address is still shown, not editable.
+    let canEdit = false;
+    let readOnlyReason: string | undefined;
+    try {
+      const allowance = await mailingAddressEditAllowance(mailingAddressCaller(authReq));
+      canEdit = allowance.ok;
+      if (!allowance.ok) readOnlyReason = allowance.message; // one line for the portal: why this session sees it read-only (delegate, org member)
+    } catch (error) {
+      console.warn('[mailing-address] could not tell whether the caller may edit:', (error as Error)?.name ?? 'Error');
+      readOnlyReason = 'Could not check whether you can change it just now. Reload to try again.';
+    }
+    res.json({ address, scope: scope.kind, canEdit, ...(readOnlyReason ? { readOnlyReason } : {}) });
+  } catch (error) {
+    console.error('[mailing-address] read failed:', (error as Error)?.name ?? 'Error');
+    res.status(503).json({ error: 'Could not read the company mailing address. Try again.', code: 'mailing_address_unavailable' });
+  }
+});
+
+/**
+ * @route PUT /api/crm/mailing-address
+ * @desc Set ({ address: string }) or clear ({ address: null }) the company mailing address. A person in their own session only: a solo user, or an org
+ *       owner or admin. Never an agent (MCP, API key, Emma), a share-link visitor or a delegate session.
+ */
+router.put('/mailing-address', mailingAddressChangeLimiter, async (req: Request, res: Response) => {
+  const authReq = req as AuthenticatedRequest;
+  if (authReq.restrictionProfile) return res.status(403).json({ error: 'Not available in a shared session.', code: 'restricted' });
+  try {
+    if (!req.body || typeof req.body !== 'object' || !('address' in req.body)) {
+      return res.status(400).json({ error: 'Send { "address": "..." } to set the company mailing address, or { "address": null } to clear it.', code: 'invalid_mailing_address' });
+    }
+    const allowance = await mailingAddressEditAllowance(mailingAddressCaller(authReq));
+    if (!allowance.ok) {
+      console.warn('[mailing-address] change refused', JSON.stringify({ account: authReq.user!.userId, selfCall: authReq.isSelfCall === true, delegated: authReq.delegateInfo?.isDelegated === true }));
+      return res.status(allowance.status).json({ error: allowance.message, code: 'mailing_address_not_allowed' });
+    }
+    const checked = normalizeMailingAddress(req.body.address);
+    if (!checked.ok) return res.status(400).json({ error: checked.error, code: 'invalid_mailing_address' });
+    await setMailingAddress(allowance.scope, checked.value, authReq.user!.userId);
+    res.json({ address: checked.value, scope: allowance.scope.kind, canEdit: true });
+  } catch (error) {
+    console.error('[mailing-address] change failed:', (error as Error)?.name ?? 'Error');
+    res.status(503).json({ error: 'Could not save the company mailing address. Try again.', code: 'mailing_address_unavailable' });
+  }
+});
+
 /**
  * @route GET /api/crm/sender-emails
  * @desc Get CRM sender emails configuration for the authenticated user
@@ -5951,6 +6095,12 @@ router.get('/sender-emails', async (req: Request, res: Response) => {
     // Also attach today's send usage against each sender's effective cap
     // (ENG-265) so the settings UI can show "warming up" / "N/limit today"
     // without a second round trip.
+    // ENG-3401: two entries for one mailbox share one counter, so both show the mailbox's real count.
+    const { sendersForMailbox, mailboxCounterId } = await import('../services/directSendCap');
+    const counterIdOf = (s: CrmSender): string => {
+      const entries = isMailboxSender(s) ? sendersForMailbox(config.senders, s.connectedAccountId ?? s.email) : [];
+      return entries.length > 0 ? mailboxCounterId(entries) : s.id;
+    };
     const senders = await Promise.all(config.senders.map(async (s) => {
       const limit = effectiveDailyLimit(s);
       // A rejected usage read must not blank the whole sender list — none of the rest of this
@@ -5958,7 +6108,7 @@ router.get('/sender-emails', async (req: Request, res: Response) => {
       // defensive-fallback pattern already used for connected_accounts above and
       // resendService.getDomain in GET /email-domains.
       const usage = limit !== null
-        ? await senderUsageTracker.getUsage(userId, s.id).catch((err: any) => {
+        ? await senderUsageTracker.getUsage(userId, counterIdOf(s)).catch((err: any) => {
             console.warn(`[crm] getUsage failed for sender ${s.id}:`, err?.message || err);
             return null;
           })
@@ -6132,82 +6282,61 @@ router.post('/email-domain', async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Invalid domain format' });
     }
 
+    assertRegistrableDomain(normalizedDomain);
+
+    const user = await userDb.getUserById(userId);
+    const account = { userId, orgId: user?.orgId };
+    // ENG-3401: the same "already registered" answer as POST /email-domains, whatever the case it was stored in.
+    const alreadyOwned = getEffectiveDomains(user).find((d: SenderDomainEntry) => d.domain?.trim().toLowerCase() === normalizedDomain);
+    if (alreadyOwned) {
+      return res.status(409).json({ message: 'You have already registered this domain', domain: alreadyOwned });
+    }
+
     // Check if another user already has this domain — fast-fail UX check only (eventually
-    // consistent scan, TOCTOU-prone on its own); claimEmailDomain() below is the actual
+    // consistent scan, TOCTOU-prone on its own); claimForRegistration() below is the actual
     // cross-user correctness guarantee (ENG-265: this legacy singular route previously bypassed
     // that protocol entirely, letting it race the plural route's own protection).
-    const usersWithDomain = await userDb.getUsersByEmailDomain(normalizedDomain);
+    // ENG-3401: when the holder row lets this account register it, the row decides, not other records.
+    const usersWithDomain = await userDb.getUsersByEmailDomainAnyCase(normalizedDomain);
     const otherUserWithDomain = usersWithDomain.find(u => u.userId !== userId);
-    if (otherUserWithDomain) {
+    if (otherUserWithDomain && !(await holderRowLetsRegister(normalizedDomain, account))) {
       return res.status(409).json({ message: 'This domain is already in use by another account' });
     }
 
-    try {
-      await claimEmailDomain(userId, normalizedDomain);
-    } catch (claimError: any) {
-      if (claimError instanceof EmailDomainAlreadyClaimedError) {
-        return res.status(409).json({ message: 'This domain is already in use by another account' });
-      }
-      throw claimError;
-    }
+    // ENG-3401: whether this account may register it is decided before the claim, so a refused request never blocks the rightful one.
+    const plan = await planEmailDomainRegistration(normalizedDomain, account, ownedSendingDomains(user).has(normalizedDomain));
+    plan.claimKept = await claimForRegistration(normalizedDomain, userId, account, plan);
 
     try {
-      // Check if domain already exists in Resend
-      const existingDomains = await resendService.listDomains();
-      const existingDomain = existingDomains.find(d => d.name === normalizedDomain);
-
-      if (existingDomain) {
-        // Domain already exists in Resend — return its current status and records
-        const domainDetails = await resendService.getDomain(existingDomain.id);
-        if (!domainDetails) {
-          await releaseEmailDomainClaim(normalizedDomain, userId);
-          return res.status(500).json({ message: 'Failed to retrieve existing domain details' });
-        }
-
-        // Save the resend domain ID and domain to the user record
-        await userDb.updateUser(userId, {
-          emailDomain: normalizedDomain,
-          resendDomainId: existingDomain.id,
-        });
-        await confirmEmailDomainClaim(normalizedDomain, userId).catch((e) =>
-          console.error(`CRITICAL: failed to confirm email domain claim for "${normalizedDomain}" (user ${userId}) after retries — claim may expire and be taken over:`, e));
-
-        return res.json({
-          message: 'Domain already registered in Resend',
-          domain: domainDetails,
-          alreadyExists: true,
-        });
-      }
-
-      // Create new domain in Resend
-      const result = await resendService.createDomain(normalizedDomain);
-      if (!result) {
-        await releaseEmailDomainClaim(normalizedDomain, userId);
-        return res.status(500).json({ message: 'Failed to create domain in Resend' });
+      const domainDetails = await carryOutEmailDomainPlan(plan, normalizedDomain, account);
+      if (!domainDetails) {
+        await abandonEmailDomainRegistration(plan, normalizedDomain, userId);
+        return res.status(500).json({ message: 'Failed to create domain in Resend' }); // ENG-3401: a write to the provider failed (a failed read answers 503 resend_unavailable)
       }
 
       // Save the resend domain ID and domain to the user record
       await userDb.updateUser(userId, {
         emailDomain: normalizedDomain,
-        resendDomainId: result.id,
+        resendDomainId: domainDetails.id,
       });
+      // ENG-3401: the domain it replaces is given up only once the account no longer names it.
+      if (user) await letGoOfReplacedDomain(user as User, normalizedDomain);
       await confirmEmailDomainClaim(normalizedDomain, userId).catch((e) =>
         console.error(`CRITICAL: failed to confirm email domain claim for "${normalizedDomain}" (user ${userId}) after retries — claim may expire and be taken over:`, e));
 
-      res.json({
-        message: 'Domain created successfully. Add the DNS records below to verify.',
-        domain: result,
-      });
+      res.json(plan.kind === 'take'
+        ? { message: 'Domain already registered in Resend', domain: domainDetails, alreadyExists: true }
+        : { message: 'Domain created successfully. Add the DNS records below to verify.', domain: domainDetails });
     } catch (innerError) {
       // The claim succeeded but a later step didn't — release it so the domain isn't
       // permanently stuck unclaimable by anyone.
-      await releaseEmailDomainClaim(normalizedDomain, userId).catch((e) =>
-        console.error(`Failed to release email domain claim for "${normalizedDomain}" after a failed registration:`, e));
+      await abandonEmailDomainRegistration(plan, normalizedDomain, userId);
       throw innerError;
     }
   } catch (error: any) {
-    console.error('Error creating email domain:', error);
-    res.status(500).json({ message: error.message || 'Failed to create email domain' });
+    if (error instanceof EmailDomainRefusedError) return res.status(error.status).json({ code: error.code, message: error.message });
+    console.error('Error creating email domain:', error instanceof Error ? error.message : error);
+    res.status(500).json({ message: 'Failed to create email domain' }); // ENG-3401: a fixed message, never the error's own text
   }
 });
 
@@ -6236,8 +6365,9 @@ router.delete('/email-domain', async (req: Request, res: Response) => {
     // permanently claimed, unregistrable through either endpoint, by no one. Idempotent (a
     // no-op if this domain predates the claim protocol and was never actually claimed) via the
     // conditional delete already inside releaseEmailDomainClaim.
-    if (user.emailDomain) {
-      await releaseEmailDomainClaim(user.emailDomain, userId);
+    // ENG-3401: gives up the holder record when this account may, unless the domain stays on the account (also in emailDomains[]).
+    if (user.emailDomain && !domainStaysOnAccount(user as User, user.emailDomain, { scalar: true })) {
+      await letGoOfEmailDomain(user.emailDomain, user as User, { byPerson: true });
     }
 
     // Clear domain fields from user record (don't delete from Resend — may be shared or reused)
@@ -6248,8 +6378,8 @@ router.delete('/email-domain', async (req: Request, res: Response) => {
 
     res.json({ message: 'Email domain reset. You can now register a different domain.' });
   } catch (error: any) {
-    console.error('Error resetting email domain:', error);
-    res.status(500).json({ message: error.message || 'Failed to reset email domain' });
+    console.error('Error resetting email domain:', error instanceof Error ? error.message : error);
+    res.status(500).json({ message: 'Failed to reset email domain' });
   }
 });
 
@@ -6431,6 +6561,8 @@ router.post('/email-domains', async (req: Request, res: Response) => {
       return res.status(400).json({ message: 'Invalid domain format' });
     }
 
+    assertRegistrableDomain(normalizedDomain);
+
     const user = await userDb.getUserById(userId);
     // Real, stored array — this (not the effective one below) is what the CAS write further
     // down is based on and conditioned against; the synthesized legacy entry was never actually
@@ -6441,7 +6573,7 @@ router.post('/email-domains', async (req: Request, res: Response) => {
     // counts toward the cap and can't be "re-registered" as a spurious duplicate.
     const effectiveDomains: SenderDomainEntry[] = getEffectiveDomains(user);
 
-    const alreadyOwned = effectiveDomains.find((d: SenderDomainEntry) => d.domain === normalizedDomain);
+    const alreadyOwned = effectiveDomains.find((d: SenderDomainEntry) => d.domain?.trim().toLowerCase() === normalizedDomain);
     if (alreadyOwned) {
       return res.status(409).json({ message: 'You have already registered this domain', domain: alreadyOwned });
     }
@@ -6458,40 +6590,27 @@ router.post('/email-domains', async (req: Request, res: Response) => {
 
     // Check if another user already has this domain (legacy scalar or emailDomains[]).
     // This is a fast-fail UX check only (eventually-consistent scan, TOCTOU-prone on its
-    // own) — claimEmailDomain() below is the actual cross-user correctness guarantee.
-    const usersWithDomain = await userDb.getUsersByEmailDomain(normalizedDomain);
+    // own) — claimForRegistration() below is the actual cross-user correctness guarantee.
+    // ENG-3401: when the holder row lets this account register it, the row decides, not other records.
+    const account = { userId, orgId: user?.orgId };
+    const usersWithDomain = await userDb.getUsersByEmailDomainAnyCase(normalizedDomain);
     const otherUserWithDomain = usersWithDomain.find(u => u.userId !== userId);
-    if (otherUserWithDomain) {
+    if (otherUserWithDomain && !(await holderRowLetsRegister(normalizedDomain, account))) {
       return res.status(409).json({ message: 'This domain is already in use by another account' });
     }
 
+    // ENG-3401: whether this account may register it is decided before the claim, so a refused request never blocks the rightful one.
+    const plan = await planEmailDomainRegistration(normalizedDomain, account, ownedSendingDomains(user).has(normalizedDomain));
+
     // ENG-265: atomic global claim — makes cross-user "first writer wins" actually hold even
     // when two different users' requests race past the scan check above at the same time.
-    try {
-      await claimEmailDomain(userId, normalizedDomain);
-    } catch (claimError: any) {
-      if (claimError instanceof EmailDomainAlreadyClaimedError) {
-        return res.status(409).json({ message: 'This domain is already in use by another account' });
-      }
-      throw claimError;
-    }
+    plan.claimKept = await claimForRegistration(normalizedDomain, userId, account, plan);
 
     try {
-      // Check if domain already exists in Resend
-      const resendDomains = await resendService.listDomains();
-      const existingResendDomain = resendDomains.find(d => d.name === normalizedDomain);
-
-      let domainResult: { id: string; name: string; status: string; records: any[] } | null;
-      let alreadyExists = false;
-      if (existingResendDomain) {
-        domainResult = await resendService.getDomain(existingResendDomain.id);
-        alreadyExists = true;
-      } else {
-        domainResult = await resendService.createDomain(normalizedDomain);
-      }
-
+      const alreadyExists = plan.kind === 'take';
+      const domainResult = await carryOutEmailDomainPlan(plan, normalizedDomain, account);
       if (!domainResult) {
-        await releaseEmailDomainClaim(normalizedDomain, userId);
+        await abandonEmailDomainRegistration(plan, normalizedDomain, userId);
         return res.status(500).json({ message: 'Failed to register domain in Resend' });
       }
 
@@ -6532,6 +6651,7 @@ router.post('/email-domains', async (req: Request, res: Response) => {
           if (freshDomains.some((d: SenderDomainEntry) => d.domain === normalizedDomain)) {
             // We already hold the claim, so this can only be our own retry/duplicate
             // submission, not another user — nothing to release, the entry is already there.
+            await confirmEmailDomainClaim(normalizedDomain, userId).catch((e) => console.error(`Failed to confirm email domain claim for "${normalizedDomain}":`, e));
             return res.status(409).json({ message: 'You have already registered this domain' });
           }
           // Re-check the cap against the fresh count, not just the value read at the top of the
@@ -6539,8 +6659,7 @@ router.post('/email-domains', async (req: Request, res: Response) => {
           // against a fresh array that's now one bigger, pushing the account over the limit.
           // Effective (not just stored) count, so a legacy scalar-field domain is still counted.
           if (getEffectiveDomains(freshUser).length >= MAX_EMAIL_DOMAINS_PER_ACCOUNT) {
-            await releaseEmailDomainClaim(normalizedDomain, userId).catch((e) =>
-              console.error(`Failed to release email domain claim for "${normalizedDomain}" after hitting the cap on retry:`, e));
+            await abandonEmailDomainRegistration(plan, normalizedDomain, userId);
             return res.status(400).json({
               message: `You've reached the limit of ${MAX_EMAIL_DOMAINS_PER_ACCOUNT} sending domains per account. Remove one before adding another.`,
               code: 'EMAIL_DOMAIN_CAP_EXCEEDED',
@@ -6577,13 +6696,13 @@ router.post('/email-domains', async (req: Request, res: Response) => {
       // here is a genuine unexpected failure (not routine) and worth surfacing: an unreleased
       // claim after a failed registration leaves the domain unclaimable by anyone, including
       // the user who just failed to register it, until the 10-minute staleness window passes.
-      await releaseEmailDomainClaim(normalizedDomain, userId).catch((e) =>
-        console.error(`Failed to release email domain claim for "${normalizedDomain}" after a failed registration:`, e));
+      await abandonEmailDomainRegistration(plan, normalizedDomain, userId);
       throw innerError;
     }
   } catch (error: any) {
-    console.error('Error creating email domain:', error);
-    res.status(500).json({ message: error.message || 'Failed to create email domain' });
+    if (error instanceof EmailDomainRefusedError) return res.status(error.status).json({ code: error.code, message: error.message });
+    console.error('Error creating email domain:', error instanceof Error ? error.message : error);
+    res.status(500).json({ message: 'Failed to create email domain' }); // ENG-3401: a fixed message, never the error's own text
   }
 });
 
@@ -6655,7 +6774,11 @@ router.delete('/email-domains/:domainId', async (req: Request, res: Response) =>
     // ConditionalCheckFailedException is already treated as a no-op inside the service), so a
     // retry after a real failure here is always safe, whereas the reverse order risks a
     // permanent lockout with nothing to retry against.
-    await releaseEmailDomainClaim(removedEntry.domain, userId);
+    // ENG-3401: gives up the holder record when this account may, unless the domain stays on the account under another entry.
+    const removesScalar = !existingDomains.some((d: SenderDomainEntry) => d.id === domainId);
+    if (!domainStaysOnAccount(user as User, removedEntry.domain, removesScalar ? { scalar: true } : { entryId: domainId })) {
+      await letGoOfEmailDomain(removedEntry.domain, { userId, orgId: user?.orgId, orgRole: user?.orgRole }, { byPerson: true });
+    }
 
     // The removed entry can be a legacy scalar-field domain that was never actually persisted
     // in emailDomains[] — there's no array element to filter out. Clear the scalar fields
@@ -6699,8 +6822,8 @@ router.delete('/email-domains/:domainId', async (req: Request, res: Response) =>
 
     res.json({ message: 'Domain removed.' });
   } catch (error: any) {
-    console.error('Error removing email domain:', error);
-    res.status(500).json({ message: error.message || 'Failed to remove email domain' });
+    console.error('Error removing email domain:', error instanceof Error ? error.message : error);
+    res.status(500).json({ message: 'Failed to remove email domain' });
   }
 });
 
@@ -6754,27 +6877,50 @@ router.post('/lists/:listId/leads/:leadId/send-email', async (req: Request, res:
         message: "This contact is being emailed through your Smartlead campaign, so nothing was sent from AgentWeb (they would get email from two places). To send anyway, confirm it in the lead panel.",
       });
     }
+    // The same for a contact in a Lemlist campaign, with its own confirmation.
+    if (isPushedToLemlist(lead) && req.body?.confirmPushedToLemlist !== true) {
+      return res.status(409).json({
+        code: 'pushed_to_lemlist',
+        message: "This contact is in a Lemlist campaign, so nothing was sent from AgentWeb (they would get email from two places). To send anyway, confirm it in the lead panel.",
+      });
+    }
+
+    // ENG-3401: nor to an address that is do-not-contact on another lead of ours, or that email validation found undeliverable. (This is a person pressing
+    // Send on one lead, so an address nobody has validated yet is left to them: see crmSendGuard.)
+    const recipientRefusal = (await doNotContactRefusal([userId, list.userId], lead.email)) ?? (await undeliverableRefusal([userId, list.userId], lead.email, lead));
+    if (recipientRefusal) return res.status(recipientRefusal.status).json({ code: recipientRefusal.code, message: recipientRefusal.message });
 
     // ENG-266 Part 3: route through the sender's real provider. If senderId/senderEmail
-    // don't resolve to a configured sender (an older client, or an ad-hoc address),
-    // fall back to a synthesized resend sender from the raw fields — same as before.
-    const resolvedSender = await resolveSenderForSend(userId, senderId, senderEmail);
-    const sender: CrmSender = resolvedSender ?? {
-      id: '__adhoc__',
-      email: senderEmail,
-      fromName: senderName,
-      senderProvider: 'resend',
-    };
+    // don't resolve to a configured sender (an older client, or an ad-hoc address), the
+    // raw fields are used as a resend sender. ENG-3401: an ad-hoc sender address must
+    // belong to the account; resolveSenderForRouteSend refuses it otherwise.
+    const senderChoice = await resolveSenderForRouteSend(userId, senderId, senderEmail, senderName);
+    if (!senderChoice.sender) return sendSenderRefusal(res, senderChoice.refusal);
+    const sender: CrmSender = senderChoice.sender;
+
+    // CAN-SPAM: this lead's signed unsubscribe link (with List-Unsubscribe headers) and the company mailing address, on both parts. A person pressing Send
+    // on one lead is never refused for lack of an address (the answer says it is missing); a link that cannot be prepared sends nothing.
+    let footer: { html?: string; text?: string; headers?: Record<string, string> };
+    let mailingAddress: string | null = null;
+    try {
+      mailingAddress = await getMailingAddressOrNull(userId);
+      footer = await outreachFooterForLead({ userIds: [userId, list.userId], to: lead.email, lead: { listId, leadId, email: lead.email }, html: htmlContent || undefined, text: textContent || undefined, mailingAddress });
+    } catch (e) {
+      console.error('[send-email] unsubscribe link could not be prepared, not sending:', e instanceof Error ? e.name : 'UnknownError');
+      return res.status(503).json({ code: 'unsubscribe_unavailable', message: 'The unsubscribe link for this lead could not be prepared, so nothing was sent. Try again shortly.' });
+    }
 
     let sendResult;
     try {
       sendResult = await sendAsSender(userId, sender, {
         to: lead.email,
         subject,
-        html: htmlContent,
-        text: textContent,
+        html: footer.html,
+        text: footer.text,
+        ...(footer.headers ? { headers: footer.headers } : {}),
       });
     } catch (error: any) {
+      if (error instanceof OutreachPausedError) return res.status(error.unverified ? 503 : 423).json({ message: error.message, code: error.unverified ? 'outreach_pause_unverified' : 'outreach_paused' });
       console.error('Error sending email:', error);
       return res.status(500).json({ message: error.message || 'Failed to send email' });
     }
@@ -6789,7 +6935,8 @@ router.post('/lists/:listId/leads/:leadId/send-email', async (req: Request, res:
 
     res.json({
       message: 'Email sent successfully',
-      emailId: sendResult.messageId
+      emailId: sendResult.messageId,
+      ...(mailingAddress ? {} : { mailingAddressMissing: true, note: MAILING_ADDRESS_MISSING_NOTE }),
     });
   } catch (error: any) {
     console.error('Error sending email:', error);
@@ -6839,16 +6986,20 @@ router.post('/lists/:listId/leads/:leadId/reply-email', async (req: Request, res
       return res.status(409).json({ code: 'do_not_contact', message: `Not sent: this contact is marked do-not-contact (${getDoNotContactReason(lead) ?? 'do-not-contact'}). Change their status first if that is wrong.` });
     }
 
-    // ENG-266 Part 3: route through the sender's real provider, same fallback as send-email.
+    // ENG-3401: the same address checks as send-email. A validation result saying "undeliverable" does not stop an answer to an email this address really sent us.
+    let recipientRefusal = await doNotContactRefusal([userId, list.userId], lead.email);
+    if (!recipientRefusal) {
+      recipientRefusal = await undeliverableRefusal([userId, list.userId], lead.email, lead);
+      if (recipientRefusal?.code === 'undeliverable' && (await isReplyToReceivedEmail([userId, list.userId], lead.email, messageId, senderEmail))) recipientRefusal = null;
+    }
+    if (recipientRefusal) return res.status(recipientRefusal.status).json({ code: recipientRefusal.code, message: recipientRefusal.message });
+
+    // ENG-266 Part 3: route through the sender's real provider, same fallback (and ENG-3401 check) as send-email.
     // messageId here is best-effort (see sendAsSender's replyToMessageId docs) — it only
     // "worked" as an RFC In-Reply-To before because every send was hardcoded to Resend.
-    const resolvedSender = await resolveSenderForSend(userId, senderId, senderEmail);
-    const sender: CrmSender = resolvedSender ?? {
-      id: '__adhoc__',
-      email: senderEmail,
-      fromName: senderName,
-      senderProvider: 'resend',
-    };
+    const senderChoice = await resolveSenderForRouteSend(userId, senderId, senderEmail, senderName);
+    if (!senderChoice.sender) return sendSenderRefusal(res, senderChoice.refusal);
+    const sender: CrmSender = senderChoice.sender;
 
     let sendResult;
     try {
@@ -6859,6 +7010,7 @@ router.post('/lists/:listId/leads/:leadId/reply-email', async (req: Request, res
         replyToMessageId: messageId,
       });
     } catch (error: any) {
+      if (error instanceof OutreachPausedError) return res.status(error.unverified ? 503 : 423).json({ message: error.message, code: error.unverified ? 'outreach_pause_unverified' : 'outreach_paused' });
       console.error('Error sending reply email:', error);
       return res.status(500).json({ message: error.message || 'Failed to send reply email' });
     }
@@ -7148,7 +7300,7 @@ router.post('/lists/:listId/group-email/preview', async (req: Request, res: Resp
     // Email-deliverability buckets — surfaces risky/undeliverable in the UI so
     // the user can decide before sending. Undeliverable is blocked by default
     // in the send endpoint; user can override per-address.
-    const validationStatus = (l: any): string | undefined => l?.customFields?.email_validation?.status;
+    const validationStatus = (l: any): string | undefined => emailTrust(l); // a result for another address (the lead was edited) is not this one's
     const undeliverableLeadsList = leads.filter((l: any) => l.email && validationStatus(l) === 'undeliverable');
     const riskyLeadsList = leads.filter((l: any) => l.email && validationStatus(l) === 'risky');
     const undeliverableCount = undeliverableLeadsList.length;
@@ -7165,8 +7317,19 @@ router.post('/lists/:listId/group-email/preview', async (req: Request, res: Resp
     // ENG-673: a lead pushed to a customer's Smartlead campaign is emailed from there, so AgentWeb's own group email leaves it out (send, preview
     // and prepare all apply the same rule, or the preview would promise recipients the send does not make).
     const smartlead = leads.filter((l: any) => l.email && !isDoNotContact(l) && isPushedToSmartlead(l)).length;
+    // Lemlist the same way; a lead in both is counted under Smartlead only, as the send does.
+    const lemlist = leads.filter((l: any) => l.email && !isDoNotContact(l) && !isPushedToSmartlead(l) && isPushedToLemlist(l)).length;
+    // ENG-3401: people who replied to the customer's outreach are left out like do-not-contact (the send does the same), and counted.
+    let stopped: Awaited<ReturnType<typeof stoppedAmong>>;
+    try {
+      stopped = await stoppedAmong([userId, list.userId], leads.filter((l: any) => l.email && !isDoNotContact(l)).map((l: any) => l.email));
+    } catch (err) {
+      console.error('[crm] group email preview: could not check who replied to earlier outreach:', (err as Error)?.name);
+      return res.status(503).json({ code: 'replied_unverified', message: REPLIED_UNVERIFIED_PREVIEW });
+    }
+    const repliedCount = leads.filter((l: any) => l.email && !isDoNotContact(l) && isStoppedLead(stopped, l)).length;
     const sendable = leads.filter((l: any) =>
-      l.email && !isDoNotContact(l) && !isPushedToSmartlead(l) && validationStatus(l) !== 'undeliverable' && isEligibleGroupEmailRecipient(l.email),
+      l.email && !isDoNotContact(l) && !isStoppedLead(stopped, l) && !isPushedToSmartlead(l) && !isPushedToLemlist(l) && validationStatus(l) !== 'undeliverable' && isEligibleGroupEmailRecipient(l.email),
     );
     // ENG-2996: mirrors the send's opt-in excludeUnvalidated filter.
     const unvalidatedCount = excludeUnvalidated === true ? sendable.filter((l: any) => !isValidatedDeliverable(l)).length : 0;
@@ -7185,6 +7348,10 @@ router.post('/lists/:listId/group-email/preview', async (req: Request, res: Resp
       doNotContactCount,
       /** Left out because they are being emailed through the customer's Smartlead campaign (ENG-673). */
       smartleadCount: smartlead,
+      /** Left out because they are in one of the customer's Lemlist campaigns. */
+      lemlistCount: lemlist,
+      /** Left out because they replied to one of the customer's outreach emails (ENG-3401). */
+      repliedCount,
       noEmailCount,
       undeliverableCount,
       riskyCount,
@@ -7234,8 +7401,15 @@ router.post('/lists/:listId/group-email/prepare', async (req: Request, res: Resp
     let leads = await fetchAllLeadsForGroupEmail(listId);
 
     // Only consider eligible leads (have email, not do-not-contact/unsubscribed, valid syntax/domain)
+    let stopped: Awaited<ReturnType<typeof stoppedAmong>>; // ENG-3401, as the send
+    try {
+      stopped = await stoppedAmong([userId, list.userId], leads.filter((l: any) => l.email && !isDoNotContact(l)).map((l: any) => l.email));
+    } catch (err) {
+      console.error('[crm] group email prepare: could not check who replied to earlier outreach:', (err as Error)?.name);
+      return res.status(503).json({ code: 'replied_unverified', message: REPLIED_UNVERIFIED_PREVIEW });
+    }
     const eligibleLeads = leads.filter(
-      (l: any) => l.email && !isDoNotContact(l) && !isPushedToSmartlead(l) && isEligibleGroupEmailRecipient(l.email),
+      (l: any) => l.email && !isDoNotContact(l) && !isStoppedLead(stopped, l) && !isPushedToSmartlead(l) && !isPushedToLemlist(l) && isEligibleGroupEmailRecipient(l.email),
     );
     const eligibleCount = eligibleLeads.length;
 
@@ -7304,17 +7478,19 @@ export function buildGroupEmailRecipientMessage(
     unsubscribeFooterHtml?: string;
     customerFrontendUrl: string;
     backendPublicUrl: string;
+    /** The account's company mailing address (CAN-SPAM), in the footer of the HTML part and as the last lines of the text part. None: as before. */
+    mailingAddress?: string | null;
   },
 ): { to: string; subject: string; html: string; text?: string; headers: Record<string, string> } {
   const ids = { listId: opts.listId, leadId: lead.leadId, email: lead.email };
   const unsubscribeUrl = signUnsubscribeUrl({ baseUrl: opts.customerFrontendUrl, ...ids });
-  const html = injectUnsubscribeUrl(substituteVariables(opts.html, lead), unsubscribeUrl, opts.unsubscribeFooterHtml);
+  const html = injectUnsubscribeUrl(substituteVariables(opts.html, lead), unsubscribeUrl, opts.unsubscribeFooterHtml, opts.mailingAddress);
   const oneClickUrl = signOneClickUnsubscribeUrl({ baseUrl: opts.backendPublicUrl, ...ids });
   return {
     to: lead.email,
     subject: substituteVariables(opts.subject, lead),
     html,
-    text: opts.textContent ? substituteVariables(opts.textContent, lead) : undefined,
+    text: opts.textContent ? appendMailingAddressText(substituteVariables(opts.textContent, lead), opts.mailingAddress) : undefined,
     headers: listUnsubscribeHeaders(oneClickUrl),
   };
 }
@@ -7338,9 +7514,31 @@ interface MailboxBackgroundSendInput {
   buildMessage: (lead: any) => { to: string; subject: string; html: string; text?: string; headers: Record<string, string> };
 }
 
+/**
+ * ENG-3401: the stopReason saved on a pending group-email record for the error that stopped the batch. The pause is told apart from a full
+ * mailbox, and a check that could not be made from the thing it checks; any other stop keeps its own code (or name).
+ */
+export function groupEmailStopReason(err: unknown): string {
+  if (err instanceof OutreachPausedError) return err.unverified ? 'outreach_pause_unverified' : 'outreach_paused';
+  if (err instanceof SenderLimitUnverifiedError) return 'daily_cap_unverified';
+  if (err instanceof SenderDailyLimitExceededError) return 'daily_cap';
+  const code = (err as { code?: unknown } | null)?.code;
+  if (typeof code === 'string' && code) return code;
+  const name = (err as { name?: unknown } | null)?.name;
+  return typeof name === 'string' && name ? name : 'unknown';
+}
+
 function isLiveBackgroundRun(batch: GroupEmailPendingBatch | null, now = Date.now()): boolean {
   if (!batch?.backgroundRunId || !batch.backgroundHeartbeatAt) return false;
   return now - new Date(batch.backgroundHeartbeatAt).getTime() < BACKGROUND_RUN_STALE_MS;
+}
+
+// ENG-3236: what the pending-batch API reports about a background run. 'stalled' = the run
+// still claims the record but stopped writing heartbeats (crashed/hung instance); a new
+// send or resume may supersede it.
+function backgroundRunStatus(batch: GroupEmailPendingBatch | null, now = Date.now()): 'running' | 'stalled' | null {
+  if (!batch?.backgroundRunId) return null;
+  return isLiveBackgroundRun(batch, now) ? 'running' : 'stalled';
 }
 
 /**
@@ -7411,78 +7609,98 @@ export async function runMailboxGroupEmailBackground(input: MailboxBackgroundSen
   const total = leads.length;
   let sent = 0;
   let failed = 0;
-  let unrecordedSent = 0;
-  let stoppedEarlyReason: string | null = null;
-  // Leads whose send failed (not a daily-limit stop): never sent, so they stay owed for resume.
-  const failedIds: string[] = [];
-  const failedEmails: string[] = [];
+  let timedOut = 0;
+  // ENG-3236: every exit of a background run is logged with its reason, so a run can never
+  // again end (or hang) without a trace.
+  const logStop = (reason: 'completed' | 'completed_with_failures' | 'daily_limit' | 'cancelled') =>
+    console.log('[ENG-3236] background group email stopped', { listId, runId, reason, sent, failed, timedOut, total });
+  try {
+    const result = await runMailboxGroupEmailLoop();
+    logStop(result.aborted ? 'cancelled' : result.stoppedEarlyReason ? 'daily_limit' : result.failed > 0 ? 'completed_with_failures' : 'completed');
+    return result;
+  } catch (err: any) {
+    console.error('[ENG-3236] background group email stopped', { listId, runId, reason: 'error', sent, failed, timedOut, total, error: err?.message || String(err) });
+    throw err;
+  }
 
-  // Writes the remaining set + folded sent count, only while this run still owns the record.
-  // Returns false when ownership was lost (another run superseded us, or the user dismissed it).
-  const persist = async (remaining: string[]): Promise<boolean> => {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const current = await getPendingBatch(userId, listId);
-      if (!current || current.backgroundRunId !== runId) return false;
+  async function runMailboxGroupEmailLoop(): Promise<{ sent: number; failed: number; stoppedEarlyReason: string | null; aborted: boolean }> {
+    let unrecordedSent = 0;
+    let stoppedEarlyReason: string | null = null;
+    let stopReason: string | undefined;
+    // Leads whose send failed (not a daily-limit stop): never sent, so they stay owed for resume.
+    const failedIds: string[] = [];
+    const failedEmails: string[] = [];
+
+    // Writes the remaining set + folded sent count, only while this run still owns the record.
+    // Returns false when ownership was lost (another run superseded us, or the user dismissed it).
+    const persist = async (remaining: string[]): Promise<boolean> => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const current = await getPendingBatch(userId, listId);
+        if (!current || current.backgroundRunId !== runId) return false;
+        try {
+          await upsertPendingBatch(userId, {
+            ...current,
+            skippedLeadIds: remaining,
+            sentSoFar: (current.sentSoFar ?? 0) + unrecordedSent,
+            backgroundHeartbeatAt: new Date().toISOString(),
+          }, current.updatedAt);
+          unrecordedSent = 0;
+          return true;
+        } catch (err) {
+          if (!(err instanceof PendingBatchConflictError)) throw err;
+        }
+      }
+      return false;
+    };
+
+    for (let i = 0; i < leads.length; i++) {
+      const lead = leads[i];
+      // Mark attempted BEFORE sending: never re-send on resume, even after a crash here.
+      if (!(await persist([...failedIds, ...leads.slice(i + 1).map((l: any) => l.leadId)]))) {
+        console.error(`[ENG-2929] background group email ${listId} run ${runId} stopped: pending record no longer owned`);
+        if (socketId) io.to(socketId).emit('group-email-complete', { sent, failed, total, stoppedEarlyReason: 'Send stopped: its saved progress was replaced or dismissed.', aborted: true, failedEmails });
+        return { sent, failed, stoppedEarlyReason, aborted: true };
+      }
       try {
-        await upsertPendingBatch(userId, {
-          ...current,
-          skippedLeadIds: remaining,
-          sentSoFar: (current.sentSoFar ?? 0) + unrecordedSent,
-          backgroundHeartbeatAt: new Date().toISOString(),
-        }, current.updatedAt);
-        unrecordedSent = 0;
-        return true;
-      } catch (err) {
-        if (!(err instanceof PendingBatchConflictError)) throw err;
+        await sendAsSender(userId, input.sender, input.buildMessage(lead));
+        sent++;
+        unrecordedSent++;
+      } catch (err: any) {
+        if (err instanceof SenderDailyLimitExceededError) {
+          stoppedEarlyReason = err.message;
+          stopReason = groupEmailStopReason(err);
+          // Not sent — put it (and everyone after it) back for the next resume.
+          await persist([...failedIds, ...leads.slice(i).map((l: any) => l.leadId)]);
+          break;
+        }
+        failed++;
+        if (err instanceof SenderSendTimeoutError) timedOut++;
+        failedIds.push(lead.leadId);
+        failedEmails.push(lead.email);
+        console.error(`[ENG-2929] Failed to send group email to lead ${lead.leadId}:`, withoutAddresses(err));
       }
+      if (socketId) io.to(socketId).emit('group-email-progress', { sent, failed, total });
     }
-    return false;
-  };
 
-  for (let i = 0; i < leads.length; i++) {
-    const lead = leads[i];
-    // Mark attempted BEFORE sending: never re-send on resume, even after a crash here.
-    if (!(await persist([...failedIds, ...leads.slice(i + 1).map((l: any) => l.leadId)]))) {
-      console.error(`[ENG-2929] background group email ${listId} run ${runId} stopped: pending record no longer owned`);
-      if (socketId) io.to(socketId).emit('group-email-complete', { sent, failed, total, stoppedEarlyReason: 'Send stopped: its saved progress was replaced or dismissed.', aborted: true, failedEmails });
-      return { sent, failed, stoppedEarlyReason, aborted: true };
-    }
-    try {
-      await sendAsSender(userId, input.sender, input.buildMessage(lead));
-      sent++;
-      unrecordedSent++;
-    } catch (err: any) {
-      if (err instanceof SenderDailyLimitExceededError) {
-        stoppedEarlyReason = err.message;
-        // Not sent — put it (and everyone after it) back for the next resume.
-        await persist([...failedIds, ...leads.slice(i).map((l: any) => l.leadId)]);
-        break;
+    if (stoppedEarlyReason || failedIds.length > 0) {
+      // Release ownership so the customer can resume (after the daily cap resets, or to retry
+      // the failed leads), keeping every unsent lead in the remaining set.
+      const current = await getPendingBatch(userId, listId).catch(() => null);
+      if (current?.backgroundRunId === runId) {
+        // A reason saved by an earlier stop never outlives this run: set for this stop, dropped when only failed sends are owed.
+        const { backgroundRunId: _r, backgroundHeartbeatAt: _h, stopReason: _earlier, ...rest } = current;
+        if (!stoppedEarlyReason) rest.skippedLeadIds = failedIds;
+        await upsertPendingBatch(userId, { ...rest, ...(stopReason ? { stopReason } : {}), sentSoFar: (rest.sentSoFar ?? 0) + unrecordedSent }, current.updatedAt).catch((e) =>
+          console.error('[ENG-2929] Failed to release pending batch:', e),
+        );
       }
-      failed++;
-      failedIds.push(lead.leadId);
-      failedEmails.push(lead.email);
-      console.error(`[ENG-2929] Failed to send group email to ${lead.email}:`, err?.message || err);
+    } else {
+      const current = await getPendingBatch(userId, listId).catch(() => null);
+      if (current?.backgroundRunId === runId) await deletePendingBatch(userId, listId).catch(() => {});
     }
-    if (socketId) io.to(socketId).emit('group-email-progress', { sent, failed, total });
+    if (socketId) io.to(socketId).emit('group-email-complete', { sent, failed, total, stoppedEarlyReason, failedEmails });
+    return { sent, failed, stoppedEarlyReason, aborted: false };
   }
-
-  if (stoppedEarlyReason || failedIds.length > 0) {
-    // Release ownership so the customer can resume (after the daily cap resets, or to retry
-    // the failed leads), keeping every unsent lead in the remaining set.
-    const current = await getPendingBatch(userId, listId).catch(() => null);
-    if (current?.backgroundRunId === runId) {
-      const { backgroundRunId: _r, backgroundHeartbeatAt: _h, ...rest } = current;
-      if (!stoppedEarlyReason) rest.skippedLeadIds = failedIds;
-      await upsertPendingBatch(userId, { ...rest, sentSoFar: (rest.sentSoFar ?? 0) + unrecordedSent }, current.updatedAt).catch((e) =>
-        console.error('[ENG-2929] Failed to release pending batch:', e),
-      );
-    }
-  } else {
-    const current = await getPendingBatch(userId, listId).catch(() => null);
-    if (current?.backgroundRunId === runId) await deletePendingBatch(userId, listId).catch(() => {});
-  }
-  if (socketId) io.to(socketId).emit('group-email-complete', { sent, failed, total, stoppedEarlyReason, failedEmails });
-  return { sent, failed, stoppedEarlyReason, aborted: false };
 }
 
 /**
@@ -7506,14 +7724,11 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
 
     // ENG-266 Part 3: route through the sender's real provider. senderId is preferred and
     // unambiguous; senderEmail is the legacy fallback for older clients — falls back to a
-    // synthesized resend sender if nothing configured matches (same as before).
-    const resolvedSender = await resolveSenderForSend(userId, senderId, senderEmail);
-    const sender: CrmSender = resolvedSender ?? {
-      id: '__adhoc__',
-      email: senderEmail,
-      fromName: senderName,
-      senderProvider: 'resend',
-    };
+    // resend sender from the raw fields if nothing configured matches, and only when that
+    // address belongs to the account (ENG-3401).
+    const senderChoice = await resolveSenderForRouteSend(userId, senderId, senderEmail, senderName);
+    if (!senderChoice.sender) return sendSenderRefusal(res, senderChoice.refusal);
+    const sender: CrmSender = senderChoice.sender;
 
     const list = await crmDb.getLeadListById(listId);
     if (!list) {
@@ -7522,6 +7737,17 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
     if (!(await canDestructiveCrmList(userId, list))) {
       return res.status(403).json({ message: CRM_EDITOR_REQUIRED_MESSAGE });
     }
+
+    // CAN-SPAM: a group email goes out only with the account's company mailing address in its footer. Checked before anything is sent or queued (a resume
+    // is a new request and is checked again); the address read here is the one every recipient's message is built with.
+    let mailingAddress: string | null;
+    try {
+      mailingAddress = await getMailingAddress(userId);
+    } catch (e) {
+      console.warn('[group-email] could not read the company mailing address, not sending:', (e as Error)?.name ?? 'Error');
+      return res.status(503).json({ code: 'mailing_address_unverified', message: MAILING_ADDRESS_UNVERIFIED_MESSAGE });
+    }
+    if (!mailingAddress) return res.status(422).json({ code: 'mailing_address_required', message: mailingAddressRequiredMessage('send this group email') });
 
     let leads = await fetchAllLeadsForGroupEmail(listId);
 
@@ -7532,7 +7758,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
     }
 
     // Separate eligible leads from skipped ones (do-not-contact includes unsubscribed + DNC)
-    const skippedDoNotContact = leads.filter((l: any) => isDoNotContact(l)).length;
+    let skippedDoNotContact = leads.filter((l: any) => isDoNotContact(l)).length;
     // Counted and reported, not silently dropped. The `l.email &&` below has always
     // excluded address-less leads, but no bucket accounted for them — so total, sent,
     // failed and the three skipped* counts did not sum to the list size, and the gap was
@@ -7546,6 +7772,23 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
     eligibleLeads = eligibleLeads.filter((l: any) => !isPushedToSmartlead(l));
     const skippedSmartlead = beforeSmartleadCount - eligibleLeads.length;
 
+    // The same for leads in the customer's Lemlist campaigns.
+    const beforeLemlistCount = eligibleLeads.length;
+    eligibleLeads = eligibleLeads.filter((l: any) => !isPushedToLemlist(l));
+    const skippedLemlist = beforeLemlistCount - eligibleLeads.length;
+
+    // ENG-3401: people who replied to the customer's outreach are left out like do-not-contact, and counted. A person writing to one of them uses the one-off send.
+    let stopped: Awaited<ReturnType<typeof stoppedAmong>>;
+    try {
+      stopped = await stoppedAmong([userId, list.userId], eligibleLeads.map((l: any) => l.email));
+    } catch (e) {
+      console.error('[crm] group email: could not check who replied, nothing sent:', (e as Error).name);
+      return res.status(503).json({ code: 'replied_unverified', message: 'Nothing was sent: could not check who has replied to your earlier outreach. Try again in a minute.' });
+    }
+    const beforeRepliedCount = eligibleLeads.length;
+    eligibleLeads = eligibleLeads.filter((l: any) => !isStoppedLead(stopped, l));
+    const skippedReplied = beforeRepliedCount - eligibleLeads.length;
+
     // ENG-1194: malformed addresses and provider-disallowed test domains (e.g.
     // example.com) always fail at the provider — same validator preview uses,
     // so preview's eligible count matches what's actually attempted here.
@@ -7553,6 +7796,19 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
     const beforeInvalidCount = eligibleLeads.length;
     eligibleLeads = eligibleLeads.filter((l: any) => isEligibleGroupEmailRecipient(l.email));
     const skippedInvalid = beforeInvalidCount - eligibleLeads.length;
+
+    // ENG-3401: an opt-out or a validation result on ANOTHER lead with the same address (another list, a teammate's) counts too, as it does for Emma's sends.
+    let verdicts: Awaited<ReturnType<typeof leadAddressVerdicts>>;
+    try {
+      verdicts = await leadAddressVerdicts([userId, list.userId], eligibleLeads.map((l: any) => String(l.email)));
+    } catch (e) {
+      console.error('[group-email] do-not-contact check failed, not sending:', e instanceof Error ? e.message : e);
+      return res.status(503).json({ code: 'do_not_contact_unverified', message: 'Could not check whether these contacts are marked do-not-contact, so nothing was sent. Try again.' });
+    }
+    const verdictOf = (l: any) => verdicts.get(String(l.email).trim().toLowerCase());
+    const beforeVerdicts = eligibleLeads.length;
+    eligibleLeads = eligibleLeads.filter((l: any) => !verdictOf(l)?.blocked && !verdictOf(l)?.unsure); // unsure: an opt-out of ours could be hidden, so it is left out
+    skippedDoNotContact += beforeVerdicts - eligibleLeads.length;
 
     // Filter undeliverable emails. Two override modes:
     //   - includeUndeliverableEmails: string[]  → per-address whitelist (Proposal B)
@@ -7567,8 +7823,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
       );
       const beforeCount = eligibleLeads.length;
       eligibleLeads = eligibleLeads.filter((l: any) => {
-        const status = l?.customFields?.email_validation?.status;
-        if (status !== 'undeliverable') return true;
+        if (emailTrust(l) !== 'undeliverable' && verdictOf(l)?.trust !== 'undeliverable') return true;
         return whitelist.has(String(l.email ?? '').trim().toLowerCase());
       });
       skippedUndeliverable = beforeCount - eligibleLeads.length;
@@ -7614,6 +7869,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
         unsubscribeFooterHtml,
         customerFrontendUrl: CUSTOMER_FRONTEND_URL,
         backendPublicUrl: BACKEND_PUBLIC_URL,
+        mailingAddress,
       });
 
     // ENG-266 Part 3 / ENG-2929: a mailbox send (Gmail/Graph) budgets ~600ms/send, so more
@@ -7635,6 +7891,8 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
         skippedUnsubscribed: skippedDoNotContact,
         skippedDoNotContact,
         skippedSmartlead,
+        skippedLemlist,
+        skippedReplied,
         skippedMissingVars,
         skippedUndeliverable,
         ...(excludeUnvalidated === true ? { skippedUnvalidated } : {}),
@@ -7679,6 +7937,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
     // fail the same way — stop the batch instead of burning through the rest
     // of the list generating identical failures, and report why.
     let stoppedEarlyReason: string | null = null;
+    let stopReason: string | undefined;
     // A send is never recorded back onto the lead record (no timestamp, no engagement
     // entry), so nothing here can distinguish "already emailed in this exact batch" from
     // "never contacted" on a later request. Re-running the same send against the FULL
@@ -7696,11 +7955,12 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
       } catch (err: any) {
         if (err instanceof SenderDailyLimitExceededError) {
           stoppedEarlyReason = err.message;
+          stopReason = groupEmailStopReason(err);
           skippedLeadIds.push(...eligibleLeads.slice(i).map((l: any) => l.leadId));
           break;
         }
         const reason = err.message || String(err);
-        console.error(`Failed to send group email to ${lead.email}:`, reason);
+        console.error(`Failed to send group email to lead ${lead.leadId}:`, withoutAddresses(reason));
         failed++;
         failedEmails.push(lead.email);
         failureReasons.push({ email: lead.email, reason });
@@ -7742,6 +8002,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
             sentSoFar: (existingBatch?.sentSoFar ?? 0) + sent,
             totalOriginal: existingBatch?.totalOriginal ?? total,
             createdAt: existingBatch?.createdAt ?? new Date().toISOString(),
+            ...(stopReason ? { stopReason } : {}),
           }, existingBatch?.updatedAt ?? null);
           break;
         } catch (writeError: any) {
@@ -7765,6 +8026,8 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
       skippedUnsubscribed: skippedDoNotContact,
       skippedDoNotContact,
       skippedSmartlead,
+      skippedLemlist,
+      skippedReplied,
       skippedMissingVars,
       skippedUndeliverable,
       ...(excludeUnvalidated === true ? { skippedUnvalidated } : {}),
@@ -7803,7 +8066,12 @@ router.get('/lists/:listId/group-email/pending', async (req: Request, res: Respo
     }
 
     const batch = await getPendingBatch(userId, listId);
-    res.json({ batch });
+    const backgroundStatus = backgroundRunStatus(batch);
+    if (!backgroundStatus) return res.json({ batch });
+    if (backgroundStatus === 'stalled') {
+      console.warn('[ENG-3236] background group email run is stalled', { userId, listId, runId: batch!.backgroundRunId, lastHeartbeatAt: batch!.backgroundHeartbeatAt });
+    }
+    res.json({ batch, backgroundStatus });
   } catch (error: any) {
     console.error('Error getting pending group email batch:', error);
     res.status(500).json({ message: error.message || 'Failed to get pending group email batch' });
@@ -7900,17 +8168,15 @@ router.post('/lists/:listId/group-email/test', async (req: Request, res: Respons
       ? testBaseHtml.replace(/<body([^>]*)>/i, `<body$1>${testBanner}`)
       : testBanner + testBaseHtml;
     // Wire up unsubscribe URL with the real portal domain
-    const testHtml = injectUnsubscribeUrl(withBanner, testUnsubscribeUrl, unsubscribeFooterHtml);
+    // The company mailing address goes in when it is set, so the test shows what leads get. A test is never refused for lack of one.
+    const testMailingAddress = await getMailingAddressOrNull(userId);
+    const testHtml = injectUnsubscribeUrl(withBanner, testUnsubscribeUrl, unsubscribeFooterHtml, testMailingAddress);
 
     // ENG-266 Part 3: route through the sender's real provider (same fallback as the
     // other send sites). No lead cap here — test sends are inherently small.
-    const resolvedSender = await resolveSenderForSend(userId, senderId, senderEmail);
-    const sender: CrmSender = resolvedSender ?? {
-      id: '__adhoc__',
-      email: senderEmail,
-      fromName: senderName,
-      senderProvider: 'resend',
-    };
+    const senderChoice = await resolveSenderForRouteSend(userId, senderId, senderEmail, senderName);
+    if (!senderChoice.sender) return sendSenderRefusal(res, senderChoice.refusal);
+    const sender: CrmSender = senderChoice.sender;
 
     let sent = 0;
     let failedCount = 0;
@@ -7918,13 +8184,25 @@ router.post('/lists/:listId/group-email/test', async (req: Request, res: Respons
     const failureReasons: Array<{ email: string; reason: string }> = [];
     let stoppedEarlyReason: string | null = null;
 
+    // ENG-3401: a test goes to the user's own addresses freely; any other address is checked like a real send.
+    const refusals = await testRecipientRefusals([userId, list.userId], authReq.user?.email, validEmails);
+    const firstRefusal = refusals.size === validEmails.length ? refusals.get(validEmails[0]) : undefined;
+    if (firstRefusal) return res.status(firstRefusal.status).json({ code: firstRefusal.code, message: firstRefusal.message });
+
     for (const email of validEmails) {
+      const refusal = refusals.get(email);
+      if (refusal) {
+        failedCount++;
+        failedEmails.push(email);
+        failureReasons.push({ email, reason: refusal.message });
+        continue;
+      }
       try {
         await sendAsSender(userId, sender, {
           to: email.trim(),
           subject: `[TEST] ${subject}`,
           html: testHtml,
-          text: textContent,
+          text: textContent ? appendMailingAddressText(textContent, testMailingAddress) : textContent,
         });
         sent++;
       } catch (err: any) {

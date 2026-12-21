@@ -117,6 +117,12 @@ export async function getConnectionByProfileUrlAndAccount(
   return (result.Items?.[0] as UnipileConnection) ?? null;
 }
 
+/** ENG-3261: the connection with this LinkedIn member on this account (the table's own key), or null. */
+export async function getConnectionByMemberAndAccount(accountId: string, memberId: string): Promise<UnipileConnection | null> {
+  const result = await dynamodb.get({ TableName: TABLE, Key: { accountId, memberId } }).promise();
+  return (result.Item as UnipileConnection) ?? null;
+}
+
 /**
  * Fetch all connection records for a specific Unipile accountId.
  * Used by the linkedInConnected server-side filter.

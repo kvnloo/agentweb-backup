@@ -18,11 +18,13 @@ import { createHash } from 'node:crypto';
 import { mcpToolRegistry, withToolAnnotations } from '../registry';
 import { KB_TEXT_FILE_MAX_BYTES } from '../apiTools';
 import { buildKbListQuery, KB_LIST_TYPES, MAX_KB_LIST_LIMIT, MAX_KB_LIST_OFFSET } from '../knowledgeBaseParams';
-import { findScopeDenial } from '../apiKeyScopes';
+import { effectiveApiKeyScopes, findScopeDenial } from '../apiKeyScopes';
 import { classifyMcpTool } from '../toolAnnotationPolicy';
 
 const TOOLS = ['create_knowledge_base_file', 'update_knowledge_base_file_content', 'delete_knowledge_base_file'];
-const API_KEY_CTX = { userId: 'owner-1', externalMcp: true, isInternal: false, authMethod: 'api_key', apiKeyId: 'k1' };
+// An aw_ key's context as mcpServer.ts builds it: a key stored without scopes already carries the defaults (tools:execute). ENG-3250: an
+// api_key context with no scopes at all fails closed in kbWriteGate.
+const API_KEY_CTX = { userId: 'owner-1', externalMcp: true, isInternal: false, authMethod: 'api_key', apiKeyId: 'k1', apiKeyScopes: effectiveApiKeyScopes(undefined) };
 const sha = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex');
 const bytes = (s: string) => Buffer.byteLength(s, 'utf8');
 
@@ -296,6 +298,16 @@ describe('scopes and annotations', () => {
   it.each(TOOLS)('%s is denied to a tools:read-only key and allowed with tools:execute', (tool) => {
     expect(findScopeDenial(call(tool), ['tools:read'], lookup)).toEqual({ tool, requiredScope: 'tools:execute' });
     expect(findScopeDenial(call(tool), ['tools:execute'], lookup)).toBeNull();
+  });
+
+  // ENG-3250: knowledge:write (create, update) and knowledge:delete (delete) are an extra way in for a key without tools:execute.
+  it.each([
+    ['create_knowledge_base_file', 'knowledge:write', 'knowledge:delete'],
+    ['update_knowledge_base_file_content', 'knowledge:write', 'knowledge:delete'],
+    ['delete_knowledge_base_file', 'knowledge:delete', 'knowledge:write'],
+  ])('%s is also allowed to a key holding only %s, not %s', (tool, scope, other) => {
+    expect(findScopeDenial(call(tool), [scope], lookup)).toBeNull();
+    expect(findScopeDenial(call(tool), ['tools:read', other], lookup)).toEqual({ tool, requiredScope: 'tools:execute' });
   });
 
   it.each(TOOLS)('%s is classified write and annotated destructive, externally discoverable', (tool) => {
