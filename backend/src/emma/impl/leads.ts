@@ -543,7 +543,7 @@ export async function addLeadsToList(
 function projectLeadSuppression(lead: Record<string, any>): Record<string, any> {
   const fields = ['contactStatus', 'contactStatusReason', 'contactStatusNote',
     'contactStatusUpdatedAt', 'contactStatusUpdatedBy',
-    'unsubscribedFromGroupEmail', 'unsubscribedFromGroupEmailAt'];
+    'unsubscribedFromGroupEmail', 'unsubscribedFromGroupEmailAt', 'outreachStop'];
   return Object.fromEntries(fields.filter(field => lead[field] !== undefined)
     .map(field => [field, lead[field]]));
 }
@@ -2612,7 +2612,7 @@ async function addAgentLeadEngagement(
   return { success: false, message: 'The lead kept changing while the event was being recorded. Nothing was recorded; try again.' };
 }
 
-export async function sendEmailToLead(listId: string, leadId: string, userId: string, opts: { acknowledgeUnverified?: boolean } = {}): Promise<any> {
+export async function sendEmailToLead(listId: string, leadId: string, userId: string, opts: { acknowledgeUnverified?: boolean; unattended?: boolean } = {}): Promise<any> {
     try {
       const { crmDb } = await import('../../services/db');
 
@@ -2719,6 +2719,7 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
       // (dailyLimit/warmupStartedAt included) — the same lookup crm.ts's send routes use.
       const { resolveSenderForSend } = await import('../../services/crmSenderService');
       const { sendAsSender, SenderDailyLimitExceededError } = await import('../../services/sendAsSender');
+      const { OutreachPausedError, outreachPauseRefusal } = await import('../../services/outreachPause');
       // Fail closed rather than falling back to a synthesized sender: resolveSenderForSend
       // re-reads the persisted config, so a null here means the sender that existed a moment
       // ago (from getCrmSenders) is now gone — a real (if narrow) race, not a legitimate
@@ -2733,14 +2734,33 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
         };
       }
 
+      // ENG-3401: nor to an address that is do-not-contact on another lead of ours (another list, a teammate's). A check that fails sends nothing.
+      {
+        const { blockedRecipients, blockedMessage, contactCheckFailureMessage } = await import('../../services/contactGuard');
+        let blocked: string[];
+        try {
+          blocked = await blockedRecipients([userId, senderOwnerUserId], lead.email);
+        } catch (e) {
+          console.error('AgentMode: do-not-contact check failed, not sending:', e instanceof Error ? e.message : e);
+          return { success: false, reason: 'do_not_contact_unverified', code: 503, message: 'Could not check do-not-contact', error: contactCheckFailureMessage(e) };
+        }
+        if (blocked.length > 0) return { success: false, reason: 'do_not_contact', code: 409, message: 'Do not contact', error: blockedMessage(blocked) };
+      }
+
       // ENG-3401: an email to a lead whose address nobody checked needs the user's yes, and an address validation found undeliverable is never sent to.
       {
         const { outreachGateRefusal } = await import('../../services/outreachReadiness');
         const refusal = await outreachGateRefusal(
-          { userIds: [userId, senderOwnerUserId], recipients: [lead.email], exactAddress: String(lead.email ?? ''), senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt, leadTrust: (await import('../../services/emailTrust')).emailTrust(lead) },
-          opts.acknowledgeUnverified === true, { userId },
+          { userIds: [userId, senderOwnerUserId], recipients: [lead.email], exactAddress: String(lead.email ?? ''), senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt, leadTrust: (await import('../../services/emailTrust')).emailTrust(lead) }, // ENG-3401: nobody who replied to our outreach (stop policy `never`)
+          opts.acknowledgeUnverified === true, { userId, unattended: opts.unattended === true },
         );
         if (refusal) return refusal;
+      }
+
+      // ENG-3401: the account-level outreach pause, of the caller's account and the sender owner's. sendAsSender checks the sender owner's again.
+      {
+        const paused = await outreachPauseRefusal([userId, senderOwnerUserId]);
+        if (paused) return { success: false, blocked: true, reason: paused.code, code: paused.status, message: paused.status === 423 ? 'Outreach is paused' : 'Could not check the outreach pause', error: paused.message };
       }
 
       // ENG-2984: claim the draft atomically before the provider call. Two concurrent
@@ -2767,6 +2787,7 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
           subject: draft.subject,
           html: draft.htmlContent,
           text: draft.textContent,
+          outreach: true, // ENG-3401: an email to a lead is outreach: a reply to it stops automated outreach to them (Gmail)
         });
         emailId = sendResult.messageId;
       } catch (error) {
@@ -2777,8 +2798,15 @@ export async function sendEmailToLead(listId: string, leadId: string, userId: st
         } catch (releaseError) {
           console.error('AgentMode: failed to release email draft claim after send failure (ENG-2984):', releaseError);
         }
+        if (error instanceof OutreachPausedError) {
+          // ENG-3401: the account-level outreach pause (checked inside sendAsSender). The draft stays; nothing was sent.
+          return { success: false, blocked: true, reason: error.unverified ? 'outreach_pause_unverified' : 'outreach_paused', message: error.unverified ? 'Could not check the outreach pause' : 'Outreach is paused', error: error.message };
+        }
+        if ((error as Error)?.name === 'SenderLimitUnverifiedError') {
+          return { success: false, message: 'Could not check the daily sending limit, so nothing was sent', error: (error as Error).message };
+        }
         if (error instanceof SenderDailyLimitExceededError) {
-          return { success: false, message: 'Daily sending limit reached', error: error.message };
+          return { success: false, message: error.limit === 0 ? 'Sending from this mailbox is paused (its daily limit is 0), so nothing was sent' : 'Daily sending limit reached', error: error.message };
         }
         throw error;
       }

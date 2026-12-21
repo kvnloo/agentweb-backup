@@ -47,7 +47,18 @@ export const EXPERIMENT_READ_DEFINITIONS = names.map((name) => ({
 }));
 
 /** Uses server-resolved, account-bound credentials; never caller supplied. */
-export async function executeExperimentRead(
+import { signalsReadFailure } from './metaToolkitSignals';
+
+export async function executeExperimentRead(...args: Parameters<typeof readExperiment>) {
+  try {
+    return await readExperiment(...args);
+  } catch (error: any) {
+    if (!error?.response || error instanceof MetaToolkitRefusal) throw error;
+    return signalsReadFailure(error);
+  }
+}
+
+async function readExperiment(
   name: string, args: any, credentials: { accountId: string; accessToken: string },
   graph: Pick<typeof axios, 'get'> = axios,
 ) {

@@ -1,20 +1,47 @@
 /** ENG-3401 — what the CRM knows about whether each recipient can receive mail, for addresses that are leads of ours only. */
 const mockFind = jest.fn();
 const mockListById = jest.fn();
+const mockOwners = jest.fn();
 jest.mock('../services/db', () => ({
-  crmDb: { findAllLeadsByEmail: (...a: any[]) => mockFind(...a), getLeadListById: (...a: any[]) => mockListById(...a) },
+  crmDb: {
+    findAllLeadsByEmail: (...a: any[]) => mockFind(...a), getLeadListById: (...a: any[]) => mockListById(...a),
+    // One batch per call; the fixtures say who owns each list through mockListById.
+    getLeadListOwners: (...a: any[]) => mockOwners(...a),
+  },
   userDb: { getUserById: jest.fn().mockResolvedValue({ userId: 'u1' }) },
   orgDb: { getOrgMembers: jest.fn().mockResolvedValue([]) },
 }));
 
-import { recipientTrust } from '../services/contactGuard';
+import { blockedRecipients, recipientTrust } from '../services/contactGuard';
 
 const lead = (over: Record<string, unknown>) => ({ leadId: 'l', listId: 'list-1', userId: 'u1', ...over });
 const valid = (status: string) => ({ customFields: { email_validation: { status } } });
 
-beforeEach(() => { mockFind.mockReset(); mockListById.mockReset(); });
+beforeEach(() => {
+  mockFind.mockReset();
+  // Whose a lead is comes from its list (ENG-3401: never the row's own userId).
+  mockListById.mockReset().mockImplementation(async (listId: string) => ({ listId, userId: listId === 'theirs' ? 'someone-else' : 'u1' }));
+  mockOwners.mockReset().mockImplementation(async (ids: string[]) => new Map(await Promise.all(ids.map(async (id) => [id, (await mockListById(id))?.userId || undefined] as const))));
+});
 
 describe('recipientTrust', () => {
+  it('ENG-3401: the lists are read in batches, and a list read once in a call is not read again', async () => {
+    mockFind.mockImplementation(async (a: string) => [lead({ listId: `list-${a}` }), lead({ listId: 'shared' })]);
+    await recipientTrust(['u1'], 'a@x.com, b@x.com, c@x.com');
+    expect(mockOwners.mock.calls.map((c) => [...c[0]].sort())).toEqual([['list-a@x.com', 'shared'], ['list-b@x.com'], ['list-c@x.com']]); // one batch per address
+    // The index read hands each page to the filter: one batch per page, whatever the number of rows.
+    mockOwners.mockClear();
+    mockFind.mockImplementation(async (_a: string, _cap: number, keep: (l: any, page: any[]) => Promise<boolean>) => {
+      const page = Array.from({ length: 60 }, (_, i) => lead({ listId: `p${i % 30}` }));
+      const kept: any[] = [];
+      for (const l of page) if (await keep(l, page)) kept.push(l);
+      return kept;
+    });
+    expect(await recipientTrust(['u1'], 'd@x.com')).toHaveLength(1);
+    expect(mockOwners).toHaveBeenCalledTimes(1);
+    expect(mockOwners.mock.calls[0][0]).toHaveLength(30);
+  });
+
   it('reports each address that is a lead of ours, by what validation found', async () => {
     mockFind.mockImplementation(async (a: string) => ({
       'a@x.com': [lead(valid('deliverable'))], 'b@x.com': [lead({})], 'c@x.com': [lead(valid('undeliverable'))], 'd@x.com': [lead(valid('risky'))],
@@ -26,7 +53,9 @@ describe('recipientTrust', () => {
   });
 
   it('leaves out an address that is only another customer\'s lead', async () => {
-    mockFind.mockResolvedValue([lead({ userId: 'someone-else', ...valid('undeliverable') })]);
+    mockFind.mockResolvedValue([lead({ listId: 'theirs', userId: 'someone-else', ...valid('undeliverable') })]);
+    expect(await recipientTrust(['u1'], 'a@x.com')).toEqual([]);
+    mockFind.mockResolvedValue([lead({ listId: 'theirs', userId: 'u1', ...valid('undeliverable') })]); // a row claiming to be ours on another customer's list
     expect(await recipientTrust(['u1'], 'a@x.com')).toEqual([]);
   });
 
@@ -44,6 +73,19 @@ describe('recipientTrust', () => {
   it('does not guess: an address shared by so many contacts that ours may be missing throws', async () => {
     mockFind.mockResolvedValue(new Array(200).fill(lead({})));
     await expect(recipientTrust(['u1'], 'a@x.com')).rejects.toThrow('too many contacts share this address');
+  });
+
+  it("counts only our own contacts: any number of another customer's does not stop us", async () => {
+    mockFind.mockResolvedValue([...new Array(500).fill(lead({ listId: 'theirs', userId: 'someone-else', contactStatus: 'unsubscribed' })), lead(valid('deliverable'))]);
+    expect(await recipientTrust(['u1'], 'a@x.com')).toEqual([{ address: 'a@x.com', trust: 'deliverable' }]);
+    expect(await blockedRecipients(['u1'], 'a@x.com')).toEqual([]);
+    const keep = mockFind.mock.calls[0][2]; // the table read leaves them out before its own row limit applies
+    expect([await keep(lead({})), await keep(lead({ listId: 'theirs' }))]).toEqual([true, false]); // whose a row is comes from its list
+  });
+
+  it('names no address in what it throws (it is logged)', async () => {
+    mockFind.mockResolvedValue(new Array(200).fill(lead({})));
+    await expect(recipientTrust(['u1'], 'pat@x.com')).rejects.toThrow(/^(?!.*pat@).*too many contacts/);
   });
 
   it('does not guess: a recipient too long to read throws', async () => {
@@ -236,6 +278,21 @@ describe('recipientTrust', () => {
     expect(unreadableRecipientError).not.toMatch(/another way/);
   });
 
+  it('a recipient entry that is too long to read gets the same "write a plain address" message (a retry cannot fix it), from either guard', () => {
+    const { contactCheckFailureMessage, unreadableRecipientError } = require('../services/contactGuard');
+    expect(contactCheckFailureMessage(new Error('A recipient is too long to check against do-not-contact'))).toBe(unreadableRecipientError);
+    expect(contactCheckFailureMessage(new Error('A recipient is too long to check against email validation'))).toBe(unreadableRecipientError);
+    expect(unreadableRecipientError).toMatch(/very long entry/);
+  });
+
+  it('more than 1,000 recipients get the "split it into smaller sends" message from either guard, not "could not check"', () => {
+    const { contactCheckFailureMessage, unverifiedContactError, tooManyRecipientsError } = require('../services/contactGuard');
+    expect(contactCheckFailureMessage(new Error('Too many recipients to check against do-not-contact'))).toBe(tooManyRecipientsError);
+    expect(contactCheckFailureMessage(new Error('Too many recipients to check against email validation'))).toBe(tooManyRecipientsError);
+    expect(tooManyRecipientsError).toMatch(/smaller sends/);
+    expect(tooManyRecipientsError).not.toBe(unverifiedContactError);
+  });
+
   it.each([
     'dead\uFF20lead.com',
     'Ok <ok@x.com>, dead\uFE6Blead.com',
@@ -249,6 +306,22 @@ describe('recipientTrust', () => {
   it('an address with a decomposed accent (o + combining diaeresis) is still read', async () => {
     mockFind.mockResolvedValue([]);
     await expect(recipientTrust(['u1'], 'jo\u0308rg@m\u00FCnchen.de')).resolves.toBeDefined();
+  });
+
+  it('variation selectors and other default-ignorable characters hide nothing: the address is refused', async () => {
+    mockFind.mockResolvedValue([]);
+    await expect(recipientTrust(['u1'], 'dead@le\uFE0Fad.com')).rejects.toThrow('could not be read');
+    await expect(recipientTrust(['u1'], 'dead@lead.com\u{E0020}')).rejects.toThrow('could not be read');
+  });
+
+  it("an apostrophe address is looked up as written AND as its tail (it may be quoting): both for validation and for do-not-contact, failing safe", async () => {
+    const { blockedRecipients } = require('../services/contactGuard');
+    mockFind.mockResolvedValue([]);
+    await recipientTrust(['u1'], "o'brien@x.com");
+    expect(mockFind.mock.calls.map((c) => c[0]).sort()).toEqual(["brien@x.com", "o'brien@x.com"]);
+    mockFind.mockClear();
+    await blockedRecipients(['u1'], "o'brien@x.com");
+    expect(mockFind.mock.calls.map((c) => c[0]).sort()).toEqual(["brien@x.com", "o'brien@x.com"]);
   });
 });
 

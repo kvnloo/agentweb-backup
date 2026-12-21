@@ -19,6 +19,8 @@ const ACCOUNT_ID = 'habeb@baldwin.com';
 
 const sendEmail = jest.fn();
 
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/emailProviderService', () => ({
   bootstrapEmailProviders: jest.fn(async () => undefined),
   getEmailProvider: jest.fn(() => ({ sendEmail })),
@@ -29,9 +31,11 @@ jest.mock('../services/emailProviderService', () => ({
 // ENG-3401: the outreach gate looks the recipient up in the CRM; this suite is about the sender's owner, so the lead has no validation record of ours.
 jest.mock('../services/contactGuard', () => ({ recipientTrust: jest.fn(async (_u: any, ...r: any[]) => r.flat().filter((x: any) => typeof x === 'string' && x.includes('@')).map((a: string) => ({ address: a, trust: 'deliverable' }))), blockedRecipients: jest.fn(async () => []) }));
 
-jest.mock('../services/settingsService', () => ({
-  settingsService: { getSetting: jest.fn(), setSetting: jest.fn() },
-}));
+jest.mock('../services/settingsService', () => {
+  const getSetting = jest.fn();
+  // ENG-3401: the same stored value as getSetting, read consistently (a mailbox send checks its limit on it).
+  return { settingsService: { getSetting, getSettingConsistent: (name: string) => getSetting(name), setSetting: jest.fn() } };
+});
 
 jest.mock('../services/db', () => ({
   crmDb: {

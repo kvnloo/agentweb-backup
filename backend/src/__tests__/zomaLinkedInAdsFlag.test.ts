@@ -37,7 +37,7 @@ import { getMetaToolkitManifest } from '../mcp/metaToolkitManifest';
 import { getGoogleToolkitManifest } from '../mcp/googleToolkitManifest';
 import { getXAdsToolkitManifest } from '../mcp/xAdsToolkitManifest';
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
-import { databricksToolView } from '../mcp/zomaDatabricksReadOnly';
+import { databricksToolView } from '../mcp/zomaDatabricksOrigin';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
 import { adsExperienceQuestionText, zomaAdsExperienceOptions, zomaNewToAdsSteps } from '../mcp/zomaAdsExperience';
 import { zomaErrorNextStep } from '../mcp/zomaNextStep';
@@ -331,7 +331,8 @@ describe('flag "true": both tools', () => {
     const tools: any[] = toolkitManifest(false);
     expect(tools.map((t) => t.name)).toEqual(expect.arrayContaining(['linkedin_ads_read', 'linkedin_ads_write']));
     expect(tools.find((t) => t.name === 'linkedin_ads_write').annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
-    expect(databricksToolView(tools).map((t) => t.name)).not.toContain('linkedin_ads_write');
+    // Databricks lists the write tool; its spend-raising confirms need the user's approval (zomaDatabricksApproval.ts).
+    expect(databricksToolView(tools).map((t) => t.name)).toContain('linkedin_ads_write');
   });
 
   it('the write tool is routed to the LinkedIn gateway (its own surface check answers, not the Meta path)', async () => {

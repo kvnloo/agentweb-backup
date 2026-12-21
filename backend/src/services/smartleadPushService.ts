@@ -1,4 +1,4 @@
-import { executeRun, type EngineDeps } from "./smartleadPushEngine";
+import { executeRun, RETRY_BATCH_PREFIX, type EngineDeps } from "./smartleadPushEngine";
 import { buildPreview, PreviewError, type PreviewDeps, type PreviewResult } from "./smartleadPushPreview";
 import { verifyPushToken } from "./smartleadPushToken";
 import { campaignStatusDecision, preflightSequence } from "./smartleadPreflight";
@@ -32,6 +32,8 @@ type Fail = { ok: false; status: number; code: string; message: string; details?
 type Ok<T> = { ok: true } & T;
 export type Result<T> = Ok<T> | Fail;
 
+import { OUTREACH_PAUSED_MESSAGE, OUTREACH_PAUSE_UNVERIFIED_MESSAGE } from "./outreachPause";
+
 const fail = (status: number, code: string, message: string, details?: unknown): Fail => ({ ok: false, status, code, message, ...(details !== undefined ? { details } : {}) });
 
 export interface SmartleadApi {
@@ -55,6 +57,8 @@ export interface PushServiceDeps {
   crm: {
     readLeads(listId: string, after: LeadCursor | null, limit: number): Promise<{ items: Lead[]; hasMore: boolean }>;
     readLeadConsistent(listId: string, leadId: string): Promise<Lead | null>;
+    /** ENG-3401: outreachStop.stoppedEmails. */
+    outreachStopped?(userIds: string[], emails: string[]): Promise<Set<string>>;
     writeMarker: EngineDeps["writeMarker"];
   };
   smartlead: SmartleadApi;
@@ -66,6 +70,11 @@ export interface PushServiceDeps {
   secret: string;
   /** The kill switch. When false nothing starts, resumes or runs; pausing and canceling stay possible. */
   enabled(): boolean;
+  /**
+   * ENG-3401: the account-level outreach pause of these users (services/outreachPause). Null when they may send; a code otherwise ('outreach_pause_unverified'
+   * when it could not be checked). Required, so a service built without it cannot push past a pause.
+   */
+  outreachPaused(userIds: string[]): Promise<"outreach_paused" | "outreach_pause_unverified" | null>;
   now(): Date;
   sleep(ms: number): Promise<void>;
   /** Keeps a background job visible to the shutdown drain (cronJobRegistry.track). */
@@ -209,7 +218,7 @@ export class SmartleadPushService {
         return fail(503, "unavailable", "Smartlead pushing is temporarily unavailable. Nothing was sent. Try again shortly.");
       }
       if (error instanceof PreviewError) {
-        const status = error.code === "campaign_not_found" ? 404 : error.code === "campaign_not_pushable" ? 409 : 400;
+        const status = error.code === "campaign_not_found" ? 404 : error.code === "campaign_not_pushable" ? 409 : error.code === "replied_unverified" ? 503 : 400;
         return fail(status, error.code, error.message);
       }
       if (error instanceof BusyError) return fail(429, "busy", "Several previews are running. Try again in a moment.");
@@ -256,6 +265,8 @@ export class SmartleadPushService {
         getCampaign: () => this.smartleadCall(key.key, () => this.deps.smartlead.getCampaign(apiKey, campaignId)),
         getSequences: () => this.smartleadCall(key.key, () => this.deps.smartlead.getSequences(apiKey, campaignId)),
         getCampaignMailboxes: () => this.deps.smartlead.getMailboxes(apiKey, campaignId),
+        // ENG-3401: the pusher's scopes and the list owner's, as the run reads them (and as group email does).
+        ...(this.deps.crm.outreachStopped ? { outreachStopped: (emails: string[]) => this.deps.crm.outreachStopped!([userId, String(list.list.userId ?? userId)], emails) } : {}),
         now: () => this.deps.now(),
         secret: this.deps.secret,
       };
@@ -368,11 +379,21 @@ export class SmartleadPushService {
     }
   }
 
+  /** ENG-3401: the outreach pause as a refusal of a start or resume (nothing is pushed). */
+  private async pauseRefusal(userIds: Array<string | undefined>): Promise<Fail | null> {
+    const code = await this.deps.outreachPaused(userIds.filter((id): id is string => typeof id === "string" && id !== ""));
+    if (code === "outreach_paused") return fail(423, code, OUTREACH_PAUSED_MESSAGE);
+    if (code) return fail(503, code, OUTREACH_PAUSE_UNVERIFIED_MESSAGE);
+    return null;
+  }
+
   // ── start
 
   start(userId: string, body: Record<string, any>, opts: { channel?: "ui" | "agent" } = {}): Promise<Result<{ run: RunView; started: true } | { run: RunView; started: false }>> {
     return this.guard(async () => {
       if (!this.deps.enabled()) return this.disabled();
+      const paused = await this.pauseRefusal([userId]);
+      if (paused) return paused;
       const token = verifyPushToken(this.deps.secret, body.token, this.deps.now().getTime());
       if (!token || token.userId !== userId) return fail(400, "invalid_token", "This approval has expired or is not valid. Preview the push again.");
       if (body.acknowledgements?.lawfulBasis !== true) return fail(400, "acknowledgement_required", "Confirm that you have a lawful basis to email these contacts.");
@@ -523,6 +544,8 @@ export class SmartleadPushService {
       if (!this.deps.enabled()) return this.disabled();
       const r = await this.runFor(userId, runId);
       if (!r.ok) return r;
+      const paused = await this.pauseRefusal([userId, r.run.pushedBy, r.run.keyOwnerId]);
+      if (paused) return paused;
       if (r.run.status !== "paused" && r.run.status !== "partial") return fail(409, "not_paused", "This push is not paused.");
       if (r.run.startUnconfirmed) {
         // A start that was never confirmed to anyone (it was reported as failed): resuming it would send what the user was told did not start.
@@ -616,6 +639,7 @@ export class SmartleadPushService {
         store: this.deps.db,
         readLeads: (l, a, n) => this.deps.crm.readLeads(l, a, n),
         readLeadConsistent: (l, id) => this.deps.crm.readLeadConsistent(l, id),
+        ...(this.deps.crm.outreachStopped ? { outreachStopped: (emails: string[]) => this.deps.crm.outreachStopped!([run.ownerId, run.pushedBy], emails) } : {}),
         writeMarker: (l, id, k, m) => this.deps.crm.writeMarker(l, id, k, m),
         smartlead: {
           // One quick retry: a POST that backs off for minutes would outlive the lease, and the markers make a resend safe anyway.
@@ -624,7 +648,15 @@ export class SmartleadPushService {
           getSequences: () => this.deps.smartlead.getSequences(apiKey, run.campaignId),
         },
         isDisabled: () => !this.deps.enabled(),
-        ...(run.pushedBy !== run.keyOwnerId ? { stillPermitted: () => this.sharingVerdict(run) } : {}),
+        // ENG-3401: asked before every batch. The account-level outreach pause of the pusher, the connection's owner or the list's owner pauses the
+        // run (the pause reason is the pause code); the person resumes it after outreach is resumed.
+        // A pause that could not be checked (after one retry) is not recorded as a pause: the batch fails and is tried again after the usual backoff,
+        // so a passing read error never needs anybody to resume the run.
+        stillPermitted: async () => {
+          const pauseCode = await this.deps.outreachPaused([run.pushedBy, run.keyOwnerId, (list as { userId?: string }).userId].filter((id): id is string => typeof id === "string" && id !== ""));
+          if (pauseCode === "outreach_pause_unverified") return `${RETRY_BATCH_PREFIX}${pauseCode}`;
+          return pauseCode ?? (run.pushedBy !== run.keyOwnerId ? await this.sharingVerdict(run) : null);
+        },
         onSmartleadError: error => { void this.deps.reportFailure(resolved, error).catch(() => undefined); },
         sleep: ms => this.deps.sleep(ms),
         now: () => this.deps.now(),

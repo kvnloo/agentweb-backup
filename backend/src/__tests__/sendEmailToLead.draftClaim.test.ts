@@ -9,6 +9,9 @@
  */
 
 const mockResendSendEmail = jest.fn();
+jest.mock('../services/outreachStop', () => ({ stoppedRecipients: async () => [] })); // has its own tests
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/resendService', () => ({
   resendService: { sendEmail: (...args: any[]) => mockResendSendEmail(...args) },
 }));
@@ -35,6 +38,7 @@ jest.mock('../services/contactGuard', () => ({
   blockedRecipients: jest.fn(async () => []),
   recipientTrust: jest.fn(async (_u: any, ...r: any[]) => r.flat().filter((x: any) => typeof x === 'string' && x.includes('@')).map((a: string) => ({ address: a, trust: 'deliverable' }))),
   blockedMessage: (b: string[]) => `Not sent: ${b.join(', ')}`,
+  contactCheckFailureMessage: () => 'Not sent: could not check',
 }));
 
 jest.mock('../services/crmAccessControl', () => ({
@@ -85,6 +89,7 @@ jest.mock('../services/db', () => ({
       row.claimToken = null;
     }),
   },
+  userDb: { getUserById: jest.fn(async () => ({ userId: OWNER, emailDomains: [{ domain: 'acme.com' }] })) }, // ENG-3401: the sender's domain is the account's own
 }));
 
 import { agentModeService } from '../services/agentModeService';
@@ -126,6 +131,18 @@ describe('sendEmailToLead — atomic draft claim (ENG-2984)', () => {
     const loser = results.find((r: any) => !r.success);
     expect(loser.message).toBe('Email draft already sent or changed');
     expect(row.emailDraft).toBeNull();
+  });
+
+  it('ENG-3401: an address that opted out on another lead of ours is not emailed, nor is one that cannot be checked; the draft stays', async () => {
+    const guard = require('../services/contactGuard');
+    guard.blockedRecipients.mockResolvedValueOnce(['lead@contractor.com']);
+    expect(await send()).toMatchObject({ success: false, reason: 'do_not_contact', code: 409 });
+    expect(guard.blockedRecipients).toHaveBeenCalledWith([OWNER, OWNER], 'lead@contractor.com');
+    guard.blockedRecipients.mockRejectedValueOnce(new Error('throttled'));
+    expect(await send()).toMatchObject({ success: false, reason: 'do_not_contact_unverified', code: 503 });
+    expect(mockResendSendEmail).not.toHaveBeenCalled();
+    expect(row.emailDraft).toEqual(DRAFT);
+    expect(row.claimedAt).toBeNull();
   });
 
   it('claims the draft before the provider is called', async () => {
@@ -226,4 +243,16 @@ describe('sendEmailToLead — atomic draft claim (ENG-2984)', () => {
     expect(row.emailDraft).toEqual(DRAFT);
     expect(row.claimToken).toBe('tok-replacement');
   });
+});
+
+it('ENG-3401: a paused account sends nothing and keeps the draft, unclaimed, for later', async () => {
+  const { outreachPauseRefusal } = jest.requireMock('../services/outreachPause');
+  row.emailDraft = { ...DRAFT }; row.claimedAt = null; row.claimToken = null;
+  mockResendSendEmail.mockClear();
+  outreachPauseRefusal.mockResolvedValueOnce({ status: 423, code: 'outreach_paused', message: 'Outreach is paused for this account.' });
+  const { sendEmailToLead } = await import('../emma/impl/leads');
+  expect(await sendEmailToLead('list-1', 'lead-1', OWNER)).toEqual(expect.objectContaining({ success: false, blocked: true, reason: 'outreach_paused', error: 'Outreach is paused for this account.' }));
+  expect(mockResendSendEmail).not.toHaveBeenCalled();
+  expect(row.emailDraft).toEqual(DRAFT);
+  expect(row.claimToken).toBeNull();
 });

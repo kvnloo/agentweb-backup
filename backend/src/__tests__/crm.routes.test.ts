@@ -1,6 +1,8 @@
 // Unit tests for CRM routes
 
 // Mock server and templates controller FIRST before any imports
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../server', () => ({
   io: {
     to: jest.fn().mockReturnValue({
@@ -55,6 +57,11 @@ jest.mock('../services/db', () => ({
     getLeadListsByUserId: jest.fn(),
     createLeadList: jest.fn(),
     getLeadListById: jest.fn(),
+    // ENG-3401: the email checks read list owners in one batch; answered from the getLeadListById mock each test sets.
+    getLeadListOwners: jest.fn(async (ids: string[]) => {
+      const { crmDb } = jest.requireMock('../services/db');
+      return new Map(await Promise.all(ids.map(async (id) => [id, ((await crmDb.getLeadListById(id)) as any)?.userId || undefined] as const)));
+    }),
     updateLeadList: jest.fn(),
     deleteLeadList: jest.fn(),
     getLeadsByListId: jest.fn(),
@@ -105,12 +112,11 @@ jest.mock('../utils/llmService', () => ({
   createLLMService: jest.fn(),
 }));
 
-jest.mock('../services/settingsService', () => ({
-  settingsService: {
-    getSetting: jest.fn(),
-    setSetting: jest.fn(),
-  }
-}));
+jest.mock('../services/settingsService', () => {
+  const getSetting = jest.fn();
+  // ENG-3401: the same stored value as getSetting, read consistently (a mailbox send checks its limit on it).
+  return { settingsService: { getSetting, getSettingConsistent: (name: string) => getSetting(name), setSetting: jest.fn() } };
+});
 
 jest.mock('../services/resendService', () => ({
   resendService: {
@@ -1703,6 +1709,11 @@ describe('CRM Routes', () => {
   });
 
   describe('POST /api/crm/lists/:listId/leads/:leadId/send-email', () => {
+    beforeEach(() => {
+      // ENG-3401: the sender's domain is the account's own.
+      (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'test-user-id', emailDomains: [{ domain: 'example.com' }] });
+    });
+
     it('should send email and remove draft', async () => {
       const mockList = {
         listId: 'list1',
@@ -2111,6 +2122,11 @@ describe('CRM Routes', () => {
   });
 
   describe('POST /api/crm/lists/:listId/leads/:leadId/reply-email', () => {
+    beforeEach(() => {
+      // ENG-3401: the sender's domain is the account's own.
+      (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'test-user-id', emailDomains: [{ domain: 'example.com' }] });
+    });
+
     const findHandler = () =>
       router.stack.find((r: any) =>
         r.route?.path === '/lists/:listId/leads/:leadId/reply-email' && r.route?.methods?.post

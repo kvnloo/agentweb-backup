@@ -5,6 +5,8 @@ import { WebhookRequiredHeaders } from 'svix';
 import { webhookService, ResendWebhookEvent } from '../services/webhookService';
 import { emitResendEngagementSignal } from '../services/serverSignalEmitter';
 import { emailEventsDb } from '../services/emailEventsDb';
+import { classifyResendReply } from '../services/resendReplyClass';
+import { classifyNativeBounceWithBasis } from '../services/dripNativeMailCheck';
 import { leadListAlertService } from '../services/leadListAlertService';
 import { crmDb, userDb, tempEmailDb } from '../services/db';
 import { dripSequenceDb } from '../services/dripSequenceDb';
@@ -45,6 +47,10 @@ import { fillBlankCustomFields, phoneDedupeKey, phoneNamesConflict, phoneNameSee
 import { findPhoneMatch } from '../services/phoneLeadMatch';
 import { upsertSessionLead } from '../services/sessionUpsertService';
 import { claimLeadSubmission, completeLeadSubmission, releaseLeadSubmission, resolveSubmissionKey } from '../services/leadSubmissionIdempotency';
+import { senderAddressProblem, formatFromLine, isSenderCheckFailure } from '../services/senderAddressPolicy';
+import { leadAddressVerdicts } from '../services/contactGuard';
+import { emailTrust } from '../services/emailTrust';
+import { getGroupEmailRecipientIssue } from '../utils/groupEmailRecipientValidation';
 
 // ─── HubSpot signature helpers ────────────────────────────────────────────────
 
@@ -403,6 +409,16 @@ router.post('/resend', async (req: express.Request, res: express.Response) => {
       case 'email.received': {
         const toAddresses = Array.isArray(event.data.to) ? event.data.to : [event.data.to];
         console.log(`Email received: ${event.data.email_id} from ${event.data.from} to ${toAddresses.join(', ')}`);
+        // ENG-3401 (AR): is it a person's reply or a machine's (an automatic reply, a bounce, a receipt)? Read after this webhook is answered (no wait,
+        // so Resend does not retry and duplicate) and stored on the event; until then, and if the read fails, the reply counts (dripEngagementExit).
+        if (!isEmmaEvent) {
+          void classifyResendReply(eventId, event.data, {
+            getReceivedEmail: (id, deadline) => resendService.getReceivedEmailForClassify(id, deadline),
+            setReplyClass: (id, verdict, bounce) => emailEventsDb.setReplyClass(id, verdict, bounce),
+            readBounce: (message, to) => classifyNativeBounceWithBasis({ ...message, deliveryStatusText: message.deliveryStatusText ?? '' }, to),
+            log: (line) => console.log(line),
+          });
+        }
         if (emmaEmailService.isEmmaEmail(toAddresses)) {
           // Process asynchronously - don't block webhook response
           void (async () => {
@@ -1556,11 +1572,51 @@ router.post('/forward-lead', async (req: express.Request, res: express.Response)
                       autoSendStatus = 'skipped_lemlist';
                     }
 
+                    // ENG-3401: nor when the address opted out on another lead of this account, or validation found it undeliverable. A check that fails sends nothing.
+                    if (!autoSendStatus) {
+                      const address = String(leadEmail).trim().toLowerCase();
+                      const verdict = getGroupEmailRecipientIssue(address) !== 'malformed' ? await leadAddressVerdicts([leadList.userId], [address]).then((m) => m.get(address)).catch(() => undefined) : undefined;
+                      if (verdict?.blocked) autoSendStatus = 'skipped_do_not_contact';
+                      else if (!verdict || verdict.unsure) autoSendStatus = 'skipped_contact_check_failed';
+                      else if ((verdict.trust === 'unvalidated' ? emailTrust(freshLead ?? lead) : verdict.trust) === 'undeliverable') autoSendStatus = 'skipped_undeliverable';
+                      if (autoSendStatus) console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId}: ${autoSendStatus}`);
+                    }
+                    // ENG-3401: a person who replied to our outreach gets no automated email, this one included: a form post proves nothing about who sent
+                    // it (anybody can post anybody's address), so it does not bring them back. When that cannot be read, nothing is sent.
+                    if (!autoSendStatus) {
+                      try {
+                        const { stoppedAmong, isStoppedLead } = await import('../services/outreachStop');
+                        if (isStoppedLead(await stoppedAmong([leadList.userId], [leadEmail]), { email: leadEmail })) {
+                          console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId} replied to earlier outreach`);
+                          autoSendStatus = 'skipped_replied';
+                        }
+                      } catch (err) {
+                        console.error(`Auto send skipped: could not check whether lead ${lead.leadId} replied to earlier outreach:`, (err as Error)?.name);
+                        autoSendStatus = 'skipped_replied_unverified';
+                      }
+                    }
+                    // ENG-3401: the account-level outreach pause (strict: a pause that cannot be checked skips the send too). The draft is kept. A pause that
+                    // could not be checked (the read already retried once) is looked at once more after AUTO_SEND_PAUSE_RECHECK_MS, in this process, before the
+                    // send is given up; then the owner's alert says the draft is saved for them to send.
+                    if (!autoSendStatus) {
+                      const pauseModule = await import('../services/outreachPause');
+                      let pauseRefusal = await pauseModule.outreachPauseRefusal([leadList.userId]);
+                      if (pauseRefusal?.code === 'outreach_pause_unverified') {
+                        await new Promise((resolve) => setTimeout(resolve, pauseModule.AUTO_SEND_PAUSE_RECHECK_MS));
+                        pauseRefusal = await pauseModule.outreachPauseRefusal([leadList.userId]);
+                      }
+                      if (pauseRefusal) {
+                        console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId}: ${pauseRefusal.code}`);
+                        autoSendStatus = pauseRefusal.code === 'outreach_paused' ? 'skipped_outreach_paused' : 'skipped_outreach_pause_unverified';
+                      }
+                    }
+
                     if (!autoSendStatus) {
                       // Resolve sender
                       const sendersResult = await agentModeService.getCrmSenders(leadList.userId);
                       let senderEmail: string | undefined;
                       let senderFromName: string | undefined;
+                      let senderProblem: string | null = null;
 
                       if (sendersResult?.success && sendersResult.senders.length > 0) {
                         const sender = (leadList.listSenderId
@@ -1594,9 +1650,13 @@ router.post('/forward-lead', async (req: express.Request, res: express.Response)
                       } else if (!senderEmail || !senderFromName) {
                         console.error('Auto send skipped: no sender configured for user', leadList.userId);
                         autoSendStatus = 'skipped_no_sender';
+                      } else if ((senderProblem = await senderAddressProblem(leadList.userId, senderEmail, senderFromName))) {
+                        // ENG-3401: the sender address must be on one of the list owner's own sending domains; a rule that could not be read is not a refusal.
+                        autoSendStatus = isSenderCheckFailure(senderProblem) ? 'skipped_sender_check_failed' : 'skipped_sender_not_allowed';
+                        console.error(`Auto send skipped (${autoSendStatus}) for account`, leadList.userId);
                       } else {
                         try {
-                          const from = `${senderFromName} <${senderEmail}>`;
+                          const from = formatFromLine(senderEmail, senderFromName);
                           await resendService.sendEmail({
                             from,
                             to: leadEmail,

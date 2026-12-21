@@ -36,6 +36,7 @@ import { isMetaAdAccount } from '../services/metaTokenRefresh';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { metaChangeReview } from './zomaChangeReview';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import { flattenNestedCampaignCreate } from '../services/agentMode/metaCampaignCreateParams';
 import { metaPageAccessRefusalText } from './metaPageAccessRefusal';
@@ -429,7 +430,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   }
 
   // Currency echo + minor units, via the same normalizer the writers use.
-  let money: { params: any; confirmation: string } = { params, confirmation: '' };
+  let money: { params: any; currency?: string; confirmation: string } = { params, confirmation: '' };
   if (MONEY_FIELDS.some((f) => params[f] !== undefined)) {
     try {
       money = await deps.previewMoney(userId, accountId, params);
@@ -589,7 +590,18 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     ...trackingLines,
     statusLine(action, params),
   ].filter(Boolean).join('\n');
-  const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText });
+  const review = metaChangeReview({
+    entity, action, accountId,
+    accountName: (findMetaAdAccount(accounts, accountId) as any)?.account_name,
+    params, minorParams: money.params, currency: money.currency, prior,
+    addedBidStrategy: action === 'UPDATE' && entity === 'CAMPAIGN' ? campaignBidStrategyDefault(params, prior) || undefined : undefined,
+    notes: [
+      params.targeting !== undefined ? 'The new targeting replaces the current targeting completely; anything not in it is removed.' : '',
+      scheduleChange && prior?.status === 'ACTIVE' ? 'This ad set is running: the new schedule can start or extend delivery, and spending, as soon as it is applied.' : '',
+      tracking && 'waived' in tracking ? 'Meta\'s tracking check blocks this launch. Approving launches it anyway, so Meta may not be able to measure conversions from it.' : '',
+    ],
+  });
+  const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText, review });
 
   if (confirm !== true) {
     // Shadow mode (ENG-3267): no standing authorization is passed; classification is telemetry only.
