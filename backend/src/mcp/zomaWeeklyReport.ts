@@ -1135,11 +1135,12 @@ async function xAdsWeek(account: any, accountId: string, win: AdsWindows, statsC
     console.error(`[zoma-weekly-report] x_ads account not read: it needs ${needed} stats calls and ${left} are left for this X login in this pass`);
     return { platform: 'x_ads', status: 'unreadable' };
   }
-  statsCallsLeft.set(token, left - needed);
   const windows: XStatsWindow[] = [];
   for (let i = 0; i < ids.length; i += X_STATS_IDS_PER_CALL) {
     for (const w of dateWindows) {
       for (const placement of X_STATS_PLACEMENTS) {
+        // Charged per attempt, so an account that fails early leaves the rest of its share to the next one.
+        statsCallsLeft.set(token, (statsCallsLeft.get(token) ?? X_STATS_CALLS_PER_TOKEN) - 1);
         const body = await call('stats', () =>
           xAdsRequest({
             credentials,

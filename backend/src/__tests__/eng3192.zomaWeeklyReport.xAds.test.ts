@@ -191,6 +191,19 @@ describe('getAdsWeeks: X Ads', () => {
     expect(statsCalls()).toHaveLength(270);
   });
 
+  it('on the final tick, an account that fails on its first stats call does not use up the shared limit of the next one', async () => {
+    const campaigns = Array.from({ length: 300 }, (_, i) => ({ id: `c${i}`, name: `C ${i}`, micro: 1_000_000 }));
+    const sameLogin = { access_token: 'enc-token-shared', access_token_secret: 'enc-secret-shared' };
+    accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc', sameLogin), xAccount('def', sameLogin)]);
+    const answers = xAnswers(campaigns);
+    mockRequest.mockImplementation(async (o: any) => {
+      if (o.path === '/stats/accounts/abc') throw new XAdsApiError('X Ads API 500: down', 500);
+      return answers(o);
+    });
+    expect((await read({ final: true }))[0]).toMatchObject({ status: 'delivered', ads: { spend: 300 * 7, notIncluded: 1 } });
+    expect(statsCalls()).toHaveLength(1 + 135);
+  });
+
   it('follows the campaign list cursor; a list that does not end fails the read instead of totalling part of the account', async () => {
     accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc')]);
     mockRequest.mockImplementation(async (o: any) => {
