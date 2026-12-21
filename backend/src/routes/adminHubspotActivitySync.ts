@@ -4,7 +4,8 @@
  *   PUT /api/admin/hubspot-activity-sync/:userId          { enabled?, mapping?, hubspotAccountId?, timeZone?, logTimeline? }
  *                                                         enabling validates against the portal (reads only); refused with the problems
  *   PUT /api/admin/hubspot-activity-sync-kill-switch      { on: boolean }   stops (or resumes) every write by this feature, all accounts
- * The setting is per account scope: the user's organisation when they have one, otherwise the user (as outreach pause and reply stops).
+ * The setting is per account scope: the user's organisation when they have one, otherwise the user (as outreach pause and reply stops). Every response
+ * says so in `appliesTo`. Switched on without a mapping, an account writes the lead status (and the timeline) only: a mapping is always set explicitly.
  */
 import express, { type Request, type RequestHandler, type Response } from 'express';
 import { authenticateToken, personRequest } from '../middleware/auth';
@@ -13,7 +14,7 @@ import { userDb } from '../services/db';
 import { HubSpotService } from '../services/hubspotService';
 import { scopeOf } from '../services/outreachStopStore';
 import {
-  DEFAULT_MAPPING, getActivitySyncConfig, getActivitySyncStatus, isKillSwitchOn, isValidTimeZone, parseMapping, saveActivitySyncConfig, setKillSwitch,
+  getActivitySyncConfig, getActivitySyncStatus, isKillSwitchOn, isValidTimeZone, parseMapping, saveActivitySyncConfig, setKillSwitch,
   type ActivitySyncConfig,
 } from '../services/hubspotActivitySettings';
 import { pendingActivityCount } from '../services/hubspotActivityStore';
@@ -35,6 +36,11 @@ export function createAdminHubspotActivityRouter(deps: AdminHubspotActivityDeps 
   const actor = (req: Request) => String((req as any).user?.email || (req as any).user?.userId || 'admin').slice(0, 200);
   const personOnly: RequestHandler = (req, res, next) => (personRequest(req) ? next() : res.status(403).json({ error: 'Only a person in their own admin session can change this.' }));
 
+  /** Who the setting covers, in words: an org-wide setting uses each member's own (or the org's shared) connection to the chosen portal. */
+  const appliesTo = (scope: string, portal?: string): string => (scope.startsWith('org:')
+    ? `Every member of organisation ${scope.slice(4)}: each member's sends and replies are written to HubSpot account ${portal ?? '(not chosen yet)'} through that member's own connection to it or the organisation's shared one. A member with neither gets the outcome no_hubspot; nothing is written to any other HubSpot account.`
+    : `This user only (no organisation). Their sends and replies are written to HubSpot account ${portal ?? '(not chosen yet)'}.`);
+
   const scopeFor = async (req: Request, res: Response): Promise<string | null> => {
     const userId = String(req.params.userId ?? '');
     if (!USER_ID.test(userId)) { res.status(400).json({ error: 'Invalid userId' }); return null; }
@@ -49,7 +55,7 @@ export function createAdminHubspotActivityRouter(deps: AdminHubspotActivityDeps 
       const [config, status, killSwitch, pending] = await Promise.all([
         getActivitySyncConfig(scope, { fresh: true }), getActivitySyncStatus(scope), isKillSwitchOn({ fresh: true }), pendingActivityCount(scope).catch(() => null),
       ]);
-      res.json({ scope, config, status, killSwitch, pending });
+      res.json({ scope, appliesTo: appliesTo(scope, config.hubspotAccountId), config, status, killSwitch, pending });
     } catch (err) {
       console.error('[admin hubspot-activity] read failed:', (err as Error)?.name);
       res.status(500).json({ error: 'Could not read the HubSpot activity sync settings.' });
@@ -77,7 +83,6 @@ export function createAdminHubspotActivityRouter(deps: AdminHubspotActivityDeps 
 
       let validation: Awaited<ReturnType<typeof validateAgainstPortal>> | undefined;
       if (next.enabled) {
-        if (body.mapping === undefined && next.mapping.length === 0) next.mapping = DEFAULT_MAPPING.map((m) => ({ ...m }));
         let svc: HubSpotService;
         try {
           // Without an explicit hubspotAccountId this only succeeds when the user has exactly one HubSpot connection (several = refused, the admin must
@@ -93,7 +98,7 @@ export function createAdminHubspotActivityRouter(deps: AdminHubspotActivityDeps 
       }
       const saved = await saveActivitySyncConfig(scope, next, actor(req));
       console.log(`[admin hubspot-activity] ${scope} ${saved.enabled ? 'enabled' : 'disabled'} by an admin`);
-      res.json({ scope, config: saved, ...(validation ? { timeline: validation.timeline, grantedScopes: validation.grantedScopes ?? null } : {}) });
+      res.json({ scope, appliesTo: appliesTo(scope, saved.hubspotAccountId), config: saved, ...(validation ? { timeline: validation.timeline, grantedScopes: validation.grantedScopes ?? null } : {}) });
     } catch (err) {
       console.error('[admin hubspot-activity] write failed:', (err as Error)?.name);
       res.status(500).json({ error: 'Could not save the HubSpot activity sync settings.' });

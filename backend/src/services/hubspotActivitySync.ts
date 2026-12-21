@@ -23,8 +23,8 @@ import {
   type ActivitySyncConfig, type PropertyMapping,
 } from './hubspotActivitySettings';
 import {
-  claimActivity, deferActivity, dueActivities, enqueueActivity, finishActivity, lockPerson, rescheduleActivity, saveProgress,
-  SUBJECT_MAX, TEXT_MAX, type ActivityKind, type QueueItem,
+  claimActivity, confirmHold, deferActivity, dueActivities, enqueueActivity, finishActivity, LEDGER_DAYS, lockContact, lockPerson, rescheduleActivity, saveProgress,
+  SUBJECT_MAX, TEXT_MAX, type ActivityKind, type HeldLock, type QueueItem,
 } from './hubspotActivityStore';
 
 // ─── Lead status ordering ───────────────────────────────────────────────
@@ -33,17 +33,22 @@ import {
 const NOT_WORKED = new Set(['', 'NEW', 'OPEN']);
 export const STATUS_ATTEMPTED = 'ATTEMPTED_TO_CONTACT';
 export const STATUS_CONNECTED = 'CONNECTED';
+export const STATUS_UNQUALIFIED = 'UNQUALIFIED';
 
 /**
- * The hs_lead_status this event may write, or null to leave it as it is. Only three states are ours: not worked (unset, NEW, OPEN)
- * -> ATTEMPTED_TO_CONTACT -> CONNECTED. Every other value (CONNECTED itself, IN_PROGRESS, OPEN_DEAL, UNQUALIFIED, BAD_TIMING, any custom
- * option) was set by a person or a later process and is never changed: HubSpot's options are not one progression, and a value we do
- * not know is not ours to rank. UNQUALIFIED + a reply stays UNQUALIFIED (Keensight marks bounced and opted-out leads so); the reply
- * still goes on the timeline for a person to judge.
+ * The hs_lead_status this event may write, or null to leave it as it is. Only these states are ours: not worked (unset, NEW, OPEN)
+ * -> ATTEMPTED_TO_CONTACT -> CONNECTED, and UNQUALIFIED for a reply that asks to stop. Every other value (IN_PROGRESS, OPEN_DEAL, BAD_TIMING,
+ * UNQUALIFIED itself, any custom option) was set by a person or a later process and is never changed: HubSpot's options are not one
+ * progression, and a value we do not know is not ours to rank.
+ *   sent                      ATTEMPTED_TO_CONTACT from unset, NEW, OPEN
+ *   replied                   CONNECTED from unset, NEW, OPEN, ATTEMPTED_TO_CONTACT (a "not interested" reply included: they answered)
+ *   replied, asked to stop    UNQUALIFIED from unset, NEW, OPEN, ATTEMPTED_TO_CONTACT, CONNECTED (Keensight marks opted-out leads so)
+ * UNQUALIFIED is never lifted automatically: a reply from an UNQUALIFIED lead goes on the timeline for a person to judge.
  */
-export function decideLeadStatus(kind: ActivityKind, current: unknown): string | null {
+export function decideLeadStatus(kind: ActivityKind, current: unknown, askedToStop = false): string | null {
   const cur = String(current ?? '').trim().toUpperCase();
   if (kind === 'sent') return NOT_WORKED.has(cur) ? STATUS_ATTEMPTED : null;
+  if (askedToStop) return NOT_WORKED.has(cur) || cur === STATUS_ATTEMPTED || cur === STATUS_CONNECTED ? STATUS_UNQUALIFIED : null;
   return NOT_WORKED.has(cur) || cur === STATUS_ATTEMPTED ? STATUS_CONNECTED : null;
 }
 
@@ -72,11 +77,12 @@ export function planContactWrite(
   defs: Map<string, PropertyDef | null>,
   config: Pick<ActivitySyncConfig, 'mapping' | 'timeZone'>,
   at: Date,
+  askedToStop = false,
 ): { properties: Record<string, string>; warnings: string[]; skippedExisting: string[] } {
   const properties: Record<string, string> = {};
   const warnings: string[] = [];
   const skippedExisting: string[] = [];
-  const target = decideLeadStatus(kind, current.hs_lead_status);
+  const target = decideLeadStatus(kind, current.hs_lead_status, askedToStop);
   if (target) {
     const def = defs.get('hs_lead_status');
     const option = def?.options.find((o) => o.value.toUpperCase() === target);
@@ -141,7 +147,9 @@ const mergeMulti = (existing: string, add: string): string => {
 
 const esc = (s: string): string => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
-export function emailEngagementProperties(item: Pick<QueueItem, 'kind' | 'at' | 'subject' | 'text' | 'address' | 'mailbox'>): Record<string, string> {
+export const ASKED_TO_STOP_LABEL = 'Asked to stop (detected by AgentWeb)';
+
+export function emailEngagementProperties(item: Pick<QueueItem, 'kind' | 'at' | 'subject' | 'text' | 'address' | 'mailbox' | 'askedToStop'>): Record<string, string> {
   const sent = item.kind === 'sent';
   const from = sent ? item.mailbox : item.address;
   const to = sent ? item.address : item.mailbox;
@@ -150,15 +158,15 @@ export function emailEngagementProperties(item: Pick<QueueItem, 'kind' | 'at' | 
     hs_email_direction: sent ? 'EMAIL' : 'INCOMING_EMAIL',
     hs_email_status: 'SENT',
     hs_email_subject: (item.subject ?? '').slice(0, SUBJECT_MAX),
-    hs_email_text: (item.text ?? '').slice(0, TEXT_MAX),
+    hs_email_text: `${!sent && item.askedToStop ? `${ASKED_TO_STOP_LABEL}\n\n` : ''}${(item.text ?? '').slice(0, TEXT_MAX)}`,
     hs_email_headers: JSON.stringify({ ...(from ? { from: { email: from } } : {}), ...(to ? { to: [{ email: to }] } : {}) }),
   };
 }
 
 /** A note that is clearly an email log. Every value from the email is escaped: a reply's text is anyone's words. */
-export function noteEngagementProperties(item: Pick<QueueItem, 'kind' | 'at' | 'subject' | 'text' | 'address' | 'mailbox'>): Record<string, string> {
+export function noteEngagementProperties(item: Pick<QueueItem, 'kind' | 'at' | 'subject' | 'text' | 'address' | 'mailbox' | 'askedToStop'>): Record<string, string> {
   const sent = item.kind === 'sent';
-  const title = sent ? 'Email sent by AgentWeb' : 'Reply received (detected by AgentWeb)';
+  const title = sent ? 'Email sent by AgentWeb' : item.askedToStop ? ASKED_TO_STOP_LABEL : 'Reply received (detected by AgentWeb)';
   const lines = [
     sent ? `To: ${esc(item.address)}` : `From: ${esc(item.address)}`,
     ...(item.mailbox ? [sent ? `From: ${esc(item.mailbox)}` : `To: ${esc(item.mailbox)}`] : []),
@@ -186,6 +194,8 @@ export interface ActivityNotice {
   html?: string;
   text?: string;
   mailbox?: string;
+  /** replied: the reply check read it as a request to stop / unsubscribe (readOptOut opt_out or readOutreachReply stop). */
+  askedToStop?: boolean;
 }
 
 let enabledInJest = false;
@@ -209,6 +219,12 @@ export function splitAddresses(value: unknown): string[] {
 }
 
 const MAX_IN_FLIGHT = 4;
+/**
+ * An event older than this is not queued. The ledger that makes an event once-only lives LEDGER_DAYS from when the event was queued, so an event
+ * whose time is older than that can no longer be told apart from a re-detection (a long enrolment's reply check searches back to enrolledAt):
+ * queuing it again could log the same reply twice. A week of margin.
+ */
+export const MAX_EVENT_AGE_MS = (LEDGER_DAYS - 7) * 86_400_000;
 let inFlight = 0;
 let enqueueFailures = 0;
 export const hubspotActivityEnqueueFailures = (): number => enqueueFailures;
@@ -240,12 +256,16 @@ export function notifyHubSpotActivity(notice: ActivityNotice): void {
   }
 }
 
+/**
+ * Queues the event when the account is switched on. The kill switch HOLDS events: they are queued and wait (the worker defers them) until it is
+ * off, for up to the queue's TTL (30 days). OFF for the account: nothing is queued.
+ */
 async function admit(notice: ActivityNotice, addresses: string[]): Promise<void> {
-  if (await isKillSwitchOn()) return;
   const scope = await scopeOf(notice.userId);
   const config = await getActivitySyncConfig(scope);
   if (!config.enabled) return; // OFF: nothing is written anywhere
   const at = Number.isFinite(Date.parse(notice.at ?? '')) ? new Date(Date.parse(notice.at!)).toISOString() : new Date().toISOString();
+  if (Date.parse(at) < Date.now() - MAX_EVENT_AGE_MS) return; // older than the ledger remembers (M2)
   const text = notice.text ?? (notice.html ? htmlToPlainText(notice.html) : '');
   for (const address of addresses) {
     const { admitted, id } = await enqueueActivity(`${notice.kind}|${scope}|${address}|${notice.dedupeKey}`, {
@@ -253,15 +273,22 @@ async function admit(notice: ActivityNotice, addresses: string[]): Promise<void>
       ...(notice.subject ? { subject: notice.subject } : {}),
       ...(text ? { text } : {}),
       ...(notice.mailbox ? { mailbox: notice.mailbox } : {}),
+      ...(notice.kind === 'replied' && notice.askedToStop === true ? { askedToStop: true } : {}),
     });
-    if (admitted && inFlight < MAX_IN_FLIGHT) await runOne(id); // otherwise the sweep takes it
+    if (admitted && inFlight < MAX_IN_FLIGHT && !(await isKillSwitchOn())) await runOne(id); // otherwise the sweep takes it (once the switch is off)
   }
 }
 
 // ─── Worker ─────────────────────────────────────────────────────────────
 
+/**
+ * Time budget of one try. No write to HubSpot starts after DEADLINE_MS; each write is one call bounded by the client's 15 s timeout (no 429
+ * sleep: ACTIVITY_CALL) plus at most one token refresh (15 s). So every write ends by DEADLINE_MS + 30 s = 105 s, inside the lease (120 s),
+ * which is inside every lock (150 s). Before each write the lease and the locks are re-confirmed (confirmHold); a holder that lost one stops.
+ */
 export const LEASE_MS = 120_000;
-const LOCK_MS = 90_000;
+export const LOCK_MS = 150_000;
+export const DEADLINE_MS = 75_000;
 export const MAX_TRIES = 6;
 const BACKOFF_MS = [30_000, 120_000, 600_000, 1_800_000, 7_200_000, 21_600_000];
 const EMAIL_REFUSED_MS = 6 * 3600_000;
@@ -341,17 +368,31 @@ export async function runOne(id: string): Promise<string> {
 }
 
 async function finish(item: QueueItem, outcome: string, result: Record<string, string | number | boolean> = {}, extra: Parameters<typeof recordActivityOutcome>[2] = {}): Promise<string> {
-  await finishActivity(item.id, outcome, result);
+  await finishActivity(item.id, outcome, result, item.claimedUntil);
   await recordActivityOutcome(item.scope, outcome, extra);
   return outcome;
 }
 
+/** This holder lost its lease or a lock: it stops at once and leaves the item to whoever has it (or to the next sweep). */
+class HoldLost extends Error { constructor() { super('hold lost'); this.name = 'HoldLost'; } }
+/** The try ran out of its time budget before a write: it is put back for a new try. */
+class DeadlineHit extends Error { constructor() { super('deadline'); this.name = 'DeadlineHit'; } }
+/** A refusal with an answer (4xx, 429): the create certainly made nothing. A timeout, a network error or a 5xx may have made it. */
+const definitelyNotCreated = (e: any) => { const st = Number(e?.response?.status); return Number.isFinite(st) && st > 0 && st < 500; };
+
 async function processItem(item: QueueItem): Promise<string> {
-  if (await isKillSwitchOn({ fresh: true })) { await deferActivity(item.id, Date.now() + KILL_DEFER_MS, 'kill_switch'); return 'kill_switch'; }
+  const started = Date.now();
+  if (await isKillSwitchOn({ fresh: true })) { await deferActivity(item.id, Date.now() + KILL_DEFER_MS, 'kill_switch', item.claimedUntil); return 'kill_switch'; }
   const scopePause = pausedUntil.get(`scope:${item.scope}`) ?? 0;
-  if (scopePause > Date.now()) { await deferActivity(item.id, scopePause, 'rate_limited'); return 'rate_limited'; }
-  const release = await lockPerson(item.scope, item.address, LOCK_MS);
-  if (!release) { await deferActivity(item.id, Date.now() + 20_000, 'lock_busy'); return 'lock_busy'; }
+  if (scopePause > Date.now()) { await deferActivity(item.id, scopePause, 'rate_limited', item.claimedUntil); return 'rate_limited'; }
+  const personLock = await lockPerson(item.scope, item.address, LOCK_MS);
+  if (!personLock) { await deferActivity(item.id, Date.now() + 20_000, 'lock_busy', item.claimedUntil); return 'lock_busy'; }
+  const locks: HeldLock[] = [personLock];
+  /** Right before every write: inside the time budget, and still holding the lease and every lock. */
+  const guard = async () => {
+    if (Date.now() - started > DEADLINE_MS) throw new DeadlineHit();
+    if (!(await confirmHold(item.id, item.claimedUntil, locks))) throw new HoldLost();
+  };
   let portal = `scope:${item.scope}`;
   try {
     const config = await getActivitySyncConfig(item.scope, { fresh: true });
@@ -362,86 +403,143 @@ async function processItem(item: QueueItem): Promise<string> {
 
     const svc = await HubSpotService.create(item.userId, config.hubspotAccountId);
     portal = svc.portalId ? `portal:${svc.portalId}` : portal;
-    if ((pausedUntil.get(portal) ?? 0) > Date.now()) { await deferActivity(item.id, pausedUntil.get(portal)!, 'rate_limited'); return 'rate_limited'; }
+    if ((pausedUntil.get(portal) ?? 0) > Date.now()) { await deferActivity(item.id, pausedUntil.get(portal)!, 'rate_limited', item.claimedUntil); return 'rate_limited'; }
 
     const mapped = item.kind === 'sent' ? config.mapping.map((m) => m.property) : [];
-    const matches = exactMatches(await svc.searchContactsForAddress(item.address, ['hs_lead_status', ...mapped]), item.address);
+    // Search finds candidates and tells ambiguity; its property values may lag recent writes, so nothing is decided from them.
+    const candidates = await svc.searchContactsForAddress(item.address, []);
+    if (candidates.truncated) return await finish(item, 'ambiguous_contact', { truncated: true });
+    const matches = exactMatches(candidates, item.address);
     if (matches.length === 0) return await finish(item, 'contact_not_found');
     if (matches.length > 1) return await finish(item, 'ambiguous_contact', { matches: matches.length });
-    const contact = matches[0];
+
+    const contactLock = await lockContact(portal, matches[0].id, LOCK_MS);
+    if (!contactLock) { await deferActivity(item.id, Date.now() + 20_000, 'lock_busy', item.claimedUntil); return 'lock_busy'; }
+    locks.push(contactLock);
+    // The contact read directly (consistent), under its lock: the status and the fill-if-empty decisions are made from this.
+    let contact: { id: string; properties: Record<string, any> };
+    try {
+      contact = await svc.getContactForActivity(matches[0].id, ['hs_lead_status', ...mapped]);
+    } catch (err) {
+      if (Number((err as any)?.response?.status) === 404) return await finish(item, 'contact_not_found');
+      throw err;
+    }
+    if (exactMatches([contact], item.address).length !== 1) return await finish(item, 'contact_not_found'); // the address left the contact meanwhile
 
     const warnings: string[] = [];
     const skippedExisting: string[] = [];
+    let statusFailed: string | undefined;
     let wrote = false;
     if (!item.statusDone) {
       const defs = await propertyDefs(svc, portal, ['hs_lead_status', ...mapped]);
-      const plan = planContactWrite(item.kind, contact.properties, defs, config, new Date(Date.parse(item.at)));
+      const plan = planContactWrite(item.kind, contact.properties, defs, config, new Date(Date.parse(item.at)), item.askedToStop === true);
       warnings.push(...plan.warnings);
       skippedExisting.push(...plan.skippedExisting);
       if (Object.keys(plan.properties).length) {
         try {
+          await guard();
           await svc.patchContactProperties(contact.id, plan.properties);
+          wrote = true;
         } catch (err) {
-          // A mapped property the portal rejects must not cost the status: once more with the status alone.
-          if (!is400(err) || !plan.properties.hs_lead_status || Object.keys(plan.properties).length === 1) throw err;
-          warnings.push('mapping_rejected');
-          await svc.patchContactProperties(contact.id, { hs_lead_status: plan.properties.hs_lead_status });
+          if (err instanceof HoldLost || err instanceof DeadlineHit) throw err;
+          const c = classifyFailure(err);
+          if (c.retry) throw err; // the whole item again (the timeline has not been tried yet)
+          if (c.code === 'contact_not_found') return await finish(item, 'contact_not_found');
+          // A refusal is not retried, and it must not cost the timeline entry (its own step, below). A mapped value the portal rejects must not
+          // cost the status either: once more with the status alone.
+          if (is400(err) && plan.properties.hs_lead_status && Object.keys(plan.properties).length > 1) {
+            warnings.push('mapping_rejected');
+            try {
+              await guard();
+              await svc.patchContactProperties(contact.id, { hs_lead_status: plan.properties.hs_lead_status });
+              wrote = true;
+            } catch (again) {
+              if (again instanceof HoldLost || again instanceof DeadlineHit) throw again;
+              const c2 = classifyFailure(again);
+              if (c2.retry) throw again;
+              statusFailed = c2.code;
+            }
+          } else if (is400(err) && !plan.properties.hs_lead_status) {
+            warnings.push('mapping_rejected');
+          } else {
+            statusFailed = c.code;
+          }
         }
-        wrote = true;
       }
       await saveProgress(item.id, { statusDone: true });
     }
 
+    // The timeline entry: its own step, retried on its own (statusDone is kept), created at most once.
     let timelineMode: 'email' | 'note' | 'none' | undefined;
     let timelineId = item.timelineId;
     if (config.logTimeline && !timelineId) {
       const ts = Date.parse(item.at);
       if (item.timelineAttempted) {
-        // An earlier try may have created it and not heard back: look before creating again (never two entries).
+        // An earlier create may have succeeded without our hearing it (a timeout, a 5xx): look before creating again (never two entries).
         try {
           timelineId = (await svc.findEngagementAt('emails', contact.id, ts)) ?? (await svc.findEngagementAt('notes', contact.id, ts)) ?? undefined;
         } catch (err) {
           if (!is403(err)) throw err;
-          warnings.push('timeline_unverified');
+          warnings.push('timeline_unverified'); // reading emails/notes is not granted: not created again, counted as its own outcome
           timelineMode = 'none';
         }
-      } else {
-        await saveProgress(item.id, { timelineAttempted: true });
       }
       if (!timelineId && timelineMode !== 'none') {
-        const r = await writeTimeline(svc, portal, contact.id, item);
-        timelineMode = r.mode;
-        timelineId = r.id;
-        if (r.mode === 'none') warnings.push('timeline_scope_missing');
+        try {
+          const r = await writeTimeline(svc, portal, contact.id, item, guard);
+          timelineMode = r.mode;
+          timelineId = r.id;
+          if (r.mode === 'none') warnings.push('timeline_scope_missing');
+        } catch (err) {
+          if (!(err instanceof HoldLost) && !(err instanceof DeadlineHit) && definitelyNotCreated(err)) await saveProgress(item.id, { timelineAttempted: false });
+          throw err;
+        }
       }
       if (timelineId) { await saveProgress(item.id, { timelineId }); wrote = true; }
     }
 
-    const outcome = warnings.includes('timeline_scope_missing') ? 'timeline_scope_missing' : wrote ? 'done' : 'unchanged';
-    await finishActivity(item.id, outcome, { contactId: contact.id, ...(timelineId ? { timelineId } : {}), ...(warnings.length ? { warnings: warnings.join(',').slice(0, 500) } : {}), ...(skippedExisting.length ? { skippedExisting: skippedExisting.join(',').slice(0, 500) } : {}) });
+    const outcome = warnings.includes('timeline_scope_missing') ? 'timeline_scope_missing'
+      : statusFailed ? `status_failed:${statusFailed}`
+      : warnings.includes('timeline_unverified') ? 'timeline_unverified'
+      : wrote ? 'done' : 'unchanged';
+    await finishActivity(item.id, outcome, {
+      contactId: contact.id, ...(timelineId ? { timelineId } : {}), ...(warnings.length ? { warnings: warnings.join(',').slice(0, 500) } : {}),
+      ...(skippedExisting.length ? { skippedExisting: skippedExisting.join(',').slice(0, 500) } : {}),
+    }, item.claimedUntil);
     await recordActivityOutcome(item.scope, outcome, { ...(timelineMode ? { timelineMode } : {}), ...(warnings.length ? { warnings } : {}), ...(skippedExisting.length ? { skippedExisting: skippedExisting.length } : {}) });
     if (warnings.length) console.warn(`[hubspotActivity] event ${item.id.slice(0, 12)}: ${outcome} with ${warnings.join(',')}`);
     return outcome;
   } catch (err) {
+    if (err instanceof HoldLost) {
+      console.warn(`[hubspotActivity] event ${item.id.slice(0, 12)}: lease or lock lost before a write; stopped (another holder or the next sweep finishes it)`);
+      return 'hold_lost';
+    }
+    if (err instanceof DeadlineHit) {
+      console.warn(`[hubspotActivity] event ${item.id.slice(0, 12)}: out of time before a write; put back`);
+      await rescheduleActivity(item.id, Date.now() + 5_000, 'deadline', item.claimedUntil);
+      return 'retry:deadline';
+    }
     const c = classifyFailure(err);
     logFail(item.id, c.code, err);
     if (c.code === 'rate_limited' && c.waitMs) pausedUntil.set(portal, Date.now() + c.waitMs);
     if (c.retry && item.tries < MAX_TRIES) {
       const wait = Math.max(c.waitMs ?? 0, BACKOFF_MS[Math.min(item.tries - 1, BACKOFF_MS.length - 1)] ?? BACKOFF_MS[0]);
-      await rescheduleActivity(item.id, Date.now() + wait, c.code);
+      await rescheduleActivity(item.id, Date.now() + wait, c.code, item.claimedUntil);
       return `retry:${c.code}`;
     }
     return await finish(item, c.retry ? `failed:${c.code}` : c.code);
   } finally {
-    await release();
+    for (const l of locks.reverse()) await l.release();
   }
 }
 
-/** Email engagement when the portal accepts it; a note when it refuses (403); nothing when it refuses notes too. */
-async function writeTimeline(svc: HubSpotService, portal: string, contactId: string, item: QueueItem): Promise<{ mode: 'email' | 'note' | 'none'; id?: string }> {
+/** Email engagement when the portal accepts it; a note when it refuses (403); nothing when it refuses notes too. `guard` runs before each create. */
+async function writeTimeline(svc: HubSpotService, portal: string, contactId: string, item: QueueItem, guard: () => Promise<void>): Promise<{ mode: 'email' | 'note' | 'none'; id?: string }> {
   const granted = svc.grantedScopes;
   const emailKnownRefused = (emailRefusedUntil.get(portal) ?? 0) > Date.now() && !granted?.includes('crm.objects.emails.write');
   if (!emailKnownRefused) {
+    await guard();
+    await saveProgress(item.id, { timelineAttempted: true });
     try {
       const id = await svc.createEmailEngagement(contactId, emailEngagementProperties(item));
       if (id) return { mode: 'email', id };
@@ -450,6 +548,8 @@ async function writeTimeline(svc: HubSpotService, portal: string, contactId: str
       emailRefusedUntil.set(portal, Date.now() + EMAIL_REFUSED_MS);
     }
   }
+  await guard();
+  await saveProgress(item.id, { timelineAttempted: true });
   try {
     const id = await svc.createNoteEngagement(contactId, noteEngagementProperties(item));
     return id ? { mode: 'note', id } : { mode: 'none' };
