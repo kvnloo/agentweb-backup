@@ -408,6 +408,7 @@ async function processItem(item: QueueItem): Promise<string> {
     if (Date.now() - started > DEADLINE_MS) throw new DeadlineHit();
     if (await isKillSwitchOn({ fresh: true })) throw new KillSwitchHeld();
     if (!(await confirmHold(item.id, item.claimedUntil, locks))) throw new HoldLost();
+    if (Date.now() - started > DEADLINE_MS) throw new DeadlineHit(); // again after the reads: no write STARTS past the deadline
   };
   let portal = `scope:${item.scope}`;
   try {
