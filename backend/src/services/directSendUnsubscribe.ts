@@ -12,7 +12,7 @@
  * for the other single sends to a lead (Emma's lead-draft send, send_email_to_lead, the CRM lead panel's send), on their HTML and text parts both.
  */
 import { addressesOf, ourLeadRowsFor } from './contactGuard';
-import { appendMailingAddressHtml, appendMailingAddressText, defaultUnsubscribeFooterHtml, injectUnsubscribeUrl } from '../utils/emailVariables';
+import { appendMailingAddressHtml, appendMailingAddressText, defaultUnsubscribeFooterHtml } from '../utils/emailVariables';
 import { listUnsubscribeHeaders, signOneClickUnsubscribeUrl, signUnsubscribeUrl } from '../utils/unsubscribeUrl';
 
 export interface DirectSendUnsubscribe {
@@ -104,12 +104,10 @@ export async function outreachFooterForLead(
   }
   const unsubscribeUrl = signUnsubscribeUrl({ baseUrl: deps.customerFrontendUrl || process.env.CUSTOMER_FRONTEND_URL || 'https://app.agentweb.pro', ...ids });
   const oneClickUrl = signOneClickUnsubscribeUrl({ baseUrl: deps.backendUrl || process.env.BACKEND_URL || 'https://api.agentweb.pro', ...ids });
-  // A message written for this lead in the CRM (the lead panel, a lead's draft: `lead` given) is treated like a group or sequence email: its own
-  // unsubscribe link (the placeholder, or an <a> whose text says "unsubscribe") is pointed at this lead's link and no second footer is added
-  // (injectUnsubscribeUrl). A send that only names an address (`lead` absent) keeps the strict rule above: only an explicit placeholder is filled.
-  const fromLeadRecord = !!(input.lead?.listId && input.lead?.leadId);
+  // The email's own anchors are never trusted as its opt-out (one could be dead, hidden or commented out, and Outlook drops List-Unsubscribe): the
+  // standard footer with the signed link is always added unless the body carries the explicit placeholder (withLinkAndAddress).
   return {
-    ...(input.html ? { html: fromLeadRecord ? injectUnsubscribeUrl(input.html, unsubscribeUrl, undefined, input.mailingAddress) : withLinkAndAddress(input.html, true, unsubscribeUrl, input.mailingAddress) } : {}),
+    ...(input.html ? { html: withLinkAndAddress(input.html, true, unsubscribeUrl, input.mailingAddress) } : {}),
     ...(input.text ? { text: withLinkAndAddress(input.text, false, unsubscribeUrl, input.mailingAddress) } : {}),
     headers: listUnsubscribeHeaders(oneClickUrl),
   };
