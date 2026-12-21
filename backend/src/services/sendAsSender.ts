@@ -40,8 +40,13 @@ export interface SendAsSenderParams {
   headers?: Record<string, string>;
   /** ENG-3401: see SendEmailParams.correlationId. Ignored by Resend and Gmail, which return real ids. */
   correlationId?: string;
-  /** ENG-3401: see SendEmailParams.outreach. */
+  /** ENG-3401: see SendEmailParams.outreach. Also: an outreach send is reported to the HubSpot activity sync (hubspotActivitySync) after it went out. */
   outreach?: true | { leads: string[] };
+  /**
+   * HubSpot activity sync: what makes this send one event when it is repeated (the drip worker passes `drip:<enrollmentId>:<step>`, so a step sent twice
+   * after an ambiguous failure is logged once). Absent: the provider's message id.
+   */
+  activityKey?: string;
   /**
    * ENG-3401 (drip worker only): asked for a MAILBOX send after every refusal, the outreach pause and the daily-limit reservation passed, right before the
    * provider is called. Resolving true stops the send (SendVetoedError, nothing dispatched; the reserved slot stays used, as for any send that was let
@@ -191,6 +196,7 @@ export async function sendAsSender(
       throw new SenderSendError(sender, 'Resend did not return a message id — the send may have failed.');
     }
     recordSuccessfulSend({ channel: 'email', userId, recipients: [params.to, params.cc, params.bcc].flat().filter((v): v is string => !!v), providerId: result.id, adapter: 'sendAsSender:resend' });
+    reportOutreachToHubSpot(userId, sender, params, result.id);
     return { provider: 'resend', messageId: result.id };
   }
 
@@ -232,7 +238,29 @@ export async function sendAsSender(
   }
 
   recordSuccessfulSend({ channel: 'email', userId, recipients: [params.to, params.cc, params.bcc].flat().filter((v): v is string => !!v), providerId: result.messageId, adapter: `sendAsSender:${sender.senderProvider}` });
+  reportOutreachToHubSpot(userId, sender, params, result.messageId);
   return { provider: sender.senderProvider, messageId: result.messageId, threadId: result.threadId };
+}
+
+/**
+ * HubSpot activity sync: an outreach send that went out is reported, after the fact. Synchronous and fire-and-forget: notifyHubSpotActivity returns at
+ * once and never throws, so the send's result never waits on it. Only `outreach` sends, and only their lead recipients (never Cc or Bcc).
+ */
+function reportOutreachToHubSpot(userId: string, sender: CrmSender, params: SendAsSenderParams, messageId: string): void {
+  if (!params.outreach) return;
+  const outreach = params.outreach;
+  const at = new Date().toISOString();
+  // Loaded lazily: keeps the HubSpot client out of this module's import graph (and out of every suite that loads sendAsSender).
+  void import('./hubspotActivitySync').then(({ notifyHubSpotActivity }) => notifyHubSpotActivity({
+      kind: 'sent',
+      userId,
+      addresses: outreach === true ? params.to : outreach.leads,
+      dedupeKey: params.activityKey || `msg:${sender.senderProvider}:${messageId}`,
+      at,
+      subject: params.subject,
+      ...(params.html != null ? { html: params.html } : params.text != null ? { text: params.text } : {}),
+      ...(sender.email ? { mailbox: sender.email } : {}),
+    })).catch(() => undefined); // never reaches the send
 }
 
 function resolvePlatform(sender: CrmSender) {
