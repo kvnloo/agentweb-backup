@@ -390,7 +390,8 @@ describe("manage_crm_sequence (ENG-964)", () => {
       mailingAddressMissing = true;
       const result = parse(await mcpToolRegistry.execute("manage_crm_sequence", { action: "preview_activation", sequence_id: "seq-1" }, attendedCtx));
       expect(result).toMatchObject({ success: false, blocked: true, code: "mailing_address_required" });
-      expect(result.error).toMatch(/Configure Email Senders/);
+      expect(result.error).toMatch(/click Senders \(the envelope button\), then Company mailing address/);
+      expect(result.error).not.toMatch(/Configure Email Senders/);
       expect(result.questionDeckPayload).toBeUndefined();
     });
 

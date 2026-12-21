@@ -4375,7 +4375,7 @@ emmaToolRegistry.register({
   name: 'send_email_to_lead',
   definition: {
     name: 'send_email_to_lead',
-    description: 'Send the existing email draft to a lead using the configured CRM sender. The lead must have an email address and an email draft already created. A sender email must be configured for the lead list first — this is set per lead list by selecting the lead list and clicking "Senders". If no sender is configured, inform the user to select their lead list and click "Senders" to configure one. An email to a CRM lead gets the lead\'s unsubscribe link and the account\'s company mailing address (US law, CAN-SPAM) in its footer; when the result has mailingAddressMissing, tell the user its note (only they can set the address, in CRM > Configure Email Senders).',
+    description: 'Send the existing email draft to a lead using the configured CRM sender. The lead must have an email address and an email draft already created. A sender email must be configured for the lead list first — this is set per lead list by selecting the lead list and clicking "Senders". If no sender is configured, inform the user to select their lead list and click "Senders" to configure one. An email to a CRM lead gets the lead\'s unsubscribe link and the account\'s company mailing address (US law, CAN-SPAM) in its footer; when the result has mailingAddressMissing, tell the user its note (only they can set the address: in CRM, open any lead list and click Senders (the envelope button), then Company mailing address).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -4409,7 +4409,7 @@ emmaToolRegistry.register({
       'Use this for ad-hoc emails that are NOT tied to a CRM lead draft — e.g. "send an email to alice@example.com". ' +
       'This does NOT require a connected mailbox: it sends through the user\'s configured sender (a verified custom-domain sender, or a connected Gmail / Outlook mailbox sender). ' +
       'Prefer this over the `email` tool when the user has no connected mailbox but has a configured sender. ' +
-      'If no sender is configured, tell the user to open CRM, select a lead list, and click "Senders" to configure one. An email to a CRM lead gets the lead\'s unsubscribe link and the account\'s company mailing address (US law, CAN-SPAM) in its footer; when the result has mailingAddressMissing, tell the user its note (only they can set the address, in CRM > Configure Email Senders). ' +
+      'If no sender is configured, tell the user to open CRM, select a lead list, and click "Senders" to configure one. An email to a CRM lead gets the lead\'s unsubscribe link and the account\'s company mailing address (US law, CAN-SPAM) in its footer; when the result has mailingAddressMissing, tell the user its note (only they can set the address: in CRM, open any lead list and click Senders (the envelope button), then Company mailing address). ' +
       'IMPORTANT about delivery: a successful result means the email was ACCEPTED for delivery by the provider, NOT that it reached the recipient\'s inbox. Do not claim guaranteed delivery — say it was "sent" or "queued for delivery". The provider cannot detect a well-formed but non-existent mailbox at send time; such messages bounce asynchronously to the sender\'s own inbox. Always double-check the recipient address with the user before sending if it looks suspicious. Malformed addresses are rejected before sending.',
     inputSchema: {
       type: 'object',
@@ -6738,7 +6738,7 @@ emmaToolRegistry.register({
     description:
       'Read, search, and send emails across connected email accounts (Gmail, and more providers in the future). ' +
       'Always call list_connected_accounts first to get the account_id for the user\'s email account. ' +
-      'NOTE: this tool requires a CONNECTED Gmail account. To send a one-off email when the user has NO connected Gmail account but HAS a configured sender (CRM → Senders), use send_email_from_sender instead. An email to a CRM lead gets the lead\'s unsubscribe link and the account\'s company mailing address (US law, CAN-SPAM) in its footer; when the result has mailingAddressMissing, tell the user its note (only they can set the address, in CRM > Configure Email Senders). ' +
+      'NOTE: this tool requires a CONNECTED Gmail account. To send a one-off email when the user has NO connected Gmail account but HAS a configured sender (CRM → Senders), use send_email_from_sender instead. An email to a CRM lead gets the lead\'s unsubscribe link and the account\'s company mailing address (US law, CAN-SPAM) in its footer; when the result has mailingAddressMissing, tell the user its note (only they can set the address: in CRM, open any lead list and click Senders (the envelope button), then Company mailing address). ' +
       'Actions:\n' +
       '  \u2022 search \u2014 find emails by query. Gmail syntax: "from:alice@example.com subject:invoice newer_than:7d is:unread has:attachment"\n' +
       '  \u2022 list   \u2014 list recent emails from a folder (INBOX, SENT, TRASH, SPAM, or custom label)\n' +
