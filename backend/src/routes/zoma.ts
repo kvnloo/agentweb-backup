@@ -22,6 +22,9 @@
  *   GET  /api/zoma/billing/done       Stripe Checkout return for the $1 trial -> plain result page
  *   GET  /api/zoma/plan/start         "Start your plan" on zomamcp.com -> Zoma sign-in (mcp/zomaPlanStart.ts)
  *   GET  /api/zoma/plan/callback      sign-in result -> the same Stripe Checkout, or a page saying no plan is needed
+ *   GET  /api/zoma/approve            Databricks change-approval link -> Zoma sign-in (mcp/zomaDatabricksApproval.ts)
+ *   GET  /api/zoma/approve/callback   sign-in result -> the change to approve (the signed-in user must own it)
+ *   POST /api/zoma/approve/decision   Approve -> the approval code; Reject -> nothing changed
  *
  * None of these read the browser's AgentWeb session: the setup's user always comes from the
  * device item (bound at approval), named by a signed state/link.
@@ -50,6 +53,19 @@ import { completeLinkedInAdsConnect, defaultZomaLinkedInAdsDeps, selectLinkedInA
 import { logZomaSetup } from '../mcp/zomaSetupLog';
 import { linkedInAdsToolkitEnabled } from '../mcp/zomaToolDefinitions';
 import { openZomaCheckout, recordZomaCheckoutCanceled } from '../mcp/zomaBilling';
+import {
+  beginApproval,
+  completeApprovalSignIn,
+  decideApproval,
+  defaultApprovalPageDeps,
+  readCookie,
+  zomaApprovalCookie,
+  ZOMA_APPROVAL_REQUEST_COOKIE,
+  ZOMA_APPROVAL_STATE_COOKIE,
+  ZOMA_APPROVAL_STATE_TTL_SEC,
+  type ApprovalPageDeps,
+  type ApprovalPageResult,
+} from '../mcp/zomaDatabricksApproval';
 import {
   beginZomaPlanStart,
   completeZomaPlanStart,
@@ -200,6 +216,7 @@ export function createZomaRouter(
   billingDeps?: Parameters<typeof openZomaCheckout>[1],
   linkedInDeps: ZomaLinkedInAdsDeps = defaultZomaLinkedInAdsDeps,
   planDeps: ZomaPlanStartDeps = defaultZomaPlanStartDeps,
+  approvalDeps: ApprovalPageDeps = defaultApprovalPageDeps,
 ): Router {
   const router = Router();
 
@@ -378,6 +395,80 @@ export function createZomaRouter(
       return page(res, result.status, result.title, `<p>${linkifyHttps(result.text)}</p>`);
     } catch (error) {
       return failPage(res, 'plan_callback', error);
+    }
+  });
+
+  // Databricks stage 2: a change that can raise spend, previewed from Databricks, is approved here by the signed-in
+  // user (zomaDatabricksApproval.ts). GET checks the link and starts the Zoma sign-in; the callback shows the change;
+  // the POST shows the approval code (or that nothing changed). Nothing is stored.
+  const approvalPage = (res: Response, result: ApprovalPageResult) => {
+    const title = 'Approve a change in your ads';
+    if (result.kind === 'page') return page(res, result.status, result.title, `<p>${escapeHtml(result.text)}</p>`);
+    if (result.kind === 'review') {
+      return page(res, 200, title,
+        '<p>Your assistant on Databricks wants to make this change in your ads. It can raise what you spend, so it needs your OK first.</p>' +
+        `<pre style="white-space:pre-wrap;font:inherit;background:rgba(127,127,127,.08);padding:12px;border-radius:8px">${escapeHtml(result.preview)}</pre>` +
+        `<form method="post" action="/api/zoma/approve/decision"><input type="hidden" name="d" value="${escapeHtml(result.sealed)}">` +
+        `<input type="hidden" name="s" value="${escapeHtml(result.session)}">` +
+        '<button type="submit" class="button" name="decision" value="approve">Approve</button> ' +
+        '<button type="submit" class="choice" name="decision" value="reject">Reject</button></form>');
+    }
+    if (result.kind === 'approved') {
+      return page(res, 200, 'Change approved',
+        '<p>Approved. Give your assistant this code:</p>' +
+        `<p style="font-size:1.6em;font-weight:600;letter-spacing:.08em">${escapeHtml(result.code)}</p>` +
+        '<p>Nothing has changed yet: your assistant makes the change after you give it the code. The code works once, for this change only, and expires 15 minutes after the preview.</p>');
+    }
+    if (result.kind === 'rejected') {
+      return page(res, 200, 'Change rejected', '<p>Rejected. Nothing was changed. You can close this page and tell your assistant you said no.</p>');
+    }
+    return page(res, 500, title, '<p>Something went wrong, so nothing was changed. Open the approval link again.</p>');
+  };
+
+  router.get('/approve', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
+    try {
+      const result = await beginApproval(req.query.d, approvalDeps);
+      if (result.kind !== 'redirect') return approvalPage(res, result);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Set-Cookie', [
+        zomaApprovalCookie(ZOMA_APPROVAL_STATE_COOKIE, result.state, ZOMA_APPROVAL_STATE_TTL_SEC, approvalDeps),
+        zomaApprovalCookie(ZOMA_APPROVAL_REQUEST_COOKIE, result.sealed, ZOMA_APPROVAL_STATE_TTL_SEC, approvalDeps),
+      ]);
+      return res.redirect(302, result.url);
+    } catch (error) {
+      return failPage(res, 'change_approval_start', error);
+    }
+  });
+
+  router.get('/approve/callback', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
+    try {
+      const q = req.query;
+      const result = await completeApprovalSignIn(
+        {
+          code: q.code,
+          state: q.state,
+          error: q.error,
+          cookieState: readCookie(req.headers.cookie, ZOMA_APPROVAL_STATE_COOKIE),
+          cookieRequest: readCookie(req.headers.cookie, ZOMA_APPROVAL_REQUEST_COOKIE),
+        },
+        approvalDeps,
+      );
+      // One use per sign-in: both cookies are cleared whatever the outcome; the review form carries the request.
+      res.setHeader('Set-Cookie', [
+        zomaApprovalCookie(ZOMA_APPROVAL_STATE_COOKIE, '', 0, approvalDeps),
+        zomaApprovalCookie(ZOMA_APPROVAL_REQUEST_COOKIE, '', 0, approvalDeps),
+      ]);
+      return approvalPage(res, result);
+    } catch (error) {
+      return failPage(res, 'change_approval_callback', error);
+    }
+  });
+
+  router.post('/approve/decision', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), (req: Request, res: Response) => {
+    try {
+      return approvalPage(res, decideApproval({ d: req.body?.d, s: req.body?.s, decision: req.body?.decision }, approvalDeps));
+    } catch (error) {
+      return failPage(res, 'change_approval_decision', error);
     }
   });
 
