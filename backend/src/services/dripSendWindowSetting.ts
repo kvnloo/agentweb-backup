@@ -60,13 +60,13 @@ export function canonicalTimezone(tz: unknown): string | null {
   if (!TZ_SHAPE.test(t) || !isValidTimezone(t)) return null;
   const listed = zoneByLowerName(t.toLowerCase());
   if (listed) return listed;
+  // An alias Intl accepts but does not list ('US/Eastern', 'est5edt', 'Asia/Kolkata' on an ICU that calls it 'Asia/Calcutta'): the name Intl resolves it to,
+  // so every spelling of one zone is one name (the formatter caches are keyed by it and must stay small, as lead fields come from imports and webhooks).
   try {
-    const resolved = new Intl.DateTimeFormat('en-US', { timeZone: t }).resolvedOptions().timeZone;
-    if (resolved && resolved.toLowerCase() === t.toLowerCase()) return resolved;
+    return new Intl.DateTimeFormat('en-US', { timeZone: t }).resolvedOptions().timeZone || null;
   } catch {
     return null;
   }
-  return t;
 }
 
 const DAY_NAMES: Record<string, number> = {
@@ -134,13 +134,16 @@ export function parseSendWindowInput(raw: unknown, current?: SequenceSendWindow 
   });
 }
 
-/** The tool shape (MCP / Emma): { days: (number | day name)[], start_hour, end_hour, timezone, timezone_mode }. Returns the API shape. */
-export function parseSendWindowToolInput(raw: unknown): SendWindowParse {
+/**
+ * The tool shape (MCP / Emma): { days: (number | day name)[], start_hour, end_hour, timezone, timezone_mode }. Returns the API shape. `current` (an update):
+ * the stored zone and mode are kept when the model leaves them out.
+ */
+export function parseSendWindowToolInput(raw: unknown, current?: SequenceSendWindow | null): SendWindowParse {
   let value = raw;
   if (typeof value === 'string' && value.trim().startsWith('{')) {
     try { value = JSON.parse(value); } catch { return { ok: false, error: 'send_window must be an object' }; } // model clients sometimes send JSON text
   }
-  return parseWith(value, { days: 'days', start: 'start_hour', end: 'end_hour', tz: 'timezone', mode: 'timezone_mode' }, { dayNames: true, label: 'send_window' });
+  return parseWith(value, { days: 'days', start: 'start_hour', end: 'end_hour', tz: 'timezone', mode: 'timezone_mode' }, { dayNames: true, label: 'send_window', timezoneDefault: current?.timezone, modeDefault: current?.timezoneMode });
 }
 
 /**
