@@ -163,9 +163,9 @@ export function approvalCodeMatches(secret: string, userId: string, previewToken
 }
 
 export const DATABRICKS_APPROVAL_REQUIRED_MESSAGE =
-  "This change needs the user's approval in their browser because it can raise spend, and no valid approval_code came with it. " +
-  'Nothing was changed. Call again without confirm to get a fresh preview with an approval_url, send the user that link, and confirm ' +
-  'with the approval code they give you.';
+  "This change needs the user's approval in their browser because it can raise spend, and it has not been approved for this exact call. " +
+  'Nothing was changed. Call again without confirm to get a fresh preview with an approval_url, send the user that link, and follow ' +
+  "that preview's next_step.";
 
 // ---------------------------------------------------------------------------------------------------------------
 // The approval request in the link (encrypted and authenticated)
