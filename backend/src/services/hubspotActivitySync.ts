@@ -9,17 +9,20 @@
  *     -> processed at once (bounded) or by the sweep (runHubSpotActivitySweep, every minute)
  *
  * Rules that must hold:
- *   - Never create a HubSpot contact. Only an existing contact matched exactly by its primary email or one of its additional
- *     emails is touched; two or more matches = nothing written.
- *   - Never downgrade hs_lead_status (decideLeadStatus).
+ *   - Only a contact matched exactly by its primary email or one of its additional emails is touched; two or more matches = nothing
+ *     written. A contact is created only with the account's opt-in createMissingContacts, only on a send, only for the sender's own lead,
+ *     and at most once (createMissingContact). Replies and the backfill never create.
+ *   - Never downgrade hs_lead_status (decideLeadStatus). Mapped properties fill only when empty unless set to overwrite; the one exception
+ *     is our own value for an earlier month (isOwnEarlierValue).
  *   - Never log a token, an address, a name or a message body. Logs carry an event digest prefix and codes.
  *   - The same event (a resend of the same step, the same reply read twice, two instances) writes once.
  */
 import { HubSpotService } from './hubspotService';
 import { htmlToPlainText } from './dripPlainTextAlternative';
 import { stopAddress, scopeOf } from './outreachStopStore';
+import { crmDb } from './db';
 import {
-  getActivitySyncConfig, getActivitySyncStatus, isKillSwitchOn, recordActivityOutcome, renderTemplate,
+  getActivitySyncConfig, getActivitySyncStatus, isKillSwitchOn, isOwnEarlierValue, recordActivityOutcome, renderTemplate,
   type ActivitySyncConfig, type PropertyMapping,
 } from './hubspotActivitySettings';
 import {
@@ -37,18 +40,21 @@ export const STATUS_UNQUALIFIED = 'UNQUALIFIED';
 
 /**
  * The hs_lead_status this event may write, or null to leave it as it is. Only these states are ours: not worked (unset, NEW, OPEN)
- * -> ATTEMPTED_TO_CONTACT -> CONNECTED, and UNQUALIFIED for a reply that asks to stop. Every other value (IN_PROGRESS, OPEN_DEAL, BAD_TIMING,
- * UNQUALIFIED itself, any custom option) was set by a person or a later process and is never changed: HubSpot's options are not one
- * progression, and a value we do not know is not ours to rank.
+ * -> ATTEMPTED_TO_CONTACT -> CONNECTED, and UNQUALIFIED for a reply that asks to stop. Every other value (CONNECTED for a stop reply,
+ * IN_PROGRESS, OPEN_DEAL, BAD_TIMING, UNQUALIFIED itself, any custom option) may have been set by a person or a later process and is never
+ * changed: HubSpot's options are not one progression, and a value we do not know is not ours to rank.
  *   sent                      ATTEMPTED_TO_CONTACT from unset, NEW, OPEN
  *   replied                   CONNECTED from unset, NEW, OPEN, ATTEMPTED_TO_CONTACT (a "not interested" reply included: they answered)
- *   replied, asked to stop    UNQUALIFIED from unset, NEW, OPEN, ATTEMPTED_TO_CONTACT, CONNECTED (Keensight marks opted-out leads so)
- * UNQUALIFIED is never lifted automatically: a reply from an UNQUALIFIED lead goes on the timeline for a person to judge.
+ *   replied, asked to stop    UNQUALIFIED from unset, NEW, OPEN, ATTEMPTED_TO_CONTACT only (owner decision 2026-12-21: a CONNECTED lead may
+ *                             have been judged by a person after a real conversation; it stays, and the labelled timeline entry tells them)
+ * UNQUALIFIED is never lifted automatically: a reply from an UNQUALIFIED lead goes on the timeline for a person to judge. Lead status does not
+ * stop HubSpot's own email tools: an opt-out must also be honoured there (a HubSpot list or workflow on the timeline label, until a
+ * subscription write exists).
  */
 export function decideLeadStatus(kind: ActivityKind, current: unknown, askedToStop = false): string | null {
   const cur = String(current ?? '').trim().toUpperCase();
   if (kind === 'sent') return NOT_WORKED.has(cur) ? STATUS_ATTEMPTED : null;
-  if (askedToStop) return NOT_WORKED.has(cur) || cur === STATUS_ATTEMPTED || cur === STATUS_CONNECTED ? STATUS_UNQUALIFIED : null;
+  if (askedToStop) return NOT_WORKED.has(cur) || cur === STATUS_ATTEMPTED ? STATUS_UNQUALIFIED : null;
   return NOT_WORKED.has(cur) || cur === STATUS_ATTEMPTED ? STATUS_CONNECTED : null;
 }
 
@@ -112,8 +118,9 @@ export function planMappingWrite(
     const r = mappedValue(m, defs.get(m.property) ?? null, config.timeZone, at);
     if ('warning' in r) { warnings.push(r.warning); continue; }
     const existing = String(current[m.property] ?? '');
-    if (m.mode !== 'overwrite' && existing.trim()) {
-      // if_empty: the same value is already there (nothing to do), or another one is (never replaced: someone else's attribution).
+    if (m.mode !== 'overwrite' && existing.trim() && !(!r.multi && isOwnEarlierValue(m.valueTemplate, existing.trim(), r.value))) {
+      // if_empty: the same value is already there (nothing to do), or another one is (never replaced: someone else's attribution). The one
+      // exception (the condition above): our own value for an earlier month, e.g. "AgentWeb Email November 2026" -> "... December 2026".
       const same = r.multi ? existing.split(';').map((x) => x.trim()).includes(r.value) : existing.trim() === r.value.trim();
       if (!same) skippedExisting.push(m.property);
       continue;
@@ -409,7 +416,15 @@ async function processItem(item: QueueItem): Promise<string> {
     // Search finds candidates and tells ambiguity; its property values may lag recent writes, so nothing is decided from them.
     const candidates = await svc.searchContactsForAddress(item.address, []);
     if (candidates.truncated) return await finish(item, 'ambiguous_contact', { truncated: true });
-    const matches = exactMatches(candidates, item.address);
+    let matches = exactMatches(candidates, item.address);
+    let createdContact = false;
+    if (matches.length === 0 && item.kind === 'sent' && config.createMissingContacts) {
+      const made = await createMissingContact(svc, item, guard);
+      if (made === 'not_a_lead') return await finish(item, 'contact_not_found', { createSkipped: 'not_a_lead' });
+      if (made === 'ambiguous') return await finish(item, 'ambiguous_contact', { atCreate: true });
+      matches = [{ id: made.id, properties: {} }];
+      createdContact = made.created;
+    }
     if (matches.length === 0) return await finish(item, 'contact_not_found');
     if (matches.length > 1) return await finish(item, 'ambiguous_contact', { matches: matches.length });
 
@@ -501,12 +516,12 @@ async function processItem(item: QueueItem): Promise<string> {
     const outcome = warnings.includes('timeline_scope_missing') ? 'timeline_scope_missing'
       : statusFailed ? `status_failed:${statusFailed}`
       : warnings.includes('timeline_unverified') ? 'timeline_unverified'
-      : wrote ? 'done' : 'unchanged';
+      : wrote || createdContact ? 'done' : 'unchanged';
     await finishActivity(item.id, outcome, {
-      contactId: contact.id, ...(timelineId ? { timelineId } : {}), ...(warnings.length ? { warnings: warnings.join(',').slice(0, 500) } : {}),
+      contactId: contact.id, ...(createdContact ? { createdContact: true } : {}), ...(timelineId ? { timelineId } : {}), ...(warnings.length ? { warnings: warnings.join(',').slice(0, 500) } : {}),
       ...(skippedExisting.length ? { skippedExisting: skippedExisting.join(',').slice(0, 500) } : {}),
     }, item.claimedUntil);
-    await recordActivityOutcome(item.scope, outcome, { ...(timelineMode ? { timelineMode } : {}), ...(warnings.length ? { warnings } : {}), ...(skippedExisting.length ? { skippedExisting: skippedExisting.length } : {}) });
+    await recordActivityOutcome(item.scope, outcome, { ...(timelineMode ? { timelineMode } : {}), ...(warnings.length ? { warnings } : {}), ...(skippedExisting.length ? { skippedExisting: skippedExisting.length } : {}), ...(createdContact ? { createdContact: true } : {}) });
     if (warnings.length) console.warn(`[hubspotActivity] event ${item.id.slice(0, 12)}: ${outcome} with ${warnings.join(',')}`);
     return outcome;
   } catch (err) {
@@ -530,6 +545,53 @@ async function processItem(item: QueueItem): Promise<string> {
     return await finish(item, c.retry ? `failed:${c.code}` : c.code);
   } finally {
     for (const l of locks.reverse()) await l.release();
+  }
+}
+
+const LEAD_FIELD_MAX = 200;
+/** The sender's own lead for this address, newest first (the index is cross-tenant: only rows owned by the event's user count), or null. */
+async function findOwnLead(userId: string, address: string): Promise<Record<string, any> | null> {
+  const rows = await crmDb.findAllLeadsByEmail(address, 1, (lead: any) => lead?.userId === userId && String(lead?.email ?? '').trim().toLowerCase() === address);
+  return (rows[0] as Record<string, any> | undefined) ?? null;
+}
+
+/** HubSpot contact properties from our lead: email plus the name, company and job title it has (trimmed, capped). */
+export function contactPropertiesFromLead(address: string, lead: Record<string, any>): Record<string, string> {
+  const out: Record<string, string> = { email: address };
+  const pick = (hubspot: string, value: unknown) => { if (typeof value === 'string' && value.trim()) out[hubspot] = value.trim().slice(0, LEAD_FIELD_MAX); };
+  pick('firstname', lead.firstName);
+  pick('lastname', lead.lastName);
+  pick('company', lead.company);
+  pick('jobtitle', lead.title);
+  return out;
+}
+
+/** "Contact already exists. Existing ID: 301" (HubSpot's 409 for an email another contact already has): that contact's id. */
+const existingIdOf = (err: any): string | null => {
+  if (Number(err?.response?.status) !== 409) return null;
+  const m = /Existing ID:\s*(\d{1,20})/i.exec(String(err?.response?.data?.message ?? ''));
+  return m ? m[1] : null;
+};
+
+/**
+ * createMissingContacts (send events only): no contact holds the address. Creates one from the sender's own lead, never for an address that is
+ * not one. Once only across retries: search again by the exact address right before creating (search lags writes), and HubSpot itself refuses
+ * a second contact with the same email (409, read as the match). Runs under the person lock and the hold check (guard).
+ */
+async function createMissingContact(svc: HubSpotService, item: QueueItem, guard: () => Promise<void>): Promise<{ id: string; created: boolean } | 'not_a_lead' | 'ambiguous'> {
+  const lead = await findOwnLead(item.userId, item.address);
+  if (!lead) return 'not_a_lead';
+  const again = await svc.searchContactsForAddress(item.address, []);
+  const found = exactMatches(again, item.address);
+  if (again.truncated || found.length > 1) return 'ambiguous';
+  if (found.length === 1) return { id: found[0].id, created: false };
+  await guard();
+  try {
+    return { id: await svc.createContactForActivity(contactPropertiesFromLead(item.address, lead)), created: true };
+  } catch (err) {
+    const existing = existingIdOf(err);
+    if (existing) return { id: existing, created: false };
+    throw err; // a timeout or 5xx is retried: the retry finds the contact (search, or the 409) instead of creating a second one
   }
 }
 
@@ -610,9 +672,13 @@ export async function getHubSpotActivityView(userId: string): Promise<Record<str
     paused_by_operator: killSwitch,
     hubspot_portal_id: config.hubspotAccountId ?? null,
     log_timeline: config.logTimeline,
+    create_missing_contacts: config.createMissingContacts,
     time_zone: config.timeZone,
     mapping: config.mapping,
-    lead_status_rule: 'Sent outreach sets Lead Status to Attempted to contact (only from empty, New or Open); a detected reply sets Connected (only from empty, New, Open or Attempted to contact). Any other status is never changed. Contacts are never created.',
+    lead_status_rule: 'Sent outreach sets Lead Status to Attempted to contact (only from empty, New or Open); a detected reply sets Connected (only from empty, New, Open or Attempted to contact); a reply asking to stop sets Unqualified (only from empty, New, Open or Attempted to contact) and is logged as "Asked to stop (detected by AgentWeb)". Any other status is never changed.',
+    contact_rule: config.createMissingContacts
+      ? 'A sent email to one of your leads who has no HubSpot contact creates one (email, name, company, job title). Replies never create contacts; an address on more than one contact is never written.'
+      : 'Contacts are never created: an address with no HubSpot contact is skipped. An address on more than one contact is never written.',
     last_event_at: status.lastEventAt ?? null,
     last_outcome: status.lastOutcome ?? null,
     last_success_at: status.lastSuccessAt ?? null,
