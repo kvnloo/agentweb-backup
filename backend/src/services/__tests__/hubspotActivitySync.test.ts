@@ -76,7 +76,7 @@ import { crmDb } from '../db';
 import {
   classifyFailure, decideLeadStatus, emailEngagementProperties, exactMatches, noteEngagementProperties, notifyHubSpotActivity, planContactWrite, planMappingWrite, runHubSpotActivitySweep,
   runOne, splitAddresses, validateAgainstPortal, LEASE_MS, LOCK_MS, DEADLINE_MS, getHubSpotActivityView, __drainHubSpotActivityForTests, __enableHubSpotActivityInJestForTests, __resetHubSpotActivityStateForTests, MAX_TRIES,
-  MAX_EVENT_AGE_MS, contactPropertiesFromLead, MAX_DEADLINES, deadlineBackoffMs,
+  MAX_EVENT_AGE_MS, contactPropertiesFromLead, MAX_DEADLINES, deadlineBackoffMs, withoutUnsubscribeLinks,
 } from '../hubspotActivitySync';
 
 const LEAD = 'pat@clinic.com';
@@ -774,6 +774,41 @@ describe('the hook', () => {
     expect((enqueueActivity as jest.Mock).mock.calls[0][1]).toMatchObject({ kind: 'replied', askedToStop: true });
   });
 
+  it('live-test fix: a real sequence email\'s timeline text carries no unsubscribe link, token or footer (body, other links and address kept)', async () => {
+    const prevSecret = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = 'test-secret-for-unsubscribe-signing';
+    try {
+      const { signUnsubscribeUrl, signOneClickUnsubscribeUrl } = jest.requireActual('../../utils/unsubscribeUrl');
+      const { injectUnsubscribeUrl } = jest.requireActual('../../utils/emailVariables');
+      const signed = signUnsubscribeUrl({ baseUrl: 'https://app.agentweb.pro', listId: 'l1', leadId: 'lead-1', email: LEAD });
+      const oneClick = signOneClickUnsubscribeUrl({ baseUrl: 'https://api.agentweb.pro', listId: 'l1', leadId: 'lead-1', email: LEAD });
+      const html = injectUnsubscribeUrl('<p>Hi Pat,</p><p>See <a href="https://keensight.com/demo">our demo</a>. Or opt out here: ' + oneClick + '</p><p>Keensight Health, 1 Main St, Austin TX</p>', signed);
+      expect(html).toContain(signed); // the email as sent does carry it
+      (HubSpotService.create as jest.Mock).mockResolvedValue(fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]));
+      notifyHubSpotActivity({ kind: 'sent', userId: 'u1', addresses: [LEAD], dedupeKey: 'm-unsub', html, subject: 'S' });
+      await __drainHubSpotActivityForTests();
+      const text: string = (enqueueActivity as jest.Mock).mock.calls[0][1].text;
+      expect(text).not.toMatch(/unsubscribe|sig=|crm-unsubscribe|from future emails/i);
+      expect(text).not.toContain(LEAD.split('@')[0] + '%40'); // no encoded address from the link
+      expect(text).toContain('Hi Pat');
+      expect(text).toContain('https://keensight.com/demo');
+      expect(text).toContain('Keensight Health, 1 Main St, Austin TX');
+      // What HubSpot gets (email engagement and note) is built from that text.
+      const item = { kind: 'sent' as const, at: sentAt, subject: 'S', text, address: LEAD, mailbox: 'rep@keensight.com' };
+      expect(emailEngagementProperties(item).hs_email_text).not.toMatch(/unsubscribe|sig=/i);
+      expect(noteEngagementProperties(item).hs_note_body).not.toMatch(/unsubscribe|sig=/i);
+    } finally { if (prevSecret === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = prevSecret; }
+  });
+
+  it('live-test fix: a reply keeps its own words (even "unsubscribe") but loses a quoted signed link; ordinary brackets and links stay', () => {
+    const quoted = 'Please unsubscribe me.\n\nOn Dec 18 Rep wrote:\n> Unsubscribe (https://app.agentweb.pro/crm-unsubscribe?listId=l1&leadId=x&email=pat%40clinic.com&sig=abc123) from future emails';
+    const out = withoutUnsubscribeLinks(quoted, 'replied');
+    expect(out).toContain('Please unsubscribe me.');
+    expect(out).not.toMatch(/https?:|sig=|crm-unsubscribe/);
+    expect(withoutUnsubscribeLinks('Call f(x) at https://x.com/a?b=1 [soon]', 'replied')).toBe('Call f(x) at https://x.com/a?b=1 [soon]');
+    expect(withoutUnsubscribeLinks('Track: https://t.example.com/c?id=1&sig=deadbeef', 'sent')).toBe('Track:');
+  });
+
   it('M2: a reply older than the ledger remembers is not queued (it could be a re-detection); a recent one and one without a time are', async () => {
     (HubSpotService.create as jest.Mock).mockResolvedValue(fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]));
     expect(MAX_EVENT_AGE_MS).toBe(173 * 86_400_000);
@@ -882,6 +917,13 @@ describe('decision 1: createMissingContacts (opt-in, sends only, the sender\'s o
     expect(contacts).toHaveLength(1);
     expect(mockLedger.get(id)).toMatchObject({ outcome: 'done' });
     expect(recordActivityOutcome).toHaveBeenCalledWith('user:u1', 'done', expect.objectContaining({ createdContact: true }));
+  });
+
+  it('live-test fix: the own-lead lookup asks for the first match quietly (no false cap warning)', async () => {
+    const { hs } = emptyHubSpot();
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    await runOne(await queue('sent'));
+    expect(crmDb.findAllLeadsByEmail).toHaveBeenCalledWith(LEAD, 1, expect.any(Function), { quietCap: true });
   });
 
   it('ON: a reply never creates a contact', async () => {
