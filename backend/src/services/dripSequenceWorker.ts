@@ -49,8 +49,8 @@ import { emailTrust, type EmailTrust } from './emailTrust';
 import { leadAddressVerdicts } from './contactGuard';
 import { OUTREACH_GATE_FROM_MS } from './outreachGateConfig';
 import { withoutAddresses } from '../utils/withoutAddresses';
-import { addWindowTime, effectiveSendWindow, sendWindowDecision, windowLengthMs, type SequenceSendWindow } from './dripSendWindowSetting';
-import { claimSendSlot, pacingGapMs, pacingStore, pacingTarget, peekSendSlot } from './dripSendPacing';
+import { effectiveSendWindow, sendWindowDecision, windowDay, windowLengthMs, type SequenceSendWindow } from './dripSendWindowSetting';
+import { claimSendSlot, pacingGapMs, pacingStore, pacingTarget, peekSendSlot, WORKER_TICK_MS } from './dripSendPacing';
 
 // Identifies this process for the claimedBy field — mirrors
 // socialEngagementExecutor.ts's INSTANCE_ID, used for log correlation only.
@@ -201,18 +201,60 @@ export class SendPacedError extends Error {
 }
 
 /**
- * Queue positions for one pass: how many enrollments of each mailbox (owner + pacing key) this pass has already told to wait for a slot. The k-th waits
- * k slots of WINDOW time past the slot's next free time (addWindowTime), so a backlog of N is spread over its N slots, across as many days' windows as it
- * takes, and each enrollment wakes about once, at its turn: a pass handles about the slots that come due, not the whole backlog. Only a wake-time hint
- * (reset each pass, per process): the slot itself is still taken by compare-and-swap, so two servers that hand out the same position just make one of
- * the two wait again.
+ * The queue of a paced mailbox (owner + pacing key), as this process hands it out: an enrollment told to wait for a slot gets the next position after
+ * the last one given (the tail), so a backlog wakes about once each, at its turn, instead of all of it every slot; the tail carries over from pass to
+ * pass, so a backlog read over several passes is not queued twice into the same slots. Never beyond the current window day: what does not fit in the
+ * slots left today (spaced by TODAY's limit, warmup included, as the gap was computed now) waits for the next opening, spread over its first minutes, and
+ * is queued again then with that day's limit. So a raised limit, the warmup ramp, another mailbox or a removed window reach a waiting backlog within a
+ * day, and no enrollment sleeps on an old pace.
+ *
+ * Positions are a little closer than the mean gap (QUEUE_SPACING): the slot itself moves by a random 80-120% of the gap per send, so a woken enrollment
+ * is then more often a little early than late. Early, its slot is still taken: it was given its position by this process, so it waits once for the exact
+ * time the slot frees (queuedSlot), instead of going to the back of the queue; a late one would leave the slot idle. Only a wake-time hint, per process
+ * (another server keeps its own): the slot is still taken by compare-and-swap, so two servers handing out the same position make one of the two wait
+ * again, at the back of its server's queue (the next day at worst).
  */
-let queuedThisPass = new Map<string, number>();
-function queuedWaitUntil(ownerUserId: string, key: string, freesAt: number, gap: number, window: SequenceSendWindow, lead: unknown, random: () => number = Math.random): string {
+const QUEUE_SPACING = 0.9;
+let queueTail = new Map<string, number>();
+let queuedSlot = new Map<string, number>();
+function queuedWaitUntil(
+  enrollmentId: string, ownerUserId: string, key: string, freesAt: number, gap: number, window: SequenceSendWindow, lead: unknown,
+  random: () => number = Math.random,
+): string {
+  const day = windowDay(window, lead, new Date(freesAt));
+  // Woken at its turn (its position came in the last gap and pass), the slot before it ran a little long: it waits for the moment the slot frees, once.
+  const position = queuedSlot.get(enrollmentId);
+  queuedSlot.delete(enrollmentId);
+  const now = Date.now();
+  if (position !== undefined && position <= now && now - position <= gap + WORKER_TICK_MS && day.opensAt.getTime() === freesAt) return new Date(freesAt).toISOString();
   const id = `${ownerUserId}|${key}`;
-  const position = queuedThisPass.get(id) ?? 0;
-  queuedThisPass.set(id, position + 1);
-  return addWindowTime(window, lead, new Date(freesAt), position * gap + Math.floor(random() * gap)).toISOString();
+  const at = Math.max(day.opensAt.getTime(), queueTail.get(id) ?? 0);
+  if (at < day.closesAt.getTime()) {
+    queueTail.set(id, at + QUEUE_SPACING * gap);
+    queuedSlot.set(enrollmentId, at);
+    return new Date(at).toISOString();
+  }
+  return windowRetryAt(sendWindowDecision(window, lead, day.closesAt).nextAt, window, random);
+}
+/** Forgets queue positions that have passed (a day after, for the one exact retry), so the maps stay small. */
+function pruneSendQueue(now: number): void {
+  for (const [id, tail] of queueTail) if (tail < now) queueTail.delete(id);
+  for (const [id, at] of queuedSlot) if (at < now - 24 * 60 * 60 * 1000) queuedSlot.delete(id);
+}
+/** Tests: a fresh queue (the queue is per process and outlives a pass). */
+export function resetSendQueueForTests(): void {
+  queueTail = new Map();
+  queuedSlot = new Map();
+}
+
+/**
+ * What a wait for the window or a pacing slot records (SequenceEnrollment.windowWait): the step and when it was due. The time it was first due is kept
+ * across waits for the same step, so releasing it (the window removed or changed) never makes it later than it was.
+ */
+function windowWaitOf(enrollment: SequenceEnrollment): { step: number; dueAt: string } {
+  const kept = enrollment.windowWait;
+  if (kept && kept.step === enrollment.currentStep && typeof kept.dueAt === 'string') return { step: kept.step, dueAt: kept.dueAt };
+  return { step: enrollment.currentStep, dueAt: enrollment.nextSendAt };
 }
 
 /** Spread a window opening over its first minutes (at most 10, never past a quarter of the window), so a backlog does not wake in one instant. */
@@ -271,7 +313,7 @@ async function runDuePass(): Promise<DripPassStats> {
   const notedThisPass = new Set<string>(); // ENG-3401: sequence and note already written in this pass
   const mailboxHolds = newMailboxHoldPass(); // B1-M: leads held because something could not be read; the owners are told after the pass
   startLinkedInPass(); // ENG-3261: the LinkedIn profiles a pass may read are counted per pass
-  queuedThisPass = new Map(); // send window: queue positions are handed out per pass
+  pruneSendQueue(Date.now()); // send window: the mailbox queues outlive a pass
 
   let due: SequenceEnrollment[];
   try {
@@ -338,7 +380,7 @@ async function runDuePass(): Promise<DripPassStats> {
         // used. An ordinary snooze, as for the daily limit below (the reply checks read the mailbox: its streaks and holds end), except for a hold about
         // the step's SENDER: that is judged in sendAsSender, after this gate, so it was not looked at and stays.
         const senderHold = enrollment.heldReason === 'sender_not_allowed' || enrollment.heldReason === 'sender_check_unavailable';
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, err.retryAt, senderHold ? 'next_only' : undefined, undefined, 'mailbox', guard).catch(() => {});
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, err.retryAt, senderHold ? 'next_only' : undefined, undefined, 'mailbox', guard, {}, windowWaitOf(enrollment)).catch(() => {});
         console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${err.retryAt}, nothing sent: ${err.message}`);
         continue;
       }
@@ -476,7 +518,7 @@ async function processEnrollment(
   if (sendWindow) {
     const waitUntil = await sendWindowPreGate(enrollment, sequence.steps[enrollment.currentStep], sendWindow);
     if (waitUntil) {
-      await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, waitUntil, 'next_only', undefined, 'mailbox', passGuard(enrollment));
+      await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, waitUntil, 'next_only', undefined, 'mailbox', passGuard(enrollment), {}, windowWaitOf(enrollment));
       console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} waits until ${waitUntil}, nothing sent: outside the send window, or its mailbox's next send slot is taken`);
       return;
     }
@@ -701,9 +743,11 @@ async function processEnrollment(
     const due = addDays(new Date(), nextStep.delayDays);
     const nextIsEmail = String(nextStep.channel ?? 'email').trim().toLowerCase() !== 'linkedin';
     const nextSendAt = (sendWindow && nextIsEmail ? sendWindowDecision(sendWindow, lead, due).nextAt : due).toISOString();
+    // Moved for the window: remembered, so removing or changing the window lets it go at its own due time (releaseSendWindowWaits).
+    const windowMoved = Date.parse(nextSendAt) > due.getTime() ? { step: nextStepIndex, dueAt: due.toISOString() } : undefined;
     moved = await dripSequenceDb.advanceEnrollment(
       enrollment.enrollmentId, nextStepIndex, nextSendAt, channel, delivered,
-      emailSend ?? undefined, stepGuard,
+      emailSend ?? undefined, stepGuard, ...(windowMoved ? [windowMoved] as const : []),
     );
   }
 
@@ -1311,11 +1355,11 @@ async function sendEmailStep(
     if (!decision.inside) {
       throw new SendWindowDeferredError(gap === null
         ? windowRetryAt(decision.nextAt, sendWindow)
-        : queuedWaitUntil(enrollment.userId, target.key, decision.nextAt.getTime(), gap, sendWindow, lead));
+        : queuedWaitUntil(enrollment.enrollmentId, enrollment.userId, target.key, decision.nextAt.getTime(), gap, sendWindow, lead));
     }
     if (gap !== null) {
       const slot = await claimSendSlot(pacingStore(), enrollment.userId, target.key, gap, now);
-      if (!slot.ok) throw new SendPacedError(queuedWaitUntil(enrollment.userId, target.key, slot.retryAt, gap, sendWindow, lead));
+      if (!slot.ok) throw new SendPacedError(queuedWaitUntil(enrollment.enrollmentId, enrollment.userId, target.key, slot.retryAt, gap, sendWindow, lead));
     }
   }
 
@@ -1360,7 +1404,7 @@ async function sendEmailStep(
 /**
  * The cheap look before the reply checks, for an email step of a sequence with a send window: when the step should wait (an ISO time), or null to go on.
  * Outside the window → its next opening; inside with the mailbox's pacing slot taken → when it frees. Either way, for a paced mailbox, the enrollment
- * takes the next queue position of this pass (queuedWaitUntil), so a backlog is spread over its slots instead of all waking at the same time. Anything
+ * takes the mailbox's next queue position (queuedWaitUntil), so a backlog is spread over its slots instead of all waking at the same time. Anything
  * it cannot read (the lead, the senders) → null: the reply checks run and sendEmailStep decides, as it always does.
  */
 async function sendWindowPreGate(enrollment: SequenceEnrollment, step: SequenceStep | undefined, window: SequenceSendWindow): Promise<string | null> {
@@ -1377,10 +1421,10 @@ async function sendWindowPreGate(enrollment: SequenceEnrollment, step: SequenceS
     const sender = resolveStepSender(step, config, null);
     const target = sender ? pacingTarget(sender, config.senders, new Date(now)) : null;
     const gap = target ? pacingGapMs(window, target) : null;
-    if (!decision.inside) return target && gap !== null ? queuedWaitUntil(enrollment.userId, target.key, decision.nextAt.getTime(), gap, window, lead) : windowRetryAt(decision.nextAt, window);
+    if (!decision.inside) return target && gap !== null ? queuedWaitUntil(enrollment.enrollmentId, enrollment.userId, target.key, decision.nextAt.getTime(), gap, window, lead) : windowRetryAt(decision.nextAt, window);
     if (!target || gap === null) return null;
     const freesAt = await peekSendSlot(pacingStore(), enrollment.userId, target.key, now, gap);
-    return freesAt === null ? null : queuedWaitUntil(enrollment.userId, target.key, freesAt, gap, window, lead);
+    return freesAt === null ? null : queuedWaitUntil(enrollment.enrollmentId, enrollment.userId, target.key, freesAt, gap, window, lead);
   } catch {
     return decision.inside ? null : windowRetryAt(decision.nextAt, window);
   }
