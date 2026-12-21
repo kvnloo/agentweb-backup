@@ -77,6 +77,21 @@ describe('Databricks approval routes', () => {
     expect(rejected.text).not.toMatch(/ZA-[0-9A-Z]{5}-[0-9A-Z]{5}/);
   });
 
+  it('shows the change as a title and labelled rows with its notes, escaped, and no agent-facing text', async () => {
+    const { app } = setup();
+    const d = sealApprovalRequest(SECRET, {
+      userId: 'u1', previewToken: TOKEN, preview: 'PAUSE_AND_VERIFY: agent text', toolName: 'meta_ads_write', exp: NOW + 15 * 60_000,
+      review: { title: 'Raise the daily budget', rows: [{ label: 'Campaign', value: 'B2B <SaaS>' }, { label: 'Daily budget', value: '$30.00 → $31.00 (+$1.00 a day)' }], notes: ['Mind <this>.'] },
+    });
+    const { state, cookies } = await openAndSignIn(app, d);
+    const page = await request(app).get('/api/zoma/approve/callback').query({ code: 'c1', state }).set('Cookie', cookies).expect(200);
+    expect(page.text).toContain('<h1>Approve a change to your ads</h1>');
+    expect(page.text).toContain('<section class="change"><h2>Raise the daily budget</h2><dl><dt>Campaign</dt><dd>B2B &lt;SaaS&gt;</dd><dt>Daily budget</dt><dd>$30.00 → $31.00 (+$1.00 a day)</dd></dl></section>');
+    expect(page.text).toContain('<p class="warn">Mind &lt;this&gt;.</p>');
+    expect(page.text).not.toContain('PAUSE_AND_VERIFY');
+    expect(page.text).not.toContain('<pre');
+  });
+
   it('another account signing in gets no review page and no code', async () => {
     const { app, d } = setup('someone-else');
     const { state, cookies } = await openAndSignIn(app, d);
