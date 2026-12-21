@@ -3769,10 +3769,16 @@ describe('GET/PUT /api/crm/mailing-address (CAN-SPAM)', () => {
   it('GET: the address of the org, its scope, and whether this caller may change it', async () => {
     const r1 = res();
     await layer('get')({ user: { userId: 'member' } } as any, r1);
-    expect(r1.json).toHaveBeenCalledWith({ address: 'Org HQ, Austin TX', scope: 'org', canEdit: false });
+    expect(r1.json).toHaveBeenCalledWith({ address: 'Org HQ, Austin TX', scope: 'org', canEdit: false, readOnlyReason: expect.stringMatching(/Only an owner or admin/) });
     const r2 = res();
     await layer('get')({ user: { userId: 'owner' } } as any, r2);
     expect(r2.json).toHaveBeenCalledWith({ address: 'Org HQ, Austin TX', scope: 'org', canEdit: true });
+  });
+
+  it('GET in a delegate session on a solo account: read-only, with the one-line reason', async () => {
+    const r = res();
+    await layer('get')({ user: { userId: 'solo' }, delegateInfo: { isDelegated: true } } as any, r);
+    expect(r.json).toHaveBeenCalledWith({ address: null, scope: 'user', canEdit: false, readOnlyReason: expect.stringMatching(/signed in to AgentWeb themselves/) });
   });
 
   it('GET in a shared session: 403 restricted; unreadable: 503', async () => {

@@ -190,6 +190,8 @@ describe('sendEmailFromConfiguredSender typed failures (ENG-2064)', () => {
       const sent = mockSendAsSender.mock.calls[0][2];
       expect([sent.html, sent.text, sent.headers]).toEqual(['<p>Hi</p>', 'Body', undefined]);
       expect(r.mailingAddressMissing).toBeUndefined();
+      expect(r.leadFooterUnverified).toBeUndefined();
+      expect(r.note).toBeUndefined();
     });
 
     it('a lookup that fails still sends (as written): never a new refusal on this path', async () => {
@@ -197,8 +199,24 @@ describe('sendEmailFromConfiguredSender typed failures (ENG-2064)', () => {
       mockSendAsSender.mockResolvedValue({ provider: 'resend', messageId: 'm1' });
       mockOurLeadRows.mockRejectedValue(new Error('down'));
       const r = await sendEmailFromConfiguredSender('u1', valid, senders([resendSender]));
-      expect(r).toMatchObject({ success: true });
+      expect(r).toMatchObject({ success: true, leadFooterUnverified: true, note: expect.stringContaining('without its unsubscribe link') });
       expect(mockSendAsSender.mock.calls[0][2].text).toBe('Body');
+    });
+
+    it('a lookup slower than 1.5 s: sent as written within the limit, with the same note', async () => {
+      jest.useFakeTimers();
+      try {
+        jest.spyOn(console, 'warn').mockImplementation(() => {});
+        mockSendAsSender.mockResolvedValue({ provider: 'resend', messageId: 'm1' });
+        mockOurLeadRows.mockImplementation(() => new Promise(() => {}));
+        const pending = sendEmailFromConfiguredSender('u1', valid, senders([resendSender]));
+        await jest.advanceTimersByTimeAsync(1600);
+        const r = await pending;
+        expect(r).toMatchObject({ success: true, leadFooterUnverified: true });
+        expect(mockSendAsSender.mock.calls[0][2].headers).toBeUndefined();
+      } finally {
+        jest.useRealTimers();
+      }
     });
   });
 

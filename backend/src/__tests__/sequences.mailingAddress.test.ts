@@ -124,6 +124,28 @@ describe('activating needs the company mailing address', () => {
     expect((await request(app).put('/seq_1').send({ status: 'active' })).status).toBe(200);
   });
 
+  it('an ACTIVE LinkedIn-only sequence given its first email step (no status, or status sent back): 422, or 503 when unreadable; nothing written', async () => {
+    dripSequenceDb.getSequence.mockResolvedValue(seq([linkedInStep], { status: 'active' }));
+    for (const body of [{ steps: [linkedInStep, emailStep] }, { steps: [linkedInStep, emailStep], status: 'active' }]) {
+      const res = await request(app).put('/seq_1').send(body);
+      expect([res.status, res.body.code]).toEqual([422, 'mailing_address_required']);
+      expect(res.body.error).toMatch(/add email steps to this active sequence/);
+    }
+    flags.addressReadFails = true;
+    expect((await request(app).put('/seq_1').send({ steps: [linkedInStep, emailStep] })).body.code).toBe('mailing_address_unverified');
+    expect(dripSequenceDb.updateSequence).not.toHaveBeenCalled();
+  });
+
+  it('first email step: allowed with the address, on a paused or draft sequence, and LinkedIn-only saves stay unchanged', async () => {
+    dripSequenceDb.getSequence.mockResolvedValue(seq([linkedInStep], { status: 'active' }));
+    expect((await request(app).put('/seq_1').send({ steps: [linkedInStep, linkedInStep] })).status).toBe(200);
+    dripSequenceDb.getSequence.mockResolvedValue(seq([linkedInStep], { status: 'paused' }));
+    expect((await request(app).put('/seq_1').send({ steps: [linkedInStep, emailStep] })).status).toBe(200);
+    dripSequenceDb.getSequence.mockResolvedValue(seq([linkedInStep], { status: 'active' }));
+    setAddress();
+    expect((await request(app).put('/seq_1').send({ steps: [linkedInStep, emailStep] })).status).toBe(200);
+  });
+
   it('activating with new steps judges the new steps (email steps added to a LinkedIn sequence need it)', async () => {
     dripSequenceDb.getSequence.mockResolvedValue(seq([linkedInStep]));
     expect((await request(app).put('/seq_1').send({ status: 'active', steps: [linkedInStep, emailStep] })).status).toBe(422);
@@ -151,5 +173,18 @@ describe('the list and detail say when the address is missing', () => {
     flags.addressReadFails = true;
     const list = await request(app).get('/');
     expect([list.status, list.body.mailingAddressMissing, list.body.sequences.length]).toEqual([200, false, 1]);
+  });
+
+  it('only when an email sequence is in play: LinkedIn-only or archived sequences raise no flag, and the detail of such a sequence does not read the address', async () => {
+    (dripSequenceDb as any).listSequences.mockResolvedValue([seq([linkedInStep], { status: 'active' }), seq([emailStep], { status: 'archived' })]);
+    expect((await request(app).get('/')).body.mailingAddressMissing).toBe(false);
+    (dripSequenceDb as any).listSequences.mockResolvedValue([seq([emailStep], { status: 'draft' })]);
+    expect((await request(app).get('/')).body.mailingAddressMissing).toBe(true);
+    (dripSequenceDb as any).listSequences.mockResolvedValue([seq([emailStep], { status: 'paused' })]);
+    expect((await request(app).get('/')).body.mailingAddressMissing).toBe(true);
+    (settingsService.getSetting as jest.Mock).mockClear();
+    dripSequenceDb.getSequence.mockResolvedValue(seq([linkedInStep], { status: 'active' }));
+    expect((await request(app).get('/seq_1')).body.mailingAddressMissing).toBe(false);
+    expect(settingsService.getSetting).not.toHaveBeenCalledWith(ADDRESS_KEY);
   });
 });
