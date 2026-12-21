@@ -28,7 +28,7 @@ import { crmDb, userDb } from './db';
 import { emailEventsDb } from './emailEventsDb';
 import { isDoNotContact } from '../utils/leadContactStatus';
 import { substituteVariables, injectUnsubscribeUrl, rewriteS3ImageUrls, normalizeYoutubeUrls, unsupportedVariablesInStep } from '../utils/emailVariables';
-import { getMailingAddressOrNull } from './mailingAddress';
+import { getMailingAddress } from './mailingAddress';
 import { planFollowUp } from './sequenceFollowUpThread';
 import { listUnsubscribeHeaders, signOneClickUnsubscribeUrl, signUnsubscribeUrl } from '../utils/unsubscribeUrl';
 import { loadSenderConfig as loadCrmSenderConfig } from './crmSenderService';
@@ -1333,8 +1333,13 @@ async function sendEmailStep(
   const unsubscribeHeaders = listUnsubscribeHeaders(signOneClickUnsubscribeUrl({ baseUrl: process.env.BACKEND_URL || 'https://api.agentweb.pro', ...unsubscribeIds }));
   // CAN-SPAM: the account's company mailing address goes in the same footer. A sequence that is already active keeps sending without one (activation
   // needs it; see routes/sequences.ts), and that is logged here and shown on the sequence (mailingAddressMissing).
-  const mailingAddress = await getMailingAddressOrNull(enrollment.userId);
-  if (!mailingAddress) console.warn(`[dripWorker] Enrollment ${enrollment.enrollmentId} of sequence ${enrollment.sequenceId}: user ${enrollment.userId} has no company mailing address; sending without it`);
+  let mailingAddress: string | null = null;
+  try {
+    mailingAddress = await getMailingAddress(enrollment.userId);
+    if (!mailingAddress) console.warn(`[dripWorker] Enrollment ${enrollment.enrollmentId} of sequence ${enrollment.sequenceId}: user ${enrollment.userId} has no company mailing address; sending without it`);
+  } catch (error) {
+    console.warn(`[dripWorker] Enrollment ${enrollment.enrollmentId} of sequence ${enrollment.sequenceId}: company mailing address of user ${enrollment.userId} could not be read (${(error as Error)?.name ?? 'Error'}); sending without it`);
+  }
   bodyHtml = injectUnsubscribeUrl(bodyHtml, unsubscribeUrl, undefined, mailingAddress);
 
   const sender = resolveStepSender(step, senderConfig, user);

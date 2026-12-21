@@ -997,6 +997,8 @@ async function outreachLeadsOf(lookup: Promise<string[] | null>): Promise<{ outr
   }
 }
 
+const LEAD_FOOTER_UNVERIFIED_NOTE = 'Sent as written: AgentWeb could not check in time whether this address is a CRM lead, so if it is one, this email went without its unsubscribe link and company mailing address.';
+
 interface PreparedLeadFooter {
   footer: { html?: string; text?: string; headers?: Record<string, string> };
   mailingAddress: string | null;
@@ -1214,7 +1216,6 @@ export async function sendEmailFromConfiguredSender(
       if (refusal) return refusal;
     }
 
-
     // ENG-265: route through sendAsSender so this chat-driven ad-hoc send is subject
     // to the same daily-cap/warmup enforcement as every other send path.
     const { resolveSenderForSend } = await import('../../services/crmSenderService');
@@ -1307,6 +1308,8 @@ export async function sendEmailFromConfiguredSender(
       from: sender.email,
       subject: params.subject,
       ...(toLead && !prepared!.mailingAddress ? { mailingAddressMissing: true, note: (await import('../../services/mailingAddress')).MAILING_ADDRESS_MISSING_NOTE } : {}),
+      // The lead check behind the footer failed or was late, so the email went as written: say so (it may have been a lead's email without its link).
+      ...(prepared === null ? { leadFooterUnverified: true, note: LEAD_FOOTER_UNVERIFIED_NOTE } : {}),
     };
   } catch (error) {
     console.error('AgentMode: Error sending email from configured sender:', error);
