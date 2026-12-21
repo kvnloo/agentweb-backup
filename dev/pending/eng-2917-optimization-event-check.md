@@ -6,3 +6,5 @@
 - Counting reuses `resolveOptimisationEvent` + `INSIGHTS_FAMILY_BY_OPTIMISATION` and `collapseActions` (family maximum, never a sum of aliases).
 - `not_judged` rows carry no `events_7d`. No delivery, a custom event (`OTHER` / custom conversion) and events with no insights family (`SEARCH`, `CONTENT_VIEW`, ...) are not counted, so "could not count" never reads as zero.
 - Not proven live: the nested-insights field expansion against a real account, and whether 200 ad sets with nested insights trips Meta's "reduce the amount of data" error on a large account (`campaign_id` narrows the read). Authenticated prod probe waits on the ENG-2405 fixture.
+- An ad set whose insights carry `app_custom_event.*` actions and whose counted total is under 50 is `not_judged`: the shared family map (`metaActionFamilies.ts`, also used by `metaTrackingMonitor`) does not count app spellings, so the total could be short. The map itself is unchanged.
+- The `no_events` note lists possible causes (little delivery, reporting delay, event not firing, wrong event). Zero attributed conversions alone does not show a tracking fault.

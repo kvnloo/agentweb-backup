@@ -84,6 +84,28 @@ describe('ENG-2917 summarizeOptimizationEvents', () => {
     expect(r.warnings).toHaveLength(1);
   });
 
+  it('does not call it a tracking fault when spend has no attributed conversions yet', () => {
+    const [row] = summarizeOptimizationEvents([{ id: '1', promoted_object: pixel('PURCHASE'), insights: insights('0.10') }]).ad_sets;
+    expect(row).toMatchObject({ verdict: 'no_events', events_7d: 0 });
+    expect(row.note).toMatch(/too little delivery so far, reporting delay/);
+    expect(row.note).not.toMatch(/before spending more/);
+  });
+
+  it('does not judge a count that app events could make incomplete', () => {
+    const app = { action_type: 'app_custom_event.fb_mobile_purchase', value: '80' };
+    const r = summarizeOptimizationEvents([
+      { id: 'app-only', promoted_object: pixel('PURCHASE'), insights: insights('25', [app]) },
+      { id: 'app-and-few-web', promoted_object: pixel('PURCHASE'), insights: insights('25', [app, { action_type: 'purchase', value: '3' }]) },
+      { id: 'enough-web', promoted_object: pixel('PURCHASE'), insights: insights('25', [app, { action_type: 'purchase', value: '60' }]) },
+      { id: 'app-zero', promoted_object: pixel('PURCHASE'), insights: insights('25', [{ ...app, value: '0' }]) },
+    ]);
+    expect(r.ad_sets.map((a) => a.verdict)).toEqual(['not_judged', 'not_judged', 'ok', 'no_events']);
+    expect(r.ad_sets[0]).not.toHaveProperty('events_7d');
+    expect(r.ad_sets[1]).not.toHaveProperty('events_7d');
+    expect(r.ad_sets[0].note).toMatch(/app events/);
+    expect(r.warnings).toHaveLength(1);
+  });
+
   it('tolerates a malformed ad set list', () => {
     expect(summarizeOptimizationEvents(undefined as any).summary.total).toBe(0);
     expect(summarizeOptimizationEvents([null, { id: '1', promoted_object: 'x', insights: { data: 'nope' } }] as any).ad_sets[0].verdict).toBe('not_judged');

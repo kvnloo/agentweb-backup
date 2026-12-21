@@ -236,6 +236,10 @@ export interface OptimizationEventRow {
   note: string;
 }
 
+const hasAppEvents = (actions: unknown): boolean =>
+  Array.isArray(actions) &&
+  actions.some((x) => typeof x?.action_type === 'string' && x.action_type.startsWith('app_custom_event.') && Number(x.value) > 0);
+
 /**
  * Pure. An ad set that cannot be judged is `not_judged` with the reason and carries no
  * events_7d at all: "we could not count" must never read as "zero arrived".
@@ -274,13 +278,18 @@ export function summarizeOptimizationEvents(adSets: any[]) {
       return notJudged('No spend in the last 7 days, so there is nothing to judge yet.');
     }
     const events = collapseActions(row.actions).get(family as ConversionFamily)?.total ?? 0;
+    // Meta may report app conversions only as app_custom_event.* (for example fb_mobile_purchase),
+    // which the shared family map does not count, so a low count here could be an undercount.
+    if (events < LEARNING_EVENTS_PER_WEEK && hasAppEvents(row.actions)) {
+      return notJudged(`Meta reported app events for this ad set, which this check does not count, so its ${resolved.expectedEventName} total may be incomplete; check it in Events Manager.`);
+    }
     const counted = { ...base, spend_7d: spend, events_7d: events };
     const event = resolved.expectedEventName;
     if (events === 0) {
       return {
         ...counted,
         verdict: 'no_events',
-        note: `Spent in the last 7 days with no ${event} conversions attributed to this ad set. Either ${event} is not firing or it is the wrong event to optimize for; verify the event before spending more.`,
+        note: `Spent in the last 7 days with no ${event} conversions attributed to this ad set. Possible causes: too little delivery so far, reporting delay, ${event} not firing, or the wrong event to optimize for.`,
       };
     }
     if (events < LEARNING_EVENTS_PER_WEEK) {
