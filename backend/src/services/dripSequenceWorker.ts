@@ -201,12 +201,14 @@ export class SendPacedError extends Error {
 }
 
 /**
- * The queue of a paced mailbox (owner + pacing key), as this process hands it out: an enrollment told to wait for a slot gets the next position after
- * the last one given (the tail), so a backlog wakes about once each, at its turn, instead of all of it every slot; the tail carries over from pass to
- * pass, so a backlog read over several passes is not queued twice into the same slots. Never beyond the current window day: what does not fit in the
- * slots left today (spaced by TODAY's limit, warmup included, as the gap was computed now) waits for the next opening, spread over its first minutes, and
- * is queued again then with that day's limit. So a raised limit, the warmup ramp, another mailbox or a removed window reach a waiting backlog within a
- * day, and no enrollment sleeps on an old pace.
+ * The queues of a paced mailbox (owner + pacing key), as this process hands them out: one per window day, keyed by that day's close, so leads whose
+ * window days differ (another zone, another sequence's window) never push each other's queue. An enrollment told to wait for a slot gets the next
+ * position after the last one given in its window day (the tail), so a backlog wakes about once each, at its turn, instead of all of it every slot; the
+ * tail carries over from pass to pass, so a backlog read over several passes is not queued twice into the same slots. Never beyond its window day: what
+ * does not fit in the slots left (spaced by TODAY's limit, warmup included, as the gap was computed now) waits for the next opening, spread over its
+ * first quarter, and is queued again then with that day's limit. Window days that overlap in time (two zones' afternoons) hand out positions for the
+ * same slots: extra wakes, never an extra send (the slot is compare-and-swap). So a raised limit, the warmup ramp, another mailbox or a removed window
+ * reach a waiting backlog within a day, and no enrollment sleeps on an old pace.
  *
  * Positions are a little closer than the mean gap (QUEUE_SPACING): the slot itself moves by a random 80-120% of the gap per send, so a woken enrollment
  * is then more often a little early than late. Early, its slot is still taken: it was given its position by this process, so it waits once for the exact
@@ -215,7 +217,7 @@ export class SendPacedError extends Error {
  * again, at the back of its server's queue (the next day at worst).
  */
 const QUEUE_SPACING = 0.9;
-let queueTail = new Map<string, number>();
+let queueTail = new Map<string, { tail: number; closesAt: number }>();
 let queuedSlot = new Map<string, number>();
 function queuedWaitUntil(
   enrollmentId: string, ownerUserId: string, key: string, freesAt: number, gap: number, window: SequenceSendWindow, lead: unknown,
@@ -227,18 +229,21 @@ function queuedWaitUntil(
   queuedSlot.delete(enrollmentId);
   const now = Date.now();
   if (position !== undefined && position <= now && now - position <= gap + WORKER_TICK_MS && day.opensAt.getTime() === freesAt) return new Date(freesAt).toISOString();
-  const id = `${ownerUserId}|${key}`;
-  const at = Math.max(day.opensAt.getTime(), queueTail.get(id) ?? 0);
-  if (at < day.closesAt.getTime()) {
-    queueTail.set(id, at + QUEUE_SPACING * gap);
+  const closesAt = day.closesAt.getTime();
+  const id = `${ownerUserId}|${key}|${closesAt}`;
+  const at = Math.max(day.opensAt.getTime(), queueTail.get(id)?.tail ?? 0);
+  if (at < closesAt) {
+    queueTail.set(id, { tail: at + QUEUE_SPACING * gap, closesAt });
     queuedSlot.set(enrollmentId, at);
     return new Date(at).toISOString();
   }
-  return windowRetryAt(sendWindowDecision(window, lead, day.closesAt).nextAt, window, random);
+  // Spread over the next opening's first quarter: the backlog re-queues over many passes, not in one or two.
+  const opens = sendWindowDecision(window, lead, day.closesAt).nextAt.getTime();
+  return new Date(opens + Math.floor(random() * (windowLengthMs(window) / 4))).toISOString();
 }
-/** Forgets queue positions that have passed (a day after, for the one exact retry), so the maps stay small. */
+/** Forgets window days that have closed, and queue positions a day old (kept that long for the one exact retry), so the maps stay small. */
 function pruneSendQueue(now: number): void {
-  for (const [id, tail] of queueTail) if (tail < now) queueTail.delete(id);
+  for (const [id, q] of queueTail) if (q.closesAt <= now) queueTail.delete(id);
   for (const [id, at] of queuedSlot) if (at < now - 24 * 60 * 60 * 1000) queuedSlot.delete(id);
 }
 /** Tests: a fresh queue (the queue is per process and outlives a pass). */
