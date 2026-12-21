@@ -4,7 +4,7 @@
  *  - the browser step's OAuth authorize URL carries it unchanged (the authorize route forwards it to the consent page,
  *    which hands it to registration -> recordSignupAttribution)
  *  - a malformed code is dropped and never rejects setup (fail-open)
- *  - the not-connected message and the served skill.md tell agents to pass it
+ *  - the not-connected message, skill.md and reference.md (as served by their routes) tell agents to pass it
  */
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'zoma-aim-code-test-secret';
 
@@ -23,14 +23,12 @@ jest.mock('../mcp/metaToolkitManifest', () => ({ MetaToolkitRefusal: class exten
 jest.mock('../mcp/metaToolkitWrites', () => ({ executeMetaToolkitWrite: jest.fn(), isGuardedWriteRequest: jest.fn() }));
 jest.mock('../services/metaOAuthFinalize', () => ({ META_PRECONNECT_INSTRUCTIONS: '', MetaTokenSessionError: class extends Error {} }));
 
-import fs from 'fs';
-import path from 'path';
 import express from 'express';
 import request from 'supertest';
 import { beginVerification, startSetup, type ZomaDeviceFlowDeps } from '../mcp/zomaDeviceFlow';
 import type { ZomaDeviceRecord } from '../mcp/zomaDeviceStore';
 import { createZomaRouter } from '../routes/zoma';
-import { zomaNotConnectedMessage, zomaSkillDoc } from '../routes/metaToolkit';
+import metaToolkitRouter, { zomaNotConnectedMessage } from '../routes/metaToolkit';
 
 const CODE = 'c_0123456789abcdef.v1-sig_Z';
 
@@ -115,9 +113,19 @@ describe('agents are told to pass aim_code', () => {
     expect(zomaNotConnectedMessage()).toMatch(/"aim_code":"<code>" unchanged/);
   });
 
-  it('the served skill.md documents aim_code on the setup step', () => {
-    const doc = zomaSkillDoc(fs.readFileSync(path.join(__dirname, '../../docs/meta-toolkit-skill.md'), 'utf-8'));
-    expect(doc).toContain('Optional `aim_code`: the tracking code from the link the user arrived from');
-    expect(doc).toContain('Pass it unchanged');
+  // Through the real routes: which file backs skill.md has changed before, so reading a doc from disk proves nothing.
+  const served = (route: string) =>
+    request(express().use('/api/meta-toolkit', metaToolkitRouter)).get(`/api/meta-toolkit/${route}`).expect(200);
+
+  it('GET /api/meta-toolkit/skill.md tells agents to pass aim_code on the setup call', async () => {
+    const { text } = await served('skill.md');
+    expect(text).toContain('POST https://api.agentweb.pro/api/zoma/setup');
+    expect(text).toContain('If the link the user arrived from had an `aim_code`, add `"aim_code":"<code>"` unchanged to the JSON body; omit it otherwise.');
+  });
+
+  it('GET /api/meta-toolkit/reference.md documents aim_code on the device setup step', async () => {
+    const { text } = await served('reference.md');
+    expect(text).toContain('Optional `aim_code`: the tracking code from the link the user arrived from');
+    expect(text).toContain('Pass it unchanged');
   });
 });
