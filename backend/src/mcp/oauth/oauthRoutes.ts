@@ -87,6 +87,16 @@ const authorizationParams = ['client_id', 'redirect_uri', 'scope', 'state', 'cod
  * explicit signal; the first-party Zoma device client is a reliable endpoint hint. Anything
  * else is `unknown`. Attribution only — it never changes what is authorized.
  */
+/** ENG-3489: `aim_code` from an MCP URL's query string; undefined when absent, malformed or not a safe token. */
+export function trackingCodeFromResource(resource: unknown): string | undefined {
+  if (typeof resource !== 'string') return undefined;
+  try {
+    return safeTrackingCode(new URL(resource).searchParams.get(TRACKING_CODE_PARAM) ?? undefined);
+  } catch {
+    return undefined;
+  }
+}
+
 function authorizationAttribution(clientId: string, resource: unknown): { product: JourneyProduct; confidence: AttributionConfidence } {
   const fromResource = productFromResource(resource);
   if (fromResource.product !== 'unknown') return fromResource;
@@ -201,7 +211,7 @@ export function setupMcpOAuth(app: express.Express) {
 
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.json({
-      resource: withRef(`${baseUrl}${resourcePath}`, validateRef(req.query.ref)),
+      resource: withRef(`${baseUrl}${resourcePath}`, validateRef(req.query.ref), safeTrackingCode(req.query[TRACKING_CODE_PARAM])),
       authorization_servers: [
         resourcePath === META_TOOLKIT_MCP_RESOURCE_PATH ? `${baseUrl}${ZOMA_AUTHORIZATION_SERVER_PATH}` : baseUrl,
       ],
@@ -413,7 +423,8 @@ export function setupMcpOAuth(app: express.Express) {
       // never sees the OAuth client) can exempt it from the seat cap. Only while the gate is on:
       // dark, and for every other client, the intent is exactly what it always was.
       const databricks = zomaAdmissionEnabled() && zomaDatabricksLaunchEnabled() && isDatabricksClient(client.redirectUris);
-      const trackingCode = safeTrackingCode(req.query[TRACKING_CODE_PARAM]);
+      // ENG-3489: from the authorize query, else from the resource (an MCP URL's ?aim_code=, echoed by the metadata document).
+      const trackingCode = safeTrackingCode(req.query[TRACKING_CODE_PARAM]) ?? trackingCodeFromResource(resource);
       if (trackingCode) consentUrl.searchParams.set(TRACKING_CODE_PARAM, trackingCode);
       consentUrl.searchParams.set('mcp_signup_intent', databricks ? mintZomaSignupIntent({ databricks }) : mintZomaSignupIntent());
     }
