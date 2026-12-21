@@ -176,25 +176,26 @@ describe('outreachFooterForLead: an empty part stays absent', () => {
   });
 });
 
-describe('outreachFooterForLead: an email that already has its own unsubscribe link', () => {
+describe('outreachFooterForLead: an email that already has its own unsubscribe link still gets the standard footer', () => {
   const { outreachFooterForLead } = require('../directSendUnsubscribe');
   const lead = { listId: 'L', leadId: 'D', email: 'pat@clinic.example' };
+  const signedHref = /<a href="https:\/\/app\.example\/crm-unsubscribe\?listId=L&leadId=D[^"]*"[^>]*>Unsubscribe<\/a> from future emails<\/div>$/;
 
-  it('written for a lead record (lead panel, lead draft): its own <a>Unsubscribe</a> is pointed at the lead\'s link, no second footer, address after the body', async () => {
-    const r = await outreachFooterForLead({ userIds: ['u1'], to: lead.email, lead, html: '<p>Hi</p><a href="#">Unsubscribe</a>', mailingAddress: 'Acme' }, deps([]));
-    expect(r.html).toMatch(/^<p>Hi<\/p><a href="https:\/\/app\.example\/crm-unsubscribe\?listId=L&leadId=D[^"]*">Unsubscribe<\/a><div [^>]*>Acme<\/div>$/);
-    expect(r.html.match(/crm-unsubscribe/g)).toHaveLength(1);
+  it.each([
+    ['a dead anchor with data-href before href', '<p>Hi</p><a data-href="x" href="#">Unsubscribe</a>'],
+    ['an unsubscribe anchor inside an HTML comment', '<p>Hi</p><!-- <a href="#">unsubscribe</a> -->'],
+    ['a plain own anchor', '<p>Hi</p><a href="#">Unsubscribe</a>'],
+  ])('%s (lead panel / lead draft): its own markup is left as written and the standard footer with the signed link as a real href is added', async (_n, html) => {
+    const r = await outreachFooterForLead({ userIds: ['u1'], to: lead.email, lead, html, mailingAddress: 'Acme' }, deps([]));
+    expect(r.html.startsWith(html)).toBe(true);
+    expect(r.html.slice(html.length)).toMatch(/^<div [^>]*><div [^>]*>Acme<\/div>/);
+    expect(r.html).toMatch(signedHref);
+    expect(r.headers['List-Unsubscribe']).toContain('/lists/L/leads/D/');
   });
 
-  it('written for a lead record with a placeholder: filled once, no second footer', async () => {
+  it('the explicit placeholder is filled with the signed link (no second footer), as before', async () => {
     const r = await outreachFooterForLead({ userIds: ['u1'], to: lead.email, lead, html: '<p>Hi <a href="{{unsubscribeUrl}}">out</a></p>', mailingAddress: null }, deps([]));
     expect(r.html.match(/crm-unsubscribe/g)).toHaveLength(1);
     expect(r.html).not.toContain('{{');
-  });
-
-  it('a send that only names an address (Emma send_email_from_sender) keeps the strict rule: its own anchors are not rewritten', async () => {
-    const r = await outreachFooterForLead({ userIds: ['u1'], to: lead.email, html: '<p>Hi</p><a href="https://elsewhere.example">Unsubscribe from the webinar</a>', mailingAddress: null, requireLead: true }, deps([{ ...lead, createdAt: '1' }]));
-    expect(r.html).toContain('href="https://elsewhere.example"');
-    expect(r.html.match(/crm-unsubscribe/g)).toHaveLength(1); // the standard footer
   });
 });
