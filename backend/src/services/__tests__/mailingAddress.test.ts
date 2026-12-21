@@ -24,7 +24,7 @@ jest.mock('../db', () => ({
 
 import {
   getMailingAddress, getMailingAddressOrNull, isMailingAddressMissing, mailingAddressEditAllowance, mailingAddressRefusal, mailingAddressScopeOf, mailingAddressSettingName,
-  MAILING_ADDRESS_MAX_LENGTH, normalizeMailingAddress, parseStoredMailingAddress, sequenceHasEmailStep, setMailingAddress,
+  MAILING_ADDRESS_MAX_LENGTH, MAILING_ADDRESS_MISSING_NOTE, MAILING_ADDRESS_MISSING_SEQUENCE_NOTE, mailingAddressRequiredMessage, normalizeMailingAddress, parseStoredMailingAddress, sequenceHasEmailStep, setMailingAddress,
 } from '../mailingAddress';
 
 const stored = (address: string) => JSON.stringify({ address, updatedAt: '2026-12-21T00:00:00Z', updatedBy: 'u' });
@@ -114,7 +114,14 @@ describe('mailingAddressRefusal', () => {
     const r = await mailingAddressRefusal('solo', 'activate this sequence');
     expect(r).toMatchObject({ status: 422, code: 'mailing_address_required' });
     expect(r!.message).toMatch(/before you activate this sequence/);
-    expect(r!.message).toMatch(/Configure Email Senders/);
+    expect(r!.message).toContain('To set it: in CRM, open any lead list and click Senders (the envelope button), then Company mailing address.');
+    expect(r!.message).not.toMatch(/Configure Email Senders/);
+  });
+  it('every text that says where to set the address names a path that exists in the portal', () => {
+    for (const text of [mailingAddressRequiredMessage('activate this sequence'), mailingAddressRequiredMessage('send this group email'), MAILING_ADDRESS_MISSING_NOTE, MAILING_ADDRESS_MISSING_SEQUENCE_NOTE]) {
+      expect(text).toContain('in CRM, open any lead list and click Senders (the envelope button), then Company mailing address.');
+      expect(text).not.toMatch(/Configure Email Senders/);
+    }
   });
   it('unreadable: 503 mailing_address_unverified (never let through unchecked)', async () => {
     flags.settingsReadFails = true;

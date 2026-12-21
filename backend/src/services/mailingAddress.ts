@@ -24,7 +24,7 @@ export interface MailingAddressScope {
 
 export const mailingAddressSettingName = (scope: MailingAddressScope): string => `outreach_mailing_address:${scope.kind}:${scope.id}`;
 
-const WHERE = 'Set it in CRM > Configure Email Senders > Company mailing address.';
+const WHERE = 'To set it: in CRM, open any lead list and click Senders (the envelope button), then Company mailing address.';
 const WHY = 'US law (CAN-SPAM) requires a valid physical postal address in every commercial email, B2B outreach included, and AgentWeb adds it to the footer of each email.';
 
 /** Why an activation or a group email is refused, and where to fix it. Shown to the customer and to the agent. */
