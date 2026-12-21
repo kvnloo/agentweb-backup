@@ -12,7 +12,6 @@
  * OAuth client with a redirect URI on a Databricks host is treated as Databricks-origin. `aw_` keys and Zoma device
  * tokens carry no client, so the Databricks listing must offer OAuth only.
  */
-import { ZOMA_UNAVAILABLE_TOOLS } from './zomaUnavailableTools';
 
 /** Hosts Databricks serves workspaces from (AWS, Azure, GCP). Matched as a dot-boundary suffix. */
 const DATABRICKS_HOST_SUFFIXES = [
@@ -45,16 +44,15 @@ const APPROVAL_CODE_PROPERTY = {
 } as const;
 
 /**
- * The tools a Databricks-origin caller sees: the same tools as every client (tools no customer can use today are
- * left off). Every tool that confirms changes also takes `approval_code`, so a client that validates arguments
- * against the schema can send it.
+ * The tools a Databricks-origin caller sees: exactly the tools this user gets on every client (the caller's list
+ * is already filtered per user, e.g. catalog tools where catalogs are on: zomaUnavailableTools.ts). Every tool
+ * that confirms changes also takes `approval_code`, so a client that validates arguments against the schema can
+ * send it.
  */
 export function databricksToolView<T extends { name: string }>(tools: T[]): T[] {
-  return tools
-    .filter((tool) => !ZOMA_UNAVAILABLE_TOOLS.has(tool.name))
-    .map((tool) => {
-      const schema = (tool as any).inputSchema;
-      if (!schema?.properties || !('confirm' in schema.properties)) return tool;
-      return { ...tool, inputSchema: { ...schema, properties: { ...schema.properties, approval_code: APPROVAL_CODE_PROPERTY } } };
-    });
+  return tools.map((tool) => {
+    const schema = (tool as any).inputSchema;
+    if (!schema?.properties || !('confirm' in schema.properties)) return tool;
+    return { ...tool, inputSchema: { ...schema, properties: { ...schema.properties, approval_code: APPROVAL_CODE_PROPERTY } } };
+  });
 }
