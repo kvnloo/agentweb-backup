@@ -181,11 +181,16 @@ describe('the company mailing address in each step', () => {
     warn.mockRestore();
   });
 
-  it('unreadable: the step still goes out (a send is never held up by this read)', async () => {
-    jest.spyOn(console, 'warn').mockImplementation(() => {});
+  it('unreadable: the step still goes out (a send is never held up by this read), and the log says unreadable, not missing', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
     addressReadFails = true;
     useSenders([resendSender]);
     expect((await processDueEnrollments()).sent).toBe(1);
+    const lines = warn.mock.calls.map((c) => c.join(' '));
+    expect(lines.some((l) => l.includes('could not be read (Error)'))).toBe(true);
+    expect(lines.some((l) => l.includes('has no company mailing address'))).toBe(false);
+    expect(lines.join('\n')).not.toContain('dynamo down'); // error name only
+    warn.mockRestore();
   });
 });
 
