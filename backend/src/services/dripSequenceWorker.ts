@@ -49,7 +49,7 @@ import { emailTrust, type EmailTrust } from './emailTrust';
 import { leadAddressVerdicts } from './contactGuard';
 import { OUTREACH_GATE_FROM_MS } from './outreachGateConfig';
 import { withoutAddresses } from '../utils/withoutAddresses';
-import { effectiveSendWindow, sendWindowDecision, windowLengthMs, type SequenceSendWindow } from './dripSendWindowSetting';
+import { addWindowTime, effectiveSendWindow, sendWindowDecision, windowLengthMs, type SequenceSendWindow } from './dripSendWindowSetting';
 import { claimSendSlot, pacingGapMs, pacingStore, pacingTarget, peekSendSlot } from './dripSendPacing';
 
 // Identifies this process for the claimedBy field — mirrors
@@ -200,6 +200,21 @@ export class SendPacedError extends Error {
   }
 }
 
+/**
+ * Queue positions for one pass: how many enrollments of each mailbox (owner + pacing key) this pass has already told to wait for a slot. The k-th waits
+ * k slots of WINDOW time past the slot's next free time (addWindowTime), so a backlog of N is spread over its N slots, across as many days' windows as it
+ * takes, and each enrollment wakes about once, at its turn: a pass handles about the slots that come due, not the whole backlog. Only a wake-time hint
+ * (reset each pass, per process): the slot itself is still taken by compare-and-swap, so two servers that hand out the same position just make one of
+ * the two wait again.
+ */
+let queuedThisPass = new Map<string, number>();
+function queuedWaitUntil(ownerUserId: string, key: string, freesAt: number, gap: number, window: SequenceSendWindow, lead: unknown, random: () => number = Math.random): string {
+  const id = `${ownerUserId}|${key}`;
+  const position = queuedThisPass.get(id) ?? 0;
+  queuedThisPass.set(id, position + 1);
+  return addWindowTime(window, lead, new Date(freesAt), position * gap + Math.floor(random() * gap)).toISOString();
+}
+
 /** Spread a window opening over its first minutes (at most 10, never past a quarter of the window), so a backlog does not wake in one instant. */
 const WINDOW_OPEN_JITTER_MS = 10 * 60 * 1000;
 function windowRetryAt(opensAt: Date, window: SequenceSendWindow, random: () => number = Math.random): string {
@@ -256,6 +271,7 @@ async function runDuePass(): Promise<DripPassStats> {
   const notedThisPass = new Set<string>(); // ENG-3401: sequence and note already written in this pass
   const mailboxHolds = newMailboxHoldPass(); // B1-M: leads held because something could not be read; the owners are told after the pass
   startLinkedInPass(); // ENG-3261: the LinkedIn profiles a pass may read are counted per pass
+  queuedThisPass = new Map(); // send window: queue positions are handed out per pass
 
   let due: SequenceEnrollment[];
   try {
@@ -1290,12 +1306,16 @@ async function sendEmailStep(
     // sendAsSender (so a deferred step uses neither).
     const now = Date.now();
     const decision = sendWindowDecision(sendWindow, lead, new Date(now));
-    if (!decision.inside) throw new SendWindowDeferredError(windowRetryAt(decision.nextAt, sendWindow));
     const target = pacingTarget(sender, senderConfig.senders, new Date(now));
     const gap = pacingGapMs(sendWindow, target); // null: not paced (a limit of 0 is refused by sendAsSender as before; a Resend sender with no limit)
+    if (!decision.inside) {
+      throw new SendWindowDeferredError(gap === null
+        ? windowRetryAt(decision.nextAt, sendWindow)
+        : queuedWaitUntil(enrollment.userId, target.key, decision.nextAt.getTime(), gap, sendWindow, lead));
+    }
     if (gap !== null) {
       const slot = await claimSendSlot(pacingStore(), enrollment.userId, target.key, gap, now);
-      if (!slot.ok) throw new SendPacedError(new Date(slot.retryAt + Math.floor(Math.random() * gap)).toISOString());
+      if (!slot.ok) throw new SendPacedError(queuedWaitUntil(enrollment.userId, target.key, slot.retryAt, gap, sendWindow, lead));
     }
   }
 
@@ -1339,8 +1359,9 @@ async function sendEmailStep(
 
 /**
  * The cheap look before the reply checks, for an email step of a sequence with a send window: when the step should wait (an ISO time), or null to go on.
- * Outside the window → its next opening. Inside, the mailbox's pacing slot taken → when it frees, spread over one gap. Anything it cannot read (the
- * lead, the senders) → null: the reply checks run and sendEmailStep decides, as it always does.
+ * Outside the window → its next opening; inside with the mailbox's pacing slot taken → when it frees. Either way, for a paced mailbox, the enrollment
+ * takes the next queue position of this pass (queuedWaitUntil), so a backlog is spread over its slots instead of all waking at the same time. Anything
+ * it cannot read (the lead, the senders) → null: the reply checks run and sendEmailStep decides, as it always does.
  */
 async function sendWindowPreGate(enrollment: SequenceEnrollment, step: SequenceStep | undefined, window: SequenceSendWindow): Promise<string | null> {
   if (!step || String(step.channel ?? 'email').trim().toLowerCase() === 'linkedin') return null; // LinkedIn steps keep their own pacing and waits
@@ -1351,18 +1372,17 @@ async function sendWindowPreGate(enrollment: SequenceEnrollment, step: SequenceS
   if (!isReachableEmail(String((lead as any).email ?? enrollment.leadEmail ?? '').trim()) || isPushedToSmartlead(lead) || isPushedToLemlist(lead)) return null;
   const now = Date.now();
   const decision = sendWindowDecision(window, lead, new Date(now));
-  if (!decision.inside) return windowRetryAt(decision.nextAt, window);
   try {
     const config = await loadSenderConfig(enrollment.userId);
     const sender = resolveStepSender(step, config, null);
-    if (!sender) return null;
-    const target = pacingTarget(sender, config.senders, new Date(now));
-    const gap = pacingGapMs(window, target);
-    if (gap === null) return null;
-    const freesAt = await peekSendSlot(pacingStore(), enrollment.userId, target.key, now);
-    return freesAt === null ? null : new Date(freesAt + Math.floor(Math.random() * gap)).toISOString();
+    const target = sender ? pacingTarget(sender, config.senders, new Date(now)) : null;
+    const gap = target ? pacingGapMs(window, target) : null;
+    if (!decision.inside) return target && gap !== null ? queuedWaitUntil(enrollment.userId, target.key, decision.nextAt.getTime(), gap, window, lead) : windowRetryAt(decision.nextAt, window);
+    if (!target || gap === null) return null;
+    const freesAt = await peekSendSlot(pacingStore(), enrollment.userId, target.key, now, gap);
+    return freesAt === null ? null : queuedWaitUntil(enrollment.userId, target.key, freesAt, gap, window, lead);
   } catch {
-    return null;
+    return decision.inside ? null : windowRetryAt(decision.nextAt, window);
   }
 }
 
