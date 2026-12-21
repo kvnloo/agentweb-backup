@@ -12,6 +12,7 @@ import type {
   EmailBatchResult,
   SentMessageRef,
   ThreadMessage,
+  ReplyThread,
 } from './emailProviderService';
 import type { gmail_v1 } from 'googleapis';
 import { htmlToPlainText } from './dripPlainTextAlternative';
@@ -754,6 +755,34 @@ export class GmailService implements IEmailService {
   }
 
   /**
+   * What a reply to one message this mailbox sent needs: its thread, its Message-ID (In-Reply-To), the References chain and its subject. Null when Gmail no
+   * longer has it (404) or it carries no Message-ID (nothing to cite). Other errors are thrown.
+   */
+  async getReplyThread(userId: string, accountId: string, ref: SentMessageRef, signal?: AbortSignal): Promise<ReplyThread | null> {
+    if (!ref.messageId) return null;
+    const gmail = await this.getGmailClient(userId, accountId);
+    let data: gmail_v1.Schema$Message;
+    try {
+      ({ data } = await this.withQuotaRetry(() =>
+        gmail.users.messages.get({ userId: 'me', id: ref.messageId, format: 'metadata', metadataHeaders: ['Message-ID', 'References', 'Subject'] }, { signal })
+      ));
+    } catch (err: any) {
+      if (err?.code === 404 || err?.response?.status === 404) return null;
+      throw err;
+    }
+    const headers = (data.payload?.headers || []) as Array<{ name?: string | null; value?: string | null }>;
+    const messageId = this.getHeader(headers, 'Message-ID').replace(/[\r\n]+/g, ' ').trim();
+    if (!messageId || !data.threadId) return null;
+    const references = this.getHeader(headers, 'References').replace(/[\r\n]+/g, ' ').trim();
+    return {
+      subject: this.getHeader(headers, 'Subject'),
+      threadId: data.threadId,
+      inReplyTo: messageId,
+      references: references ? `${references} ${messageId}` : messageId,
+    };
+  }
+
+  /**
    * Send a new email or reply to an existing thread.
    * Requires gmail.send scope — throws GmailSendNotAuthorizedError if not granted.
    */
@@ -777,7 +806,12 @@ export class GmailService implements IEmailService {
     let inReplyTo: string | undefined;
     let references: string | undefined;
 
-    if (params.replyToMessageId) {
+    if (params.replyThread) {
+      // Already read by getReplyThread (a sequence follow-up): no second read of the original.
+      threadId = params.replyThread.threadId || undefined;
+      inReplyTo = params.replyThread.inReplyTo || undefined;
+      references = params.replyThread.references || inReplyTo;
+    } else if (params.replyToMessageId) {
       const original = await this.withQuotaRetry(() =>
         gmail.users.messages.get({
           userId: 'me',
