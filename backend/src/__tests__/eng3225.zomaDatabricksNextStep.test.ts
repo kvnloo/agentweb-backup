@@ -2,7 +2,7 @@
  * ENG-3225: over a Databricks connection the model offered changes Databricks could not make (Manan's 2026-11-27
  * install test). Databricks stage 2 (parity, 2026-12-21) gives Databricks every change, so a Databricks-origin
  * caller is now told the same as everyone, plus the approval step: a change that can raise spend needs the user's
- * approval at the preview's approval_url, and the confirm carries the approval code they give back. Runs through
+ * approval at the preview's approval_url, where Approve makes the change itself. Runs through
  * the real MCP endpoint and gateway; only persistence, the OAuth token/client lookups and Graph HTTP are faked.
  */
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'eng-3225-test-secret';
@@ -97,7 +97,7 @@ describe('Databricks stage 2: a Databricks connection is offered every change, w
     expect(dbx).toMatch(/pausing or changing ads, budgets/);
     expect(dbx).toMatch(/preview → confirm/);
     expect(dbx).toMatch(NAMES_APPROVAL);
-    expect(dbx).toMatch(/approval_code/);
+    expect(dbx).toMatch(/click Approve there, Zoma makes the change itself/);
     expect(dbx).not.toMatch(STAGE1);
 
     const claude = (await rpc(CLAUDE, 'initialize').expect(200)).body.result.instructions;

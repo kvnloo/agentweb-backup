@@ -28,7 +28,7 @@ const NOW = Date.parse('2026-12-21T10:00:00Z');
 const SECRET = 'test-secret';
 const TOKEN = 'v1.9.tok';
 
-function setup(userId = 'u1') {
+function setup(userId = 'u1', opts: { executes?: boolean; run?: jest.Mock } = {}) {
   const deps: ApprovalPageDeps = {
     now: () => NOW,
     backendUrl: () => 'https://api.example.com',
@@ -38,9 +38,19 @@ function setup(userId = 'u1') {
   };
   const app = express();
   app.use(express.urlencoded({ extended: true }));
-  app.use('/api/zoma', createZomaRouter(defaultZomaDeviceFlowDeps, defaultZomaGoogleDeps, undefined, defaultZomaLinkedInAdsDeps, defaultZomaPlanStartDeps, deps));
-  const d = sealApprovalRequest(SECRET, { userId: 'u1', previewToken: TOKEN, preview: 'Turn on campaign <b>Spring</b>', toolName: 'meta_ads_write', exp: NOW + 15 * 60_000 });
-  return { app, deps, d };
+  // Approve makes the change (zomaApprovalExecution.ts): a kept call for TOKEN, made by `run`.
+  const kept: any = { userId: 'u1', toolName: 'meta_ads_write', args: { campaign_id: '1' }, caller: { userId: 'u1', databricksOrigin: true }, status: 'pending', expiresAt: NOW + 15 * 60_000 };
+  const store = {
+    putPending: async () => true,
+    get: async () => ({ ...kept }),
+    claim: async () => (kept.status === 'pending' ? ((kept.status = 'executing'), { ...kept }) : null),
+    finish: async (_t: string, outcome: unknown) => { kept.status = 'done'; kept.outcome = outcome; },
+  };
+  const run = opts.run ?? jest.fn().mockResolvedValue({ success: true, status: 'CONFIRMED', verification: 'VERIFIED' });
+  app.use('/api/zoma', createZomaRouter(defaultZomaDeviceFlowDeps, defaultZomaGoogleDeps, undefined, defaultZomaLinkedInAdsDeps, defaultZomaPlanStartDeps, deps,
+    { now: () => NOW, secret: () => SECRET, store: () => store, run }));
+  const d = sealApprovalRequest(SECRET, { userId: 'u1', previewToken: TOKEN, preview: 'Turn on campaign <b>Spring</b>', toolName: 'meta_ads_write', exp: NOW + 15 * 60_000, executes: opts.executes });
+  return { app, deps, d, run };
 }
 
 const cookieValue = (setCookie: string[], name: string) => setCookie.find((c) => c.startsWith(`${name}=`))!.split(';')[0].slice(name.length + 1);
@@ -59,6 +69,14 @@ async function openAndSignIn(app: express.Express, d: string) {
 }
 
 describe('Databricks approval routes', () => {
+  // Each test is its own visitor for the per-minute route limit (one approval takes 3 requests; the limit is 20).
+  let clock = Date.now();
+  beforeEach(() => {
+    clock += 61_000;
+    jest.spyOn(Date, 'now').mockImplementation(() => clock);
+  });
+  afterEach(() => jest.restoreAllMocks());
+
   it('the owner signs in, sees the change (escaped), approves and gets the code the gateway accepts', async () => {
     const { app, d } = setup();
     const { state, cookies } = await openAndSignIn(app, d);
@@ -75,6 +93,44 @@ describe('Databricks approval routes', () => {
     const rejected = await request(app).post('/api/zoma/approve/decision').type('form').send({ d: sealed, s, decision: 'reject' }).expect(200);
     expect(rejected.text).toContain('Nothing was changed');
     expect(rejected.text).not.toMatch(/ZA-[0-9A-Z]{5}-[0-9A-Z]{5}/);
+  });
+
+  it('without a kept call, the review page says the code makes the change and nothing is run', async () => {
+    const { app, d, run } = setup();
+    const { state, cookies } = await openAndSignIn(app, d);
+    const review = await request(app).get('/api/zoma/approve/callback').query({ code: 'c1', state }).set('Cookie', cookies).expect(200);
+    expect(review.text).toContain('>Approve</button>');
+    expect(review.text).toContain('Nothing changes until your assistant uses the code');
+    const s = /name="s" value="([^"]+)"/.exec(review.text)![1];
+    await request(app).post('/api/zoma/approve/decision').type('form').send({ d, s, decision: 'approve' }).expect(200);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('with a kept call, Approve makes the change and the page shows it was made, with no code', async () => {
+    const { app, d, run } = setup('u1', { executes: true });
+    const { state, cookies } = await openAndSignIn(app, d);
+    const review = await request(app).get('/api/zoma/approve/callback').query({ code: 'c1', state }).set('Cookie', cookies).expect(200);
+    expect(review.text).toContain('Approve and make this change');
+    expect(review.text).toContain('Approving makes this change right away');
+    const s = /name="s" value="([^"]+)"/.exec(review.text)![1];
+    const made = await request(app).post('/api/zoma/approve/decision').type('form').send({ d, s, decision: 'approve' }).expect(200);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0][2]).toEqual({ campaign_id: '1', confirm: true, preview_token: TOKEN, approval_code: approvalCode(SECRET, 'u1', TOKEN) });
+    expect(made.text).toContain('Change made');
+    expect(made.text).toContain('Done. Zoma made this change, and the ad platform confirmed it.');
+    expect(made.text).toContain('Turn on campaign &lt;b&gt;Spring&lt;/b&gt;');
+    expect(made.text).not.toMatch(/ZA-[0-9A-Z]{5}-[0-9A-Z]{5}/);
+  });
+
+  it('a change the platform refused shows "Change not made" with the reason, escaped', async () => {
+    const run = jest.fn().mockResolvedValue({ success: false, message: 'Budget <too> low' });
+    const { app, d } = setup('u1', { executes: true, run });
+    const { state, cookies } = await openAndSignIn(app, d);
+    const review = await request(app).get('/api/zoma/approve/callback').query({ code: 'c1', state }).set('Cookie', cookies).expect(200);
+    const s = /name="s" value="([^"]+)"/.exec(review.text)![1];
+    const page = await request(app).post('/api/zoma/approve/decision').type('form').send({ d, s, decision: 'approve' }).expect(200);
+    expect(page.text).toContain('Change not made');
+    expect(page.text).toContain('Budget &lt;too&gt; low');
   });
 
   it('shows the change as a title and labelled rows with its notes, escaped, and no agent-facing text', async () => {
