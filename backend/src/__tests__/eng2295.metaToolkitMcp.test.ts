@@ -242,15 +242,18 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     ]);
   });
 
-  it('tools/list shows a Databricks-origin caller only allowed tools, labelled (ENG-2747)', async () => {
+  it('tools/list shows a Databricks-origin caller every tool, labelled, with approval_code on confirming tools', async () => {
     mockAuthenticate.mockResolvedValue({ userId: 'u1', authMethod: 'oauth', databricksOrigin: true });
     mockManifest.mockReturnValueOnce([
       { name: 'list_meta_ads_campaigns', inputSchema: { type: 'object' } },
-      { name: 'zoma_custom_audiences', inputSchema: { type: 'object' } },
+      { name: 'meta_ads_write', inputSchema: { type: 'object', properties: { confirm: { type: 'boolean' } } } as { type: string } },
+      { name: 'meta_list_catalogs', inputSchema: { type: 'object' } },
     ]);
     const res = await rpc({ jsonrpc: '2.0', id: 9, method: 'tools/list' }, 'Bearer t').expect(200);
-    expect(res.body.result.tools.map((t: { name: string }) => t.name)).toEqual(['list_meta_ads_campaigns']);
+    // Every tool other clients get (minus ones no customer can use); confirming tools also take approval_code.
+    expect(res.body.result.tools.map((t: { name: string }) => t.name)).toEqual(['list_meta_ads_campaigns', 'meta_ads_write']);
     expect(res.body.result.tools[0].annotations.readOnlyHint).toBe(true);
+    expect(res.body.result.tools[1].inputSchema.properties.approval_code).toEqual(expect.objectContaining({ type: 'string' }));
   });
 
   it('tools/call routes through the gateway and wraps the result as text content', async () => {
@@ -268,7 +271,7 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
       args: { account_id: '1' },
       sessionId: 's-9',
       userAgent: 'claude-code/2',
-      // ENG-3225: the route learns whether the caller is read-only (Databricks) to shape the next step.
+      // ENG-3225: the route learns whether the caller is Databricks-origin to shape the next step.
       onCaller: expect.any(Function),
     });
     // ENG-3134: the result, then one actionable next step.

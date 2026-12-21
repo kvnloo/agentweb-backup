@@ -46,7 +46,13 @@ import { executeMetaToolkitCreative, isCreativeAssetRequest, prepareZomaUpload }
 import { isLifecycleWriteRequest } from './metaToolkitWriteSurface';
 import { executeMetaToolkitLifecycle } from './metaToolkitLifecycle';
 import { executeMetaToolkitAudience } from './metaToolkitAudiences';
-import { DATABRICKS_READ_ONLY_MESSAGE, isDatabricksAllowedCall, isDatabricksClient } from './zomaDatabricksReadOnly';
+import { isDatabricksClient } from './zomaDatabricksOrigin';
+import {
+  databricksApprovalMissing,
+  DATABRICKS_APPROVAL_REQUIRED_MESSAGE,
+  needsDatabricksApproval,
+  withDatabricksApprovalLink,
+} from './zomaDatabricksApproval';
 import { directoryClientOf, type ZomaDirectoryClient } from './zomaDirectoryClients';
 import { isCatalogGatedTool, zomaUnavailableToolMessage } from './zomaUnavailableTools';
 import { isMissingCatalogPermission, metaCatalogReconnectMessage, metaCatalogsEnabledForUserId } from './zomaCatalogAccess';
@@ -102,7 +108,7 @@ export interface MetaToolkitCaller {
   clientId?: string;
   /** ENG-2496 device-flow Zoma token id (never the token). */
   zomaTokenId?: string;
-  /** ENG-2747: OAuth client registered from a Databricks workspace; only reads and stage-1 writes are open to it. */
+  /** ENG-2747: OAuth client registered from a Databricks workspace; changes that can raise spend need the user's approval (zomaDatabricksApproval.ts). */
   databricksOrigin?: boolean;
   /**
    * OAuth client registered from the Claude connectors directory or the ChatGPT apps directory
@@ -244,7 +250,7 @@ export async function authenticateMetaToolkitCaller(
   const oauth = await deps.validateOAuthToken(token);
   if (!oauth?.userId) throw new MetaToolkitAuthError('Invalid access token.', 401);
   enforceCredentialLimit(deps, `oauth:${oauth.userId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
-  // ENG-2747: a client registered from a Databricks workspace gets reads and stage-1 writes only (zomaDatabricksReadOnly.ts).
+  // ENG-2747: a client registered from a Databricks workspace; its spend-raising changes need the user's approval (zomaDatabricksApproval.ts).
   // Fail closed: if the client lookup fails, the call is refused (retryable), never let through.
   let origin: OAuthClientOrigin;
   try {
@@ -264,7 +270,7 @@ export async function authenticateMetaToolkitCaller(
 
 /** Where an OAuth client was registered from, read from its redirect URIs. */
 interface OAuthClientOrigin {
-  /** ENG-2747: a Databricks workspace (reads and stage-1 writes only). */
+  /** ENG-2747: a Databricks workspace (spend-raising changes need the user's approval). */
   databricks: boolean;
   /** The Claude or ChatGPT app directory (ChatGPT callers get neutral billing text). */
   directoryClient?: ZomaDirectoryClient;
@@ -480,7 +486,11 @@ export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, dep
     return new MetaToolkitRefusal(metaCatalogReconnectMessage(link));
   };
   try {
-    const result: any = await runAuthenticatedMetaToolkitCall(caller, request, deps);
+    let result: any = await runAuthenticatedMetaToolkitCall(caller, request, deps);
+    // Databricks stage 2: a preview of a change that can raise spend carries the link where the user approves it.
+    if (caller.databricksOrigin && needsDatabricksApproval(request.toolName, request.args)) {
+      result = withDatabricksApprovalLink(result, caller.userId, request.toolName);
+    }
     // A catalog write Meta refused in-band (nothing changed) for a missing permission, e.g. catalog_management
     // declined while business_management was granted: same reconnect message as a refused read.
     if (isCatalogGatedTool(request.toolName) && result?.success === false && typeof result?.message === 'string' && isMissingCatalogPermission(result.message)) {
@@ -495,7 +505,7 @@ export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, dep
       error = await reconnectRefusal();
     }
     // Databricks' gateway replaces the text of every MCP tool error with a generic "The external MCP tool
-    // failed" line, so the model and the user never see why a call was refused (read-only gate, Meta
+    // failed" line, so the model and the user never see why a call was refused (a missing approval, Meta
     // rejecting a read, no Meta account connected). Answer those to a Databricks-origin caller as a normal
     // result carrying the reason. Nothing is loosened: the call was still refused or failed, and it is not
     // metered (ENG-2747).
@@ -515,6 +525,13 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   }
   // ENG-3193: a split ads tool (meta_ads_read, google_ads_write, ...) first passes its own action-set check, then
   // runs as its legacy tool through the unchanged dispatch below. Gating, scope and metering use the advertised name.
+  // Databricks stage 2: approval_code is checked here and never passed on, so it is not part of the change a
+  // preview_token is bound to (the confirm must match its preview exactly).
+  const approvalCode = advertised.args?.approval_code;
+  if (advertised.args && 'approval_code' in advertised.args) {
+    const { approval_code: _approvalCode, ...rest } = advertised.args;
+    advertised = { ...advertised, args: rest };
+  }
   const legacyToolName = resolveSplitAdsToolCall(advertised.toolName, advertised.args);
   const request = legacyToolName ? { ...advertised, toolName: legacyToolName } : advertised;
   const toolName = advertised.toolName;
@@ -524,14 +541,15 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   const catalogsEnabled = isCatalogGatedTool(toolName) && (await (deps.metaCatalogsEnabledFor ?? metaCatalogsEnabledForUserId)(caller.userId));
   const unavailable = (deps.unavailableToolMessage ?? zomaUnavailableToolMessage)(toolName, catalogsEnabled);
   if (unavailable) throw new MetaToolkitRefusal(unavailable);
-  // ENG-2747 / Databricks stage 1: anything outside reads and stage-1 writes is refused before any upstream call or metering.
-  if (caller.databricksOrigin && !isDatabricksAllowedCall(toolName, request.args)) {
-    // Tool name and action only: arguments can hold ad copy and ids. Shows a model retrying a write.
-    console.warn('[meta-toolkit] databricks gate refused', {
+  // Databricks stage 2: every tool is open, but confirming a change that can raise spend needs the approval code the
+  // signed-in user got from the preview's approval link. Checked before any upstream call or metering.
+  if (caller.databricksOrigin && databricksApprovalMissing(caller.userId, toolName, request.args, approvalCode)) {
+    // Tool name and action only: arguments can hold ad copy and ids. Shows a model confirming without the user.
+    console.warn('[meta-toolkit] databricks approval missing', {
       tool: String(toolName).slice(0, 80),
       action: typeof request.args?.action === 'string' ? request.args.action.slice(0, 40) : undefined,
     });
-    throw new MetaToolkitRefusal(DATABRICKS_READ_ONLY_MESSAGE);
+    throw new MetaToolkitRefusal(DATABRICKS_APPROVAL_REQUIRED_MESSAGE);
   }
   // ENG-3130: a call is billable only when it succeeded. Thrown calls never get here; a result
   // that reports failure in-band (success:false, not a preview or a dispatched write) is not
@@ -651,8 +669,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     assertMetaToolkitScope(caller, request.toolName, request.toolName === 'zoma_support_ticket');
     let result;
     try {
-      // Databricks stage 1: a Databricks-origin caller gets its own setup state (changes that cannot raise spend
-      // need no payment method; no checkout link). ENG-3225 had made it read-only.
+      // A Databricks-origin caller gets the same setup state as every client, plus a note on approvals.
       result = await (deps.runZomaTool ?? runZomaTool)(request.toolName, request.args ?? {}, {
         userId: caller.userId,
         ...(caller.databricksOrigin ? { databricks: true } : {}),
