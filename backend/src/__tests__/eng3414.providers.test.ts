@@ -270,3 +270,15 @@ test('five-page ceiling holds even with unique rows and ever-changing cursors', 
   expect(axios.request).toHaveBeenCalledTimes(11);
   expect(result.totals.spend).toBe(50);
 });
+// ENG-3414 review fix: an account read never outlives what is left of the request budget.
+test.each([[8000, 8001], [60000, 30001]])('a hung read with %s ms of budget left aborts after %s ms', async (budget, wait) => {
+  jest.useFakeTimers();
+  try {
+    (axios.request as jest.Mock).mockImplementation(r => new Promise((_resolve, reject) => {
+      r.signal.addEventListener('abort', () => reject(Object.assign(new Error('raw secret'), { code: 'ERR_CANCELED' })));
+    }));
+    const pending = expect(readAccount('google', account('google'), 'viewer', 7, now, budget)).rejects.toMatchObject({ code: 'timeout' });
+    await jest.advanceTimersByTimeAsync(wait);
+    await pending;
+  } finally { jest.useRealTimers(); }
+});
