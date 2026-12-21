@@ -15,12 +15,23 @@ jest.mock('../hubspotActivitySettings', () => ({
   recordActivityOutcome: jest.fn(async () => undefined),
 }));
 
-// In-memory queue with the store's conditions.
+// In-memory queue with the store's conditions (one admission per event, one lease at a time, a lease-conditional finish, token locks).
 const mockQueue = new Map<string, any>();
 const mockLedger = new Map<string, any>();
-const mockLocks = new Map<string, number>();
+const mockLocks = new Map<string, { token: string; until: number }>();
+const mockHold = { lose: [] as boolean[] }; // queued answers for confirmHold: false = this check finds the hold lost
 jest.mock('../hubspotActivityStore', () => {
   const actual = jest.requireActual('../hubspotActivityStore');
+  let n = 0;
+  const lock = (k: string, leaseMs: number) => {
+    const held = mockLocks.get(k);
+    if (held && held.until > Date.now()) return null;
+    const token = `t${++n}`;
+    const until = Date.now() + leaseMs;
+    mockLocks.set(k, { token, until });
+    return { key: { pk: k, sk: 'LOCK' }, token, until, release: async () => { if (mockLocks.get(k)?.token === token) mockLocks.delete(k); } };
+  };
+  const held = (id: string, cu: number | undefined) => cu === undefined || mockQueue.get(id)?.claimedUntil === cu;
   return {
     ...actual,
     enqueueActivity: jest.fn(async (eventKey: string, payload: any) => {
@@ -37,16 +48,23 @@ jest.mock('../hubspotActivityStore', () => {
       q.claimedUntil = now + leaseMs; q.tries += 1;
       return { ...q };
     }),
-    saveProgress: jest.fn(async (id: string, p: any) => { const q = mockQueue.get(id); if (q) Object.assign(q, p); }),
-    rescheduleActivity: jest.fn(async (id: string, next: number, why: string) => { const q = mockQueue.get(id); if (q) { q.nextAttemptAt = next; q.lastError = why; delete q.claimedUntil; } }),
-    deferActivity: jest.fn(async (id: string, next: number, why: string) => { const q = mockQueue.get(id); if (q) { q.nextAttemptAt = next; q.lastError = why; q.tries -= 1; delete q.claimedUntil; } }),
-    finishActivity: jest.fn(async (id: string, outcome: string, result: any) => { mockLedger.set(id, { outcome, result }); mockQueue.delete(id); }),
+    saveProgress: jest.fn(async (id: string, p: any) => {
+      const q = mockQueue.get(id);
+      if (!q) return;
+      const { timelineAttempted, ...rest } = p;
+      Object.assign(q, rest);
+      if (timelineAttempted === true) q.timelineAttempted = true;
+      if (timelineAttempted === false) delete q.timelineAttempted;
+    }),
+    rescheduleActivity: jest.fn(async (id: string, next: number, why: string, cu?: number) => { const q = mockQueue.get(id); if (q && held(id, cu)) { q.nextAttemptAt = next; q.lastError = why; delete q.claimedUntil; } }),
+    deferActivity: jest.fn(async (id: string, next: number, why: string, cu?: number) => { const q = mockQueue.get(id); if (q && held(id, cu)) { q.nextAttemptAt = next; q.lastError = why; q.tries -= 1; delete q.claimedUntil; } }),
+    finishActivity: jest.fn(async (id: string, outcome: string, result: any, cu?: number) => { mockLedger.set(id, { outcome, result }); if (held(id, cu)) mockQueue.delete(id); }),
     dueActivities: jest.fn(async () => [...mockQueue.values()].filter((q) => q.nextAttemptAt <= Date.now() && !((q.claimedUntil ?? 0) >= Date.now())).map((q) => ({ ...q }))),
-    lockPerson: jest.fn(async (scope: string, address: string) => {
-      const k = `${scope}|${address}`;
-      if ((mockLocks.get(k) ?? 0) > Date.now()) return null;
-      mockLocks.set(k, Date.now() + 90_000);
-      return async () => { mockLocks.delete(k); };
+    lockPerson: jest.fn(async (scope: string, address: string, leaseMs: number) => lock(`person|${scope}|${address}`, leaseMs)),
+    lockContact: jest.fn(async (portal: string, contactId: string, leaseMs: number) => lock(`contact|${portal}|${contactId}`, leaseMs)),
+    confirmHold: jest.fn(async (id: string, cu: number | undefined, locks: any[]) => {
+      if (mockHold.lose.length && mockHold.lose.shift() === false) return false;
+      return mockQueue.get(id)?.claimedUntil === cu && locks.every((l) => mockLocks.get(l.key.pk)?.token === l.token && l.until > Date.now());
     }),
   };
 });
@@ -56,7 +74,8 @@ import { DEFAULT_TIME_ZONE, getActivitySyncConfig, isKillSwitchOn, recordActivit
 import { enqueueActivity } from '../hubspotActivityStore';
 import {
   classifyFailure, decideLeadStatus, emailEngagementProperties, exactMatches, noteEngagementProperties, notifyHubSpotActivity, planContactWrite, planMappingWrite, runHubSpotActivitySweep,
-  runOne, splitAddresses, validateAgainstPortal, getHubSpotActivityView, __drainHubSpotActivityForTests, __enableHubSpotActivityInJestForTests, __resetHubSpotActivityStateForTests, MAX_TRIES,
+  runOne, splitAddresses, validateAgainstPortal, LEASE_MS, LOCK_MS, DEADLINE_MS, getHubSpotActivityView, __drainHubSpotActivityForTests, __enableHubSpotActivityInJestForTests, __resetHubSpotActivityStateForTests, MAX_TRIES,
+  MAX_EVENT_AGE_MS,
 } from '../hubspotActivitySync';
 
 const LEAD = 'pat@clinic.com';
@@ -79,7 +98,9 @@ function fakeHubSpot(contacts: Contact[], defs: Record<string, any> = {}) {
   return {
     portalId: '244540068',
     grantedScopes: ['crm.objects.contacts.read', 'crm.objects.contacts.write'] as readonly string[],
+    // Search: a copy (its values may be stale: tests override it); the direct read: the contact as it is now.
     searchContactsForAddress: jest.fn(async () => contacts.map((c) => ({ id: c.id, properties: { ...c.properties } }))),
+    getContactForActivity: jest.fn(async (id: string) => { const c = contacts.find((x) => x.id === id); if (!c) throw httpError(404); return { id: c.id, properties: { ...c.properties } }; }),
     getContactPropertyDefinition: jest.fn(async (name: string) => (name in allDefs ? allDefs[name] : null)),
     patchContactProperties: jest.fn(async (id: string, props: Record<string, string>) => { const c = contacts.find((x) => x.id === id); if (c) Object.assign(c.properties, props); }),
     createEmailEngagement: jest.fn(async () => 'email-1'),
@@ -97,7 +118,7 @@ async function queue(kind: 'sent' | 'replied', key = 'k1', over: Record<string, 
 const outcomeOf = (id: string) => mockLedger.get(id)?.outcome;
 
 beforeEach(() => {
-  mockQueue.clear(); mockLedger.clear(); mockLocks.clear();
+  mockQueue.clear(); mockLedger.clear(); mockLocks.clear(); mockHold.lose = [];
   jest.clearAllMocks();
   __resetHubSpotActivityStateForTests();
   (getActivitySyncConfig as jest.Mock).mockResolvedValue(CONFIG);
@@ -114,6 +135,20 @@ describe('lead status ordering (never downgrade)', () => {
     ['', 'replied', 'CONNECTED'], ['NEW', 'replied', 'CONNECTED'], ['ATTEMPTED_TO_CONTACT', 'replied', 'CONNECTED'],
     ['CONNECTED', 'replied', null], ['IN_PROGRESS', 'replied', null], ['OPEN_DEAL', 'replied', null], ['UNQUALIFIED', 'replied', null], ['BAD_TIMING', 'replied', null], ['SOME_CUSTOM_STAGE', 'replied', null],
   ])('%s + %s -> %s', (current, kind, expected) => expect(decideLeadStatus(kind, current)).toBe(expected));
+});
+
+describe('a reply that asks to stop', () => {
+  it.each<[string, string | null]>([
+    ['', 'UNQUALIFIED'], ['NEW', 'UNQUALIFIED'], ['OPEN', 'UNQUALIFIED'], ['ATTEMPTED_TO_CONTACT', 'UNQUALIFIED'], ['CONNECTED', 'UNQUALIFIED'],
+    ['UNQUALIFIED', null], ['IN_PROGRESS', null], ['OPEN_DEAL', null], ['BAD_TIMING', null], ['SOME_CUSTOM_STAGE', null],
+  ])('%s -> %s', (current, expected) => expect(decideLeadStatus('replied', current, true)).toBe(expected));
+  it('a send is never affected by the flag', () => expect(decideLeadStatus('sent', 'NEW', true)).toBe('ATTEMPTED_TO_CONTACT'));
+  it('the timeline entry says so (note title; email text first line)', () => {
+    const item = { kind: 'replied' as const, at: sentAt, subject: 'Re: hi', text: 'Please remove me', address: LEAD, mailbox: 'rep@keensight.com', askedToStop: true };
+    expect(noteEngagementProperties(item).hs_note_body).toContain('<strong>Asked to stop (detected by AgentWeb)</strong>');
+    expect(emailEngagementProperties(item).hs_email_text).toBe('Asked to stop (detected by AgentWeb)\n\nPlease remove me');
+    expect(emailEngagementProperties({ ...item, askedToStop: false }).hs_email_text).toBe('Please remove me');
+  });
 });
 
 describe('matching', () => {
@@ -304,12 +339,13 @@ describe('the worker', () => {
     expect(outcomeOf(id)).toBe('failed:reconnect_required');
   });
 
-  it('missing contacts write scope (403 on the update): stops with scope_missing', async () => {
+  it('missing contacts write scope (403 on the update): status_failed:scope_missing, and the timeline entry is still written (its own step)', async () => {
     const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]);
     hs.patchContactProperties.mockRejectedValue(httpError(403, {}, { category: 'MISSING_SCOPES' }));
     (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
     const id = await queue('sent');
-    expect(await runOne(id)).toBe('scope_missing');
+    expect(await runOne(id)).toBe('status_failed:scope_missing');
+    expect(hs.createEmailEngagement).toHaveBeenCalledTimes(1);
   });
 
   it('email engagements refused (403): a note that is clearly an email log; the portal is remembered', async () => {
@@ -430,7 +466,7 @@ describe('the worker', () => {
   });
 
   it('a send and a reply for the same person never interleave (the lock defers the second without spending a try)', async () => {
-    mockLocks.set(`user:u1|${LEAD}`, Date.now() + 60_000);
+    mockLocks.set(`person|user:u1|${LEAD}`, { token: 'other', until: Date.now() + 60_000 });
     (HubSpotService.create as jest.Mock).mockResolvedValue(fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]));
     const id = await queue('replied');
     expect(await runOne(id)).toBe('lock_busy');
@@ -453,6 +489,168 @@ describe('the worker', () => {
     expect(HubSpotService.create).not.toHaveBeenCalled();
   });
 
+  it('B1: decisions come from the direct read, not the (stale) search: search says NEW, the contact is CONNECTED -> a send writes nothing', async () => {
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD, hs_lead_status: 'CONNECTED', lead_source___campaign: 'AgentWeb', outreach_campaign: 'AgentWeb Email January 2027' } }]);
+    hs.searchContactsForAddress.mockResolvedValue([{ id: 'c1', properties: { email: LEAD, hs_lead_status: 'NEW' } }]);
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    expect(await runOne(await queue('sent'))).toBe('done'); // the timeline entry only
+    expect(hs.patchContactProperties).not.toHaveBeenCalled();
+    expect(hs.getContactForActivity).toHaveBeenCalledWith('c1', ['hs_lead_status', 'lead_source___campaign', 'outreach_campaign']);
+  });
+
+  it('B1: a reply, then a send whose search still shows the old status: never downgraded to Attempted', async () => {
+    const contact = { id: 'c1', properties: { email: LEAD, hs_lead_status: 'NEW' } as Record<string, any> };
+    const hs = fakeHubSpot([contact]);
+    hs.searchContactsForAddress.mockResolvedValue([{ id: 'c1', properties: { email: LEAD, hs_lead_status: 'NEW' } }]); // the index lags for both
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    const reply = await queue('replied', 'r1');
+    const send = await queue('sent', 's1');
+    expect(await runOne(reply)).toBe('done');
+    expect(contact.properties.hs_lead_status).toBe('CONNECTED');
+    expect(await runOne(send)).toBe('done');
+    expect(contact.properties.hs_lead_status).toBe('CONNECTED');
+    expect(hs.patchContactProperties).not.toHaveBeenCalledWith('c1', expect.objectContaining({ hs_lead_status: 'ATTEMPTED_TO_CONTACT' }));
+  });
+
+  it('the contact is gone by the direct read (merged away / deleted): contact_not_found, nothing written', async () => {
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]);
+    hs.getContactForActivity.mockRejectedValue(httpError(404));
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    expect(await runOne(await queue('sent'))).toBe('contact_not_found');
+    expect(hs.patchContactProperties).not.toHaveBeenCalled();
+  });
+
+  it('B1 regression: the address left the contact by the direct read (search was stale the other way): nothing written, no timeline', async () => {
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]);
+    hs.getContactForActivity.mockResolvedValue({ id: 'c1', properties: { email: 'someone.else@clinic.com', hs_additional_emails: '' } });
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    expect(await runOne(await queue('replied'))).toBe('contact_not_found');
+    expect(hs.patchContactProperties).not.toHaveBeenCalled();
+    expect(hs.createEmailEngagement).not.toHaveBeenCalled();
+  });
+
+  it('more search results than one page: treated as ambiguous, nothing written', async () => {
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]);
+    hs.searchContactsForAddress.mockResolvedValue(Object.assign([{ id: 'c1', properties: { email: LEAD } }], { truncated: true }));
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    expect(await runOne(await queue('sent'))).toBe('ambiguous_contact');
+    expect(hs.patchContactProperties).not.toHaveBeenCalled();
+  });
+
+  it('S1: lock and lease budget: the lock outlasts the lease, and the deadline plus one bounded write fits inside the lease', () => {
+    expect(LOCK_MS).toBeGreaterThanOrEqual(LEASE_MS);
+    expect(DEADLINE_MS + 30_000).toBeLessThan(LEASE_MS);
+  });
+
+  it('S1: the hold is lost right before the update: nothing is written, the item is left to its holder', async () => {
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]);
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    const id = await queue('sent');
+    mockHold.lose = [false];
+    expect(await runOne(id)).toBe('hold_lost');
+    expect(hs.patchContactProperties).not.toHaveBeenCalled();
+    expect(hs.createEmailEngagement).not.toHaveBeenCalled();
+    expect(mockQueue.has(id)).toBe(true);
+    expect(mockLocks.size).toBe(0); // our locks released
+  });
+
+  it('S1: the hold is lost before the timeline write: the update stands, no timeline entry is created by this holder', async () => {
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]);
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    const id = await queue('sent');
+    mockHold.lose = [true, false];
+    expect(await runOne(id)).toBe('hold_lost');
+    expect(hs.patchContactProperties).toHaveBeenCalledTimes(1);
+    expect(hs.createEmailEngagement).not.toHaveBeenCalled();
+  });
+
+  it('S1: another holder claimed the item meanwhile (its lease changed): the hold check fails, nothing is written', async () => {
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]);
+    hs.getContactForActivity.mockImplementation(async (cid: string) => { mockQueue.get(id).claimedUntil = Date.now() + 999_999; return { id: cid, properties: { email: LEAD } }; });
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    const id = await queue('sent');
+    expect(await runOne(id)).toBe('hold_lost');
+    expect(hs.patchContactProperties).not.toHaveBeenCalled();
+  });
+
+  it('S1: out of time before a write: put back for a new try, nothing written', async () => {
+    const real = Date.now.bind(Date);
+    let offset = 0;
+    jest.spyOn(Date, 'now').mockImplementation(() => real() + offset);
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]);
+    hs.getContactForActivity.mockImplementation(async (cid: string) => { offset = DEADLINE_MS + 1_000; return { id: cid, properties: { email: LEAD } }; });
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    const id = await queue('sent');
+    expect(await runOne(id)).toBe('retry:deadline');
+    expect(hs.patchContactProperties).not.toHaveBeenCalled();
+    expect(mockQueue.get(id)).toMatchObject({ lastError: 'deadline' });
+  });
+
+  it('M5: a contact already being written through another of its addresses: deferred (lock_busy), no try spent', async () => {
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]);
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    mockLocks.set('contact|portal:244540068|c1', { token: 'other', until: Date.now() + 60_000 });
+    const id = await queue('sent');
+    expect(await runOne(id)).toBe('lock_busy');
+    expect(mockQueue.get(id).tries).toBe(0);
+    expect(hs.patchContactProperties).not.toHaveBeenCalled();
+  });
+
+  it('S3: a reply asking to stop sets Unqualified (from Connected too) and logs "Asked to stop"', async () => {
+    const contact = { id: 'c1', properties: { email: LEAD, hs_lead_status: 'CONNECTED' } as Record<string, any> };
+    const hs = fakeHubSpot([contact]);
+    hs.createEmailEngagement.mockRejectedValue(httpError(403));
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    expect(await runOne(await queue('replied', 'r1', { askedToStop: true, text: 'Remove me' }))).toBe('done');
+    expect(hs.patchContactProperties).toHaveBeenCalledWith('c1', { hs_lead_status: 'UNQUALIFIED' });
+    expect((hs.createNoteEngagement.mock.calls[0] as any[])[1].hs_note_body).toContain('Asked to stop (detected by AgentWeb)');
+  });
+
+  it('S3: a not-interested reply (not a request to stop) still sets Connected', async () => {
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD, hs_lead_status: 'ATTEMPTED_TO_CONTACT' } }]);
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    expect(await runOne(await queue('replied', 'r1', { text: 'Not interested, thanks' }))).toBe('done');
+    expect(hs.patchContactProperties).toHaveBeenCalledWith('c1', { hs_lead_status: 'CONNECTED' });
+  });
+
+  it('M3: a mapped value refused while the status is unchanged: the refusal is a warning, the timeline entry is still written', async () => {
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD, hs_lead_status: 'CONNECTED' } }]);
+    hs.patchContactProperties.mockRejectedValue(httpError(400));
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    expect(await runOne(await queue('sent'))).toBe('done');
+    expect(hs.createEmailEngagement).toHaveBeenCalledTimes(1);
+    expect(recordActivityOutcome).toHaveBeenCalledWith('user:u1', 'done', expect.objectContaining({ warnings: ['mapping_rejected'] }));
+  });
+
+  it('M3: a timeline create refused with 429 certainly made nothing: the retry creates without looking first (once)', async () => {
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]);
+    hs.createEmailEngagement.mockRejectedValueOnce(httpError(429, { 'retry-after': '1' }));
+    hs.findEngagementAt.mockRejectedValue(httpError(403));
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    const id = await queue('sent');
+    expect(await runOne(id)).toBe('retry:rate_limited');
+    expect(mockQueue.get(id)).toMatchObject({ statusDone: true });
+    expect(mockQueue.get(id).timelineAttempted).toBeUndefined();
+    __resetHubSpotActivityStateForTests(); mockQueue.get(id).nextAttemptAt = 0;
+    expect(await runOne(id)).toBe('done');
+    expect(hs.findEngagementAt).not.toHaveBeenCalled();
+    expect(hs.createEmailEngagement).toHaveBeenCalledTimes(2);
+    expect(hs.patchContactProperties).toHaveBeenCalledTimes(1); // the status step is not redone
+  });
+
+  it('M3: a timeline create that timed out may have made it: the retry looks first; unable to look (403), it does not create again', async () => {
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]);
+    hs.createEmailEngagement.mockRejectedValueOnce(Object.assign(new Error('timeout of 15000ms exceeded'), { isAxiosError: true, code: 'ECONNABORTED' }));
+    hs.findEngagementAt.mockRejectedValue(httpError(403));
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    const id = await queue('sent');
+    expect(await runOne(id)).toBe('retry:network');
+    expect(mockQueue.get(id).timelineAttempted).toBe(true);
+    mockQueue.get(id).nextAttemptAt = 0;
+    expect(await runOne(id)).toBe('timeline_unverified');
+    expect(hs.createEmailEngagement).toHaveBeenCalledTimes(1);
+  });
+
   it('the sweep picks up what is due', async () => {
     (HubSpotService.create as jest.Mock).mockResolvedValue(fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]));
     const id = await queue('sent');
@@ -471,11 +669,38 @@ describe('the hook', () => {
     expect(enqueueActivity).not.toHaveBeenCalled();
   });
 
-  it('kill switch on: nothing is queued', async () => {
+  it('kill switch on: the event is HELD (queued, not processed); once the switch is off, the sweep writes it', async () => {
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]);
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
     (isKillSwitchOn as jest.Mock).mockResolvedValue(true);
     notifyHubSpotActivity({ kind: 'sent', userId: 'u1', addresses: [LEAD], dedupeKey: 'm1' });
     await __drainHubSpotActivityForTests();
-    expect(enqueueActivity).not.toHaveBeenCalled();
+    expect(enqueueActivity).toHaveBeenCalledTimes(1);
+    expect(mockQueue.size).toBe(1);
+    expect(await runHubSpotActivitySweep()).toEqual({ processed: 0 });
+    expect(hs.patchContactProperties).not.toHaveBeenCalled();
+    (isKillSwitchOn as jest.Mock).mockResolvedValue(false);
+    expect(await runHubSpotActivitySweep()).toEqual({ processed: 1 });
+    expect(hs.patchContactProperties).toHaveBeenCalled();
+    expect(mockQueue.size).toBe(0);
+  });
+
+  it('an asked-to-stop reply is queued with its flag', async () => {
+    (HubSpotService.create as jest.Mock).mockResolvedValue(fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]));
+    notifyHubSpotActivity({ kind: 'replied', userId: 'u1', addresses: [LEAD], dedupeKey: 'r9', askedToStop: true, text: 'please remove me' });
+    await __drainHubSpotActivityForTests();
+    expect((enqueueActivity as jest.Mock).mock.calls[0][1]).toMatchObject({ kind: 'replied', askedToStop: true });
+  });
+
+  it('M2: a reply older than the ledger remembers is not queued (it could be a re-detection); a recent one and one without a time are', async () => {
+    (HubSpotService.create as jest.Mock).mockResolvedValue(fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]));
+    expect(MAX_EVENT_AGE_MS).toBe(173 * 86_400_000);
+    const ago = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+    notifyHubSpotActivity({ kind: 'replied', userId: 'u1', addresses: [LEAD], dedupeKey: 'old', at: ago(174) });
+    notifyHubSpotActivity({ kind: 'replied', userId: 'u1', addresses: [LEAD], dedupeKey: 'recent', at: ago(172) });
+    notifyHubSpotActivity({ kind: 'sent', userId: 'u1', addresses: [LEAD], dedupeKey: 'now' });
+    await __drainHubSpotActivityForTests();
+    expect((enqueueActivity as jest.Mock).mock.calls.map((c) => c[0].split('|').pop())).toEqual(['recent', 'now']);
   });
 
   it('on: queues one event per lead address and processes it; the caller never waits and never sees an error', async () => {

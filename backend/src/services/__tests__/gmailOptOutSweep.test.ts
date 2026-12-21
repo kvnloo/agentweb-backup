@@ -1,6 +1,8 @@
 /** ENG-3401: which reply in a Gmail mailbox may mark a person do-not-contact. */
 jest.mock('../bounceSuppression', () => ({ suppressAddress: jest.fn() }));
 jest.mock('../outreachStop', () => ({ markOutreachStop: jest.fn() }));
+const mockNotifyHubSpot = jest.fn();
+jest.mock('../hubspotActivitySync', () => ({ notifyHubSpotActivity: (...a: unknown[]) => mockNotifyHubSpot(...a) }));
 let outreachIds: Set<string>;
 const mockIsOutreach = jest.fn();
 jest.mock('../outreachStopStore', () => ({ isOutreachSent: (...a: any[]) => mockIsOutreach(...a) }));
@@ -388,5 +390,46 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
     stop.mockRejectedValue(new Error(`boom ${PAT}`));
     await sweep(provider([reply({ bodyText: 'secret words' })], OURS));
     expect(logged.join(' ')).not.toMatch(/pat@|secret/);
+  });
+});
+
+describe('HubSpot activity sync hook (a reply to recorded outreach is reported, fire-and-forget)', () => {
+  const OURS = { 'out-1@mail.gmail.com': { ...SENT['out-1@mail.gmail.com'], outreach: true } } as Record<string, any>;
+  const sweep = (p: any, stopMode: 'off' | 'detect' | 'mark' = 'mark') => sweepGmailOptOuts('u1', 'me@gmail.com', p, { after: new Date('2026-12-17T00:00:00Z'), mode: 'mark', stopMode, seen: new Set<string>() });
+  const flush = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)); };
+  beforeEach(() => (markOutreachStop as jest.Mock).mockResolvedValue({ stopped: 1, failed: 0 }));
+
+  it('an outreach reply is reported once: the authenticated sender, reply:gmail:<id>, its text and time', async () => {
+    await sweep(provider([reply({ bodyText: 'Call me Friday' })], OURS));
+    await flush();
+    expect(mockNotifyHubSpot).toHaveBeenCalledTimes(1);
+    expect(mockNotifyHubSpot).toHaveBeenCalledWith(expect.objectContaining({ kind: 'replied', userId: 'u1', addresses: [PAT], dedupeKey: 'reply:gmail:r1', text: 'Call me Friday', at: '2026-12-17T01:00:00Z', mailbox: 'me@gmail.com' }));
+    expect(mockNotifyHubSpot.mock.calls[0][0].askedToStop).toBeUndefined();
+  });
+
+  it.each([['Unsubscribe'], ['Please remove me from your list.'], ['Stop']])('S3: %j is reported as asked to stop', async (bodyText) => {
+    await sweep(provider([reply({ bodyText })], OURS));
+    await flush();
+    expect(mockNotifyHubSpot).toHaveBeenCalledWith(expect.objectContaining({ askedToStop: true }));
+  });
+
+  it('"No thanks" (not interested) is a reply, not a request to stop', async () => {
+    await sweep(provider([reply({ bodyText: 'No thanks' })], OURS));
+    await flush();
+    expect(mockNotifyHubSpot.mock.calls[0][0].askedToStop).toBeUndefined();
+  });
+
+  it('not reported: a reply to an email not recorded as outreach; a forged From; any reply while the stop setting is off (outreach is not identified then)', async () => {
+    await sweep(provider([reply({ bodyText: 'Call me' })]));
+    await sweep(provider([reply({ authenticationResults: undefined })], OURS));
+    await sweep(provider([reply({ bodyText: 'Call me' })], OURS), 'off');
+    await flush();
+    expect(mockNotifyHubSpot).not.toHaveBeenCalled();
+  });
+
+  it('a hook that throws changes nothing in the sweep', async () => {
+    mockNotifyHubSpot.mockImplementation(() => { throw new Error('boom'); });
+    expect(await sweep(provider([reply({ bodyText: 'Call me Friday' })], OURS))).toMatchObject({ outreachReplies: 1, stopped: 1 });
+    await flush();
   });
 });

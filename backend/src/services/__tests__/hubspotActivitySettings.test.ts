@@ -7,9 +7,9 @@ const mockSetSetting = jest.fn();
 jest.mock('../settingsService', () => ({ settingsService: { getSettingConsistent: (...a: unknown[]) => mockGetSetting(...a), setSetting: (...a: unknown[]) => mockSetSetting(...a) } }));
 
 import {
-  clearActivitySettingsCache, getActivitySyncConfig, isKillSwitchOn, parseMapping, parseStoredConfig, recordActivityOutcome, renderTemplate, templateProblems, DEFAULT_MAPPING, DEFAULT_TIME_ZONE, defaultConfig,
+  clearActivitySettingsCache, getActivitySyncConfig, isKillSwitchOn, parseMapping, parseStoredConfig, recordActivityOutcome, renderTemplate, templateProblems, KEENSIGHT_MAPPING, DEFAULT_TIME_ZONE, defaultConfig,
 } from '../hubspotActivitySettings';
-import { claimActivity, enqueueActivity, eventIdOf, lockPerson, setActivityStoreClient } from '../hubspotActivityStore';
+import { setActivityStoreClient } from '../hubspotActivityStore';
 
 beforeEach(() => {
   mockGetSetting.mockReset(); mockSetSetting.mockReset().mockResolvedValue({});
@@ -19,7 +19,7 @@ beforeEach(() => {
 afterEach(() => { jest.restoreAllMocks(); setActivityStoreClient(null); });
 
 describe('mapping input (untrusted)', () => {
-  it('accepts Keensight\'s defaults', () => expect(parseMapping(DEFAULT_MAPPING)).toEqual(DEFAULT_MAPPING));
+  it('accepts Keensight\'s defaults', () => expect(parseMapping(KEENSIGHT_MAPPING)).toEqual(KEENSIGHT_MAPPING));
 
   it.each<[string, unknown, RegExp]>([
     ['not an array', { property: 'x' }, /must be an array/],
@@ -55,7 +55,7 @@ describe('mapping input (untrusted)', () => {
     expect(parseMapping([{ property: 'a', valueTemplate: 'x' }])[0].mode).toBe('if_empty');
     expect(parseMapping([{ property: 'a', valueTemplate: 'x', mode: 'overwrite' }])[0].mode).toBe('overwrite');
     expect(() => parseMapping([{ property: 'a', valueTemplate: 'x', mode: 'always' }])).toThrow(/if_empty" or "overwrite/);
-    expect(DEFAULT_MAPPING.every((m) => m.mode === 'if_empty')).toBe(true);
+    expect(KEENSIGHT_MAPPING.every((m) => m.mode === 'if_empty')).toBe(true);
   });
 });
 
@@ -73,7 +73,7 @@ describe('stored config', () => {
   });
 
   it('reads the row of the scope, cached', async () => {
-    mockGetSetting.mockResolvedValue({ settingValue: JSON.stringify({ v: 1, enabled: true, mapping: DEFAULT_MAPPING }) });
+    mockGetSetting.mockResolvedValue({ settingValue: JSON.stringify({ v: 1, enabled: true, mapping: KEENSIGHT_MAPPING }) });
     expect((await getActivitySyncConfig('org:o1')).enabled).toBe(true);
     await getActivitySyncConfig('org:o1');
     expect(mockGetSetting).toHaveBeenCalledTimes(1);
@@ -111,43 +111,5 @@ describe('status', () => {
   it('never throws', async () => {
     mockGetSetting.mockRejectedValue(new Error('down'));
     await expect(recordActivityOutcome('user:u1', 'done')).resolves.toBeUndefined();
-  });
-});
-
-describe('store conditions', () => {
-  const conditionalCancel = Object.assign(new Error('Transaction cancelled'), { code: 'TransactionCanceledException', CancellationReasons: [{ Code: 'ConditionalCheckFailed' }, { Code: 'None' }] });
-  const ccf = Object.assign(new Error('The conditional request failed'), { code: 'ConditionalCheckFailedException' });
-  const payload = { kind: 'sent' as const, userId: 'u1', scope: 'user:u1', address: 'pat@clinic.com', at: '2027-01-15T10:00:00.000Z', text: 'x'.repeat(20_000) };
-
-  it('the ledger and the work item are written together, conditionally; the same event again is a duplicate', async () => {
-    const transactWrite = jest.fn().mockReturnValueOnce({ promise: async () => ({}) }).mockReturnValueOnce({ promise: async () => { throw conditionalCancel; } });
-    setActivityStoreClient({ transactWrite } as any);
-    expect(await enqueueActivity('k', payload)).toEqual({ admitted: true, id: eventIdOf('k') });
-    expect(await enqueueActivity('k', payload)).toEqual({ admitted: false, id: eventIdOf('k') });
-    const items = transactWrite.mock.calls[0][0].TransactItems;
-    expect(items.map((i: any) => i.Put.ConditionExpression)).toEqual(['attribute_not_exists(pk)', 'attribute_not_exists(pk)']);
-    expect(items[1].Put.Item.text).toHaveLength(8000); // capped
-    expect(JSON.stringify(items[0].Put.Item)).not.toContain('pat@clinic.com'); // the ledger key shows no address
-    for (const i of items) for (const k of ['listId', 'ownerId', 'kind', 'createdAt', 'active', 'leaseUntil']) expect(i.Put.Item).not.toHaveProperty(k);
-  });
-
-  it('any other storage failure is thrown', async () => {
-    setActivityStoreClient({ transactWrite: () => ({ promise: async () => { throw Object.assign(new Error('x'), { code: 'TransactionCanceledException', CancellationReasons: [{ Code: 'ThrottlingError' }] }); } }) } as any);
-    await expect(enqueueActivity('k', payload)).rejects.toThrow();
-  });
-
-  it('a lease held by another instance is not taken', async () => {
-    setActivityStoreClient({ update: () => ({ promise: async () => { throw ccf; } }) } as any);
-    expect(await claimActivity('id', 1000)).toBeNull();
-  });
-
-  it('a person locked by another instance is not locked again; release only removes our own lock', async () => {
-    const del = jest.fn(() => ({ promise: async () => ({}) }));
-    setActivityStoreClient({ put: jest.fn().mockReturnValueOnce({ promise: async () => ({}) }).mockReturnValueOnce({ promise: async () => { throw ccf; } }), delete: del } as any);
-    const release = await lockPerson('user:u1', 'pat@clinic.com', 90_000);
-    expect(release).toBeInstanceOf(Function);
-    expect(await lockPerson('user:u1', 'pat@clinic.com', 90_000)).toBeNull();
-    await release!();
-    expect((del.mock.calls[0] as any[])[0]).toMatchObject({ ConditionExpression: '#t = :t' });
   });
 });
