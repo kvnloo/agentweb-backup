@@ -77,10 +77,10 @@ beforeEach(() => {
 const NY = { days: [1, 2, 3, 4, 5], startHour: 9, endHour: 17, timezone: 'America/New_York', timezoneMode: 'recipient' };
 
 describe('POST / (create)', () => {
-  it('no sendWindow in the body: Mon-Fri 9-17 in the lead\'s own zone (America/New_York fallback)', async () => {
+  it('no sendWindow in the body: no window (any hour, as before), so welcome and onboarding mail is never held back', async () => {
     const res = await request(app).post('/').send({ name: 'S', steps: [goodStep] });
     expect(res.status).toBe(201);
-    expect(dripSequenceDb.createSequence.mock.calls[0][0].sendWindow).toEqual(NY);
+    expect(dripSequenceDb.createSequence.mock.calls[0][0].sendWindow).toBeNull();
   });
   it('null: no window (any hour, unpaced)', async () => {
     await request(app).post('/').send({ name: 'S', steps: [goodStep], sendWindow: null });
@@ -117,6 +117,11 @@ describe('PUT /:id (update)', () => {
     dripSequenceDb.getSequence.mockResolvedValue(seq([goodStep], { sendWindow: { ...NY, timezone: 'Asia/Tokyo', timezoneMode: 'sequence' } }));
     await request(app).put('/seq_1').send({ sendWindow: { days: [1, 2], startHour: 8, endHour: 12 } });
     expect(dripSequenceDb.updateSequence.mock.calls[0][2].sendWindow).toEqual({ days: [1, 2], startHour: 8, endHour: 12, timezone: 'Asia/Tokyo', timezoneMode: 'sequence' });
+  });
+  it('a partial window changes only what it names; the rest keeps the stored values', async () => {
+    dripSequenceDb.getSequence.mockResolvedValue(seq([goodStep], { sendWindow: { ...NY, timezone: 'Asia/Kolkata', timezoneMode: 'sequence' } }));
+    await request(app).put('/seq_1').send({ sendWindow: { startHour: 8 } });
+    expect(dripSequenceDb.updateSequence.mock.calls[0][2].sendWindow).toEqual({ ...NY, startHour: 8, timezone: 'Asia/Kolkata', timezoneMode: 'sequence' });
   });
   it("another user's stored zone is never read into the window", async () => {
     dripSequenceDb.getSequence.mockResolvedValue(seq([goodStep], { userId: 'someone-else', sendWindow: { ...NY, timezone: 'Asia/Tokyo' } }));
