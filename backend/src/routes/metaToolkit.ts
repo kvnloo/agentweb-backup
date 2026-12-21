@@ -26,6 +26,7 @@ import { metaCatalogsEnabledForUserId, metaCatalogsOnForEveryone } from '../mcp/
 import { rateLimiter } from '../middleware/rateLimiter';
 import { buildMcpAuthChallenge, getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } from '../mcp/oauth/authChallenge';
 import { validateRef } from '../services/journeyAttribution';
+import { safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import { toZomaVoice, zomaErrorNextStep, zomaNextStep } from '../mcp/zomaNextStep';
 import { measurementReportsEnabled, measurementReportsEnabledForUserId } from '../mcp/zomaMeasurementReport';
 import { ZOMA_SETUP_GUIDE, zomaWhenToUse } from '../mcp/zomaAgentKit';
@@ -37,9 +38,11 @@ import { describeMetaError, metaErrorFields } from '../utils/metaErrorDetail';
  * sends a caller through production sign-in. `ref` is the caller's own validated ?ref=, kept so a
  * device-flow sign-up is credited to the listing it came from.
  */
-export function zomaNotConnectedMessage(ref?: string | null): string {
+export function zomaNotConnectedMessage(ref?: string | null, trackingCode?: string): string {
   const api = getBackendUrl().replace(/\/+$/, '');
-  const start = `${api}/api/zoma/setup?ref=${encodeURIComponent(ref || 'connect_error')}`;
+  // ENG-3489: a valid `aim_code` on the MCP URL is kept on the setup URL, so the sign-up it starts carries it.
+  const code = safeTrackingCode(trackingCode);
+  const start = `${api}/api/zoma/setup?ref=${encodeURIComponent(ref || 'connect_error')}${code ? `&${TRACKING_CODE_PARAM}=${encodeURIComponent(code)}` : ''}`;
   const poll = `${api}/api/zoma/setup/poll`;
   return [
     'Zoma is not connected. If your MCP client has its own Connect or Sign in button for Zoma, ask the user to use that. Otherwise:',
@@ -64,7 +67,7 @@ export function sendMetaToolkitError(res: Response, error: unknown) {
     if (error.retryAfterSeconds) res.setHeader('Retry-After', String(error.retryAfterSeconds));
     if (error.status === 403) return res.status(403).json({ error: toZomaVoice(error.message), next_step: zomaErrorNextStep(error.message) });
     if (isNotConnected(error, res.req.headers.authorization)) {
-      return res.status(401).json({ error: error.message, next_step: zomaNotConnectedMessage(validateRef(res.req.query.ref)) });
+      return res.status(401).json({ error: error.message, next_step: zomaNotConnectedMessage(validateRef(res.req.query.ref), safeTrackingCode(res.req.query[TRACKING_CODE_PARAM])) });
     }
     return res.status(error.status).json({ error: error.message });
   }
@@ -446,13 +449,14 @@ router.post('/mcp', async (req: Request, res: Response) => {
             req.headers.authorization ? 'invalid_token' : undefined,
             META_TOOLKIT_MCP_RESOURCE_PATH,
             validateRef(req.query.ref), // ENG-2906: carry ?ref= into the resource metadata
+            safeTrackingCode(req.query[TRACKING_CODE_PARAM]), // ENG-3489: and ?aim_code=
           ),
         );
       }
       // ENG-3134: a 403 is about the caller's own setup ("No usable Meta ad account is connected"); say the fix.
       const message = error.status === 403 ? `${toZomaVoice(error.message)} Next step: ${zomaErrorNextStep(error.message)}` : error.message;
       if (isNotConnected(error, req.headers.authorization)) {
-        return rpcError(res, id, -32001, zomaNotConnectedMessage(validateRef(req.query.ref)), 401);
+        return rpcError(res, id, -32001, zomaNotConnectedMessage(validateRef(req.query.ref), safeTrackingCode(req.query[TRACKING_CODE_PARAM])), 401);
       }
       return rpcError(res, id, -32001, message, error.status);
     }

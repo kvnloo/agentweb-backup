@@ -69,6 +69,13 @@ describe('Zoma device setup carries aim_code into sign-up', () => {
     expect(JSON.stringify(res.body)).not.toContain(CODE);
   });
 
+  it.each(['', 'a b<c>'])('POST /setup uses the query code when the body code is unusable: %p', async (aim_code) => {
+    const deps = flowDeps();
+    const res = await request(app(deps)).post(`/api/zoma/setup?ref=hn&aim_code=${CODE}`).send({ aim_code });
+    expect(res.status).toBe(200);
+    expect(onlyDevice(deps).trackingCode).toBe(CODE);
+  });
+
   it('POST /setup also accepts aim_code on the query string', async () => {
     const deps = flowDeps();
     const res = await request(app(deps)).post(`/api/zoma/setup?ref=agent_guide&aim_code=${CODE}`).send({});
