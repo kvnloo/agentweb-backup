@@ -32,6 +32,7 @@ import {
   type QuestionDeckQuestionInput,
 } from './agentMode/core/approvalDeck';
 import { hasInviteStep } from '../utils/linkedInStep';
+import { describeSendWindow, effectiveSendWindow } from './dripSendWindowSetting';
 
 export const ACTIVATION_KIND_PREFIX = 'crm_sequence_activation';
 export const ACTIVATE_OPTION_ID = 'activate';
@@ -45,6 +46,8 @@ export interface ActivationSequenceInput {
   autoEnrollListIds?: unknown;
   enrollmentCondition?: unknown;
   exitConditions?: unknown;
+  /** The send window decides WHEN the approved emails go out, so it is part of what was approved. Absent: left out of the token (older tokens hold). */
+  sendWindow?: unknown;
 }
 
 function canonical(value: unknown): unknown {
@@ -83,6 +86,7 @@ export function computeSequencePreviewToken(sequence: ActivationSequenceInput): 
       onNoteRefused: s?.onNoteRefused,
     })),
     cadence: steps.map((s) => s?.delayDays ?? null),
+    sendWindow: sequence?.sendWindow ?? undefined, // canonical() drops undefined: a sequence without a window keeps its token
     audience: {
       autoEnrollListIds: Array.isArray(sequence?.autoEnrollListIds)
         ? [...(sequence.autoEnrollListIds as unknown[])].map(String).sort()
@@ -148,6 +152,12 @@ export function checkAttendedSession(facts: ActivationSessionFacts): GateOutcome
   return { allowed: true };
 }
 
+/** When the approved emails go out, as the approval card says it: "Send window: Mon–Fri, …" or "No send window: … any hour …". */
+function sendWindowSentence(stored: unknown): string {
+  const window = effectiveSendWindow(stored).window;
+  return window ? `Send window: ${describeSendWindow(window)}` : `${describeSendWindow(null)} For cold outreach, set business hours first.`;
+}
+
 /** The deck-of-one approval card the preview surfaces. */
 export function buildActivationQuestion(
   sequence: ActivationSequenceInput,
@@ -174,7 +184,7 @@ export function buildActivationQuestion(
   return {
     question:
       `Activate the email sequence "${sequence?.name ?? sequence?.sequenceId}"? ` +
-      `${stepCount} step(s); audience: ${audienceSummary}. Real emails ${hasInviteStep(sequence?.steps) ? 'and LinkedIn connection requests ' : ''}will be sent.` +
+      `${stepCount} step(s); audience: ${audienceSummary}. ${sendWindowSentence(sequence?.sendWindow)} Real emails ${hasInviteStep(sequence?.steps) ? 'and LinkedIn connection requests ' : ''}will be sent.` +
       (inviteWarning ? ` ${inviteWarning}` : ''),
     options,
     allowEmmaDecide: false,

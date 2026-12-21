@@ -96,7 +96,7 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   // Google Ads
   google_ads_read: 'asks how their Google Ads account is set up: campaigns, ad groups, keywords, ads, budgets or conversion goals',
   google_ads_write:
-    'wants to create, pause, turn on or edit Google search ads, campaigns, ad groups, keywords, negative keywords, budgets or Performance Max campaigns',
+    'wants to create, launch, pause, turn on or edit Google search ads, campaigns, ad groups, keywords, negative keywords, budgets or Performance Max campaigns',
   google_ads_remove: 'wants to remove a keyword from their Google Ads',
   call_google_ads_reporting_api: 'asks how their Google Ads are doing, what they spent, which keywords work, or whether their Google search ads are actually running',
   // X (Twitter) Ads

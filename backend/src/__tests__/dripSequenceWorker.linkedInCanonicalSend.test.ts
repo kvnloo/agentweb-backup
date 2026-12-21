@@ -22,6 +22,8 @@
  */
 import { processDueEnrollments } from '../services/dripSequenceWorker';
 
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -310,4 +312,34 @@ describe('a pinned LinkedIn account must belong to the sequence owner (ENG-2205)
     expect(stats.errors).toBe(0);
     expect(mockLi.sendMessage).toHaveBeenCalledTimes(1);
   });
+});
+
+describe('the account-level outreach pause is asked again right before a LinkedIn message (ENG-3401)', () => {
+  it('a pause that lands after the step started holds the step: no message, the hold keeps earlier hold reasons, no error', async () => {
+    const pause = jest.requireMock('../services/outreachPause');
+    mockCrmDb.getLeadById.mockResolvedValue({ leadId: 'lead-1', linkedin: 'https://www.linkedin.com/in/ada' } as any);
+    pause.assertOutreachNotPaused
+      .mockImplementationOnce(async () => undefined) // the check at the top of the step
+      .mockImplementationOnce(async () => { throw new pause.OutreachPausedError('sequence'); }); // right before the send
+    const stats = await processDueEnrollments();
+    expect(stats.errors).toBe(0);
+    expect(pause.assertOutreachNotPaused).toHaveBeenCalledTimes(2);
+    expect(pause.assertOutreachNotPaused.mock.calls[1][0]).toEqual(['user-1', 'user-1']); // the enrollment's and the sequence owner's accounts
+    expect(mockLi.sendMessage).not.toHaveBeenCalled();
+    expect(mockDb.snoozeEnrollment).toHaveBeenCalledWith('enroll-1', expect.any(String), 'keep_hold', undefined, 'mailbox', expect.anything());
+    expect(mockDb.completeEnrollment).not.toHaveBeenCalled();
+  });
+});
+
+it('ENG-3401: the check right before a LinkedIn message asks the sequence owner too, when it is another account than the enrollment\'s', async () => {
+  const pause = jest.requireMock('../services/outreachPause');
+  mockDb.getSequence.mockResolvedValue({ ...linkedInSequence, userId: 'owner-2' } as any);
+  mockResolveLinkedInAccountForWrite.mockResolvedValue({ ownerUserId: 'owner-2' });
+  mockCrmDb.getLeadById.mockResolvedValue({ leadId: 'lead-1', linkedin: 'https://www.linkedin.com/in/ada' } as any);
+  pause.assertOutreachNotPaused
+    .mockImplementationOnce(async () => undefined)
+    .mockImplementationOnce(async (ids: string[]) => { if (ids.includes('owner-2')) throw new pause.OutreachPausedError('sequence'); });
+  await processDueEnrollments();
+  expect(pause.assertOutreachNotPaused.mock.calls[1][0]).toEqual(['user-1', 'owner-2']);
+  expect(mockLi.sendMessage).not.toHaveBeenCalled();
 });

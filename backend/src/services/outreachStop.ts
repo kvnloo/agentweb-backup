@@ -10,20 +10,28 @@ import { canAccessCrmList, getReadableOrgMemberIds } from './crmAccessControl';
 import { getDoNotContactReason, isDoNotContact } from '../utils/leadContactStatus';
 import { normalizeLinkedInUrl } from '../utils/linkedInUrl';
 import { addressesOf, ourLeadRowsFor } from './contactGuard';
-import { bringBackScopes, getActiveStops, markStop, resumeStop, scopeOf, scopesOf, stopAddress, type OutreachStopKind, type StopRow } from './outreachStopStore';
-import { getReplyStopMode } from './replyOptOutMode';
+import { bringBackScopes, getActiveStops, getStop, getStopAudit, isActive, markStop, resumeStop, scopeOf, scopesOf, stopAddress, strongerKind, type OutreachStopKind, type StopAuditEntry, type StopReplyMeta, type StopRow } from './outreachStopStore';
+import { getReplyStopModeForUsers, markScopesListed } from './replyOptOutMode';
 
-export type { OutreachStopKind } from './outreachStopStore';
+export type { OutreachStopKind, StopRow } from './outreachStopStore';
 
 const time = (v: unknown): number => { const t = Date.parse(String(v ?? '')); return Number.isFinite(t) ? t : NaN; };
-const enforced = async (): Promise<boolean> => { const mode = await getReplyStopMode(); return mode === 'mark' || mode === 'unknown'; };
+/**
+ * Whether the stop rule keeps anybody out for these users: `reply_stops_outreach_mode` mark (or unreadable after mark), or (CAN, temporary) one of their scopes
+ * listed in `reply_stops_outreach_mark_scopes` while it is off or detect (replyOptOutMode.getReplyStopModeForUsers).
+ */
+const enforced = async (userIds: Array<string | undefined>): Promise<boolean> => { const mode = await getReplyStopModeForUsers(userIds); return mode === 'mark' || mode === 'unknown'; };
 
 /**
  * Records that this person replied to our outreach (`replyId`: the provider id of their reply), in the scope of the user whose outreach it answered. A reply already
  * counted, or one no later than what a person saw when they brought them back, changes nothing (`lifted`). A reply whose time cannot be read is skipped and logged
  * (`skipped`): stamped "now", an old reply read again would stop somebody a person had brought back. `failed` > 0: call again.
+ * B1-S: the row also keeps where the reply came from (`channel`, `viaAccount`, `answeredEnrollmentId`, `classifierVersion`; `repliedToUserId` is this user).
  */
-export async function markOutreachStop(userId: string, address: string, reply: { receivedAt?: string; kind: OutreachStopKind; replyId: string }): Promise<{ stopped: number; failed: number; lifted?: true; skipped?: true }> {
+export async function markOutreachStop(
+  userId: string, address: string,
+  reply: { receivedAt?: string; kind: OutreachStopKind; replyId: string } & Omit<StopReplyMeta, 'repliedToUserId'>,
+): Promise<{ stopped: number; failed: number; lifted?: true; skipped?: true }> {
   const email = stopAddress(address);
   if (!email) return { stopped: 0, failed: 0 };
   if (Number.isNaN(time(reply.receivedAt))) {
@@ -33,7 +41,8 @@ export async function markOutreachStop(userId: string, address: string, reply: {
   const at = new Date(time(reply.receivedAt)).toISOString();
   let result: { changed: boolean; lifted?: true };
   try {
-    result = await markStop(await scopeOf(userId), email, { at, kind: reply.kind, replyId: reply.replyId });
+    const { receivedAt: _r, kind, replyId, ...meta } = reply;
+    result = await markStop(await scopeOf(userId), email, { ...meta, at, kind, replyId, repliedToUserId: userId });
   } catch (err) {
     console.error('[outreachStop] could not record a reply:', (err as Error).name);
     return { stopped: 0, failed: 1 };
@@ -58,10 +67,14 @@ async function copyToLeads(userIds: Array<string | undefined>, email: string): P
 
 /** The stops in force for these addresses, by address in its stop form (stopAddress); empty when the setting stops nobody. Throws when it cannot be sure. */
 export async function stoppedAmong(userIds: Array<string | undefined>, addresses: unknown[]): Promise<Map<string, StopRow>> {
-  return (await enforced()) ? activeStopsOf(userIds, addresses) : new Map();
+  return (await enforced(userIds)) ? activeStopsOf(userIds, addresses) : new Map();
 }
 
-async function activeStopsOf(userIds: Array<string | undefined>, addresses: unknown[]): Promise<Map<string, StopRow>> {
+/**
+ * ENG-3401 (B1-S): the stops in force for these addresses in these users' scopes, whatever `reply_stops_outreach_mode` says (stoppedAmong reads them only while it
+ * stops anybody). For what a person or a later step needs to know about a stop as it is stored (resume, the contact page). Throws when it cannot be read.
+ */
+export async function activeStopsOf(userIds: Array<string | undefined>, addresses: unknown[]): Promise<Map<string, StopRow>> {
   const plain = [...new Set(addresses.map(stopAddress).filter((a): a is string => !!a))];
   if (plain.length === 0) return new Map();
   return getActiveStops(await scopesOf(userIds), plain);
@@ -82,9 +95,11 @@ export async function stoppedEmails(userIds: Array<string | undefined>, emails: 
  * from the lists. Null when the setting does not stop anybody. A failed lookup enrolls: the worker checks again before every send, and holds the step when it cannot.
  */
 export async function enrollmentStops(userId: string, inputs: Array<{ leadEmail: string; listId?: string }>): Promise<((input: { leadEmail: string; listId?: string }) => OutreachStopKind | null) | null> {
-  if ((await getReplyStopMode()) !== 'mark') return null;
   const byList = new Map<string, Map<string, StopRow>>();
   try {
+    // CAN: nothing listed and the global setting not mark: nothing is read, exactly as before. Otherwise each list is judged in its own scopes (only mark leaves out).
+    // A listed scope whose users' scopes cannot be read throws here: enrolled, as for any failed lookup (the worker holds every step it cannot judge).
+    if ((await getReplyStopModeForUsers([userId])) !== 'mark' && !(await markScopesListed())) return null;
     const groups = new Map<string, string[]>();
     for (const input of inputs) {
       const listId = typeof input.listId === 'string' ? input.listId : '';
@@ -92,7 +107,14 @@ export async function enrollmentStops(userId: string, inputs: Array<{ leadEmail:
       groups.get(listId)!.push(input.leadEmail);
     }
     const owners = await crmDb.getLeadListOwners([...groups.keys()].filter(Boolean));
-    for (const [listId, emails] of groups) byList.set(listId, await getActiveStops(await scopesOf([userId, listId ? owners.get(listId) : undefined]), emails));
+    let any = false;
+    for (const [listId, emails] of groups) {
+      const judged = [userId, listId ? owners.get(listId) : undefined];
+      if ((await getReplyStopModeForUsers(judged)) !== 'mark') continue; // this list's scopes are not marked: nobody left out of it
+      any = true;
+      byList.set(listId, await getActiveStops(await scopesOf(judged), emails));
+    }
+    if (!any) return null;
   } catch (err) {
     console.error('[outreachStop] could not check the leads at enrolment:', (err as Error).name);
     return null;
@@ -119,21 +141,39 @@ export function leftOutNote(replied: number, notInterested: number): string {
  * lead row's own `userId`, which a client can set). Throws when it cannot be read; throws ProfileNotCheckable (by name) for a LinkedIn step whose profile cannot be
  * checked at all.
  */
-export async function isEnrollmentStopped(enrollment: { enrollmentId?: string; userId: string; listId?: string }, lead: any, step: { linkedin?: boolean } = {}): Promise<boolean> {
-  if (!(await enforced())) return false;
+export async function isEnrollmentStopped(
+  enrollment: { enrollmentId?: string; userId: string; listId?: string }, lead: any, step: { linkedin?: boolean } = {},
+  /** B1-S: given the stop that decides, when one does (the worker records it as the exit's cause). */
+  found?: (stop: StopRow) => void,
+): Promise<boolean> {
+  const stop = await enrollmentStopOf(enrollment, lead, step);
+  if (stop) found?.(stop);
+  return stop !== null;
+}
+
+/**
+ * ENG-3401 (B1-S): isEnrollmentStopped, with the stop that decides (for the exit's cause: when, which kind, by which channel); null when nothing stops them.
+ * Same reads, same throws.
+ */
+export async function enrollmentStopOf(enrollment: { enrollmentId?: string; userId: string; listId?: string }, lead: any, step: { linkedin?: boolean } = {}): Promise<StopRow | null> {
+  // CAN: nothing listed and the global setting stops nobody: nothing is read, exactly as before. Otherwise judged in the sequence owner's and the list owner's scopes.
+  if (!(await enforced([enrollment.userId])) && !(await markScopesListed())) return null;
   const listOwner = enrollment.listId ? ((await crmDb.getLeadListById(enrollment.listId)) as { userId?: string } | null)?.userId : undefined;
+  if (!(await enforced([enrollment.userId, listOwner]))) return null;
   // The step row's own address first: a person who replied is stopped as that, whatever can or cannot be read about their profile.
   const own = stopAddress(lead?.email);
-  if (own && (await getActiveStops(await scopesOf([enrollment.userId, listOwner]), [own])).has(own)) return true;
+  const ownStop = own ? (await getActiveStops(await scopesOf([enrollment.userId, listOwner]), [own])).get(own) : undefined;
+  if (ownStop) return ownStop;
   // A LinkedIn step reaches the profile, not the row: judged like an agent's LinkedIn send, by every lead of ours on that profile (this row may have no address
   // while another row of the same person does). A value that is not a personal profile URL ("n/a", a company page) finds nobody (linkedInLeadsByUrl).
-  if (!step.linkedin || typeof lead?.linkedin !== 'string' || !lead.linkedin.trim()) return false;
+  if (!step.linkedin || typeof lead?.linkedin !== 'string' || !lead.linkedin.trim()) return null;
   const others = await profileLeadsOf(enrollment, String(lead.linkedin));
   // The own address again too: a stop for it may sit in the scopes of another row's list owner only.
   const emails = [...new Set([own, ...others.map((l) => stopAddress(l?.email))].filter((e): e is string => !!e))];
-  if (emails.length === 0) return false; // no address anywhere: a LinkedIn-only person
+  if (emails.length === 0) return null; // no address anywhere: a LinkedIn-only person
   const stops = await getActiveStops(await scopesOf([enrollment.userId, listOwner, ...others.map((l) => l.listOwner)]), emails);
-  return emails.some((e) => stops.has(e));
+  const found = emails.map((e) => stops.get(e)).filter((r): r is StopRow => !!r);
+  return found.reduce<StopRow | null>((a, b) => (!a ? b : strongerKind(a.kind, b.kind) !== a.kind ? b : a), null);
 }
 
 /** A profile found not checkable for an enrollment is remembered this long, so the step's retries do not each pay the whole read budget again. */
@@ -156,7 +196,7 @@ async function profileLeadsOf(enrollment: { enrollmentId?: string; userId: strin
 
 /** The recipients of an agent's direct send who are stopped, with why. Nothing is read when the setting stops nobody. Throws when it cannot be sure. */
 export async function stoppedRecipients(userIds: Array<string | undefined>, recipients: unknown[]): Promise<Array<{ address: string; kind: OutreachStopKind }>> {
-  if (!(await enforced())) return []; // nothing else is read or parsed: exactly as before this setting
+  if (!(await enforced(userIds))) return []; // nothing else is read or parsed: exactly as before this setting
   const addresses = [...new Set(recipients.flatMap((r) => addressesOf(r)).map(stopAddress).filter((a): a is string => !!a))];
   const stops = await activeStopsOf(userIds, addresses);
   return addresses.filter((a) => stops.has(a)).map((a) => ({ address: a, kind: stops.get(a)!.kind }));
@@ -172,11 +212,57 @@ export async function outreachStopNotice(userIds: Array<string | undefined>, lea
     console.warn('[outreachStop] could not read the stop for the contact page:', (err as Error).name);
     return null;
   }
-  if (!stop) return null;
+  return stop ? noticeOf(stop) : null;
+}
+
+/** The notice for a stop in force (outreachStopNotice). */
+function noticeOf(stop: StopRow): string {
   const day = Number.isFinite(time(stop.at)) ? ` on ${new Date(time(stop.at)).toUTCString().slice(5, 16)}` : '';
   return stop.kind === 'replied'
     ? `This person replied to one of your outreach emails${day}, so they get no more automated outreach. You can still write to them yourself, or bring them back.`
     : `This person answered one of your outreach emails${day} that they are not interested, or asked you to stop, so they get no more automated outreach. Only a person on your team can bring them back.`;
+}
+
+/** ENG-3401 (B1-S): one stop row of a contact as the contact page gets it (any mode), with its history. No address, no scope digest. */
+export interface OutreachStopRecord {
+  scope: 'organization' | 'user';
+  active: boolean;
+  kind: OutreachStopKind;
+  at: string;
+  channel?: string;
+  resumedAt?: string;
+  resumedBy?: string;
+  history: StopAuditEntry[];
+}
+
+/**
+ * ENG-3401 (B1-S): what the contact page shows about a contact's stop. `notice`: the sentence for a stop in force, only while the setting stops anybody (as
+ * before); `unverified`: a stop could not be read (the notice is then null: it cannot say either way); `records`: every stop row of the address in the readers'
+ * scopes, active or brought back, with its history, in every mode (production writes none outside mark, so there is nothing to show there). Never throws.
+ */
+export async function outreachStopView(userIds: Array<string | undefined>, lead: any): Promise<{ notice: string | null; unverified?: true; records: OutreachStopRecord[] }> {
+  const email = stopAddress(lead?.email);
+  if (!email) return { notice: null, records: [] };
+  const [noticeRead, recordsRead] = await Promise.allSettled([
+    stoppedAmong(userIds, [email]).then((m) => m.get(email)),
+    stopRecordsOf(userIds, email),
+  ]);
+  if (noticeRead.status === 'rejected') console.warn('[outreachStop] could not read the stop for the contact page:', (noticeRead.reason as Error)?.name);
+  if (recordsRead.status === 'rejected') console.warn('[outreachStop] could not read the stop history for the contact page:', (recordsRead.reason as Error)?.name);
+  const notice = noticeRead.status === 'fulfilled' && noticeRead.value ? noticeOf(noticeRead.value) : null;
+  const records = recordsRead.status === 'fulfilled' ? recordsRead.value : [];
+  return { notice, records, ...(noticeRead.status === 'rejected' || recordsRead.status === 'rejected' ? { unverified: true as const } : {}) };
+}
+
+async function stopRecordsOf(userIds: Array<string | undefined>, email: string): Promise<OutreachStopRecord[]> {
+  const scopes = await scopesOf(userIds);
+  const rows = (await Promise.all(scopes.map((scope) => getStop(scope, email)))).filter((r): r is StopRow => !!r);
+  return Promise.all(rows.map(async (row): Promise<OutreachStopRecord> => ({
+    scope: row.scope.startsWith('org:') ? 'organization' : 'user', active: isActive(row), kind: row.kind, at: row.at,
+    ...(row.channel ? { channel: row.channel } : {}),
+    ...(row.resumedAt ? { resumedAt: row.resumedAt, resumedBy: row.resumedBy } : {}),
+    history: await getStopAudit(row.scope, email),
+  })));
 }
 
 /**
@@ -297,8 +383,8 @@ export async function linkedInLeadRefusal(userId: string, listId: unknown, leadI
   const named = nonEmpty(listId) && nonEmpty(leadId);
   const url = nonEmpty(profileUrl) ? profileUrl.trim() : '';
   const refuse = (reason: string, error: string): ChannelRefusal => ({ success: false, blocked: true, reason, error });
-  if (!(await enforced())) return null; // off and detect: exactly as before this setting (getReplyStopMode never throws)
   try {
+    if (!(await enforced([userId]))) return null; // off and detect, nothing listed: exactly as before this setting (nothing is read, nothing throws)
     if (!named && !url) return refuse('replied_unverified', LINKEDIN_TEXT.noTarget);
     if (named && !url) return refuse('replied_unverified', LINKEDIN_TEXT.providerIdOnly); // the send goes to the provider id, which nothing ties to this lead
     const leads: any[] = [];
@@ -331,7 +417,7 @@ export async function xDmRefusal(userId: string, ownerUserId: string, args: { li
   const named = nonEmpty(args.list_id) && nonEmpty(args.lead_id);
   if (!named && !nonEmpty(args.lead_email)) return null; // by handle alone: nothing to check, nothing read
   try {
-    if (!(await enforced())) return null;
+    if (!(await enforced([userId, ownerUserId]))) return null;
     const emails: unknown[] = nonEmpty(args.lead_email) ? [args.lead_email] : [];
     const owners: Array<string | undefined> = [userId, ownerUserId];
     if (named) {

@@ -4375,7 +4375,7 @@ emmaToolRegistry.register({
   name: 'send_email_to_lead',
   definition: {
     name: 'send_email_to_lead',
-    description: 'Send the existing email draft to a lead using the configured CRM sender. The lead must have an email address and an email draft already created. A sender email must be configured for the lead list first — this is set per lead list by selecting the lead list and clicking "Senders". If no sender is configured, inform the user to select their lead list and click "Senders" to configure one.',
+    description: 'Send the existing email draft to a lead using the configured CRM sender. The lead must have an email address and an email draft already created. A sender email must be configured for the lead list first — this is set per lead list by selecting the lead list and clicking "Senders". If no sender is configured, inform the user to select their lead list and click "Senders" to configure one. An email to a CRM lead gets the lead\'s unsubscribe link and the account\'s company mailing address (US law, CAN-SPAM) in its footer; when the result has mailingAddressMissing, tell the user its note (only they can set the address, in CRM > Configure Email Senders).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -4409,7 +4409,7 @@ emmaToolRegistry.register({
       'Use this for ad-hoc emails that are NOT tied to a CRM lead draft — e.g. "send an email to alice@example.com". ' +
       'This does NOT require a connected mailbox: it sends through the user\'s configured sender (a verified custom-domain sender, or a connected Gmail / Outlook mailbox sender). ' +
       'Prefer this over the `email` tool when the user has no connected mailbox but has a configured sender. ' +
-      'If no sender is configured, tell the user to open CRM, select a lead list, and click "Senders" to configure one. ' +
+      'If no sender is configured, tell the user to open CRM, select a lead list, and click "Senders" to configure one. An email to a CRM lead gets the lead\'s unsubscribe link and the account\'s company mailing address (US law, CAN-SPAM) in its footer; when the result has mailingAddressMissing, tell the user its note (only they can set the address, in CRM > Configure Email Senders). ' +
       'IMPORTANT about delivery: a successful result means the email was ACCEPTED for delivery by the provider, NOT that it reached the recipient\'s inbox. Do not claim guaranteed delivery — say it was "sent" or "queued for delivery". The provider cannot detect a well-formed but non-existent mailbox at send time; such messages bounce asynchronously to the sender\'s own inbox. Always double-check the recipient address with the user before sending if it looks suspicious. Malformed addresses are rejected before sending.',
     inputSchema: {
       type: 'object',
@@ -6738,7 +6738,7 @@ emmaToolRegistry.register({
     description:
       'Read, search, and send emails across connected email accounts (Gmail, and more providers in the future). ' +
       'Always call list_connected_accounts first to get the account_id for the user\'s email account. ' +
-      'NOTE: this tool requires a CONNECTED Gmail account. To send a one-off email when the user has NO connected Gmail account but HAS a configured sender (CRM → Senders), use send_email_from_sender instead. ' +
+      'NOTE: this tool requires a CONNECTED Gmail account. To send a one-off email when the user has NO connected Gmail account but HAS a configured sender (CRM → Senders), use send_email_from_sender instead. An email to a CRM lead gets the lead\'s unsubscribe link and the account\'s company mailing address (US law, CAN-SPAM) in its footer; when the result has mailingAddressMissing, tell the user its note (only they can set the address, in CRM > Configure Email Senders). ' +
       'Actions:\n' +
       '  \u2022 search \u2014 find emails by query. Gmail syntax: "from:alice@example.com subject:invoice newer_than:7d is:unread has:attachment"\n' +
       '  \u2022 list   \u2014 list recent emails from a folder (INBOX, SENT, TRASH, SPAM, or custom label)\n' +
@@ -6889,11 +6889,20 @@ emmaToolRegistry.register({
               return { success: false, blocked: true, error: refusal.error, reason: refusal.reason, ...(refusal.requires_confirmation ? { requires_confirmation: true, unvalidated: refusal.unvalidated, risky: refusal.risky, senderWarnings: refusal.senderWarnings } : {}) };
             }
           }
+          // ENG-3401: the account-level outreach pause (of the caller's account and the mailbox owner's), right before the limit, so a paused send uses no slot.
+          {
+            const { outreachPauseRefusal } = await import('../services/outreachPause');
+            const paused = await outreachPauseRefusal([userId, ownerUserId]);
+            if (paused) return { success: false, blocked: true, error: paused.message, reason: paused.code };
+          }
           // ENG-3401: a direct send to exactly one lead of ours carries its unsubscribe link (and List-Unsubscribe where the provider can set it).
           let unsubscribe: { body: string; headers?: Record<string, string> };
+          let mailingAddress: string | null = null;
           try {
             const { unsubscribeForDirectSend } = await import('../services/directSendUnsubscribe');
-            unsubscribe = await unsubscribeForDirectSend({ userIds: [userId, ownerUserId], to: args.to, cc: args.cc, bcc: args.bcc, body: String(args.body ?? ''), isHtml: args.is_html });
+            const { getMailingAddressOrNull } = await import('../services/mailingAddress');
+            mailingAddress = await getMailingAddressOrNull(ownerUserId); // CAN-SPAM: the company address in the same footer (the mailbox owner's account)
+            unsubscribe = await unsubscribeForDirectSend({ userIds: [userId, ownerUserId], to: args.to, cc: args.cc, bcc: args.bcc, body: String(args.body ?? ''), isHtml: args.is_html, mailingAddress });
           } catch (e) {
             console.error('[Emma] unsubscribe link could not be prepared, not sending:', e instanceof Error ? e.name : 'UnknownError');
             return { success: false, blocked: true, error: 'Not sent: the unsubscribe link for this lead could not be prepared, so nothing was sent. Try again shortly.', reason: 'unsubscribe_unavailable' };
@@ -6916,6 +6925,11 @@ emmaToolRegistry.register({
           });
           const { recordSuccessfulSend } = await import('../services/sentMessageShadow');
           recordSuccessfulSend({ channel: 'email', userId: ownerUserId, recipients: [args.to, args.cc, args.bcc].flat().filter((v): v is string => typeof v === 'string' && !!v), providerId: result.messageId, adapter: 'emma:email' });
+          // An email to a lead went out without the company mailing address: tell the user, and where to add it.
+          if (unsubscribe.headers && !mailingAddress) {
+            const { MAILING_ADDRESS_MISSING_NOTE } = await import('../services/mailingAddress');
+            return { success: true, messageId: result.messageId, threadId: result.threadId, mailingAddressMissing: true, note: MAILING_ADDRESS_MISSING_NOTE };
+          }
           return { success: true, messageId: result.messageId, threadId: result.threadId };
         }
 
@@ -6929,6 +6943,37 @@ emmaToolRegistry.register({
       throw err;
     }
   }
+});
+
+// ENG-3401: the account-level outreach pause. Emma (and any run, scheduled or not) may PAUSE outreach; nothing an agent can call resumes it.
+emmaToolRegistry.register({
+  name: 'pause_outreach',
+  definition: {
+    name: 'pause_outreach',
+    description: 'Pause outreach for this whole account at once: emails to leads from AgentWeb (direct sends, CRM and group sends), LinkedIn invitations, messages and InMails, every sequence step, and adding leads to Smartlead or Lemlist all stop until an owner or admin resumes it in Settings. Use it when the user asks to stop, hold or pause outreach. You cannot resume it; only an owner or admin can. It does NOT stop campaigns already running inside Smartlead or Lemlist (pause those there) or X and WhatsApp messages: say so when they apply. Pausing an account that is already paused changes nothing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reason: { type: 'string', maxLength: 500, description: 'Why outreach is being paused, in a sentence (kept in the audit trail).' },
+      },
+      required: ['reason'],
+    },
+  },
+  execute: async (args: any, context?: any) => {
+    const userId = context?.userId;
+    if (!userId) throw new Error('Missing user context');
+    if (context?.restrictionProfile) return { success: false, blocked: true, error: 'Not available in a shared session.' };
+    const { cleanReason, pauseOutreach } = await import('../services/outreachPause');
+    const reason = cleanReason(args?.reason);
+    if (!reason) return { success: false, error: 'Give a reason: say why outreach is being paused.' };
+    const status = await pauseOutreach(userId, { userId, kind: 'agent', via: context?.isUnattendedRun === true ? 'emma_unattended' : 'emma' }, reason);
+    return {
+      success: true,
+      paused: status.paused,
+      ...(status.changed ? {} : { alreadyPaused: true }),
+      message: `${status.changed ? 'Outreach is now paused for this account' : 'Outreach was already paused for this account (nothing changed)'}: AgentWeb sends no email to leads, no LinkedIn invitation or message, runs no sequence step and adds no leads to Smartlead or Lemlist. Campaigns already running inside Smartlead or Lemlist keep sending until they are paused there. Only an owner or admin can resume outreach, in Settings; you cannot.`,
+    };
+  },
 });
 
 // ─── Account Memory Tools ────────────────────────────────────────
@@ -9576,6 +9621,8 @@ ASSET METRICS (CAMPAIGN LIST_ASSETS):
                ADD_CONTACTS/REMOVE_CONTACTS only work on MANUAL or SNAPSHOT lists.
                DELETE is soft-delete — recoverable within 90 days. Scopes: crm.lists.read / crm.lists.write.
 
+  ACTIVITY_SYNC → GET_STATUS (read-only): whether AgentWeb writes sent outreach and detected replies to this account's HubSpot contacts (lead status, mapped properties, timeline), the property mapping, and the last success/failure. Turned on by AgentWeb staff only.
+
 NOT AVAILABLE VIA API: Ad metrics (Google/Meta — use those tools), social engagement counts.
 
 TYPICAL WORKFLOW:
@@ -9585,7 +9632,7 @@ TYPICAL WORKFLOW:
     inputSchema: {
       type: 'object',
       properties: {
-        entity_type:      { type: 'string', enum: ['CAMPAIGN', 'EMAIL', 'FORM', 'LANDING_PAGE', 'BLOG_POST', 'WORKFLOW', 'SOCIAL', 'CONTACT_LIST', 'CONTACTS', 'DEALS'], description: 'HubSpot resource to operate on (CONTACTS supports LIST/SEARCH; DEALS supports LIST_PIPELINES/SEARCH/GET_CONTACTS, read-only).' },
+        entity_type:      { type: 'string', enum: ['CAMPAIGN', 'EMAIL', 'FORM', 'LANDING_PAGE', 'BLOG_POST', 'WORKFLOW', 'SOCIAL', 'CONTACT_LIST', 'CONTACTS', 'DEALS', 'ACTIVITY_SYNC'], description: 'HubSpot resource to operate on (CONTACTS supports LIST/SEARCH; DEALS supports LIST_PIPELINES/SEARCH/GET_CONTACTS, read-only; ACTIVITY_SYNC supports GET_STATUS, read-only).' },
         deal_stage:       { type: 'string', description: 'DEALS SEARCH: stage label (e.g. "New Business Meetings") or internal stage id.' },
         pipeline:         { type: 'string', description: 'DEALS SEARCH: pipeline id (from LIST_PIPELINES).' },
         deal_id:          { type: 'string', description: 'DEALS GET_CONTACTS: deal id.' },

@@ -7,6 +7,8 @@
 import { processDueEnrollments } from '../services/dripSequenceWorker';
 
 jest.mock('../services/outreachStop', () => ({ isEnrollmentStopped: async () => false })); // has its own tests
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -147,7 +149,8 @@ describe('dripSequenceWorker - enrollment claim/release', () => {
     const stats = await processDueEnrollments();
 
     expect(stats.errors).toBe(1);
-    expect(mockDb.releaseEnrollmentClaim).toHaveBeenCalledWith('enroll-1', expect.objectContaining({ step: 0, claimedAt: expect.any(String) })); // ENG-3261: only this pass's own claim
+    expect(mockDb.releaseEnrollmentClaim).toHaveBeenCalledWith('enroll-1', expect.objectContaining({ step: 0, claimedAt: expect.any(String) }), true); // ENG-3261: only this pass's own claim
+    // ENG-3401 B1-M: the release now says whether the pass's reply checks completed (true here: the error came after them), so a hold ends only then.
   });
 
   it('does NOT release the claim on success — the advance/complete write already clears it', async () => {

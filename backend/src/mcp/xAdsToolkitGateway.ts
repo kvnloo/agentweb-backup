@@ -35,7 +35,7 @@ export interface XAdsToolkitGatewayDeps {
   now: () => number;
   meter: (result?: unknown) => Promise<unknown>;
   recordWrite: typeof recordMcpWriteExecuted;
-  accessError: (message: string) => Error;
+  accessError: (message: string, recovery?: import('./zomaProviders').ConnectionRecovery) => Error;
   getAppCredentials?: () => Promise<XAdsCredentials>;
   /** Encrypted stored value → plaintext (utils/crypto decryptPassword). */
   decrypt?: (ciphertext: string) => string;
@@ -82,7 +82,7 @@ export async function handleXAdsToolkitCall(
     if (requested && !connected.includes(requested)) {
       throw new MetaToolkitRefusal(`X Ads account ${requested} isn't connected; connected: ${connected.length ? connected.join(', ') : 'none'}.`);
     }
-    throw deps.accessError(resolved.message);
+    throw deps.accessError(resolved.message, resolved.connectionRecovery);
   }
   const cfg: any = resolved.account.config;
   const decrypt = deps.decrypt ?? defaultDecrypt;

@@ -471,11 +471,17 @@ router.get('/:settingName', authenticateToken, requireAdmin, async (req, res) =>
   }
 });
 
+// ENG-3401: an account's outreach pause is changed only through /api/outreach-pause (who may resume, and the audit trail, are enforced there). An admin's
+// token here can belong to an agent, so the generic setting routes refuse those rows.
+const isOutreachPauseSetting = (name: unknown): boolean => String(name ?? '').startsWith('outreach_pause:');
+const OUTREACH_PAUSE_NOT_A_SETTING = { error: 'The outreach pause cannot be changed here. An owner or admin resumes it in their own settings.', code: 'outreach_pause_protected' };
+
 // Create or update a setting
 router.post('/', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { settingName, settingValue, description } = req.body;
     const updatedBy = req.user?.email || 'unknown';
+    if (isOutreachPauseSetting(settingName)) return res.status(403).json(OUTREACH_PAUSE_NOT_A_SETTING);
     
     if (!settingName || !settingValue) {
       return res.status(400).json({ error: 'settingName and settingValue are required' });
@@ -494,6 +500,7 @@ router.post('/', authenticateToken, requireAdmin, async (req, res) => {
 router.put('/:settingName', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { settingName } = req.params;
+    if (isOutreachPauseSetting(settingName)) return res.status(403).json(OUTREACH_PAUSE_NOT_A_SETTING);
     const { settingValue, description } = req.body;
     const updatedBy = req.user?.email || 'unknown';
     
@@ -514,6 +521,7 @@ router.put('/:settingName', authenticateToken, requireAdmin, async (req, res) =>
 router.delete('/:settingName', authenticateToken, requireAdmin, async (req, res) => {
   try {
     const { settingName } = req.params;
+    if (isOutreachPauseSetting(settingName)) return res.status(403).json(OUTREACH_PAUSE_NOT_A_SETTING);
     
     await settingsService.deleteSetting(settingName);
     res.json({ success: true, message: 'Setting deleted successfully' });

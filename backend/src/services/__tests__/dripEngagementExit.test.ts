@@ -98,3 +98,57 @@ describe('selectEngagementExitTrigger (ENG-2548)', () => {
     expect(selectEngagementExitTrigger([e], ENROLLED, ['opened'], { emailEverSent: true }).trigger).toBe(e);
   });
 });
+
+describe('ENG-3401 AR: a Resend reply the classifier proved a machine wrote does not exit', () => {
+  const received = (createdAt: string, extra: Record<string, unknown> = {}) => ({ eventType: 'email.received', createdAt, data: { created_at: SENT }, ...extra });
+  it.each(['auto_reply', 'receipt'])('replyClass %s: no exit, reported suppressed (edge case 11)', (replyClass) => {
+    const e = received('2026-10-03T10:00:00Z', { replyClass });
+    expect(selectEngagementExitTrigger([e], ENROLLED, ['replied'])).toEqual({ trigger: null, suppressed: [{ event: e, reason: replyClass }] });
+  });
+
+  // Opslane run 3279 P2: a delivery report about this lead is not a reply, but a dead-address or unreadable one ends the enrollment as bounced.
+  const LEAD = 'lead@acme.com';
+  const report = (replyBounce?: unknown) => received('2026-10-03T10:00:00Z', { replyClass: 'bounce', leadEmail: LEAD, ...(replyBounce === undefined ? {} : { replyBounce }) });
+  it.each([
+    ['no detail stored (an older verdict, or Opslane\'s row): read as unknown', undefined],
+    ['a dead address naming the lead', { kind: 'hard', recipients: [LEAD] }],
+    ['a dead address naming the lead in capitals', { kind: 'hard', recipients: ['LEAD@ACME.COM'] }],
+    ['a dead address naming the lead among others', { kind: 'hard', recipients: ['x@y.com', LEAD] }],
+    ['a dead address naming no recipient', { kind: 'hard', recipients: [] }],
+    ['an unreadable report naming the lead', { kind: 'unknown', recipients: [LEAD] }],
+    ['a detail of the wrong shape (read as unknown, no recipients)', { kind: 7, recipients: 'lead@acme.com' }],
+  ])('bounce, %s: ends the enrollment as bounced', (_n, detail) => {
+    const e = report(detail);
+    expect(selectEngagementExitTrigger([e], ENROLLED, ['replied'], { leadEmail: LEAD })).toEqual({ trigger: e, suppressed: [], bounced: true });
+  });
+  it.each([
+    ['a temporary failure', { kind: 'soft', recipients: [LEAD] }],
+    ['a policy refusal', { kind: 'policy', recipients: [LEAD] }],
+    ['a dead address of another recipient', { kind: 'hard', recipients: ['someone@else.com'] }],
+    ['an unreadable report of another recipient', { kind: 'unknown', recipients: ['someone@else.com'] }],
+  ])('bounce, %s: no exit, reported suppressed', (_n, detail) => {
+    const e = report(detail);
+    expect(selectEngagementExitTrigger([e], ENROLLED, ['replied'], { leadEmail: LEAD })).toEqual({ trigger: null, suppressed: [{ event: e, reason: 'bounce' }] });
+  });
+  it('a bounce ends the enrollment whatever the sequence stops on (even no reply condition)', () => {
+    const e = report({ kind: 'hard', recipients: [LEAD] });
+    expect(selectEngagementExitTrigger([e], ENROLLED, ['opened'], { leadEmail: LEAD }).bounced).toBe(true);
+  });
+  it('a bounce before the enrollment does not count', () => {
+    const e = { ...report({ kind: 'hard', recipients: [LEAD] }), createdAt: '2026-09-01T00:00:00Z' };
+    expect(selectEngagementExitTrigger([e], ENROLLED, ['replied'], { leadEmail: LEAD }).trigger).toBeNull();
+  });
+  it('without leadEmail passed, the event\'s own leadEmail is used', () => {
+    expect(selectEngagementExitTrigger([report({ kind: 'hard', recipients: [LEAD] })], ENROLLED, ['replied']).bounced).toBe(true);
+    expect(selectEngagementExitTrigger([report({ kind: 'hard', recipients: ['other@x.com'] })], ENROLLED, ['replied']).trigger).toBeNull();
+  });
+  it.each([['human', 'human'], ['unknown', 'unknown'], ['no class (not read yet, or the read failed: edge case 10)', undefined], ['a value the classifier never writes', 'maybe']])('%s: exits', (_n, replyClass) => {
+    const e = received('2026-10-03T10:00:00Z', replyClass === undefined ? {} : { replyClass });
+    expect(selectEngagementExitTrigger([e], ENROLLED, ['replied']).trigger).toBe(e);
+  });
+  it('a person\'s reply after an automatic one still exits', () => {
+    const auto = received('2026-10-03T10:00:00Z', { replyClass: 'auto_reply' });
+    const real = received('2026-10-04T10:00:00Z', { replyClass: 'human' });
+    expect(selectEngagementExitTrigger([auto, real], ENROLLED, ['replied'])).toEqual({ trigger: real, suppressed: [{ event: auto, reason: 'auto_reply' }] });
+  });
+});
