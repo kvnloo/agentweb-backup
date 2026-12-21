@@ -9,6 +9,8 @@ import { join, relative } from 'path';
 import request from 'supertest';
 import express from 'express';
 
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../server', () => ({ io: { to: jest.fn().mockReturnValue({ emit: jest.fn() }), emit: jest.fn() }, app: {} }));
 jest.mock('../controllers/templates', () => ({
   createTemplate: jest.fn(), getTemplates: jest.fn(), getTemplate: jest.fn(), updateTemplate: jest.fn(), deleteTemplate: jest.fn(), publishTemplate: jest.fn(),
@@ -38,6 +40,12 @@ jest.mock('../services/db', () => ({
 jest.mock('../services/emailEventsDb', () => ({ emailEventsDb: { getEventsByEmailDomain: jest.fn(), getEventsByEmailDomainAndLeadEmail: jest.fn() } }));
 jest.mock('../services/agentModeService', () => ({ agentModeService: { searchWeb: jest.fn() } }));
 jest.mock('../utils/llmService', () => ({ createLLMService: jest.fn(), LLMService: jest.fn() }));
+// The account has a company mailing address (a group email needs one; that check is tested in crm.groupEmail.test.ts).
+jest.mock('../services/mailingAddress', () => ({
+  ...jest.requireActual('../services/mailingAddress'),
+  getMailingAddress: jest.fn().mockResolvedValue('Acme, 1 Main St, Austin TX'),
+  getMailingAddressOrNull: jest.fn().mockResolvedValue('Acme, 1 Main St, Austin TX'),
+}));
 jest.mock('../services/settingsService', () => {
   const getSetting = jest.fn();
   return { settingsService: { getSetting, getSettingConsistent: (name: string) => getSetting(name), setSetting: jest.fn() } };

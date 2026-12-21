@@ -5,7 +5,7 @@
  * neutral (zomaBilling.ts restrictsInChatSelling). Claude's directory rules do not, so a Claude caller
  * keeps today's text, as does every other client; it is still detected for funnel dimensions.
  *
- * Recognised the same way as a Databricks caller (zomaDatabricksReadOnly.ts): from the redirect URIs
+ * Recognised the same way as a Databricks caller (zomaDatabricksOrigin.ts): from the redirect URIs
  * the client registered through DCR. Only the exact callbacks each platform documents count:
  *   - Claude (claude.ai web, Desktop, mobile, Cowork): https://claude.ai/api/mcp/auth_callback
  *     (https://claude.com/api/mcp/auth_callback is accepted too, in case the same callback is

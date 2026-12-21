@@ -8,6 +8,8 @@ export interface FakeStoreClient {
   fail: Partial<Record<'get' | 'put' | 'update' | 'delete' | 'batchGet' | 'query', { code: string; times: number }>>;
   /** Keys batchGet leaves unprocessed this many times before answering them. */
   unprocessedRounds: number;
+  /** A query answers at most this many items per page (with LastEvaluatedKey), as DynamoDB does; 0 = all of them. */
+  pageSize: number;
   get: any; put: any; update: any; delete: any; batchGet: any; query: any;
 }
 
@@ -16,7 +18,7 @@ const conditional = () => Object.assign(new Error('The conditional request faile
 
 export function fakeOutreachStoreClient(): FakeStoreClient {
   const c: FakeStoreClient = {
-    items: new Map(), calls: {}, fail: {}, unprocessedRounds: 0,
+    items: new Map(), calls: {}, fail: {}, unprocessedRounds: 0, pageSize: 0,
     get: undefined, put: undefined, update: undefined, delete: undefined, batchGet: undefined, query: undefined,
   };
   const op = (name: keyof FakeStoreClient['fail'], run: (p: any) => any) => (p: any) => ({
@@ -46,7 +48,13 @@ export function fakeOutreachStoreClient(): FakeStoreClient {
   });
   c.query = op('query', (p) => {
     if (p.KeyConditionExpression !== 'pk = :pk') throw new Error('fake store: unknown query');
-    return { Items: [...c.items.values()].filter((i) => i.pk === p.ExpressionAttributeValues[':pk']).map((i) => structuredClone(i)) };
+    // As DynamoDB: in sort-key order (reversed by ScanIndexForward false), from ExclusiveStartKey, at most Limit (and pageSize) items, LastEvaluatedKey when there are more.
+    let items = [...c.items.values()].filter((i) => i.pk === p.ExpressionAttributeValues[':pk']).sort((a, b) => (a.sk < b.sk ? -1 : a.sk > b.sk ? 1 : 0));
+    if (p.ScanIndexForward === false) items.reverse();
+    if (p.ExclusiveStartKey) items = items.slice(items.findIndex((i) => i.sk === p.ExclusiveStartKey.sk) + 1);
+    const size = Math.min(p.Limit ?? Infinity, c.pageSize || Infinity);
+    const page = items.slice(0, size);
+    return { Items: page.map((i) => structuredClone(i)), ...(items.length > page.length ? { LastEvaluatedKey: { pk: page[page.length - 1].pk, sk: page[page.length - 1].sk } } : {}) };
   });
   c.batchGet = op('batchGet', (p) => {
     const [table, req] = Object.entries(p.RequestItems)[0] as [string, any];

@@ -6,18 +6,37 @@
  * owner's own mailbox. Fails closed: if any of them cannot be read or understood, it throws
  * NativeMailCheckDeferredError and the caller must not send.
  */
-import type { DripSequence, SequenceEmailSend, SequenceEnrollment } from './dripSequenceDb';
+import type { DripSequence, ExitCause, HeldSend, SequenceEmailSend, SequenceEnrollment } from './dripSequenceDb';
 import { bootstrapEmailProviders, getEmailProvider, type ThreadMessage } from './emailProviderService';
-import { classifyInboundReply, OUT_OF_OFFICE_PATTERNS } from './dripInboundReplyClassifier';
+import { classifyReply, CLASSIFIER_VERSION } from './dripInboundReplyClassifier';
 import { plainAddress, plainMailbox, plainMailboxList } from './strictAddress';
 import { suppressAddress } from './bounceSuppression';
 import { answeredMessageId, citedMessageIds } from './gmailOptOutSweep';
 import { isAbsenceNotice, isPersonalMail, isSenderAuthenticated, readOptOut, readOutreachReply, senderOf } from './optOutReply';
-import { markOutreachStop } from './outreachStop';
-import { getReplyOptOutMode, getReplyStopMode } from './replyOptOutMode';
+import { markOutreachStop, type OutreachStopKind } from './outreachStop';
+import { getReplyOptOutMode, getReplyStopModeForUsers, ReplyStopScopesUnreadableError, type ReplyOptOutMode } from './replyOptOutMode';
+import { classifyMailFailure, isAccountWide, morePressing, type HeldAccount, type MailFailure, type MailFailureCls, type MailFailureDetail } from './mailFailureClass';
+import { mailboxLabel } from './mailboxHoldWording';
 export { plainMailbox } from './strictAddress';
 
 export const NATIVE_MAIL_CHECK_TIMEOUT_MS = 30 * 1000;
+
+/** What the mailbox check found that ends the enrollment. */
+export type NativeMailExit = 'engagement' | 'unsubscribed' | 'bounced' | 'bounced_unproven';
+/**
+ * ENG-3401 (B1-S): the exit, and why beyond the reason when the reply rule decided it (`reply_stops_outreach_mode` = mark kept the person out and the sequence
+ * itself is not set to end on a reply): written together, in one update, by the worker.
+ */
+export interface NativeMailVerdict { exit: NativeMailExit; cause?: ExitCause }
+/** B1-S: an exit the reply rule decided, with the stop it wrote (the reply's time and the stop's kind) and the channel the reply came in by. */
+type RuleOutcome = { exit: 'engagement' | 'unsubscribed'; stop?: { at: string; kind: OutreachStopKind; channel: string } };
+/** Where a reply read from this send's mailbox came from, as the stop row keeps it (B1-S). */
+const replyVia = (enrollment: SequenceEnrollment, send: Pick<SequenceEmailSend, 'provider' | 'accountId'>) => ({
+  channel: send.provider, ...(send.accountId ? { viaAccount: send.accountId } : {}), answeredEnrollmentId: enrollment.enrollmentId, classifierVersion: CLASSIFIER_VERSION,
+});
+type ReplyVia = ReturnType<typeof replyVia>;
+/** The kind a reading of the person's reply stops them with (B1-S: a request to stop is `asked_to_stop`, whatever `reply_opt_out_mode` says). */
+const kindOfAnswer = (answer: 'stop' | 'not_interested' | 'other'): OutreachStopKind => (answer === 'other' ? 'replied' : answer === 'stop' ? 'asked_to_stop' : 'not_interested');
 
 /**
  * `Final-Recipient: rfc822; a@b`. Spaces and tabs only between the pieces (never \s, which also matches the line break and made the two optional groups
@@ -39,48 +58,84 @@ const cap = (text: string | undefined): string => (text ?? '').slice(0, MAX_STAT
 /** ENG-3401: a reply that stops automated outreach could not be recorded. The enrollment must neither exit nor send: it is deferred and read again. */
 class StopNotRecordedError extends Error { constructor(what: string) { super(what); this.name = 'StopNotRecordedError'; } }
 
+/**
+ * CAN (r1 B1): the stop mode in the scopes the stop is written for (the sequence owner's). While some scope is listed in `reply_stops_outreach_mark_scopes` and these
+ * scopes cannot be read, whether this reply is judged as mark cannot be told: it is held like a stop that cannot be recorded (never read as the global mode, which
+ * would drop the reply of a listed organisation). Nothing is read, and nothing throws, while no scope is listed.
+ */
+async function stopModeOf(enrollment: SequenceEnrollment): Promise<ReplyOptOutMode | 'unknown'> {
+  try {
+    return await getReplyStopModeForUsers([enrollment.userId]);
+  } catch (error) {
+    if (error instanceof ReplyStopScopesUnreadableError) throw new StopNotRecordedError('a reply could not be judged: the scopes of the reply rule could not be read');
+    throw error;
+  }
+}
+
+/** ENG-3401 (B1-M): what a deferred check was about, beyond its words: its class (mailFailureClass), and the account whose read failed, when one did. */
+export interface DeferredFailure extends MailFailure {
+  account?: HeldAccount;
+  /** For a send with no mailbox account (no `account`): its provider, for the key `message|<provider>|-`. */
+  provider?: 'gmail' | 'outlook';
+  /** B2: for a message failure about one sent email (thread_missing, bounce_unclassified): which send, and which delivery notices could not be read. */
+  send?: HeldSend;
+}
+
+/** B2: the key of one recorded mailbox send (what an owner's Continue excuses): provider, mailbox account and the provider's message id. */
+export const sendKeyOf = (send: Pick<SequenceEmailSend, 'provider' | 'accountId' | 'messageId'>): string => `${send.provider}|${send.accountId || '-'}|${send.messageId}`;
+
+/** B2: at most this many unreadable notices are named on one hold (each is excused one by one; more come up on the next look). */
+const MAX_HELD_NOTICES = 20;
+
 export class NativeMailCheckDeferredError extends Error {
-  /** The mailbox itself cannot be read (not connected, grant revoked or short of Mail.Read): reconnecting fixes it, waiting does not. */
+  /** The whole account cannot be read (rows 2 and 3 of the failure table: busy or disconnected), not one message of it. */
   readonly accountLevel: boolean;
-  /** ENG-3401: the mailbox was read; what failed is our own record of a reply that stops outreach (the outreach stop store). */
+  /** ENG-3401: a reply that stops outreach could not be recorded (our outreach stop store, not the mailbox). Set even when a more pressing failure decides the class. */
   readonly stopStore: boolean;
-  constructor(reason: string, accountLevel = false, stopStore = false) {
+  /** B1-M: the failure class that decides the hold (see mailFailureClass). */
+  readonly cls: MailFailureCls;
+  readonly detail?: MailFailureDetail;
+  /** B1-M: the account the hold is about (absent for our reply record, and for a send that has no mailbox account). */
+  readonly account?: HeldAccount;
+  readonly provider?: 'gmail' | 'outlook';
+  /** B2: the one sent email a message hold is about (see DeferredFailure.send). */
+  readonly send?: HeldSend;
+  constructor(reason: string, accountLevel = false, stopStore = false, failure?: DeferredFailure) {
     super(stopStore ? `Could not record a reply that stops automated outreach (our outreach store, not the mailbox): ${reason}` : `Could not verify replies and bounces in the sending mailbox: ${reason}`);
     this.name = 'NativeMailCheckDeferredError';
-    this.accountLevel = accountLevel;
+    this.cls = failure?.cls ?? (stopStore ? 'reply_record_unavailable' : 'unknown');
+    if (failure?.detail) this.detail = failure.detail;
+    if (failure?.account) this.account = failure.account;
+    if (failure?.provider) this.provider = failure.provider;
+    if (failure?.send) this.send = failure.send;
+    this.accountLevel = failure ? isAccountWide(this.cls) : accountLevel;
     this.stopStore = stopStore;
   }
 }
 let stopWriteFailures = 0;
 /** ENG-3401: how many mailbox checks were deferred because a stop could not be recorded, since the process started (logged each time). */
 export const nativeStopWriteFailures = (): number => stopWriteFailures;
-const ACCOUNT_LEVEL_PROBLEM = /not connected|revoked|invalid_grant|unauthori[sz]ed|forbidden|insufficient|permission|reconnect|no mailbox account|cannot read sent threads|\b(?:401|403)\b|Mail\.Read|mail service not enabled|invalid (?:authentication )?credentials|mailbox is either inactive|soft-deleted|hosted on-premise/i;
 
-/** Mailboxes whose provider failed or timed out in the last couple of minutes (see checkNativeMailbox). */
-const accountDownUntil = new Map<string, number>();
+/**
+ * Mailboxes whose provider failed or timed out in the last couple of minutes (see checkNativeMailbox), with the class of that failure (busy or disconnected
+ * only: B1-M row 2 and 3), so an enrollment skipped inside the window is held for the same reason as the one that failed.
+ */
+const accountDownUntil = new Map<string, { until: number; cls: MailFailureCls; detail?: MailFailureDetail }>();
 /** Per owner, provider and mailbox: another AgentWeb user connecting the same address must not be held up by this one's failures. */
 const downKey = (enrollment: SequenceEnrollment, send: SequenceEmailSend): string => `${enrollment.userId}|${send.provider}|${send.accountId}`;
 const ACCOUNT_DOWN_MS = 2 * 60 * 1000;
 export const __resetNativeMailOutagesForTests = (): void => accountDownUntil.clear();
 
-/** The provider itself is failing or slow (a Gmail/Graph outage, rate limiting, a timeout): it ends by itself, so an enrollment waits for it and is never given up on. */
-const PROVIDER_OUTAGE = /\b(?:429|5\d\d)\b|backendError|rateLimitExceeded|userRateLimitExceeded|rate limit|quota exceeded|throttl|service is currently unavailable|service unavailable|temporarily unavailable|internal error encountered|backend error|try again|timed out|timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|socket hang up/i;
-
-/**
- * What a failed mailbox read says, and whether it is the mailbox or the provider that cannot be reached (so waiting ends it) rather than one read that fails for its own reason.
- * Read from the error object, not only its text: a Google/Graph error often carries the useful part in `response.status` or `errors[].reason` (and an empty body gives an EMPTY message,
- * which must still count as a failed read, never as "nothing wrong").
- */
-function describeFailure(error: unknown): { message: string; unreachable: boolean } {
+/** What a failed read says, for the log and the error: never empty (an empty body is still a failed read, never "nothing wrong"). */
+const failureText = (error: unknown): string => {
   const e = error as any;
-  const message = (typeof e?.message === 'string' && e.message.trim()) || 'unknown error';
-  const status = Number(e?.response?.status ?? e?.status ?? (typeof e?.code === 'number' ? e.code : NaN));
-  const reasons = [...(Array.isArray(e?.errors) ? e.errors : []), ...(Array.isArray(e?.response?.data?.error?.errors) ? e.response.data.error.errors : [])].map((x: any) => String(x?.reason ?? ''));
-  const outage = status === 429 || status >= 500
-    || /QuotaError/.test(String(e?.name ?? '') + String(e?.constructor?.name ?? ''))
-    || reasons.some((r) => /rateLimitExceeded|userRateLimitExceeded|backendError/i.test(r))
-    || PROVIDER_OUTAGE.test(message);
-  return { message, unreachable: ACCOUNT_LEVEL_PROBLEM.test(message) || outage };
+  return (typeof e?.message === 'string' && e.message.trim()) || 'unknown error';
+};
+
+/** The account a send went out from, as the hold records it (the label is what the customer reads). */
+function accountOfSend(send: SequenceEmailSend): HeldAccount | undefined {
+  if (!send.accountId || send.provider === 'resend') return undefined;
+  return { provider: send.provider, accountId: send.accountId, label: mailboxLabel(send.provider) };
 }
 
 /** `text` names the address, not a longer one that merely contains it (`ann@acme.com` is not in `joann@acme.com`). */
@@ -316,6 +371,52 @@ export interface ThreadVerdict {
   bounceProven?: true;
   /** Why, for the log: one short entry per message that counted as a reply or a bounce (message ids only, never addresses or text). */
   why: string[];
+  /** B2: the ids of this lead's delivery notices that could not be classified (present only when there are some). */
+  unknownBounceIds?: string[];
+  /** B2: with ExcusedReading.sentMissing only, the ids of the messages that counted as the lead's reply (present only when there are some). */
+  replyIds?: string[];
+}
+
+/** B2: how a conversation is read past what the owner chose to continue past (an owner's Continue on a held lead). */
+export interface ExcusedReading {
+  /** Messages not read at all (delivery notices the owner continued past). */
+  skip?: ReadonlySet<string>;
+  /**
+   * The sent message's own conversation cannot be found and the owner continued past it: there is no sent message. Only mail found by searching for the lead
+   * counts, from the enrollment's start; a reply that answers some other message counts too (we cannot tell whether it answers ours, and stopping is the safe reading).
+   */
+  sentMissing?: boolean;
+}
+
+/**
+ * HubSpot activity sync: the lead's replies this check proved are reported, after the fact (the newest three). Synchronous and fire-and-forget: it returns
+ * at once and never throws, so the check's verdict never waits on it. Each reply is one event (its message id): read again next pass, it is not logged twice.
+ */
+function reportRepliesToHubSpot(enrollment: SequenceEnrollment, send: SequenceEmailSend, messages: ThreadMessage[], replyIds: string[]): void {
+  try {
+    const lead = plainMailbox(send.to);
+    if (!lead || replyIds.length === 0) return;
+    // Only a proven reply is reported, with the proofs the stop logic needs (searchedReplies): written by the lead's own address and verified by the
+    // provider (isSenderAuthenticated), personal mail (no bulk, bounce, auto-reply or receipt), after the enrollment began, not an absence notice.
+    // A forged From, a colleague's answer citing our email, or Outlook mail (which carries no such proof) is not reported.
+    const replies = searchedReplies(messages, lead, Date.parse(enrollment.enrolledAt), replyIds)
+      .sort((a, b) => (Date.parse(b.receivedAt ?? '') || 0) - (Date.parse(a.receivedAt ?? '') || 0)).slice(0, 3);
+    if (!replies.length) return;
+    const mailbox = send.accountId && send.accountId.includes('@') ? send.accountId : undefined;
+    // Loaded lazily: keeps the HubSpot client out of this module's import graph.
+    void import('./hubspotActivitySync').then(({ notifyHubSpotActivity }) => {
+      for (const m of replies) {
+        const askedToStop = readOptOut(m.bodyText, m.from) === 'opt_out' || readOutreachReply(m.bodyText, m.from) === 'stop';
+        notifyHubSpotActivity({
+          kind: 'replied', userId: enrollment.userId, addresses: [lead], dedupeKey: `reply:${send.provider}:${m.id}`,
+          ...(m.receivedAt ? { at: m.receivedAt } : {}), subject: m.subject, text: m.bodyText, ...(mailbox ? { mailbox } : {}),
+          ...(askedToStop ? { askedToStop: true } : {}),
+        });
+      }
+    }).catch(() => undefined);
+  } catch {
+    // never reaches the check
+  }
 }
 
 /** Pure: what the conversation of one sent message says about the person it was sent to. */
@@ -328,24 +429,29 @@ export function evaluateSentThread(
   repliesToOtherMessagesCount = false,
   /** With repliesToOtherMessagesCount: the lead's replies since the enrollment began count, not only those after the first send we recorded. */
   enrolledAtMs = NaN,
+  /** B2: what the owner continued past (see ExcusedReading). */
+  excused: ExcusedReading = {},
 ): ThreadVerdict {
   const to = addressOf(sentTo);
-  const sent = messages.find((m) => m.isCorrelatedSend);
-  if (!sent) throw new Error('the sent message was not found in the conversation');
-  const sentMessageId = headerOf(sent, 'message-id').trim();
-  const sentAt = sent.receivedAt ? Date.parse(sent.receivedAt) : NaN;
+  const sent = excused.sentMissing ? undefined : messages.find((m) => m.isCorrelatedSend);
+  if (!sent && !excused.sentMissing) throw new Error('the sent message was not found in the conversation');
+  if (excused.sentMissing) { searchOnly = new Set(messages.map((m) => m.id)); repliesToOtherMessagesCount = true; }
+  const sentMessageId = sent ? headerOf(sent, 'message-id').trim() : '';
+  const sentAt = sent?.receivedAt ? Date.parse(sent.receivedAt) : excused.sentMissing ? enrolledAtMs : NaN;
   // `Re:`/`Fwd:` prefixes and a gateway's `[EXTERNAL]` tag (in any order) are not part of the subject.
   const baseSubject = (subject: string) => subject.replace(/^\s*(?:(?:re|fw|fwd|aw|sv|antw)\s*:\s*|\[(?:ext(?:ernal)?\b|caution\b|warning\b)[^\]]{0,30}\]\s*)+/i, '').trim().toLowerCase();
-  const sentSubject = baseSubject(sent.subject);
-  const sentSubjectHasOooWords = !!sentSubject && OUT_OF_OFFICE_PATTERNS.some((p) => p.test(sentSubject));
+  const sentSubject = sent ? baseSubject(sent.subject) : '';
   const own = ownAddress ? addressOf(ownAddress) : '';
   const bounces: NativeBounceKind[] = [];
   let proven = false; // some hard bounce rests on a status code (see classifyNativeBounceWithBasis)
   const why: string[] = [];
   let replied = false;
+  const unknownBounceIds: string[] = [];
+  const replyIds: string[] = [];
 
   for (const m of messages) {
     if (m.isCorrelatedSend || m.fromMailbox) continue;
+    if (excused.skip?.has(m.id)) continue; // B2: a delivery notice the owner continued past
     // Written from the sending mailbox itself (a copy of our own mail, a forward, another alias of the owner): never the lead's reply.
     if (own && addressOf(m.from) === own) continue;
     // A message that cites our Message-ID answers our email, whatever its timestamp says (clocks differ); any other message must come after the send.
@@ -360,35 +466,18 @@ export function evaluateSentThread(
     // ...and it must be addressed to the sending mailbox (a promotion that BCC'd it is not a message to us).
     if (searchOnly.has(m.id) && !citesOurs && own) {
       const recipients = `${headerOf(m, 'to')} ${headerOf(m, 'cc')}`;
-      const sentFrom = addressOf(sent.from); // a send-as address the account writes from
+      const sentFrom = sent ? addressOf(sent.from) : ''; // a send-as address the account writes from
       if (!addressedToMailbox(recipients, own) && !(sentFrom.includes('@') && addressedToMailbox(recipients, sentFrom))) continue;
     }
 
     // A reply keeps our subject ("Re: Never miss a call when you're out of the office"), so our own words must not make a human reply look like an
-    // out-of-office notice. Only the words the sender added to the subject are read ("Automatic reply: ..." still is one).
-    // Our own subject is not out-of-office evidence just because its WORDS are ("Never miss a call when you're out of the office"): when our subject contains out-of-office wording, what the sender
-    // put around it (`Automatic reply: `, ` [SEC=OFFICIAL]`, an unknown gateway prefix `EXTERNAL:`) is judged without our words. A subject that does not contain such wording is classified whole.
-    const subjectLower = m.subject.toLowerCase();
-    const at = sentSubject ? subjectLower.lastIndexOf(sentSubject) : -1;
-    // An echo of ours: the whole subject is ours (after reply/forward/gateway prefixes), or ours follows something the sender put in front of it. Ours at the very START with more after it
-    // (`Out of office` + ` until Jan 5`) is the sender's own sentence, classified whole.
-    // After ours there may be only tags the gateway adds (`[SEC=OFFICIAL]`, `(Automatic reply)`): `Re: Out of office` + ` until Jan 5` is the sender's own sentence, classified whole.
-    const tagsOnlyAfterOurs = at >= 0 && /^\s*(?:(?:\[[^\]]*\]|\([^)]*\))\s*)*$/.test(subjectLower.slice(at + sentSubject.length, at + sentSubject.length + 500));
-    const echoesOurSubject = !!sentSubject && (baseSubject(m.subject) === sentSubject || (at > 0 && tagsOnlyAfterOurs));
-    const classifierSubject = echoesOurSubject && sentSubjectHasOooWords
-      ? (at >= 0 ? `${m.subject.slice(0, at)} ${m.subject.slice(at + sentSubject.length)}` : '')
-      : m.subject;
-    // X-Auto-Response-Suppress asks the RECIPIENT's system not to auto-answer (Outlook and helpdesks put it on ordinary mail) and Precedence: list is what a Google Group adds to
-    // a person's reply: neither makes a message from the lead, or one that answers ours, automatic. Auto-Submitted, X-Autoreply and the out-of-office wording still do.
+    // automatic one: the classifier takes every copy of ours out, then counts only a mail program's exact prefix ("Automatic reply: ..."). A person's
+    // subject ("Out of office until Monday - interested though", "Re: Quick q (on leave till Mon)") is a reply (AR, ENG-3401).
+    // The shared classifier (dripInboundReplyClassifier.ts) decides, on machine evidence only. It ignores what is set on mail people send:
+    // X-Auto-Response-Suppress (Outlook, helpdesks, CRMs) and Precedence: list or bulk (a Google Group or a Mailman list adds them to a person's reply).
     const fromLeadOrAnswer = addressOf(m.from) === to || answersOurs;
-    // Only a Precedence of `list` and an X-Auto-Response-Suppress that is not `All` are set on ordinary human mail; Precedence: bulk / junk / auto_reply and `All` are an auto-responder's.
-    const headerText = (v: unknown) => [v ?? ''].flat().join(' ').trim();
-    const headers = fromLeadOrAnswer
-      ? Object.fromEntries(Object.entries(m.headers).filter(([k, v]) => !((k === 'precedence' && /^list$/i.test(headerText(v))) || (k === 'x-auto-response-suppress' && !/\ball\b/i.test(headerText(v))))))
-      : m.headers;
-    const forClassifier = { ...m, headers, subject: classifierSubject };
-    const { kind, reasons: classifierReasons } = classifyInboundReply(forClassifier);
-    if (kind === 'bounce') {
+    const { cls } = classifyReply({ ...m, ourSubject: sentSubject });
+    if (cls === 'bounce') {
       // A delivery RECEIPT (`Action: delivered`) is a delivery-status message too, and says the opposite of a failure.
       const report = cap(m.deliveryStatusText);
       if (/^action:\s*(?:delivered|relayed|expanded)\b/im.test(report) && !/^action:\s*(?:failed|delayed)\b/im.test(report)) continue;
@@ -397,26 +486,27 @@ export function evaluateSentThread(
       // A report that names no recipient (Outlook's carry no machine-readable one) is this lead's only if it mentions the address;
       // the owner may have forwarded the thread to someone else, and THAT copy bounced.
       const ours = failed.length > 0 ? failed.includes(to) : mentions(`${m.bodyText.split(ORIGINAL_MESSAGE)[0]}\n${cap(m.deliveryStatusText)}`, to);
-      if (ours) { const c = classifyNativeBounceWithBasis(m, to, sentSubject); bounces.push(c.kind); if (c.kind === 'hard' && c.byCode && isAuthenticGmailNotice(m, [own, sent.from].filter(Boolean))) proven = true; why.push(`bounce:${m.id}`); }
+      if (ours) { const c = classifyNativeBounceWithBasis(m, to, sentSubject); bounces.push(c.kind); if (c.kind === 'unknown') unknownBounceIds.push(m.id); if (c.kind === 'hard' && c.byCode && isAuthenticGmailNotice(m, [own, sent?.from ?? ''].filter(Boolean))) proven = true; why.push(`bounce:${m.id}`); }
       continue;
     }
-    if (kind === 'auto_reply') continue;
-    // Out-of-office wording in the BODY alone is not enough to ignore a message from the lead or one that answers ours ("Interested, but I'm out of the office until Jan 5,
-    // call me then"; "Remove me. Is this an auto-reply bot?"): only an auto header or an out-of-office SUBJECT says a machine wrote it. Stopping for a rare responder that
-    // has neither is safe; sending the next step to someone who answered is the bug this exists to prevent.
-    if (kind === 'out_of_office' && (!fromLeadOrAnswer || classifierReasons.includes('ooo_subject'))) continue; // otherwise it falls through and counts as a reply below
+    // An automatic reply (by a header or an out-of-office SUBJECT) or a receipt ("Read:" with no words of their own, a read report) is not the lead answering.
+    // Out-of-office wording in the BODY alone does not drop a message from the lead or one that answers ours ("Interested, but I'm out of the office until
+    // Jan 5, call me then"; "Remove me. Is this an auto-reply bot?"): the classifier calls it `human`. Stopping for a rare responder that has no header and no
+    // such subject is safe; sending the next step to someone who answered is the bug this exists to prevent. A calendar accept or decline counts (D7).
+    if (cls === 'auto_reply' || cls === 'receipt') continue;
 
     // 'unknown' (an image-only or bottom-posted reply has no readable new text) still counts: it is
     // not an auto-reply, and stopping is the safe reading. Someone else in the thread counts only
     // when their message answers ours, which covers a lead replying from a second address.
-    if (addressOf(m.from) === to || answersOurs) {
+    if (fromLeadOrAnswer) {
       replied = true;
-      why.push(`reply:${m.id}:${kind}:${addressOf(m.from) === to ? 'from-lead' : 'cites-our-message'}`);
+      replyIds.push(m.id);
+      why.push(`reply:${m.id}:${cls}:${addressOf(m.from) === to ? 'from-lead' : 'cites-our-message'}`);
     }
   }
 
   const bounce = (['hard', 'unknown', 'policy', 'soft'] as const).find((k) => bounces.includes(k)) ?? null;
-  return { replied, bounce, ...(proven && bounce === 'hard' ? { bounceProven: true as const } : {}), why };
+  return { replied, bounce, ...(proven && bounce === 'hard' ? { bounceProven: true as const } : {}), why, ...(unknownBounceIds.length ? { unknownBounceIds } : {}), ...(replyIds.length ? { replyIds } : {}) };
 }
 
 // ── Mailbox reads ──────────────────────────────────────────────────────────
@@ -472,25 +562,64 @@ function provenReplies(messages: ThreadMessage[], person: string, enrolledAtMs: 
  * The person answered the very email this enrollment sent (its recorded id): they are kept out of automated outreach, whatever they wrote and whatever this sequence does on a reply
  * (setting `reply_stops_outreach_mode` = mark). Throws when that could not be recorded, so that nothing more is sent until it is.
  */
-async function stopAfterReply(enrollment: SequenceEnrollment, send: SequenceEmailSend, messages: ThreadMessage[]): Promise<'engagement' | 'unsubscribed' | null> {
+async function stopAfterReply(enrollment: SequenceEnrollment, send: SequenceEmailSend, messages: ThreadMessage[]): Promise<RuleOutcome | null> {
   const person = plainMailbox(send.to);
   const sent = messages.find((m) => m.id === send.messageId);
   if (!person || !sent) return null;
-  const replies = provenReplies(messages, person, Date.parse(enrollment.enrolledAt), (m) => m.id === send.messageId, true).filter((m) => !isAbsenceNotice(m.subject, sent.subject, m.bodyText));
-  const mode = replies.length > 0 ? await getReplyStopMode() : 'off';
+  const replies = provenReplies(messages, person, Date.parse(enrollment.enrolledAt), (m) => m.id === send.messageId, true).filter((m) => !isAbsenceNotice(m.subject, sent.subject));
+  return stopForReplies(enrollment, person, replies, replyVia(enrollment, send));
+}
+
+/**
+ * B2: the sent message's own conversation cannot be found and the owner continued past it (ExcusedReading.sentMissing). A reply from the lead found by
+ * searching their address is then read as the reply to that email: the proofs of provenReplies, except citing our email (there is none left to cite): the
+ * person wrote it, their provider verified their address, it is personal mail, it came after the enrollment began, and evaluateSentThread counted it (it is
+ * addressed to our mailbox and is not bulk mail). An out-of-office notice is not one.
+ */
+function searchedReplies(messages: ThreadMessage[], person: string, enrolledAtMs: number, counted: readonly string[]): ThreadMessage[] {
+  const ids = new Set(counted);
+  return messages.filter((m) => ids.has(m.id)
+    && senderOf(m) === person
+    && !(Date.parse(m.receivedAt ?? '') < enrolledAtMs)
+    && isPersonalMail(m)
+    && isSenderAuthenticated(m.authenticationResults, person)
+    && !isAbsenceNotice(m.subject, ''));
+}
+
+/** What the person's proven replies do (see stopAfterReply): kept out of automated outreach under `reply_stops_outreach_mode` = mark; a request to stop is an opt-out under `reply_opt_out_mode` = mark. */
+async function stopForReplies(enrollment: SequenceEnrollment, person: string, replies: ThreadMessage[], via: ReplyVia): Promise<RuleOutcome | null> {
+  const mode = replies.length > 0 ? await stopModeOf(enrollment) : 'off'; // CAN: in the scopes the stop is written for (the sequence owner's)
   if (mode === 'detect') console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: ${replies.length} reply(ies) would stop automated outreach to this person (detect only, nobody marked)`);
   if (mode !== 'mark') return null;
   const answers = replies.map((m) => readOutreachReply(m.bodyText, m.from));
   const stop = replies[answers.indexOf('stop')];
-  if (stop && (await getReplyOptOutMode()) === 'mark') return optOutOrStop(enrollment, person, stop);
-  let inForce = false;
+  if (stop && (await getReplyOptOutMode()) === 'mark') return optOutOrStop(enrollment, person, stop, via);
+  let inForce: RuleOutcome['stop'] | undefined;
   for (const [i, m] of replies.entries()) {
-    const marked = await markOutreachStop(enrollment.userId, person, { receivedAt: m.receivedAt, kind: answers[i] === 'other' ? 'replied' : 'not_interested', replyId: m.id }); // never throws: a failure of our database is `failed`, not an outage of the mailbox
+    const kind = kindOfAnswer(answers[i]);
+    const marked = await markOutreachStop(enrollment.userId, person, { receivedAt: m.receivedAt, kind, replyId: m.id, ...via }); // never throws: a failure of our database is `failed`, not an outage of the mailbox
     if (marked.failed) throw new StopNotRecordedError('a reply could not be recorded');
     if (marked.stopped) console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: a reply stops automated outreach to this person`);
-    if (!marked.lifted && !marked.skipped) inForce = true;
+    if (!marked.lifted && !marked.skipped) inForce = latestStop(inForce, { at: String(m.receivedAt ?? ''), kind, channel: via.channel });
   }
-  return inForce ? 'engagement' : null;
+  return inForce ? { exit: 'engagement', stop: inForce } : null;
+}
+
+/** Of the replies that keep the person out, what the exit's cause records: the latest reply's time and the strongest kind. */
+function latestStop(a: RuleOutcome['stop'] | undefined, b: NonNullable<RuleOutcome['stop']>): NonNullable<RuleOutcome['stop']> {
+  if (!a) return b;
+  const rank = { replied: 0, not_interested: 1, asked_to_stop: 2 } as const;
+  return { at: (Date.parse(b.at) || 0) > (Date.parse(a.at) || 0) ? b.at : a.at, kind: rank[b.kind] > rank[a.kind] ? b.kind : a.kind, channel: a.channel };
+}
+
+/**
+ * B1-S: the verdict the worker writes for an exit the reply rule decided. The cause `reply_rule` only when the sequence is not itself set to end on a reply (then
+ * the exit is the customer's own setting, as before) and a stop was written; an unsubscribe never carries one.
+ */
+function ruleVerdict(outcome: RuleOutcome, exitOnReply: boolean): NativeMailVerdict {
+  if (outcome.exit !== 'engagement' || !outcome.stop || exitOnReply) return { exit: outcome.exit };
+  const stopAt = Number.isFinite(Date.parse(outcome.stop.at)) ? new Date(Date.parse(outcome.stop.at)).toISOString() : undefined;
+  return { exit: 'engagement', cause: { cause: 'reply_rule', at: new Date().toISOString(), ...(stopAt ? { stopAt } : {}), stopKind: outcome.stop.kind, channel: outcome.stop.channel } };
 }
 
 /** Marks the person do-not-contact everywhere, trying up to three times. False when it did not succeed. */
@@ -512,17 +641,24 @@ async function markOptedOut(enrollment: SequenceEnrollment, address: string, mes
 }
 
 /**
- * A request to stop: do-not-contact. When that could not be written and replies stop outreach (`reply_stops_outreach_mode` = mark), the person is still kept out
- * of automated outreach as "not interested" (only a person brings them back); when that fails too this throws, so nothing more is sent and the reply is read again
- * on the next pass. With that setting at anything else the enrollment exits as before this setting: nothing else is written.
+ * A request to stop: do-not-contact. When replies stop outreach (`reply_stops_outreach_mode` = mark) the person is also kept out of automated outreach, as `asked_to_stop`
+ * (only a person brings them back): do-not-contact marks the list owner's rows only, while the stop row covers everyone in the organisation, as a plain reply's does.
+ * In that mode the stop row is written FIRST: when it cannot be written this throws while the lead is still active, so the reply is read again on the next pass
+ * (written the other way round, a do-not-contact that had succeeded made the next pass end the enrollment before it re-read the reply, and the stop row was never written).
+ * When do-not-contact then cannot be written, the stop row alone keeps them out and the enrollment leaves as engagement. With the stop setting at anything else the
+ * enrollment exits as before this setting: do-not-contact only, nothing else is written.
  */
-async function optOutOrStop(enrollment: SequenceEnrollment, address: string, message: ThreadMessage): Promise<'unsubscribed' | 'engagement'> {
-  if (await markOptedOut(enrollment, address, message)) return 'unsubscribed';
-  if ((await getReplyStopMode()) !== 'mark') return 'unsubscribed';
-  const kept = await markOutreachStop(enrollment.userId, address, { receivedAt: message.receivedAt, kind: 'not_interested', replyId: message.id });
+async function optOutOrStop(enrollment: SequenceEnrollment, address: string, message: ThreadMessage, via: ReplyVia): Promise<RuleOutcome> {
+  if ((await stopModeOf(enrollment)) !== 'mark') {
+    await markOptedOut(enrollment, address, message);
+    return { exit: 'unsubscribed' };
+  }
+  // B1-S: kept out as a request to stop (asked_to_stop), the strongest kind.
+  const kept = await markOutreachStop(enrollment.userId, address, { receivedAt: message.receivedAt, kind: 'asked_to_stop', replyId: message.id, ...via });
   if (kept.failed) throw new StopNotRecordedError('a request to stop could not be recorded');
+  if (await markOptedOut(enrollment, address, message)) return { exit: 'unsubscribed' };
   console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: do-not-contact could not be written; kept out of automated outreach instead`);
-  return 'engagement';
+  return { exit: 'engagement', ...(!kept.lifted && !kept.skipped ? { stop: { at: String(message.receivedAt ?? ''), kind: 'asked_to_stop' as const, channel: via.channel } } : {}) };
 }
 
 /**
@@ -536,85 +672,132 @@ export async function checkNativeMailbox(
   sequence: DripSequence,
   /** Where the lead is reached now. An email that went to an address since corrected says nothing about the corrected one. */
   currentRecipient?: string,
-): Promise<'engagement' | 'unsubscribed' | 'bounced' | 'bounced_unproven' | null> {
+): Promise<NativeMailVerdict | null> {
   const exitOnReply = !!sequence.exitConditions.onEmailEngagement?.includes('replied');
   let hardBounce = false;
   let provenHardBounce = false; // a status code names a missing recipient (see ThreadVerdict.bounceProven)
-  let problem: string | null = null;
+  // B1-M: the failure that decides the hold, of every read that failed (mailFailureClass: disconnected > busy > unknown > reply record > message), and its words.
+  let failure: (DeferredFailure & { message: string }) | null = null;
+  const noteFailure = (f: DeferredFailure, message: string) => { failure = morePressing(failure, { ...f, message }); };
   let stopNotRecorded: string | null = null; // ENG-3401: see StopNotRecordedError
-  const newlyDown = new Set<string>();
-  let accountProblem = false; // any failure that is the mailbox's own (not connected, revoked, no scope), whichever read failed last
+  const newlyDown = new Map<string, MailFailure>();
+
+  // B2: what the owner continued past (Continue on a held lead): a send whose conversation cannot be found, or single delivery notices that cannot be read.
+  const excusedThreads = new Set<string>();
+  const excusedNotices = new Map<string, Set<string>>();
+  for (const x of Array.isArray(enrollment.excusedSends) ? enrollment.excusedSends : []) {
+    if (!x || typeof x.sendKey !== 'string') continue;
+    if (typeof x.noticeId === 'string' && x.noticeId) excusedNotices.set(x.sendKey, (excusedNotices.get(x.sendKey) ?? new Set()).add(x.noticeId));
+    else if (x.noticeId === undefined) excusedThreads.add(x.sendKey);
+  }
 
   try {
-    const timedOut = new Set<string>(); // a hanging mailbox is not read again for this enrollment's other sends (each wait is 30 s)
+    const timedOut = new Map<string, MailFailure>(); // a hanging mailbox is not read again for this enrollment's other sends (each wait is 30 s)
     for (const [sendIndex, send] of mailboxSends(enrollment).entries()) {
+      const sendKey = sendKeyOf(send);
+      const threadExcused = excusedThreads.has(sendKey);
       // An email that went to an address since corrected still counts for a REPLY (the lead may have answered 'use my other address'); only its bounce says
       // nothing about the address the lead is reached at now.
       const superseded = !!currentRecipient && currentRecipient.includes('@') && addressOf(send.to) !== addressOf(currentRecipient);
+      const account = accountOfSend(send);
+      let searching = false; // B2 (M2): the failing call was the search for the lead's mail, not the read of this email's own conversation
       try {
+        // B1-M row 6: one send record without its mailbox is about that message, not the account: the other sends are still read, and no sibling is skipped.
         if (!send.accountId) throw new Error('the sent email has no mailbox account');
         // A mailbox whose provider just failed or timed out is not read again by every other enrollment in this pass: one slow account would hold up every customer's drip.
-        if (timedOut.has(downKey(enrollment, send)) || (accountDownUntil.get(downKey(enrollment, send)) ?? 0) > Date.now()) {
-          problem = 'the mailbox provider failed a moment ago; not read again yet';
-          accountProblem = true;
+        // The enrollment skipped is held for the same reason as the one whose read failed.
+        const down = timedOut.get(downKey(enrollment, send)) ?? ((accountDownUntil.get(downKey(enrollment, send))?.until ?? 0) > Date.now() ? accountDownUntil.get(downKey(enrollment, send)) : undefined);
+        if (down) {
+          noteFailure({ cls: down.cls, ...(down.detail ? { detail: down.detail } : {}), account }, 'the mailbox provider failed a moment ago; not read again yet');
           continue;
         }
         await bootstrapEmailProviders();
         const provider = getEmailProvider(send.provider);
         if (!provider.getSentThread) throw new Error(`${send.provider} cannot read sent threads`);
         // enrollment.userId is the sequence owner; the account lookup is scoped to them.
-        const thread = await withTimeout(provider.getSentThread(enrollment.userId, send.accountId, send));
+        // B2: a conversation the owner continued past (it cannot be found) is not read; mail from the lead found by searching still counts (below).
+        const thread = threadExcused ? [] : await withTimeout(provider.getSentThread(enrollment.userId, send.accountId, send));
         // A reply that changed the subject is a new conversation and not in that thread: also look for mail from the lead since the enrollment began.
         const known = new Set(thread.map((m) => m.id));
+        searching = true;
         const more = provider.findInboundFrom
           ? (await withTimeout(provider.findInboundFrom(enrollment.userId, send.accountId, { from: addressOf(send.to), after: new Date(Date.parse(enrollment.enrolledAt) || 0) })))
               .filter((m) => !known.has(m.id))
           : [];
         const messages = [...thread, ...more];
-        const verdict = evaluateSentThread(messages, send.to, send.accountId.includes('@') ? send.accountId : undefined, new Set(more.map((m) => m.id)), Date.parse(enrollment.enrolledAt) < NATIVE_SENDS_RECORDED_FROM_MS, Date.parse(enrollment.enrolledAt));
+        searching = false;
+        const verdict = evaluateSentThread(messages, send.to, send.accountId.includes('@') ? send.accountId : undefined, new Set(more.map((m) => m.id)), Date.parse(enrollment.enrolledAt) < NATIVE_SENDS_RECORDED_FROM_MS, Date.parse(enrollment.enrolledAt), {
+          ...(excusedNotices.has(sendKey) ? { skip: excusedNotices.get(sendKey) } : {}), ...(threadExcused ? { sentMissing: true } : {}),
+        });
         if (verdict.why.length) {
           console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: send #${sendIndex + 1} has ${messages.length} message(s); ${verdict.why.join(', ')}`);
         }
 
-        if (verdict.replied) {
+        if (verdict.replied) reportRepliesToHubSpot(enrollment, send, messages, verdict.replyIds ?? []);
+        if (verdict.replied && threadExcused) {
+          // B2 (M1): the owner continued past this email because its conversation cannot be found, and the lead's reply turned up by searching their address.
+          // It is handled as a proven reply to that email would be (the proofs, less citing our email: searchedReplies): a request to stop is an opt-out, and
+          // under reply_stops_outreach_mode = mark the person is kept out of automated outreach.
+          const person = plainMailbox(send.to);
+          const replies = person ? searchedReplies(messages, person, Date.parse(enrollment.enrolledAt), verdict.replyIds ?? []) : [];
+          const optOut = replies.find((m) => readOptOut(m.bodyText, m.from) === 'opt_out');
+          const mode = optOut ? await getReplyOptOutMode() : 'off';
+          if (optOut && person && mode === 'mark') return ruleVerdict(await optOutOrStop(enrollment, person, optOut, replyVia(enrollment, send)), exitOnReply);
+          if (optOut && mode === 'detect') console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: a reply asks to unsubscribe (detect only, nobody marked)`);
+          const stopped = person ? await stopForReplies(enrollment, person, replies, replyVia(enrollment, send)) : null;
+          if (stopped) return ruleVerdict(stopped, exitOnReply);
+          if (exitOnReply) return { exit: 'engagement' };
+        } else if (verdict.replied) {
           const optOut = provenOptOutReply(messages, send.to, Date.parse(enrollment.enrolledAt));
           const mode = optOut ? await getReplyOptOutMode() : 'off';
-          if (optOut && mode === 'mark') return await optOutOrStop(enrollment, optOut.address, optOut.message);
+          if (optOut && mode === 'mark') return ruleVerdict(await optOutOrStop(enrollment, optOut.address, optOut.message, replyVia(enrollment, send)), exitOnReply);
           if (optOut && mode === 'detect') console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: a reply asks to unsubscribe (detect only, nobody marked)`);
           const stopped = await stopAfterReply(enrollment, send, messages);
-          if (stopped) return stopped;
-          if (exitOnReply) return 'engagement';
+          if (stopped) return ruleVerdict(stopped, exitOnReply);
+          if (exitOnReply) return { exit: 'engagement' };
         }
         if (superseded) continue;
         if (verdict.bounce === 'hard') { hardBounce = true; if (verdict.bounceProven) provenHardBounce = true; }
-        else if (verdict.bounce === 'unknown') problem = 'a bounce could not be classified';
+        else if (verdict.bounce === 'unknown') {
+          noteFailure({ cls: 'message', detail: 'bounce_unclassified', account, send: { sendKey, noticeIds: (verdict.unknownBounceIds ?? []).slice(0, MAX_HELD_NOTICES) } }, 'a bounce could not be classified');
+        }
         else if (verdict.bounce) {
           console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: ${verdict.bounce} bounce, address not treated as dead`);
         }
       } catch (error) {
         // ENG-3401: a stop that could not be written ends this check at once: no later thread may exit the enrollment (as engagement or a bounce) without it.
         if (error instanceof StopNotRecordedError) { stopNotRecorded = error.message; break; }
-        const failure = describeFailure(error);
-        problem = failure.message; // a later thread may still hold a definite answer
-        if (failure.unreachable) { accountProblem = true; if (send.accountId) { newlyDown.add(downKey(enrollment, send)); if (/timed out/i.test(failure.message)) timedOut.add(downKey(enrollment, send)); } } // marked after the loop: this enrollment still reads its other threads
-        console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: could not read the thread of send #${sendIndex + 1}: ${problem}`);
+        const message = failureText(error);
+        const read = classifyMailFailure(error, send.provider === 'outlook' ? 'outlook' : 'gmail');
+        // B2 (M2): a message-level failure of the search (a message that vanished between Gmail's list and get) says nothing about this email's conversation,
+        // which was read fine: it is a read failure we do not recognise (unknown), never "conversation missing", and it names no email to continue past.
+        const cls: MailFailure = searching && read.cls === 'message' ? { cls: 'unknown' } : read;
+        // A send with no mailbox account keeps its provider for the key (message|<provider>|-).
+        noteFailure({
+          ...cls, ...(account ? { account } : { provider: send.provider === 'outlook' ? 'outlook' as const : 'gmail' as const }),
+          ...(!searching && cls.cls === 'message' && cls.detail === 'thread_missing' ? { send: { sendKey } } : {}), // B2: the email the owner may continue past
+        }, message); // a later thread may still hold a definite answer
+        // Marked after the loop: this enrollment still reads its other threads. Only a failure of the whole account (busy, disconnected) is remembered for siblings.
+        if (isAccountWide(cls.cls) && send.accountId) { newlyDown.set(downKey(enrollment, send), cls); if (/timed out/i.test(message)) timedOut.set(downKey(enrollment, send), cls); }
+        console.warn(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: could not read the thread of send #${sendIndex + 1} (${cls.cls}${cls.detail ? `/${cls.detail}` : ''}): ${message}`);
       }
     }
   } catch (error) {
-    const failure = describeFailure(error);
-    problem = failure.message;
-    if (failure.unreachable) accountProblem = true;
+    noteFailure(classifyMailFailure(error, 'gmail'), failureText(error));
   }
 
-  for (const key of newlyDown) accountDownUntil.set(key, Date.now() + ACCOUNT_DOWN_MS);
+  for (const [key, cls] of newlyDown) accountDownUntil.set(key, { until: Date.now() + ACCOUNT_DOWN_MS, cls: cls.cls, ...(cls.detail ? { detail: cls.detail } : {}) });
+  const decided = failure as (DeferredFailure & { message: string }) | null;
   if (stopNotRecorded) {
     stopWriteFailures++;
     console.error(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: a reply that stops automated outreach could not be recorded in the outreach store (the mailbox was read fine); nothing is sent, read again next pass (${stopWriteFailures} since start)`);
-    throw new NativeMailCheckDeferredError(stopNotRecorded, false, true);
+    // The hold shows the more pressing of this and any failed read before it (a disconnected mailbox outranks our own record); stopStore stays set either way.
+    const top = morePressing<DeferredFailure & { message: string }>(decided, { cls: 'reply_record_unavailable', message: stopNotRecorded });
+    throw new NativeMailCheckDeferredError(stopNotRecorded, false, true, top);
   }
 
   // `bounced_unproven`: the notice reads like a dead address only from its words. The enrollment still stops (nothing more is sent to it), but the lead is not written off.
-  if (hardBounce) return provenHardBounce ? 'bounced' : 'bounced_unproven';
-  if (problem) throw new NativeMailCheckDeferredError(problem, accountProblem);
+  if (hardBounce) return { exit: provenHardBounce ? 'bounced' : 'bounced_unproven' };
+  if (decided) throw new NativeMailCheckDeferredError(decided.message, isAccountWide(decided.cls), false, decided);
   return null;
 }

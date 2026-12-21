@@ -1,0 +1,8 @@
+## ENG-2747: Databricks approval page shows the change in plain words (2026-12-21)
+
+- **Why:** the first prod approval (2026-12-21) showed the agent-facing preview text on the approval page, centred in one block: `PAUSE_AND_VERIFY: offer to pause delivery first…`, `daily_budget: 3000 -> 3100 minor currency units (1.0333x)`. Manan: "terrible UI".
+- **What:** every preview now carries a `review` (`mcp/zomaChangeReview.ts`): a title, labelled rows and plain notes. `meta_ads_write` builds it from the change itself (item name, ad account name, money in the account currency with the difference, what happens to the status). Other providers get it from their own preview lines (`reviewFromPreviewLines`), which are already written for people; sentences addressed to the agent (`WORD_WORD:` instructions) and the `PREVIEW —` header are dropped.
+- **Where it goes:** the gateway seals the review into `approval_url` (in place of the preview text, which stays as the fallback when there is no review) and strips `review` from every result in `handleMetaToolkitCall`, so no agent output changed.
+- **Page:** left-aligned card (`.change` in `services/zomaBrandKit.ts`) with the title and a label/value grid; notes as warnings; title now "Approve a change to your ads" (matches the portal consent page).
+- **Link size:** review parts are capped (10 rows, 3 notes, 160-character values); a full-size review seals to under 6,000 characters, the new `openApprovalRequest` limit.
+- **Refactor:** `META_CURRENCY_OFFSETS` moved from `services/metaService.ts` to `utils/metaCurrency.ts` (with `formatMetaMinor`), so the review formats money without importing metaService.

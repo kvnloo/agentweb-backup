@@ -29,6 +29,9 @@ const createAccount = jest.fn(async (_userId: string, platform: string, input: a
 }));
 jest.mock('../services/connectedAccountsDb', () => ({ createAccount }));
 
+// ENG-3401 (B2): the wake-on-reconnect hook is called after the token is saved (/connect only); its own work is tested in mailboxReconnectWake.test.ts.
+jest.mock('../services/mailboxReconnectWake', () => ({ wakeHeldForDetached: jest.fn() }));
+
 jest.mock('../middleware/auth', () => ({
   authenticateToken: (req: any, _res: any, next: any) => {
     req.user = { userId: 'user-123', email: 'user@example.com' };
@@ -281,6 +284,7 @@ describe('POST /connect', () => {
   it('rejects an unknown tokenSessionId', async () => {
     const res = await request(app).post('/api/oauth/outlook/connect').send({ tokenSessionId: 'nope' });
     expect(res.status).toBe(401);
+    expect(jest.requireMock('../services/mailboxReconnectWake').wakeHeldForDetached).not.toHaveBeenCalled(); // B2: nothing saved, nothing woken
   });
 
   // ENG-965: a genuine store failure while consuming the one-time-use session must
@@ -322,6 +326,8 @@ describe('POST /connect', () => {
 
     expect(res.status).toBe(200);
     expect(createAccount).toHaveBeenCalledTimes(1);
+    // B2: after the save, the leads held for this mailbox are woken (by its account id, the address).
+    expect(jest.requireMock('../services/mailboxReconnectWake').wakeHeldForDetached).toHaveBeenCalledWith('user-123', 'outlook', 'habeb@baldwin.com');
 
     const [userId, platform, input] = createAccount.mock.calls[0];
     expect(userId).toBe('user-123');

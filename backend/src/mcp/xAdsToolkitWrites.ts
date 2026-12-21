@@ -61,6 +61,7 @@ import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassif
 import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
 } from './zomaWriteGuard';
+import { spendCannotRise } from './zomaSpendDirection';
 
 export interface XAdsWriteDeps {
   assertReady: (userId: string) => Promise<void>;
@@ -666,7 +667,14 @@ export async function executeXAdsWrite(
     } catch {
       /* telemetry must never break a preview */
     }
-    return previewResponse({ secret, userId, now, fingerprint, preview: lines.join('\n') });
+    // A proven cut needs no browser approval on Databricks (zomaSpendDirection); a classification failure means it can raise spend.
+    let cannotRise = false;
+    try {
+      cannotRise = spendCannotRise(xWriteToCampaignChanges(userId, session.accountId, v, (state as any).prior), Object.keys(args));
+    } catch {
+      cannotRise = false;
+    }
+    return previewResponse({ secret, userId, now, fingerprint, preview: lines.join('\n'), spendCannotRise: cannotRise });
   }
   if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
     throw new MetaToolkitRefusal('preview_token is missing, expired, or does not match these arguments (or the object changed since the preview). Get a fresh PREVIEW. Nothing was sent.');

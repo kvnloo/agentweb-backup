@@ -115,6 +115,24 @@ export interface SendEmailParams {
    * nothing is added to the message. `true`: the `to` addresses are the leads (never Cc or Bcc); otherwise the leads named. Gmail only; Outlook records nothing yet.
    */
   outreach?: true | { leads: string[] };
+  /**
+   * Send this as a real reply to one message this mailbox sent (a sequence follow-up), as getReplyThread found it. Gmail: the thread id and the
+   * In-Reply-To/References headers (no second read). Only Gmail reads it today: Outlook and custom-domain (Resend) senders never get one (see
+   * sequenceFollowUpThread). Takes the place of replyToMessageId when both are given.
+   */
+  replyThread?: ReplyThread;
+}
+
+/** What a reply to one sent message needs, in the provider's own terms (IEmailService.getReplyThread). */
+export interface ReplyThread {
+  /** The subject the answered message went out with. */
+  subject: string;
+  /** RFC 5322 Message-ID of the answered message, angle brackets included (Gmail). */
+  inReplyTo?: string;
+  /** The References header of the reply: the answered message's own References, then its Message-ID (Gmail). */
+  references?: string;
+  /** Gmail thread id. */
+  threadId?: string;
 }
 
 export interface SentEmailResult {
@@ -174,6 +192,8 @@ export interface IEmailService {
   listInboundHeaders?(userId: string, accountId: string, query: { after: Date; max?: number; /** Message ids already handled: they are not read. */ skip?: (messageId: string) => boolean; /** ENG-3401: set true when the listing stopped before the end of the window (a cap). */ cut?: { value: boolean } }): Promise<ThreadMessage[]>;
   /** One message in full, by the provider's own id. Optional. */
   getInboundMessage?(userId: string, accountId: string, messageId: string): Promise<ThreadMessage>;
+  /** What a reply to this sent message needs (see ReplyThread); null when the message is no longer in the mailbox. Throws when it cannot be read. Optional. */
+  getReplyThread?(userId: string, accountId: string, ref: SentMessageRef, signal?: AbortSignal): Promise<ReplyThread | null>;
 }
 
 // ── Supported email platforms ──────────────────────────────────────────────

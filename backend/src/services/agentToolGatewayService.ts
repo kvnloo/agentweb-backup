@@ -1550,6 +1550,8 @@ function classifyToolEffect(toolName: string, args: unknown): AgentToolEffect {
       return 'internal_write';
     // Only the known reads are reads; an action this list does not know is treated as a write (fail closed), not as safe to repeat.
     if (HUBSPOT_READ_ACTIONS.has(action)) return 'read';
+    // AgentWeb's own activity sync status: read from AW-Settings, no HubSpot call. Only for that entity (GET_STATUS elsewhere stays fail-closed).
+    if (action === 'GET_STATUS' && stringField(args, 'entity_type').toUpperCase() === 'ACTIVITY_SYNC') return 'read';
     return 'internal_write';
   }
 

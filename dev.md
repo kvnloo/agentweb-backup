@@ -1,3 +1,136 @@
+## ENG-3401: Account-level outreach pause (2026-12-20)
+
+**Threat model**
+1. Who can reach it: the account's people, Emma (in-app and unattended), MCP and API-key agents, staff delegate sessions, share-link visitors, and admins through the generic settings routes.
+2. What must never happen: an email, LinkedIn invitation, message or InMail to a lead while the account is paused; anyone but a signed-in owner (or org owner or admin) resuming; a change with no record of who, when and why.
+3. What they control: the reason text, the request body and headers, which tool or mailbox they use, how they split a send. None of it decides: the caller kind comes from the signed token, the role from a consistent read.
+4. What can fail: the pause row, the user or the org cannot be read, or the row is corrupt. A thrown read is retried once after 250 ms; a second failure, a missing user and a corrupt row (read as paused) refuse the send.
+5. What it cannot see: a person's own login token used by a program, and campaigns already running inside Smartlead or Lemlist.
+
+**Pause.** `services/outreachPause.ts`, one AW-Settings row per account (`outreach_pause:org:<id>` or `outreach_pause:user:<id>`) with the last 100 changes, written by compare-and-swap. No new table. A pause is written for the org when the user has one (members share sequences, lists and mailboxes); a send checks the user's own row and the org's, so pausing and then joining an org does not lift it. Leaving an org, being removed from it (both removal routes) or the org being deleted copies an active org pause onto each person's own row first, with an audit entry naming the org and why (`carryOrgPauseToMembers`). It runs after every refusal and right before the membership changes; when it cannot read the org's pause or write a copy, the route answers 503 and the membership is not changed. Accepting an invitation or a domain join needs the person to have no org, so their own row already applies. A person who left (or was removed, or whose org was deleted) owns their account, so they may resume the copied pause themselves in their own login session; agents, API keys and delegate sessions still cannot (intended). Org deletion lists members from the org-members index, which can lag a join by a moment: a person it misses keeps a pointer to the deleted org. The org's pause row is kept on purpose, so that person stays paused (the deletion resumes nobody), and because a consistent read finds no org, they may lift that orphan row themselves in their own session (`unpauseAllowance`); lifting it also lifts it for anyone else the same deletion missed. An org read that fails is not a missing org: resuming answers 503. A pause while already paused is a no-op: nothing written, no entry, `changed: false` (the trail keeps only transitions, so repeated agent calls cannot push them out).
+- `GET /api/outreach-pause`, `POST /api/outreach-pause/pause` (anyone acting for the account), `POST /api/outreach-pause/unpause` (own login session only; self-calls, API keys and delegate sessions get 403). Emma's tool is `pause_outreach` (the system prompt tells Emma to call it at once and what it does not stop); there is no tool that resumes. The generic `/api/settings` writes refuse these rows. The change limit (20 per 15 minutes) counts a delegate session apart from the owner's own session. `GET` reports the pause state (read with the same one retry) and whether the caller may resume; when only the second question cannot be answered (the org or role read fails), it still answers 200 with the real state, `canResume: false` and `canResumeUnknown: true`; it answers 503 only when the pause state itself cannot be read.
+- A pause carried onto a person who leaves, is removed or whose org is deleted is worded for that person ("Outreach was paused for your organization when you left it..."): the reason never holds the org id. The id is kept on the stored audit entry as `carriedFromOrgId` and in the server log, and `GET /api/outreach-pause` leaves it out (`publicChange`). Every sentence that says who may resume says "an owner or admin" (the code lets a solo account's owner and an org's owners and admins resume).
+- Covered: `sendAsSender` (sequences, group, CRM, reply and test sends, `send_email_from_sender`, `send_email_to_lead`), the `email` tool, `POST /api/emma/email`, the inbound-lead auto-send in `routes/webhooks.ts`, Smartlead start, resume and every batch, Lemlist start and every contact, Emma's `linkedin_outreach` invitations, messages and InMails, and the CRM send-linkedin-message and send-linkedin-invite routes (caller and list owner). The drip worker holds each enrollment (email, LinkedIn message and LinkedIn request steps) at its step and looks again in 30 to 35 minutes, and asks again right before a LinkedIn message or request goes out (for the enrollment's and the sequence owner's accounts); the hold carries the pass guard (ENG-3261), keeps any hold reason shown before it (`snoozeEnrollment(..., 'keep_hold')`), nothing is marked failed or exited, and exit conditions (a reply) are checked again before the first send after a resume.
+- After a resume: each held enrollment sends only its current step when its hold ends (within about 35 minutes), and its next step is scheduled from that send with its full delay, so later steps never catch up in a burst. The current steps of all held enrollments do come due together; the mailbox daily limits, warm-up ramps and LinkedIn pacing still apply, but a mailbox with no daily limit sends all of them in that window.
+- Not covered on purpose: mail to our own users and staff, task results and scheduled reports to configured recipients, results the recipient asked for (roadmap, result endpoint, shared report), replies to people who wrote to Emma, X and WhatsApp messages and calls, and campaigns already running inside Smartlead or Lemlist. `outreachPause.test.ts` lists every file that sends email (`sendEmail`, `sendSystemEmail`, `sendZomaEmail`, `sendEmailStrict`) and fails when a new one is not classified; the drip worker's owner notice about held steps is classified as an owner notice in a file whose sends ask the pause; direct Gmail, Outlook and Resend calls are pinned to their provider files.
+- A group email (in the request or in the background) that stops early saves an optional `stopReason` on its pending-send record: `outreach_paused`, `outreach_pause_unverified`, `daily_cap`, `daily_cap_unverified`, or the stopping error's own code. Additive: older records have none, a stop for failed sends only saves none, and a later stop replaces an earlier reason.
+- A pause that could not be checked is not a pause. Lemlist stops part-way with `stopped: "outreach_pause_unverified"` and says it could not check. A Smartlead batch whose check fails counts as a failed batch (retried after the usual 1, 5, 15 s backoff, then `partial`, which the pusher can resume); it is never recorded as paused by the owner. The inbound-lead auto-send looks once more after 30 s in the same process, then keeps the draft and tells the list owner in the lead alert (`skipped_outreach_pause_unverified`); there is no later retry of an auto-send, and a restart within those 30 s drops the second look (the draft is still kept, no alert).
+- `outreachPause.test.ts` also lists every file that sends a LinkedIn invitation, message or InMail and every raw Unipile send, and fails when a new one is not classified.
+- Typecheck needs an 8 GB heap: run `npm run typecheck` (it sets 10 GB); plain `tsc` runs out of memory.
+- Accepted limits and future work: the pause is read for every send, not cached per worker pass (a few extra reads per pass, never a stale answer); nobody is notified when an agent pauses outreach (the Settings banner shows it, and pausing is the safe direction); the `email` tool does not refuse recipients who are not leads while paused (by design: the pause covers outreach to leads); the portal's held-step lines have no dedicated "outreach paused" reason yet (a paused step shows as held, with any earlier reason kept).
+
+## ENG-3401: the owner can end or continue a held drip lead; busy mailboxes back off; reconnecting wakes held leads (B2) (2026-12-20)
+
+**End one enrollment (DELETE `/api/crm/sequences/:sid/enrollments/:eid`).** Before this change the route wrote the exit with no condition: it overwrote a row that had already ended (a reply, unsubscribe, bounce or completion became `manual`) and an unknown id created an empty item. Now:
+- The id is checked first (a string of 1-256 characters, not a `claim#` row, no control characters); anything else is 404 without a read.
+- The row is read consistently: missing or in another sequence is 404 `{code:'enrollment_not_found', message}`; not active is 409 `{code:'enrollment_already_ended', status, exitReason, completedAt, message}`, and the row is not touched.
+- The exit is one conditional write (`dripSequenceDb.endEnrollmentByOwner`): `attribute_exists(enrollmentId) AND sequenceId = :sid AND #s = :active`, and, when the row was read on hold, `AND heldReason = :readReason`. Only then is `exitCause {cause:'owner_ended_held', at, by}` written, so the cause is written only while a hold is in force. On a refused write the row is read again and the answer follows it (404, 409, or one more try with the fresh row; the third try carries no cause). After three refusals the route answers 500 and nothing was written.
+- The cause records who acted: `actor` is `owner`, `staff`, `agent`, `share_link_visitor` or `outside_agent`; `by` is set only for a person (the owner's id, or the staff member's `delegateInfo.adminUserId`). A call an MCP tool made never reads as the owner's own choice.
+- Any later exit or completion without its own cause removes `exitCause`.
+- Who may End: the sequence owner, delegates included (unchanged); self-calls keep working as before. The rule lives in `OWNER_ACTION_RULES` (`services/heldEnrollmentActions.ts`).
+
+**Continue past one email (POST `/api/crm/sequences/:sid/enrollments/:eid/continue-held`).** Only for `message_unreadable` with `thread_missing` or `bounce_unclassified`, and only by the owner signed in as themselves (`personRequest`: not a delegate, self-call, restricted session or outside agent). A hold Continue is not for is 409 `not_continuable` with a sentence (checked first). The body repeats what the page showed (`heldReason`, `heldDetail`, optional `heldAt`, and `sendKey`, which is required whenever the row names an email: 400 `send_key_required` without it); a difference is 409 `hold_changed`.
+- A message hold now names its email: `heldSend {sendKey, noticeIds?}` on the enrollment, `sendKey = <provider>|<accountId or ->|<messageId>`; for a bounce notice also the unreadable notice ids (at most 20).
+- Continue appends to `excusedSends` (one entry per notice, or one for the send), sets `heldSend.excusedAt` and `nextSendAt = now`, under a condition on the same hold and send and no `excusedAt`. A second Continue answers 200 `alreadyContinued` and writes nothing. The hold fields stay until the worker's next look.
+- The mailbox check reads past the excuse: an excused missing conversation is not fetched, but mail from the lead found by search still counts (replies to other messages count too; stopping is the safe reading); excused notices are skipped and a new unreadable notice holds again.
+- A reply found that way is handled as a proven reply to that email (`searchedReplies`: the same proofs as `provenReplies` except citing our email, which is gone): a request to stop is an opt-out under `reply_opt_out_mode` = mark, the person is kept out of automated outreach under `reply_stops_outreach_mode` = mark, and the sequence exits if it exits on reply. In detect or off mode a sequence that does not exit on reply keeps sending, as for any proven reply.
+- Only a failed read of the email's own conversation is "conversation missing" and names the email. A message-level failure of the search for the lead's mail (a message gone between Gmail's list and get) is an unknown read failure and names nothing.
+- A lead held before this change has no `heldSend`: Continue answers 409 `hold_not_identified` and has it looked at now, so the next look names the email.
+
+**Busy back-off.** A mailbox read that fails busy or unknown waits `min(6 h, 30 min·2^busyCount)` times a random 0.8-1.2 (`busyRetryMs`); `busyCount` (at most 4) counts busy looks in a row and is removed with the other hold fields by any other outcome. LinkedIn keeps its own retry time or 6 h; disconnected stays 6 h.
+
+**Wake on reconnect.** After `/api/oauth/gmail/connect` and `/api/oauth/outlook/connect` save the account, `wakeHeldForDetached(userId, provider, account_id)` runs without blocking the response. It lists the user's sequences (userId-createdAt-index); if none notes `disconnected|<provider>|<accountId>` it stops without reading enrollments. Otherwise it ends that problem on each sequence with `clearMailboxHold(…, 'reconnect', userId)` (which stamps `endedAt` on the owner's claim row, so if the same mailbox is disconnected again the owner is emailed at once, provided their last email about it was more than a day ago) and sets `nextSendAt = now` on the user's enrollments held `mailbox_disconnected` on exactly that account (userId-nextSendAt-index; a conditional write on the same hold). It does not run on `/finalize`, which only stores the one-time token session. A failure is logged; the leads keep their 6 h retry.
+- Known limits: a worker pass that read the mailbox with the old token just before the save can write its hold just after the wake (that lead waits its 6 h retry) and note the problem again, which can email the owner to reconnect seconds after they did; it needs a read of that mailbox in flight at the moment of the save, and the next look with the new token ends it. Only the reconnecting user's sequences are woken: a teammate's sequence sending through a shared mailbox waits its 6 h retry.
+
+**New enrollment fields** (no new table or index): `heldSend`, `busyCount`, `excusedSends`, `exitCause`.
+
+## ENG-3401: drip leads held for an unreadable mailbox are visible and alerted, never ended by a timer (B1-M) (2026-12-20)
+
+**What changed.** Before this change, a failed mailbox read held an enrollment for 6 h with no alert. A message that stayed unreadable for 72 h (or a LinkedIn conversation, #4562) ended the enrollment silently as `manual`. Now every such failure holds the lead with a reason that the portal can show:
+- `mailbox_disconnected`, `mailbox_busy`, `mailbox_unknown_error`, `message_unreadable`, `reply_record_unavailable` or `linkedin_account_unreadable`;
+- plus `heldDetail` and `heldAccount`;
+- plus `holdStartedAt`, the start of the run of read failures, kept across changes of reason.
+
+The lead is looked at again on the class's schedule (`mailFailureClass.ts`) and is never ended by time. The one exception stays: a LinkedIn profile that cannot be checked (`ProfileNotCheckable`) still ends at 72 h with its note.
+
+**Owner email.** Each problem is noted on the sequence (`mailboxHolds`), keyed `<cls>|<provider>|<accountId>`, with `-` for a missing part:
+- busy and unknown share `busy|…` (to the owner they are one temporary or unclear problem);
+- a LinkedIn hold whose account is not known is still `<cls>|linkedin|-`, so it gets LinkedIn wording and timing, never a mailbox's.
+
+When an email goes out:
+- A sure mailbox disconnection (a typed error or a 401/403 status, or the error's words twice in a row) is emailed at once.
+- Anything else, including a LinkedIn disconnection, is emailed once its oldest held lead has waited 24 h.
+
+How the email is put together:
+- It is one email per owner, with one paragraph per problem that names every sequence of theirs the problem holds leads in.
+- Before telling a problem, the worker claims it per owner and problem: a row `claim#mailbox-hold#<ownerId>#<key>` in the enrollments table, in no index. The row has `leaseUntil` (1 h while sending), `toldAt`, and `endedAt` (when a disconnection episode last ended by a clean confirm read or a reconnect, on any of the owner's sequences).
+- So a problem is never emailed twice, whether it shows up in two sequences or on two servers. It is told at most once a week, or after a day for a new disconnection whose last episode ended by a reconnect or a clean confirm read (`endedAt` later than `toldAt`), whichever sequence it comes back on.
+- A second mailbox disconnected the same day is told at once.
+
+When a problem ends or stays:
+- A disconnection is not over while a lead on the same account is held for another whole-account reason (busy). A busy problem is not told while a lead is actually held disconnected on that account and the owner was told about it this week.
+- So a mailbox flipping between a passing 401 and a 5xx gets at most one email a week per problem ("reconnect", then "the provider keeps failing" once its hold is a day old), not "reconnect" every other day.
+- A good read ends the account's whole-account problems: of the mailboxes the lead was emailed from, and of the LinkedIn account its reply check just read (and the account that wrote, when that is another).
+
+Retries and holds:
+- A failed or unanswered email is retried after the hour's lease. The worker keeps a per-process list of the sequences to look at again for 3 h, so the retry comes even when no lead is due. After that, or on another server, the retry waits for the leads' own next look.
+- An error before the reply checks (for example, the lead record cannot be read) releases the claim alone: the hold and its clock stay.
+- A hold write that is refused or fails notes nothing.
+- The confirm reads of one pass stop at its minute (no page is read after it; a read cut short ends nothing). Sequences not looked at for want of time go on the 3 h retry list. A sequence whose problems are all over and were told this week is not read at all.
+
+**Test 26 in B1-M alone.** A reconnect is noticed only as a good read, which ends the episode as `good_read`. Outlook raises its typed revoked error on passing 401s too, so a good read does not make a new disconnection news, or the owner would be emailed daily (test 40). So in B1-M a disconnection that comes back is emailed at once only when the last episode ended by a clean confirm read. The reconnect case lands with B2: its wake-on-reconnect hook ends the episode as `reconnect` (test 41).
+
+**Ops.** When a lead has been held for `reply_record_unavailable` for 30 min (it failed again on its next look), on-call is alerted. One blip that fails every lead of a pass alerts nobody. The alert is deduped hourly per process.
+
+**Test server.** `DRIP_MAILBOX_HOLD_ALERT_AFTER_MS` (a plain number of milliseconds) lowers the 24 h wait. It is ignored when NODE_ENV is production, however it is spelled.
+
+**Error words.** The bare word "inactive" no longer means a disconnection (an inactive recipient or thread is not our mailbox); Microsoft's own "mailbox is either inactive, soft-deleted, or is hosted on-premise" still does.
+
+**Rollback.** Revert. Held rows carry no streak fields, so the old code starts a fresh 72 h clock: after a revert there are 72 h before old-style silent exits resume.
+- The new fields (`heldDetail`, `heldAccount`, `holdStartedAt` on enrollments, `mailboxHolds` on sequences, the `claim#mailbox-hold#…` rows) are ignored by the old code. The claim rows have no TTL; they are small, one per owner and problem, and may be deleted by hand.
+- Revert, then redeploy this change: a lead held through the reverted period may keep a `holdStartedAt` from before the revert (the old code never removes it), so its first new hold can count as already a day old and the owner may be told at once. The worst case is one early email per problem.
+
+## ENG-3389: the consent signup write carries the Zoma device setup's choice (2026-12-19)
+
+- Symptom: `signupChoice` was never stored for Zoma device signups. The consent decision
+  (`backend/src/mcp/oauth/oauthRoutes.ts`, `attributeConsentSignup`) wrote the write-once signup
+  attribution without a choice, and the device callback (`zomaDeviceFlow.ts`) that carried the
+  choice ran second and was rejected by the `attribute_not_exists(signupPath)` condition.
+- Fix: for the Zoma device client the consent write reads the device named by the authorization's
+  `state` and takes its validated `ref` and `chose`, but only when the request's PKCE challenge is
+  the S256 of that device's server-held verifier (`backend/src/mcp/zomaDeviceSignupAttribution.ts`).
+  A failed or unmatched read writes the signup as before, without a choice.
+- Unchanged: the write-once condition in `journeyAttribution.ts`. An earlier signup is never
+  overwritten in either order.
+- Tests: `backend/src/__tests__/eng3389.signupChoiceOrder.test.ts` runs both write orders against
+  a stand-in row that enforces the production condition expression.
+
+## ENG-3483: x_ads_read GET_STATS keeps WEB_CONVERSION metrics (2026-12-19)
+
+- X returns `WEB_CONVERSION` metrics as an object of series (`conversion_purchases: { metric, sale_amount, order_quantity }`). `mergeStatsWindows` in `backend/src/mcp/xAdsToolkitManifest.ts` kept a metric only when it was a bare series, so every conversion metric came back null.
+- An object metric now keeps its shape: DAY concatenates each inner series across windows, TOTAL sums each inner series (null in every window stays null). Bare-series metrics return what they returned before.
+- A window where an object metric is null adds one null to each inner series, the same rule a bare series already had.
+- Tests: `backend/src/__tests__/eng3483.xAdsStatsConversionObjects.test.ts`. The shape is from X's docs; it has not been seen in a live response.
+
+## ENG-3459: Meta read-failure results no longer return a token Graph echoed (2026-12-19)
+
+- Graph puts the access token it was sent into some error messages (`Malformed access token EAAB...`). `metaReadFailureResult` (activity log) and `signalsReadFailure` (signals reads) copied that message into the tool result, and the gateway's `stripCredentials` only scrubs tokens in URL query form, so the token reached the caller.
+- `redactMetaToken` in `utils/metaReadErrorClass.ts` now cuts the token out of the message in both builders. Classification and the reconnect / permission guidance are unchanged.
+- `metaReadFailureResult` also ignores a non-string Graph message instead of rendering `[object Object]`.
+- Tests: `backend/src/__tests__/eng3459.metaReadFailureRedaction.test.ts`.
+- The same cut now also runs at the two exits every other Zoma answer passes through: the gateway's `stripCredentials` (in-band results) and the `MetaToolkitRefusal` constructor (refusals that quote Meta's message, about 20 throw sites). Non-refusal errors were already covered by `metaToolkitFailureMessage`.
+- `stripCredentials` applies the token-shaped cut only inside a failure result (`success: false`, at any depth). On every string it rewrote customer data in successful reads: a campaign named `EAABlackFriday2026Retargeting` and a landing link with an `EAA...` path segment came back as `[redacted]` (found by Opslane on the PR). The URL-form scrub still runs on every string.
+
+## ENG-3481: merge-evidence.sh picks its draft discriminator per repo (2026-12-19)
+
+`merge-evidence.sh` matched one global discriminator job, `Detect changed projects`, by exact name and failed closed when it was absent. The portal's `tests.yml` has no job by that name, so every `AgentWebPro/agentweb-customer-portal` PR returned `NO_EVIDENCE` unless the caller set `MERGE_EVIDENCE_DRAFT_JOB=static-checks`.
+
+The default is now chosen by `default_draft_job` from `REPO`: `static-checks` for the portal, `Detect changed projects` for every other repo. An explicit `MERGE_EVIDENCE_DRAFT_JOB` still wins. `static-checks` qualifies because it is gated on `github.event.pull_request.draft == false` alone, with no `needs` and no path filter.
+
+If the portal renames `static-checks`, or adds a path filter or a `needs` to it, the gate degrades to `NO_EVIDENCE` on every portal PR. Update the `case` arm in the same change. A new repo gets an arm only after its workflow has been read for a job with that same shape.
+
+Not changed, and read from the code rather than run: `BACKEND_PATHS` still lists `.github/workflows/tests.yml` and `BACKEND_JOBS` still defaults to `Backend build`, so a portal PR that edits its own `tests.yml` would be asked for an agentweb job the portal does not have.
+
 ## ENG-3471: Zoma fresh-account run harness and readiness baseline contract tests (2026-12-18)
 
 - Added `backend/src/mcp/__tests__/eng3471.zomaFreshRunReadinessContract.test.ts`: mock-only contract for `zomaFreshAccountRunHarness.ts` (preflight refusals, per-step failure classification, skip-after-failure, state copies, series ordering) and `zomaReadinessBaseline.ts` (malformed transcripts and steps, severity defaults and escalation, ordering, determinism).
