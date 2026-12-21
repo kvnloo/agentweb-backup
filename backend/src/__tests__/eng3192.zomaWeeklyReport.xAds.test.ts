@@ -256,6 +256,28 @@ describe('getAdsWeeks: X Ads', () => {
     expect(await read({ final: true })).toEqual([{ platform: 'x_ads', status: 'unreadable' }]);
   });
 
+  it('a stalled X is cut off after 20 seconds, on the campaign list and on stats, and retried next tick', async () => {
+    accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc')]);
+    mockRequest.mockImplementation(jest.requireActual('../services/xAdsClient').xAdsRequest);
+    const cutOff = jest.spyOn(AbortSignal, 'timeout').mockImplementation(() => AbortSignal.abort(new Error('timed out')));
+    // X accepts the connection and never answers: only the caller's signal can end the call.
+    const stalled = (init: any) => new Promise<any>((_resolve, reject) => {
+      if (init.signal?.aborted) reject(init.signal.reason);
+    });
+    const http = jest.spyOn(global, 'fetch').mockImplementation(((_url: string, init: any) => stalled(init)) as any);
+    try {
+      await expect(read()).rejects.toThrow(/X Ads campaigns failed: HTTP 0$/);
+      http.mockImplementation(((url: string, init: any) =>
+        url.includes('/campaigns') ? Promise.resolve({ status: 200, text: async () => JSON.stringify({ data: [{ id: 'c1', name: 'Launch' }] }) }) : stalled(init)) as any);
+      await expect(read()).rejects.toThrow(/X Ads stats failed: HTTP 0$/);
+      expect(cutOff.mock.calls).toEqual([[20_000], [20_000], [20_000]]);
+      expect(await read({ final: true })).toEqual([{ platform: 'x_ads', status: 'unreadable' }]);
+    } finally {
+      http.mockRestore();
+      cutOff.mockRestore();
+    }
+  });
+
   it('a stored token that cannot be decrypted is "could not read" and never calls X', async () => {
     accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc')]);
     mockDecrypt.mockImplementation(() => { throw new Error('bad ciphertext'); });

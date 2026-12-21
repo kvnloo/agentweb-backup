@@ -26,6 +26,7 @@ import { getJwtSecret } from '../config/jwt';
 import { accountFlag } from '../services/journeyProductBackfill';
 import { getMcpUsageByUser, hasZomaFunnelRow, recordZomaBillingFunnel, type McpUserUsage } from '../services/mcpUsageEventsService';
 import type { ZomaUserRecord } from '../services/zomaScoreboard';
+import type { XFetch } from '../services/xAdsClient';
 import { getBackendUrl } from './oauth/authChallenge';
 import { ZOMA_PAL, zomaLeadClassification } from './zomaAdsExperience';
 import { linkedInAdsToolkitEnabled } from './zomaToolDefinitions';
@@ -1006,6 +1007,8 @@ const X_CAMPAIGN_PAGES = 2;
  * left is not read: a retry would start from the first account again and run out at the same place.
  */
 const X_STATS_CALLS_PER_TOKEN = 240;
+/** One X request, body included. Without it a stalled X holds up the emails of every user after this one. */
+const X_CALL_TIMEOUT_MS = 20_000;
 /**
  * The X web conversions this email counts: purchases, sign-ups, downloads and custom events.
  * Site visits are left out (a page view is not a conversion on the other platforms either).
@@ -1099,6 +1102,7 @@ async function xAdsWeek(account: any, accountId: string, win: AdsWindows, statsC
   }
   const app = await getXAdsCredentials();
   const credentials = { consumerKey: app.consumerKey, consumerSecret: app.consumerSecret, token, tokenSecret };
+  const fetchImpl: XFetch = (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(X_CALL_TIMEOUT_MS) });
   const acct = encodeURIComponent(accountId);
   // X's own text can say anything; only the status decides permanence (401/403: reconnect or no access).
   const call = async <T>(what: string, run: () => Promise<T>): Promise<T> => {
@@ -1117,7 +1121,7 @@ async function xAdsWeek(account: any, accountId: string, win: AdsWindows, statsC
   for (let page = 0; ; page += 1) {
     if (page >= X_CAMPAIGN_PAGES) throw new Error(`X Ads campaigns: more than ${campaigns.length} campaigns, too many to total for this email`);
     const body: any = await call('campaigns', () =>
-      xAdsRequest({ credentials, path: `/accounts/${acct}/campaigns`, query: { count: 200, with_deleted: true, ...(cursor ? { cursor } : {}) } }));
+      xAdsRequest({ credentials, fetchImpl, path: `/accounts/${acct}/campaigns`, query: { count: 200, with_deleted: true, ...(cursor ? { cursor } : {}) } }));
     if (Array.isArray(body?.data)) campaigns.push(...body.data);
     cursor = typeof body?.next_cursor === 'string' && body.next_cursor ? body.next_cursor : undefined;
     if (!cursor) break;
@@ -1144,6 +1148,7 @@ async function xAdsWeek(account: any, accountId: string, win: AdsWindows, statsC
         const body = await call('stats', () =>
           xAdsRequest({
             credentials,
+            fetchImpl,
             path: `/stats/accounts/${acct}`,
             query: { entity: 'CAMPAIGN', entity_ids: ids.slice(i, i + X_STATS_IDS_PER_CALL), granularity: 'DAY', metric_groups: ['ENGAGEMENT', 'BILLING', 'WEB_CONVERSION'], placement, start_time: w.start, end_time: w.end },
           }));
