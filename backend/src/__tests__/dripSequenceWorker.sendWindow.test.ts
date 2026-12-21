@@ -6,7 +6,7 @@
  * that uses it and by every server.
  */
 
-import { processDueEnrollments } from '../services/dripSequenceWorker';
+import { processDueEnrollments, resetSendQueueForTests } from '../services/dripSequenceWorker';
 import { SenderDailyLimitExceededError } from '../services/senderUsageTracker';
 import { OutreachPausedError } from '../services/outreachPause';
 import { setPacingStoreForTests, type PacingStore } from '../services/dripSendPacing';
@@ -115,6 +115,7 @@ const snoozes = () => mockDb.snoozeEnrollment.mock.calls.map((c) => ({ id: c[0],
 
 beforeEach(() => {
   jest.clearAllMocks();
+  resetSendQueueForTests();
   pacing = memoryStore();
   restoreStore = setPacingStoreForTests(pacing.store);
   mockAssertOutreachNotPaused.mockResolvedValue(undefined);
@@ -228,44 +229,152 @@ describe('inside the window: pacing', () => {
     expect(waits).toHaveLength(9);
     waits.forEach((w, k) => {
       expect(w.mode).toBe('next_only'); // the cheap look, before any mailbox read
-      // The k-th to wait is told the k-th slot after the next free one: each wakes about once, at its turn, not all together every slot.
-      expect(w.at).toBeGreaterThanOrEqual(slot + k * 30 * MIN);
-      expect(w.at).toBeLessThan(slot + (k + 1) * 30 * MIN);
+      // The k-th to wait is told the k-th position after the next free slot (positions 90% of the 30-minute gap apart): each wakes about once, at its
+      // turn, not all together every slot.
+      expect(w.at).toBe(slot + k * 27 * MIN);
     });
   });
 
-  it('a large backlog (600 on one 50-a-day mailbox) is spread over its slots: after the first pass each pass handles a few, not the whole backlog', async () => {
-    (settingsService.getSetting as jest.Mock).mockResolvedValue(senderSetting(50)); // 8 h / 50 → a slot about every 9.6 minutes
-    let now = Date.parse('2026-12-21T14:00:00Z'); // Mon 09:00 New York
-    const N = 600;
-    const due = new Map(Array.from({ length: N }, (_, i) => [`enr-${i + 1}`, { e: enrollment(i + 1), at: Date.parse('2026-12-18T15:00:00Z') }]));
-    mockDb.snoozeEnrollment.mockImplementation(async (id: string, at: string) => { due.get(id)!.at = Date.parse(at); return true as any; });
+  it('a backlog read over two passes is not queued twice into the same slots: the second pass goes on after the first one\'s positions', async () => {
+    setNow('2026-12-21T15:00:00Z');
+    mockDb.getAllDueEnrollments.mockResolvedValue([enrollment(1), enrollment(2), enrollment(3)] as any);
+    await processDueEnrollments();
+    const slot = pacing.rows.get('user-1|mailbox:g1')!;
+    expect(snoozes().map((w) => w.at)).toEqual([slot, slot + 27 * MIN]);
+    mockDb.snoozeEnrollment.mockClear();
+    setNow('2026-12-21T15:05:00Z');
+    mockDb.getAllDueEnrollments.mockResolvedValue([enrollment(4), enrollment(5), enrollment(6)] as any);
+    await processDueEnrollments();
+    expect(mockSendAsSender).toHaveBeenCalledTimes(1);
+    expect(snoozes().map((w) => w.at)).toEqual([slot + 54 * MIN, slot + 81 * MIN, slot + 108 * MIN]);
+  });
+
+  it("what does not fit in today's slots waits for the next opening (and is queued again then), never for a slot days away", async () => {
+    setNow('2026-12-21T21:00:00Z'); // Mon 16:00 New York: an hour left, a slot every 30 minutes
+    mockDb.getAllDueEnrollments.mockResolvedValue(Array.from({ length: 8 }, (_, i) => enrollment(i + 1)) as any);
+    await processDueEnrollments();
+    expect(mockSendAsSender).toHaveBeenCalledTimes(1);
+    const close = Date.parse('2026-12-21T22:00:00Z');
+    const opens = Date.parse('2026-12-22T14:00:00Z'); // Tue 9:00 New York
+    const waits = snoozes().map((w) => w.at);
+    expect(waits).toHaveLength(7);
+    const today = waits.filter((at) => at < close);
+    expect(today.length).toBeGreaterThanOrEqual(1);
+    expect(today.length).toBeLessThanOrEqual(2);
+    for (const at of waits.filter((a) => a >= close)) {
+      expect(at).toBeGreaterThanOrEqual(opens);
+      expect(at).toBeLessThan(opens + 10 * MIN); // spread over the opening's first minutes
+    }
+  });
+
+  it('at its turn but the slot before ran long: it waits once for the exact moment the slot frees; missing again, it goes to the back of the queue', async () => {
+    setNow('2026-12-21T15:00:00Z');
+    mockDb.getAllDueEnrollments.mockResolvedValue([enrollment(1), enrollment(2), enrollment(3)] as any);
+    await processDueEnrollments();
+    const slot = pacing.rows.get('user-1|mailbox:g1')!; // enr-2 waits for it, enr-3 for the position after
+    mockDb.snoozeEnrollment.mockClear();
+    setNow(new Date(slot).toISOString());
+    pacing.rows.set('user-1|mailbox:g1', slot + 4 * MIN);
+    mockDb.getAllDueEnrollments.mockResolvedValue([enrollment(2)] as any);
+    await processDueEnrollments();
+    expect(snoozes()).toEqual([{ id: 'enr-2', at: slot + 4 * MIN, mode: 'next_only' }]);
+    mockDb.snoozeEnrollment.mockClear();
+    setNow(new Date(slot + 4 * MIN).toISOString());
+    pacing.rows.set('user-1|mailbox:g1', slot + 8 * MIN);
+    await processDueEnrollments();
+    expect(snoozes()).toEqual([{ id: 'enr-2', at: slot + 54 * MIN, mode: 'next_only' }]); // after enr-3's position
+    expect(mockSendAsSender).toHaveBeenCalledTimes(1);
+  });
+
+  const average = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+  /**
+   * Passes every 5 minutes, day and night, over `days` days from Mon 2026-12-21 09:00 New York, with `n` enrollments all overdue. Returns what each
+   * pass handled, the sends per day, and the worst number of times one enrollment was handled in one pass and in one day.
+   */
+  async function simulate(n: number, days: number, settingFor: (now: number) => unknown = () => senderSetting(50)) {
+    let x = n + days; // seeded, so the run is the same every time
+    jest.spyOn(Math, 'random').mockImplementation(() => ((x = (Math.imul(x, 1664525) + 1013904223) >>> 0) / 2 ** 32));
+    const start = Date.parse('2026-12-21T14:00:00Z');
+    const due = new Map(Array.from({ length: n }, (_, i) => [`enr-${i + 1}`, { e: enrollment(i + 1), at: Date.parse('2026-12-18T15:00:00Z') }]));
+    let passSnoozes = new Map<string, number>();
+    let dayHandled = new Map<string, number>();
+    let worstInPass = 0;
+    let worstInDay = 0;
+    mockDb.snoozeEnrollment.mockImplementation(async (id: string, at: string) => {
+      const c = (passSnoozes.get(id) ?? 0) + 1;
+      passSnoozes.set(id, c);
+      worstInPass = Math.max(worstInPass, c);
+      expect(Date.parse(at)).toBeGreaterThan(Date.now()); // never told to wake in the past: no busy loop
+      due.get(id)!.at = Date.parse(at);
+      return true as any;
+    });
     mockDb.advanceEnrollment.mockImplementation(async (id: string) => { due.delete(id); return true as any; });
     jest.spyOn(console, 'log').mockImplementation(() => undefined);
+    const sentPerDay = Array.from({ length: days }, () => 0);
     const handled: number[] = [];
-    let sent = 0;
-    mockSendAsSender.mockImplementation(async () => { sent++; return { provider: 'gmail', messageId: `m${sent}` }; });
-    const firstDay = { handled: 0, sent: 0 };
-    for (let day = 0; day < 2; day++) {
-      const open = now;
-      for (; now < open + 8 * HOUR; now += 5 * MIN) {
-        setNow(new Date(now).toISOString());
-        const batch = [...due.values()].filter((d) => d.at <= now).map((d) => d.e);
-        handled.push(batch.length);
-        mockDb.getAllDueEnrollments.mockResolvedValue(batch as any);
-        await processDueEnrollments();
+    let day = 0;
+    mockSendAsSender.mockImplementation(async () => { sentPerDay[day]++; return { provider: 'gmail', messageId: `m${Math.random()}` }; });
+    for (let now = start; now < start + days * 24 * HOUR; now += 5 * MIN) {
+      const d = Math.floor((now - start) / (24 * HOUR));
+      if (d !== day) { day = d; dayHandled = new Map(); }
+      setNow(new Date(now).toISOString());
+      (settingsService.getSetting as jest.Mock).mockResolvedValue(settingFor(now));
+      const batch = [...due.values()].filter((x) => x.at <= now).map((x) => x.e);
+      handled.push(batch.length);
+      for (const e of batch) {
+        const c = (dayHandled.get(e.enrollmentId) ?? 0) + 1;
+        dayHandled.set(e.enrollmentId, c);
+        worstInDay = Math.max(worstInDay, c);
       }
-      if (day === 0) Object.assign(firstDay, { handled: handled.reduce((a, b) => a + b, 0), sent });
-      now = open + 24 * HOUR;
+      passSnoozes = new Map();
+      mockDb.getAllDueEnrollments.mockResolvedValue(batch as any);
+      await processDueEnrollments();
     }
-    expect(handled[0]).toBe(N); // the first pass sees them all once (they were all due)
-    expect(Math.max(...handled.slice(1))).toBeLessThanOrEqual(6);
-    expect(firstDay.sent).toBeGreaterThanOrEqual(45); // the day's limit, near enough
-    expect(sent - firstDay.sent).toBeGreaterThanOrEqual(45);
-    // Wakes after the first pass: about one per send (plus a few that lost a slot), never the backlog every slot.
-    const wakes = handled.slice(1).reduce((a, b) => a + b, 0);
-    expect(wakes).toBeLessThanOrEqual(3 * sent);
-  }, 60000);
+    return { handled, sentPerDay, worstInPass, worstInDay };
+  }
+
+  it("a large backlog (600 on one 50-a-day mailbox) is spread over its slots: the day's limit is sent each day, and no enrollment wakes over and over", async () => {
+    const r = await simulate(600, 5);
+    expect(r.handled[0]).toBe(600); // the first pass sees them all once (they were all due)
+    expect(average(r.sentPerDay)).toBeGreaterThanOrEqual(0.97 * 50);
+    for (const sent of r.sentPerDay) {
+      expect(sent).toBeGreaterThanOrEqual(0.9 * 50); // a day's slots move by a random 80-120% of the gap each, so one day may fit one or two fewer
+      expect(sent).toBeLessThanOrEqual(51);
+    }
+    expect(r.worstInPass).toBe(1);
+    expect(r.worstInDay).toBeLessThanOrEqual(3); // its turn today (or the next opening), plus at most a lost slot or two
+    // Between the daily re-queues, a pass handles about the enrollments whose turn it is, not the backlog.
+    const day1 = r.handled.slice(1, 96); // Mon 09:05 to 16:55 New York
+    expect(Math.max(...day1)).toBeLessThanOrEqual(6);
+  }, 120000);
+
+  it('10,000 waiting on one mailbox: no pass handles an enrollment twice, each wakes at most a few times a day, and at least 97% of the limit is sent', async () => {
+    const r = await simulate(10000, 3);
+    expect(r.worstInPass).toBe(1);
+    expect(r.worstInDay).toBeLessThanOrEqual(3);
+    expect(average(r.sentPerDay)).toBeGreaterThanOrEqual(0.97 * 50);
+    for (const sent of r.sentPerDay) expect(sent).toBeGreaterThanOrEqual(0.9 * 50);
+    // About once a day each (the re-queue at the opening), never the whole backlog every pass.
+    const total = r.handled.reduce((a, b) => a + b, 0);
+    expect(total).toBeLessThanOrEqual(3 * 10000 + 3 * 3 * 50);
+  }, 300000);
+
+  it("warmup: the queue follows the ramp (day 2 sends about 10, day 5 about 20), it does not keep day 2's pace", async () => {
+    const ramp = { ...JSON.parse(senderSetting(null).settingValue) };
+    ramp.senders[0].warmupStartedAt = '2026-12-20T14:00:00Z'; // Mon 2026-12-21 is ramp day 2 (10 a day); Thu 2026-12-24 is day 5 (20 a day)
+    const r = await simulate(300, 4, () => ({ settingValue: JSON.stringify(ramp) }));
+    expect(r.sentPerDay[0]).toBeGreaterThanOrEqual(9);
+    expect(r.sentPerDay[0]).toBeLessThanOrEqual(11);
+    expect(r.sentPerDay[3]).toBeGreaterThanOrEqual(0.97 * 20);
+    expect(r.sentPerDay[3]).toBeLessThanOrEqual(21);
+  }, 120000);
+
+  it('a raised limit reaches the waiting backlog by the next day (queued at 16 a day, sent at 50 a day)', async () => {
+    const raisedAt = Date.parse('2026-12-21T23:00:00Z'); // after Monday's window
+    const r = await simulate(300, 2, (now) => senderSetting(now < raisedAt ? 16 : 50));
+    expect(r.sentPerDay[0]).toBeLessThanOrEqual(17);
+    expect(r.sentPerDay[1]).toBeGreaterThanOrEqual(0.97 * 50);
+  }, 120000);
 
   it('the backlog drains one slot at a time across passes (never more than one send per slot)', async () => {
     let now = Date.parse('2026-12-21T14:00:00Z');
@@ -347,6 +456,43 @@ describe('inside the window: pacing', () => {
     mockDb.getAllDueEnrollments.mockResolvedValue([enrollment(1)] as any);
     await processDueEnrollments();
     expect(mockDb.advanceEnrollment.mock.calls[0][2]).toBe('2026-12-28T14:00:00.000Z');
+  });
+});
+
+describe('what a wait records, so removing or changing the window can let it go', () => {
+  it('a step waiting for the window or a slot records its step and when it was due; a later wait for the same step keeps the first due time', async () => {
+    setNow('2026-12-19T15:00:00Z'); // Saturday: outside
+    mockDb.getAllDueEnrollments.mockResolvedValue([
+      enrollment(1),
+      enrollment(2, { nextSendAt: '2026-12-19T14:00:00Z', windowWait: { step: 0, dueAt: '2026-12-18T15:00:00Z' } }),
+      enrollment(3, { currentStep: 1, nextSendAt: '2026-12-19T14:00:00Z', windowWait: { step: 0, dueAt: '2026-12-10T15:00:00Z' } }), // about an earlier step
+    ] as any);
+    await processDueEnrollments();
+    const recorded = Object.fromEntries(mockDb.snoozeEnrollment.mock.calls.map((c) => [c[0], c[7]]));
+    expect(recorded).toEqual({
+      'enr-1': { step: 0, dueAt: '2026-12-18T15:00:00Z' },
+      'enr-2': { step: 0, dueAt: '2026-12-18T15:00:00Z' },
+      'enr-3': { step: 1, dueAt: '2026-12-19T14:00:00Z' },
+    });
+  });
+
+  it('a next step moved to the opening records its own due time; one not moved records nothing; a sequence without a window never records one', async () => {
+    setNow('2026-12-25T21:30:00Z'); // Fri 16:30 New York: +1 day lands on Saturday → Monday 9:00
+    mockDb.getAllDueEnrollments.mockResolvedValue([enrollment(1)] as any);
+    await processDueEnrollments();
+    expect(mockDb.advanceEnrollment.mock.calls[0][7]).toEqual({ step: 1, dueAt: '2026-12-26T21:30:00.000Z' });
+
+    mockDb.advanceEnrollment.mockClear();
+    pacing.rows.clear(); // a fresh mailbox for each send below
+    setNow('2026-12-21T15:00:00Z'); // Monday: +1 day is Tuesday 10:00, inside
+    await processDueEnrollments();
+    expect(mockDb.advanceEnrollment.mock.calls[0]).toHaveLength(7);
+
+    mockDb.advanceEnrollment.mockClear();
+    setNow('2026-12-25T21:30:00Z');
+    mockDb.getSequence.mockResolvedValue(sequence({ sendWindow: undefined }) as any);
+    await processDueEnrollments();
+    expect(mockDb.advanceEnrollment.mock.calls[0]).toHaveLength(7); // exactly the call it was before send windows
   });
 });
 
