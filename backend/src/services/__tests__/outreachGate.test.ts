@@ -270,6 +270,11 @@ describe('a recipient who replied to our outreach', () => {
     expect((await outreachGateRefusal({ userIds: ['u1'], recipients: ['b@x.com'] }, false, {}))!.error).toBe(`Not sent: b@x.com said they are not interested, or asked you to stop, ${TAIL}`);
   });
 
+  it('ENG-3401 B1-S: somebody who asked us to stop (asked_to_stop) is refused and named as "not interested, or asked you to stop"', async () => {
+    mockStopped.mockResolvedValue([{ address: 'b@x.com', kind: 'asked_to_stop' }]);
+    expect((await outreachGateRefusal({ userIds: ['u1'], recipients: ['b@x.com'] }, false, {}))!.error).toBe(`Not sent: b@x.com said they are not interested, or asked you to stop, ${TAIL}`);
+  });
+
   it('a check that fails refuses too', async () => {
     mockStopped.mockRejectedValue(new Error('down'));
     expect(await outreachGateRefusal(input, true, {})).toMatchObject({ reason: 'replied_unverified', code: 503 });

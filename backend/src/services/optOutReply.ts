@@ -9,7 +9,7 @@
  * Whether it answers an email we sent to them is the caller's question (gmailOptOutSweep, dripNativeMailCheck).
  * Pure and linear-time; every input is capped before a pattern runs on it.
  */
-import { classifyInboundReply, OUT_OF_OFFICE_PATTERNS, STRONG_OOO_PATTERNS, stripQuotedText } from './dripInboundReplyClassifier';
+import { autoReplySubject, calendarReplySignals, classifyReply } from './dripInboundReplyClassifier';
 import type { ThreadMessage } from './emailProviderService';
 import { plainMailbox } from './strictAddress';
 
@@ -107,29 +107,29 @@ export function isSenderAuthenticated(authenticationResults: string | undefined,
 export function isPersonalMail(m: Pick<ThreadMessage, 'labelIds' | 'fromMailbox' | 'headers' | 'from' | 'subject'>): boolean {
   if (!m.labelIds || m.fromMailbox || m.labelIds.some((l) => l === 'SPAM' || l === 'TRASH' || l === 'SENT' || l === 'DRAFT')) return false;
   const value = (name: string) => [m.headers[name] ?? ''].flat().join(' ').trim();
-  if (['list-id', 'list-unsubscribe', 'list-post'].some(value)) return false;
-  if (/^\s*(?:(?:re|aw|fwd?)\s*:\s*)?(?:auto(?:matic|mated)?[ -]?(?:reply|response)|autoreply|out of (?:the )?office)\b/i.test(m.subject.slice(0, 300))) return false;
-  // X-Auto-Response-Suppress (unless `All`) is on ordinary Outlook mail. The subject is left out: it repeats ours, whose words may read like an absence notice.
-  const headers = Object.fromEntries(Object.entries(m.headers).filter(([k, v]) => !(k === 'x-auto-response-suppress' && !/\ball\b/i.test([v].flat().join(' ')))));
-  const { kind } = classifyInboundReply({ headers, from: m.from, subject: '', bodyText: '' });
-  return kind === 'unknown' || kind === 'human_reply';
-}
-
-/** An absence notice that only its subject gives away (no header says so). Our own subject, which a reply repeats, is taken out first: its words may read like one. */
-export function isAbsenceSubject(subject: string, ourSubject: string): boolean {
-  const ours = ourSubject.trim().toLowerCase().slice(0, 1000);
-  const theirs = subject.toLowerCase().slice(0, 2000);
-  return OUT_OF_OFFICE_PATTERNS.some((p) => p.test(ours ? theirs.split(ours).join(' ') : theirs));
+  if (['list-id', 'list-unsubscribe', 'list-post'].some(value) || /^list$/i.test(value('precedence'))) return false;
+  // The shared classifier on the headers only (X-Auto-Response-Suppress and Precedence: bulk are not evidence there: people's mail carries them). The subject
+  // is read below for an exact mail-program prefix only; isAbsenceNotice reads it again with our own words taken out.
+  const { cls } = classifyReply({ headers: m.headers, from: m.from, subject: '', bodyText: '' });
+  if (cls === 'bounce') return false;
+  // A calendar program's answer is a person's (owner decision D7): no automatic-reply rule below may drop it. Its subject is read only for this.
+  if (calendarReplySignals({ headers: m.headers, subject: m.subject }).length > 0) return true;
+  // An automatic reply known by its subject: only a mail program's exact prefix with its colon ("Automatic reply: ..."). A reply to outreach whose subject
+  // starts with such words ("Re: Out of office? Your phones are not", "RE: Auto-reply templates for sales") is a person's (AR, ENG-3401).
+  if (autoReplySubject(m.subject)) return false;
+  return cls === 'unknown' || cls === 'human';
 }
 
 /**
- * An absence notice that no header gives away: by its subject (isAbsenceSubject), or by its own text (the quoted history left out), which some mail programs send
- * under a plain "Re:" subject. Only the phrases a person rarely writes in a real reply ("automatic reply", "I am out of the office") count in the text.
+ * The stop rule's own test for an automatic reply (AR, ENG-3401), on machine evidence only. The headers were already read by isPersonalMail (the shared
+ * classifier: Auto-Submitted, X-Autoreply, X-Autorespond, Precedence auto_reply/junk), which every stop path asks first; this adds the subject: a mail
+ * program's exact prefix with its colon ("Automatic reply: ...", "Abwesenheitsnotiz: ..."), read after our own subject's words are taken out. The body is
+ * never read: whatever a person types ("Auto-reply: I'm not interested.", "This is an automated email. Please stop.") is a reply. A calendar answer is
+ * never an automatic reply (owner decision D7). A notice with no header and no such subject therefore counts as a reply: the agreed safe failure.
  */
-export function isAbsenceNotice(subject: string, ourSubject: string, bodyText: string): boolean {
-  if (isAbsenceSubject(subject, ourSubject)) return true;
-  const own = stripQuotedText(String(bodyText ?? '').slice(0, MAX_BODY).split('\n').slice(0, MAX_LINES).join('\n'));
-  return STRONG_OOO_PATTERNS.some((p) => p.test(own));
+export function isAbsenceNotice(subject: string, ourSubject: string): boolean {
+  if (calendarReplySignals({ subject }).length > 0) return false;
+  return autoReplySubject(subject, ourSubject);
 }
 
 // ── What they wrote ────────────────────────────────────────────────────────

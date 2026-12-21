@@ -1,3 +1,4 @@
+import { outreachPauseCode } from "./outreachPause";
 import { crmDb } from "./db";
 import { stoppedEmails } from "./outreachStop";
 import { canDestructiveCrmList } from "./crmAccessControl";
@@ -65,6 +66,7 @@ export function getSmartleadPushService(): SmartleadPushService {
     registerEvents: (apiKey, accountId, campaignId) => ensureEventWebhook(realWebhookApi, { apiKey, accountId, campaignId, baseUrl: publicBaseUrl(), secret: webhookSecret() }),
     secret: getJwtSecret(),
     enabled: smartleadPushEnabled,
+    outreachPaused: outreachPauseCode,
     now: () => new Date(),
     sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
     track: (name, job) => cronJobRegistry.track(name, job),

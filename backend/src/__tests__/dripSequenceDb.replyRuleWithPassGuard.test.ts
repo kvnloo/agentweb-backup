@@ -1,5 +1,5 @@
 /**
- * ENG-3261 merged after ENG-3401: the reply rule's conditional writes (a hold keeps `heldAt` only while the reason is the same; 'keep' ends a
+ * ENG-3261 merged after ENG-3401: the reply rule's conditional writes (a hold keeps `heldAt` only while the reason is the same; B1-M deleted 'keep', which ended a
  * `mailbox_unreadable` hold only while that is the reason) under the LinkedIn PR's pass guard (a pass that outlived its claim writes nothing), and each
  * cause's streak of failed reads kept apart (the mailbox's, the LinkedIn conversation's, the profile's).
  *
@@ -62,7 +62,8 @@ afterEach(() => {
 
 const hold = (why: 'mailbox_unreadable' | 'sender_not_allowed' | 'sender_check_unavailable', guard: any = B) =>
   dripSequenceDb.snoozeEnrollment('e1', NEXT, undefined, why, 'mailbox', guard);
-const keep = (guard: any = B) => dripSequenceDb.snoozeEnrollment('e1', NEXT, 'keep', undefined, 'mailbox', guard);
+/** ENG-3401 B1-M: our reply record could not be read after the mailbox and the LinkedIn conversation were (replaces the deleted 'keep' branch). */
+const recordHold = (guard: any = B) => dripSequenceDb.snoozeEnrollment('e1', NEXT, undefined, 'reply_record_unavailable', 'mailbox', guard, { keepProfileStreak: true });
 /** The first request carries the pass guard AND the reason, never one in place of the other, each in its own parentheses. */
 const guardedOnReason = (p: any, value: string) => {
   expect(p.ConditionExpression).toMatch(/^\(#gPassStatus = :gPassActive AND currentStep = :gPassStep AND claimedAt = :gPassClaim\) AND \(heldReason = :(why|mailbox)\)$/);
@@ -106,16 +107,16 @@ describe('a hold under the pass guard (heldAt is when the current reason began)'
   });
 
   it('the guard holds, same reason: the time the hold began is kept, the next look moves, every streak and B\'s claim end', async () => {
-    row({ heldReason: 'mailbox_unreadable', heldAt: OLD, ...streaks });
+    row({ heldReason: 'mailbox_unreadable', heldAt: OLD, holdStartedAt: OLD, ...streaks });
     await hold('mailbox_unreadable');
-    expect(rows.e1).toEqual({ enrollmentId: 'e1', status: 'active', currentStep: 0, nextSendAt: NEXT, heldReason: 'mailbox_unreadable', heldAt: OLD });
+    expect(rows.e1).toEqual({ enrollmentId: 'e1', status: 'active', currentStep: 0, nextSendAt: NEXT, heldReason: 'mailbox_unreadable', heldAt: OLD, holdStartedAt: OLD });
     expect(table.updates).toHaveLength(1);
   });
 
   it('the guard holds, the reason differs: the fallback starts the new reason now, and carries the guard too', async () => {
     row({ heldReason: 'sender_not_allowed', heldAt: OLD, ...streaks });
     await hold('mailbox_unreadable');
-    expect(rows.e1).toEqual({ enrollmentId: 'e1', status: 'active', currentStep: 0, nextSendAt: NEXT, heldReason: 'mailbox_unreadable', heldAt: NOW });
+    expect(rows.e1).toEqual({ enrollmentId: 'e1', status: 'active', currentStep: 0, nextSendAt: NEXT, heldReason: 'mailbox_unreadable', heldAt: NOW, holdStartedAt: NOW });
     expect(table.updates).toHaveLength(2);
     guardedOnReason(table.updates[0], 'mailbox_unreadable');
     guardedOnly(table.updates[1]);
@@ -151,40 +152,50 @@ describe('a hold under the pass guard (heldAt is when the current reason began)'
   });
 });
 
-describe("'keep' under the pass guard (a passing reply-check error after the mailbox and the LinkedIn conversation were read)", () => {
-  it('a stale pass cannot clear another server\'s mailbox_unreadable hold, nor its streaks', async () => {
-    const before = { ...takenByA({ heldReason: 'mailbox_unreadable', heldAt: OLD, ...streaks }) };
-    await keep();
+describe("a reply-record hold under the pass guard (B1-M: replaces 'keep'; our record of replies could not be read after the mailbox and the LinkedIn conversation were)", () => {
+  it("a stale pass cannot overwrite another server's hold, nor its streaks", async () => {
+    const before = { ...takenByA({ heldReason: 'mailbox_busy', heldAt: OLD, heldAccount: { provider: 'gmail', accountId: 'a@x.com', label: 'a@x.com' }, ...streaks }) };
+    await recordHold();
     expect(rows.e1).toEqual(before);
     expect(table.updates).toHaveLength(1);
-    guardedOnReason(table.updates[0], 'mailbox_unreadable');
+    guardedOnReason(table.updates[0], 'reply_record_unavailable');
   });
 
-  it('the guard refuses and there is no mailbox hold: nothing written (no fallback)', async () => {
+  it('the guard refuses and the reason differs: nothing written (no fallback)', async () => {
     const before = { ...takenByA({ heldReason: 'sender_not_allowed', heldAt: OLD, ...streaks }) };
-    await keep();
+    await recordHold();
     expect(rows.e1).toEqual(before);
     expect(table.updates).toHaveLength(1);
   });
 
-  it('the guard holds, mailbox hold: the hold, the mailbox and LinkedIn streaks and the claim end; the profile streak is kept', async () => {
-    row({ heldReason: 'mailbox_unreadable', heldAt: OLD, ...streaks });
-    await keep();
+  it('the guard holds, a mailbox hold: it becomes a reply-record hold from now (heldAt) while the run of read failures goes on (holdStartedAt); the mailbox and LinkedIn streaks, the account and the claim end; the profile streak is kept', async () => {
+    row({ heldReason: 'mailbox_busy', heldAt: OLD, holdStartedAt: OLD, heldDetail: 'revoked', heldAccount: { provider: 'gmail', accountId: 'a@x.com', label: 'a@x.com' }, ...streaks });
+    await recordHold();
     expect(rows.e1).toEqual({
-      enrollmentId: 'e1', status: 'active', currentStep: 0, nextSendAt: NEXT, profileCheckDeferredSince: OLD, profileCheckDeferredAt: LAST,
-    });
-    expect(table.updates).toHaveLength(1);
-  });
-
-  it('the guard holds, a sender hold: the fallback keeps the hold, ends the mailbox and LinkedIn streaks, keeps the profile streak, and carries the guard', async () => {
-    row({ heldReason: 'sender_not_allowed', heldAt: OLD, ...streaks });
-    await keep();
-    expect(rows.e1).toEqual({
-      enrollmentId: 'e1', status: 'active', currentStep: 0, nextSendAt: NEXT, heldReason: 'sender_not_allowed', heldAt: OLD,
+      enrollmentId: 'e1', status: 'active', currentStep: 0, nextSendAt: NEXT, heldReason: 'reply_record_unavailable', heldAt: NOW, holdStartedAt: OLD, // the run goes on
       profileCheckDeferredSince: OLD, profileCheckDeferredAt: LAST,
     });
     expect(table.updates).toHaveLength(2);
     guardedOnly(table.updates[1]);
+  });
+
+  it('the guard holds, the same reason again: the time it began is kept, the profile streak too', async () => {
+    row({ heldReason: 'reply_record_unavailable', heldAt: OLD, ...streaks });
+    await recordHold();
+    expect(rows.e1).toEqual({
+      enrollmentId: 'e1', status: 'active', currentStep: 0, nextSendAt: NEXT, heldReason: 'reply_record_unavailable', heldAt: OLD, holdStartedAt: NOW, // none was there: from now
+      profileCheckDeferredSince: OLD, profileCheckDeferredAt: LAST,
+    });
+    expect(table.updates).toHaveLength(1);
+  });
+
+  it("the guard holds, a sender hold: replaced by the reply-record hold, which is what holds the lead now (the deleted 'keep' left the sender hold in place)", async () => {
+    row({ heldReason: 'sender_not_allowed', heldAt: OLD, ...streaks });
+    await recordHold();
+    expect(rows.e1).toMatchObject({ holdStartedAt: NOW });
+    expect(rows.e1).toMatchObject({ heldReason: 'reply_record_unavailable', heldAt: NOW, profileCheckDeferredSince: OLD, profileCheckDeferredAt: LAST });
+    expect(rows.e1).not.toHaveProperty('mailDeferredSince');
+    expect(rows.e1).not.toHaveProperty('linkedInDeferredSince');
   });
 });
 

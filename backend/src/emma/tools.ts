@@ -6889,6 +6889,12 @@ emmaToolRegistry.register({
               return { success: false, blocked: true, error: refusal.error, reason: refusal.reason, ...(refusal.requires_confirmation ? { requires_confirmation: true, unvalidated: refusal.unvalidated, risky: refusal.risky, senderWarnings: refusal.senderWarnings } : {}) };
             }
           }
+          // ENG-3401: the account-level outreach pause (of the caller's account and the mailbox owner's), right before the limit, so a paused send uses no slot.
+          {
+            const { outreachPauseRefusal } = await import('../services/outreachPause');
+            const paused = await outreachPauseRefusal([userId, ownerUserId]);
+            if (paused) return { success: false, blocked: true, error: paused.message, reason: paused.code };
+          }
           // ENG-3401: a direct send to exactly one lead of ours carries its unsubscribe link (and List-Unsubscribe where the provider can set it).
           let unsubscribe: { body: string; headers?: Record<string, string> };
           try {
@@ -6929,6 +6935,37 @@ emmaToolRegistry.register({
       throw err;
     }
   }
+});
+
+// ENG-3401: the account-level outreach pause. Emma (and any run, scheduled or not) may PAUSE outreach; nothing an agent can call resumes it.
+emmaToolRegistry.register({
+  name: 'pause_outreach',
+  definition: {
+    name: 'pause_outreach',
+    description: 'Pause outreach for this whole account at once: emails to leads from AgentWeb (direct sends, CRM and group sends), LinkedIn invitations, messages and InMails, every sequence step, and adding leads to Smartlead or Lemlist all stop until an owner or admin resumes it in Settings. Use it when the user asks to stop, hold or pause outreach. You cannot resume it; only an owner or admin can. It does NOT stop campaigns already running inside Smartlead or Lemlist (pause those there) or X and WhatsApp messages: say so when they apply. Pausing an account that is already paused changes nothing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reason: { type: 'string', maxLength: 500, description: 'Why outreach is being paused, in a sentence (kept in the audit trail).' },
+      },
+      required: ['reason'],
+    },
+  },
+  execute: async (args: any, context?: any) => {
+    const userId = context?.userId;
+    if (!userId) throw new Error('Missing user context');
+    if (context?.restrictionProfile) return { success: false, blocked: true, error: 'Not available in a shared session.' };
+    const { cleanReason, pauseOutreach } = await import('../services/outreachPause');
+    const reason = cleanReason(args?.reason);
+    if (!reason) return { success: false, error: 'Give a reason: say why outreach is being paused.' };
+    const status = await pauseOutreach(userId, { userId, kind: 'agent', via: context?.isUnattendedRun === true ? 'emma_unattended' : 'emma' }, reason);
+    return {
+      success: true,
+      paused: status.paused,
+      ...(status.changed ? {} : { alreadyPaused: true }),
+      message: `${status.changed ? 'Outreach is now paused for this account' : 'Outreach was already paused for this account (nothing changed)'}: AgentWeb sends no email to leads, no LinkedIn invitation or message, runs no sequence step and adds no leads to Smartlead or Lemlist. Campaigns already running inside Smartlead or Lemlist keep sending until they are paused there. Only an owner or admin can resume outreach, in Settings; you cannot.`,
+    };
+  },
 });
 
 // ─── Account Memory Tools ────────────────────────────────────────

@@ -50,7 +50,7 @@ export async function checkOutreach(input: OutreachInput): Promise<OutreachCheck
     const exact = input.exactAddress?.trim().toLowerCase();
     const stops = await stoppedRecipients(input.userIds, exact ? [exact] : input.recipients); // a send to ONE lead's address judges only that address
     if (stops.length === 0) return check;
-    const notInterested = stops.filter((s) => s.kind === 'not_interested').map((s) => s.address);
+    const notInterested = stops.filter((s) => s.kind !== 'replied').map((s) => s.address); // B1-S: a request to stop (asked_to_stop) is refused as "not interested" is
     return { ...check, stopped: stops.map((s) => s.address), ...(notInterested.length > 0 ? { stoppedNotInterested: notInterested } : {}) };
   } catch (e) {
     console.error('[outreachGate] could not check who replied, not sending:', e instanceof Error ? e.name : 'UnknownError');

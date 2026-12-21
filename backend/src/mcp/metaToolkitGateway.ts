@@ -32,7 +32,7 @@ import { explainMetaError, isDiagnosticsRead } from './metaToolkitDiagnostics';
 import { getMetaHelpArticles } from './metaToolkitHelp';
 import { executeMetaToolkitWrite, isGuardedWriteRequest } from './metaToolkitWrites';
 import { runZomaTool, ZomaNotReadyError } from './zomaOnboarding';
-import { googleToolkitEnabled, META_PROVIDER, resolveProviderAccount } from './zomaProviders';
+import { googleToolkitEnabled, META_PROVIDER, resolveProviderAccount, type ConnectionRecovery } from './zomaProviders';
 import { validateZomaToken, ZOMA_TOKEN_PREFIX } from './zomaDeviceFlow';
 import { isMetaHealthTool, runMetaHealthTool } from './metaToolkitHealth';
 import { isMetaCatalogTool, runMetaCatalogTool } from './metaToolkitCatalogs';
@@ -81,7 +81,7 @@ function journeyAfterCall(userId: string, event: 'first_read' | 'first_write', p
 export class MetaToolkitAuthError extends Error {
   readonly status: 401 | 403 | 429 | 503;
   readonly retryAfterSeconds?: number;
-  constructor(message: string, status: 401 | 403 | 429 | 503, retryAfterSeconds?: number) {
+  constructor(message: string, status: 401 | 403 | 429 | 503, retryAfterSeconds?: number, readonly connectionRecovery?: ConnectionRecovery) {
     super(message);
     this.name = 'MetaToolkitAuthError';
     this.status = status;
@@ -343,7 +343,7 @@ export async function resolveMetaToolkitAdAccount(
     if (picked) return picked;
     throw new MetaToolkitRefusal(ambiguousAccountMessage(usable));
   }
-  throw new MetaToolkitAuthError(resolved.message, 403);
+  throw new MetaToolkitAuthError(resolved.message, 403, undefined, resolved.connectionRecovery);
 }
 
 /**
@@ -693,7 +693,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           journeyAfterCall(caller.userId, 'first_write', { platform: 'google_ads', toolName });
           return recorded;
         },
-        accessError: (message) => new MetaToolkitAuthError(message, 403),
+        accessError: (message, recovery) => new MetaToolkitAuthError(message, 403, undefined, recovery),
       });
       if (!googleWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'google_ads', toolName });
       return stripCredentials(googleResult);
@@ -721,7 +721,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           journeyAfterCall(caller.userId, 'first_write', { platform: 'google_ads', toolName });
           return recorded;
         },
-        accessError: (message) => new MetaToolkitAuthError(message, 403),
+        accessError: (message, recovery) => new MetaToolkitAuthError(message, 403, undefined, recovery),
       });
       if (!ytWrite && youtubeResult?.success !== false) journeyAfterCall(caller.userId, 'first_read', { platform: 'google_ads', toolName });
       return stripCredentials(youtubeResult);
@@ -745,7 +745,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           journeyAfterCall(caller.userId, 'first_write', { platform: 'x_ads', toolName: request.toolName });
           return recorded;
         },
-        accessError: (message) => new MetaToolkitAuthError(message, 403),
+        accessError: (message, recovery) => new MetaToolkitAuthError(message, 403, undefined, recovery),
         assertPublishAllowed: () => assertPublishAllowed('x_ads'),
       });
       if (!xWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'x_ads', toolName: request.toolName });
@@ -775,7 +775,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           journeyAfterCall(caller.userId, 'first_write', { platform: 'linkedin_ads', toolName: request.toolName });
           return recorded;
         },
-        accessError: (message) => new MetaToolkitAuthError(message, 403),
+        accessError: (message, recovery) => new MetaToolkitAuthError(message, 403, undefined, recovery),
         sleep: deps.sleep,
       });
       if (!liWrite && liResult?.success !== false) journeyAfterCall(caller.userId, 'first_read', { platform: 'linkedin_ads', toolName: request.toolName });
