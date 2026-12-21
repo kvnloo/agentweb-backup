@@ -263,8 +263,37 @@ describe('inside the window: pacing', () => {
     expect(today.length).toBeLessThanOrEqual(2);
     for (const at of waits.filter((a) => a >= close)) {
       expect(at).toBeGreaterThanOrEqual(opens);
-      expect(at).toBeLessThan(opens + 10 * MIN); // spread over the opening's first minutes
+      expect(at).toBeLessThan(opens + 2 * HOUR); // spread over the opening's first quarter (8-hour window)
     }
+  });
+
+  it('a lead in another zone queued first does not push the in-window leads to tomorrow (Tokyo first, then 7 New York)', async () => {
+    setNow('2026-12-21T15:00:00Z'); // Mon 10:00 New York = Tue 00:00 Tokyo... outside Tokyo's 9-17
+    (crmDb.getLeadById as jest.Mock).mockImplementation(async (_l: string, leadId: string) => ({
+      leadId, email: `${leadId.replace('lead-', 'p')}@prospect.io`, firstName: 'P', contactStatus: 'active', ...(leadId === 'lead-100' ? { timezone: 'Asia/Tokyo' } : {}),
+    }));
+    mockDb.getAllDueEnrollments.mockResolvedValue([enrollment(100), ...Array.from({ length: 7 }, (_, i) => enrollment(i + 1))] as any);
+    await processDueEnrollments();
+    expect(mockSendAsSender).toHaveBeenCalledTimes(1);
+    const waits = snoozes();
+    expect(waits.find((w) => w.id === 'enr-100')!.at).toBe(Date.parse('2026-12-22T00:00:00Z')); // Tue 9:00 Tokyo, its own window day's first position
+    const ny = waits.filter((w) => w.id !== 'enr-100').map((w) => w.at);
+    expect(ny).toHaveLength(6);
+    for (const at of ny) expect(at).toBeLessThan(Date.parse('2026-12-21T22:00:00Z')); // all today, before 17:00 New York
+  });
+
+  it('two sequences with different windows on one mailbox (18-21 and 9-17): the evening one queued first does not push the day one to tomorrow', async () => {
+    setNow('2026-12-21T15:00:00Z'); // Mon 10:00 New York
+    const day = { ...NY_WINDOW, timezoneMode: 'sequence' };
+    mockDb.getSequence.mockImplementation(async (id: string) => sequence({ sequenceId: id, sendWindow: id === 'seq-B' ? { ...day, startHour: 18, endHour: 21 } : day }) as any);
+    mockDb.getAllDueEnrollments.mockResolvedValue([enrollment(100, { sequenceId: 'seq-B' }), ...Array.from({ length: 6 }, (_, i) => enrollment(i + 1, { sequenceId: 'seq-A' }))] as any);
+    await processDueEnrollments();
+    expect(mockSendAsSender).toHaveBeenCalledTimes(1);
+    const waits = snoozes();
+    expect(waits.find((w) => w.id === 'enr-100')!.at).toBe(Date.parse('2026-12-21T23:00:00Z')); // 18:00 New York today, its window's first position
+    const a = waits.filter((w) => w.id !== 'enr-100').map((w) => w.at);
+    expect(a).toHaveLength(5);
+    for (const at of a) expect(at).toBeLessThan(Date.parse('2026-12-21T22:00:00Z'));
   });
 
   it('at its turn but the slot before ran long: it waits once for the exact moment the slot frees; missing again, it goes to the back of the queue', async () => {
@@ -291,7 +320,7 @@ describe('inside the window: pacing', () => {
    * Passes every 5 minutes, day and night, over `days` days from Mon 2026-12-21 09:00 New York, with `n` enrollments all overdue. Returns what each
    * pass handled, the sends per day, and the worst number of times one enrollment was handled in one pass and in one day.
    */
-  async function simulate(n: number, days: number, settingFor: (now: number) => unknown = () => senderSetting(50)) {
+  async function simulate(n: number, days: number, settingFor: (now: number) => unknown = () => senderSetting(50), zoneOf: (leadNumber: number) => string = () => 'all') {
     let x = n + days; // seeded, so the run is the same every time
     jest.spyOn(Math, 'random').mockImplementation(() => ((x = (Math.imul(x, 1664525) + 1013904223) >>> 0) / 2 ** 32));
     const start = Date.parse('2026-12-21T14:00:00Z');
@@ -311,9 +340,15 @@ describe('inside the window: pacing', () => {
     mockDb.advanceEnrollment.mockImplementation(async (id: string) => { due.delete(id); return true as any; });
     jest.spyOn(console, 'log').mockImplementation(() => undefined);
     const sentPerDay = Array.from({ length: days }, () => 0);
+    const sentByZone: Record<string, number[]> = {};
     const handled: number[] = [];
     let day = 0;
-    mockSendAsSender.mockImplementation(async () => { sentPerDay[day]++; return { provider: 'gmail', messageId: `m${Math.random()}` }; });
+    mockSendAsSender.mockImplementation(async (_u: string, _s: unknown, msg: { to?: string }) => {
+      sentPerDay[day]++;
+      const zone = zoneOf(Number(/^p(\d+)@/.exec(String(msg?.to ?? ''))?.[1]));
+      (sentByZone[zone] ??= Array.from({ length: days }, () => 0))[day]++;
+      return { provider: 'gmail', messageId: `m${Math.random()}` };
+    });
     for (let now = start; now < start + days * 24 * HOUR; now += 5 * MIN) {
       const d = Math.floor((now - start) / (24 * HOUR));
       if (d !== day) { day = d; dayHandled = new Map(); }
@@ -330,7 +365,7 @@ describe('inside the window: pacing', () => {
       mockDb.getAllDueEnrollments.mockResolvedValue(batch as any);
       await processDueEnrollments();
     }
-    return { handled, sentPerDay, worstInPass, worstInDay };
+    return { handled, sentPerDay, sentByZone, worstInPass, worstInDay };
   }
 
   it("a large backlog (600 on one 50-a-day mailbox) is spread over its slots: the day's limit is sent each day, and no enrollment wakes over and over", async () => {
@@ -357,6 +392,26 @@ describe('inside the window: pacing', () => {
     // About once a day each (the re-queue at the opening), never the whole backlog every pass.
     const total = r.handled.reduce((a, b) => a + b, 0);
     expect(total).toBeLessThanOrEqual(3 * 10000 + 3 * 3 * 50);
+  }, 300000);
+
+  it('3,000 waiting on one mailbox: what does not fit re-queues over the opening\'s first quarter, so no later pass handles more than a small share', async () => {
+    const r = await simulate(3000, 2);
+    expect(r.handled[0]).toBe(3000);
+    expect(Math.max(...r.handled.slice(1))).toBeLessThanOrEqual(300); // about 3000 / 24 passes in 2 hours; was ~1,500 with a 10-minute spread
+    expect(r.worstInPass).toBe(1);
+    expect(r.worstInDay).toBeLessThanOrEqual(3);
+    expect(average(r.sentPerDay)).toBeGreaterThanOrEqual(0.97 * 50);
+  }, 300000);
+
+  it('mixed zones on one mailbox (half Tokyo, half New York, 300 over 4 days): each zone sends near its limit every day, neither starves the other', async () => {
+    const tokyo = (n: number) => n % 2 === 0;
+    (crmDb.getLeadById as jest.Mock).mockImplementation(async (_l: string, leadId: string) => {
+      const n = Number(leadId.replace('lead-', ''));
+      return { leadId, email: `p${n}@prospect.io`, firstName: 'P', contactStatus: 'active', ...(tokyo(n) ? { timezone: 'Asia/Tokyo' } : {}) };
+    });
+    const r = await simulate(300, 4, () => senderSetting(16), (n) => (tokyo(n) ? 'tokyo' : 'ny'));
+    for (const zone of ['tokyo', 'ny']) for (const sent of r.sentByZone[zone]) expect(sent).toBeGreaterThanOrEqual(14); // 16 a day each (the daily limit itself is sendAsSender's)
+    expect(r.worstInPass).toBe(1);
   }, 300000);
 
   it("warmup: the queue follows the ramp (day 2 sends about 10, day 5 about 20), it does not keep day 2's pace", async () => {
