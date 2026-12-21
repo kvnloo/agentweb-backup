@@ -3,7 +3,7 @@
  * all-day, single-day and endHour 24 windows), and the fail-safe for a stored window that does not validate.
  */
 import {
-  canonicalTimezone, defaultSendWindow, describeSendWindow, effectiveSendWindow, parseSendWindowInput, parseSendWindowToolInput,
+  addWindowTime, canonicalTimezone, defaultSendWindow, describeSendWindow, effectiveSendWindow, parseSendWindowInput, parseSendWindowToolInput,
   recipientTimezoneOf, sendWindowDecision, type SequenceSendWindow,
 } from '../dripSendWindowSetting';
 
@@ -79,10 +79,7 @@ describe('recipientTimezoneOf', () => {
   it('reads the lead field or a custom field, and ignores invalid zones', () => {
     expect(recipientTimezoneOf({ timezone: 'Europe/Paris' })).toBe('Europe/Paris');
     expect(recipientTimezoneOf({ customFields: { time_zone: 'europe/madrid' } })).toBe('Europe/Madrid');
-    const kolkata = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Kolkata' }).resolvedOptions().timeZone; // 'Asia/Calcutta' on Node 22's ICU
-    expect(recipientTimezoneOf({ customFields: { timeZone: 'Asia/Kolkata' } })).toBe(kolkata);
-    // Every spelling of an alias Intl does not list is one name (the formatter caches stay small whatever the lead fields hold).
-    expect(new Set(['us/eastern', 'US/EASTERN', 'Us/Eastern', 'US/Eastern'].map((z) => recipientTimezoneOf({ timezone: z }))).size).toBe(1);
+    expect(recipientTimezoneOf({ customFields: { timeZone: 'Asia/Kolkata' } })).toBe('Asia/Kolkata'); // kept as given, never renamed to Asia/Calcutta
     expect(recipientTimezoneOf({ timezone: 'Not/AZone', customFields: { timezone: 'Europe/Rome' } })).toBe('Europe/Rome');
     expect(recipientTimezoneOf({ timezone: 'EST5EDT; rm -rf' })).toBeNull();
     expect(recipientTimezoneOf(null)).toBeNull();
@@ -148,5 +145,44 @@ describe('describeSendWindow / canonicalTimezone', () => {
   it('canonicalTimezone refuses non-strings', () => {
     expect(canonicalTimezone(42)).toBeNull();
     expect(canonicalTimezone({ toString: () => 'UTC' })).toBeNull();
+  });
+});
+
+describe('a lead zone must name a place (abbreviations count as unknown)', () => {
+  const ny: any = { days: [1, 2, 3, 4, 5], startHour: 9, endHour: 17, timezone: 'America/New_York', timezoneMode: 'recipient' };
+  it.each(['CST', 'EST', 'IST', 'PST', 'GMT', 'UTC', 'EST5EDT', 'Etc/GMT+5', 'Etc/UTC', '+05:30', 'cst'])('%s in customFields.time_zone → the sequence zone', (abbr) => {
+    expect(recipientTimezoneOf({ customFields: { time_zone: abbr } })).toBeNull();
+    expect(sendWindowDecision(ny, { customFields: { time_zone: abbr } }, new Date('2026-12-21T15:00:00Z')).timezone).toBe('America/New_York');
+  });
+  it('place names are accepted (also old ones such as US/Eastern), and keep their spelling', () => {
+    expect(recipientTimezoneOf({ customFields: { time_zone: 'Asia/Shanghai' } })).toBe('Asia/Shanghai');
+    expect(recipientTimezoneOf({ timezone: 'US/Eastern' })).toBe('US/Eastern');
+    expect(recipientTimezoneOf({ timezone: 'europe/kyiv' })).toMatch(/^europe\/kyiv$/i); // Intl's listed spelling if it lists it, else as given
+  });
+  it('the sequence\'s own zone may still be UTC', () => {
+    expect(canonicalTimezone('UTC')).toBe('UTC');
+    expect(canonicalTimezone('Asia/Kolkata')).toBe('Asia/Kolkata');
+  });
+});
+
+describe('addWindowTime (queue positions across days)', () => {
+  const ny: any = { days: [1, 2, 3, 4, 5], startHour: 9, endHour: 17, timezone: 'America/New_York', timezoneMode: 'sequence' };
+  const at = (iso: string) => new Date(iso);
+  it('inside the window it simply adds', () => {
+    expect(addWindowTime(ny, null, at('2026-12-21T15:00:00Z'), 60 * 60e3).toISOString()).toBe('2026-12-21T16:00:00.000Z');
+  });
+  it('time past the close carries to the next opening (Friday → Monday)', () => {
+    // Fri 16:00 NY + 2 h of window time = Mon 10:00 NY.
+    expect(addWindowTime(ny, null, at('2026-12-25T21:00:00Z'), 2 * 60 * 60e3).toISOString()).toBe('2026-12-28T15:00:00.000Z');
+  });
+  it('a start outside the window begins at the opening', () => {
+    expect(addWindowTime(ny, null, at('2026-12-19T15:00:00Z'), 30 * 60e3).toISOString()).toBe('2026-12-21T14:30:00.000Z');
+  });
+  it('weeks are skipped arithmetically: 41 h of window time from Monday 9:00 = the next Monday 10:00', () => {
+    expect(addWindowTime(ny, null, at('2026-12-21T14:00:00Z'), 41 * 60 * 60e3).toISOString()).toBe('2026-12-28T15:00:00.000Z');
+  });
+  it('an all-day window adds straight through', () => {
+    const all: any = { ...ny, days: [0, 1, 2, 3, 4, 5, 6], startHour: 0, endHour: 24 };
+    expect(addWindowTime(all, null, at('2026-12-21T15:00:00Z'), 50 * 60 * 60e3).toISOString()).toBe('2026-12-23T17:00:00.000Z');
   });
 });

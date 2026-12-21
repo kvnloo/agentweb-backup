@@ -153,7 +153,7 @@ describe('a sequence without a send window (every existing sequence)', () => {
 });
 
 describe('outside the window', () => {
-  it('waits for the next opening (Monday 9:00 New York, spread over at most 10 minutes): nothing sent, no daily or pacing slot, hold kept', async () => {
+  it('waits for the next opening (Monday 9:00 New York, within its first slot): nothing sent, no daily or pacing slot, hold kept', async () => {
     setNow('2026-12-19T15:00:00Z'); // Sat 10:00 New York
     mockDb.getAllDueEnrollments.mockResolvedValue([enrollment(1)] as any);
     const stats = await processDueEnrollments();
@@ -163,7 +163,7 @@ describe('outside the window', () => {
     const [s] = snoozes();
     expect(s.mode).toBe('next_only'); // only the next look moves: holds and streaks stay, as the checks that would change them did not run
     expect(s.at).toBeGreaterThanOrEqual(Date.parse('2026-12-21T14:00:00Z'));
-    expect(s.at).toBeLessThan(Date.parse('2026-12-21T14:10:00Z'));
+    expect(s.at).toBeLessThan(Date.parse('2026-12-21T14:30:00Z')); // 16 a day over 8 hours: the first 30-minute slot
     expect(mockDb.snoozeEnrollment.mock.calls[0][5]).toEqual({ step: 0, claimedAt: expect.any(String) }); // only while this pass holds the row
   });
 
@@ -226,12 +226,46 @@ describe('inside the window: pacing', () => {
     expect(slot - Date.now()).toBeLessThanOrEqual(36 * MIN);
     const waits = snoozes();
     expect(waits).toHaveLength(9);
-    for (const w of waits) {
+    waits.forEach((w, k) => {
       expect(w.mode).toBe('next_only'); // the cheap look, before any mailbox read
-      expect(w.at).toBeGreaterThanOrEqual(slot);
-      expect(w.at).toBeLessThan(slot + 36 * MIN);
-    }
+      // The k-th to wait is told the k-th slot after the next free one: each wakes about once, at its turn, not all together every slot.
+      expect(w.at).toBeGreaterThanOrEqual(slot + k * 30 * MIN);
+      expect(w.at).toBeLessThan(slot + (k + 1) * 30 * MIN);
+    });
   });
+
+  it('a large backlog (600 on one 50-a-day mailbox) is spread over its slots: after the first pass each pass handles a few, not the whole backlog', async () => {
+    (settingsService.getSetting as jest.Mock).mockResolvedValue(senderSetting(50)); // 8 h / 50 → a slot about every 9.6 minutes
+    let now = Date.parse('2026-12-21T14:00:00Z'); // Mon 09:00 New York
+    const N = 600;
+    const due = new Map(Array.from({ length: N }, (_, i) => [`enr-${i + 1}`, { e: enrollment(i + 1), at: Date.parse('2026-12-18T15:00:00Z') }]));
+    mockDb.snoozeEnrollment.mockImplementation(async (id: string, at: string) => { due.get(id)!.at = Date.parse(at); return true as any; });
+    mockDb.advanceEnrollment.mockImplementation(async (id: string) => { due.delete(id); return true as any; });
+    jest.spyOn(console, 'log').mockImplementation(() => undefined);
+    const handled: number[] = [];
+    let sent = 0;
+    mockSendAsSender.mockImplementation(async () => { sent++; return { provider: 'gmail', messageId: `m${sent}` }; });
+    const firstDay = { handled: 0, sent: 0 };
+    for (let day = 0; day < 2; day++) {
+      const open = now;
+      for (; now < open + 8 * HOUR; now += 5 * MIN) {
+        setNow(new Date(now).toISOString());
+        const batch = [...due.values()].filter((d) => d.at <= now).map((d) => d.e);
+        handled.push(batch.length);
+        mockDb.getAllDueEnrollments.mockResolvedValue(batch as any);
+        await processDueEnrollments();
+      }
+      if (day === 0) Object.assign(firstDay, { handled: handled.reduce((a, b) => a + b, 0), sent });
+      now = open + 24 * HOUR;
+    }
+    expect(handled[0]).toBe(N); // the first pass sees them all once (they were all due)
+    expect(Math.max(...handled.slice(1))).toBeLessThanOrEqual(6);
+    expect(firstDay.sent).toBeGreaterThanOrEqual(45); // the day's limit, near enough
+    expect(sent - firstDay.sent).toBeGreaterThanOrEqual(45);
+    // Wakes after the first pass: about one per send (plus a few that lost a slot), never the backlog every slot.
+    const wakes = handled.slice(1).reduce((a, b) => a + b, 0);
+    expect(wakes).toBeLessThanOrEqual(3 * sent);
+  }, 60000);
 
   it('the backlog drains one slot at a time across passes (never more than one send per slot)', async () => {
     let now = Date.parse('2026-12-21T14:00:00Z');
@@ -246,7 +280,8 @@ describe('inside the window: pacing', () => {
       await processDueEnrollments();
     }
     expect(sendTimes).toHaveLength(6);
-    for (let i = 1; i < sendTimes.length; i++) expect(sendTimes[i] - sendTimes[i - 1]).toBeGreaterThanOrEqual(24 * MIN);
+    // 30 minutes ± 20%, less at most one pass that a slot may be measured back to (when it freed between two passes).
+    for (let i = 1; i < sendTimes.length; i++) expect(sendTimes[i] - sendTimes[i - 1]).toBeGreaterThanOrEqual(19 * MIN);
     expect(sendTimes.every((t) => t >= Date.parse('2026-12-21T14:00:00Z') && t < Date.parse('2026-12-21T22:00:00Z'))).toBe(true);
   });
 

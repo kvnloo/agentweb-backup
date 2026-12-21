@@ -110,7 +110,7 @@ import { summarizeSequence } from "../services/crmSequenceRead";
 const NY = { days: [1, 2, 3, 4, 5], startHour: 9, endHour: 17, timezone: "America/New_York", timezoneMode: "recipient" };
 
 describe("manage_crm_sequence send_window", () => {
-  it("create without send_window leaves it to the route default (nothing sent in the body)", async () => {
+  it("create without send_window: no window (nothing sent in the body; the route stores none)", async () => {
     const r = await run({ action: "create", name: "Seq", steps: step });
     expect(r.success).toBe(true);
     expect("sendWindow" in postCalls[0]).toBe(false);
@@ -148,6 +148,27 @@ describe("manage_crm_sequence send_window", () => {
     const r = await run({ action: "update", sequence_id: "seq-1", send_window: { days: ["mon", "fri"], start_hour: 10, end_hour: 16 } });
     expect(r.success).toBe(true);
     expect(putCalls[0].sendWindow).toEqual({ days: [1, 5], startHour: 10, endHour: 16, timezone: "Europe/London", timezoneMode: "sequence" });
+  });
+
+  it("update with only start_hour moves only the opening hour (the rest keeps the stored window)", async () => {
+    storedSequence = baseSequence({ sendWindow: NY });
+    const r = await run({ action: "update", sequence_id: "seq-1", send_window: { start_hour: 8 } });
+    expect(r.success).toBe(true);
+    expect(putCalls[0].sendWindow).toEqual({ ...NY, startHour: 8 });
+  });
+
+  it("a partial window on a sequence that has none says what is missing", async () => {
+    storedSequence = baseSequence({});
+    const r = await run({ action: "update", sequence_id: "seq-1", send_window: { start_hour: 8 } });
+    expect(r.success).toBe(false);
+    expect(r.error).toMatch(/send_window\.days/);
+    expect(putCalls).toHaveLength(0);
+  });
+
+  it("the tool tells the agent to propose a window for cold outreach and to state it when set", () => {
+    const tool = (mcpToolRegistry.getTool("manage_crm_sequence") as any).definition;
+    expect(tool.description).toMatch(/cold outreach to prospects, PROPOSE a window/);
+    expect(tool.description).toMatch(/tell the user the window/);
   });
 
   it("preview_activation shows the window", async () => {
