@@ -126,6 +126,11 @@ export function leadHasVariable(lead: Record<string, any>, varName: string): boo
   return val != null && val !== '';
 }
 
+/** The standard unsubscribe footer appended to an email that has no unsubscribe link of its own. */
+export function defaultUnsubscribeFooterHtml(unsubscribeUrl: string): string {
+  return `<div style="text-align:center;margin-top:40px;padding-top:20px;border-top:1px solid #eee;font-size:12px;color:#999;"><a href="${unsubscribeUrl}" style="color:#999;">Unsubscribe</a> from future emails</div>`;
+}
+
 /**
  * Inject an unsubscribe URL into HTML email content using a three-step strategy:
  * 1. Replace {{unsubscribeUrl}} template variable if present anywhere in the HTML
@@ -162,7 +167,7 @@ export function injectUnsubscribeUrl(html: string, unsubscribeUrl: string, fallb
   // Step 3: no unsubscribe link found — append a footer
   const footer = fallbackFooterHtml
     ? fallbackFooterHtml.replace(/\{\{unsubscribeUrl\}\}/gi, unsubscribeUrl)
-    : `<div style="text-align:center;margin-top:40px;padding-top:20px;border-top:1px solid #eee;font-size:12px;color:#999;"><a href="${unsubscribeUrl}" style="color:#999;">Unsubscribe</a> from future emails</div>`;
+    : defaultUnsubscribeFooterHtml(unsubscribeUrl);
 
   return html.replace(/<\/body>/i, `${footer}</body>`) + (/<\/body>/i.test(html) ? '' : footer);
 }
@@ -277,6 +282,9 @@ const VARIABLE_ALIASES: Record<string, string> = {
   'Last name': 'lastName',
 };
 
+/** The lead field a merge variable reads: "first name" reads firstName. Any other name is its own field. */
+export const leadFieldOf = (varName: string): string => (Object.prototype.hasOwnProperty.call(VARIABLE_ALIASES, varName) ? VARIABLE_ALIASES[varName] : varName);
+
 /**
  * Injects <meta name="color-scheme" content="light"> into the <head> if not already present.
  * Opts the email out of dark-mode inversion in Apple Mail / iOS Mail.
@@ -297,32 +305,129 @@ export function injectColorSchemeMeta(html: string): string {
   return html;
 }
 
-export function substituteVariables(template: string, lead: Record<string, any>): string {
+/**
+ * ENG-3401: the merge-variable spellings the drip worker fills, for error messages. Derived from the same tables
+ * substituteVariables reads, so the list cannot drift from the renderer.
+ */
+export const SUPPORTED_VARIABLE_SPELLINGS: readonly string[] = [
+  ...STANDARD_FIELDS.map((f) => `{{${f}}}`),
+  ...Object.keys(VARIABLE_ALIASES).map((a) => `{{${a}}}`),
+  '{{customFields.<field name>}}',
+  '{{unsubscribeUrl}} (email body only)',
+  '{{unsubscribe_url}} (email body only)',
+];
+
+const PROBE_UNSUBSCRIBE_URL = 'https://unsubscribe.invalid/probe';
+
+/**
+ * ENG-3401: the {{...}} tokens that would reach a recipient as literal text. Decided by RENDERING the template the way
+ * the drip worker does (substituteVariables, then, for an email body, the unsubscribe link) with an empty lead, and
+ * reading what is left; not by a second list of "known" names. A list can disagree with the renderer ({{ firstName }}
+ * with spaces passes a trimmed name check but is never replaced; {{unsubscribeUrl}} is replaced in a body, not in a
+ * subject); the renderer cannot disagree with itself. Strict: anything left between double braces is reported, and so is
+ * an unclosed "{{" (it also reaches the lead as typed).
+ */
+export function unrenderedTokens(template: string, where: 'subject' | 'body' | 'text'): string[] {
+  if (!template || typeof template !== 'string') return [];
+  let rendered = substituteVariables(template, {});
+  if (where === 'body') rendered = rendered.replace(/\{\{unsubscribe(?:Url|_url)\}\}/gi, PROBE_UNSUBSCRIBE_URL);
+  const found = new Set<string>();
+  const balanced = /\{\{[^{}]*\}\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = balanced.exec(rendered)) !== null) found.add(m[0].length > 80 ? `${m[0].slice(0, 77)}...` : m[0]);
+  // A stray "{{" (an unclosed token) is reported too. A stray "}}" is not: minified CSS in an email body ends nested
+  // rules with "}}" (@media(...){.a{color:red}}), so judging it would refuse ordinary HTML.
+  const rest = rendered.replace(balanced, '');
+  const at = rest.indexOf('{{');
+  if (at >= 0) found.add(rest.slice(at, at + 40).replace(/\s+/g, ' '));
+  return Array.from(found);
+}
+
+/** The minimal step shape the check reads (dripSequenceDb.SequenceStep, or a step from a request body). */
+export interface VariableCheckedStep {
+  channel?: unknown;
+  subject?: unknown;
+  bodyHtml?: unknown;
+  messageText?: unknown;
+}
+
+/**
+ * ENG-3401: the tokens in one step that the worker would send as literal text. Only the fields the worker renders for
+ * the step's channel are read (normalised the same way as dripSequenceWorker): subject + body for an email step, the
+ * message for a LinkedIn step. A leftover field of the other channel is never sent, so it is not judged.
+ */
+export function unsupportedVariablesInStep(step: VariableCheckedStep | null | undefined): string[] {
+  if (!step || typeof step !== 'object') return [];
+  const text = (v: unknown) => (typeof v === 'string' ? v : '');
+  const channel = String(step.channel ?? 'email').trim().toLowerCase();
+  if (channel === 'linkedin') return unrenderedTokens(text(step.messageText), 'text');
+  return Array.from(new Set([
+    ...unrenderedTokens(text(step.subject), 'subject'),
+    ...unrenderedTokens(text(step.bodyHtml), 'body'),
+  ]));
+}
+
+/** ENG-3401: every token, across all steps, that would reach a recipient as literal text (deduplicated, in order). */
+export function unsupportedVariablesInSteps(steps: unknown): string[] {
+  if (!Array.isArray(steps)) return [];
+  const found = new Set<string>();
+  for (const step of steps) for (const t of unsupportedVariablesInStep(step as VariableCheckedStep)) found.add(t);
+  return Array.from(found);
+}
+
+/** ENG-3401: the 422 body every route returns when a sequence holds tokens the worker would send as literal text. */
+export function unsupportedVariablesError(tokens: string[], action: string): {
+  error: 'unsupported_variables'; code: 'unsupported_variables'; message: string; unsupported: string[]; supported: readonly string[];
+} {
+  return {
+    error: 'unsupported_variables',
+    code: 'unsupported_variables',
+    message:
+      `Cannot ${action}: the sequence contains ${tokens.length === 1 ? 'a merge variable' : 'merge variables'} that would be sent to leads as literal text: ` +
+      `${tokens.join(', ')}. Replace or remove ${tokens.length === 1 ? 'it' : 'them'}. Supported: ${SUPPORTED_VARIABLE_SPELLINGS.join(', ')}.`,
+    unsupported: tokens,
+    supported: SUPPORTED_VARIABLE_SPELLINGS,
+  };
+}
+
+const escapeForRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** {{field}}, {{alias}} or {{customFields.name}}. A name never runs into the next token, so a long run of unclosed ones costs linear time. */
+const MERGE_TOKEN = new RegExp(
+  `\\{\\{(?:(${STANDARD_FIELDS.map(escapeForRegExp).join('|')})|(${Object.keys(VARIABLE_ALIASES).map(escapeForRegExp).join('|')})|customFields\\.((?:(?!\\{\\{customFields\\.)[^}])+))\\}\\}`,
+  'g',
+);
+
+export interface SubstituteOptions {
+  /**
+   * ENG-3261, LinkedIn notes: each value on one line, without control characters; a standard field (name, company, title and the like) at most this many
+   * characters. A custom field is not capped: it is bounded by the limit of the whole text, which the caller checks after merging.
+   */
+  valueMaxChars?: number;
+  /** Told of each standard-field value longer than `valueMaxChars`, so the caller can refuse the text rather than send a value cut short. */
+  onValueTooLong?: (value: string) => void;
+}
+
+/**
+ * One pass over the template: a value is put in as it is written. It is never read as a merge field itself, and `$&` or `$'` in a name stay literal.
+ */
+export function substituteVariables(template: string, lead: Record<string, any>, options: SubstituteOptions = {}): string {
   if (!template) return template;
-
-  let result = template;
-
-  // Replace standard fields: {{firstName}}, {{lastName}}, etc.
-  for (const field of STANDARD_FIELDS) {
-    const regex = new RegExp(`\\{\\{${field}\\}\\}`, 'g');
-    result = result.replace(regex, lead[field] != null ? String(lead[field]) : '');
-  }
-
-  // Replace aliased field names: {{first name}}, {{last name}}, etc.
-  for (const [alias, canonical] of Object.entries(VARIABLE_ALIASES)) {
-    const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const regex = new RegExp(`\\{\\{${escaped}\\}\\}`, 'g');
-    result = result.replace(regex, lead[canonical] != null ? String(lead[canonical]) : '');
-  }
-
-  // Replace custom fields: {{customFields.xxx}}
-  result = result.replace(/\{\{customFields\.([^}]+)\}\}/g, (_match, fieldName) => {
+  const shown = (value: unknown, capped = true): string => {
+    if (value == null) return '';
+    const text = String(value);
+    if (!options.valueMaxChars) return text;
+    const oneLine = text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!capped) return oneLine;
+    const chars = Array.from(oneLine);
+    if (chars.length > options.valueMaxChars) options.onValueTooLong?.(oneLine);
+    return chars.slice(0, options.valueMaxChars).join('').trim();
+  };
+  return template.replace(MERGE_TOKEN, (_token, field?: string, alias?: string, custom?: string) => {
+    if (field) return shown(lead[field]);
+    if (alias) return shown(lead[VARIABLE_ALIASES[alias]]);
     const customFields = lead.customFields;
-    if (customFields && typeof customFields === 'object' && fieldName in customFields) {
-      return String(customFields[fieldName]);
-    }
-    return '';
+    if (!customFields || typeof customFields !== 'object' || !((custom as string) in customFields)) return '';
+    const value = customFields[custom as string];
+    return options.valueMaxChars ? shown(value, false) : String(value); // as before: a field that is there but empty reads as written
   });
-
-  return result;
 }

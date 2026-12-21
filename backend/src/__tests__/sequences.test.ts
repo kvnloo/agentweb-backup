@@ -12,6 +12,8 @@ import { settingsService } from '../services/settingsService';
 
 // ─── Mocks ────────────────────────────────────────────────────────────────────
 
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../middleware/auth', () => ({
   authenticateToken: (req: any, _res: any, next: any) => {
     req.user = { userId: 'user-123', email: 'test@acme.io' };
@@ -29,9 +31,11 @@ jest.mock('../services/agentMode/linkedInDailyVolumeGate', () => ({
   resolveLinkedInAccountForWrite: (...args: any[]) => mockResolveLinkedInAccountForWrite(...args),
 }));
 
-jest.mock('../services/settingsService', () => ({
-  settingsService: { getSetting: jest.fn(), setSetting: jest.fn() },
-}));
+jest.mock('../services/settingsService', () => {
+  const getSetting = jest.fn();
+  // ENG-3401: the same stored value as getSetting, read consistently (a mailbox send checks its limit on it).
+  return { settingsService: { getSetting, getSettingConsistent: (name: string) => getSetting(name), setSetting: jest.fn() } };
+});
 
 const mockGetEmailProvider = jest.fn();
 jest.mock('../services/emailProviderService', () => ({
@@ -1317,6 +1321,10 @@ describe('POST /:sequenceId/steps/test-email', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     (settingsService.getSetting as jest.Mock).mockResolvedValue(undefined);
+    // ENG-3401: the sender's domain is the account's own, and every recipient is looked up across the account.
+    const { crmDb, userDb } = require('../services/db');
+    userDb.getUserById = jest.fn().mockResolvedValue({ userId: 'user-123', email: 'test@acme.io', emailDomains: [{ domain: 'test.com' }] });
+    crmDb.findAllLeadsByEmail = jest.fn().mockResolvedValue([]);
   });
 
   const validBody = {

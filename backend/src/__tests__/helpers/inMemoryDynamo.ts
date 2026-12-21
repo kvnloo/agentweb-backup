@@ -102,12 +102,15 @@ function writeUpdatePath(item: Record<string, any>, token: string, names: Record
 }
 
 /**
- * `attribute_exists(x) AND attribute_not_exists(y) AND #a = :b AND size(#l) = :n`,
- * plus one parenthesised disjunction: `(attribute_not_exists(#a) OR #a = :a)`.
+ * `attribute_exists(x) AND attribute_not_exists(y) AND #a = :b AND size(#l) = :n`, joined with AND and OR in any case and grouped with parentheses at any
+ * depth, read as DynamoDB reads them: AND binds tighter than OR, and a group in parentheses is one operand.
  *
  * ENG-1363 added the OR — "still unset" has to match both an absent attribute and
  * an empty string. Splitting only on AND silently treated the whole disjunction as
  * one unrecognised clause, so the harness has to learn it or it throws.
+ *
+ * ENG-3261: a guarded drip write sends `(guard) AND (its own condition)`, a group holding AND. Splitting on every AND, also one inside a group, cut that into
+ * halves that throw; so groups are read whole, and a keyword inside one splits only that group.
  */
 function evaluateCondition(
   expression: string | undefined,
@@ -116,11 +119,56 @@ function evaluateCondition(
   values: Record<string, any>,
 ): boolean {
   if (!expression) return true;
-  return expression.split(/\s+AND\s+/i).every((rawClause) =>
-    evaluateClause(rawClause.trim(), item, names, values),
-  );
+  return evaluateExpression(expression.trim(), item, names, values);
 }
 
+function evaluateExpression(
+  expression: string,
+  item: Record<string, any> | undefined,
+  names: Record<string, string>,
+  values: Record<string, any>,
+): boolean {
+  const ors = splitOutsideParens(expression, 'OR');
+  if (ors.length > 1) return ors.some((part) => evaluateExpression(part, item, names, values));
+  const ands = splitOutsideParens(expression, 'AND');
+  if (ands.length > 1) return ands.every((part) => evaluateExpression(part, item, names, values));
+  if (wrappedInParens(expression)) return evaluateExpression(expression.slice(1, -1).trim(), item, names, values);
+  return evaluateClause(expression, item, names, values);
+}
+
+/** The parts of `expression` between the uses of `keyword` (in any case) that are outside every pair of parentheses, trimmed. */
+function splitOutsideParens(expression: string, keyword: 'AND' | 'OR'): string[] {
+  // The text inside parentheses (the parentheses too) is blanked out, keeping every index, so only a top-level keyword is found.
+  let depth = 0;
+  let masked = '';
+  for (let i = 0; i < expression.length; i++) {
+    const ch = expression[i];
+    if (ch === '(') depth++;
+    masked += depth > 0 ? '\u0000' : ch;
+    if (ch === ')') depth--;
+  }
+  const parts: string[] = [];
+  let start = 0;
+  for (const m of masked.matchAll(new RegExp(`\\s+${keyword}\\s+`, 'gi'))) {
+    parts.push(expression.slice(start, m.index).trim());
+    start = (m.index as number) + m[0].length;
+  }
+  parts.push(expression.slice(start).trim());
+  return parts;
+}
+
+/** `(…)` whose first parenthesis closes at its last character: one group, not `(a) AND (b)`. */
+function wrappedInParens(expression: string): boolean {
+  if (!expression.startsWith('(') || !expression.endsWith(')')) return false;
+  let depth = 0;
+  for (let i = 0; i < expression.length; i++) {
+    if (expression[i] === '(') depth++;
+    else if (expression[i] === ')' && --depth === 0) return i === expression.length - 1;
+  }
+  return false;
+}
+
+/** One comparison or function, with no AND or OR outside a function's own parentheses. */
 function evaluateClause(
   clause: string,
   item: Record<string, any> | undefined,
@@ -128,26 +176,6 @@ function evaluateClause(
   values: Record<string, any>,
 ): boolean {
   {
-    // A parenthesised disjunction. Only unwrapped when it actually contains OR, so
-    // any other parenthesised form still reaches the matchers below and throws
-    // rather than being silently accepted.
-    if (clause.startsWith('(') && clause.endsWith(')')) {
-      const inner = clause.slice(1, -1).trim();
-      if (/\s+OR\s+/i.test(inner)) {
-        return inner
-          .split(/\s+OR\s+/i)
-          .some((part) => evaluateClause(part.trim(), item, names, values));
-      }
-    }
-
-    // A bare top-level OR (not already inside its own parens, which the branch above
-    // handles) -- DynamoDB's real precedence is more general than this, but every
-    // condition in this codebase is either a single clause, an AND of clauses, or
-    // (as of the per-owner slot counter) one unparenthesized OR of two clauses.
-    if (/\s+OR\s+/i.test(clause)) {
-      return clause.split(/\s+OR\s+/i).some((part) => evaluateClause(part.trim(), item, names, values));
-    }
-
     let match = clause.match(/^attribute_not_exists\(\s*([^)]+?)\s*\)$/i);
     if (match) {
       return item === undefined || readConditionPath(item, match[1], names) === undefined;
@@ -169,11 +197,14 @@ function evaluateClause(
       return readConditionPath(item, match[1], names) === values[match[2]];
     }
 
-    match = clause.match(/^([#A-Za-z0-9_.[\]]+)\s*([<>])\s*(:[A-Za-z0-9_]+)$/);
+    // The right side is a value (`:v`) or another attribute of the same item (`a > b`).
+    match = clause.match(/^([#A-Za-z0-9_.[\]]+)\s*(<=|>=|<|>)\s*(:[A-Za-z0-9_]+|[#A-Za-z][#A-Za-z0-9_.[\]]*)$/);
     if (match) {
+      // As in DynamoDB: numbers compare as numbers and strings as strings (ISO times sort as text); different or missing types never match.
       const left = readConditionPath(item, match[1], names);
-      if (typeof left !== 'number') return false;
-      return match[2] === '<' ? left < values[match[3]] : left > values[match[3]];
+      const right = match[3].startsWith(':') ? values[match[3]] : readConditionPath(item, match[3], names);
+      if (!((typeof left === 'number' && typeof right === 'number') || (typeof left === 'string' && typeof right === 'string'))) return false;
+      return match[2] === '<' ? left < right : match[2] === '>' ? left > right : match[2] === '<=' ? left <= right : left >= right;
     }
 
     throw new Error(`inMemoryDynamo: unsupported ConditionExpression clause: ${clause}`);
@@ -339,6 +370,14 @@ function applyUpdateExpression(
         if (Array.isArray(item[attr])) item[attr].splice(Number(indexed[2]), 1);
         continue;
       }
+      if (target.includes('.')) {
+        // A nested path (`map.#k`, `map.#k.field`): removed inside its parent map, as in DynamoDB; nothing when the parent is not there.
+        const segments = target.split('.').map((segment) => resolveName(segment, names));
+        const leaf = segments.pop() as string;
+        const parent = segments.reduce<any>((cur, segment) => (cur !== null && typeof cur === 'object' ? cur[segment] : undefined), item);
+        if (parent !== null && typeof parent === 'object') delete parent[leaf];
+        continue;
+      }
       delete item[resolveName(target, names)];
     }
   }
@@ -361,6 +400,15 @@ function applyUpdateExpression(
     }
     item[attr] = newStringSet([...new Set([...(item[attr]?.values ?? []), ...incoming])]);
   }
+}
+
+/** A copy of an item down through its plain maps and lists (a String Set, a class instance, is kept as it is). */
+function cloneItem<T>(value: T): T {
+  if (Array.isArray(value)) return value.map((v) => cloneItem(v)) as unknown as T;
+  if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, cloneItem(v)])) as T;
+  }
+  return value;
 }
 
 export class InMemoryDynamo {
@@ -479,7 +527,7 @@ export class InMemoryDynamo {
                 code: 'ConditionalCheckFailedException',
               });
             }
-            const item = { ...(existing || params.Key) };
+            const item = cloneItem(existing || params.Key); // deep: a nested write that fails halfway must leave the stored item as it was
             applyUpdateExpression(item, params.UpdateExpression, names, values);
             if (self.maxItemBytes !== undefined && Buffer.byteLength(JSON.stringify(item), 'utf8') > self.maxItemBytes) {
               throw Object.assign(new Error('Item size to update has exceeded the maximum allowed size'), { code: 'ValidationException' });

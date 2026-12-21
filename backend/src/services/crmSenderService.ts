@@ -9,6 +9,7 @@
  */
 
 import { settingsService } from './settingsService';
+import { senderAddressProblem } from './senderAddressPolicy';
 import {
   CrmSender,
   CrmSenderConfig,
@@ -269,6 +270,31 @@ export async function resolveSenderForSend(
   }
 
   return matches.find((s) => !isMailboxSender(s)) ?? matches[0];
+}
+
+/**
+ * ENG-3401: the sender a CRM send route uses for the senderId/senderEmail/senderName a request names. A configured sender when one matches;
+ * otherwise the address the request names, as a Resend sender. Either way a Resend sender must pass senderAddressProblem (an address on one of
+ * this account's own sending domains), and `refusal` says why when it does not: the route answers 403 and sends nothing.
+ */
+export async function resolveSenderForRouteSend(
+  userId: string,
+  senderId: string | undefined,
+  senderEmail: unknown,
+  senderName: unknown,
+): Promise<{ sender: CrmSender; refusal: null } | { sender: null; refusal: string }> {
+  const resolved = await resolveSenderForSend(userId, typeof senderId === 'string' ? senderId : undefined, typeof senderEmail === 'string' ? senderEmail : '');
+  const sender: CrmSender = resolved ?? {
+    id: '__adhoc__',
+    email: typeof senderEmail === 'string' ? senderEmail : '',
+    fromName: typeof senderName === 'string' ? senderName : '',
+    senderProvider: 'resend',
+  };
+  if (!isMailboxSender(sender)) {
+    const problem = await senderAddressProblem(userId, sender.email, sender.fromName);
+    if (problem) return { sender: null, refusal: problem };
+  }
+  return { sender, refusal: null };
 }
 
 /** The one loader. Every reader of the sender blob goes through this. */

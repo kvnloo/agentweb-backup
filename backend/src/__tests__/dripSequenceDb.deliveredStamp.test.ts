@@ -86,6 +86,36 @@ describe('completeEnrollment — same contract on the terminal write', () => {
   });
 });
 
+describe('snoozeEnrollment (ENG-3401)', () => {
+  it('a profile that cannot be checked keeps a streak of its own; the mailbox was read before it, so its streak ends; the mailbox\'s leaves it alone', async () => {
+    await dripSequenceDb.snoozeEnrollment('e1', '2026-12-18T10:00:00.000Z', 'continue', undefined, 'profile');
+    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next, profileCheckDeferredAt = :now, profileCheckDeferredSince = if_not_exists(profileCheckDeferredSince, :now) REMOVE claimedAt, heldReason, heldAt, heldDetail, heldAccount, holdStartedAt, heldSend, busyCount, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt'); // ENG-3261: the LinkedIn conversation was read before it too B2 (intended): a hold's send and busy count end with it
+    await dripSequenceDb.snoozeEnrollment('e1', '2026-12-18T10:00:00.000Z', 'restart', undefined, 'profile');
+    expect(lastCall().UpdateExpression).toContain('profileCheckDeferredSince = :now');
+    await dripSequenceDb.snoozeEnrollment('e1', '2026-12-18T10:00:00.000Z', 'continue');
+    expect(lastCall().UpdateExpression).not.toContain('profileCheck');
+    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next, mailDeferredAt = :now, mailDeferredSince = if_not_exists(mailDeferredSince, :now) REMOVE claimedAt, heldReason, heldAt, heldDetail, heldAccount, holdStartedAt, heldSend, busyCount'); // B2 (intended): a hold's send and busy count end with it
+    // A step done with ends it.
+    await dripSequenceDb.advanceEnrollment('e1', 1, '2026-12-18T10:00:00.000Z', 'linkedin', false);
+    expect(lastCall().UpdateExpression).toContain('profileCheckDeferredSince, profileCheckDeferredAt');
+    await dripSequenceDb.advanceEnrollment('e1', 1, '2026-12-18T10:00:00.000Z', 'linkedin', true);
+    expect(lastCall().UpdateExpression).toContain('profileCheckDeferredSince, profileCheckDeferredAt');
+  });
+
+  it('a hold (B1-M) moves the next attempt, ends every streak, writes or removes its detail and account in both branches, and keeps the run of read failures (holdStartedAt) in both', async () => {
+    await dripSequenceDb.snoozeEnrollment('e1', '2026-12-18T10:00:00.000Z', undefined, 'mailbox_busy');
+    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next, heldAt = if_not_exists(heldAt, :now), holdStartedAt = if_not_exists(holdStartedAt, :now) REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldDetail, heldAccount, heldSend, busyCount'); // B2: a hold that names no send and no busy count removes both
+    expect(lastCall().ConditionExpression).toBe('heldReason = :why');
+    mockUpdate.mockImplementationOnce(() => ({ promise: () => Promise.reject(Object.assign(new Error('c'), { code: 'ConditionalCheckFailedException' })) }));
+    const account = { provider: 'gmail' as const, accountId: 'a@x.com', label: 'a@x.com' };
+    await dripSequenceDb.snoozeEnrollment('e1', '2026-12-18T10:00:00.000Z', undefined, 'mailbox_disconnected', 'mailbox', undefined, { detail: 'revoked', account, keepProfileStreak: true });
+    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next, heldReason = :why, heldAt = :now, heldDetail = :detail, heldAccount = :account, holdStartedAt = if_not_exists(holdStartedAt, :now) REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, heldSend, busyCount'); // B2 (intended): a hold's send and busy count end with it
+    expect(lastCall().ExpressionAttributeValues).toMatchObject({ ':detail': 'revoked', ':account': account, ':why': 'mailbox_disconnected' });
+    await dripSequenceDb.snoozeEnrollment('e1', '2026-12-18T10:00:00.000Z');
+    expect(lastCall().UpdateExpression).toBe('SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt, heldDetail, heldAccount, holdStartedAt, heldSend, busyCount'); // B2 (intended): a hold's send and busy count end with it
+  });
+});
+
 describe('exitEnrollment — an exit sends nothing', () => {
   it.each([
     ['unsubscribed', 'unsubscribed'],
@@ -100,5 +130,34 @@ describe('exitEnrollment — an exit sends nothing', () => {
     expect(p.UpdateExpression).not.toContain('SentAt = :sent');
     expect(p.ExpressionAttributeValues).not.toHaveProperty(':sent');
     expect(p.ExpressionAttributeValues[':status']).toBe(expectedStatus);
+    expect(p.UpdateExpression).not.toContain('exitNote'); // an exit without a note writes exactly what it did before
+    expect(p.ExpressionAttributeValues).not.toHaveProperty(':note');
+  });
+
+  it('ENG-3401: an exit with a note for the customer stores it as exitNote, and still records no send', async () => {
+    await dripSequenceDb.exitEnrollment('e1', 'reply_check_unavailable', 'Stopped without sending: ...');
+    const p = lastCall();
+    expect(p.UpdateExpression).toBe('SET #s = :status, exitReason = :reason, completedAt = :ts, exitNote = :note REMOVE claimedAt, heldReason, heldAt, heldDetail, heldAccount, holdStartedAt, heldSend, busyCount, linkedInWaitReason, exitCause'); // B2 (intended): a hold's send and busy count end with it, an exit with no cause removes any earlier one
+    expect(p.ExpressionAttributeValues).toMatchObject({ ':status': 'exited', ':reason': 'reply_check_unavailable', ':note': 'Stopped without sending: ...' });
+    expect(p.ExpressionAttributeValues).not.toHaveProperty(':sent');
+  });
+});
+
+describe('ENG-3401 B1-S test 5: an exit and its cause are one conditional write', () => {
+  const cause = { cause: 'reply_check_unavailable' as const, at: '2026-12-21T00:00:00.000Z' };
+  it('one UpdateItem carries the exit, the cause and the pass guard\'s condition', async () => {
+    expect(await dripSequenceDb.exitEnrollment('e1', 'reply_check_unavailable', 'note', { step: 2, claimedAt: 'c1' }, cause)).toBe(true);
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
+    const p = lastCall();
+    expect(p.UpdateExpression).toContain('exitReason = :reason');
+    expect(p.UpdateExpression).toContain('exitCause = :cause');
+    expect(p.UpdateExpression).not.toMatch(/REMOVE .*exitCause/);
+    expect(p.ExpressionAttributeValues[':cause']).toEqual(cause);
+    expect(p.ConditionExpression).toEqual(expect.any(String));
+  });
+  it('guard refused: neither the exit nor the cause is written (false, no second write)', async () => {
+    mockUpdate.mockImplementation(() => ({ promise: () => Promise.reject(Object.assign(new Error('refused'), { code: 'ConditionalCheckFailedException' })) }));
+    expect(await dripSequenceDb.exitEnrollment('e1', 'replied', undefined, { step: 2, claimedAt: 'c1' }, { cause: 'reply_rule', at: cause.at, stopKind: 'replied' })).toBe(false);
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
   });
 });

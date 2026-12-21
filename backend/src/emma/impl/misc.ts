@@ -960,6 +960,45 @@ export async function readFileContent(fileUrl: string, caller?: ReadFileCallerCo
 }
 
 /**
+ * ENG-3401: the recipients of an email from a configured sender that are CRM leads of this user: it is outreach to them (a reply by one of them stops automated
+ * outreach to them; a reply by anybody else does not). When that cannot be read every `to` address counts as a lead: recording more only lets a reply stop
+ * someone, never lets anything through.
+ */
+const OUTREACH_LEAD_LOOKUP_MS = 1500;
+/** Starts finding which of these recipients are CRM leads of this owner (what a Gmail send records as outreach). Never rejects: a failed lookup resolves to null. */
+function startLeadLookup(userId: string, to: string): Promise<string[] | null> {
+  return (async () => {
+    const { addressesOf, ourLeadRowsFor } = await import('../../services/contactGuard');
+    const leads: string[] = [];
+    for (const address of addressesOf(to)) if ((await ourLeadRowsFor([userId], address)).length > 0) leads.push(address);
+    return leads;
+  })().catch((err) => {
+    console.warn('[Emma] could not tell whether a sender email goes to a lead; recorded as outreach:', (err as Error)?.name);
+    return null;
+  });
+}
+
+/**
+ * What the send records, from a lookup started earlier: waits for it at most OUTREACH_LEAD_LOOKUP_MS counted from NOW (when the checks before the send are done,
+ * so slow checks never use up its time). Past that, or when it failed, every address is recorded as outreach (that only lets a reply stop someone).
+ */
+async function outreachLeadsOf(lookup: Promise<string[] | null>): Promise<{ outreach?: true | { leads: string[] } }> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const leads = await Promise.race([lookup, new Promise<'late'>((resolve) => { timer = setTimeout(() => resolve('late'), OUTREACH_LEAD_LOOKUP_MS); })]);
+    if (leads === 'late') {
+      console.warn('[Emma] could not tell whether a sender email goes to a lead; recorded as outreach:', 'TimeoutError');
+      return { outreach: true };
+    }
+    if (leads === null) return { outreach: true };
+    return leads.length > 0 ? { outreach: { leads } } : {};
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+
+/**
  * Send a one-off / ad-hoc email using the user's configured CRM sender(s).
  *
  * This is the counterpart to sendEmailToLead for emails that are NOT tied to a
@@ -986,7 +1025,7 @@ export async function readFileContent(fileUrl: string, caller?: ReadFileCallerCo
  */
 export async function sendEmailFromConfiguredSender(
   userId: string,
-  params: { to: string; subject?: string; html?: string; text?: string; body?: string; senderId?: string; acknowledgeUnverified?: boolean },
+  params: { to: string; subject?: string; html?: string; text?: string; body?: string; senderId?: string; acknowledgeUnverified?: boolean; unattended?: boolean },
   getCrmSendersFn: typeof getCrmSenders = getCrmSenders,
 ): Promise<any> {
   try {
@@ -1106,6 +1145,9 @@ export async function sendEmailFromConfiguredSender(
       };
     }
     const label = providerLabel(senderProvider);
+    // ENG-3401: which recipients are our leads (what a Gmail send records as outreach) is looked up while the checks below run, so it adds no wait of its own.
+    // It never rejects; its time limit starts only when the send is reached (outreachLeadsOf); a send refused below simply drops it.
+    const leadLookup = senderProvider === 'gmail' ? startLeadLookup(userId, to) : null;
 
     // ENG-673: this send names an address, not a lead, so a contact marked do-not-contact is looked up and refused here.
     const { blockedRecipients, blockedMessage, contactCheckFailureMessage } = await import('../../services/contactGuard');
@@ -1124,8 +1166,8 @@ export async function sendEmailFromConfiguredSender(
     {
       const { outreachGateRefusal } = await import('../../services/outreachReadiness');
       const refusal = await outreachGateRefusal(
-        { userIds: [userId], recipients: [to], senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt },
-        params.acknowledgeUnverified === true, { userId },
+        { userIds: [userId], recipients: [to], senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt }, // ENG-3401: nobody who replied to our outreach (stop policy `never`)
+        params.acknowledgeUnverified === true, { userId, unattended: params.unattended === true },
       );
       if (refusal) return refusal;
     }
@@ -1134,6 +1176,7 @@ export async function sendEmailFromConfiguredSender(
     // to the same daily-cap/warmup enforcement as every other send path.
     const { resolveSenderForSend } = await import('../../services/crmSenderService');
     const { sendAsSender, SenderDailyLimitExceededError } = await import('../../services/sendAsSender');
+    const { OutreachPausedError } = await import('../../services/outreachPause');
     // Fail closed rather than falling back to a synthesized sender — see the matching
     // comment in sendEmailToLead for why a null here must not become an uncapped send.
     const crmSender = await resolveSenderForSend(userId, sender.id, sender.email);
@@ -1153,11 +1196,20 @@ export async function sendEmailFromConfiguredSender(
         subject: params.subject,
         html: htmlBody,
         text: textBody,
+        // Only a Gmail send is recorded as outreach (the reply reader reads Gmail only): no lead lookup for any other sender.
+        ...(crmSender.senderProvider === 'gmail' ? await outreachLeadsOf(leadLookup ?? startLeadLookup(userId, to)) : {}),
       });
       emailId = sendResult.messageId;
     } catch (error: any) {
+      if (error instanceof OutreachPausedError) {
+        // ENG-3401: the account-level outreach pause (checked inside sendAsSender). A refusal, not a failure of the tool.
+        return { success: false, blocked: true, reason: error.unverified ? 'outreach_pause_unverified' : 'outreach_paused', code: error.unverified ? 503 : 423, message: error.unverified ? 'Could not check the outreach pause' : 'Outreach is paused', error: error.message };
+      }
+      if (error?.name === 'SenderLimitUnverifiedError') { // ENG-3401: the limit was not reached, it could not be read: same code as a direct send
+        return { success: false, reason: 'mailbox_limit_unverified', code: 503, message: 'Could not check the daily sending limit, so nothing was sent', error: error.message };
+      }
       if (error instanceof SenderDailyLimitExceededError) {
-        return { success: false, reason: 'daily_limit', code: 429, message: 'Daily sending limit reached', error: error.message };
+        return { success: false, reason: 'daily_limit', code: 429, message: error.limit === 0 ? 'Sending from this mailbox is paused (its daily limit is 0), so nothing was sent' : 'Daily sending limit reached', error: error.message };
       }
       // Translate OAuth failures into an actionable message that names the
       // affected sender. Raw errors like "unauthorized_client" / "invalid_grant"

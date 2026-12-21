@@ -443,7 +443,8 @@ describe("the filter against the independent reviewer's samples", () => {
   it.each(rows)("%s", (_name, expected, subject, text) => {
     expect(looksLikeLemlistAutoReply(subject, text)).toBe(expected === "A");
     const parsed = parseLemlistEvent(reply({ subject, text }));
-    if (expected === "R") expect(parsed.ok).toBe(true);
+    // ENG-3401 AR, owner decision D7: a calendar accept or decline is a reply, although the wording filter (unchanged) calls it a machine label.
+    if (expected === "R" || /^(?:accepted|declined|tentative)\s*:/i.test(subject ?? "")) expect(parsed.ok).toBe(true);
     else expect(parsed).toEqual({ ok: false, reason: "out_of_office" });
   });
 
@@ -742,6 +743,21 @@ describe("a machine label behind 'Re:' is not enough on its own: the subject may
     for (const subject of ["Declined: Meeting", "Accepted: Meeting", "Delivery failure: Intro", "Undeliverable - Intro", "Auto: Jane is away", "Zoho Mail Auto-Reply", "Automatic reply: Intro"]) {
       expect([subject, auto(subject, "Yes, I'd love to talk, can we meet Friday?")]).toEqual([subject, true]);
     }
+  });
+
+  it("ENG-3401 AR (D7): a calendar accept or decline is a reply; the wording filter itself is unchanged, and the rest of the machine labels still drop", () => {
+    for (const subject of ["Accepted: Meeting", "Declined: Meeting", "Tentative: Meeting", "[EXTERNAL] Accepted: Intro call"]) {
+      expect(auto(subject, "Jane has accepted this invitation.")).toBe(true);
+      const parsed = parseLemlistEvent(reply({ subject, text: "Jane has accepted this invitation." }));
+      expect([subject, parsed.ok]).toEqual([subject, true]);
+    }
+    // Behind "Re:" the words are our own subject: not a calendar answer, the filter decides as before.
+    expect(parseLemlistEvent(reply({ subject: "Re: Accepted", text: undefined })).ok).toBe(true);
+    for (const subject of ["Delivery failure: Intro", "Automatic reply: Intro", "Zoho Mail Auto-Reply"]) {
+      expect(parseLemlistEvent(reply({ subject, text: "Yes" }))).toEqual({ ok: false, reason: "out_of_office" });
+    }
+    // A daemon sender is still a bounce, calendar subject or not.
+    expect(parseLemlistEvent(reply({ subject: "Declined: Meeting", leadEmail: "mailer-daemon@googlemail.com" }))).toEqual({ ok: false, reason: "bounce" });
   });
 });
 

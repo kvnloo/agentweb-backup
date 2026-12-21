@@ -4396,7 +4396,7 @@ emmaToolRegistry.register({
     }
   },
   execute: async (args: any, context?: any) => {
-    return await leadsImpl.sendEmailToLead(args.list_id, args.lead_id, context?.userId, { acknowledgeUnverified: args.acknowledge_unverified === true && context?.isUnattendedRun !== true });
+    return await leadsImpl.sendEmailToLead(args.list_id, args.lead_id, context?.userId, { acknowledgeUnverified: args.acknowledge_unverified === true && context?.isUnattendedRun !== true, unattended: context?.isUnattendedRun === true });
   }
 });
 
@@ -4458,6 +4458,7 @@ emmaToolRegistry.register({
       body: args.body,
       senderId: args.sender_id,
       acknowledgeUnverified: args.acknowledge_unverified === true && context?.isUnattendedRun !== true,
+      unattended: context?.isUnattendedRun === true,
     });
   }
 });
@@ -6870,6 +6871,7 @@ emmaToolRegistry.register({
           if (blocked.length > 0) return { error: blockedMessage(blocked), blocked };
           // ENG-3401: cold outreach to leads must not go out unverified without the user's yes. A reply is checked like any other send (the id of an
           // earlier message proves nothing about who this one goes to). An unattended run has no user to ask, so its acknowledgement does not count.
+          // ENG-3401: nobody who replied to our outreach is written to, attended or not: a person brings them back on the contact page first.
           {
             const { outreachGateRefusal } = await import('../services/outreachReadiness');
             let sender: any;
@@ -6882,20 +6884,44 @@ emmaToolRegistry.register({
               userIds: [userId, ownerUserId], recipients: [args.to, args.cc, args.bcc],
               senderEmail: sender?.email ?? (String(args.account_id ?? '').includes('@') ? args.account_id : undefined),
               warmupStartedAt: sender?.warmupStartedAt,
-            }, args.acknowledge_unverified === true && context?.isUnattendedRun !== true, { userId });
+            }, args.acknowledge_unverified === true && context?.isUnattendedRun !== true, { userId, unattended: context?.isUnattendedRun === true });
             if (refusal) {
               return { success: false, blocked: true, error: refusal.error, reason: refusal.reason, ...(refusal.requires_confirmation ? { requires_confirmation: true, unvalidated: refusal.unvalidated, risky: refusal.risky, senderWarnings: refusal.senderWarnings } : {}) };
             }
           }
+          // ENG-3401: the account-level outreach pause (of the caller's account and the mailbox owner's), right before the limit, so a paused send uses no slot.
+          {
+            const { outreachPauseRefusal } = await import('../services/outreachPause');
+            const paused = await outreachPauseRefusal([userId, ownerUserId]);
+            if (paused) return { success: false, blocked: true, error: paused.message, reason: paused.code };
+          }
+          // ENG-3401: a direct send to exactly one lead of ours carries its unsubscribe link (and List-Unsubscribe where the provider can set it).
+          let unsubscribe: { body: string; headers?: Record<string, string> };
+          try {
+            const { unsubscribeForDirectSend } = await import('../services/directSendUnsubscribe');
+            unsubscribe = await unsubscribeForDirectSend({ userIds: [userId, ownerUserId], to: args.to, cc: args.cc, bcc: args.bcc, body: String(args.body ?? ''), isHtml: args.is_html });
+          } catch (e) {
+            console.error('[Emma] unsubscribe link could not be prepared, not sending:', e instanceof Error ? e.name : 'UnknownError');
+            return { success: false, blocked: true, error: 'Not sent: the unsubscribe link for this lead could not be prepared, so nothing was sent. Try again shortly.', reason: 'unsubscribe_unavailable' };
+          }
+          // ENG-3401: the mailbox's daily sending limit (0 = paused) applies to a direct send too, from the same counter sequence sends use. Last check before dispatch.
+          {
+            const { reserveDirectSend } = await import('../services/directSendCap');
+            const capRefusal = await reserveDirectSend(ownerUserId, args.account_id, [args.to, args.cc, args.bcc]);
+            if (capRefusal) return { success: false, blocked: true, error: capRefusal.message, reason: capRefusal.code };
+          }
           const result = await provider.sendEmail(ownerUserId, args.account_id, {
             to: args.to,
             subject: args.subject,
-            body: args.body,
+            body: unsubscribe.headers ? unsubscribe.body : args.body, // exactly as sent when no link was added
+            ...(unsubscribe.headers ? { headers: unsubscribe.headers } : {}),
             cc: args.cc,
             bcc: args.bcc,
             replyToMessageId: args.reply_to_message_id,
             isHtml: args.is_html,
           });
+          const { recordSuccessfulSend } = await import('../services/sentMessageShadow');
+          recordSuccessfulSend({ channel: 'email', userId: ownerUserId, recipients: [args.to, args.cc, args.bcc].flat().filter((v): v is string => typeof v === 'string' && !!v), providerId: result.messageId, adapter: 'emma:email' });
           return { success: true, messageId: result.messageId, threadId: result.threadId };
         }
 
@@ -6909,6 +6935,37 @@ emmaToolRegistry.register({
       throw err;
     }
   }
+});
+
+// ENG-3401: the account-level outreach pause. Emma (and any run, scheduled or not) may PAUSE outreach; nothing an agent can call resumes it.
+emmaToolRegistry.register({
+  name: 'pause_outreach',
+  definition: {
+    name: 'pause_outreach',
+    description: 'Pause outreach for this whole account at once: emails to leads from AgentWeb (direct sends, CRM and group sends), LinkedIn invitations, messages and InMails, every sequence step, and adding leads to Smartlead or Lemlist all stop until an owner or admin resumes it in Settings. Use it when the user asks to stop, hold or pause outreach. You cannot resume it; only an owner or admin can. It does NOT stop campaigns already running inside Smartlead or Lemlist (pause those there) or X and WhatsApp messages: say so when they apply. Pausing an account that is already paused changes nothing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reason: { type: 'string', maxLength: 500, description: 'Why outreach is being paused, in a sentence (kept in the audit trail).' },
+      },
+      required: ['reason'],
+    },
+  },
+  execute: async (args: any, context?: any) => {
+    const userId = context?.userId;
+    if (!userId) throw new Error('Missing user context');
+    if (context?.restrictionProfile) return { success: false, blocked: true, error: 'Not available in a shared session.' };
+    const { cleanReason, pauseOutreach } = await import('../services/outreachPause');
+    const reason = cleanReason(args?.reason);
+    if (!reason) return { success: false, error: 'Give a reason: say why outreach is being paused.' };
+    const status = await pauseOutreach(userId, { userId, kind: 'agent', via: context?.isUnattendedRun === true ? 'emma_unattended' : 'emma' }, reason);
+    return {
+      success: true,
+      paused: status.paused,
+      ...(status.changed ? {} : { alreadyPaused: true }),
+      message: `${status.changed ? 'Outreach is now paused for this account' : 'Outreach was already paused for this account (nothing changed)'}: AgentWeb sends no email to leads, no LinkedIn invitation or message, runs no sequence step and adds no leads to Smartlead or Lemlist. Campaigns already running inside Smartlead or Lemlist keep sending until they are paused there. Only an owner or admin can resume outreach, in Settings; you cannot.`,
+    };
+  },
 });
 
 // ─── Account Memory Tools ────────────────────────────────────────

@@ -3125,6 +3125,7 @@ const main = async () => {
     await createEvaluationsTable();
     await createAccountCapabilityRequirementsTable();
     await createEvalGoldenCasesTable();
+    await createSentMessagesTable();
     await createCreativesTable();
     console.log('All tables created successfully');
   } catch (error) {
@@ -4095,6 +4096,34 @@ const createEvaluationsTable = async () => {
     console.log(`Created ${params.TableName} table:`, result);
   } catch (error: any) {
     if (error.code === 'ResourceInUseException') {
+      console.log(`${params.TableName} table already exists`);
+    } else {
+      throw error;
+    }
+  }
+};
+
+// ENG-3401 — one record per successful outreach send (services/sentMessageShadow.ts, observation only; scripts/count-reply-stop-exposure.ts
+// reads it). Matches production's AW-SentMessages: HASH orgId (an org id, or USER#/ACCOUNT# when there is none), RANGE sk = SENT#<iso>#<uuid>.
+const createSentMessagesTable = async () => {
+  const params: AWS.DynamoDB.CreateTableInput = {
+    TableName: `${TABLE_PREFIX}AW-SentMessages`,
+    AttributeDefinitions: [
+      { AttributeName: 'orgId', AttributeType: 'S' },
+      { AttributeName: 'sk', AttributeType: 'S' },
+    ],
+    KeySchema: [
+      { AttributeName: 'orgId', KeyType: 'HASH' },
+      { AttributeName: 'sk', KeyType: 'RANGE' },
+    ],
+    BillingMode: 'PAY_PER_REQUEST',
+  };
+
+  try {
+    const result = await dynamodb.createTable(params).promise();
+    console.log(`Created ${params.TableName} table:`, result);
+  } catch (error) {
+    if ((error as AWS.AWSError).code === 'ResourceInUseException') {
       console.log(`${params.TableName} table already exists`);
     } else {
       throw error;

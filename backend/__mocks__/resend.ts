@@ -48,6 +48,9 @@ export class Resend {
   contacts = throwingNamespace('contacts');
   audiences = throwingNamespace('audiences');
   apiKeys = throwingNamespace('apiKeys');
+  // The SDK's raw requests (resendService reads the paged domain list through get()).
+  get = (..._args: unknown[]): never => { throw new RealResendSdkReachedError('Resend.get()'); };
+  post = (..._args: unknown[]): never => { throw new RealResendSdkReachedError('Resend.post()'); };
 
   constructor(..._args: unknown[]) {}
 }

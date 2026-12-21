@@ -7,3 +7,5 @@ const zonedTime = (v: string | undefined): number => (v && /(Z|[+-]\d\d:?\d\d)$/
 export const OUTREACH_GATE_FROM_MS = Number.isFinite(zonedTime(process.env.OUTREACH_GATE_FROM)) ? zonedTime(process.env.OUTREACH_GATE_FROM) : Date.parse('2026-12-17T00:00:00.000Z');
 /** Whether an enrollment made now is subject to the hold. */
 export const outreachGateStarted = (): boolean => Date.now() >= OUTREACH_GATE_FROM_MS;
+/** The gate date as a plain date for messages (`17 Dec 2026`, UTC). */
+export const outreachGateDateText = (): string => new Date(OUTREACH_GATE_FROM_MS).toUTCString().slice(5, 16);

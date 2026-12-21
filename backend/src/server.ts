@@ -912,6 +912,26 @@ createTestAccount().then(async () => {
         console.error('[signup-attribution] Failed to start the recovery:', error);
       }
 
+      // Zoma daily key usage: the preceding UTC day is reported once, from 00:05 UTC. A check every 15 minutes (not a timer for exactly 00:05) so that a deploy, a restart or a failed read
+      // around 00:05 is retried for up to six hours; it does something only for the one instance that wins the day's conditional claim.
+      try {
+        const { recordPreviousDayKeyUsage } = await import('./services/signupAttributionService');
+        let usageBusy = false;
+        setInterval(async () => {
+          if (!isCronEnabled() || usageBusy) return;
+          usageBusy = true;
+          try {
+            await cronJobRegistry.track('ZomaDailyKeyUsage', recordPreviousDayKeyUsage());
+          } catch (error) {
+            console.warn('[zoma-daily-usage] job failed:', error instanceof Error ? error.name : 'UnknownError');
+          } finally {
+            usageBusy = false;
+          }
+        }, 15 * 60 * 1000).unref();
+      } catch (error) {
+        console.warn('[zoma-daily-usage] setup failed:', error instanceof Error ? error.name : 'UnknownError');
+      }
+
       // ENG-3131: day-3 "your Zoma trial ends soon" email, once per trial. Hourly; a no-op until
       // ZOMA_BILLING_ENABLED=true. The marker lives on the Stripe subscription (no new table).
       setTimeout(() => {
@@ -1547,6 +1567,39 @@ createTestAccount().then(async () => {
         console.log('[outlookBounceMonitorCron] Initialized — running every 15 minutes');
       } catch (error) {
         console.error('[outlookBounceMonitorCron] Failed to initialize:', error);
+      }
+
+      // Gmail Bounce Monitor (ENG-3401 / ENG-2981) — every 15 minutes. A bounce of an email sent directly from a connected Gmail mailbox (Emma's own sends)
+      // lands in the inbox and nothing marked the address do-not-contact; this reads the delivery-failure notices and applies the same suppression for a bounce
+      // that provably names a missing recipient of an email that mailbox sent. Read-only on the mailbox, nothing stored.
+      try {
+        const { runGmailBounceMonitor } = await import('./cron/gmailBounceMonitorCron');
+        const GMAIL_BOUNCE_MONITOR_INTERVAL_MS = 15 * 60 * 1000;
+        cronJobRegistry.track('gmailBounceMonitorCron', runGmailBounceMonitor())
+          .catch(e => console.error('[gmailBounceMonitorCron] Error on first run:', e));
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('gmailBounceMonitorCron', runGmailBounceMonitor())
+            .catch(e => console.error('[gmailBounceMonitorCron] Error:', e));
+        }, GMAIL_BOUNCE_MONITOR_INTERVAL_MS);
+        console.log('[gmailBounceMonitorCron] Initialized — running every 15 minutes');
+      } catch (error) {
+        console.error('[gmailBounceMonitorCron] Failed to initialize:', error);
+      }
+
+      // LinkedIn reply watch (ENG-3261) — every 15 minutes: a LinkedIn reply to a sequence with a connection-request step ends it for that lead and is told to the
+      // owner. Read-only on LinkedIn. Off switch: setting linkedin_reply_watch_mode = off.
+      try {
+        const { runLinkedInReplyWatch } = await import('./cron/linkedInReplyWatchCron');
+        const LINKEDIN_REPLY_WATCH_INTERVAL_MS = 15 * 60 * 1000;
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('linkedInReplyWatchCron', runLinkedInReplyWatch())
+            .catch(e => console.error('[linkedInReplyWatchCron] Error:', e));
+        }, LINKEDIN_REPLY_WATCH_INTERVAL_MS);
+        console.log('[linkedInReplyWatchCron] Initialized — running every 15 minutes');
+      } catch (error) {
+        console.error('[linkedInReplyWatchCron] Failed to initialize:', error);
       }
 
       // Onboarding stuck-user detector — DISABLED 2026-05-07. Was posting one

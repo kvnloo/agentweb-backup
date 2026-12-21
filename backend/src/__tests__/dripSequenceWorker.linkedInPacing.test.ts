@@ -8,6 +8,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { processDueEnrollments, linkedInDeferRetryAt, LINKEDIN_PACER_DEFER_MS } from '../services/dripSequenceWorker';
 
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -18,6 +20,7 @@ jest.mock('../services/dripSequenceDb', () => ({
     snoozeEnrollment: jest.fn(),
     claimEnrollment: jest.fn(),
     releaseEnrollmentClaim: jest.fn(),
+    renewEnrollmentClaim: jest.fn(),
     setEnrollmentLinkedInProviderId: jest.fn(),
   },
 }));
@@ -47,7 +50,7 @@ jest.mock('../services/linkedInOutreachService', () => ({
 }));
 
 jest.mock('../services/db', () => ({
-  crmDb: { getLeadById: jest.fn() },
+  crmDb: { getLeadById: jest.fn(), findAllLeadsByEmail: async () => [] },
   userDb: { getUserById: jest.fn() },
 }));
 
@@ -62,6 +65,8 @@ jest.mock('../utils/emailVariables', () => ({
   injectUnsubscribeUrl: jest.fn((s: string) => s),
   rewriteS3ImageUrls: jest.fn((s: string) => s),
   normalizeYoutubeUrls: jest.fn((s: string) => s),
+  // ENG-3401: the worker's unrenderable-step check runs for real (fixtures must be renderable).
+  unsupportedVariablesInStep: jest.requireActual('../utils/emailVariables').unsupportedVariablesInStep,
 }));
 
 import { dripSequenceDb } from '../services/dripSequenceDb';
@@ -94,6 +99,7 @@ beforeEach(() => {
   mockDb.getAllDueEnrollments.mockResolvedValue([enrollment as any]);
   mockDb.getSequence.mockResolvedValue(sequence as any);
   mockDb.claimEnrollment.mockResolvedValue(true);
+  mockDb.renewEnrollmentClaim.mockResolvedValue(true); // ENG-3261: this pass still holds the enrollment right before its send
   mockLi.resolveAccountId.mockResolvedValue('acct-1' as any);
   mockLi.resolveProviderId.mockResolvedValue('prov-1' as any);
   mockLi.sendMessage.mockResolvedValue(undefined as any);
@@ -117,15 +123,18 @@ describe('ENG-2529 AC1: drip LinkedIn sends call the shared gate before sending'
     expect(mockDb.advanceEnrollment.mock.calls.length + mockDb.completeEnrollment.mock.calls.length).toBe(1);
   });
 
-  it('a shared-pool account the owner does not hold is still held to the hourly pacer', async () => {
+  it('an account the owner neither holds nor shares is refused at the gate: nothing is sent, the step waits', async () => {
     mockResolveLinkedInAccountForWrite.mockResolvedValue(null);
-    mockReserveWriteSlot.mockResolvedValue({ allowed: false, reason: 'hourly ceiling' });
+    (mockDb as any).waitForLinkedIn = jest.fn().mockResolvedValue(undefined);
 
     await processDueEnrollments();
 
-    expect(mockReserveWriteSlot).toHaveBeenCalledWith('acct-1');
+    expect(mockLi.resolveAccountId).toHaveBeenCalledWith('user-1', { ownOnly: true });
     expect(mockLi.sendMessage).not.toHaveBeenCalled();
-    expect(mockDb.snoozeEnrollment).toHaveBeenCalledTimes(1);
+    expect(mockReserveWriteSlot).not.toHaveBeenCalled();
+    expect(mockDb.advanceEnrollment).not.toHaveBeenCalled();
+    expect(mockDb.completeEnrollment).not.toHaveBeenCalled();
+    expect((mockDb as any).waitForLinkedIn).toHaveBeenCalledTimes(1); // ENG-3261: a bounded wait, then passed over with a note
   });
 });
 
@@ -158,14 +167,20 @@ describe('ENG-2529 AC2: a refusal defers the enrollment, never sends/fails/advan
     expect(mockDb.completeEnrollment).not.toHaveBeenCalled();
     expect(mockDb.exitEnrollment).not.toHaveBeenCalled();
     expect(mockDb.releaseEnrollmentClaim).not.toHaveBeenCalled();
-    expect(mockDb.snoozeEnrollment).toHaveBeenCalledWith('enroll-1', expect.any(String));
+    expect(mockDb.snoozeEnrollment).toHaveBeenCalledWith('enroll-1', expect.any(String), undefined, undefined, 'mailbox', expect.objectContaining({ step: 0, claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
     // the reason is recorded
     expect(logs.some((l) => l.includes('Deferred enrollment enroll-1') && l.includes(gate) && l.includes('limit hit'))).toBe(true);
   });
 
-  it('daily cap defers to next UTC midnight; pacer defers briefly', () => {
+  it('daily cap defers to next UTC midnight (spread over its first half hour, ENG-3261); pacer defers briefly', () => {
     const now = new Date('2026-10-17T15:00:00Z');
-    expect(linkedInDeferRetryAt('daily_volume', now)).toBe('2026-10-18T00:00:00.000Z');
+    const daily = Date.parse(linkedInDeferRetryAt('daily_volume', now)) - Date.parse('2026-10-18T00:00:00.000Z');
+    expect(daily).toBeGreaterThanOrEqual(0);
+    expect(daily).toBeLessThan(30 * 60 * 1000);
+    // ENG-3261: the daily window is a rolling 24 hours; when the gate says when it renews, that time is used, with the same spread.
+    const renews = Date.parse(linkedInDeferRetryAt('daily_volume', now, 5 * 3600 * 1000)) - (now.getTime() + 5 * 3600 * 1000);
+    expect(renews).toBeGreaterThanOrEqual(0);
+    expect(renews).toBeLessThan(30 * 60 * 1000);
     expect(linkedInDeferRetryAt('write_pacer', now)).toBe(new Date(now.getTime() + LINKEDIN_PACER_DEFER_MS).toISOString());
   });
 });
