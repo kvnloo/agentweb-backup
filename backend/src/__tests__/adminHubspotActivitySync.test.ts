@@ -14,7 +14,7 @@ import express from 'express';
 import request from 'supertest';
 import { isAdmin } from '../middleware/admin';
 import { createAdminHubspotActivityRouter } from '../routes/adminHubspotActivitySync';
-import { clearActivitySettingsCache } from '../services/hubspotActivitySettings';
+import { clearActivitySettingsCache, KEENSIGHT_MAPPING } from '../services/hubspotActivitySettings';
 
 const leadStatus = { name: 'hs_lead_status', type: 'enumeration', readOnlyValue: false, calculated: false, archived: false, options: ['NEW', 'ATTEMPTED_TO_CONTACT', 'CONNECTED'].map((v) => ({ value: v, label: v, hidden: false })) };
 const str = (name: string) => ({ name, type: 'string', readOnlyValue: false, calculated: false, archived: false, options: [] });
@@ -59,17 +59,33 @@ it('an unknown user or a malformed id is refused', async () => {
   expect((await request(appWith()).get('/api/admin/hubspot-activity-sync/a%20b').set(admin)).status).toBe(400);
 });
 
-it('enabling without a mapping validates Keensight\'s defaults against the portal and pins the portal', async () => {
+it('M7: enabling without a mapping writes the status only (no mapping is applied by default, Keensight\'s included); the portal is pinned', async () => {
   const create = jest.fn(async () => portal({ hs_lead_status: leadStatus, lead_source___campaign: str('lead_source___campaign'), outreach_campaign: str('outreach_campaign') }));
   const res = await request(appWith(create)).put('/api/admin/hubspot-activity-sync/u1').set(admin).send({ enabled: true });
   expect(res.status).toBe(200);
-  expect(res.body.config).toMatchObject({ enabled: true, hubspotAccountId: '244540068', timeZone: 'America/Los_Angeles', mapping: [{ property: 'lead_source___campaign', mode: 'if_empty' }, { property: 'outreach_campaign', mode: 'if_empty' }] });
+  expect(res.body.config).toMatchObject({ enabled: true, hubspotAccountId: '244540068', timeZone: 'America/Los_Angeles', mapping: [] });
   expect(mockSetSetting).toHaveBeenCalledWith('hubspot_activity_sync:org:o-u1', expect.any(String), expect.any(String), 'admin-1@x.test');
+});
+
+it('Keensight\'s mapping set explicitly is validated against the portal and stored (fill if empty)', async () => {
+  const create = jest.fn(async () => portal({ hs_lead_status: leadStatus, lead_source___campaign: str('lead_source___campaign'), outreach_campaign: str('outreach_campaign') }));
+  const res = await request(appWith(create)).put('/api/admin/hubspot-activity-sync/u1').set(admin).send({ enabled: true, mapping: KEENSIGHT_MAPPING });
+  expect(res.status).toBe(200);
+  expect(res.body.config.mapping).toEqual([{ property: 'lead_source___campaign', valueTemplate: 'AgentWeb', mode: 'if_empty' }, { property: 'outreach_campaign', valueTemplate: 'AgentWeb Email {Month} {YYYY}', mode: 'if_empty' }]);
+});
+
+it('M4: every answer says who the setting covers: an org-wide setting names the org, the portal and how members reach it', async () => {
+  const create = jest.fn(async () => portal({ hs_lead_status: leadStatus }));
+  const put = await request(appWith(create)).put('/api/admin/hubspot-activity-sync/u1').set(admin).send({ enabled: true });
+  expect(put.body.appliesTo).toMatch(/^Every member of organisation o-u1: .*HubSpot account 244540068 .*own connection to it or the organisation's shared one.*no_hubspot/);
+  mockGetSetting.mockResolvedValue(null);
+  const get = await request(appWith()).get('/api/admin/hubspot-activity-sync/u1').set(admin);
+  expect(get.body.appliesTo).toContain('Every member of organisation o-u1');
 });
 
 it('a portal that lacks a mapped property is refused with the reason; nothing is stored', async () => {
   const create = jest.fn(async () => portal({ hs_lead_status: leadStatus, lead_source___campaign: str('lead_source___campaign') }));
-  const res = await request(appWith(create)).put('/api/admin/hubspot-activity-sync/u1').set(admin).send({ enabled: true });
+  const res = await request(appWith(create)).put('/api/admin/hubspot-activity-sync/u1').set(admin).send({ enabled: true, mapping: KEENSIGHT_MAPPING });
   expect(res.status).toBe(400);
   expect(res.body.problems).toEqual(['property_missing:outreach_campaign']);
   expect(mockSetSetting).not.toHaveBeenCalled();

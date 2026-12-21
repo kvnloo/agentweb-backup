@@ -4,16 +4,22 @@ jest.mock('../../services/dripSequenceDb', () => ({ dripSequenceDb: { listSequen
 jest.mock('../../services/db', () => ({ crmDb: {}, userDb: { getUserById: jest.fn() } }));
 jest.mock('../../services/outreachStopStore', () => ({ ...jest.requireActual('../../services/outreachStopStore'), scopeOf: jest.fn(async () => 'user:u1') }));
 const mockConfig = jest.fn();
-jest.mock('../../services/hubspotActivitySettings', () => ({ ...jest.requireActual('../../services/hubspotActivitySettings'), getActivitySyncConfig: (...a: unknown[]) => mockConfig(...a) }));
+const mockKill = jest.fn(async () => false);
+jest.mock('../../services/hubspotActivitySettings', () => ({ ...jest.requireActual('../../services/hubspotActivitySettings'), getActivitySyncConfig: (...a: unknown[]) => mockConfig(...a), isKillSwitchOn: () => mockKill() }));
+const mockLockContact = jest.fn();
+jest.mock('../../services/hubspotActivityStore', () => ({ ...jest.requireActual('../../services/hubspotActivityStore'), lockContact: (...a: unknown[]) => mockLockContact(...a) }));
+jest.mock('../../services/hubspotService', () => ({ HubSpotService: { create: jest.fn() } }));
 
-import { backfill, enrollmentPeople, leadEngagementPeople, parseEmailsFile, sentMessagePeople, unionPeople } from '../backfill-hubspot-activity-mapping';
-import { DEFAULT_MAPPING } from '../../services/hubspotActivitySettings';
+import { backfill, companyDomainsOf, enrollmentPeople, leadEngagementPeople, onlyLeads, parseEmailsFile, sentMessagePeople, unionPeople, withoutOwn } from '../backfill-hubspot-activity-mapping';
+import { KEENSIGHT_MAPPING } from '../../services/hubspotActivitySettings';
 
 const str = (name: string) => ({ name, type: 'string', readOnlyValue: false, calculated: false, archived: false, options: [] });
 function svcWith(contacts: Record<string, Array<{ id: string; properties: any }>>, appCreated: any = { contacts: [], capped: false }) {
   return {
     getContactPropertyDefinition: jest.fn(async (n: string) => str(n)),
     searchContactsForAddress: jest.fn(async (a: string) => contacts[a] ?? []),
+    // The direct read: the contact as stored (tests may make search stale).
+    getContactForActivity: jest.fn(async (id: string) => { const c = Object.values(contacts).flat().find((x) => x.id === id); return { id, properties: { ...(c?.properties ?? {}) } }; }),
     patchContactProperties: jest.fn(async () => undefined),
     listContactsCreatedBySource: typeof appCreated === 'function' ? jest.fn(appCreated) : jest.fn(async () => appCreated),
   } as any;
@@ -28,16 +34,26 @@ const contacts = {
   'e@x.com': [{ id: '5', properties: { email: 'e@x.com', lead_source___campaign: 'Penguin BDR', outreach_campaign: 'Penguin Program Dec 2026' } }],  // another campaign -> untouched
   'f@x.com': [{ id: '6', properties: { email: 'f@x.com', lead_source___campaign: 'Penguin BDR' } }],                                                  // one set, one skipped
 };
-const config = (over: any = {}) => ({ v: 1, enabled: false, timeZone: 'America/Los_Angeles', logTimeline: true, mapping: DEFAULT_MAPPING, hubspotAccountId: '244540068', ...over });
+const config = (over: any = {}) => ({ v: 1, enabled: false, timeZone: 'America/Los_Angeles', logTimeline: true, mapping: KEENSIGHT_MAPPING, hubspotAccountId: '244540068', ...over });
 
-beforeEach(() => { mockConfig.mockResolvedValue(config()); jest.spyOn(console, 'warn').mockImplementation(() => {}); });
+const released: string[] = [];
+beforeEach(() => {
+  mockConfig.mockResolvedValue(config());
+  mockKill.mockResolvedValue(false);
+  released.length = 0;
+  mockLockContact.mockReset().mockImplementation(async (_portal: string, id: string) => ({ release: async () => { released.push(id); } }));
+  jest.spyOn(console, 'warn').mockImplementation(() => {});
+});
 afterEach(() => jest.restoreAllMocks());
 
 it('dry run: counts split by would-set, skipped_existing, already set, not found, ambiguous; nothing written', async () => {
   const svc = svcWith(contacts, { contacts: [{ id: '1', addresses: ['a@x.com'] }, { id: '9', addresses: ['never@x.com'] }, { id: '8', addresses: ['other@x.com', 'F@x.com'] }], capped: false });
   expect(await backfill('u1', false, { svc, sources: { enrollments: people }, pauseMs: 0 })).toEqual({
-    inputs: { perSource: { enrollments: 6, sentMessages: 0, leadEngagements: 0, emailsFile: 0 }, onlyIn: { enrollments: 6, sentMessages: 0, leadEngagements: 0, emailsFile: 0 }, union: 6, inSeveralSources: 0 },
-    wouldSet: 2, skippedExisting: 1, alreadySet: 1, notFound: 1, ambiguous: 1, failed: 0, written: 0,
+    inputs: {
+      perSource: { enrollments: 6, sentMessages: 0, leadEngagements: 0, emailsFile: 0 }, onlyIn: { enrollments: 6, sentMessages: 0, leadEngagements: 0, emailsFile: 0 }, union: 6, inSeveralSources: 0,
+      excluded: { sentMessagesOtherRows: 0, sentMessagesNotALead: 0, ownMailboxOrDomain: 0 },
+    },
+    wouldSet: 2, skippedExisting: 1, alreadySet: 1, notFound: 1, ambiguous: 1, failed: 0, lockBusy: 0, written: 0,
     perProperty: {
       lead_source___campaign: { wouldSet: 1, skippedExisting: 2, alreadySet: 1 },
       outreach_campaign: { wouldSet: 2, skippedExisting: 1, alreadySet: 1 },
@@ -58,7 +74,7 @@ it('apply: fills only empty values, in the month of the last email (Los Angeles)
 });
 
 it('overwrite mappings replace another value', async () => {
-  mockConfig.mockResolvedValue(config({ mapping: DEFAULT_MAPPING.map((m) => ({ ...m, mode: 'overwrite' })) }));
+  mockConfig.mockResolvedValue(config({ mapping: KEENSIGHT_MAPPING.map((m) => ({ ...m, mode: 'overwrite' })) }));
   const svc = svcWith(contacts);
   await backfill('u1', true, { svc, sources: { enrollments: people }, pauseMs: 0, appSourceId: null });
   expect(svc.patchContactProperties).toHaveBeenCalledWith('5', { lead_source___campaign: 'AgentWeb', outreach_campaign: 'AgentWeb Email December 2026' });
@@ -164,5 +180,77 @@ describe('sources', () => {
     });
     expect(svc.patchContactProperties).toHaveBeenCalledWith('1', { lead_source___campaign: 'AgentWeb', outreach_campaign: 'AgentWeb Email December 2026' });
     expect(out.inputs).toMatchObject({ union: 1, inSeveralSources: 1, perSource: { enrollments: 1, sentMessages: 1 }, file: { withoutMonth: 1, noMonth: 1 } });
+  });
+});
+
+describe('S4: the sent-messages source is narrowed; the account\'s own addresses are left out', () => {
+  it('sent messages count only for leads of the user\'s own lists (a Cc\'d colleague or a test send to staff is not one)', () => {
+    expect(onlyLeads(new Map([['lead@clinic.com', 1], ['colleague@partner.com', 2]]), new Set(['lead@clinic.com']))).toEqual({ kept: new Map([['lead@clinic.com', 1]]), dropped: 1 });
+  });
+
+  it('own mailboxes and company domains are left out; a free-mail domain is never treated as the company\'s', () => {
+    const own = { mailboxes: new Set(['rep@keensight.com', 'me@gmail.com']), domains: companyDomainsOf(['rep@keensight.com', 'me@gmail.com']) };
+    expect(own.domains).toEqual(new Set(['keensight.com']));
+    const r = withoutOwn(new Map([['rep@keensight.com', 1], ['nurse@keensight.com', 1], ['me@gmail.com', 1], ['patient@gmail.com', 1], ['lead@clinic.com', 1]]), own);
+    expect([...r.kept.keys()]).toEqual(['patient@gmail.com', 'lead@clinic.com']);
+    expect(r.dropped).toBe(3);
+  });
+
+  it('sent-message rows of others, other channels or other senders are counted as skipped', async () => {
+    const db = { query: jest.fn(() => ({ promise: async () => ({ Items: [
+      { userId: 'u1', channel: 'email', adapter: 'sendAsSender:gmail', recipients: ['a@x.com'], sentAt: '2026-12-16T00:00:00Z' },
+      { userId: 'u2', channel: 'email', adapter: 'sendAsSender:gmail', recipients: ['b@x.com'], sentAt: '2026-12-16T00:00:00Z' },
+      { userId: 'u1', channel: 'email', adapter: 'groupEmail', recipients: ['c@x.com'], sentAt: '2026-12-16T00:00:00Z' },
+    ] }) })) } as any;
+    const skipped = { rows: 0 };
+    expect([...(await sentMessagePeople('u1', db, null, skipped)).keys()]).toEqual(['a@x.com']);
+    expect(skipped.rows).toBe(2);
+  });
+
+  it('the run reports what was left out, by reason, and never writes an own address', async () => {
+    const svc = svcWith({ 'rep@keensight.com': [{ id: '9', properties: { email: 'rep@keensight.com' } }], 'a@x.com': contacts['a@x.com'] });
+    const out = await backfill('u1', true, {
+      svc, pauseMs: 0, appSourceId: null, sources: { enrollments: new Map([['rep@keensight.com', T], ['a@x.com', T]]) },
+      own: { mailboxes: new Set(['rep@keensight.com']), domains: new Set(['keensight.com']) }, excluded: { sentMessagesOtherRows: 4, sentMessagesNotALead: 7 },
+    });
+    expect(out.inputs.excluded).toEqual({ sentMessagesOtherRows: 4, sentMessagesNotALead: 7, ownMailboxOrDomain: 1 });
+    expect(svc.patchContactProperties).toHaveBeenCalledTimes(1);
+    expect(svc.patchContactProperties).toHaveBeenCalledWith('1', expect.any(Object));
+  });
+});
+
+describe('M8 / B1 in the backfill: kill switch, the live sync\'s lock, the direct read', () => {
+  it('--apply is refused while the kill switch is on; a dry run still reports (and takes no lock)', async () => {
+    mockKill.mockResolvedValue(true);
+    await expect(backfill('u1', true, { svc: svcWith(contacts), sources: { enrollments: people }, pauseMs: 0, appSourceId: null })).rejects.toThrow(/kill switch/);
+    const svc = svcWith(contacts);
+    expect((await backfill('u1', false, { svc, sources: { enrollments: people }, pauseMs: 0, appSourceId: null })).wouldSet).toBe(2);
+    expect(svc.patchContactProperties).not.toHaveBeenCalled();
+    expect(mockLockContact).not.toHaveBeenCalled();
+  });
+
+  it('--apply writes each contact under the contact lock the live sync takes, and releases it; a busy contact is skipped and counted', async () => {
+    mockLockContact.mockImplementation(async (portal: string, id: string) => (id === '6' ? null : { release: async () => { released.push(id); } }));
+    const svc = svcWith(contacts);
+    svc.portalId = '244540068';
+    const out = await backfill('u1', true, { svc, sources: { enrollments: people }, pauseMs: 0, appSourceId: null });
+    expect(mockLockContact).toHaveBeenCalledWith('portal:244540068', '1', expect.any(Number));
+    expect(out).toMatchObject({ written: 1, lockBusy: 1 });
+    expect(svc.patchContactProperties).not.toHaveBeenCalledWith('6', expect.anything());
+    expect(released).toEqual(expect.arrayContaining(['1', '2', '5']));
+  });
+
+  it('decisions come from the direct read, not the (stale) search: a value set meanwhile is not filled again', async () => {
+    const svc = svcWith(contacts);
+    svc.searchContactsForAddress.mockImplementation(async (a: string) => (a === 'b@x.com' ? [{ id: '2', properties: { email: 'b@x.com' } }] : (contacts as any)[a] ?? []));
+    await backfill('u1', true, { svc, sources: { enrollments: new Map([['b@x.com', T]]) }, pauseMs: 0, appSourceId: null });
+    expect(svc.patchContactProperties).not.toHaveBeenCalled();
+  });
+
+  it('more search results than a page: counted ambiguous, nothing written', async () => {
+    const svc = svcWith(contacts);
+    svc.searchContactsForAddress.mockResolvedValue(Object.assign([{ id: '1', properties: { email: 'a@x.com' } }], { truncated: true }));
+    expect((await backfill('u1', true, { svc, sources: { enrollments: new Map([['a@x.com', T]]) }, pauseMs: 0, appSourceId: null })).ambiguous).toBe(1);
+    expect(svc.patchContactProperties).not.toHaveBeenCalled();
   });
 });
