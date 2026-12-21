@@ -638,6 +638,36 @@ export class GmailService implements IEmailService {
     return out;
   }
 
+  /**
+   * ENG-3401 (dripSpamReplyCheck only): mail from one address that Gmail filed in Spam since a time, newest first, at most `max`, HEADERS ONLY
+   * (format metadata: no body is fetched). One list call, then one metadata read per message. No retry and no other effect: any failure throws to
+   * the caller, which treats it as "nothing found". Read-only. Kept apart from findInboundFrom, whose search and results stay exactly as they are.
+   */
+  async listSpamFrom(userId: string, accountId: string, query: { from: string; after: Date; max: number }, signal?: AbortSignal): Promise<ThreadMessage[]> {
+    if (!/^[^\s()"<>{}:,;\\]+@[^\s()"<>{}:,;\\]+$/.test(query.from)) return []; // as findInboundFrom: only a plain address is searched for
+    const gmail = await this.getGmailClient(userId, accountId);
+    const after = Math.floor(query.after.getTime() / 1000);
+    const max = Math.max(1, Math.min(Math.floor(query.max) || 1, 10));
+    if (signal?.aborted) throw new Error('aborted');
+    const { data } = await gmail.users.messages.list({ userId: 'me', q: `in:spam from:${query.from} after:${after}`, maxResults: max, includeSpamTrash: true });
+    const out: ThreadMessage[] = [];
+    for (const ref of (data.messages || []).slice(0, max)) {
+      if (!ref.id) continue;
+      if (signal?.aborted) throw new Error('aborted');
+      const { data: m } = await gmail.users.messages.get({ userId: 'me', id: ref.id, format: 'metadata' });
+      out.push(this.toThreadMessage(m));
+    }
+    return out;
+  }
+
+  /** ENG-3401 (dripSpamReplyCheck only): one message of this mailbox, HEADERS ONLY (format metadata). No retry; a failure throws. Read-only. */
+  async getMessageHeaders(userId: string, accountId: string, messageId: string, signal?: AbortSignal): Promise<ThreadMessage> {
+    const gmail = await this.getGmailClient(userId, accountId);
+    if (signal?.aborted) throw new Error('aborted');
+    const { data } = await gmail.users.messages.get({ userId: 'me', id: messageId, format: 'metadata' });
+    return this.toThreadMessage(data, messageId);
+  }
+
   /** Delivery-failure notices this mailbox received since a time (mailer-daemon / postmaster), newest first. Read-only. */
   async findDeliveryFailures(userId: string, accountId: string, query: { after: Date; max?: number; skip?: (messageId: string) => boolean }): Promise<ThreadMessage[]> {
     const gmail = await this.getGmailClient(userId, accountId);
