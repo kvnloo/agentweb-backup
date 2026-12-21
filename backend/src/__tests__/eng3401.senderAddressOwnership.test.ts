@@ -40,6 +40,12 @@ jest.mock('../services/db', () => ({
 jest.mock('../services/emailEventsDb', () => ({ emailEventsDb: { getEventsByEmailDomain: jest.fn(), getEventsByEmailDomainAndLeadEmail: jest.fn() } }));
 jest.mock('../services/agentModeService', () => ({ agentModeService: { searchWeb: jest.fn() } }));
 jest.mock('../utils/llmService', () => ({ createLLMService: jest.fn(), LLMService: jest.fn() }));
+// The account has a company mailing address (a group email needs one; that check is tested in crm.groupEmail.test.ts).
+jest.mock('../services/mailingAddress', () => ({
+  ...jest.requireActual('../services/mailingAddress'),
+  getMailingAddress: jest.fn().mockResolvedValue('Acme, 1 Main St, Austin TX'),
+  getMailingAddressOrNull: jest.fn().mockResolvedValue('Acme, 1 Main St, Austin TX'),
+}));
 jest.mock('../services/settingsService', () => {
   const getSetting = jest.fn();
   return { settingsService: { getSetting, getSettingConsistent: (name: string) => getSetting(name), setSetting: jest.fn() } };

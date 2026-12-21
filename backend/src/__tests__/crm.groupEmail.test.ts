@@ -83,6 +83,18 @@ jest.mock('../utils/llmService', () => ({
   createLLMService: jest.fn(),
 }));
 
+// CAN-SPAM: the company mailing address (services/mailingAddress). Set by default (a group email needs it); the refusals are tested below.
+const DEFAULT_MAILING_ADDRESS = 'Acme Inc.\n1 Main St, Austin TX 78701';
+const mockMailingAddress: { value: string | null; fails: boolean; reads: number } = { value: DEFAULT_MAILING_ADDRESS, fails: false, reads: 0 };
+jest.mock('../services/mailingAddress', () => {
+  const read = async () => { mockMailingAddress.reads += 1; if (mockMailingAddress.fails) throw new Error('dynamo down'); return mockMailingAddress.value; };
+  return {
+    ...jest.requireActual('../services/mailingAddress'),
+    getMailingAddress: jest.fn(read),
+    getMailingAddressOrNull: jest.fn(async () => { try { return await read(); } catch { return null; } }),
+  };
+});
+
 jest.mock('../services/settingsService', () => {
   const getSetting = jest.fn();
   // ENG-3401: the same stored value as getSetting, read consistently (a mailbox send checks its limit on it).
@@ -154,6 +166,7 @@ describe('CRM Group Email Endpoints', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    Object.assign(mockMailingAddress, { value: DEFAULT_MAILING_ADDRESS, fails: false, reads: 0 });
     mockStoppedAmong.mockReset().mockResolvedValue(new Map());
     mockReq = {
       user: { userId: 'test-user-id', email: 'test@example.com' },
@@ -683,6 +696,86 @@ describe('CRM Group Email Endpoints', () => {
       expect(response.skippedUnsubscribed).toBe(1);
     });
 
+    describe('CAN-SPAM: the company mailing address', () => {
+      afterEach(() => {
+        (settingsService.getSetting as jest.Mock).mockReset();
+        mockGetEmailProvider.mockReset();
+      });
+      const leadsSetup = (body: Record<string, unknown> = {}) => {
+        (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'test-user-id' });
+        (crmDb.getLeadsByListId as jest.Mock).mockResolvedValue({ items: [{ leadId: 'lead-9', email: 'a@test.com', firstName: 'A' }], lastEvaluatedKey: undefined });
+        mockReq.body = { senderEmail: 'me@test.com', senderName: 'Me', subject: 'Hi', htmlContent: '<p>Hi</p>', ...body };
+      };
+
+      it('no address: 422 mailing_address_required before anything is sent or queued', async () => {
+        mockMailingAddress.value = null;
+        leadsSetup();
+        await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(422);
+        expect(mockRes.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'mailing_address_required', message: expect.stringContaining('send this group email') }));
+        expect(resendService.sendEmail).not.toHaveBeenCalled();
+        expect(crmDb.getLeadsByListId).not.toHaveBeenCalled();
+        expect(upsertPendingBatch).not.toHaveBeenCalled();
+      });
+
+      it('the address unreadable: 503 mailing_address_unverified, nothing sent', async () => {
+        mockMailingAddress.fails = true;
+        leadsSetup();
+        await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(503);
+        expect(mockRes.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'mailing_address_unverified' }));
+        expect(resendService.sendEmail).not.toHaveBeenCalled();
+      });
+
+      it('a list the caller may not send from is still 403 first (the address check says nothing about it)', async () => {
+        mockMailingAddress.value = null;
+        (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'someone-else' });
+        mockReq.body = { senderEmail: 'me@test.com', senderName: 'Me', subject: 'Hi', htmlContent: '<p>Hi</p>' };
+        await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+        expect(mockRes.status).not.toHaveBeenCalledWith(422);
+      });
+
+      it('with the address: the HTML footer (also after a custom footer) and the text part carry it, escaped in HTML', async () => {
+        mockMailingAddress.value = 'Acme & Co <HQ>\n1 Main St';
+        leadsSetup({ textContent: 'Hello {{firstName}}', unsubscribeFooterHtml: '<p><a href="{{unsubscribeUrl}}">Stop</a></p>' });
+        (resendService.sendEmail as jest.Mock).mockResolvedValue({ id: 'msg-1' });
+        await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+        const call = (resendService.sendEmail as jest.Mock).mock.calls[0][0];
+        expect(call.html).toMatch(/<a href="https:\/\/[^"]+crm-unsubscribe\?[^"]+">Stop<\/a><\/p><div [^>]*>Acme &amp; Co &lt;HQ&gt;<br>1 Main St<\/div>$/);
+        expect(call.text).toBe('Hello A\n\n--\nAcme & Co <HQ>\n1 Main St\n');
+        expect(call.headers['List-Unsubscribe-Post']).toBe('List-Unsubscribe=One-Click');
+      });
+
+      it('a resume (a new send scoped to leadIds) reads the address again: removed in between, the resume is refused', async () => {
+        leadsSetup();
+        (resendService.sendEmail as jest.Mock).mockResolvedValue({ id: 'msg-1' });
+        await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+        expect(resendService.sendEmail).toHaveBeenCalledTimes(1);
+        mockMailingAddress.value = null;
+        mockRes.status.mockClear();
+        mockReq.body = { ...mockReq.body, leadIds: ['lead-9'] };
+        await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(422);
+        expect(resendService.sendEmail).toHaveBeenCalledTimes(1);
+        expect(mockMailingAddress.reads).toBe(2);
+      });
+
+      it('a group TEST send is never refused for lack of an address, and shows it when set', async () => {
+        (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'test-user-id' });
+        (resendService.sendEmail as jest.Mock).mockResolvedValue({ id: 'msg-1' });
+        mockMailingAddress.value = null;
+        mockReq.body = { senderEmail: 'me@test.com', senderName: 'Me', subject: 'Hi', htmlContent: '<p>Hi</p>', textContent: 'Hi', recipients: ['test@example.com'] };
+        await findHandler('/lists/:listId/group-email/test', 'post')!(mockReq, mockRes);
+        expect(resendService.sendEmail).toHaveBeenCalledTimes(1);
+        expect((resendService.sendEmail as jest.Mock).mock.calls[0][0].text).toBe('Hi');
+        mockMailingAddress.value = '1 Main St';
+        await findHandler('/lists/:listId/group-email/test', 'post')!(mockReq, mockRes);
+        const second = (resendService.sendEmail as jest.Mock).mock.calls[1][0];
+        expect(second.html).toContain('1 Main St');
+        expect(second.text).toBe('Hi\n\n--\n1 Main St\n');
+      });
+    });
+
     describe('ENG-2367 — RFC 8058 List-Unsubscribe headers', () => {
       // clearMocks keeps implementations; don't leak the mailbox sender into later tests.
       afterEach(() => {
@@ -1074,8 +1167,9 @@ describe('CRM Group Email Endpoints', () => {
 
         expect(background).toEqual(inRequest);
         expect(inRequest.subject).toBe('Hi Ada');
-        expect(inRequest.text).toBe('Hello Ada');
+        expect(inRequest.text).toBe('Hello Ada\n\n--\nAcme Inc.\n1 Main St, Austin TX 78701\n'); // CAN-SPAM: the company address, in both paths alike
         expect(inRequest.html).toContain('<p>Hello Ada</p>');
+        expect(inRequest.html).toContain('Acme Inc.<br>1 Main St, Austin TX 78701');
         expect(inRequest.html).toMatch(/[?&]sig=[0-9a-f]+/);
         expect(inRequest.headers['List-Unsubscribe-Post']).toBe('List-Unsubscribe=One-Click');
 
