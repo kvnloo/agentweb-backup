@@ -34,6 +34,7 @@ import {
   enrollmentIdentityCandidates,
 } from '../utils/leadReachability';
 import { INVITE_NOTE_MAX_CHARS, inviteStepProblem, withoutUnsetStepChoices } from '../utils/linkedInStep';
+import { parseSendWindowInput, type SequenceSendWindow } from '../services/dripSendWindowSetting';
 import { ACTION_COPY, actorOf, isContinuable, mayAct, notContinuableMessage, personOf, plausibleId, stateOf } from '../services/heldEnrollmentActions';
 
 /**
@@ -155,6 +156,19 @@ function heldUnvalidated(sequence: any, leads: any[], channels: ReadonlySet<stri
   return { ...(held > 0 ? { held } : {}), heldNote: [heldPart, deadPart].filter(Boolean).join(' ') };
 }
 
+/**
+ * The send window a write asks for: undefined (not given), null (none: send at any hour, unpaced) or a validated window. `current` (an update) supplies
+ * the timezone and its mode when the body leaves them out. An invalid one is refused with a 400 before anything is written.
+ */
+function sendWindowOfBody(raw: unknown, current?: SequenceSendWindow | null): { value?: SequenceSendWindow | null; error?: string } {
+  if (raw === undefined) return {};
+  if (raw === null) return { value: null };
+  const parsed = parseSendWindowInput(raw, current);
+  return parsed.ok ? { value: parsed.value } : { error: parsed.error };
+}
+
+const invalidSendWindow = (error: string) => ({ error: `Invalid send window: ${error}`, code: 'invalid_send_window' });
+
 const router = express.Router();
 
 // ─── Sequences CRUD ───────────────────────────────────────────────────────────
@@ -248,6 +262,11 @@ router.post('/', authenticateToken, async (req: Request, res: Response) => {
   if (!name || typeof name !== 'string' || !name.trim()) {
     return res.status(400).json({ error: 'name is required' });
   }
+  // No window unless the body sets one (absent or null: email steps go out at any hour as soon as they are due, as before, which onboarding and
+  // conversion mail needs). The portal and the tools offer business hours for cold outreach.
+  const window = sendWindowOfBody(req.body.sendWindow);
+  if (window.error) return res.status(400).json(invalidSendWindow(window.error));
+  const sendWindow = window.value ?? null;
 
   try {
     if (await stepsReferenceForeignLinkedInAccount(authReq.user!.userId, steps)) {
@@ -271,6 +290,7 @@ router.post('/', authenticateToken, async (req: Request, res: Response) => {
       enrollmentCondition,
       exitConditions,
       ...(typeof allowUnvalidated === 'boolean' ? { allowUnvalidated } : {}),
+      sendWindow,
       steps,
       status,
     };
@@ -349,6 +369,14 @@ router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response
         if (unsupported.length > 0) return res.status(422).json(unsupportedVariablesError(unsupported, activates ? 'activate this sequence' : 'save these steps on an active sequence'));
       }
     }
+    // A window without a timezone (or its mode) keeps the stored one. Read only for the caller's own sequence; anyone else gets updateSequence's 403.
+    let windowBase: SequenceSendWindow | null | undefined = own?.sendWindow;
+    if (req.body.sendWindow && typeof req.body.sendWindow === 'object' && !own) {
+      const read = await dripSequenceDb.getSequence(req.params.sequenceId);
+      windowBase = read && read.userId === authReq.user!.userId ? read.sendWindow : undefined;
+    }
+    const window = sendWindowOfBody(req.body.sendWindow, windowBase);
+    if (window.error) return res.status(400).json(invalidSendWindow(window.error));
     const input: UpdateSequenceInput = {
       name,
       description,
@@ -358,6 +386,7 @@ router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response
       exitConditions,
       autoEnrollListIds,
       ...(typeof allowUnvalidated === 'boolean' ? { allowUnvalidated } : {}),
+      ...(window.value !== undefined ? { sendWindow: window.value } : {}),
       steps,
       status,
     };

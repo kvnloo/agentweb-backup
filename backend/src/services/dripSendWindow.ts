@@ -106,7 +106,7 @@ function offsetAt(ms: number, tz: string): number {
  * resolves to the first valid instant after the gap; an ambiguous fall-back time
  * resolves to its first (earlier) occurrence.
  */
-function localToUtc(y: number, m: number, d: number, h: number, tz: string): number {
+export function localToUtc(y: number, m: number, d: number, h: number, tz: string): number {
   const wall = Date.UTC(y, m - 1, d, h);
   const candidates = new Set<number>();
   for (const probe of [wall - 14 * 3600e3, wall, wall + 14 * 3600e3]) {
