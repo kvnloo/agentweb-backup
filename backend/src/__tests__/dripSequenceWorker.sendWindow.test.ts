@@ -403,14 +403,15 @@ describe('inside the window: pacing', () => {
     expect(average(r.sentPerDay)).toBeGreaterThanOrEqual(0.97 * 50);
   }, 300000);
 
-  it('mixed zones on one mailbox (half Tokyo, half New York, 300 over 4 days): each zone sends near its limit every day, neither starves the other', async () => {
+  it("mixed zones on one mailbox (half Tokyo, half New York, 300 over 4 days): each zone's window-day queue fills its own window, neither pushes the other's leads to tomorrow", async () => {
+    // The mailbox's daily cap is shared by both zones; it is enforced in sendAsSender, which is mocked out here, so this measures the queues only.
     const tokyo = (n: number) => n % 2 === 0;
     (crmDb.getLeadById as jest.Mock).mockImplementation(async (_l: string, leadId: string) => {
       const n = Number(leadId.replace('lead-', ''));
       return { leadId, email: `p${n}@prospect.io`, firstName: 'P', contactStatus: 'active', ...(tokyo(n) ? { timezone: 'Asia/Tokyo' } : {}) };
     });
     const r = await simulate(300, 4, () => senderSetting(16), (n) => (tokyo(n) ? 'tokyo' : 'ny'));
-    for (const zone of ['tokyo', 'ny']) for (const sent of r.sentByZone[zone]) expect(sent).toBeGreaterThanOrEqual(14); // 16 a day each (the daily limit itself is sendAsSender's)
+    for (const zone of ['tokyo', 'ny']) for (const sent of r.sentByZone[zone]) expect(sent).toBeGreaterThanOrEqual(14); // each window's 16 slots a day
     expect(r.worstInPass).toBe(1);
   }, 300000);
 
