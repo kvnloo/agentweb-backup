@@ -6010,12 +6010,16 @@ router.get('/mailing-address', async (req: Request, res: Response) => {
     const [address, scope] = await Promise.all([getMailingAddress(userId), mailingAddressScopeOf(userId)]);
     // Whether this caller may change it is a second question: when only that cannot be read, the address is still shown, not editable.
     let canEdit = false;
+    let readOnlyReason: string | undefined;
     try {
-      canEdit = (await mailingAddressEditAllowance(mailingAddressCaller(authReq))).ok;
+      const allowance = await mailingAddressEditAllowance(mailingAddressCaller(authReq));
+      canEdit = allowance.ok;
+      if (!allowance.ok) readOnlyReason = allowance.message; // one line for the portal: why this session sees it read-only (delegate, org member)
     } catch (error) {
       console.warn('[mailing-address] could not tell whether the caller may edit:', (error as Error)?.name ?? 'Error');
+      readOnlyReason = 'Could not check whether you can change it just now. Reload to try again.';
     }
-    res.json({ address, scope: scope.kind, canEdit });
+    res.json({ address, scope: scope.kind, canEdit, ...(readOnlyReason ? { readOnlyReason } : {}) });
   } catch (error) {
     console.error('[mailing-address] read failed:', (error as Error)?.name ?? 'Error');
     res.status(503).json({ error: 'Could not read the company mailing address. Try again.', code: 'mailing_address_unavailable' });
