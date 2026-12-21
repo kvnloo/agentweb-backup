@@ -8,7 +8,7 @@
  */
 import type { DripSequence, ExitCause, HeldSend, SequenceEmailSend, SequenceEnrollment } from './dripSequenceDb';
 import { bootstrapEmailProviders, getEmailProvider, type ThreadMessage } from './emailProviderService';
-import { classifyReply, CLASSIFIER_VERSION } from './dripInboundReplyClassifier';
+import { classifyReply, CLASSIFIER_VERSION, NOT_A_REPLY } from './dripInboundReplyClassifier';
 import { plainAddress, plainMailbox, plainMailboxList } from './strictAddress';
 import { suppressAddress } from './bounceSuppression';
 import { answeredMessageId, citedMessageIds } from './gmailOptOutSweep';
@@ -388,6 +388,9 @@ export interface ExcusedReading {
   sentMissing?: boolean;
 }
 
+/** `Re:`/`Fwd:` prefixes and a gateway's `[EXTERNAL]` tag (in any order) are not part of the subject. */
+const baseSubject = (subject: string) => subject.replace(/^\s*(?:(?:re|fw|fwd|aw|sv|antw)\s*:\s*|\[(?:ext(?:ernal)?\b|caution\b|warning\b)[^\]]{0,30}\]\s*)+/i, '').trim().toLowerCase();
+
 /** Pure: what the conversation of one sent message says about the person it was sent to. */
 export function evaluateSentThread(
   messages: ThreadMessage[],
@@ -407,8 +410,6 @@ export function evaluateSentThread(
   if (excused.sentMissing) { searchOnly = new Set(messages.map((m) => m.id)); repliesToOtherMessagesCount = true; }
   const sentMessageId = sent ? headerOf(sent, 'message-id').trim() : '';
   const sentAt = sent?.receivedAt ? Date.parse(sent.receivedAt) : excused.sentMissing ? enrolledAtMs : NaN;
-  // `Re:`/`Fwd:` prefixes and a gateway's `[EXTERNAL]` tag (in any order) are not part of the subject.
-  const baseSubject = (subject: string) => subject.replace(/^\s*(?:(?:re|fw|fwd|aw|sv|antw)\s*:\s*|\[(?:ext(?:ernal)?\b|caution\b|warning\b)[^\]]{0,30}\]\s*)+/i, '').trim().toLowerCase();
   const sentSubject = sent ? baseSubject(sent.subject) : '';
   const own = ownAddress ? addressOf(ownAddress) : '';
   const bounces: NativeBounceKind[] = [];
@@ -476,6 +477,54 @@ export function evaluateSentThread(
 
   const bounce = (['hard', 'unknown', 'policy', 'soft'] as const).find((k) => bounces.includes(k)) ?? null;
   return { replied, bounce, ...(proven && bounce === 'hard' ? { bounceProven: true as const } : {}), why, ...(unknownBounceIds.length ? { unknownBounceIds } : {}), ...(excused.sentMissing && replyIds.length ? { replyIds } : {}) };
+}
+
+/**
+ * ENG-3401: mail from the lead that Gmail filed in Spam and that was found only by searching for the lead's address (the sent conversation of read 1 did not hold it). Searching used to
+ * leave Spam out, so a reply in Spam was never seen and the sequence kept writing to someone who had answered; it now lists Spam too.
+ *
+ * Nothing that was read before changes: a message of the sent conversation (whatever its labels) and a search result outside Spam are returned in `rest` exactly as the search gave them.
+ * A Spam message found only by the search has no behaviour before this, so it is held to proof: it counts as the lead's reply (`counted`, for the sequence's own exit on a reply and nothing
+ * else) only when ALL hold, and is otherwise `ignored` (no exit, no write, nothing read of it again):
+ *  - it answers the exact email this enrollment sent (the Message-ID of the correlated send of the sent conversation equals the one it answers: its In-Reply-To, or the last id of its
+ *    References when it has no In-Reply-To; never a substring, never an older step's id);
+ *  - the one plainly written From address is the lead's own address;
+ *  - the receiving provider's own verdict ties the mail to the lead's domain (isSenderAuthenticated), since Spam is where forged mail lands;
+ *  - the shared classifier does not drop it (not a bounce, an automatic reply or a receipt), the same reading evaluateSentThread gives a reply in the conversation.
+ * It is never a stop, an opt-out or a bounce: those paths keep rejecting Spam (optOutReply.isPersonalMail) and are not given these messages.
+ * Pure; ids only in the results (never an address or text).
+ */
+export function readSpamSearchResults(
+  found: ThreadMessage[],
+  thread: ThreadMessage[],
+  sentTo: string,
+  ownAddress?: string,
+): { rest: ThreadMessage[]; counted: string[]; ignored: string[] } {
+  const isSpam = (m: ThreadMessage) => !!m.labelIds?.includes('SPAM');
+  const rest = found.filter((m) => !isSpam(m));
+  const counted: string[] = [];
+  const ignored: string[] = [];
+  const spam = found.filter(isSpam);
+  if (spam.length === 0) return { rest, counted, ignored };
+  const sent = thread.find((m) => m.isCorrelatedSend);
+  const sentId = sent ? headerOf(sent, 'message-id').trim().replace(/^<|>$/g, '') : '';
+  const sentSubject = sent ? baseSubject(sent.subject) : '';
+  const person = plainMailbox(sentTo);
+  const own = ownAddress ? addressOf(ownAddress) : '';
+  for (const m of spam) {
+    let proven = false;
+    try {
+      proven = /^[^<>\s]{1,300}$/.test(sentId) && !!person
+        && !m.fromMailbox
+        && !(own && addressOf(m.from) === own)
+        && answeredMessageId(m) === sentId
+        && senderOf(m) === person
+        && isSenderAuthenticated(m.authenticationResults, person)
+        && !NOT_A_REPLY.has(classifyReply({ ...m, ourSubject: sentSubject }).cls);
+    } catch { proven = false; } // a message that cannot be read is ignored, never a reason to hold the enrollment (it had no behaviour before)
+    (proven ? counted : ignored).push(m.id);
+  }
+  return { rest, counted, ignored };
 }
 
 // ── Mailbox reads ──────────────────────────────────────────────────────────
@@ -689,10 +738,15 @@ export async function checkNativeMailbox(
         // A reply that changed the subject is a new conversation and not in that thread: also look for mail from the lead since the enrollment began.
         const known = new Set(thread.map((m) => m.id));
         searching = true;
-        const more = provider.findInboundFrom
+        const found = provider.findInboundFrom
           ? (await withTimeout(provider.findInboundFrom(enrollment.userId, send.accountId, { from: addressOf(send.to), after: new Date(Date.parse(enrollment.enrolledAt) || 0) })))
               .filter((m) => !known.has(m.id))
           : [];
+        // ENG-3401: a Spam message found only by the search is held to proof (readSpamSearchResults) and never enters the reading below; everything else is read exactly as before.
+        const { rest: more, counted: spamCounted, ignored: spamIgnored } = readSpamSearchResults(found, thread, send.to, send.accountId.includes('@') ? send.accountId : undefined);
+        if (spamCounted.length || spamIgnored.length) {
+          console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: send #${sendIndex + 1}: spamRepliesCounted=${spamCounted.length}${spamCounted.length ? ` (${spamCounted.join(',')})` : ''} spamRepliesIgnored=${spamIgnored.length}${spamIgnored.length ? ` (${spamIgnored.join(',')})` : ''}`);
+        }
         const messages = [...thread, ...more];
         searching = false;
         const verdict = evaluateSentThread(messages, send.to, send.accountId.includes('@') ? send.accountId : undefined, new Set(more.map((m) => m.id)), Date.parse(enrollment.enrolledAt) < NATIVE_SENDS_RECORDED_FROM_MS, Date.parse(enrollment.enrolledAt), {
@@ -724,6 +778,8 @@ export async function checkNativeMailbox(
           if (stopped) return ruleVerdict(stopped, exitOnReply);
           if (exitOnReply) return { exit: 'engagement' };
         }
+        // ENG-3401: the lead's proven reply that Gmail filed in Spam ends a sequence that is set to end on a reply, and does nothing else (no stop, no opt-out, no write: those keep rejecting Spam).
+        if (spamCounted.length && exitOnReply) return { exit: 'engagement' };
         if (superseded) continue;
         if (verdict.bounce === 'hard') { hardBounce = true; if (verdict.bounceProven) provenHardBounce = true; }
         else if (verdict.bounce === 'unknown') {
