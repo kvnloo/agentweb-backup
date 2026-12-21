@@ -305,4 +305,26 @@ describe('the email', () => {
     expect(`${e.text}${e.html}`).not.toContain('not in this weekly email yet');
     expect(e.text).not.toContain(NO_ACCOUNT);
   });
+
+  // zoma_status lists X Ads only while ZOMA_X_ADS_ENABLED is on, so the email may only point there then.
+  it.each([
+    ['true', 'ask your agent to run zoma_status.'],
+    [undefined, 'where you first connected X Ads.'],
+    ['false', 'where you first connected X Ads.'],
+  ])('an unreadable X Ads account, flag %s: says where it can be reconnected', (value, advice) => {
+    const saved = process.env.ZOMA_X_ADS_ENABLED;
+    try {
+      if (value === undefined) delete process.env.ZOMA_X_ADS_ENABLED; else process.env.ZOMA_X_ADS_ENABLED = value;
+      const e = weeklyReportEmail({
+        usage, range: RANGE, unsubscribeUrl: 'https://api.test/u?t=abc',
+        platforms: [{ platform: 'x_ads', status: 'unreadable' }],
+      });
+      expect(e.text).toContain('We could not read your X Ads account this week.');
+      expect(e.text).toContain(advice);
+      expect(e.html).toContain(advice);
+      expect(`${e.text}${e.html}`.includes('zoma_status')).toBe(value === 'true');
+    } finally {
+      if (saved === undefined) delete process.env.ZOMA_X_ADS_ENABLED; else process.env.ZOMA_X_ADS_ENABLED = saved;
+    }
+  });
 });

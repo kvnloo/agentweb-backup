@@ -29,7 +29,7 @@ import type { ZomaUserRecord } from '../services/zomaScoreboard';
 import type { XFetch } from '../services/xAdsClient';
 import { getBackendUrl } from './oauth/authChallenge';
 import { ZOMA_PAL, zomaLeadClassification } from './zomaAdsExperience';
-import { linkedInAdsToolkitEnabled } from './zomaToolDefinitions';
+import { linkedInAdsToolkitEnabled, xAdsToolkitEnabled } from './zomaToolDefinitions';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** The usage window (calls and changes): the 7 x 24 hours before the send. */
@@ -108,12 +108,12 @@ const PLATFORM_COLOR: Record<AdPlatform, string> = { meta: ZOMA_COLORS.sandDark,
 const WRITE_PLATFORM_LABEL: Record<string, string> = { meta: 'Meta', google_ads: 'Google Ads', linkedin_ads: 'LinkedIn Ads', x_ads: 'X Ads' };
 /**
  * Where a connection that could not be read gets fixed, in Zoma's own words (ENG-3234). zoma_status only
- * offers LinkedIn while the Zoma LinkedIn flag is on; with it off the account was connected elsewhere,
- * so send the reader back there instead of to a tool that will not mention LinkedIn.
+ * offers LinkedIn or X while that platform's Zoma flag is on; with it off the account was connected
+ * elsewhere, so send the reader back there instead of to a tool that will not mention the platform.
  */
 const reconnectAdvice = (platform: AdPlatform) =>
-  platform === 'linkedin_ads' && !linkedInAdsToolkitEnabled()
-    ? 'It may need to be reconnected where you first connected LinkedIn Ads.'
+  (platform === 'linkedin_ads' && !linkedInAdsToolkitEnabled()) || (platform === 'x_ads' && !xAdsToolkitEnabled())
+    ? `It may need to be reconnected where you first connected ${PLATFORM_LABEL[platform]}.`
     : 'It may need to be reconnected: ask your agent to run zoma_status.';
 const WEEKDAY = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTH = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
