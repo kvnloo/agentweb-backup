@@ -5,6 +5,7 @@ import {
   normaliseUserDataField,
   NormalisableUserDataField,
 } from './metaUserDataNormalisation';
+import { META_CURRENCY_OFFSETS } from '../utils/metaCurrency';
 import { FacebookAdsApi, User, AdAccount, Campaign, AdSet, AdCreative, Ad, CustomAudience } from 'facebook-nodejs-business-sdk';
 import axios from 'axios';
 import * as crypto from 'crypto';
@@ -12,16 +13,6 @@ import { MetaAdAccount, MetaPage } from '../types/meta';
 import { INTEGRATION_CONFIG } from '../config/integrations';
 import { getMetaCredentials } from '../utils/secretsManager';
 import { buildUtmSpec, readUtmKeys, utmQueryString, mergeUtmIntoQueryString, utmKeysInQueryString } from '../utils/adUtm';
-
-// Meta offsets differ from ISO defaults (notably TWD, HUF and IDR).
-// https://developers.facebook.com/docs/marketing-api/currencies/
-// Keep an explicit allow-list: a new/unknown currency must never imply offset 100.
-const META_CURRENCY_OFFSETS = new Map<string, number>([
-  ...'TWD JPY KRW CLP COP CRC HUF ISK IDR PYG VND'.split(' ').map(code => [code, 1] as [string, number]),
-  ...('AED ARS AUD BDT BGN BHD BOB BRL CAD CHF CNY CZK DKK DZD EGP EUR FBZ GBP GTQ HKD HNL HRK ' +
-    'ILS INR JOD KES LKR LTL LVL MOP MXN MYR NGN NIO NOK NZD PEN PHP PKR PLN QAR RON RSD RUB SAR SEK SGD SKK THB TRY UAH USD UYU VEF VES ZAR')
-    .split(' ').map(code => [code, 100] as [string, number]),
-]);
 
 /** One conversion for agent major-unit inputs and Meta minor-unit read-backs. */
 export function normalizeMetaMoney(value: unknown, currency: unknown, unit: 'major' | 'minor' = 'major') {

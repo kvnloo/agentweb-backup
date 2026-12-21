@@ -2277,15 +2277,54 @@ describe('AgentModeService - CRM Tools', () => {
       expect(result.emailId).toBe('email-123');
       expect(result.from).toBe('sales@acme.com');
       expect(result.subject).toBe('Hello John');
-      expect(mockResend.sendEmail).toHaveBeenCalledWith({
+      // CAN-SPAM: the lead's signed unsubscribe link on both parts, with one-click headers (no company address set here: the answer says so).
+      expect(mockResend.sendEmail).toHaveBeenCalledWith(expect.objectContaining({
         from: 'Sales Team <sales@acme.com>',
         to: 'john@acme.com',
         subject: 'Hello John',
-        html: '<p>Hi John</p>',
-        text: 'Hi John'
-      });
+        html: expect.stringMatching(new RegExp(`^<p>Hi John</p><div [^>]*><a href="[^"]*crm-unsubscribe\\?listId=${listId}&leadId=${leadId}&`)),
+        text: expect.stringMatching(new RegExp(`^Hi John\n\n--\nUnsubscribe: \\S*crm-unsubscribe\\?listId=${listId}&leadId=${leadId}&`)),
+        headers: expect.objectContaining({ 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' }),
+      }));
+      expect(result).toMatchObject({ mailingAddressMissing: true, note: expect.stringContaining('CAN-SPAM') });
+      // The stored draft is compared unchanged when the send is recorded (the footer is added to copies).
+      expect(mockCrmDb.completeLeadEmailDraftSend.mock.calls[0][3]).toEqual(leadWithDraft.emailDraft);
       // Should clear draft after sending
       expect(mockCrmDb.completeLeadEmailDraftSend).toHaveBeenCalledWith(listId, leadId, expect.any(String), expect.any(Object));
+    });
+
+    it('CAN-SPAM: when the unsubscribe link cannot be prepared, nothing is sent and the draft is never claimed', async () => {
+      const failing = jest.spyOn(require('../services/directSendUnsubscribe'), 'outreachFooterForLead').mockRejectedValue(new Error('boom'));
+      try {
+        mockCrmDb.getLeadListById.mockResolvedValue(mockList as any);
+        mockCrmDb.getLeadById.mockResolvedValue(leadWithDraft as any);
+        jest.spyOn(sharedCrmSenders, 'getCrmSenders').mockResolvedValue({ success: true, senders: [{ id: 'sender-1', email: 'sales@acme.com', fromName: 'Sales Team' }], defaultSenderId: 'sender-1' });
+        const result = await service.sendEmailToLead(listId, leadId, userId);
+        expect(result).toMatchObject({ success: false, blocked: true, reason: 'unsubscribe_unavailable' });
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+        expect(mockCrmDb.claimLeadEmailDraft).not.toHaveBeenCalled();
+        expect(mockCrmDb.completeLeadEmailDraftSend).not.toHaveBeenCalled();
+      } finally {
+        failing.mockRestore();
+      }
+    });
+
+    it('CAN-SPAM: with a company mailing address it goes in both parts next to the link, and the answer carries no missing-address note', async () => {
+      const address = jest.spyOn(require('../services/mailingAddress'), 'getMailingAddressOrNull').mockResolvedValue('Acme & Co\n1 Main St');
+      try {
+        mockCrmDb.getLeadListById.mockResolvedValue(mockList as any);
+        mockCrmDb.getLeadById.mockResolvedValue(leadWithDraft as any);
+        jest.spyOn(sharedCrmSenders, 'getCrmSenders').mockResolvedValue({ success: true, senders: [{ id: 'sender-1', email: 'sales@acme.com', fromName: 'Sales Team' }], defaultSenderId: 'sender-1' });
+        mockResend.sendEmail.mockResolvedValue({ id: 'email-123' } as any);
+        const result = await service.sendEmailToLead(listId, leadId, userId);
+        expect(result.success).toBe(true);
+        expect(result.mailingAddressMissing).toBeUndefined();
+        const sent = mockResend.sendEmail.mock.calls[0][0] as any;
+        expect(sent.html).toContain('Acme &amp; Co<br>1 Main St');
+        expect(sent.text).toMatch(/^Hi John\n\n--\nAcme & Co\n1 Main St\nUnsubscribe: /);
+      } finally {
+        address.mockRestore();
+      }
     });
 
     describe('outreach gate (ENG-3401)', () => {
@@ -2503,7 +2542,7 @@ describe('AgentModeService - CRM Tools', () => {
         expect.objectContaining({
           to: 'john@acme.com',
           subject: 'Hello John',
-          body: '<p>Hi John</p>',
+          body: expect.stringMatching(/^<p>Hi John<\/p><div [^>]*><a href="[^"]*crm-unsubscribe\?/), // CAN-SPAM: the lead's unsubscribe link
           isHtml: true,
         })
       );

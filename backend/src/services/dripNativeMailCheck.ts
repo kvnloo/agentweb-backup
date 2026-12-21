@@ -388,6 +388,37 @@ export interface ExcusedReading {
   sentMissing?: boolean;
 }
 
+/**
+ * HubSpot activity sync: the lead's replies this check proved are reported, after the fact (the newest three). Synchronous and fire-and-forget: it returns
+ * at once and never throws, so the check's verdict never waits on it. Each reply is one event (its message id): read again next pass, it is not logged twice.
+ */
+function reportRepliesToHubSpot(enrollment: SequenceEnrollment, send: SequenceEmailSend, messages: ThreadMessage[], replyIds: string[]): void {
+  try {
+    const lead = plainMailbox(send.to);
+    if (!lead || replyIds.length === 0) return;
+    // Only a proven reply is reported, with the proofs the stop logic needs (searchedReplies): written by the lead's own address and verified by the
+    // provider (isSenderAuthenticated), personal mail (no bulk, bounce, auto-reply or receipt), after the enrollment began, not an absence notice.
+    // A forged From, a colleague's answer citing our email, or Outlook mail (which carries no such proof) is not reported.
+    const replies = searchedReplies(messages, lead, Date.parse(enrollment.enrolledAt), replyIds)
+      .sort((a, b) => (Date.parse(b.receivedAt ?? '') || 0) - (Date.parse(a.receivedAt ?? '') || 0)).slice(0, 3);
+    if (!replies.length) return;
+    const mailbox = send.accountId && send.accountId.includes('@') ? send.accountId : undefined;
+    // Loaded lazily: keeps the HubSpot client out of this module's import graph.
+    void import('./hubspotActivitySync').then(({ notifyHubSpotActivity }) => {
+      for (const m of replies) {
+        const askedToStop = readOptOut(m.bodyText, m.from) === 'opt_out' || readOutreachReply(m.bodyText, m.from) === 'stop';
+        notifyHubSpotActivity({
+          kind: 'replied', userId: enrollment.userId, addresses: [lead], dedupeKey: `reply:${send.provider}:${m.id}`,
+          ...(m.receivedAt ? { at: m.receivedAt } : {}), subject: m.subject, text: m.bodyText, ...(mailbox ? { mailbox } : {}),
+          ...(askedToStop ? { askedToStop: true } : {}),
+        });
+      }
+    }).catch(() => undefined);
+  } catch {
+    // never reaches the check
+  }
+}
+
 /** Pure: what the conversation of one sent message says about the person it was sent to. */
 export function evaluateSentThread(
   messages: ThreadMessage[],
@@ -475,7 +506,7 @@ export function evaluateSentThread(
   }
 
   const bounce = (['hard', 'unknown', 'policy', 'soft'] as const).find((k) => bounces.includes(k)) ?? null;
-  return { replied, bounce, ...(proven && bounce === 'hard' ? { bounceProven: true as const } : {}), why, ...(unknownBounceIds.length ? { unknownBounceIds } : {}), ...(excused.sentMissing && replyIds.length ? { replyIds } : {}) };
+  return { replied, bounce, ...(proven && bounce === 'hard' ? { bounceProven: true as const } : {}), why, ...(unknownBounceIds.length ? { unknownBounceIds } : {}), ...(replyIds.length ? { replyIds } : {}) };
 }
 
 // ── Mailbox reads ──────────────────────────────────────────────────────────
@@ -702,6 +733,7 @@ export async function checkNativeMailbox(
           console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: send #${sendIndex + 1} has ${messages.length} message(s); ${verdict.why.join(', ')}`);
         }
 
+        if (verdict.replied) reportRepliesToHubSpot(enrollment, send, messages, verdict.replyIds ?? []);
         if (verdict.replied && threadExcused) {
           // B2 (M1): the owner continued past this email because its conversation cannot be found, and the lead's reply turned up by searching their address.
           // It is handled as a proven reply to that email would be (the proofs, less citing our email: searchedReplies): a request to stop is an opt-out, and

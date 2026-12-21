@@ -15,6 +15,7 @@ import adminRoutes from "./routes/admin";
 import adminUsageRoutes from "./routes/adminUsage";
 import adminZomaScoreboardRoutes from "./routes/adminZomaScoreboard";
 import adminZomaReferralsRoutes from "./routes/adminZomaReferrals";
+import adminHubspotActivityRoutes from "./routes/adminHubspotActivitySync";
 import adminKnowledgeApiKeysRoutes from "./routes/adminKnowledgeApiKeys";
 import mcpUsageAdminRoutes from "./routes/mcpUsageAdmin";
 import adminV0CreditsRoutes from "./routes/adminV0Credits";
@@ -96,6 +97,7 @@ import hubspotAuthRoutes from "./routes/hubspotAuth";
 import attioAuthRoutes from "./routes/attioAuth";
 import crmSyncRoutes from "./routes/crmSync";
 import adsThresholdsRoutes from "./routes/adsThresholds";
+import paidAdsDashboardRoutes from "./routes/paidAdsDashboard";
 import outcomeLedgerRoutes from "./routes/outcomeLedger";
 import crmWebhookRoutes from "./routes/crmWebhook";
 import mcpServersRoutes, { mcpOAuthPublicRouter } from "./routes/mcpServers";
@@ -473,6 +475,7 @@ app.use("/api/schedules", scheduleRoutes);
 app.use("/api/admin/agent-runs", authenticateAgentRunsSecretOrAdmin(agentRunsRoutes));
 app.use("/api/admin", adminZomaScoreboardRoutes);
 app.use("/api/admin", adminZomaReferralsRoutes);
+app.use("/api/admin", adminHubspotActivityRoutes); // HubSpot activity sync: per-account settings, status, kill switch (authenticateToken + isAdmin inside)
 app.use("/api/admin", adminKnowledgeApiKeysRoutes); // ENG-3250: admin-minted knowledge keys (authenticateToken + isAdmin inside)
 app.use("/api/admin", adminRoutes);
 app.use("/api/admin", adminUsageRoutes);
@@ -558,6 +561,7 @@ app.use("/api/recap", recapRoutes);
 // ENG-918 — per-account ads-detection thresholds. Every route authenticates and re-derives
 // ad-account ownership from the caller's own connected accounts; see the route file's header.
 app.use("/api/ads-thresholds", adsThresholdsRoutes);
+app.use("/api/ads/dashboard", paidAdsDashboardRoutes);
 // ENG-1550 — outcome ledger. Read is owner-scoped like ads-thresholds; record/score are
 // admin-only — a recommendation is the agent's own prediction, not a customer-set value. See the
 // route file's header.

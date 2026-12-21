@@ -27,11 +27,14 @@ import { probeIdForAccount } from '../utils/scheduledRunAccountGate';
 import { settingsService } from '../services/settingsService';
 import { resendService } from '../services/resendService';
 import { leadListAlertService } from '../services/leadListAlertService';
-import { substituteVariables, extractVariables, leadHasVariable, injectUnsubscribeUrl, checkEmailFormat, injectColorSchemeMeta } from '../utils/emailVariables';
+import { substituteVariables, extractVariables, leadHasVariable, injectUnsubscribeUrl, checkEmailFormat, injectColorSchemeMeta, appendMailingAddressText } from '../utils/emailVariables';
+import { getMailingAddress, getMailingAddressOrNull, mailingAddressRequiredMessage, MAILING_ADDRESS_UNVERIFIED_MESSAGE, MAILING_ADDRESS_MISSING_NOTE, normalizeMailingAddress, mailingAddressEditAllowance, mailingAddressScopeOf, setMailingAddress } from '../services/mailingAddress';
 import axios from 'axios';
 import { assertPublicHostname, SsrfBlockedError } from '../utils/ssrfGuard';
 import { signUnsubscribeUrl, signOneClickUnsubscribeUrl, listUnsubscribeHeaders } from '../utils/unsubscribeUrl';
+import { outreachFooterForLead } from '../services/directSendUnsubscribe';
 import multer from 'multer';
+import rateLimit from 'express-rate-limit';
 import { parse } from 'csv-parse/sync';
 import AdmZip from 'adm-zip';
 import { emailEventsDb } from '../services/emailEventsDb';
@@ -5980,6 +5983,76 @@ router.delete('/lists/:listId/leads/:leadId/engagements/:eventId', async (req: R
   }
 });
 
+// The company mailing address (CAN-SPAM; services/mailingAddress.ts has the rules). Changes per user and session kind, as the outreach pause counts them.
+const mailingAddressChangeLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, limit: 20, standardHeaders: true, legacyHeaders: false, validate: { keyGeneratorIpFallback: false },
+  keyGenerator: (req: any) => `${String(req.user?.userId ?? 'anonymous')}:${req.isSelfCall === true ? 'agent' : req.delegateInfo?.isDelegated === true ? 'delegate' : 'ui'}`,
+  message: { error: 'Too many changes. Try again in a few minutes.', code: 'rate_limited' },
+});
+
+const mailingAddressCaller = (req: AuthenticatedRequest) => ({
+  userId: req.user!.userId,
+  isSelfCall: req.isSelfCall === true,
+  isDelegated: req.delegateInfo?.isDelegated === true,
+  restrictionProfile: req.restrictionProfile,
+  isOutsideAgentCall: req.isOutsideAgentCall === true,
+});
+
+/**
+ * @route GET /api/crm/mailing-address
+ * @desc The account's company mailing address (org-wide in an org), where it is kept, and whether this caller may change it
+ */
+router.get('/mailing-address', async (req: Request, res: Response) => {
+  const authReq = req as AuthenticatedRequest;
+  if (authReq.restrictionProfile) return res.status(403).json({ error: 'Not available in a shared session.', code: 'restricted' });
+  try {
+    const userId = authReq.user!.userId;
+    const [address, scope] = await Promise.all([getMailingAddress(userId), mailingAddressScopeOf(userId)]);
+    // Whether this caller may change it is a second question: when only that cannot be read, the address is still shown, not editable.
+    let canEdit = false;
+    let readOnlyReason: string | undefined;
+    try {
+      const allowance = await mailingAddressEditAllowance(mailingAddressCaller(authReq));
+      canEdit = allowance.ok;
+      if (!allowance.ok) readOnlyReason = allowance.message; // one line for the portal: why this session sees it read-only (delegate, org member)
+    } catch (error) {
+      console.warn('[mailing-address] could not tell whether the caller may edit:', (error as Error)?.name ?? 'Error');
+      readOnlyReason = 'Could not check whether you can change it just now. Reload to try again.';
+    }
+    res.json({ address, scope: scope.kind, canEdit, ...(readOnlyReason ? { readOnlyReason } : {}) });
+  } catch (error) {
+    console.error('[mailing-address] read failed:', (error as Error)?.name ?? 'Error');
+    res.status(503).json({ error: 'Could not read the company mailing address. Try again.', code: 'mailing_address_unavailable' });
+  }
+});
+
+/**
+ * @route PUT /api/crm/mailing-address
+ * @desc Set ({ address: string }) or clear ({ address: null }) the company mailing address. A person in their own session only: a solo user, or an org
+ *       owner or admin. Never an agent (MCP, API key, Emma), a share-link visitor or a delegate session.
+ */
+router.put('/mailing-address', mailingAddressChangeLimiter, async (req: Request, res: Response) => {
+  const authReq = req as AuthenticatedRequest;
+  if (authReq.restrictionProfile) return res.status(403).json({ error: 'Not available in a shared session.', code: 'restricted' });
+  try {
+    if (!req.body || typeof req.body !== 'object' || !('address' in req.body)) {
+      return res.status(400).json({ error: 'Send { "address": "..." } to set the company mailing address, or { "address": null } to clear it.', code: 'invalid_mailing_address' });
+    }
+    const allowance = await mailingAddressEditAllowance(mailingAddressCaller(authReq));
+    if (!allowance.ok) {
+      console.warn('[mailing-address] change refused', JSON.stringify({ account: authReq.user!.userId, selfCall: authReq.isSelfCall === true, delegated: authReq.delegateInfo?.isDelegated === true }));
+      return res.status(allowance.status).json({ error: allowance.message, code: 'mailing_address_not_allowed' });
+    }
+    const checked = normalizeMailingAddress(req.body.address);
+    if (!checked.ok) return res.status(400).json({ error: checked.error, code: 'invalid_mailing_address' });
+    await setMailingAddress(allowance.scope, checked.value, authReq.user!.userId);
+    res.json({ address: checked.value, scope: allowance.scope.kind, canEdit: true });
+  } catch (error) {
+    console.error('[mailing-address] change failed:', (error as Error)?.name ?? 'Error');
+    res.status(503).json({ error: 'Could not save the company mailing address. Try again.', code: 'mailing_address_unavailable' });
+  }
+});
+
 /**
  * @route GET /api/crm/sender-emails
  * @desc Get CRM sender emails configuration for the authenticated user
@@ -6825,13 +6898,26 @@ router.post('/lists/:listId/leads/:leadId/send-email', async (req: Request, res:
     if (!senderChoice.sender) return sendSenderRefusal(res, senderChoice.refusal);
     const sender: CrmSender = senderChoice.sender;
 
+    // CAN-SPAM: this lead's signed unsubscribe link (with List-Unsubscribe headers) and the company mailing address, on both parts. A person pressing Send
+    // on one lead is never refused for lack of an address (the answer says it is missing); a link that cannot be prepared sends nothing.
+    let footer: { html?: string; text?: string; headers?: Record<string, string> };
+    let mailingAddress: string | null = null;
+    try {
+      mailingAddress = await getMailingAddressOrNull(userId);
+      footer = await outreachFooterForLead({ userIds: [userId, list.userId], to: lead.email, lead: { listId, leadId, email: lead.email }, html: htmlContent || undefined, text: textContent || undefined, mailingAddress });
+    } catch (e) {
+      console.error('[send-email] unsubscribe link could not be prepared, not sending:', e instanceof Error ? e.name : 'UnknownError');
+      return res.status(503).json({ code: 'unsubscribe_unavailable', message: 'The unsubscribe link for this lead could not be prepared, so nothing was sent. Try again shortly.' });
+    }
+
     let sendResult;
     try {
       sendResult = await sendAsSender(userId, sender, {
         to: lead.email,
         subject,
-        html: htmlContent,
-        text: textContent,
+        html: footer.html,
+        text: footer.text,
+        ...(footer.headers ? { headers: footer.headers } : {}),
       });
     } catch (error: any) {
       if (error instanceof OutreachPausedError) return res.status(error.unverified ? 503 : 423).json({ message: error.message, code: error.unverified ? 'outreach_pause_unverified' : 'outreach_paused' });
@@ -6849,7 +6935,8 @@ router.post('/lists/:listId/leads/:leadId/send-email', async (req: Request, res:
 
     res.json({
       message: 'Email sent successfully',
-      emailId: sendResult.messageId
+      emailId: sendResult.messageId,
+      ...(mailingAddress ? {} : { mailingAddressMissing: true, note: MAILING_ADDRESS_MISSING_NOTE }),
     });
   } catch (error: any) {
     console.error('Error sending email:', error);
@@ -7391,17 +7478,19 @@ export function buildGroupEmailRecipientMessage(
     unsubscribeFooterHtml?: string;
     customerFrontendUrl: string;
     backendPublicUrl: string;
+    /** The account's company mailing address (CAN-SPAM), in the footer of the HTML part and as the last lines of the text part. None: as before. */
+    mailingAddress?: string | null;
   },
 ): { to: string; subject: string; html: string; text?: string; headers: Record<string, string> } {
   const ids = { listId: opts.listId, leadId: lead.leadId, email: lead.email };
   const unsubscribeUrl = signUnsubscribeUrl({ baseUrl: opts.customerFrontendUrl, ...ids });
-  const html = injectUnsubscribeUrl(substituteVariables(opts.html, lead), unsubscribeUrl, opts.unsubscribeFooterHtml);
+  const html = injectUnsubscribeUrl(substituteVariables(opts.html, lead), unsubscribeUrl, opts.unsubscribeFooterHtml, opts.mailingAddress);
   const oneClickUrl = signOneClickUnsubscribeUrl({ baseUrl: opts.backendPublicUrl, ...ids });
   return {
     to: lead.email,
     subject: substituteVariables(opts.subject, lead),
     html,
-    text: opts.textContent ? substituteVariables(opts.textContent, lead) : undefined,
+    text: opts.textContent ? appendMailingAddressText(substituteVariables(opts.textContent, lead), opts.mailingAddress) : undefined,
     headers: listUnsubscribeHeaders(oneClickUrl),
   };
 }
@@ -7649,6 +7738,17 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
       return res.status(403).json({ message: CRM_EDITOR_REQUIRED_MESSAGE });
     }
 
+    // CAN-SPAM: a group email goes out only with the account's company mailing address in its footer. Checked before anything is sent or queued (a resume
+    // is a new request and is checked again); the address read here is the one every recipient's message is built with.
+    let mailingAddress: string | null;
+    try {
+      mailingAddress = await getMailingAddress(userId);
+    } catch (e) {
+      console.warn('[group-email] could not read the company mailing address, not sending:', (e as Error)?.name ?? 'Error');
+      return res.status(503).json({ code: 'mailing_address_unverified', message: MAILING_ADDRESS_UNVERIFIED_MESSAGE });
+    }
+    if (!mailingAddress) return res.status(422).json({ code: 'mailing_address_required', message: mailingAddressRequiredMessage('send this group email') });
+
     let leads = await fetchAllLeadsForGroupEmail(listId);
 
     // Filter by leadIds if provided
@@ -7769,6 +7869,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
         unsubscribeFooterHtml,
         customerFrontendUrl: CUSTOMER_FRONTEND_URL,
         backendPublicUrl: BACKEND_PUBLIC_URL,
+        mailingAddress,
       });
 
     // ENG-266 Part 3 / ENG-2929: a mailbox send (Gmail/Graph) budgets ~600ms/send, so more
@@ -8067,7 +8168,9 @@ router.post('/lists/:listId/group-email/test', async (req: Request, res: Respons
       ? testBaseHtml.replace(/<body([^>]*)>/i, `<body$1>${testBanner}`)
       : testBanner + testBaseHtml;
     // Wire up unsubscribe URL with the real portal domain
-    const testHtml = injectUnsubscribeUrl(withBanner, testUnsubscribeUrl, unsubscribeFooterHtml);
+    // The company mailing address goes in when it is set, so the test shows what leads get. A test is never refused for lack of one.
+    const testMailingAddress = await getMailingAddressOrNull(userId);
+    const testHtml = injectUnsubscribeUrl(withBanner, testUnsubscribeUrl, unsubscribeFooterHtml, testMailingAddress);
 
     // ENG-266 Part 3: route through the sender's real provider (same fallback as the
     // other send sites). No lead cap here — test sends are inherently small.
@@ -8099,7 +8202,7 @@ router.post('/lists/:listId/group-email/test', async (req: Request, res: Respons
           to: email.trim(),
           subject: `[TEST] ${subject}`,
           html: testHtml,
-          text: textContent,
+          text: textContent ? appendMailingAddressText(textContent, testMailingAddress) : textContent,
         });
         sent++;
       } catch (err: any) {

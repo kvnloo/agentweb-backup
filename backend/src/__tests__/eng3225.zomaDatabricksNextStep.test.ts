@@ -1,10 +1,9 @@
 /**
- * ENG-3225: over a Databricks connection the model offered to activate, re-budget and delete campaigns
- * (Manan's 2026-11-27 install test), which Databricks can never do. Databricks stage 1 (2026-12-16) opened
- * changes that cannot raise spend, so a Databricks-origin caller is now told exactly that: which changes
- * work there and that turning ads on, budget, bid or schedule changes and deletes do not. Every other
- * caller keeps the plain change offer. Runs through the real MCP endpoint and gateway; only persistence,
- * the OAuth token/client lookups and Graph HTTP are faked.
+ * ENG-3225: over a Databricks connection the model offered changes Databricks could not make (Manan's 2026-11-27
+ * install test). Databricks stage 2 (parity, 2026-12-21) gives Databricks every change, so a Databricks-origin
+ * caller is now told the same as everyone, plus the approval step: a change that can raise spend needs the user's
+ * approval at the preview's approval_url, where Approve makes the change itself. Runs through
+ * the real MCP endpoint and gateway; only persistence, the OAuth token/client lookups and Graph HTTP are faked.
  */
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'eng-3225-test-secret';
 process.env.BACKEND_URL = 'https://api.agentweb.pro';
@@ -87,59 +86,59 @@ beforeEach(() => {
   (global as any).fetch = fetchMock;
 });
 
-/** Wording that offers spend-raising or destructive changes. */
-const SPEND_OFFER = /pausing or changing ads, budgets|every change is previewed before it runs/;
-/** The Databricks wording names what it cannot do. */
-const NAMES_LIMITS = /[Tt]urning ads on, (changing a )?budget, bid or schedule( changes)?,? and delet/;
+/** The Databricks wording explains the approval step. */
+const NAMES_APPROVAL = /approval_url/;
+/** Stage-1 wording that must be gone everywhere. */
+const STAGE1 = /cannot raise spend|not available from Databricks|Not available from Databricks/;
 
-describe('Databricks stage 1: a Databricks connection is offered only changes that cannot raise spend', () => {
-  it('initialize: the connect instructions name the allowed changes and the ones that are not available', async () => {
+describe('Databricks stage 2: a Databricks connection is offered every change, with the approval step', () => {
+  it('initialize: the connect instructions offer every change and explain the approval step', async () => {
     const dbx = (await rpc(DBX, 'initialize').expect(200)).body.result.instructions;
-    expect(dbx).toContain('makes changes that cannot raise spend');
-    expect(dbx).toMatch(NAMES_LIMITS);
+    expect(dbx).toMatch(/pausing or changing ads, budgets/);
     expect(dbx).toMatch(/preview → confirm/);
-    expect(dbx).not.toMatch(SPEND_OFFER);
-    expect(dbx).not.toContain('read-only');
+    expect(dbx).toMatch(NAMES_APPROVAL);
+    expect(dbx).toMatch(/click Approve there, Zoma makes the change itself/);
+    expect(dbx).not.toMatch(STAGE1);
 
     const claude = (await rpc(CLAUDE, 'initialize').expect(200)).body.result.instructions;
     expect(claude).toMatch(/preview → confirm/);
     expect(claude).toMatch(/pausing or changing ads, budgets/);
-    expect(claude).not.toMatch(NAMES_LIMITS);
+    expect(claude).not.toMatch(NAMES_APPROVAL);
   });
 
-  it('a successful read ends with the Databricks change note there, and the plain change offer elsewhere', async () => {
+  it('a successful read ends with the change offer and the approval step there, and the plain change offer elsewhere', async () => {
     const dbx = await rpc(DBX, 'tools/call', { name: 'zoma_ads_report', arguments: {} }).expect(200);
     expect(dbx.body.result.isError).toBe(false);
     const dbxNext = texts(dbx)[1];
     expect(dbxNext).toMatch(/^Next step: \S/);
-    expect(dbxNext).toMatch(NAMES_LIMITS);
-    expect(dbxNext).not.toMatch(SPEND_OFFER);
+    expect(dbxNext).toMatch(/every change is previewed/);
+    expect(dbxNext).toMatch(NAMES_APPROVAL);
 
     const claude = await rpc(CLAUDE, 'tools/call', { name: 'zoma_ads_report', arguments: {} }).expect(200);
     expect(texts(claude)[1]).toMatch(/every change is previewed/);
+    expect(texts(claude)[1]).not.toMatch(NAMES_APPROVAL);
   });
 
   it('the REST call route gives a Databricks caller the same note', async () => {
     const call = (auth: string) =>
       request(app).post('/api/meta-toolkit/tools/zoma_ads_report/call').set('Authorization', auth).send({ args: {} }).expect(200);
-    const dbx = (await call(DBX)).body.next_step;
-    expect(dbx).toMatch(NAMES_LIMITS);
-    expect(dbx).not.toMatch(SPEND_OFFER);
-    expect((await call(CLAUDE)).body.next_step).toMatch(/every change is previewed/);
+    expect((await call(DBX)).body.next_step).toMatch(NAMES_APPROVAL);
+    expect((await call(CLAUDE)).body.next_step).not.toMatch(NAMES_APPROVAL);
   });
 
-  it('a refused activation answers with the Databricks reason and next step, before any Graph call', async () => {
+  it('confirming an activation without an approval code answers with the reason and the approval steps, before any Graph call', async () => {
     const res = await rpc(DBX, 'tools/call', {
-      name: 'meta_ads_write', arguments: { action: 'UPDATE', entity_type: 'CAMPAIGN', campaign_id: '1', params: { status: 'ACTIVE' } },
+      name: 'meta_ads_write',
+      arguments: { action: 'UPDATE', entity_type: 'CAMPAIGN', campaign_id: '1', params: { status: 'ACTIVE' }, confirm: true, preview_token: 'v1.1.x' },
     }).expect(200);
     const [body, next] = texts(res);
-    expect(body).toContain('Not available from Databricks yet');
-    expect(next).toMatch(/^Next step: Tell the user this change is not available from Databricks yet/);
+    expect(body).toContain("needs the user's approval in their browser");
+    expect(next).toMatch(/^Next step: Call again without confirm to get a fresh preview with an approval_url/);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
 
-describe('Databricks stage 1: zoma_status for a Databricks connection', () => {
+describe('Databricks stage 2: zoma_status for a Databricks connection', () => {
   const status = async (auth: string) => {
     const res = await rpc(auth, 'tools/call', { name: 'zoma_status', arguments: {} }).expect(200);
     expect(res.body.result.isError).toBe(false);
@@ -147,13 +146,14 @@ describe('Databricks stage 1: zoma_status for a Databricks connection', () => {
   };
   afterEach(() => { delete process.env.ZOMA_REQUIRE_PAYMENT_METHOD; });
 
-  it('all set: writes are on, and the summary names what is not available from Databricks', async () => {
+  it('all set: writes are on, and the summary explains the approval step', async () => {
     const dbx = await status(DBX);
     expect(dbx.databricks).toBe(true);
     expect(dbx.read_only).toBeUndefined();
     expect(dbx.writes_enabled).toBe(true);
-    expect(dbx.summary).toContain('From Databricks, Zoma reads and reports, and makes changes that cannot raise spend');
-    expect(dbx.summary).toMatch(NAMES_LIMITS);
+    expect(dbx.summary).toContain('From Databricks, Zoma works as it does everywhere');
+    expect(dbx.summary).toMatch(NAMES_APPROVAL);
+    expect(dbx.summary).not.toMatch(STAGE1);
     expect(dbx.summary).toContain('All set.');
 
     const claude = await status(CLAUDE);
@@ -162,17 +162,14 @@ describe('Databricks stage 1: zoma_status for a Databricks connection', () => {
     expect(claude.summary).not.toContain('From Databricks');
   });
 
-  it('with a payment method required and none on file, Databricks writes stay on and no payment step or plan is shown', async () => {
-    // Stage-1 changes never go live, so they are free (zomaBilling.ts gates only going live).
+  it('billing is the same as everywhere: with a payment method required and none on file, writes wait for it on both', async () => {
     process.env.ZOMA_REQUIRE_PAYMENT_METHOD = 'true';
     const dbx = await status(DBX);
-    expect(dbx.writes_enabled).toBe(true);
-    expect(dbx.payment).toEqual({ ready: false, required: false });
-    expect(dbx.plan).toBeUndefined();
-    expect(dbx.summary).not.toMatch(/payment method|checkout|trial/i);
-
     const claude = await status(CLAUDE);
+    expect(dbx.writes_enabled).toBe(false);
     expect(claude.writes_enabled).toBe(false);
+    expect(dbx.payment).toEqual(claude.payment);
+    expect(dbx.payment.ready).toBe(false);
   });
 
   it('a missing Facebook Page is a step for Databricks too, since it can now create ads', async () => {
@@ -195,24 +192,25 @@ describe('zomaNextStep databricks option', () => {
     ['linkedin_ads_read', { data: [] }],
   ];
 
-  it.each(reads)('%s: Databricks names the changes it cannot make; otherwise unchanged', (tool, result) => {
+  it.each(reads)('%s: Databricks adds the approval step to the change offer; otherwise unchanged', (tool, result) => {
     const dbx = zomaNextStep(tool, {}, result, { databricks: true });
-    expect(dbx).toMatch(NAMES_LIMITS);
-    expect(dbx).not.toMatch(SPEND_OFFER);
+    expect(dbx).toMatch(/every change is previewed/);
+    expect(dbx).toMatch(NAMES_APPROVAL);
     expect(zomaNextStep(tool, {}, result)).toMatch(/every change is previewed/);
+    expect(zomaNextStep(tool, {}, result)).not.toMatch(NAMES_APPROVAL);
   });
 });
 
 describe('zomaErrorNextStep databricks option', () => {
-  it('the Databricks gate refusal gets the Databricks step; the same text for another caller does not', () => {
-    const refusal = 'Not available from Databricks yet: this call could raise spend or delete something.';
-    expect(zomaErrorNextStep(refusal, { databricks: true })).toMatch(/^Tell the user this change is not available from Databricks yet/);
-    expect(zomaErrorNextStep(refusal)).not.toMatch(/Databricks/);
+  it('a missing approval gets the approval steps for Databricks; the same text for another caller does not', () => {
+    const refusal = "This change needs the user's approval in their browser because it can raise spend, and it has not been approved for this exact call.";
+    expect(zomaErrorNextStep(refusal, { databricks: true })).toMatch(/^Call again without confirm to get a fresh preview with an approval_url/);
+    expect(zomaErrorNextStep(refusal)).not.toMatch(/approval_url/);
   });
 
-  it('a Meta validation error tells Databricks to retry the corrected call, a change previewed again first', () => {
+  it('a Meta validation error gets the same step for Databricks as everywhere', () => {
     const message = 'Meta refused the request: (#100) Invalid parameter (code 100, subcode 1487534)';
-    expect(zomaErrorNextStep(message, { databricks: true })).toMatch(/retry the corrected call \(a change is previewed again first\)/);
+    expect(zomaErrorNextStep(message, { databricks: true })).toBe(zomaErrorNextStep(message));
     expect(zomaErrorNextStep(message)).toMatch(/preview the corrected call again/);
   });
 

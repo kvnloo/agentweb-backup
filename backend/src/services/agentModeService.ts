@@ -1,3 +1,4 @@
+import { getSelectedMetaAdsCredentials } from './emmaMetaAdsCredentials';
 import { addCompanionTools } from './agentMode/companionTools';
 import { personOnlyApprovalsIn } from './personOnlyApprovals';
 import { metaWriteRateShaper, META_BUDGET_THROTTLE_SUBCODE } from './agentMode/metaWriteRateShaper';
@@ -12174,50 +12175,6 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
   }
 
   /**
-   * Fail closed before spending a Meta API call we can prove will be refused.
-   *
-   * Only an authoritative 'missing' (recorded `granted_scopes` that contain no
-   * ads scope) blocks here. A legacy record with no `granted_scopes` reads as
-   * 'unknown' and is allowed through — its `scopes` field holds the scopes we
-   * *requested*, not what Meta granted, so refusing on it would lock out
-   * connections that actually work. Those are caught after the fact by
-   * normalizeMetaAdsReadError. (ENG-629)
-   */
-  private async assertMetaAdsScope(selected: any): Promise<void> {
-    const { getMetaAdsScopeState, buildMetaAdsScopeError } = await import('../utils/metaAdsScope');
-    if (getMetaAdsScopeState(selected?.config) !== 'missing') return;
-
-    const label = selected?.account_id || selected?.config?.ad_account_id;
-    throw buildMetaAdsScopeError({
-      accountLabel: label ? `act_${String(label).replace('act_', '')}` : undefined,
-      tier: selected?.config?.ads_scope_tier,
-    });
-  }
-
-  /**
-   * Ensure the selected Meta ad-account token is usable, refreshing it inline
-   * if it is expired or close to expiry. Meta has no refresh tokens, so we
-   * re-exchange the still-valid (or recently-expired-but-exchangeable) token
-   * via fb_exchange_token. Only throws if the token is expired AND the refresh
-   * could not produce a working token — otherwise the work proceeds without
-   * blocking the user. Mutates `selected.config` in place on success.
-   */
-  private async ensureUsableMetaToken(selected: any, userId: string): Promise<void> {
-    const { ensureFreshMetaAdAccountToken } = await import('./metaTokenRefresh');
-    // Mutates selected.config in place on a successful refresh; never throws.
-    await ensureFreshMetaAdAccountToken(selected, userId);
-
-    const expiresAt = selected.config.token_expires_at;
-    if (expiresAt && expiresAt < Date.now()) {
-      // Still expired after attempting a refresh — exchange failed (token too
-      // old / revoked). This is the only case that should block the work.
-      throw this.makeMetaAuthError(
-        'Meta access token has expired and could not be refreshed automatically. Please reconnect your Meta account in settings.'
-      );
-    }
-  }
-
-  /**
    * ENG-1801: resolve WHICH userId's Meta credentials getMetaCredentials should
    * read, given an optional admin-only client_id scope override.
    *
@@ -12287,7 +12244,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     userId: string,
     accountId?: string,
     clientScope?: { clientId?: string; callerIsAdmin?: boolean; toolName: string }
-  ) {
+  ): Promise<{ accountId: string; accessToken: string; connection?: import('./connectedAccountsDb').ConnectedAccountWithUser }> {
     const { effectiveUserId, strict } = await this.resolveMetaCredentialScope(
       userId,
       clientScope?.clientId,
@@ -12391,14 +12348,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         );
       }
 
-      await this.ensureUsableMetaToken(selected, selected.userId || effectiveUserId);
-      await this.assertMetaAdsScope(selected);
-
-      return {
-        accountId: clean(selected.account_id || selected.config?.ad_account_id),
-        accessToken: selected.config.access_token,
-        connection: selected
-      };
+      return getSelectedMetaAdsCredentials(selected, selected.userId || effectiveUserId);
     }
 
     // 3. Handle multiple accounts ambiguity (strict === false past this point —
@@ -12416,16 +12366,9 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     // 4. Default to the single available account
     const selected = fbAccounts[0];
 
-    await this.ensureUsableMetaToken(selected, selected.userId || effectiveUserId);
-    await this.assertMetaAdsScope(selected);
-
+    const credentials = await getSelectedMetaAdsCredentials(selected, selected.userId || effectiveUserId);
     console.log(`[AgentMode] Using Meta credentials from connected_accounts for user ${effectiveUserId} (Account: ${selected.account_name})`);
-
-    return {
-      accountId: clean(selected.account_id || selected.config?.ad_account_id),
-      accessToken: selected.config.access_token,
-      connection: selected
-    };
+    return credentials;
   }
 
   /**
