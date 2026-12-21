@@ -9613,6 +9613,8 @@ ASSET METRICS (CAMPAIGN LIST_ASSETS):
                ADD_CONTACTS/REMOVE_CONTACTS only work on MANUAL or SNAPSHOT lists.
                DELETE is soft-delete — recoverable within 90 days. Scopes: crm.lists.read / crm.lists.write.
 
+  ACTIVITY_SYNC → GET_STATUS (read-only): whether AgentWeb writes sent outreach and detected replies to this account's HubSpot contacts (lead status, mapped properties, timeline), the property mapping, and the last success/failure. Turned on by AgentWeb staff only.
+
 NOT AVAILABLE VIA API: Ad metrics (Google/Meta — use those tools), social engagement counts.
 
 TYPICAL WORKFLOW:
@@ -9622,7 +9624,7 @@ TYPICAL WORKFLOW:
     inputSchema: {
       type: 'object',
       properties: {
-        entity_type:      { type: 'string', enum: ['CAMPAIGN', 'EMAIL', 'FORM', 'LANDING_PAGE', 'BLOG_POST', 'WORKFLOW', 'SOCIAL', 'CONTACT_LIST', 'CONTACTS', 'DEALS'], description: 'HubSpot resource to operate on (CONTACTS supports LIST/SEARCH; DEALS supports LIST_PIPELINES/SEARCH/GET_CONTACTS, read-only).' },
+        entity_type:      { type: 'string', enum: ['CAMPAIGN', 'EMAIL', 'FORM', 'LANDING_PAGE', 'BLOG_POST', 'WORKFLOW', 'SOCIAL', 'CONTACT_LIST', 'CONTACTS', 'DEALS', 'ACTIVITY_SYNC'], description: 'HubSpot resource to operate on (CONTACTS supports LIST/SEARCH; DEALS supports LIST_PIPELINES/SEARCH/GET_CONTACTS, read-only; ACTIVITY_SYNC supports GET_STATUS, read-only).' },
         deal_stage:       { type: 'string', description: 'DEALS SEARCH: stage label (e.g. "New Business Meetings") or internal stage id.' },
         pipeline:         { type: 'string', description: 'DEALS SEARCH: pipeline id (from LIST_PIPELINES).' },
         deal_id:          { type: 'string', description: 'DEALS GET_CONTACTS: deal id.' },
