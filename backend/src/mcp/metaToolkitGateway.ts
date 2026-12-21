@@ -51,8 +51,10 @@ import {
   databricksApprovalMissing,
   DATABRICKS_APPROVAL_REQUIRED_MESSAGE,
   needsDatabricksApproval,
+  previewTokenExpiry,
   withDatabricksApprovalLink,
 } from './zomaDatabricksApproval';
+import { defaultZomaApprovalStore, type ZomaApprovalStore } from './zomaApprovalStore';
 import { withoutPreviewInternals } from './zomaChangeReview';
 import { directoryClientOf, type ZomaDirectoryClient } from './zomaDirectoryClients';
 import { isCatalogGatedTool, zomaUnavailableToolMessage } from './zomaUnavailableTools';
@@ -127,6 +129,8 @@ export interface MetaToolkitGatewayDeps {
   listAccounts: (userId: string) => Promise<ConnectedAccount[]>;
   execute: typeof executeMetaToolkitCall;
   recordUsage: typeof recordMcpToolUse;
+  /** Databricks "Approve makes the change": where a preview awaiting approval is kept; defaults to AW-ZomaDeviceAuth. */
+  approvalStore?: () => ZomaApprovalStore;
   /** Injectable bounded BUC backoff sleep. */
   sleep?: (ms: number) => Promise<void>;
   now: () => number;
@@ -482,6 +486,18 @@ const defaultCatalogReconnectLink = async (userId: string) =>
 export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, deps: MetaToolkitGatewayDeps = defaultDeps) {
   const caller = await authenticateMetaToolkitCaller(request.authorization, deps);
   request.onCaller?.(caller);
+  return handleAuthenticatedMetaToolkitCall(caller, request, deps);
+}
+
+/**
+ * The call for an already-authenticated caller. Also used by the Databricks approval page, which makes a previewed
+ * change as the caller that previewed it when the user clicks Approve (zomaApprovalExecution.ts).
+ */
+export async function handleAuthenticatedMetaToolkitCall(
+  caller: MetaToolkitCaller,
+  request: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>,
+  deps: MetaToolkitGatewayDeps = defaultDeps,
+) {
   const reconnectRefusal = async () => {
     const link = await (deps.catalogReconnectLink ?? defaultCatalogReconnectLink)(caller.userId).catch(() => undefined);
     return new MetaToolkitRefusal(metaCatalogReconnectMessage(link));
@@ -490,7 +506,8 @@ export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, dep
     let result: any = await runAuthenticatedMetaToolkitCall(caller, request, deps);
     // Databricks stage 2: a preview of a change that can raise spend carries the link where the user approves it.
     if (caller.databricksOrigin && needsDatabricksApproval(request.toolName, request.args)) {
-      result = withDatabricksApprovalLink(result, caller.userId, request.toolName);
+      const executesOnApprove = await keepForApproval(caller, request.toolName, request.args, result, deps);
+      result = withDatabricksApprovalLink(result, caller.userId, request.toolName, undefined, { executesOnApprove });
     }
     // A catalog write Meta refused in-band (nothing changed) for a missing permission, e.g. catalog_management
     // declined while business_management was granted: same reconnect message as a refused read.
@@ -518,7 +535,57 @@ export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, dep
   }
 }
 
-async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advertised: MetaToolkitCallRequest, deps: MetaToolkitGatewayDeps) {
+/** The previewed arguments without the confirm fields: what the Approve click repeats with confirm=true. */
+function previewedArgs(args: Record<string, any> | undefined): Record<string, unknown> {
+  const { confirm: _c, preview_token: _p, approval_code: _a, ...rest } = args ?? {};
+  return rest;
+}
+
+/**
+ * Databricks "Approve makes the change": keep a preview that needs approval so the Approve click can make it
+ * (zomaApprovalStore.ts). False when it was not kept (a cut, a result without a preview, too large, or a store
+ * error); the link then falls back to showing an approval code.
+ */
+async function keepForApproval(caller: MetaToolkitCaller, toolName: string, args: Record<string, any> | undefined, result: any, deps: MetaToolkitGatewayDeps): Promise<boolean> {
+  if (!result || typeof result !== 'object' || typeof result.preview_token !== 'string' || !result.preview_token || result.spend_cannot_rise === true) return false;
+  try {
+    const store = (deps.approvalStore ?? defaultZomaApprovalStore)();
+    return await store.putPending(result.preview_token, {
+      userId: caller.userId,
+      toolName,
+      args: previewedArgs(args),
+      caller: { ...caller },
+      expiresAt: previewTokenExpiry(result.preview_token, deps.now()),
+    });
+  } catch (error) {
+    console.error('[meta-toolkit] could not keep the preview for approval:', error instanceof Error ? error.message : error);
+    return false;
+  }
+}
+
+/**
+ * A Databricks confirm without a valid code, of a preview kept for the Approve click: the outcome of that click
+ * (not made again, not metered again), or that the user has not approved yet. Null when nothing was kept for it.
+ */
+async function approvalClickOutcome(caller: MetaToolkitCaller, args: Record<string, any> | undefined, deps: MetaToolkitGatewayDeps) {
+  const previewToken = args?.preview_token;
+  if (typeof previewToken !== 'string' || !previewToken) return null;
+  const stored = await (deps.approvalStore ?? defaultZomaApprovalStore)().get(previewToken).catch(() => null);
+  if (!stored || stored.userId !== caller.userId) return null;
+  if (stored.status === 'done' && stored.outcome) {
+    const result = stored.outcome.result && typeof stored.outcome.result === 'object' ? stored.outcome.result : { success: stored.outcome.success, message: stored.outcome.message };
+    return { ...(result as object), note: 'Zoma made this change when the user clicked Approve; this call did not change anything again.' };
+  }
+  return {
+    success: false,
+    status: stored.status === 'executing' ? 'APPROVED_IN_PROGRESS' : 'AWAITING_APPROVAL',
+    message: stored.status === 'executing'
+      ? 'The user approved this change and Zoma is making it now. Call again in a few seconds for the result.'
+      : 'The user has not approved this change yet, so nothing has changed. Ask them to open approval_url and click Approve, then call again.',
+  };
+}
+
+async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advertised: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>, deps: MetaToolkitGatewayDeps) {
   // ENG-3463: every advertised `action` is a string enum. A non-text action (e.g. {"toString":1}) is refused here,
   // before any tool coerces it with String() and answers an internal TypeError instead of a refusal (Opslane run 3249).
   const action = advertised.args?.action;
@@ -546,6 +613,8 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   // Databricks stage 2: every tool is open, but confirming a change that can raise spend needs the approval code the
   // signed-in user got from the preview's approval link. Checked before any upstream call or metering.
   if (caller.databricksOrigin && databricksApprovalMissing(caller.userId, toolName, request.args, approvalCode)) {
+    const clicked = await approvalClickOutcome(caller, request.args, deps);
+    if (clicked) return clicked;
     // Tool name and action only: arguments can hold ad copy and ids. Shows a model confirming without the user.
     console.warn('[meta-toolkit] databricks approval missing', {
       tool: String(toolName).slice(0, 80),

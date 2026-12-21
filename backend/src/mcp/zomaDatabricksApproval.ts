@@ -182,6 +182,8 @@ export interface ApprovalRequest {
   toolName: string;
   /** When the preview_token expires (ms). */
   exp: number;
+  /** Approve makes the change itself (the previewed call was kept, zomaApprovalStore.ts); otherwise Approve shows a code. */
+  executes?: boolean;
 }
 
 const key = (secret: string) => crypto.createHmac('sha256', secret).update('zoma-approval-request-key:v1').digest();
@@ -190,7 +192,7 @@ export function sealApprovalRequest(secret: string, request: ApprovalRequest): s
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key(secret), iv);
   const plain = JSON.stringify({
-    u: request.userId, t: request.previewToken, n: request.toolName, e: request.exp,
+    u: request.userId, t: request.previewToken, n: request.toolName, e: request.exp, ...(request.executes ? { x: 1 } : {}),
     // The review replaces the agent-facing text; the text is kept only as the fallback.
     ...(request.review ? { r: request.review, p: '' } : { p: request.preview.slice(0, MAX_PREVIEW_CHARS) }),
   });
@@ -209,14 +211,14 @@ export function openApprovalRequest(secret: string, sealed: unknown, now: number
     const v = JSON.parse(plain);
     if (typeof v?.u !== 'string' || typeof v?.t !== 'string' || typeof v?.p !== 'string' || typeof v?.n !== 'string' || !Number.isSafeInteger(v?.e)) return null;
     if (v.e <= now) return null;
-    return { userId: v.u, previewToken: v.t, preview: v.p, review: v.r === undefined ? null : asChangeReview(v.r), toolName: v.n, exp: v.e };
+    return { userId: v.u, previewToken: v.t, preview: v.p, review: v.r === undefined ? null : asChangeReview(v.r), toolName: v.n, exp: v.e, ...(v.x === 1 ? { executes: true } : {}) };
   } catch {
     return null;
   }
 }
 
 /** The preview_token's own expiry (`v1.<exp ms>.<mac>`), else 15 minutes from now. */
-function previewTokenExp(token: string, now: number): number {
+export function previewTokenExpiry(token: string, now: number): number {
   const exp = Number(token.split('.')[1]);
   return Number.isSafeInteger(exp) && exp > now ? exp : now + PREVIEW_TOKEN_TTL_MS;
 }
@@ -239,7 +241,10 @@ const base = (deps: Pick<DatabricksApprovalDeps, 'backendUrl'>) => deps.backendU
  * A Databricks preview of a change that needs approval, with the approval link and the steps the agent must follow.
  * Any other result is returned unchanged.
  */
-export function withDatabricksApprovalLink<T>(result: T, userId: string, toolName: string, deps: DatabricksApprovalDeps = defaultDatabricksApprovalDeps): T {
+export function withDatabricksApprovalLink<T>(
+  result: T, userId: string, toolName: string, deps: DatabricksApprovalDeps = defaultDatabricksApprovalDeps,
+  opts: { executesOnApprove?: boolean } = {},
+): T {
   const r = result as any;
   if (!r || typeof r !== 'object' || typeof r.preview_token !== 'string' || !r.preview_token) return result;
   // A previewed cut (spendCannotRise, set by the tool at preview time): no browser step. The agent gets the code for
@@ -256,18 +261,28 @@ export function withDatabricksApprovalLink<T>(result: T, userId: string, toolNam
   }
   const now = deps.now();
   const preview = typeof r.preview === 'string' && r.preview ? r.preview : 'A change to your ads (the preview had no description).';
-  const sealed = sealApprovalRequest(deps.secret(), { userId, previewToken: r.preview_token, preview, review: asChangeReview(r.review), toolName, exp: previewTokenExp(r.preview_token, now) });
+  const sealed = sealApprovalRequest(deps.secret(), { userId, previewToken: r.preview_token, preview, review: asChangeReview(r.review), toolName, exp: previewTokenExpiry(r.preview_token, now), executes: opts.executesOnApprove === true });
   const url = `${base(deps)}${ZOMA_APPROVE_PATH}?d=${sealed}`;
   return {
     ...r,
     approval_required: true,
     approval_url: url,
-    next_step:
-      'This change can raise spend, so the user must approve it in their browser. Show the preview, then give the user approval_url: ' +
-      'they sign in to Zoma, review the change, approve it and get an approval code. Only after they give you that code, repeat this exact ' +
-      'call with confirm=true, this preview_token and approval_code set to their code (single use, 15 minutes). Never confirm without it.',
+    next_step: opts.executesOnApprove ? APPROVE_MAKES_IT_NEXT_STEP : APPROVAL_CODE_NEXT_STEP,
   } as T;
 }
+
+/** The approval link makes the change when the user clicks Approve (zomaApprovalExecution.ts). */
+export const APPROVE_MAKES_IT_NEXT_STEP =
+  'This change can raise spend, so the user must approve it in their browser. Show the preview, then give the user approval_url. ' +
+  'When they click Approve there, Zoma makes the change itself and shows them the result; they do not need to give you anything. ' +
+  'Afterwards repeat this exact call with confirm=true and this preview_token to get the result (it says so if they have not approved yet). ' +
+  'Never make this change any other way.';
+
+/** Fallback when the previewed call could not be kept for the Approve click: the page shows a code the user gives the agent. */
+export const APPROVAL_CODE_NEXT_STEP =
+  'This change can raise spend, so the user must approve it in their browser. Show the preview, then give the user approval_url: ' +
+  'they sign in to Zoma, review the change, approve it and get an approval code. Only after they give you that code, repeat this exact ' +
+  'call with confirm=true, this preview_token and approval_code set to their code (single use, 15 minutes). Never confirm without it.';
 
 /** True when this is a Databricks confirm of a change that needs approval and it has no valid approval code. */
 export function databricksApprovalMissing(userId: string, toolName: string, args: unknown, code: unknown, deps: Pick<DatabricksApprovalDeps, 'secret'> = defaultDatabricksApprovalDeps): boolean {
@@ -316,8 +331,9 @@ export function readCookie(cookieHeader: string | undefined, name: string): stri
 export type ApprovalPageResult =
   | { kind: 'redirect'; url: string; state: string; sealed: string }
   | { kind: 'page'; status: number; title: string; text: string }
-  | { kind: 'review'; preview: string; review: ChangeReview | null; toolName: string; sealed: string; session: string }
+  | { kind: 'review'; preview: string; review: ChangeReview | null; toolName: string; sealed: string; session: string; executes: boolean }
   | { kind: 'approved'; code: string }
+  | { kind: 'made'; success: boolean; message: string; review: ChangeReview | null; preview: string }
   | { kind: 'rejected' };
 
 const TITLE = 'Approve a change to your ads';
@@ -378,7 +394,7 @@ export async function completeApprovalSignIn(
   }
   const exp = Math.floor(now / 1000) + ZOMA_APPROVAL_STATE_TTL_SEC;
   const sealed = params.cookieRequest as string;
-  return { kind: 'review', preview: request.preview, review: request.review ?? null, toolName: request.toolName, sealed, session: `${exp}.${sessionMac(deps.secret(), request.userId, sealed, exp)}` };
+  return { kind: 'review', preview: request.preview, review: request.review ?? null, toolName: request.toolName, sealed, session: `${exp}.${sessionMac(deps.secret(), request.userId, sealed, exp)}`, executes: request.executes === true };
 }
 
 /** POST /api/zoma/approve/decision: Approve shows the approval code; Reject shows that nothing changed. */

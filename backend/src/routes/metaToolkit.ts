@@ -326,7 +326,7 @@ export function zomaMcpInstructions(
     'Once an ad account is connected, zoma_ads_report answers spend, impressions, clicks, CTR, CPC, conversions and ROAS by campaign for any date range. ' +
       'Every change to ads is a two-step preview → confirm; never confirm without the user\'s explicit approval. ' +
       (databricks
-        ? 'On this connection a change that can raise spend also needs the user\'s approval in their browser: its preview returns an approval_url; send it to the user, and confirm only with the approval_code they give you. '
+        ? 'On this connection a change that can raise spend also needs the user\'s approval in their browser: its preview returns an approval_url; send it to the user. When they click Approve there, Zoma makes the change itself; then repeat the call with confirm=true and the preview_token to get the result. '
         : '') +
       'Each tool response ends with the next step to take.',
   ].join('\n');
