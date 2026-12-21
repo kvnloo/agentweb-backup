@@ -10,7 +10,7 @@ const mockLockContact = jest.fn();
 jest.mock('../../services/hubspotActivityStore', () => ({ ...jest.requireActual('../../services/hubspotActivityStore'), lockContact: (...a: unknown[]) => mockLockContact(...a) }));
 jest.mock('../../services/hubspotService', () => ({ HubSpotService: { create: jest.fn() } }));
 
-import { backfill, companyDomainsOf, enrollmentPeople, leadEngagementPeople, onlyLeads, parseEmailsFile, sentMessagePeople, unionPeople, withoutOwn } from '../backfill-hubspot-activity-mapping';
+import { backfill, companyDomainsOf, openUndoFile, parseUndoFile, undoBackfill, type UndoRow, enrollmentPeople, leadEngagementPeople, onlyLeads, parseEmailsFile, sentMessagePeople, unionPeople, withoutOwn } from '../backfill-hubspot-activity-mapping';
 import { KEENSIGHT_MAPPING } from '../../services/hubspotActivitySettings';
 
 const str = (name: string) => ({ name, type: 'string', readOnlyValue: false, calculated: false, archived: false, options: [] });
@@ -37,10 +37,12 @@ const contacts = {
 const config = (over: any = {}) => ({ v: 1, enabled: false, timeZone: 'America/Los_Angeles', logTimeline: true, mapping: KEENSIGHT_MAPPING, hubspotAccountId: '244540068', ...over });
 
 const released: string[] = [];
+const undoRows: UndoRow[] = [];
 beforeEach(() => {
   mockConfig.mockResolvedValue(config());
   mockKill.mockResolvedValue(false);
   released.length = 0;
+  undoRows.length = 0;
   mockLockContact.mockReset().mockImplementation(async (_portal: string, id: string) => ({ release: async () => { released.push(id); } }));
   jest.spyOn(console, 'warn').mockImplementation(() => {});
 });
@@ -67,7 +69,7 @@ it('dry run: counts split by would-set, skipped_existing, already set, not found
 
 it('apply: fills only empty values, in the month of the last email (Los Angeles), never the status; another campaign\'s value is kept', async () => {
   const svc = svcWith(contacts);
-  expect((await backfill('u1', true, { svc, sources: { enrollments: people }, pauseMs: 0 })).written).toBe(2);
+  expect((await backfill('u1', true, { undoLog: (r: UndoRow) => undoRows.push(r), svc, sources: { enrollments: people }, pauseMs: 0 })).written).toBe(2);
   expect(svc.patchContactProperties).toHaveBeenCalledWith('1', { lead_source___campaign: 'AgentWeb', outreach_campaign: 'AgentWeb Email December 2026' });
   expect(svc.patchContactProperties).toHaveBeenCalledWith('6', { outreach_campaign: 'AgentWeb Email December 2026' });
   expect(svc.patchContactProperties).toHaveBeenCalledTimes(2);
@@ -76,7 +78,7 @@ it('apply: fills only empty values, in the month of the last email (Los Angeles)
 it('overwrite mappings replace another value', async () => {
   mockConfig.mockResolvedValue(config({ mapping: KEENSIGHT_MAPPING.map((m) => ({ ...m, mode: 'overwrite' })) }));
   const svc = svcWith(contacts);
-  await backfill('u1', true, { svc, sources: { enrollments: people }, pauseMs: 0, appSourceId: null });
+  await backfill('u1', true, { undoLog: (r: UndoRow) => undoRows.push(r), svc, sources: { enrollments: people }, pauseMs: 0, appSourceId: null });
   expect(svc.patchContactProperties).toHaveBeenCalledWith('5', { lead_source___campaign: 'AgentWeb', outreach_campaign: 'AgentWeb Email December 2026' });
   expect(svc.listContactsCreatedBySource).not.toHaveBeenCalled();
 });
@@ -174,7 +176,7 @@ describe('sources', () => {
   it('backfill over the union: the month is that of the latest record; the dry run reports the sources and the file', async () => {
     const svc = svcWith({ 'a@x.com': [{ id: '1', properties: { email: 'a@x.com' } }] });
     const out = await backfill('u1', true, {
-      svc, pauseMs: 0, appSourceId: null,
+      undoLog: (r: UndoRow) => undoRows.push(r), svc, pauseMs: 0, appSourceId: null,
       sources: { enrollments: new Map([['a@x.com', D('2026-11-20T10:00:00Z')]]), sentMessages: new Map([['a@x.com', D('2026-12-16T10:00:00Z')]]) },
       undated: new Set(['z@x.com']), file: { lines: 1, withMonth: 0, withoutMonth: 1, noMonth: 0, invalidLines: [] },
     });
@@ -210,7 +212,7 @@ describe('S4: the sent-messages source is narrowed; the account\'s own addresses
   it('the run reports what was left out, by reason, and never writes an own address', async () => {
     const svc = svcWith({ 'rep@keensight.com': [{ id: '9', properties: { email: 'rep@keensight.com' } }], 'a@x.com': contacts['a@x.com'] });
     const out = await backfill('u1', true, {
-      svc, pauseMs: 0, appSourceId: null, sources: { enrollments: new Map([['rep@keensight.com', T], ['a@x.com', T]]) },
+      undoLog: (r: UndoRow) => undoRows.push(r), svc, pauseMs: 0, appSourceId: null, sources: { enrollments: new Map([['rep@keensight.com', T], ['a@x.com', T]]) },
       own: { mailboxes: new Set(['rep@keensight.com']), domains: new Set(['keensight.com']) }, excluded: { sentMessagesOtherRows: 4, sentMessagesNotALead: 7 },
     });
     expect(out.inputs.excluded).toEqual({ sentMessagesOtherRows: 4, sentMessagesNotALead: 7, ownMailboxOrDomain: 1 });
@@ -222,7 +224,7 @@ describe('S4: the sent-messages source is narrowed; the account\'s own addresses
 describe('M8 / B1 in the backfill: kill switch, the live sync\'s lock, the direct read', () => {
   it('--apply is refused while the kill switch is on; a dry run still reports (and takes no lock)', async () => {
     mockKill.mockResolvedValue(true);
-    await expect(backfill('u1', true, { svc: svcWith(contacts), sources: { enrollments: people }, pauseMs: 0, appSourceId: null })).rejects.toThrow(/kill switch/);
+    await expect(backfill('u1', true, { undoLog: (r: UndoRow) => undoRows.push(r), svc: svcWith(contacts), sources: { enrollments: people }, pauseMs: 0, appSourceId: null })).rejects.toThrow(/kill switch/);
     const svc = svcWith(contacts);
     expect((await backfill('u1', false, { svc, sources: { enrollments: people }, pauseMs: 0, appSourceId: null })).wouldSet).toBe(2);
     expect(svc.patchContactProperties).not.toHaveBeenCalled();
@@ -233,7 +235,7 @@ describe('M8 / B1 in the backfill: kill switch, the live sync\'s lock, the direc
     mockLockContact.mockImplementation(async (portal: string, id: string) => (id === '6' ? null : { release: async () => { released.push(id); } }));
     const svc = svcWith(contacts);
     svc.portalId = '244540068';
-    const out = await backfill('u1', true, { svc, sources: { enrollments: people }, pauseMs: 0, appSourceId: null });
+    const out = await backfill('u1', true, { undoLog: (r: UndoRow) => undoRows.push(r), svc, sources: { enrollments: people }, pauseMs: 0, appSourceId: null });
     expect(mockLockContact).toHaveBeenCalledWith('portal:244540068', '1', expect.any(Number));
     expect(out).toMatchObject({ written: 1, lockBusy: 1 });
     expect(svc.patchContactProperties).not.toHaveBeenCalledWith('6', expect.anything());
@@ -243,14 +245,93 @@ describe('M8 / B1 in the backfill: kill switch, the live sync\'s lock, the direc
   it('decisions come from the direct read, not the (stale) search: a value set meanwhile is not filled again', async () => {
     const svc = svcWith(contacts);
     svc.searchContactsForAddress.mockImplementation(async (a: string) => (a === 'b@x.com' ? [{ id: '2', properties: { email: 'b@x.com' } }] : (contacts as any)[a] ?? []));
-    await backfill('u1', true, { svc, sources: { enrollments: new Map([['b@x.com', T]]) }, pauseMs: 0, appSourceId: null });
+    await backfill('u1', true, { undoLog: (r: UndoRow) => undoRows.push(r), svc, sources: { enrollments: new Map([['b@x.com', T]]) }, pauseMs: 0, appSourceId: null });
     expect(svc.patchContactProperties).not.toHaveBeenCalled();
   });
 
   it('more search results than a page: counted ambiguous, nothing written', async () => {
     const svc = svcWith(contacts);
     svc.searchContactsForAddress.mockResolvedValue(Object.assign([{ id: '1', properties: { email: 'a@x.com' } }], { truncated: true }));
-    expect((await backfill('u1', true, { svc, sources: { enrollments: new Map([['a@x.com', T]]) }, pauseMs: 0, appSourceId: null })).ambiguous).toBe(1);
+    expect((await backfill('u1', true, { undoLog: (r: UndoRow) => undoRows.push(r), svc, sources: { enrollments: new Map([['a@x.com', T]]) }, pauseMs: 0, appSourceId: null })).ambiguous).toBe(1);
     expect(svc.patchContactProperties).not.toHaveBeenCalled();
+  });
+});
+
+describe('decision 4: undo file and --undo', () => {
+  it('--apply records every write BEFORE making it (portal, contact id, property, previous, new; no address); a dry run records nothing', async () => {
+    const order: string[] = [];
+    const svc = svcWith(contacts);
+    svc.portalId = '244540068';
+    svc.patchContactProperties.mockImplementation(async (id: string) => { order.push(`patch:${id}`); });
+    await backfill('u1', true, { undoLog: (r: UndoRow) => { undoRows.push(r); order.push(`undo:${r.contactId}`); }, svc, sources: { enrollments: people }, pauseMs: 0, appSourceId: null });
+    expect(undoRows).toEqual(expect.arrayContaining([
+      { portal: '244540068', contactId: '1', property: 'lead_source___campaign', previous: '', value: 'AgentWeb' },
+      { portal: '244540068', contactId: '1', property: 'outreach_campaign', previous: '', value: 'AgentWeb Email December 2026' },
+      { portal: '244540068', contactId: '6', property: 'outreach_campaign', previous: '', value: 'AgentWeb Email December 2026' },
+    ]));
+    expect(undoRows).toHaveLength(3);
+    expect(order.indexOf('undo:1')).toBeLessThan(order.indexOf('patch:1'));
+    expect(JSON.stringify(undoRows)).not.toContain('@');
+    undoRows.length = 0;
+    await backfill('u1', false, { undoLog: (r: UndoRow) => undoRows.push(r), svc: svcWith(contacts), sources: { enrollments: people }, pauseMs: 0, appSourceId: null });
+    expect(undoRows).toEqual([]);
+  });
+
+  it('a failing undo record stops that write (no write without its record)', async () => {
+    const svc = svcWith(contacts);
+    svc.portalId = '244540068';
+    const out = await backfill('u1', true, { undoLog: () => { throw new Error('disk full'); }, svc, sources: { enrollments: people }, pauseMs: 0, appSourceId: null });
+    expect(svc.patchContactProperties).not.toHaveBeenCalled();
+    expect(out.written).toBe(0);
+  });
+
+  it('the undo file is created new, owner-only, and never overwrites one', () => {
+    const fs = jest.requireActual('fs');
+    const os = jest.requireActual('os');
+    const path = jest.requireActual('path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hs-undo-'));
+    try {
+      const file = path.join(dir, 'u.jsonl');
+      const log = openUndoFile(file);
+      log({ portal: '1', contactId: '2', property: 'outreach_campaign', previous: '', value: 'AgentWeb Email December 2026' });
+      expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+      expect(parseUndoFile(fs.readFileSync(file, 'utf8'))).toEqual([{ portal: '1', contactId: '2', property: 'outreach_campaign', previous: '', value: 'AgentWeb Email December 2026' }]);
+      expect(() => openUndoFile(file)).toThrow();
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('a malformed or dangerous line refuses the whole file', () => {
+    const good = JSON.stringify({ portal: '1', contactId: '2', property: 'outreach_campaign', previous: '', value: 'x' });
+    expect(() => parseUndoFile(`${good}\nnot json`)).toThrow(/line\(s\) 2/);
+    expect(() => parseUndoFile(JSON.stringify({ portal: '1', contactId: '2', property: 'hs_lead_status', previous: 'NEW', value: 'x' }))).toThrow(/line/);
+    expect(() => parseUndoFile(JSON.stringify({ portal: '1', contactId: 'abc', property: 'outreach_campaign', previous: '', value: 'x' }))).toThrow(/line/);
+  });
+
+  it('--undo restores the previous value only where the contact still holds exactly what we wrote; other portals refused; dry run by default', async () => {
+    const live = {
+      '1': { email: 'a@x.com', lead_source___campaign: 'AgentWeb', outreach_campaign: 'AgentWeb Email December 2026' },
+      '6': { email: 'f@x.com', outreach_campaign: 'Edited by JC' },
+    } as Record<string, Record<string, string>>;
+    const svc: any = {
+      portalId: '244540068',
+      getContactForActivity: jest.fn(async (id: string) => { if (!live[id]) throw Object.assign(new Error('nf'), { response: { status: 404 } }); return { id, properties: { ...live[id] } }; }),
+      patchContactProperties: jest.fn(async () => undefined),
+    };
+    const rows: UndoRow[] = [
+      { portal: '244540068', contactId: '1', property: 'lead_source___campaign', previous: '', value: 'AgentWeb' },
+      { portal: '244540068', contactId: '1', property: 'outreach_campaign', previous: 'AgentWeb Email November 2026', value: 'AgentWeb Email December 2026' },
+      { portal: '244540068', contactId: '6', property: 'outreach_campaign', previous: '', value: 'AgentWeb Email December 2026' },
+      { portal: '244540068', contactId: '77', property: 'outreach_campaign', previous: '', value: 'x' },
+      { portal: '999', contactId: '1', property: 'outreach_campaign', previous: '', value: 'x' },
+    ];
+    const dry = await undoBackfill('u1', false, rows, { svc, pauseMs: 0 });
+    expect(dry).toMatchObject({ rows: 5, contacts: 3, wouldRestore: 2, restored: 0, changedSince: 1, otherPortal: 1, notFound: 1 });
+    expect(svc.patchContactProperties).not.toHaveBeenCalled();
+    expect(mockLockContact).not.toHaveBeenCalled();
+    const done = await undoBackfill('u1', true, rows, { svc, pauseMs: 0 });
+    expect(done).toMatchObject({ restored: 2, changedSince: 1 });
+    expect(svc.patchContactProperties).toHaveBeenCalledTimes(1);
+    expect(svc.patchContactProperties).toHaveBeenCalledWith('1', { lead_source___campaign: '', outreach_campaign: 'AgentWeb Email November 2026' });
+    expect(mockLockContact).toHaveBeenCalledWith('portal:244540068', '1', expect.any(Number));
   });
 });

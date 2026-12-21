@@ -7,7 +7,7 @@ const mockSetSetting = jest.fn();
 jest.mock('../settingsService', () => ({ settingsService: { getSettingConsistent: (...a: unknown[]) => mockGetSetting(...a), setSetting: (...a: unknown[]) => mockSetSetting(...a) } }));
 
 import {
-  clearActivitySettingsCache, getActivitySyncConfig, isKillSwitchOn, parseMapping, parseStoredConfig, recordActivityOutcome, renderTemplate, templateProblems, KEENSIGHT_MAPPING, DEFAULT_TIME_ZONE, defaultConfig,
+  clearActivitySettingsCache, getActivitySyncConfig, isKillSwitchOn, parseMapping, parseStoredConfig, recordActivityOutcome, renderTemplate, templateProblems, templatePeriod, isOwnEarlierValue, KEENSIGHT_MAPPING, DEFAULT_TIME_ZONE, defaultConfig,
 } from '../hubspotActivitySettings';
 import { setActivityStoreClient } from '../hubspotActivityStore';
 
@@ -56,6 +56,27 @@ describe('mapping input (untrusted)', () => {
     expect(parseMapping([{ property: 'a', valueTemplate: 'x', mode: 'overwrite' }])[0].mode).toBe('overwrite');
     expect(() => parseMapping([{ property: 'a', valueTemplate: 'x', mode: 'always' }])).toThrow(/if_empty" or "overwrite/);
     expect(KEENSIGHT_MAPPING.every((m) => m.mode === 'if_empty')).toBe(true);
+  });
+});
+
+describe('our own value for an earlier month (decision 3)', () => {
+  const T = 'AgentWeb Email {Month} {YYYY}';
+  it('reads the month a value of the template names; anything else is not ours', () => {
+    expect(templatePeriod(T, 'AgentWeb Email November 2026')).toBe(2026 * 12 + 10);
+    expect(templatePeriod('Q {MonthShort}-{YYYY}', 'Q Sep-2026')).toBe(2026 * 12 + 8);
+    expect(templatePeriod('{YYYY}-{MM} AW', '2027-01 AW')).toBe(2027 * 12);
+    for (const v of ['agentweb email november 2026', 'AgentWeb Email November 2026 ', 'AgentWeb Email Nov 2026', 'AgentWeb Email Smarch 2026', 'Penguin BDR', 'AgentWeb Email November 26']) expect(templatePeriod(T, v)).toBeNull();
+    expect(templatePeriod('AgentWeb', 'AgentWeb')).toBeNull(); // no month in the template
+    expect(templatePeriod('AgentWeb {Month}', 'AgentWeb November')).toBeNull(); // no year: cannot be ordered
+    expect(templatePeriod('{Month} {Month} {YYYY}', 'May June 2026')).toBeNull(); // two months: nobody's value
+    expect(templatePeriod('Email (v2) {Month}.{YYYY}', 'Email (v2) May.2026')).toBe(2026 * 12 + 4); // regex characters in the literal text
+    expect(templatePeriod('Email (v2) {Month}.{YYYY}', 'Email (v2) MayX2026')).toBeNull();
+  });
+  it('replaces only an earlier month of the same template', () => {
+    expect(isOwnEarlierValue(T, 'AgentWeb Email December 2026', 'AgentWeb Email January 2027')).toBe(true);
+    expect(isOwnEarlierValue(T, 'AgentWeb Email January 2027', 'AgentWeb Email January 2027')).toBe(false);
+    expect(isOwnEarlierValue(T, 'AgentWeb Email February 2027', 'AgentWeb Email January 2027')).toBe(false);
+    expect(isOwnEarlierValue(T, 'Penguin Program Dec 2026', 'AgentWeb Email January 2027')).toBe(false);
   });
 });
 
@@ -111,5 +132,14 @@ describe('status', () => {
   it('never throws', async () => {
     mockGetSetting.mockRejectedValue(new Error('down'));
     await expect(recordActivityOutcome('user:u1', 'done')).resolves.toBeUndefined();
+  });
+});
+
+describe('createMissingContacts (decision 1)', () => {
+  it('is false by default and in any stored config that does not say exactly true', () => {
+    expect(defaultConfig().createMissingContacts).toBe(false);
+    expect(parseStoredConfig(JSON.stringify({ v: 1, enabled: true, mapping: [] })).createMissingContacts).toBe(false);
+    expect(parseStoredConfig(JSON.stringify({ v: 1, enabled: true, mapping: [], createMissingContacts: 'true' })).createMissingContacts).toBe(false);
+    expect(parseStoredConfig(JSON.stringify({ v: 1, enabled: true, mapping: [], createMissingContacts: true })).createMissingContacts).toBe(true);
   });
 });
