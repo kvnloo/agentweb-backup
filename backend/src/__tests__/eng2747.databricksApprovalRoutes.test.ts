@@ -133,6 +133,18 @@ describe('Databricks approval routes', () => {
     expect(page.text).toContain('Budget &lt;too&gt; low');
   });
 
+  it('a change whose result is unknown shows "Change not confirmed"', async () => {
+    const run = jest.fn().mockRejectedValue(new Error('socket hang up'));
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const { app, d } = setup('u1', { executes: true, run });
+    const { state, cookies } = await openAndSignIn(app, d);
+    const review = await request(app).get('/api/zoma/approve/callback').query({ code: 'c1', state }).set('Cookie', cookies).expect(200);
+    const s = /name="s" value="([^"]+)"/.exec(review.text)![1];
+    const page = await request(app).post('/api/zoma/approve/decision').type('form').send({ d, s, decision: 'approve' }).expect(200);
+    expect(page.text).toContain('Change not confirmed');
+    expect(page.text).not.toContain('Change made');
+  });
+
   it('shows the change as a title and labelled rows with its notes, escaped, and no agent-facing text', async () => {
     const { app } = setup();
     const d = sealApprovalRequest(SECRET, {

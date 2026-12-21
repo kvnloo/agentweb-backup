@@ -255,15 +255,55 @@ describe('Approve makes the change: the click', () => {
     expect(store.items.get(TOKEN)).toMatchObject({ status: 'done', outcome: { success: false } });
   });
 
-  it('an unexpected error stays generic on the page', async () => {
+  it('an unexpected error (the answer may be lost after the write) is "not confirmed", never "nothing changed", and stays generic', async () => {
     const store = new MemoryStore();
-    const { d } = await previewFromDatabricks(store);
+    const { deps, d } = await previewFromDatabricks(store);
     const run = jest.fn().mockRejectedValue(new Error('socket hang up at 10.0.0.1'));
     jest.spyOn(console, 'error').mockImplementationOnce(() => undefined);
     const review = await signIn(d);
     const page: any = await approveAndMakeChange({ d: review.sealed, s: review.session, decision: 'approve' }, executionDeps(store, run));
-    expect(page.success).toBe(false);
-    expect(page.message).not.toMatch(/10\.0\.0\.1/);
+    expect(page).toMatchObject({ kind: 'made', success: false, unconfirmed: true });
+    expect(page.message).toMatch(/could not confirm whether it was made/);
+    expect(page.message).not.toMatch(/nothing was changed|10\.0\.0\.1/i);
+    const agent: any = await handleMetaToolkitCall({ authorization: OAUTH, toolName: 'meta_ads_write', args: { ...RAISE, confirm: true, preview_token: TOKEN } }, deps);
+    expect(agent.note).toMatch(/could not confirm the result/);
+    expect(agent.note).not.toMatch(/Zoma made this change/);
+  });
+
+  it('after a refused change the agent is told it was not made, never that Zoma made it', async () => {
+    const store = new MemoryStore();
+    const { deps, raw, d } = await previewFromDatabricks(store);
+    raw.executeWrite.mockResolvedValueOnce({ success: false, status: 'FAILED', message: '(#100) Invalid parameter' });
+    const run: ApprovalExecutionDeps['run'] = (caller, toolName, args) => handleAuthenticatedMetaToolkitCall(caller, { toolName, args }, deps);
+    const review = await signIn(d);
+    const page: any = await approveAndMakeChange({ d: review.sealed, s: review.session, decision: 'approve' }, executionDeps(store, run));
+    expect(page).toMatchObject({ kind: 'made', success: false, message: '(#100) Invalid parameter' });
+    expect(page.unconfirmed).toBeUndefined();
+    const agent: any = await handleMetaToolkitCall({ authorization: OAUTH, toolName: 'meta_ads_write', args: { ...RAISE, confirm: true, preview_token: TOKEN } }, deps);
+    expect(agent).toMatchObject({ success: false, status: 'FAILED' });
+    expect(agent.note).toMatch(/it was not made/);
+    expect(agent.note).not.toMatch(/Zoma made this change/);
+  });
+
+  it('a confirm for another tool, or with other arguments, does not get this preview\'s outcome', async () => {
+    const store = new MemoryStore();
+    const { deps } = await previewFromDatabricks(store);
+    await store.finish(TOKEN, { success: true, message: 'Done.', result: CONFIRMED });
+    jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const otherTool: any = await handleMetaToolkitCall({ authorization: OAUTH, toolName: 'google_ads_write', args: { action: 'UPDATE', budget_amount: 500, confirm: true, preview_token: TOKEN } }, deps);
+    expect(otherTool.note).toBeUndefined();
+    expect(otherTool.status).not.toBe('CONFIRMED');
+    const otherArgs: any = await handleMetaToolkitCall({ authorization: OAUTH, toolName: 'meta_ads_write', args: { ...RAISE, params: { daily_budget: 9900 }, confirm: true, preview_token: TOKEN } }, deps);
+    expect(otherArgs).toMatchObject({ success: false });
+    expect(otherArgs.note).toBeUndefined();
+    // Same arguments, another tool that needs approval for them.
+    const sameArgsOtherTool: any = await handleMetaToolkitCall({ authorization: OAUTH, toolName: 'call_meta_marketing_api', args: { ...RAISE, confirm: true, preview_token: TOKEN } }, deps);
+    expect(sameArgsOtherTool.note).toBeUndefined();
+    expect(sameArgsOtherTool.status).not.toBe('CONFIRMED');
+    // The same call with its keys in another order still gets it.
+    const { params, ...rest } = RAISE;
+    const reordered: any = await handleMetaToolkitCall({ authorization: OAUTH, toolName: 'meta_ads_write', args: { confirm: true, params, preview_token: TOKEN, ...rest } }, deps);
+    expect(reordered).toMatchObject({ status: 'CONFIRMED' });
   });
 });
 
