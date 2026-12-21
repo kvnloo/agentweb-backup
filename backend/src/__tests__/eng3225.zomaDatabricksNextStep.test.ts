@@ -203,7 +203,7 @@ describe('zomaNextStep databricks option', () => {
 
 describe('zomaErrorNextStep databricks option', () => {
   it('a missing approval gets the approval steps for Databricks; the same text for another caller does not', () => {
-    const refusal = "This change needs the user's approval in their browser because it can raise spend, and no valid approval_code came with it.";
+    const refusal = "This change needs the user's approval in their browser because it can raise spend, and it has not been approved for this exact call.";
     expect(zomaErrorNextStep(refusal, { databricks: true })).toMatch(/^Call again without confirm to get a fresh preview with an approval_url/);
     expect(zomaErrorNextStep(refusal)).not.toMatch(/approval_url/);
   });
