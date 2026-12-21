@@ -365,7 +365,7 @@ describe('ENG-2781 Databricks-origin OAuth clients and the Zoma seat cap', () =>
       expect(mockZomaAuthorizationAdmission.mock.calls).toEqual([['user-9']]);
     });
 
-    it('mirrors the read-only gate: a client with any Databricks redirect URI is Databricks-origin', async () => {
+    it("mirrors the gateway's Databricks test: a client with any Databricks redirect URI is Databricks-origin", async () => {
       mockSvc.getClient.mockResolvedValue({ ...databricksClient({ clientName: 'Claude' }), redirectUris: [LOCAL_REDIRECT, DATABRICKS_REDIRECT] });
       expect((await decide(LOCAL_REDIRECT)).status).toBe(302);
       expect(mockZomaAuthorizationAdmission).toHaveBeenCalledWith('user-9', { databricks: true, clientId: 'c1' });
