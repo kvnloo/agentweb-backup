@@ -13,6 +13,8 @@ describe('zomaNotConnectedMessage aim_code', () => {
   it('drops an unsafe code and leaves the message exactly as before', () => {
     expect(zomaNotConnectedMessage('hn', 'x@y z')).toBe(zomaNotConnectedMessage('hn'));
     expect(zomaNotConnectedMessage('hn')).toContain('https://api.agentweb.pro/api/zoma/setup?ref=hn. ');
-    expect(zomaNotConnectedMessage(undefined, undefined)).not.toContain('aim_code');
+    // The message always explains aim_code (agentweb#4627 wording); the setup URL itself must not carry one.
+    expect(zomaNotConnectedMessage(undefined, undefined)).toContain('https://api.agentweb.pro/api/zoma/setup?ref=connect_error. ');
+    expect(zomaNotConnectedMessage(undefined, undefined)).not.toContain('aim_code=');
   });
 });
