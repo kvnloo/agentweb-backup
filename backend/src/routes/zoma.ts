@@ -437,7 +437,7 @@ export function createZomaRouter(
           (result.review.rows.length ? `<dl>${result.review.rows.map((r) => `<dt>${escapeHtml(r.label)}</dt><dd>${escapeHtml(r.value)}</dd>`).join('')}</dl>` : '') +
           '</section>'
         : `<section class="change"><p class="text">${escapeHtml(result.preview)}</p></section>`;
-      return page(res, 200, result.success ? 'Change made' : 'Change not made',
+      return page(res, 200, result.unconfirmed ? 'Change not confirmed' : result.success ? 'Change made' : 'Change not made',
         `<p>${escapeHtml(result.message)}</p>` + change +
         '<p class="fine">You can close this page. Your assistant can see the result.</p>');
     }

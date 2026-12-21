@@ -8,6 +8,7 @@
  */
 import type { MetaToolkitCaller } from './metaToolkitGateway';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import type { ChangeReview } from './zomaChangeReview';
 import { defaultZomaApprovalStore, trimOutcomeResult, type ApprovalOutcome, type ZomaApprovalStore } from './zomaApprovalStore';
 import {
   decideApproval,
@@ -54,10 +55,13 @@ export function outcomeOf(result: unknown): ApprovalOutcome {
     return { success: false, message: why.slice(0, 2000), result: trimOutcomeResult(r) };
   }
   // The tool's own message is written for the agent (field names, minor units); the user reads plain words.
-  const message = r.verification === 'UNCONFIRMED'
-    ? 'Zoma sent the change, but the ad platform has not confirmed it yet. Check it in your ads manager, or ask your assistant.'
-    : 'Done. Zoma made this change, and the ad platform confirmed it.';
-  return { success: true, message, result: trimOutcomeResult(r) };
+  if (r.verification === 'UNCONFIRMED') {
+    return {
+      success: true, unconfirmed: true, result: trimOutcomeResult(r),
+      message: 'Zoma sent the change, but the ad platform has not confirmed it yet. Check it in your ads manager, or ask your assistant.',
+    };
+  }
+  return { success: true, message: 'Done. Zoma made this change, and the ad platform confirmed it.', result: trimOutcomeResult(r) };
 }
 
 /** POST /api/zoma/approve/decision. Reject and invalid requests are answered by decideApproval unchanged. */
@@ -78,7 +82,7 @@ export async function approveAndMakeChange(
   if (!claimed) {
     const existing = await store.get(request.previewToken);
     if (!existing) return { kind: 'page', status: 400, title: TITLE, text: `This approval link has expired, ${NOT_MADE}. Ask your assistant to preview the change again.` };
-    if (existing.status === 'done' && existing.outcome) return { kind: 'made', success: existing.outcome.success, message: existing.outcome.message, ...shown };
+    if (existing.status === 'done' && existing.outcome) return madePage(existing.outcome, shown);
     if (existing.status === 'executing') return { kind: 'page', status: 409, title: TITLE, text: 'This change is already being made. Refresh in a few seconds, or ask your assistant for the result.' };
     return { kind: 'page', status: 400, title: TITLE, text: `This approval link has expired, ${NOT_MADE}. Ask your assistant to preview the change again.` };
   }
@@ -86,7 +90,7 @@ export async function approveAndMakeChange(
   if (claimed.userId !== request.userId || claimed.toolName !== request.toolName || claimed.caller?.userId !== request.userId || claimed.caller?.databricksOrigin !== true) {
     const outcome: ApprovalOutcome = { success: false, message: `This approval did not match the change your assistant previewed, ${NOT_MADE}.` };
     await store.finish(request.previewToken, outcome);
-    return { kind: 'made', success: false, message: outcome.message, ...shown };
+    return madePage(outcome, shown);
   }
 
   let outcome: ApprovalOutcome;
@@ -102,9 +106,18 @@ export async function approveAndMakeChange(
     // A refusal says why (billing gate, permissions, Meta rejecting the change). Anything else stays generic.
     outcome = isReadableRefusal(error)
       ? { success: false, message: error.message.slice(0, 2000) }
-      : { success: false, message: `Something went wrong while making the change, ${NOT_MADE}. Ask your assistant to try again.` };
+      // Not a refusal: the call may have reached the ad platform before it failed (a dropped connection), so
+      // never claim nothing changed.
+      : {
+        success: false, unconfirmed: true,
+        message: 'Something went wrong while making the change, and Zoma could not confirm whether it was made. Check it in your ads manager, or ask your assistant to check it before trying again.',
+      };
     if (!isReadableRefusal(error)) console.error('[zoma-approve] making the approved change failed:', error instanceof Error ? error.message : error);
   }
   await store.finish(request.previewToken, outcome);
-  return { kind: 'made', success: outcome.success, message: outcome.message, ...shown };
+  return madePage(outcome, shown);
+}
+
+function madePage(outcome: ApprovalOutcome, shown: { review: ChangeReview | null; preview: string }): ApprovalPageResult {
+  return { kind: 'made', success: outcome.success, ...(outcome.unconfirmed ? { unconfirmed: true } : {}), message: outcome.message, ...shown };
 }

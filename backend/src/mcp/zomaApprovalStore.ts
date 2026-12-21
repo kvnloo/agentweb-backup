@@ -18,6 +18,8 @@ export type ApprovalStatus = 'pending' | 'executing' | 'done';
 /** What the Approve click produced, shown on the page and returned to the agent's later confirm. */
 export interface ApprovalOutcome {
   success: boolean;
+  /** The change may or may not have been made (the platform's answer was lost, or it has not confirmed it yet). */
+  unconfirmed?: boolean;
   message: string;
   /** The tool's own result, trimmed to OUTCOME_MAX_CHARS of JSON. */
   result?: unknown;

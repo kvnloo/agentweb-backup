@@ -333,7 +333,7 @@ export type ApprovalPageResult =
   | { kind: 'page'; status: number; title: string; text: string }
   | { kind: 'review'; preview: string; review: ChangeReview | null; toolName: string; sealed: string; session: string; executes: boolean }
   | { kind: 'approved'; code: string }
-  | { kind: 'made'; success: boolean; message: string; review: ChangeReview | null; preview: string }
+  | { kind: 'made'; success: boolean; unconfirmed?: boolean; message: string; review: ChangeReview | null; preview: string }
   | { kind: 'rejected' };
 
 const TITLE = 'Approve a change to your ads';
