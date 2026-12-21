@@ -87,8 +87,12 @@ export type SlotClaim = { ok: true; nextSlotAt: number } | { ok: false; retryAt:
 
 /**
  * Takes the mailbox's next send slot, or says when it frees. Free when nextSlotAt <= now; taking it moves nextSlotAt to base + gap (jittered), where
- * base = max(nextSlotAt, now − max(0, TICK − gap)). When the gap is at least a worker pass long, base is now. When it is shorter, a pass may take a
- * few slots in a row (about TICK / gap), so a high limit is not cut to one send per pass; slots left unused while nobody sent are never saved up.
+ * base = max(nextSlotAt, now − TICK). Slots are only taken on worker passes, so a slot that freed between two passes is measured from when it freed
+ * (at most one pass back), not from the pass that found it: a mailbox sends its full daily limit over the window instead of losing up to a pass per slot.
+ * After idle time that credit is one pass at most, so nothing is saved up into a burst; a gap shorter than a pass takes about TICK / gap slots a pass.
+ *
+ * A slot further ahead than one (jittered) gap of the CURRENT limit (the limit was raised, or the window lengthened, since it was set) is brought
+ * forward to now + gap, so the new pace applies from the next slot rather than after the old, longer gap.
  */
 export async function claimSendSlot(
   store: PacingStore, ownerUserId: string, key: string, gapMs: number,
@@ -96,8 +100,15 @@ export async function claimSendSlot(
 ): Promise<SlotClaim> {
   for (let i = 0; i < CAS_ATTEMPTS; i++) {
     const current = await store.read(ownerUserId, key);
-    if (current !== null && current > now) return { ok: false, retryAt: current };
-    const base = current === null ? now : Math.max(current, now - Math.max(0, WORKER_TICK_MS - gapMs));
+    if (current !== null && current > now) {
+      const latest = now + gapMs;
+      if (current > now + gapMs * (1 + GAP_JITTER)) {
+        await store.swap(ownerUserId, key, current, latest).catch(() => false); // best effort: whoever wins, the slot is no later than this
+        return { ok: false, retryAt: latest };
+      }
+      return { ok: false, retryAt: current };
+    }
+    const base = current === null ? now : Math.max(current, now - WORKER_TICK_MS);
     const next = Math.round(base + gapMs * (1 - GAP_JITTER + 2 * GAP_JITTER * random()));
     if (await store.swap(ownerUserId, key, current, next)) return { ok: true, nextSlotAt: next };
   }
@@ -106,9 +117,10 @@ export async function claimSendSlot(
 }
 
 /** When the slot frees, without taking it (a cheap look before the reply checks); null when it is free now (or never used). */
-export async function peekSendSlot(store: PacingStore, ownerUserId: string, key: string, now: number = Date.now()): Promise<number | null> {
+export async function peekSendSlot(store: PacingStore, ownerUserId: string, key: string, now: number = Date.now(), gapMs?: number): Promise<number | null> {
   const current = await store.read(ownerUserId, key);
-  return current !== null && current > now ? current : null;
+  if (current === null || current <= now) return null;
+  return gapMs !== undefined && current > now + gapMs * (1 + GAP_JITTER) ? now + gapMs : current; // as claimSendSlot: never later than one current gap
 }
 
 // ─── DynamoDB store (AW-Configs) ─────────────────────────────────────────────
@@ -125,7 +137,11 @@ export function dynamoPacingStore(client?: Pick<AWS.DynamoDB.DocumentClient, 'ge
     async read(ownerUserId, key) {
       const r = await doc().get({ TableName: CONFIGS_TABLE, Key: { userId: ownerUserId, configId: pacingConfigId(key) }, ConsistentRead: true }).promise();
       const v = r.Item?.nextSlotAt;
-      return typeof v === 'number' && Number.isFinite(v) ? v : null;
+      if (v === undefined) return null;
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+      // Not a number (edited by hand, or written by something else): treated as free, and the next claim overwrites it (see swap). Never a stall.
+      console.warn(`[dripSendPacing] ${pacingConfigId(key)} of ${ownerUserId} holds a nextSlotAt that is not a number; treated as free`);
+      return null;
     },
     async swap(ownerUserId, key, expected, next) {
       try {
@@ -133,8 +149,9 @@ export function dynamoPacingStore(client?: Pick<AWS.DynamoDB.DocumentClient, 'ge
           TableName: CONFIGS_TABLE,
           Key: { userId: ownerUserId, configId: pacingConfigId(key) },
           UpdateExpression: 'SET nextSlotAt = :next, updatedAt = :at',
-          ConditionExpression: expected === null ? 'attribute_not_exists(nextSlotAt)' : 'nextSlotAt = :expected',
-          ExpressionAttributeValues: { ':next': next, ':at': new Date().toISOString(), ...(expected === null ? {} : { ':expected': expected }) },
+          // null: no value yet, or one that is not a number (read treats it as free, so it must be replaceable).
+          ConditionExpression: expected === null ? 'attribute_not_exists(nextSlotAt) OR NOT attribute_type(nextSlotAt, :n)' : 'nextSlotAt = :expected',
+          ExpressionAttributeValues: { ':next': next, ':at': new Date().toISOString(), ...(expected === null ? { ':n': 'N' } : { ':expected': expected }) },
         }).promise();
         return true;
       } catch (err: any) {
