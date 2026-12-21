@@ -222,6 +222,7 @@ export const TOOLKIT_TOOL_TITLES: Readonly<Record<string, string>> = Object.free
   ads_get_dataset_details: 'Get Meta Pixel Details',
   ads_get_dataset_stats: 'Get Meta Pixel Event Stats',
   ads_pixel_event_read: 'Read Meta Pixel Event Rules',
+  ads_pixel_parameter_read: 'Read Meta Pixel Parameter Rules',
   ads_get_customconversions: 'List Meta Custom Conversions',
   // Meta: experiments, activity, diagnostics
   ads_experiment_list_tests: 'List Meta Ad Experiments',

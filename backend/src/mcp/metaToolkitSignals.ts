@@ -17,7 +17,7 @@ export const SIGNAL_READ_DEFINITIONS = names.map((name) => ({
     ads_get_dataset_details: 'Read a dataset/pixel belonging to the selected ad account.',
     ads_get_dataset_stats: 'Read dataset/pixel event stats for the selected ad account.',
     ads_pixel_event_read: 'Read existing pixel event rules through the documented event_rules edge. Availability depends on Meta permissions and API version.',
-    ads_pixel_parameter_read: 'Use when the user wants to inspect pixel parameter extractors in the selected ad account or see how a pixel reads values such as price or currency from a page for events set up without code. Read-only; returns one page and paging cursors. Availability depends on Meta permissions and API version.',
+    ads_pixel_parameter_read: 'Read the parameter extractors on a pixel in the selected ad account: the rules that pull values such as price or currency from a page for events set up without code. Read-only; returns one page and paging cursors. Availability depends on Meta permissions and API version.',
     ads_get_customconversions: 'List custom conversions in the selected Meta ad account. Read-only; returns one page and paging cursors.',
   })[name],
   inputSchema: {

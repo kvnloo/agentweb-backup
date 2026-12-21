@@ -20,8 +20,8 @@ import { META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE } from '../utils/metaRe
 const TOKEN = 'EAAB-secret-token';
 const credentials = { accountId: '123', accessToken: TOKEN };
 const BASE = 'https://graph.facebook.com/v25.0';
-const NAMES = ['ads_get_datasets', 'ads_get_dataset_details', 'ads_get_dataset_stats', 'ads_pixel_event_read', 'ads_get_customconversions'];
-const PIXEL_TOOLS = ['ads_get_dataset_details', 'ads_get_dataset_stats', 'ads_pixel_event_read'];
+const NAMES = ['ads_get_datasets', 'ads_get_dataset_details', 'ads_get_dataset_stats', 'ads_pixel_event_read', 'ads_pixel_parameter_read', 'ads_get_customconversions'];
+const PIXEL_TOOLS = ['ads_get_dataset_details', 'ads_get_dataset_stats', 'ads_pixel_event_read', 'ads_pixel_parameter_read'];
 const LIST_TOOLS = ['ads_get_datasets', 'ads_get_customconversions'];
 
 /** A Graph client whose answers are given in call order; the last one repeats. */
@@ -58,7 +58,7 @@ afterAll(() => {
 // ---------------------------------------------------------------------------------------------
 
 describe('isSignalsRead and the tool definitions', () => {
-  it('there are exactly five signals reads', () => {
+  it('there are exactly six signals reads', () => {
     expect(SIGNAL_READ_DEFINITIONS.map((d) => d.name)).toEqual(NAMES);
   });
 
@@ -68,7 +68,7 @@ describe('isSignalsRead and the tool definitions', () => {
 
   it.each([
     '', ' ', 'ads_get_dataset', 'ads_get_datasets ', ' ads_get_datasets', 'ADS_GET_DATASETS', 'ads_get_datasets\n',
-    'meta_send_test_event', 'ads_pixel_parameter_read', 'list_meta_ads_campaigns', 'constructor', 'toString', '__proto__', 'length', '0',
+    'meta_send_test_event', 'list_meta_ads_campaigns', 'constructor', 'toString', '__proto__', 'length', '0',
   ])('%p is not', (name) => {
     expect(isSignalsRead(name)).toBe(false);
   });
@@ -90,11 +90,12 @@ describe('isSignalsRead and the tool definitions', () => {
     }
   });
 
-  it('limit and after are on the three paged tools; the stats window is on the stats tool only', () => {
+  it('limit and after are on the four paged tools; the stats window is on the stats tool only', () => {
     const keys = (name: string) => Object.keys(SIGNAL_READ_DEFINITIONS.find((d) => d.name === name)!.inputSchema.properties).sort();
     expect(keys('ads_get_datasets')).toEqual(['account_id', 'after', 'limit']);
     expect(keys('ads_get_customconversions')).toEqual(['account_id', 'after', 'limit']);
     expect(keys('ads_pixel_event_read')).toEqual(['account_id', 'after', 'limit', 'pixel_id']);
+    expect(keys('ads_pixel_parameter_read')).toEqual(['account_id', 'after', 'limit', 'pixel_id']);
     expect(keys('ads_get_dataset_details')).toEqual(['account_id', 'pixel_id']);
     expect(keys('ads_get_dataset_stats')).toEqual(['account_id', 'aggregation', 'end_time', 'pixel_id', 'start_time']);
   });
@@ -242,7 +243,7 @@ describe('executeSignalsRead: what is asked of Graph', () => {
   it('the access token always comes from the resolved credentials', async () => {
     const graph = graphOf(owns456);
     for (const name of NAMES) await run(name, PIXEL_TOOLS.includes(name) ? { pixel_id: '456' } : {}, graph);
-    expect(graph.get).toHaveBeenCalledTimes(8); // two list reads, and an ownership check plus a read for each pixel tool
+    expect(graph.get).toHaveBeenCalledTimes(10); // two list reads, and an ownership check plus a read for each pixel tool
     for (const [, config] of graph.get.mock.calls) expect(config.params.access_token).toBe(TOKEN);
   });
 

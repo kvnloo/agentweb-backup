@@ -24,6 +24,7 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   ads_get_dataset_details: 'asks about the details of one Meta pixel or dataset',
   ads_get_dataset_stats: 'asks whether their Meta pixel is firing or which events it is receiving',
   ads_pixel_event_read: 'asks how their Meta pixel event rules are set up',
+  ads_pixel_parameter_read: 'asks how their Meta pixel picks up values such as price or currency from their web pages',
   ads_get_customconversions: 'asks which custom conversions are set up on their Meta ad account',
   ads_experiment_list_tests: 'asks what A/B tests or lift studies are on their Facebook or Instagram ad account',
   ads_experiment_abtest_get_test: 'asks about the setup or status of one Facebook or Instagram A/B test',
