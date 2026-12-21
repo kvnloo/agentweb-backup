@@ -14,8 +14,14 @@ export const CONFIG_PREFIX = 'hubspot_activity_sync:';
 export const STATUS_PREFIX = 'hubspot_activity_status:';
 export const KILL_SWITCH_SETTING = 'hubspot_activity_sync_kill_switch';
 
-export type MappingMode = 'always' | 'if_empty';
+/**
+ * if_empty (the default): set the property only when the contact has no value; a different existing value (another campaign's attribution,
+ * e.g. "Penguin Program Dec 2026") is left alone and counted as skipped_existing. overwrite: an explicit per-mapping choice to replace it.
+ */
+export type MappingMode = 'if_empty' | 'overwrite';
 export interface PropertyMapping { property: string; valueTemplate: string; mode: MappingMode }
+/** The month in a template is read here unless the account sets another IANA zone (Keensight is US West). */
+export const DEFAULT_TIME_ZONE = 'America/Los_Angeles';
 
 export interface ActivitySyncConfig {
   v: 1;
@@ -48,8 +54,8 @@ export interface ActivitySyncStatus {
 
 /** Keensight's portal (244540068), from a read-only audit 2026-12-21. Offered when an admin enables without a mapping; validated against the portal like any mapping. */
 export const DEFAULT_MAPPING: PropertyMapping[] = [
-  { property: 'lead_source___campaign', valueTemplate: 'AgentWeb', mode: 'always' },
-  { property: 'outreach_campaign', valueTemplate: 'AgentWeb Email {Month} {YYYY}', mode: 'always' },
+  { property: 'lead_source___campaign', valueTemplate: 'AgentWeb', mode: 'if_empty' },
+  { property: 'outreach_campaign', valueTemplate: 'AgentWeb Email {Month} {YYYY}', mode: 'if_empty' },
 ];
 
 export const MAX_MAPPINGS = 5;
@@ -59,7 +65,7 @@ const PROPERTY_NAME = /^[a-z][a-z0-9_]{0,99}$/;
 export const PROTECTED_PROPERTIES = new Set(['hs_lead_status', 'email', 'hs_additional_emails', 'hs_object_id', 'lifecyclestage']);
 const TOKENS = new Set(['Month', 'MonthShort', 'YYYY', 'MM']);
 
-export const defaultConfig = (): ActivitySyncConfig => ({ v: 1, enabled: false, timeZone: 'UTC', logTimeline: true, mapping: [] });
+export const defaultConfig = (): ActivitySyncConfig => ({ v: 1, enabled: false, timeZone: DEFAULT_TIME_ZONE, logTimeline: true, mapping: [] });
 
 export function isValidTimeZone(tz: unknown): tz is string {
   if (typeof tz !== 'string' || !tz || tz.length > 64) return false;
@@ -80,7 +86,7 @@ export function templateProblems(t: unknown): string[] {
 
 /** The template's value for an instant, in a zone: {Month} "January", {MonthShort} "Jan", {YYYY} "2027", {MM} "01". */
 export function renderTemplate(template: string, at: Date, timeZone: string): string {
-  const zone = isValidTimeZone(timeZone) ? timeZone : 'UTC';
+  const zone = isValidTimeZone(timeZone) ? timeZone : DEFAULT_TIME_ZONE;
   const part = (opts: Intl.DateTimeFormatOptions, type: string) => new Intl.DateTimeFormat('en-US', { timeZone: zone, ...opts }).formatToParts(at).find((p) => p.type === type)?.value ?? '';
   const values: Record<string, string> = {
     Month: part({ month: 'long' }, 'month'),
@@ -106,8 +112,8 @@ export function parseMapping(input: unknown): PropertyMapping[] {
     seen.add(property);
     const tp = templateProblems(raw?.valueTemplate);
     if (tp.length) { problems.push(...tp.map((p) => `mapping[${i}]: ${p}`)); return; }
-    const mode = raw?.mode === undefined ? 'always' : raw.mode;
-    if (mode !== 'always' && mode !== 'if_empty') { problems.push(`mapping[${i}].mode must be "always" or "if_empty"`); return; }
+    const mode = raw?.mode === undefined ? 'if_empty' : raw.mode;
+    if (mode !== 'if_empty' && mode !== 'overwrite') { problems.push(`mapping[${i}].mode must be "if_empty" or "overwrite"`); return; }
     out.push({ property, valueTemplate: String(raw.valueTemplate), mode });
   });
   if (problems.length) throw new Error(problems.join('; '));
@@ -126,7 +132,7 @@ export function parseStoredConfig(raw: string | undefined | null): ActivitySyncC
       v: 1,
       enabled: v.enabled === true,
       ...(typeof v.hubspotAccountId === 'string' && /^\d{1,20}$/.test(v.hubspotAccountId) ? { hubspotAccountId: v.hubspotAccountId } : {}),
-      timeZone: isValidTimeZone(v.timeZone) ? v.timeZone : 'UTC',
+      timeZone: isValidTimeZone(v.timeZone) ? v.timeZone : DEFAULT_TIME_ZONE,
       logTimeline: v.logTimeline !== false,
       mapping,
       ...(typeof v.updatedAt === 'string' ? { updatedAt: v.updatedAt } : {}),
@@ -207,12 +213,14 @@ export const NEUTRAL_OUTCOMES = new Set(['contact_not_found', 'feature_off']);
  * Records one finished event. Best effort, never throws. Read-modify-write without a condition: two finishing at once may lose a
  * count, which is acceptable for an informational line.
  */
-export async function recordActivityOutcome(scope: string, outcome: string, extra: { timelineMode?: ActivitySyncStatus['timelineMode']; warnings?: string[] } = {}): Promise<void> {
+export async function recordActivityOutcome(scope: string, outcome: string, extra: { timelineMode?: ActivitySyncStatus['timelineMode']; warnings?: string[]; skippedExisting?: number } = {}): Promise<void> {
   try {
     const now = new Date().toISOString();
     const prev = await getActivitySyncStatus(scope);
     const counts = { ...(prev.counts ?? {}) };
     counts[outcome] = (Number(counts[outcome]) || 0) + 1;
+    // Mapped properties left alone because the contact already held a different value (if_empty). Counted per property, not an outcome.
+    if (extra.skippedExisting) counts.skipped_existing = (Number(counts.skipped_existing) || 0) + extra.skippedExisting;
     const ok = SUCCESS_OUTCOMES.has(outcome);
     const neutral = NEUTRAL_OUTCOMES.has(outcome);
     const next: ActivitySyncStatus = {
