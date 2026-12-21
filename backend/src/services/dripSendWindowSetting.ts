@@ -10,6 +10,7 @@
  */
 
 import { isValidTimezone, localParts, localToUtc, nextAllowedSendAt, type SendWindow } from './dripSendWindow';
+import { usAbbreviationZone, usStateZone } from './leadUsTimezone';
 
 export type SendWindowTimezoneMode = 'recipient' | 'sequence';
 
@@ -189,16 +190,24 @@ export function effectiveSendWindow(stored: unknown): { window: SequenceSendWind
 }
 
 /**
- * The lead's own zone, when one is recorded and names a place (leadPlaceTimezone): `timezone` / `timeZone` on the lead, or a `timezone` / `time_zone` /
- * `timeZone` custom field. An abbreviation such as 'CST' counts as unknown.
+ * The lead's own zone, or null when it is unknown (the sequence's zone is then used). In order:
+ * 1. a place name in `timezone` / `timeZone` on the lead, or a `timezone` / `time_zone` / `timeZone` custom field (leadPlaceTimezone);
+ * 2. a US abbreviation there ('EST', 'PT', ...) for a lead known to be in the US (leadUsTimezone.usAbbreviationZone; Arizona's Mountain time is Phoenix);
+ * 3. the lead's US state, when the whole state keeps one zone (usStateZone).
+ * Any other abbreviation ('GMT', 'IST', or 'CST' for a lead outside the US) counts as unknown.
  */
 export function recipientTimezoneOf(lead: any): string | null {
   const cf = lead?.customFields && typeof lead.customFields === 'object' ? lead.customFields : {};
-  for (const v of [lead?.timezone, lead?.timeZone, cf.timezone, cf.time_zone, cf.timeZone]) {
+  const values = [lead?.timezone, lead?.timeZone, cf.timezone, cf.time_zone, cf.timeZone];
+  for (const v of values) {
     const tz = leadPlaceTimezone(v);
     if (tz) return tz;
   }
-  return null;
+  for (const v of values) {
+    const tz = usAbbreviationZone(v, lead);
+    if (tz) return tz;
+  }
+  return usStateZone(lead);
 }
 
 export interface WindowDecision {
