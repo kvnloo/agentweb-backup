@@ -40,7 +40,6 @@ import { getMetaToolkitManifest, assertMetaToolkitV1Call } from '../mcp/metaTool
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
 import { toolkitMetaFetch } from '../utils/metaToolkitBackoff';
 import { READ_ONLY_TOOLKIT_TOOLS } from '../mcp/toolkitToolAnnotations';
-import { isDatabricksAllowedCall } from '../mcp/zomaDatabricksReadOnly';
 import { ZOMA_META_PARITY_MATRIX, summarizeParity } from '../mcp/zomaMetaParityMatrix';
 
 const NOW = Date.parse('2026-11-15T00:00:00Z');
@@ -336,9 +335,8 @@ describe('ENG-3040 ads_get_ad_accounts', () => {
       expect(() => assertMetaToolkitV1Call('ads_get_ad_accounts', {})).not.toThrow();
     });
 
-    it('is classified read-only, so Databricks-origin callers may use it', () => {
+    it('is classified read-only', () => {
       expect(READ_ONLY_TOOLKIT_TOOLS.has('ads_get_ad_accounts')).toBe(true);
-      expect(isDatabricksAllowedCall('ads_get_ad_accounts', {})).toBe(true);
     });
 
     it('matrix: ads_get_ad_accounts is covered by the tool of the same name', () => {

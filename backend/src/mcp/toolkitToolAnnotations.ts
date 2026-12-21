@@ -212,6 +212,7 @@ const EXPLICIT_ANNOTATIONS: Readonly<Record<string, ToolkitToolAnnotations>> = O
  */
 export const TOOLKIT_TOOL_TITLES: Readonly<Record<string, string>> = Object.freeze({
   // Meta: campaigns, reporting, changes
+  ads_get_ad_accounts: 'List Connected Meta Ad Accounts',
   list_meta_ads_campaigns: 'List Meta Ad Campaigns',
   get_meta_ads_metrics: 'Get Meta Campaign Metrics',
   call_meta_ads_insights_api: 'Run a Meta Ads Insights Report',

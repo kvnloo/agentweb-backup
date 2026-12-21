@@ -13,6 +13,7 @@ import { xAdsMediaEnabled } from './zomaToolDefinitions';
  */
 export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   // Meta (Facebook / Instagram) ads — campaigns, reporting, changes
+  ads_get_ad_accounts: 'asks which Facebook ad accounts they have connected to Zoma, or needs the id, status, currency or timezone of one',
   list_meta_ads_campaigns: 'asks what Facebook or Instagram ad campaigns they have, or which ones are running or paused',
   get_meta_ads_metrics: 'asks how their Facebook or Instagram campaigns are doing, with age, placement or device breakdowns',
   call_meta_ads_insights_api: 'wants custom Facebook or Instagram ad numbers (specific metrics, dates or breakdowns such as by day, age or placement)',
