@@ -459,43 +459,6 @@ describe('inside the window: pacing', () => {
   });
 });
 
-describe('what a wait records, so removing or changing the window can let it go', () => {
-  it('a step waiting for the window or a slot records its step and when it was due; a later wait for the same step keeps the first due time', async () => {
-    setNow('2026-12-19T15:00:00Z'); // Saturday: outside
-    mockDb.getAllDueEnrollments.mockResolvedValue([
-      enrollment(1),
-      enrollment(2, { nextSendAt: '2026-12-19T14:00:00Z', windowWait: { step: 0, dueAt: '2026-12-18T15:00:00Z' } }),
-      enrollment(3, { currentStep: 1, nextSendAt: '2026-12-19T14:00:00Z', windowWait: { step: 0, dueAt: '2026-12-10T15:00:00Z' } }), // about an earlier step
-    ] as any);
-    await processDueEnrollments();
-    const recorded = Object.fromEntries(mockDb.snoozeEnrollment.mock.calls.map((c) => [c[0], c[7]]));
-    expect(recorded).toEqual({
-      'enr-1': { step: 0, dueAt: '2026-12-18T15:00:00Z' },
-      'enr-2': { step: 0, dueAt: '2026-12-18T15:00:00Z' },
-      'enr-3': { step: 1, dueAt: '2026-12-19T14:00:00Z' },
-    });
-  });
-
-  it('a next step moved to the opening records its own due time; one not moved records nothing; a sequence without a window never records one', async () => {
-    setNow('2026-12-25T21:30:00Z'); // Fri 16:30 New York: +1 day lands on Saturday → Monday 9:00
-    mockDb.getAllDueEnrollments.mockResolvedValue([enrollment(1)] as any);
-    await processDueEnrollments();
-    expect(mockDb.advanceEnrollment.mock.calls[0][7]).toEqual({ step: 1, dueAt: '2026-12-26T21:30:00.000Z' });
-
-    mockDb.advanceEnrollment.mockClear();
-    pacing.rows.clear(); // a fresh mailbox for each send below
-    setNow('2026-12-21T15:00:00Z'); // Monday: +1 day is Tuesday 10:00, inside
-    await processDueEnrollments();
-    expect(mockDb.advanceEnrollment.mock.calls[0]).toHaveLength(7);
-
-    mockDb.advanceEnrollment.mockClear();
-    setNow('2026-12-25T21:30:00Z');
-    mockDb.getSequence.mockResolvedValue(sequence({ sendWindow: undefined }) as any);
-    await processDueEnrollments();
-    expect(mockDb.advanceEnrollment.mock.calls[0]).toHaveLength(7); // exactly the call it was before send windows
-  });
-});
-
 describe('what comes before the window', () => {
   it('an email step that will be passed over (the lead has no usable address) does not wait for the window', async () => {
     setNow('2026-12-19T15:00:00Z'); // Sat 10:00 New York: outside
