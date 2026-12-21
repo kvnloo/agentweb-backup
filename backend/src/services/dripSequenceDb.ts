@@ -27,7 +27,7 @@ import { rowHoldsPass } from './dripPassGuard'; // type-only imports there: no i
 import { createHash } from 'crypto';
 import { hasInviteStep, isUnsetChoice, withoutUnsetStepChoices } from '../utils/linkedInStep';
 import { isMailboxHoldReason, type HeldAccount, type MailFailureDetail, type MailHoldReason } from './mailFailureClass';
-import { sameSendWindow, type SequenceSendWindow } from './dripSendWindowSetting';
+import type { SequenceSendWindow } from './dripSendWindowSetting';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
@@ -315,12 +315,6 @@ export interface SequenceEnrollment {
   linkedInDeferredAt?: string;
   /** When the lead answered on LinkedIn, once the reply watch has dealt with it (see linkedInReplyWatch.ts). */
   linkedInReplyAt?: string;
-  /**
-   * Send window: the step `step` was due at `dueAt` and waits only for the window or the mailbox's pacing (written by the worker with that wait, and with a
-   * next email step moved to the window's opening). When the window is removed or changed, such a wait is let go (releaseSendWindowWaits). Read only for
-   * the step it names: a later step is not about it.
-   */
-  windowWait?: { step: number; dueAt: string };
   /** What the owner should know about a LinkedIn step that was passed over or did not go out as written, in plain words. One per step. */
   stepNotes?: SequenceStepNote[];
 
@@ -667,14 +661,6 @@ async function updateSequence(
     throw err;
   }
 
-  // Send window removed or changed: steps that wait only for the old one are let go, so none sleeps until a time the window no longer sets. In the
-  // background (a large sequence has many to write); a failure is logged, and leaves those waits as they were (the next window day at most).
-  if (existing.sendWindow && input.sendWindow !== undefined && !sameSendWindow(input.sendWindow, existing.sendWindow)) {
-    releaseSendWindowWaits(sequenceId).then(
-      (n) => { if (n > 0) console.log(`[dripSequenceDb] Send window of sequence ${sequenceId} changed: ${n} waiting step(s) made due again`); },
-      (err) => console.error(`[dripSequenceDb] Send window of sequence ${sequenceId} changed, but its waiting steps could not be let go:`, err),
-    );
-  }
   return result.Attributes as DripSequence;
 }
 
@@ -1164,19 +1150,15 @@ async function snoozeEnrollment(
    * A hold for a failed read (mailFailureClass reasons) also sets holdStartedAt if it is not there, in both branches; a hold for a sender reason removes it.
    */
   hold: { detail?: MailFailureDetail; account?: HeldAccount; keepProfileStreak?: boolean; send?: HeldSend; busyCount?: number } = {},
-  /** Send window: this is a wait for the window or the mailbox's pacing slot, for the step it names (see SequenceEnrollment.windowWait). */
-  windowWait?: SequenceEnrollment['windowWait'],
 ): Promise<boolean> { // B1-M: whether it was written (false: the guard refused, the row moved on)
-  const ww = windowWait ? ', windowWait = :ww' : '';
-  const wwValue = windowWait ? { ':ww': windowWait } : {};
   if (mailboxUnreadable === 'next_only') {
     // The send window or the mailbox's pacing slot (see the worker): only when it is looked at next changes, and the claim is let go. Every hold, its
     // detail and every streak stay exactly as they are: this wait says nothing about any of them.
     return updateEnrollment({
       TableName: ENROLLMENTS_TABLE,
       Key: { enrollmentId },
-      UpdateExpression: `SET nextSendAt = :next${ww} REMOVE claimedAt`,
-      ExpressionAttributeValues: { ':next': retryAt, ...wwValue },
+      UpdateExpression: 'SET nextSendAt = :next REMOVE claimedAt',
+      ExpressionAttributeValues: { ':next': retryAt },
     }, 'its wait for the send window', guard);
   }
   if (mailboxUnreadable === 'keep_hold') {
@@ -1219,8 +1201,8 @@ async function snoozeEnrollment(
     Key: { enrollmentId },
     UpdateExpression: streak
       ? `SET nextSendAt = :next, ${at} = :now, ${since} = ${streak === 'restart' ? ':now' : `if_not_exists(${since}, :now)`} REMOVE claimedAt, heldReason, heldAt, ${HOLD_EXTRAS}${over}`
-      : `SET nextSendAt = :next${ww} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt, ${HOLD_EXTRAS}`, // any other snooze comes after checks that completed: the unreadable streaks are over
-    ExpressionAttributeValues: { ':next': retryAt, ...(streak ? { ':now': now() } : wwValue) },
+      : `SET nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldReason, heldAt, ${HOLD_EXTRAS}`, // any other snooze comes after checks that completed: the unreadable streaks are over
+    ExpressionAttributeValues: { ':next': retryAt, ...(streak ? { ':now': now() } : {}) },
   }, 'its snooze', guard);
 }
 
@@ -1622,73 +1604,22 @@ async function advanceEnrollment(
   emailSend?: SequenceEmailSend,
   /** ENG-3261: only while the row is still where the pass judged it (see EnrollmentPassGuard). When it moved on, nothing is written. */
   guard?: EnrollmentPassGuard,
-  /** Send window: the next step's due time was moved to the window's opening (see SequenceEnrollment.windowWait). */
-  windowWait?: SequenceEnrollment['windowWait'],
 ): Promise<boolean> {
   const sentField = channel === 'linkedin' ? 'lastLinkedInSentAt' : 'lastEmailSentAt';
   const recordSend = delivered && emailSend;
-  const ww = windowWait ? ', windowWait = :ww' : '';
   return updateEnrollment({
     TableName: ENROLLMENTS_TABLE,
     Key: { enrollmentId },
     UpdateExpression: delivered
-      ? `SET currentStep = :step, nextSendAt = :next${ww}, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, ${HOLD_EXTRAS}, profileCheckDeferredSince, profileCheckDeferredAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt, linkedInWaitReason`
-      : `SET currentStep = :step, nextSendAt = :next${ww} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, ${HOLD_EXTRAS}, profileCheckDeferredSince, profileCheckDeferredAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt, linkedInWaitReason`,
+      ? `SET currentStep = :step, nextSendAt = :next, ${sentField} = :sent${recordSend ? ', emailSends = list_append(if_not_exists(emailSends, :none), :send)' : ''} REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, ${HOLD_EXTRAS}, profileCheckDeferredSince, profileCheckDeferredAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt, linkedInWaitReason`
+      : `SET currentStep = :step, nextSendAt = :next REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, ${HOLD_EXTRAS}, profileCheckDeferredSince, profileCheckDeferredAt, linkedInWaitSince, linkedInWaitStep, linkedInDeferredSince, linkedInDeferredAt, linkedInWaitReason`,
     ExpressionAttributeValues: {
       ':step': nextStep,
       ':next': nextSendAt,
       ...(delivered ? { ':sent': now() } : {}),
       ...(recordSend ? { ':none': [], ':send': [emailSend] } : {}),
-      ...(windowWait ? { ':ww': windowWait } : {}),
     },
   }, 'its move to the next step', guard);
-}
-
-/**
- * Send window removed or changed: every active enrollment of the sequence whose current step waits only for the old window or for its mailbox's pacing
- * (windowWait, for that step) is made due again: now, or the step's own due time when that is still ahead (a next step moved to the opening). The worker
- * then decides on the window the sequence has now. Each write only while the row is as read (same step, same next look, still active), so a step another
- * server sent or moved meanwhile is left alone. A step due for any other reason (its delay) is never touched. Returns how many were let go.
- */
-async function releaseSendWindowWaits(sequenceId: string, nowMs: number = Date.now()): Promise<number> {
-  let released = 0;
-  let start: any;
-  let pages = 0;
-  do {
-    const page: any = await dynamodb.query({
-      TableName: ENROLLMENTS_TABLE,
-      IndexName: 'sequenceId-status-index',
-      KeyConditionExpression: 'sequenceId = :sid AND #s = :active',
-      ExpressionAttributeNames: { '#s': 'status' },
-      ExpressionAttributeValues: { ':sid': sequenceId, ':active': 'active' },
-      ...(start ? { ExclusiveStartKey: start } : {}),
-    }).promise();
-    pages++;
-    for (const row of (page.Items ?? []) as SequenceEnrollment[]) {
-      const wait = row.windowWait;
-      if (String(row.enrollmentId ?? '').startsWith('claim#') || !wait || wait.step !== row.currentStep) continue;
-      const next = Date.parse(row.nextSendAt);
-      const due = Date.parse(wait.dueAt);
-      if (!Number.isFinite(next) || !Number.isFinite(due) || next <= nowMs) continue; // due already: the worker takes it on its next pass
-      const at = Math.max(due, nowMs);
-      if (at >= next) continue;
-      try {
-        await dynamodb.update({
-          TableName: ENROLLMENTS_TABLE,
-          Key: { enrollmentId: row.enrollmentId },
-          UpdateExpression: 'SET nextSendAt = :at REMOVE windowWait',
-          ConditionExpression: '#s = :active AND currentStep = :step AND nextSendAt = :was',
-          ExpressionAttributeNames: { '#s': 'status' },
-          ExpressionAttributeValues: { ':at': new Date(at).toISOString(), ':active': 'active', ':step': row.currentStep, ':was': row.nextSendAt },
-        }).promise();
-        released++;
-      } catch (err: any) {
-        if (err?.code !== 'ConditionalCheckFailedException') throw err;
-      }
-    }
-    start = page.LastEvaluatedKey;
-  } while (start && pages < 1000);
-  return released;
 }
 
 async function completeEnrollment(
@@ -2342,7 +2273,6 @@ export const dripSequenceDb = {
   waitForLinkedIn,
   setEnrollmentStepNotes,
   advanceEnrollment,
-  releaseSendWindowWaits,
   completeEnrollment,
   exitEnrollment,
   endEnrollmentByOwner,

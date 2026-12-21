@@ -246,13 +246,6 @@ export function windowDay(window: SequenceSendWindow, lead: unknown, at: Date): 
   return { opensAt: d.nextAt, closesAt: new Date(close > start ? close : start + windowLengthMs(window)) };
 }
 
-/** Whether two stored windows say the same (field by field: a stored map may come back with its keys in another order). */
-export function sameSendWindow(a: SequenceSendWindow | null | undefined, b: SequenceSendWindow | null | undefined): boolean {
-  if (!a || !b) return !a && !b;
-  const days = (w: SequenceSendWindow) => (Array.isArray(w.days) ? w.days.join(',') : String(w.days));
-  return days(a) === days(b) && a.startHour === b.startHour && a.endHour === b.endHour && a.timezone === b.timezone && a.timezoneMode === b.timezoneMode;
-}
-
 /** The window length in milliseconds on one day (nominal: a DST day is not shortened). */
 export function windowLengthMs(window: Pick<SequenceSendWindow, 'startHour' | 'endHour'>): number {
   return (window.endHour - window.startHour) * 60 * 60 * 1000;
