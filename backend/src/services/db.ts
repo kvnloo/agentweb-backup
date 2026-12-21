@@ -958,6 +958,8 @@ export interface User {
 }
 
 export interface Organization {
+  /** ENG-3414: dark by default; no setter or migration. */
+  paidAdsDashboardEnabled?: boolean;
   modelRoles?: import('./modelRoles').ModelRoles;
   leadNotifications?: LeadNotificationsConfig;
   hotLeadCall?: import('./hotLeadCallConfig').HotLeadCallConfig;

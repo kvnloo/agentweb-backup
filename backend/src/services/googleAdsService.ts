@@ -1,7 +1,7 @@
 import axios from 'axios';
 import { getGoogleAdsCredentials } from '../utils/secretsManager';
 import { resolvePinnedPublicAddress } from '../utils/ssrfGuard';
-import { updateAccountTokens } from './connectedAccountsDb'; // sibling in services/
+import { updateAccountTokens, type ConnectedAccountWithUser } from './connectedAccountsDb'; // sibling in services/
 import { buildUtmSpec, mergeUtmIntoQueryString, mergeUtmIntoUrl, readUtmKeys, utmKeysInQueryString, utmQueryString } from '../utils/adUtm';
 import {
   BidAdjustmentDevice,
@@ -534,12 +534,13 @@ export class GoogleAdsService {
 
   // ── Account credentials + ownership validation ───────────────────────────
 
-  async getAccountCredentials(userId: string, customerId: string): Promise<GoogleAdsAccountCredentials> {
+  async getAccountCredentials(userId: string, customerId: string, validatedAccount?: ConnectedAccountWithUser): Promise<GoogleAdsAccountCredentials> {
     // Source accounts from the org-shared set so a teammate's Google Ads account
     // shared with the org (sharedWithOrg=true) is usable, not just visible. Each
     // account carries its owner userId so a token refresh updates the owner's record.
     const { getAccountsWithOwnerIncludingOrgShared } = await import('./connectedAccountsDb');
-    const accounts = await getAccountsWithOwnerIncludingOrgShared(userId);
+    const accounts = validatedAccount ? [validatedAccount] : await getAccountsWithOwnerIncludingOrgShared(userId);
+    if (validatedAccount && validatedAccount.userId !== userId) throw this.makeAuthError('Account owner mismatch');
 
     const account = accounts.find(
       (a: any) => a.platform === 'google_ads' && a.config?.customer_id === customerId
