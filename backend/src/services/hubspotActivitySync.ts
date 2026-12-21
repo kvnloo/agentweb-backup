@@ -225,6 +225,23 @@ export function splitAddresses(value: unknown): string[] {
   return out;
 }
 
+/**
+ * The text logged on the HubSpot timeline never carries an unsubscribe link: anyone who can open the contact in HubSpot (or a link scanner)
+ * could follow the lead's signed link and opt them out. Every URL that is an unsubscribe link (`unsubscribe` in it, our signed crm-unsubscribe
+ * page and one-click route included) or carries a signature (`sig=`) is removed, from sends and from replies (a reply may quote our footer). On a
+ * send, the standard footer line ("Unsubscribe from future emails", with or without its link) is removed too; a reply's own words are kept.
+ * Applied before the event is stored, so the queue never holds the token either.
+ */
+export function withoutUnsubscribeLinks(text: string, kind: ActivityKind): string {
+  if (!text) return text;
+  const CUT = '\u0000';
+  let out = text.replace(/\u0000/g, '').replace(/https?:\/\/[^\s<>"'()\[\]]+/gi, (url) => (/unsubscribe|[?&]sig=/i.test(url) ? CUT : url));
+  // Only where a link was cut: the brackets around it go too ("Unsubscribe (<link>)" -> "Unsubscribe"); other brackets are the writer's own.
+  out = out.replace(/[ \t]*[(\[<][ \t]*\u0000[ \t]*[)\]>]/g, '').replace(/\u0000/g, '');
+  if (kind === 'sent') out = out.replace(/^[ \t]*unsubscribe[ \t]*from future emails\.?[ \t]*$/gim, '');
+  return out.replace(/\n{3,}/g, '\n\n').trim();
+}
+
 const MAX_IN_FLIGHT = 4;
 /**
  * An event older than this is not queued. The ledger that makes an event once-only lives LEDGER_DAYS from when the event was queued, so an event
@@ -273,7 +290,7 @@ async function admit(notice: ActivityNotice, addresses: string[]): Promise<void>
   if (!config.enabled) return; // OFF: nothing is written anywhere
   const at = Number.isFinite(Date.parse(notice.at ?? '')) ? new Date(Date.parse(notice.at!)).toISOString() : new Date().toISOString();
   if (Date.parse(at) < Date.now() - MAX_EVENT_AGE_MS) return; // older than the ledger remembers (M2)
-  const text = notice.text ?? (notice.html ? htmlToPlainText(notice.html) : '');
+  const text = withoutUnsubscribeLinks(notice.text ?? (notice.html ? htmlToPlainText(notice.html) : ''), notice.kind);
   for (const address of addresses) {
     const { admitted, id } = await enqueueActivity(`${notice.kind}|${scope}|${address}|${notice.dedupeKey}`, {
       kind: notice.kind, userId: notice.userId, scope, address, at,
@@ -571,7 +588,7 @@ async function processItem(item: QueueItem): Promise<string> {
 const LEAD_FIELD_MAX = 200;
 /** The sender's own lead for this address, newest first (the index is cross-tenant: only rows owned by the event's user count), or null. */
 async function findOwnLead(userId: string, address: string): Promise<Record<string, any> | null> {
-  const rows = await crmDb.findAllLeadsByEmail(address, 1, (lead: any) => lead?.userId === userId && String(lead?.email ?? '').trim().toLowerCase() === address);
+  const rows = await crmDb.findAllLeadsByEmail(address, 1, (lead: any) => lead?.userId === userId && String(lead?.email ?? '').trim().toLowerCase() === address, { quietCap: true });
   return (rows[0] as Record<string, any> | undefined) ?? null;
 }
 
