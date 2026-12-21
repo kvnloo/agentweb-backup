@@ -86,6 +86,19 @@ describe('lease', () => {
     expect(row(QUEUE_PK, id)!.claimedUntil).toBeUndefined();
   });
 
+  it('r2-1: a deadline reschedule counts the deadline (read back on the next claim); an ordinary reschedule does not', async () => {
+    const { id } = await enqueueActivity('k', payload, 1_000);
+    let item = await claimActivity(id, 60_000, 2_000);
+    await rescheduleActivity(id, 3_000, 'deadline', item!.claimedUntil, { countDeadline: true });
+    item = await claimActivity(id, 60_000, 4_000);
+    expect(item).toMatchObject({ deadlines: 1 });
+    await rescheduleActivity(id, 5_000, 'deadline', item!.claimedUntil, { countDeadline: true });
+    item = await claimActivity(id, 60_000, 6_000);
+    expect(item).toMatchObject({ deadlines: 2 });
+    await rescheduleActivity(id, 7_000, 'hubspot_unavailable', item!.claimedUntil);
+    expect(await claimActivity(id, 60_000, 8_000)).toMatchObject({ deadlines: 2 });
+  });
+
   it('defer gives the try back, conditionally (request shape: the in-memory store has no "a - b")', async () => {
     const update = jest.fn(() => ({ promise: async () => ({}) }));
     setActivityStoreClient({ update } as any);

@@ -10,7 +10,7 @@ const mockLockContact = jest.fn();
 jest.mock('../../services/hubspotActivityStore', () => ({ ...jest.requireActual('../../services/hubspotActivityStore'), lockContact: (...a: unknown[]) => mockLockContact(...a) }));
 jest.mock('../../services/hubspotService', () => ({ HubSpotService: { create: jest.fn() } }));
 
-import { backfill, companyDomainsOf, openUndoFile, parseUndoFile, undoBackfill, type UndoRow, enrollmentPeople, leadEngagementPeople, onlyLeads, parseEmailsFile, sentMessagePeople, unionPeople, withoutOwn } from '../backfill-hubspot-activity-mapping';
+import { backfill, companyDomainsOf, DEFAULT_UNDO_DIR, gitCheckoutOf, openUndoFile, parseUndoFile, prepareUndoDir, undoBackfill, type UndoRow, enrollmentPeople, leadEngagementPeople, onlyLeads, parseEmailsFile, sentMessagePeople, unionPeople, withoutOwn } from '../backfill-hubspot-activity-mapping';
 import { KEENSIGHT_MAPPING } from '../../services/hubspotActivitySettings';
 
 const str = (name: string) => ({ name, type: 'string', readOnlyValue: false, calculated: false, archived: false, options: [] });
@@ -323,9 +323,10 @@ describe('decision 4: undo file and --undo', () => {
       { portal: '244540068', contactId: '6', property: 'outreach_campaign', previous: '', value: 'AgentWeb Email December 2026' },
       { portal: '244540068', contactId: '77', property: 'outreach_campaign', previous: '', value: 'x' },
       { portal: '999', contactId: '1', property: 'outreach_campaign', previous: '', value: 'x' },
+      { portal: '244540068', contactId: '1', property: 'firstname', previous: 'Patricia', value: 'Pat' }, // not a mapped property: refused (r2-4)
     ];
     const dry = await undoBackfill('u1', false, rows, { svc, pauseMs: 0 });
-    expect(dry).toMatchObject({ rows: 5, contacts: 3, wouldRestore: 2, restored: 0, changedSince: 1, otherPortal: 1, notFound: 1 });
+    expect(dry).toMatchObject({ rows: 6, contacts: 3, wouldRestore: 2, restored: 0, changedSince: 1, otherPortal: 1, notMapped: 1, notFound: 1 });
     expect(svc.patchContactProperties).not.toHaveBeenCalled();
     expect(mockLockContact).not.toHaveBeenCalled();
     const done = await undoBackfill('u1', true, rows, { svc, pauseMs: 0 });
@@ -333,5 +334,45 @@ describe('decision 4: undo file and --undo', () => {
     expect(svc.patchContactProperties).toHaveBeenCalledTimes(1);
     expect(svc.patchContactProperties).toHaveBeenCalledWith('1', { lead_source___campaign: '', outreach_campaign: 'AgentWeb Email November 2026' });
     expect(mockLockContact).toHaveBeenCalledWith('portal:244540068', '1', expect.any(Number));
+  });
+});
+
+describe('r2-4: the undo file lives in a private directory outside any git checkout', () => {
+  const fs = jest.requireActual('fs');
+  const os = jest.requireActual('os');
+  const path = jest.requireActual('path');
+  let dir: string;
+  beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hs-undo-dir-')); });
+  afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  it('default is $HOME/.agentweb-hubspot-undo', () => expect(DEFAULT_UNDO_DIR).toBe(path.join(os.homedir(), '.agentweb-hubspot-undo')));
+
+  it('a directory inside a git checkout is refused (this repo, or any parent holding .git)', () => {
+    expect(gitCheckoutOf(__dirname)).not.toBeNull();
+    expect(() => prepareUndoDir(path.join(__dirname, 'undo'))).toThrow(/inside a git checkout/);
+    fs.mkdirSync(path.join(dir, 'repo', '.git'), { recursive: true });
+    expect(() => prepareUndoDir(path.join(dir, 'repo', 'a', 'b'))).toThrow(/inside a git checkout/);
+    expect(fs.existsSync(path.join(dir, 'repo', 'a'))).toBe(false); // refused before anything is created
+  });
+
+  it('created owner-only (700), and an existing open directory is tightened to 700', () => {
+    const made = prepareUndoDir(path.join(dir, 'new', 'undo'));
+    expect(fs.statSync(made).mode & 0o777).toBe(0o700);
+    const open = path.join(dir, 'open');
+    fs.mkdirSync(open, { mode: 0o755 });
+    fs.chmodSync(open, 0o755);
+    prepareUndoDir(open);
+    expect(fs.statSync(open).mode & 0o777).toBe(0o700);
+  });
+
+  it('--apply without a recorder writes its undo file into --undo-dir (owner-only), and refuses a directory inside the repo before writing anything', async () => {
+    const svc = svcWith(contacts);
+    svc.portalId = '244540068';
+    await expect(backfill('u1', true, { undoDir: path.join(__dirname, 'undo'), svc, sources: { enrollments: people }, pauseMs: 0, appSourceId: null })).rejects.toThrow(/inside a git checkout/);
+    expect(svc.patchContactProperties).not.toHaveBeenCalled();
+    const out = await backfill('u1', true, { undoDir: path.join(dir, 'u'), svc, sources: { enrollments: people }, pauseMs: 0, appSourceId: null });
+    expect(path.dirname(out.undoFile!)).toBe(path.join(dir, 'u'));
+    expect(fs.statSync(out.undoFile!).mode & 0o777).toBe(0o600);
+    expect(parseUndoFile(fs.readFileSync(out.undoFile!, 'utf8'))).toHaveLength(3);
   });
 });
