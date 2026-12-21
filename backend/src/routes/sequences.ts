@@ -174,12 +174,17 @@ const router = express.Router();
 
 // ─── Sequences CRUD ───────────────────────────────────────────────────────────
 
+/** A sequence whose missing mailing address matters: it has an email step and sends or can be started (not archived). */
+const emailSequenceInPlay = (s: { status?: string; steps?: unknown } | null | undefined): boolean => !!s && s.status !== 'archived' && sequenceHasEmailStep(s.steps);
+
 // GET /api/crm/sequences
 router.get('/', authenticateToken, async (req: Request, res: Response) => {
   const authReq = req as AuthenticatedRequest;
   try {
-    const [sequences, mailingAddressMissing] = await Promise.all([dripSequenceDb.listSequences(authReq.user!.userId), isMailingAddressMissing(authReq.user!.userId)]);
-    // CAN-SPAM: the account has no company mailing address. Active sequences still send (without it); the portal and the agent say so.
+    const [sequences, addressMissing] = await Promise.all([dripSequenceDb.listSequences(authReq.user!.userId), isMailingAddressMissing(authReq.user!.userId)]);
+    // CAN-SPAM: the account has no company mailing address and has an email sequence that sends or can be started (active, paused or draft). Active
+    // sequences still send (without it); the portal and the agent say so. An account with no such sequence is not told.
+    const mailingAddressMissing = addressMissing && sequences.some(emailSequenceInPlay);
     res.json({ sequences, mailingAddressMissing });
   } catch (err) {
     console.error('[sequences] listSequences error:', err);
@@ -316,7 +321,8 @@ router.get('/:sequenceId', authenticateToken, async (req: Request, res: Response
     if (sequence.userId !== authReq.user!.userId) return res.status(403).json({ error: 'Forbidden' });
     // ENG-2573: read-only hint so UI/Emma can warn that open/click exits may be machine-triggered.
     const { machineSusceptibleExits } = await import('../services/exitConditionTrust');
-    res.json({ sequence, machineSusceptibleExits: machineSusceptibleExits(sequence.exitConditions), mailingAddressMissing: await isMailingAddressMissing(authReq.user!.userId) });
+    const mailingAddressMissing = emailSequenceInPlay(sequence) ? await isMailingAddressMissing(authReq.user!.userId) : false;
+    res.json({ sequence, machineSusceptibleExits: machineSusceptibleExits(sequence.exitConditions), mailingAddressMissing });
   } catch (err) {
     console.error('[sequences] getSequence error:', err);
     res.status(500).json({ error: 'Failed to fetch sequence' });
@@ -372,10 +378,14 @@ router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response
       if (willBeActive) {
         const unsupported = unsupportedVariablesInSteps(Array.isArray(steps) ? steps : own?.steps);
         if (unsupported.length > 0) return res.status(422).json(unsupportedVariablesError(unsupported, activates ? 'activate this sequence' : 'save these steps on an active sequence'));
-        // CAN-SPAM: activating a sequence that sends email needs the account's company mailing address. Only an activation: a sequence that is already
-        // active is never stopped or blocked from saving by this (it sends without the address and says so: mailingAddressMissing).
-        if (activates) {
-          const noAddress = sequenceHasEmailStep(Array.isArray(steps) ? steps : own?.steps) ? await mailingAddressRefusal(authReq.user!.userId, 'activate this sequence') : null;
+        // CAN-SPAM: starting to send email needs the account's company mailing address: activating a sequence with an email step, or giving an active
+        // sequence (LinkedIn-only until now) its first email step. A sequence that already sends email is never stopped or blocked from saving by this
+        // (it sends without the address and says so: mailingAddressMissing).
+        const addsFirstEmailStep = !activates && own !== null && Array.isArray(steps) && sequenceHasEmailStep(steps) && !sequenceHasEmailStep(own.steps);
+        if (activates || addsFirstEmailStep) {
+          const noAddress = sequenceHasEmailStep(Array.isArray(steps) ? steps : own?.steps)
+            ? await mailingAddressRefusal(authReq.user!.userId, activates ? 'activate this sequence' : 'add email steps to this active sequence')
+            : null;
           if (noAddress) return res.status(noAddress.status).json({ error: noAddress.message, code: noAddress.code });
         }
       }

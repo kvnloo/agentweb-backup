@@ -28,7 +28,9 @@ const WHERE = 'Set it in CRM > Configure Email Senders > Company mailing address
 const WHY = 'US law (CAN-SPAM) requires a valid physical postal address in every commercial email, B2B outreach included, and AgentWeb adds it to the footer of each email.';
 
 /** Why an activation or a group email is refused, and where to fix it. Shown to the customer and to the agent. */
-export const mailingAddressRequiredMessage = (action: 'activate this sequence' | 'send this group email'): string =>
+export type MailingAddressGatedAction = 'activate this sequence' | 'add email steps to this active sequence' | 'send this group email';
+
+export const mailingAddressRequiredMessage = (action: MailingAddressGatedAction): string =>
   `Add your company mailing address before you ${action}. ${WHY} ${WHERE}`;
 
 export const MAILING_ADDRESS_UNVERIFIED_MESSAGE = 'Could not check your company mailing address just now, so nothing was started or sent. Try again in a moment.';
@@ -117,7 +119,7 @@ export async function setMailingAddress(scope: MailingAddressScope, value: strin
 export type MailingAddressRefusal = { status: 422 | 503; code: 'mailing_address_required' | 'mailing_address_unverified'; message: string };
 
 /** Why this action is refused for lack of an address, or null when the account has one. A failed read refuses too (503): never let through unchecked. */
-export async function mailingAddressRefusal(userId: string, action: 'activate this sequence' | 'send this group email'): Promise<MailingAddressRefusal | null> {
+export async function mailingAddressRefusal(userId: string, action: MailingAddressGatedAction): Promise<MailingAddressRefusal | null> {
   try {
     if (await getMailingAddress(userId)) return null;
   } catch (error) {
