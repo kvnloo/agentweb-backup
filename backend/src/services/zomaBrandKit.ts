@@ -148,8 +148,17 @@ export const ZOMA_PAGE_CSS =
   `.alert{margin:.6rem 0}` +
   `.group{margin:1.5rem 0 .1rem;color:${C.fgSoft};font-size:.72rem;font-weight:700;letter-spacing:.14em;text-transform:uppercase;text-align:left}.group+form{margin-top:0}` +
   `.fine{margin:1.1rem 0 0;font-size:.84rem}` +
+  // Ad account status on the picker rows: light tones that read on the dark card.
+  `.status{font-weight:600}.status-good{color:#7fd39a}.status-bad{color:#f39a86}.status-other{color:#e9c47c}` +
   `.next{margin:1.4rem 0 0;padding:.95rem 1.05rem;border:1px solid rgba(217,184,154,.35);border-radius:10px;background:rgba(217,184,154,.08);color:${C.fg}}` +
-  `@media(max-width:30rem){main{padding:1.6rem 1.25rem}}`;
+  // A change for the user to approve: what it does, then labelled rows (routes/zoma.ts approval page).
+  `.change{margin:1.2rem 0 0;padding:1rem 1.1rem;border:1px solid rgba(255,255,255,.14);border-radius:12px;background:rgba(255,255,255,.035);text-align:left}` +
+  `.change h2{margin:0 0 .75rem;color:${C.fg};font-family:${ZOMA_DISPLAY_FONT};font-size:1.08rem;font-weight:500;line-height:1.3}` +
+  `.change dl{display:grid;grid-template-columns:minmax(6.5rem,auto) 1fr;align-items:baseline;gap:.5rem 1rem;margin:0}` +
+  `.change dt{color:${C.fgFaint};font-size:.86rem}.change dd{margin:0;color:${C.fg};overflow-wrap:anywhere}` +
+  `.change .text{margin:0;white-space:pre-wrap;color:${C.fg};font-size:.92rem}` +
+  `button.choice.center{text-align:center}` +
+  `@media(max-width:30rem){main{padding:1.6rem 1.25rem}.change dl{grid-template-columns:1fr;gap:.1rem}.change dd{margin:0 0 .45rem}}`;
 
 const escapeHtml = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);

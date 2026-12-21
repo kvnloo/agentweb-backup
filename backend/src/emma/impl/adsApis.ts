@@ -1,3 +1,4 @@
+import { getLinkedInAdsCredentials } from '../../services/emmaLinkedInAdsCredentials';
 /**
  * ENG-2103 (F2) — Meta/LinkedIn ads APIs tool cluster, extracted from
  * `AgentModeService`. The 18th domain cluster in this series, and the first
@@ -857,6 +858,8 @@ async function normalizeMetaAdsReadError(
   // connection that actually has ads access (Greptile P1-2).
   if (!isMetaAdsScopeRefusal(error)) return;
 
+  // ENG-3246: the tier decides which remedy the error tells the owner.
+  let refusalTier: unknown = connection?.config?.ads_scope_tier;
   if (connection?.account_id && connection?.platform) {
     try {
       // Which of the two independent grants is actually missing (ENG-1158
@@ -865,6 +868,7 @@ async function normalizeMetaAdsReadError(
       // permission they already have — for a gap that lives on the ad
       // account, not the OAuth connection, which reconnecting cannot touch.
       const tier = await metaService.classifyAdsRefusalTier(connection.config?.access_token);
+      if (tier !== 'unknown') refusalTier = tier;
       const revokedAt = new Date().toISOString();
 
       // Function form (Greptile P1 on the sibling call in metaAdsCapabilitySync):
@@ -920,6 +924,7 @@ async function normalizeMetaAdsReadError(
   throw buildMetaAdsScopeError({
     accountLabel: connection?.account_id ? `act_${String(connection.account_id).replace('act_', '')}` : undefined,
     cause: error,
+    tier: refusalTier,
   });
 }
 
@@ -2231,7 +2236,7 @@ export async function callMetaMarketingApi(
       summary += ` Budget review (${budgetAnomaly.severity}): ` + budgetAnomaly.changes.map(change =>
         `${change.field}: ${change.prior} -> ${change.proposed} minor currency units` +
         (change.ratio === null ? ' (zero prior)' : ` (${change.ratio}x)`),
-      ).join('; ') + '. PAUSE_AND_VERIFY: offer to pause delivery first, then verify amounts and currency units before approving the increase.';
+      ).join('; ') + '. PAUSE_AND_VERIFY: offer to pause delivery first, then verify amounts and currency units before approving the change.';
     }
     // `awaitingUserConfirmation` + `confirmationPrompt` are consumed by the agent loop
     // (collectConfirmationPrompt) to HALT the turn and surface the prompt to the user.
@@ -3350,75 +3355,6 @@ function linkedInReadError(result: linkedInAdsService.LinkedInAdsApiResult, fall
   return Object.assign(new Error(result.error || fallback), { linkedInStatus: result.status });
 }
 
-async function getLinkedInAdsCredentials(
-  userId: string,
-  accountId?: string,
-  li: linkedInAdsService.LinkedInAdsReadCalls = linkedInAdsService,
-): Promise<{ accountId: string; accessToken: string; organizationUrn?: string; personUrn?: string }> {
-  const { getAccountsWithOwnerIncludingOrgShared } = await import('../../services/connectedAccountsDb');
-  // Include org-shared accounts so a teammate's LinkedIn Ads account that was
-  // shared with the org (sharedWithOrg=true) is usable, not just visible. Each
-  // account carries its owner userId so token refreshes hit the owner's record.
-  const allAccounts = await getAccountsWithOwnerIncludingOrgShared(userId);
-  const adsAccounts = allAccounts.filter(
-    (acc) =>
-      acc.platform === 'linkedin_ads' &&
-      (acc.config as any)?.account_type === 'ad_account' &&
-      (acc.config as any)?.access_token
-  );
-
-  if (adsAccounts.length === 0) {
-    throw new Error('LinkedIn Ads account not connected. Please connect your LinkedIn Ads account in settings.');
-  }
-
-  let selected: typeof adsAccounts[number];
-  if (accountId) {
-    const match = adsAccounts.find((acc) => acc.account_id === accountId);
-    if (!match) {
-      throw new Error(`LinkedIn Ads account "${accountId}" not found. Check your connected accounts.`);
-    }
-    selected = match;
-  } else if (adsAccounts.length > 1) {
-    const list = adsAccounts.map((a) => `${a.account_name} (ID: ${a.account_id})`).join(', ');
-    throw new Error(`Multiple LinkedIn Ads accounts found: [${list}]. Specify account_id.`);
-  } else {
-    selected = adsAccounts[0];
-  }
-
-  const cfg = selected.config as any;
-  const now = Date.now();
-  const bufferMs = 5 * 60 * 1000;
-
-  if (cfg.token_expires_at && cfg.token_expires_at > now + bufferMs) {
-    return { accountId: selected.account_id, accessToken: cfg.access_token, organizationUrn: cfg.organization_urn, personUrn: cfg.person_urn };
-  }
-
-  // Token expired or expiring soon — refresh it
-  if (!cfg.refresh_token) {
-    throw new Error('LinkedIn Ads access token expired and no refresh token available. Please reconnect your account.');
-  }
-
-  const { getLinkedInAdsConfig } = await import('../../config/integrations');
-  const oauthConfig = await getLinkedInAdsConfig();
-
-  const newTokens = await li.refreshAccessToken(
-    cfg.refresh_token,
-    oauthConfig.clientId,
-    oauthConfig.clientSecret
-  );
-
-  // Write refreshed tokens back to the OWNER's record (selected.userId), not the
-  // caller's — for org-shared accounts these differ. Scope the update to the
-  // specific account_id so we don't clobber a different linkedin_ads account.
-  const { updateAccountTokens } = await import('../../services/connectedAccountsDb');
-  await updateAccountTokens(selected.userId, 'linkedin_ads' as any, {
-    access_token: newTokens.access_token,
-    refresh_token: newTokens.refresh_token,
-    token_expires_at: Date.now() + newTokens.expires_in * 1000,
-  }, selected.account_id);
-
-  return { accountId: selected.account_id, accessToken: newTokens.access_token, organizationUrn: cfg.organization_urn, personUrn: cfg.person_urn };
-}
 
 /**
  * Master method for LinkedIn Ads entity management (campaigns, creatives, targeting, etc.)

@@ -7,6 +7,8 @@ export interface SplitAndRetryOptions {
    * Keep this modest to stay within the provider's rate limits.
    */
   concurrency?: number;
+  /** Return false when splitting won't isolate a bad item (e.g. a rate limit). */
+  shouldSplit?: (error: unknown) => boolean;
   /** Called whenever a multi-item batch fails and is about to be split, for logging. */
   onSplit?: (failedBatchSize: number, error: unknown) => void;
 }
@@ -37,8 +39,8 @@ export async function splitAndRetry<T>(
     try {
       await runBatch(chunk);
     } catch (error) {
-      if (chunk.length === 1) {
-        failed.push({ item: chunk[0], error });
+      if (chunk.length === 1 || options.shouldSplit?.(error) === false) {
+        for (const item of chunk) failed.push({ item, error });
         return;
       }
       options.onSplit?.(chunk.length, error);

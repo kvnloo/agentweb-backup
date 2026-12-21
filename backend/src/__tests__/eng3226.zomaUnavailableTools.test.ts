@@ -47,6 +47,8 @@ function makeDeps(redirectUris: string[] = ['https://claude.ai/api/mcp/auth_call
     runZomaTool: jest.fn().mockResolvedValue({ ok: true }),
     // Claude's redirect: not a Databricks caller, so only the new gate can refuse.
     getOAuthClientRedirectUris: jest.fn().mockResolvedValue(redirectUris),
+    // A customer: catalogs are not on for this caller (zomaCatalogAccess.ts), and no user read is made.
+    metaCatalogsEnabledFor: jest.fn().mockResolvedValue(false),
   };
   return { deps: raw as unknown as MetaToolkitGatewayDeps, raw };
 }
@@ -60,8 +62,8 @@ describe('ENG-3226 tools no customer can use are listed to no client', () => {
     for (const k of Object.keys(PLATFORM_FLAGS)) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
   });
 
-  it('pins the 32 names, each a real Meta toolkit tool, so a rename cannot bring one back', () => {
-    expect(ZOMA_UNAVAILABLE_TOOLS.size).toBe(32);
+  it('pins the 33 names (32 + meta_catalog_delete), each a real Meta toolkit tool, so a rename cannot bring one back', () => {
+    expect(ZOMA_UNAVAILABLE_TOOLS.size).toBe(33);
     const known = getMetaToolkitManifest(undefined, { measurementReports: true }).map((t: any) => t.name);
     for (const name of ZOMA_UNAVAILABLE_TOOLS) expect(known).toContain(name);
   });
@@ -116,10 +118,10 @@ describe('ENG-3226 a direct call is refused with the reason, before any Meta cal
 });
 
 describe('ENG-3226 the next step after the refusal is a dead end for retries, not a setup fix', () => {
-  it.each(['meta_list_catalogs', 'meta_catalog_create', 'ads_get_pages_for_business', 'ads_library_search'])('%s, normal and read-only', (toolName) => {
+  it.each(['meta_list_catalogs', 'meta_catalog_create', 'ads_get_pages_for_business', 'ads_library_search'])('%s, normal and Databricks', (toolName) => {
     const refused = { success: false, message: zomaUnavailableToolMessage(toolName) };
-    for (const readOnly of [false, true]) {
-      const step = zomaNextStep(toolName, {}, refused, { readOnly }) ?? '';
+    for (const databricks of [false, true]) {
+      const step = zomaNextStep(toolName, {}, refused, { databricks }) ?? '';
       expect(step).toMatch(/^Tell the user this is not available in Zoma yet\. Do not retry it, do not call zoma_status and do not suggest reconnecting/);
       expect(step).not.toMatch(/then retry|Call zoma_status/);
     }

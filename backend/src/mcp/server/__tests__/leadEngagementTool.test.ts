@@ -57,7 +57,8 @@ describe('the request', () => {
 
   it('refuses every reserved data key, whatever its case', () => {
     expect(RESERVED_DATA_KEYS.has('smartleadeventkey')).toBe(true);
-    for (const key of ['smartleadEventKey', 'SMARTLEADEVENTKEY', 'from', 'To', 'subject', 'message', 'content', 'platform', 'reason', 'source', 'linkedin', 'campaignId', 'accountId', 'invitationId', 'channel', 'idempotencyKey', 'eventId', 'eventType', 'createdAt']) {
+    expect(RESERVED_DATA_KEYS.has('lemlisteventkey')).toBe(true); // the key the Lemlist event service dedupes on: a forged one would make it skip a real event
+    for (const key of ['smartleadEventKey', 'SMARTLEADEVENTKEY', 'lemlistEventKey', 'LEMLISTEVENTKEY', 'LemlistEventKey', 'from', 'To', 'subject', 'message', 'content', 'platform', 'reason', 'source', 'linkedin', 'campaignId', 'accountId', 'invitationId', 'channel', 'idempotencyKey', 'eventId', 'eventType', 'createdAt']) {
       expect(() => addEngagementRequest({ ...base, event_data: { [key]: 'x' } }, NOW)).toThrow(/is reserved/);
     }
   });

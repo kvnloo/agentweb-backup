@@ -114,41 +114,65 @@ describe('ENG-1004: emma_create_landing_page generates, waits, and returns a liv
   });
 });
 
-describe('ENG-1004: emma_edit_landing_page revises, previews, publishes only when asked', () => {
+describe('ENG-1004: emma_edit_landing_page previews, publishes only when asked, never writes an edit', () => {
   beforeEach(() => jest.clearAllMocks());
 
-  it('revise -> preview complete in one call; nothing goes live by default', async () => {
-    mockMcpFetch
-      .mockResolvedValueOnce({ ok: true })
-      .mockResolvedValueOnce({ previewUrl: 'https://preview-abc.vercel.app' });
+  const PREVIEW = '/api/landing-pages/v0/generated/page-9/preview-url?branch=draft%2Fagentweb-preview';
+  const PUBLISH = '/api/landing-pages/v0/generated/page-9/publish';
 
-    const res: any = await tool('emma_edit_landing_page').execute(
-      { page_id: 'page-9', instructions: 'make the CTA bigger' },
-      CALLER,
-    );
+  it('previews the staged draft; nothing goes live by default', async () => {
+    mockMcpFetch.mockResolvedValueOnce({ previewUrl: 'https://preview-abc.vercel.app', buildStatus: 'ready' });
 
-    expect(paths()).toEqual([
-      '/api/landing-pages/v0/generated/page-9/iterate',
-      '/api/landing-pages/v0/generated/page-9/preview-url?branch=draft%2Fagentweb-preview',
-    ]);
-    expect(paths()).not.toContain('/api/landing-pages/v0/generated/page-9/publish');
+    const res: any = await tool('emma_edit_landing_page').execute({ page_id: 'page-9' }, CALLER);
+
+    expect(paths()).toEqual([PREVIEW]);
     const body = JSON.parse(res.content[0].text);
-    expect(body.preview_url).toBe('https://preview-abc.vercel.app');
-    expect(body.published ?? false).toBe(false);
+    expect(body).toMatchObject({ published: false, preview_url: 'https://preview-abc.vercel.app', build_status: 'ready' });
+  });
+
+  it('asks for the preview of the commit it is given', async () => {
+    mockMcpFetch.mockResolvedValueOnce({ buildStatus: 'building' });
+
+    await tool('emma_edit_landing_page').execute({ page_id: 'page-9', commit_sha: 'a'.repeat(40) }, CALLER);
+
+    expect(paths()).toEqual([`${PREVIEW}&commitSha=${'a'.repeat(40)}`]);
+  });
+
+  it('says why when there is no preview to look at', async () => {
+    mockMcpFetch.mockResolvedValueOnce({ buildStatus: 'error', buildError: 'type error in page.tsx' });
+
+    const res: any = await tool('emma_edit_landing_page').execute({ page_id: 'page-9' }, CALLER);
+
+    expect(JSON.parse(res.content[0].text)).toMatchObject({ preview_url: null, build_status: 'error', build_error: 'type error in page.tsx' });
   });
 
   it('publishes only when publish:true is explicit', async () => {
     mockMcpFetch
-      .mockResolvedValueOnce({ ok: true })
       .mockResolvedValueOnce({ previewUrl: 'https://preview-abc.vercel.app' })
-      .mockResolvedValueOnce({ ok: true, deployed_url: 'https://live.vercel.app' });
+      .mockResolvedValueOnce({ success: true, deployed_url: 'https://live.vercel.app' });
 
-    await tool('emma_edit_landing_page').execute(
-      { page_id: 'page-9', instructions: 'ship it', publish: true, branch: 'draft/agentweb-preview' },
+    const res: any = await tool('emma_edit_landing_page').execute({ page_id: 'page-9', publish: true }, CALLER);
+
+    expect(paths()).toEqual([PREVIEW, PUBLISH]);
+    expect(JSON.parse(res.content[0].text)).toMatchObject({ published: true, url: 'https://live.vercel.app' });
+  });
+
+  // It used to send the text to the generator's revise route under a name the route does not read. Sending it
+  // correctly would still not reach the draft, so publishing after it would ship the draft without the change.
+  it.each([
+    ['preview only', {}],
+    ['with publish', { publish: true }],
+    ['with a revert', { revert_last_publish: true }],
+  ])('given instructions, calls nothing and says how to edit (%s)', async (_label, extra) => {
+    const res: any = await tool('emma_edit_landing_page').execute(
+      { page_id: 'page-9', instructions: 'make the CTA bigger', ...extra },
       CALLER,
     );
 
-    expect(paths()).toContain('/api/landing-pages/v0/generated/page-9/publish');
+    expect(mockMcpFetch).not.toHaveBeenCalled();
+    const body = JSON.parse(res.content[0].text);
+    expect(body).toMatchObject({ status: 'failed', published: false });
+    expect(body.error).toMatch(/update_landing_page_files/);
   });
 
   it('rollback is reachable through the tool', async () => {
@@ -164,44 +188,24 @@ describe('ENG-1004: emma_edit_landing_page revises, previews, publishes only whe
   });
 
   it('all calls go through mcpFetch (IDOR boundary + quota gate still apply)', async () => {
-    mockMcpFetch
-      .mockResolvedValueOnce({ ok: true })
-      .mockResolvedValueOnce({ previewUrl: 'https://preview-abc.vercel.app' });
+    mockMcpFetch.mockResolvedValueOnce({ previewUrl: 'https://preview-abc.vercel.app' });
 
-    await tool('emma_edit_landing_page').execute(
-      { page_id: 'page-9', instructions: 'tweak' },
-      CALLER,
-    );
+    await tool('emma_edit_landing_page').execute({ page_id: 'page-9' }, CALLER);
 
     // Every REST call carries the caller context — that is what enforces the
     // IDOR boundary and the ENG-973 quota gate inside mcpFetch.
+    expect(mockMcpFetch).toHaveBeenCalled();
     for (const call of mockMcpFetch.mock.calls) {
       expect(call[0]?.context).toBeDefined();
     }
   });
 
-  it('edit without instructions fails loudly and calls nothing', async () => {
-    const res: any = await tool('emma_edit_landing_page').execute(
-      { page_id: 'page-9' },
-      CALLER,
-    );
-
-    expect(mockMcpFetch).not.toHaveBeenCalled();
-    const body = JSON.parse(res.content[0].text);
-    expect(body.status).toBe('failed');
-    expect(body.error).toMatch(/instructions is required/);
-  });
-
   it('page_id is encoded in every generated path', async () => {
-    mockMcpFetch
-      .mockResolvedValueOnce({ ok: true })
-      .mockResolvedValueOnce({ previewUrl: 'https://preview-abc.vercel.app' });
+    mockMcpFetch.mockResolvedValueOnce({ previewUrl: 'https://preview-abc.vercel.app' });
 
-    await tool('emma_edit_landing_page').execute(
-      { page_id: 'page 9/x', instructions: 'tweak' },
-      CALLER,
-    );
+    await tool('emma_edit_landing_page').execute({ page_id: 'page 9/x' }, CALLER);
 
+    expect(paths().length).toBeGreaterThan(0);
     for (const p of paths()) {
       expect(p).toContain('/generated/page%209%2Fx/');
     }

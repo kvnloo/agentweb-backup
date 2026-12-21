@@ -1,3 +1,4 @@
+import { getSelectedMetaAdsCredentials } from './emmaMetaAdsCredentials';
 import { addCompanionTools } from './agentMode/companionTools';
 import { personOnlyApprovalsIn } from './personOnlyApprovals';
 import { metaWriteRateShaper, META_BUDGET_THROTTLE_SUBCODE } from './agentMode/metaWriteRateShaper';
@@ -68,14 +69,15 @@ import {
   evaluateTurnTimeBudget,
   buildTurnTimeBudgetNudge,
   TURN_TIME_BUDGET_FALLBACK_CONTENT,
+  TURN_TIME_BUDGET_FALLBACK_CONTENT_AUTO_CONTINUE,
 } from '../utils/turnTimeBudget';
 import { isBookkeepingTool, reconcileFalseFailureReport } from '../utils/falseFailureReport';
 import { ScheduledRunPreCheckLLMResult } from '../utils/scheduledRunPreCheck';
 import { computeTermination } from './agentMode/core/agentStep';
 import { ANTI_LOOP_STOP_MESSAGE, EMPTY_FINAL_RESPONSE_FALLBACK, STEP_BUDGET_FINAL_SYNTHESIS_MESSAGE } from './agentMode/core/termination';
 import { recordPagingCalls, PAGING_SPIRAL_STOP_MESSAGE } from './agentMode/core/pagingSpiral';
-import { createSerialReadState, recordSerialReadStep, SERIAL_READ_BATCH_MESSAGE } from './agentMode/core/serialReadSpiral';
-import { toPlainSynthesisMessages, isPlainAnswer, withinDeadline, PLAIN_SYNTHESIS_MARGIN_MS } from './agentMode/core/plainSynthesis';
+import { createSerialReadState, recordSerialReadStep, serialReadNudgeMessage } from './agentMode/core/serialReadSpiral';
+import { toPlainSynthesisMessages, isPlainAnswer, withinDeadline, PLAIN_SYNTHESIS_MARGIN_MS, PLAIN_SYNTHESIS_INSTRUCTION_AUTO_CONTINUE } from './agentMode/core/plainSynthesis';
 import { sanitizeGeminiSchema } from './agentMode/core/geminiNativeClient';
 import {
   normalizeOpenRouterResponseMetadata,
@@ -102,6 +104,9 @@ import { isUnusableSynthesis, buildExecutedActionsFallback, buildExecutedActions
 // ENG-2103 (F2 design-decision-list follow-up, Pattern A): agentMode/brandLogo's
 // 4 exports and agentMode/dataFabricationGuard's 5 exports were used only by
 // generateImage, which moved to emma/impl/mediaVideo.ts (imports them there directly).
+import { timeoutResumeMayContinue } from './agentMode/timeoutResumeChain';
+import { responseAsksUser } from './agentMode/timeoutResume';
+import { createTimeoutResumeGuard, currentTimeoutResumeScope, productionTimeoutResumeStore } from './agentMode/timeoutResumeGuard';
 import { executePreparedTools, mediaGenProducedAsset, seedMediaCallKeysFromHistory, seedSearchCallCountFromHistory, type ToolDispatchPorts } from './agentMode/core/toolDispatch';
 import { computeCheckpointBatch, isPersistedResponseMessage } from './agentMode/incrementalPersist';
 import { recoverLeadFromWrongList } from './agentMode/leadRecovery';
@@ -112,6 +117,7 @@ import { reconcileModelMentionAck, buildModelMentionIndex, type ModelMentionInde
 import { resolveTurnModelCorrection } from '../utils/modelCorrectionStamp';
 import type { MessageModelRouting } from './agentMode/agentWebModelRouter';
 import { taskDb, taskTemplateDb, accountMemoryDb, userDb, scheduleDb } from './db';
+import { omitAdminTurns } from '../utils/adminOnlyMessageFilter';
 import { boundToolsForModel } from '../utils/boundToolsForModel';
 // ENG-2103 (F2, Pattern A): resolveOrgProfileField's only 5 callers
 // (readBrandGuidelines/readMarketStrategy and friends) moved to
@@ -191,6 +197,7 @@ import { skillService, Skill } from './skillService';
 import { resolveUserSkillAccess } from './userSkillAccessService';
 import { renderHtmlToPdf } from './pdfRenderService';
 import { getAllowedSkills, getPublicAllowedSkills, resolveSkillsToToolNames, filterFunctionCalls } from './subscriptionService';
+import { LEMLIST_EMMA_TOOL_NAMES, isLemlistEmmaTool, lemlistEnabled } from './lemlistFlags';
 import type { LLMUsageData, LLMUsageContext } from '../utils/llmService';
 import { meterUserUsage } from './usageRecorderService';
 import { meterUsageFromResponse } from '../utils/llmClients';
@@ -540,6 +547,7 @@ import {
   collectPendingCreativeIds,
   computeMetaWriteManifestDigest,
   computeTrackingOverrideDigest,
+  computeToolkitTrackingWaiverDigest,
   trackingOverrideTokenMatches,
 } from './metaLaunchGate';
 import { buildSandboxFetchHtml } from './sandboxTrackingPreflight';
@@ -3131,7 +3139,7 @@ export class AgentModeService {
     humanPacedTurn: boolean;
     loopBreakerActive: boolean;
   }> {
-    const { messageContent, sessionHistory, userId, llmModel, sessionId, isInteractiveShare, screenshotUrl, isDelegatedAccess, publishAuthorizationOverride, isUnattendedRun } = input;
+    const { messageContent, sessionHistory: storedHistory, userId, llmModel, sessionId, isInteractiveShare, screenshotUrl, isDelegatedAccess, publishAuthorizationOverride, isUnattendedRun } = input;
     // 1. Initial Data Fetching (Pre-Loop) - Parallel fetch for performance
     const { userDb: userDbForAdmin } = await import('./db');
     // Lazy-imported for the same reason usageRecorderService lazy-requires it:
@@ -3211,6 +3219,7 @@ export class AgentModeService {
     // Admin tools are available to real admins OR to messages arriving via admin delegated access.
     // iShare sessions always block admin tools even if somehow isDelegatedAccess is set.
     const hasAdminAccess = (isAdmin || isDelegatedAccess) && !isInteractiveShare;
+    const sessionHistory = hasAdminAccess ? storedHistory : omitAdminTurns(storedHistory, ADMIN_SKILL_TOOL_NAMES);
 
     const workPlan = currentSession?.workPlan;
     const openResearchRequests = currentSession?.openResearchRequests;
@@ -3802,6 +3811,27 @@ export class AgentModeService {
       // iterations below, mirroring the media-asset run-total pattern just above.
       let searchCallCountThisRun = seedSearchCallCountFromHistory(sessionHistory as any);
 
+      // ENG-3394: only a portal /generate turn of an opted-in org runs inside a timeout-resume
+      // scope; every other caller has none and dispatches exactly as before. Built once per run
+      // so its repeat-read set spans every iteration of this round.
+      const timeoutResumeScope = currentTimeoutResumeScope();
+      const timeoutResumeWriteGuard = timeoutResumeScope && sessionId
+        ? createTimeoutResumeGuard({
+          store: await productionTimeoutResumeStore(),
+          sessionId,
+          scope: timeoutResumeScope,
+          history: sessionHistory as any[],
+        })
+        : undefined;
+      // Decide at each output boundary, after this round's reads/writes/questions, not at scope creation.
+      const timeoutResumeAutoContinues = () => timeoutResumeMayContinue(
+        timeoutResumeScope, sessionId, userId, [...sessionHistory, ...messages.slice(initialMessageCount)],
+        { timeout: 'soft', cancelled: isCancelled?.() === true, pausedBySessionLimit: sessionLimit?.reached() === true,
+          asksUser: responseAsksUser({ content, toolCalls }) },
+      );
+      const timeBudgetFallbackContent = async () => await timeoutResumeAutoContinues()
+        ? TURN_TIME_BUDGET_FALLBACK_CONTENT_AUTO_CONTINUE : TURN_TIME_BUDGET_FALLBACK_CONTENT;
+
       // ENG-907: whole-turn WALL-CLOCK budget — the analogue of the step budget below.
       // A broad research turn can stay far under `maxIterations` and still burn the whole
       // 10-minute controller cap issuing discovery calls; when the cap fires the run is
@@ -4057,7 +4087,7 @@ export class AgentModeService {
             );
             (messages as any[]).push({
               role: 'system',
-              content: buildTurnTimeBudgetNudge(timeBudget, 'final_synthesis'),
+              content: buildTurnTimeBudgetNudge(timeBudget, 'final_synthesis', { autoContinue: await timeoutResumeAutoContinues() }),
             });
           } else if (timeBudget.phase === 'wrap_up' && !timeBudgetWrapUpWarned) {
             timeBudgetWrapUpWarned = true;
@@ -4383,6 +4413,7 @@ export class AgentModeService {
                   longestLlmCallMs: Math.max(longestLlmCallMsThisRun, longestToolDispatchMsThisRun),
                 }),
                 'final_synthesis',
+                { autoContinue: await timeoutResumeAutoContinues() },
               ),
             });
             continue;
@@ -4416,7 +4447,7 @@ export class AgentModeService {
         if (synthesisRetryUnaffordable) {
           // ENG-2778 (CodeRabbit): a failed step-budget synthesis has no time-budget cause;
           // clear stale narration so the post-loop step-limit fallback applies instead.
-          content = stepBudgetSynthesis ? '' : TURN_TIME_BUDGET_FALLBACK_CONTENT;
+          content = stepBudgetSynthesis ? '' : await timeBudgetFallbackContent();
           break;
         }
         const llmDurationMs = Date.now() - llmStart;
@@ -4659,6 +4690,9 @@ export class AgentModeService {
             plainSynthesisTried = true;
             const plainStart = Date.now();
             const plainMessages = toPlainSynthesisMessages(trimmedMessages);
+            if (await timeoutResumeAutoContinues()) {
+              plainMessages[plainMessages.length - 1].content = PLAIN_SYNTHESIS_INSTRUCTION_AUTO_CONTINUE;
+            }
             const plainSpan = startRunChildSpan(agentRuntimeRunId, `${SPAN_CHAT_PREFIX} ${llmModel}`, {
               [ATTR_GEN_AI_OPERATION_NAME]: GEN_AI_OP_CHAT,
               [ATTR_GEN_AI_REQUEST_MODEL]: llmModel,
@@ -5172,16 +5206,19 @@ export class AgentModeService {
           approvedRevisionImageSources,
           priorSearchCallCount: searchCallCountThisRun,
           priorMediaBudgetDeferred: mediaBudgetDeferredThisRun,
-          ports: this.buildToolDispatchPorts({
-            agentRuntimeRunId,
-            sessionId,
-            userId,
-            iteration,
-            mediaAssetsProducedThisRun,
-            mediaGenerationDeadlineMs,
-            observeFullToolResult: (toolName: string, fullResult: any) => crmEvidence.record(toolName, fullResult),
-            socketEmit,
-          }),
+          ports: {
+            ...this.buildToolDispatchPorts({
+              agentRuntimeRunId,
+              sessionId,
+              userId,
+              iteration,
+              mediaAssetsProducedThisRun,
+              mediaGenerationDeadlineMs,
+              observeFullToolResult: (toolName: string, fullResult: any) => crmEvidence.record(toolName, fullResult),
+              socketEmit,
+            }),
+            ...(timeoutResumeWriteGuard ? { writeTargetGuard: timeoutResumeWriteGuard } : {}),
+          },
         });
         const toolDispatchDurationMs = Date.now() - toolDispatchStart;
         if (toolDispatchDurationMs > longestToolDispatchMsThisRun) {
@@ -5511,8 +5548,14 @@ export class AgentModeService {
 
         // ENG-2863: serial-read spiral — one independent read per step burns the step cap.
         if (recordSerialReadStep(serialReadState, responseMessage.tool_calls)) {
-          console.warn(`AgentMode: Detected serial single-read steps in session ${sessionId}, injecting batch-lookups nudge`);
-          (messages as any[]).push({ role: 'system', content: SERIAL_READ_BATCH_MESSAGE });
+          console.warn(`AgentMode: Detected serial single-read steps in session ${sessionId}, injecting batch-lookups nudge #${serialReadState.nudges}`);
+          (messages as any[]).push({
+            role: 'system',
+            content: serialReadNudgeMessage(
+              serialReadState,
+              requiredToolsBudgetNote(uncalledRequiredTools(requiredToolNamesForTurn, toolCalls)),
+            ),
+          });
         }
 
         // Do not append an assistant message; tool messages above are sufficient for model continuation
@@ -5535,7 +5578,7 @@ export class AgentModeService {
       // normally writes the partial deliverable itself; if it came back empty, say the
       // time limit was hit rather than returning nothing at all.
       if (truncatedByTimeBudget && !content) {
-        content = TURN_TIME_BUDGET_FALLBACK_CONTENT;
+        content = await timeBudgetFallbackContent();
       }
 
       // Finalize guard (ENG-143/135/124): claimed-vs-executed truthfulness check at
@@ -7025,6 +7068,16 @@ export class AgentModeService {
     'cancel_smartlead_push',
     'release_leads_from_smartlead',
 
+    // Lemlist integration (off unless LEMLIST_INTEGRATION_ENABLED): the user's own Lemlist account; starting a push and changing a campaign are approval-card gated
+    'list_lemlist_campaigns',
+    'get_lemlist_campaign_sequence',
+    'list_lemlist_senders',
+    'get_lemlist_campaign_stats',
+    'get_lemlist_campaign_reply_settings',
+    'update_lemlist_campaign_reply_settings',
+    'preview_lemlist_push',
+    'start_lemlist_push',
+
     // Scheduled Chat Management
     'list_scheduled_chats',
     'manage_scheduled_chat',
@@ -7063,6 +7116,9 @@ export class AgentModeService {
 
     // Session Notifications (no email integration required)
     'notify_session',
+
+    // ENG-3401: the outreach pause (pause only). Foundation so an agent can always stop outreach when asked.
+    'pause_outreach',
 
     // Ad-hoc email send via the user's CONFIGURED sender (CRM → Senders).
     // Lets the agent send a one-off email without a connected Gmail account and
@@ -7128,6 +7184,8 @@ export class AgentModeService {
     // this, users with a configured sender but no connected Gmail still cannot send
     // a one-off email from chat (the reported bug).
     'send_email_from_sender',
+    // ENG-3401: the outreach pause is an emergency stop: force-merged so a stale `foundation_tools` override cannot hide it.
+    'pause_outreach',
     // Basic file reading. Force-merged because the prod `foundation_tools`
     // AW-Settings override omits DEFAULT-only additions — without this, an
     // attached file cannot be read until the user manually installs
@@ -8149,12 +8207,17 @@ export class AgentModeService {
       unassociatedTools.forEach(t => allowedToolNames.add(t.name));
     }
 
-    // Handle virtual admin_tools skill — always available to admin users regardless of session install
-    if (hasAdminAccess || sessionAssociatedSkillIds.includes(ADMIN_SKILL_VIRTUAL_ID)) {
+    // Handle virtual admin_tools skill — always available to admin users regardless of session install. Only to them:
+    // the skill stays installed on a chat support used, and that chat is the customer's too.
+    if (hasAdminAccess) {
       ADMIN_SKILL_TOOL_NAMES.forEach(t => allowedToolNames.add(t));
     }
 
     addCompanionTools(allowedToolNames);
+
+    // The Lemlist tools are foundation tools, but the model is offered them only while the integration is switched on (read on every turn, so a
+    // flag flip takes effect on the next one). Dropped last so that no skill, catch-all or companion list can bring them back.
+    if (!lemlistEnabled()) LEMLIST_EMMA_TOOL_NAMES.forEach(name => allowedToolNames.delete(name));
 
     let installedSkillContextMsg = '';
     const skillLines: string[] = [];
@@ -8244,6 +8307,27 @@ export class AgentModeService {
     return installSkillsTool ? [installSkillsTool.definition] : [];
   }
 
+  /**
+   * ENG-2491: a connection-gated tool (StackAdapt reporting) is offered exactly when the user's org has the
+   * connection, whatever the plan or installed skills say: removed otherwise, added when connected. Any failure
+   * to check hides it (hasStackAdaptConnection answers false). `allowedToolNames` is the turn's dispatch allow-set
+   * (the same Set the caller passes as the skill filter); it is kept in step so an offered tool is also callable,
+   * the way applyEvaluationWorkspaceListing keeps it in step for evaluation_workspace.
+   */
+  private async applyConnectionGatedTools(tools: any[], userId: string, allowedToolNames?: Set<string>): Promise<any[]> {
+    const name = 'call_stackadapt_reporting_api';
+    // Definitions here are wire format ({ type: 'function', function: { name } }); `name` covers a flat definition.
+    const without = tools.filter(t => (t?.function?.name ?? t?.name) !== name);
+    const { hasStackAdaptConnection } = await import('./stackadapt/stackadaptConnection');
+    const definition = this.toolRegistry.getTool(name)?.definition;
+    if (!definition || !(await hasStackAdaptConnection(userId))) {
+      allowedToolNames?.delete(name);
+      return without;
+    }
+    allowedToolNames?.add(name);
+    return [...without, definition];
+  }
+
   public async getFilteredTools(
     userId: string,
     precomputedAllowedSkillToolNames?: Set<string>,
@@ -8260,8 +8344,10 @@ export class AgentModeService {
         ? allInternalTools.filter(tool => precomputedAllowedSkillToolNames.has(tool.name))
         : allInternalTools;
 
-      // 3. Map back to wire-format definitions for the LLM
-      const definitions = contextAwareTools.map(t => t.definition);
+      // 3. Map back to wire-format definitions for the LLM. Lemlist's tools are offered only while the integration is on (see buildSkillContext);
+      // this is the last gate before the model, so it also covers sessions with no skill filter and subscriptions that allow every tool.
+      const lemlistOn = lemlistEnabled();
+      const definitions = contextAwareTools.filter(t => lemlistOn || !isLemlistEmmaTool(t.name)).map(t => t.definition);
 
       // 4. Apply Subscription Filtering
       // Resolve skill IDs to tool names for the subscription filter step.
@@ -8310,7 +8396,7 @@ export class AgentModeService {
         });
       }
 
-      return filterFunctionCalls(definitions, allowedFunctionCalls);
+      return await this.applyConnectionGatedTools(filterFunctionCalls(definitions, allowedFunctionCalls), userId, precomputedAllowedSkillToolNames);
     } catch (error) {
       console.error('Error filtering tools:', error);
       // Fallback: return only install_skills to be safe, or empty array
@@ -8568,6 +8654,17 @@ export class AgentModeService {
       for (const field of keep) {
         if (result?.[field] !== undefined) minimal[field] = result[field];
       }
+      return minimal;
+    }
+
+    // ENG-3401: the portal refreshes its "outreach paused" banner when it sees a pause_outreach call whose result says
+    // success: true. Reduced to {} it never saw that, so a pause made in the floating chat only showed after a reload
+    // (found live on the test server). Only the outcome flags travel; the message stays with the model.
+    if (toolName === 'pause_outreach') {
+      const minimal: Record<string, any> = { success: result?.success === true };
+      if (result?.alreadyPaused === true) minimal.alreadyPaused = true;
+      if (result?.blocked === true) minimal.blocked = true;
+      if (typeof result?.error === 'string') minimal.error = result.error.slice(0, 300);
       return minimal;
     }
 
@@ -11267,8 +11364,8 @@ export class AgentModeService {
       : leadsImpl.addLeadEngagement(listId, leadId, eventType, userId, eventData, eventDate);
   }
 
-  public async sendEmailToLead(listId: string, leadId: string, userId: string): Promise<any> {
-    return leadsImpl.sendEmailToLead(listId, leadId, userId);
+  public async sendEmailToLead(listId: string, leadId: string, userId: string, opts?: { acknowledgeUnverified?: boolean }): Promise<any> {
+    return leadsImpl.sendEmailToLead(listId, leadId, userId, opts);
   }
 
   /**
@@ -12078,47 +12175,6 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
   }
 
   /**
-   * Fail closed before spending a Meta API call we can prove will be refused.
-   *
-   * Only an authoritative 'missing' (recorded `granted_scopes` that contain no
-   * ads scope) blocks here. A legacy record with no `granted_scopes` reads as
-   * 'unknown' and is allowed through — its `scopes` field holds the scopes we
-   * *requested*, not what Meta granted, so refusing on it would lock out
-   * connections that actually work. Those are caught after the fact by
-   * normalizeMetaAdsReadError. (ENG-629)
-   */
-  private async assertMetaAdsScope(selected: any): Promise<void> {
-    const { getMetaAdsScopeState, buildMetaAdsScopeError } = await import('../utils/metaAdsScope');
-    if (getMetaAdsScopeState(selected?.config) !== 'missing') return;
-
-    const label = selected?.account_id || selected?.config?.ad_account_id;
-    throw buildMetaAdsScopeError({ accountLabel: label ? `act_${String(label).replace('act_', '')}` : undefined });
-  }
-
-  /**
-   * Ensure the selected Meta ad-account token is usable, refreshing it inline
-   * if it is expired or close to expiry. Meta has no refresh tokens, so we
-   * re-exchange the still-valid (or recently-expired-but-exchangeable) token
-   * via fb_exchange_token. Only throws if the token is expired AND the refresh
-   * could not produce a working token — otherwise the work proceeds without
-   * blocking the user. Mutates `selected.config` in place on success.
-   */
-  private async ensureUsableMetaToken(selected: any, userId: string): Promise<void> {
-    const { ensureFreshMetaAdAccountToken } = await import('./metaTokenRefresh');
-    // Mutates selected.config in place on a successful refresh; never throws.
-    await ensureFreshMetaAdAccountToken(selected, userId);
-
-    const expiresAt = selected.config.token_expires_at;
-    if (expiresAt && expiresAt < Date.now()) {
-      // Still expired after attempting a refresh — exchange failed (token too
-      // old / revoked). This is the only case that should block the work.
-      throw this.makeMetaAuthError(
-        'Meta access token has expired and could not be refreshed automatically. Please reconnect your Meta account in settings.'
-      );
-    }
-  }
-
-  /**
    * ENG-1801: resolve WHICH userId's Meta credentials getMetaCredentials should
    * read, given an optional admin-only client_id scope override.
    *
@@ -12188,7 +12244,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     userId: string,
     accountId?: string,
     clientScope?: { clientId?: string; callerIsAdmin?: boolean; toolName: string }
-  ) {
+  ): Promise<{ accountId: string; accessToken: string; connection?: import('./connectedAccountsDb').ConnectedAccountWithUser }> {
     const { effectiveUserId, strict } = await this.resolveMetaCredentialScope(
       userId,
       clientScope?.clientId,
@@ -12292,14 +12348,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         );
       }
 
-      await this.ensureUsableMetaToken(selected, selected.userId || effectiveUserId);
-      await this.assertMetaAdsScope(selected);
-
-      return {
-        accountId: clean(selected.account_id || selected.config?.ad_account_id),
-        accessToken: selected.config.access_token,
-        connection: selected
-      };
+      return getSelectedMetaAdsCredentials(selected, selected.userId || effectiveUserId);
     }
 
     // 3. Handle multiple accounts ambiguity (strict === false past this point —
@@ -12317,16 +12366,9 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     // 4. Default to the single available account
     const selected = fbAccounts[0];
 
-    await this.ensureUsableMetaToken(selected, selected.userId || effectiveUserId);
-    await this.assertMetaAdsScope(selected);
-
+    const credentials = await getSelectedMetaAdsCredentials(selected, selected.userId || effectiveUserId);
     console.log(`[AgentMode] Using Meta credentials from connected_accounts for user ${effectiveUserId} (Account: ${selected.account_name})`);
-
-    return {
-      accountId: clean(selected.account_id || selected.config?.ad_account_id),
-      accessToken: selected.config.access_token,
-      connection: selected
-    };
+    return credentials;
   }
 
   /**
@@ -16216,13 +16258,37 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
 
   public async dispatchToolkitConfirmedMetaWrite(
     userId: string,
-    dispatch: { entity_type: string; action: string; account_id: string; resolvedAccountId?: string; campaign_id?: string; ad_set_id?: string; ad_id?: string; params: any },
+    dispatchIn: { entity_type: string; action: string; account_id: string; resolvedAccountId?: string; campaign_id?: string; ad_set_id?: string; ad_id?: string; params: any; tracking_waiver_token?: string },
   ): Promise<{ result: MetaApiResult; createdId?: string }> {
+    // ENG-3358: a tracking waiver counts only when its HMAC matches this exact write. The toolkit
+    // mints it solely for a confirm whose preview stated the waiver; anything else runs the gate.
+    const { tracking_waiver_token: waiverToken, ...dispatch } = dispatchIn;
+    const waiverApproved = waiverToken !== undefined &&
+      trackingOverrideTokenMatches(waiverToken, computeToolkitTrackingWaiverDigest(getJwtSecret(), dispatch));
     const result = await this.dispatchAuthorizedMetaWrite(
       userId, dispatch.entity_type, dispatch.action, dispatch.resolvedAccountId || dispatch.account_id,
-      dispatch.campaign_id, dispatch.ad_set_id, dispatch.ad_id, dispatch.params, false, undefined,
+      dispatch.campaign_id, dispatch.ad_set_id, dispatch.ad_id, dispatch.params, waiverApproved, undefined,
     );
     return { result, createdId: AgentModeService.extractDispatchedObjectId(result) };
+  }
+
+  /**
+   * ENG-3358: the tracking gate a Meta Toolkit write would hit, run at PREVIEW time so the preview
+   * can state the outcome (notes, or that the check will be waived and why). Decides only: no
+   * ledger row, nothing sent to Meta. `gated: false` when the write starts no delivery.
+   */
+  public async toolkitMetaTrackingCheck(
+    userId: string,
+    dispatch: { entity_type: string; action: string; account_id: string; resolvedAccountId?: string; campaign_id?: string; ad_set_id?: string; ad_id?: string; params: any },
+  ): Promise<{ gated: boolean; proceed: boolean; reason?: string; notes: string[] }> {
+    const gate = await this.runLaunchTrackingGate(
+      userId, dispatch.entity_type, dispatch.action, dispatch.resolvedAccountId || dispatch.account_id,
+      dispatch.campaign_id, dispatch.ad_set_id, dispatch.ad_id, dispatch.params, false, undefined, true,
+    );
+    if (!gate) return { gated: false, proceed: true, notes: [] };
+    return gate.proceed
+      ? { gated: true, proceed: true, notes: gate.notes ?? [] }
+      : { gated: true, proceed: false, reason: String(gate.blockResult?.error ?? 'The tracking pre-flight blocked this launch.'), notes: [] };
   }
 
   /** Read-only signals tools reuse the same account-bound credential resolver as other toolkit reads. */
@@ -16412,8 +16478,9 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     // ENG-2925 adds a bare numeric node (product / product-set read-back and parent-catalog
     // lookup) and the account's adsets edge (product-set in-use check) for the catalog writes.
     // ENG-2927 adds the account's adspixels edge (event-source pixel ownership), and a pixel's
-    // stats edge (its recent event counts — fresher than last_fired_time).
-    if (!/^(act_\d+(\/(adsets|adspixels))?|\d+(\/(owned_product_catalogs|client_product_catalogs|products|product_sets|product_feeds|diagnostics|external_event_sources|uploads|rules|stats))?)$/.test(path)) {
+    // stats edge (its recent event counts — fresher than last_fired_time). meta_catalog_delete adds the
+    // account's campaigns edge (catalog in-use check: promoted_object.product_catalog_id).
+    if (!/^(act_\d+(\/(adsets|adspixels|campaigns))?|\d+(\/(owned_product_catalogs|client_product_catalogs|products|product_sets|product_feeds|diagnostics|external_event_sources|uploads|rules|stats))?)$/.test(path)) {
       throw new Error('Unsupported catalog path.');
     }
     const { accountId, accessToken } = await this.getMetaCredentials(userId, account_id);
@@ -16500,6 +16567,15 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
       throw wrapped;
     }
+  }
+
+  /**
+   * ENG-3244: Business Manager-granted Pages for ads_get_user_pages when me/accounts is empty.
+   * Page access tokens never leave metaService.getGrantedPages.
+   */
+  public async readToolkitMetaGrantedPages(userId: string, account_id: string, maxReads: number) {
+    const { accessToken } = await this.getMetaCredentials(userId, account_id);
+    return metaService.getGrantedPages(accessToken, { maxReads });
   }
 
   /**
@@ -16691,53 +16767,10 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       params = { ...params };
       delete (params as any).override_tracking_check;
     }
-    if (isMetaSpendStartingWrite(entity_type, action, params)) {
-      const gateCreds = await this.getMetaCredentials(userId, account_id);
-      // ENG-1636: an AD (or AD_SET) status flip usually arrives with only its own id, but the gate needs
-      // the parent campaign to scope its tracking checks — and blocked such calls with
-      // "no campaign was identified" even though Meta carries campaign_id on the ad
-      // object. Resolve the parent instead of refusing a call whose campaign is one
-      // read away. A failed lookup falls through with the campaign still unset, so the
-      // gate blocks loudly exactly as before: failure to verify is never permission to
-      // proceed.
-      const gateCampaignId = await resolveMetaActivationCampaignId({
-        entityType: entity_type,
-        campaignId: campaign_id,
-        adId: ad_id,
-        adSetId: ad_set_id,
-        accessToken: gateCreds.accessToken,
-        accountId: gateCreds.accountId,
-        resolver: metaService,
-      });
-      // ENG-1909: undefined for any real account (byte-for-byte unchanged gate call —
-      // `preflightMetaTrackingGate`'s `deps.fetchHtml ?? defaultFetchHtml` falls back to the
-      // real fetcher); for a sandbox account, answers destination checks from its own frozen
-      // dataset instead of making a real outbound fetch to a fictional/example.invalid URL.
-      const sandboxFetchHtml = await buildSandboxFetchHtml(userId);
-      const gate = await runMetaTrackingGate(
-        gateCreds,
-        gateCampaignId,
-        `${entity_type}_${action}`,
-        overrideTrackingCheck,
-        sessionId,
-        { fetchHtml: sandboxFetchHtml },
-        // Activating one ad is judged on that ad's own destination, not its siblings'.
-        entity_type === 'AD' ? ad_id : undefined,
-        /*
-         * An ad being CREATED as ACTIVE has no entry in the ad list yet, so its destination
-         * has to come from the request itself or it ships unchecked. Meta carries the
-         * destination on the creative, which is why several shapes are possible here.
-         */
-        collectPendingDestinations(entity_type, action, params),
-        /*
-         * And when the ad references an existing creative by id instead of inlining one —
-         * the documented path — the destination is on that creative, so the gate resolves
-         * it through Graph rather than checking nothing.
-         */
-        collectPendingCreativeIds(entity_type, action, params),
-      );
-      if (!gate.proceed) return gate.blockResult as MetaApiResult;
-    }
+    const gate = await this.runLaunchTrackingGate(
+      userId, entity_type, action, account_id, campaign_id, ad_set_id, ad_id, params, overrideTrackingCheck, sessionId, false,
+    );
+    if (gate && !gate.proceed) return gate.blockResult as MetaApiResult;
 
     // ENG-1635: wrapped in an IIFE (rather than each case returning directly, as
     // before) purely so an authorized write's outcome can be recorded right after
@@ -16804,7 +16837,88 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     if (isWrite && shapedResult && (shapedResult as any).success === false) {
       metaWriteRateShaper.releaseBudgetEdit(entity_type, shapedObjectId);
     }
+    // ENG-3358: what the goal-aware gate decided without blocking (e.g. only clicks measured).
+    if (gate?.notes?.length && shapedResult && typeof shapedResult === 'object') {
+      return { ...shapedResult, trackingNotes: gate.notes } as MetaApiResult;
+    }
     return shapedResult;
+  }
+
+  /**
+   * ENG-941/ENG-3358: the deterministic tracking pre-flight for one authorized write. Returns
+   * undefined when the write starts no delivery (nothing to check). `dryRun` (Meta Toolkit
+   * preview) decides without writing a ledger row. Shared by dispatch and the toolkit preview so
+   * both see the same verdict.
+   */
+  private async runLaunchTrackingGate(
+    userId: string,
+    entity_type: string,
+    action: string,
+    account_id: string,
+    campaign_id: string | undefined,
+    ad_set_id: string | undefined,
+    ad_id: string | undefined,
+    params: any,
+    overrideTrackingCheck: boolean,
+    sessionId: string | undefined,
+    dryRun: boolean,
+  ): Promise<{ proceed: boolean; blockResult?: any; notes?: string[] } | undefined> {
+    /*
+     * ENG-3358: an ad set changing its optimization goal while it delivers is gated against the
+     * NEW goal, like an activation (the gate skips the check when the ad set is not delivering).
+     * Same test as metaLaunchGate.isMetaOptimizationGoalChange, inlined because several suites mock
+     * that module with only the names they use.
+     */
+    const goalChange = entity_type === 'AD_SET' && action === 'UPDATE' &&
+      typeof params?.optimization_goal === 'string' && params.optimization_goal.trim() !== '';
+    if (!isMetaSpendStartingWrite(entity_type, action, params) && !goalChange) return undefined;
+    const gateCreds = await this.getMetaCredentials(userId, account_id);
+    // ENG-1636: an AD (or AD_SET) status flip usually arrives with only its own id, but the gate needs
+    // the parent campaign to scope its tracking checks — and blocked such calls with
+    // "no campaign was identified" even though Meta carries campaign_id on the ad
+    // object. Resolve the parent instead of refusing a call whose campaign is one
+    // read away. A failed lookup falls through with the campaign still unset, so the
+    // gate blocks loudly exactly as before: failure to verify is never permission to
+    // proceed.
+    const gateCampaignId = await resolveMetaActivationCampaignId({
+      entityType: entity_type,
+      campaignId: campaign_id,
+      adId: ad_id,
+      adSetId: ad_set_id,
+      accessToken: gateCreds.accessToken,
+      accountId: gateCreds.accountId,
+      resolver: metaService,
+    });
+    // ENG-1909: undefined for any real account (byte-for-byte unchanged gate call —
+    // `preflightMetaTrackingGate`'s `deps.fetchHtml ?? defaultFetchHtml` falls back to the
+    // real fetcher); for a sandbox account, answers destination checks from its own frozen
+    // dataset instead of making a real outbound fetch to a fictional/example.invalid URL.
+    const sandboxFetchHtml = await buildSandboxFetchHtml(userId);
+    const gate = await runMetaTrackingGate(
+      gateCreds,
+      gateCampaignId,
+      `${entity_type}_${action}`,
+      overrideTrackingCheck,
+      sessionId,
+      { fetchHtml: sandboxFetchHtml },
+      // Activating one ad is judged on that ad's own destination, not its siblings'.
+      entity_type === 'AD' ? ad_id : undefined,
+      /*
+       * An ad being CREATED as ACTIVE has no entry in the ad list yet, so its destination
+       * has to come from the request itself or it ships unchecked. Meta carries the
+       * destination on the creative, which is why several shapes are possible here.
+       */
+      collectPendingDestinations(entity_type, action, params),
+      /*
+       * And when the ad references an existing creative by id instead of inlining one —
+       * the documented path — the destination is on that creative, so the gate resolves
+       * it through Graph rather than checking nothing.
+       */
+      collectPendingCreativeIds(entity_type, action, params),
+      // ENG-3358: lets the gate read the ad sets this write puts live and decide per optimization goal.
+      { entityType: entity_type, action, adSetId: ad_set_id, adId: ad_id, params, dryRun },
+    );
+    return gate;
   }
 
   /**

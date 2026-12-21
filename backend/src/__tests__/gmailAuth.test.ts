@@ -32,6 +32,9 @@ jest.mock('../services/connectedAccountsDb', () => ({
   })),
 }));
 
+// ENG-3401 (B2): the wake-on-reconnect hook is called after the token is saved (/connect only); its own work is tested in mailboxReconnectWake.test.ts.
+jest.mock('../services/mailboxReconnectWake', () => ({ wakeHeldForDetached: jest.fn() }));
+
 jest.mock('../middleware/auth', () => ({
   authenticateToken: (req: any, _res: any, next: any) => {
     req.user = { userId: 'user-123', email: 'user@example.com' };
@@ -278,6 +281,7 @@ describe('Gmail OAuth Routes', () => {
         .post('/api/oauth/gmail/connect')
         .send({});
       expect(res.status).toBe(400);
+      expect(jest.requireMock('../services/mailboxReconnectWake').wakeHeldForDetached).not.toHaveBeenCalled(); // B2: nothing saved, nothing woken
     });
 
     // ENG-965: a genuine store failure while consuming the one-time-use session must
@@ -384,6 +388,10 @@ describe('Gmail OAuth Routes', () => {
         .send({ tokenSessionId });
 
       expect(connectRes.status).toBe(200);
+      // B2: after the save, and only then, the leads held for this mailbox are woken (by its account id, the address).
+      const { wakeHeldForDetached } = jest.requireMock('../services/mailboxReconnectWake');
+      expect(wakeHeldForDetached).toHaveBeenCalledTimes(1);
+      expect(wakeHeldForDetached).toHaveBeenCalledWith('user-123', 'gmail', connectRes.body.account.account_id);
       const savedConfig = connectRes.body.account.config;
       expect(savedConfig.granted_scopes).toEqual(
         expect.arrayContaining([

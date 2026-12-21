@@ -1,7 +1,7 @@
 import axios from 'axios';
 import { getGoogleAdsCredentials } from '../utils/secretsManager';
 import { resolvePinnedPublicAddress } from '../utils/ssrfGuard';
-import { updateAccountTokens } from './connectedAccountsDb'; // sibling in services/
+import { updateAccountTokens, type ConnectedAccountWithUser } from './connectedAccountsDb'; // sibling in services/
 import { buildUtmSpec, mergeUtmIntoQueryString, mergeUtmIntoUrl, readUtmKeys, utmKeysInQueryString, utmQueryString } from '../utils/adUtm';
 import {
   BidAdjustmentDevice,
@@ -464,9 +464,10 @@ export class GoogleAdsService {
       this.callApi('POST', `/customers/${customerId}/${resource}:mutate`, accessToken, { operations }, loginCustomerId));
   }
 
-  async batchMutate(customerId: string, accessToken: string, mutateOperations: any[], loginCustomerId?: string): Promise<any> {
+  /** `validateOnly` makes Google check the whole request (all-or-nothing) without applying any of it. */
+  async batchMutate(customerId: string, accessToken: string, mutateOperations: any[], loginCustomerId?: string, opts?: { validateOnly?: boolean }): Promise<any> {
     return this.withConcurrentModificationRetry(() =>
-      this.callApi('POST', `/customers/${customerId}/googleAds:mutate`, accessToken, { mutateOperations }, loginCustomerId));
+      this.callApi('POST', `/customers/${customerId}/googleAds:mutate`, accessToken, { mutateOperations, ...(opts?.validateOnly === true ? { validateOnly: true } : {}) }, loginCustomerId));
   }
 
   /** Jittered backoff between CONCURRENT_MODIFICATION retries (overridable in tests). */
@@ -533,12 +534,13 @@ export class GoogleAdsService {
 
   // ── Account credentials + ownership validation ───────────────────────────
 
-  async getAccountCredentials(userId: string, customerId: string): Promise<GoogleAdsAccountCredentials> {
+  async getAccountCredentials(userId: string, customerId: string, validatedAccount?: ConnectedAccountWithUser): Promise<GoogleAdsAccountCredentials> {
     // Source accounts from the org-shared set so a teammate's Google Ads account
     // shared with the org (sharedWithOrg=true) is usable, not just visible. Each
     // account carries its owner userId so a token refresh updates the owner's record.
     const { getAccountsWithOwnerIncludingOrgShared } = await import('./connectedAccountsDb');
-    const accounts = await getAccountsWithOwnerIncludingOrgShared(userId);
+    const accounts = validatedAccount ? [validatedAccount] : await getAccountsWithOwnerIncludingOrgShared(userId);
+    if (validatedAccount && validatedAccount.userId !== userId) throw this.makeAuthError('Account owner mismatch');
 
     const account = accounts.find(
       (a: any) => a.platform === 'google_ads' && a.config?.customer_id === customerId
@@ -681,12 +683,12 @@ export class GoogleAdsService {
     }
   }
 
-  // Enumerate every enabled non-manager leaf under a manager (descendants at any depth,
-  // flattened). login-customer-id must be the manager id for these queries and for all
+  // Enumerate every connectable non-manager leaf under a manager (descendants at any depth,
+  // flattened): ENABLED accounts, plus test accounts, which Google always reports as CLOSED. login-customer-id must be the manager id for these queries and for all
   // later API calls against these leaves.
   private async listManagerLeaves(managerId: string, accessToken: string): Promise<GoogleAdLeaf[]> {
     const results = await this.search(managerId, accessToken,
-      "SELECT customer_client.id, customer_client.descriptive_name, customer_client.currency_code, customer_client.manager, customer_client.status, customer_client.test_account FROM customer_client WHERE customer_client.manager = false AND customer_client.status = 'ENABLED'",
+      "SELECT customer_client.id, customer_client.descriptive_name, customer_client.currency_code, customer_client.manager, customer_client.status, customer_client.test_account FROM customer_client WHERE customer_client.manager = false AND customer_client.status IN ('ENABLED', 'CLOSED')",
       managerId,
     );
     const leaves: GoogleAdLeaf[] = [];
@@ -694,6 +696,8 @@ export class GoogleAdsService {
     for (const r of results) {
       const cc = r.customerClient;
       if (!cc || cc.manager === true) continue;
+      // A closed billable account stays hidden; only an affirmative test flag lets CLOSED through.
+      if (cc.status === 'CLOSED' && cc.testAccount !== true) continue;
       const id = String(cc.id);
       if (id === managerId || seen.has(id)) continue;
       seen.add(id);

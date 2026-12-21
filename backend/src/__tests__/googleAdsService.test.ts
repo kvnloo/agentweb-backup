@@ -207,6 +207,22 @@ describe('listAccountHierarchy', () => {
     ]);
   });
 
+  it('offers a CLOSED child only when Google marks it as a test account', async () => {
+    mockAxiosGet.mockResolvedValueOnce({ data: { resourceNames: ['customers/999'] } });
+    mockAxiosPost
+      .mockResolvedValueOnce({ data: { results: [{ customer: { id: '999', descriptiveName: 'Test MCC', manager: true, testAccount: true } }] } })
+      .mockResolvedValueOnce({ data: { results: [
+        { customerClient: { id: '222', descriptiveName: 'Test client', manager: false, status: 'CLOSED', testAccount: true } },
+        { customerClient: { id: '333', descriptiveName: 'Closed billable', manager: false, status: 'CLOSED', testAccount: false } },
+        { customerClient: { id: '444', descriptiveName: 'Closed, flag absent', manager: false, status: 'CLOSED' } },
+      ] } });
+
+    const tree = await service.listAccountHierarchy('test-access-token');
+
+    expect(service.flattenConnectableLeaves(tree).map((leaf) => leaf.customerId)).toEqual(['222']);
+    expect(mockAxiosPost.mock.calls[1][1].query).toContain("customer_client.status IN ('ENABLED', 'CLOSED')");
+  });
+
   it('shows a manager with no enabled leaves as an empty manager node', async () => {
     mockAxiosGet.mockResolvedValueOnce({ data: { resourceNames: ['customers/9999999999'] } });
     mockAxiosPost

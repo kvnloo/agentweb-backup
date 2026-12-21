@@ -151,3 +151,44 @@ describe('Email (the same contact name as the other channels)', () => {
     expect(sent()[1]).toBe('Lead list alert: email.received');
   });
 });
+
+describe('a Lemlist reply gets the same treatment (ENG-3286)', () => {
+  const LEMLIST = { source: 'lemlist', subject: 'Re: hello', campaign: 'Q4 push', replyText: 'Yes, call me on Friday.' };
+
+  it('emails the plain-language alert with the reply quoted and the time zoned, naming Lemlist only', async () => {
+    const { emailService } = require('../services/emailService');
+    await notify({ userId: 'u1', email: 'u@e.com' }, LEMLIST);
+    const [to, subject, text, html] = emailService.sendEmail.mock.calls[0];
+    expect(to).toBe('u@e.com');
+    expect(subject).toBe('A new lead "Ada Lovelace" replied to your campaign');
+    expect(text).toContain('replied to an email sent from your Lemlist campaign.');
+    expect(text).toContain('> Yes, call me on Friday.');
+    expect(text).toContain('Received: Nov 4, 2026, 9:48 AM UTC');
+    expect(text).toContain('Lemlist keeps the full thread. Open your Lemlist inbox to answer.');
+    expect(`${subject}${text}${html}`).not.toMatch(/Smartlead|email\.received/);
+  });
+
+  it('says where to read it when there are no words to quote', async () => {
+    const { emailService } = require('../services/emailService');
+    await notify({ userId: 'u1', email: 'u@e.com' }, { source: 'lemlist' });
+    expect(emailService.sendEmail.mock.calls[0][2]).toContain('Lemlist keeps the full reply. Open your Lemlist inbox to read it and answer.');
+  });
+
+  it('reads as a sentence on Slack and WhatsApp', async () => {
+    await notify(onSlack, LEMLIST);
+    expect(slackSent().headline).toBe('A new lead "Ada Lovelace" replied to your campaign');
+    await notify(onWhatsApp, LEMLIST);
+    expect(JSON.stringify(waSent())).toContain('replied to your campaign');
+    expect(JSON.stringify([slackSent(), waSent()])).not.toContain('call me on Friday');
+  });
+});
+
+describe('a LinkedIn reply from a sequence (ENG-3261)', () => {
+  it('says the sequence stopped, or that the contact had finished it already', async () => {
+    const { emailService } = require('../services/emailService');
+    await notify({ userId: 'u1', email: 'u@e.com' }, { source: 'linkedin', campaign: 'Spring', replyText: 'Yes' });
+    expect(emailService.sendEmail.mock.calls[0][2]).toContain('This sequence has stopped for this contact. Open LinkedIn to answer.');
+    await notify({ userId: 'u1', email: 'u@e.com' }, { source: 'linkedin', campaign: 'Spring', replyText: 'Yes', sequenceEnded: true });
+    expect(emailService.sendEmail.mock.calls[1][2]).toContain('This contact has finished this sequence. Open LinkedIn to answer.');
+  });
+});
