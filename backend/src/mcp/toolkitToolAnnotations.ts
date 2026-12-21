@@ -236,6 +236,7 @@ export const TOOLKIT_TOOL_TITLES: Readonly<Record<string, string>> = Object.free
   ads_get_errors: 'Explain a Meta Ads Error',
   meta_account_health: 'Check Meta Ad Account Health',
   meta_learning_phase: 'Check Meta Learning Phase',
+  meta_optimization_event_check: 'Check Ad Set Optimization Events',
   ads_get_opportunity_score: 'Get Meta Opportunity Score',
   // Meta: catalogs, feeds, event sources (hidden today, zomaUnavailableTools.ts)
   meta_list_catalogs: 'List Meta Product Catalogs',
