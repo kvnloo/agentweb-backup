@@ -29,6 +29,15 @@
  * Writes follow each mapping's mode, like the live sync: if_empty (default) fills only an empty value and never replaces another value
  * (counted skipped_existing); overwrite replaces it. Never changes hs_lead_status, never logs on a timeline, never creates a contact.
  * Matching is the live sync's (primary or additional email, exact; two matches = ambiguous, skipped). Idempotent. Prints counts only.
+ *
+ * Undo. With --apply every write is first appended to a local undo file (JSON lines: portal, contact id, property, previous value, new value;
+ * no addresses), created new with owner-only permissions: --undo-out <path>, default ./hubspot-backfill-undo-<portal>-<time>.jsonl. A row is
+ * written before its PATCH, so a crash in between leaves a row whose value was never written; the undo skips it (the current value differs).
+ *   ... --user <userId> --undo <file>            dry run: counts what would be restored
+ *   ... --user <userId> --undo <file> --apply    restores each previous value ONLY where the contact still holds exactly what the backfill
+ *                                                wrote (a value changed since, by a person or the live sync, is left alone and counted), under
+ *                                                the same contact lock. Rows of another portal are refused. The kill switch does not block an
+ *                                                undo (an operator may need to undo while the live sync is held).
  * Needs the account's mapping and HubSpot account to be set (admin route); the account need not be switched on. Run only with the owner's
  * explicit OK (a bulk write to a customer's CRM; CLAUDE.md: data-plane backfills need Harsha before they run).
  */
@@ -36,13 +45,13 @@ import AWS from 'aws-sdk';
 import { HubSpotService } from '../services/hubspotService';
 import { dripSequenceDb, type SequenceEnrollment } from '../services/dripSequenceDb';
 import { scopeOf, stopAddress } from '../services/outreachStopStore';
-import { getActivitySyncConfig, isKillSwitchOn } from '../services/hubspotActivitySettings';
+import { getActivitySyncConfig, isKillSwitchOn, PROTECTED_PROPERTIES } from '../services/hubspotActivitySettings';
 import { LOCK_MS } from '../services/hubspotActivitySync';
 import { lockContact } from '../services/hubspotActivityStore';
 import { isCompanyEmail } from '../utils/validation';
 import { exactMatches, planMappingWrite, splitAddresses, type PropertyDef } from '../services/hubspotActivitySync';
 import { crmDb, userDb } from '../services/db';
-import { readFileSync } from 'fs';
+import { appendFileSync, closeSync, openSync, readFileSync } from 'fs';
 
 const TABLE_PREFIX = process.env.NODE_ENV === 'development' ? 'Dev-' : '';
 const ENROLLMENTS_TABLE = `${TABLE_PREFIX}AW-SequenceEnrollments`;
@@ -62,6 +71,8 @@ export interface BackfillCounts {
   /** Emailed people, by what happened to their contact (each person counted once). */
   wouldSet: number; skippedExisting: number; alreadySet: number; notFound: number; ambiguous: number; failed: number; lockBusy: number;
   written: number;
+  /** --apply: the local undo file every write was recorded in BEFORE it was made (contact id, property, previous value, new value). */
+  undoFile?: string;
   perProperty: Record<string, { wouldSet: number; skippedExisting: number; alreadySet: number }>;
   warnings: Record<string, number>;
   /** Contacts AgentWeb's HubSpot app created: reported only. */
@@ -251,11 +262,95 @@ export async function readSources(userId: string, emailsFile?: string): Promise<
   return { sources, undated: parsed.undated, file: parsed.report, own, excluded };
 }
 
+/** One recorded write: enough to put the previous value back, and nothing about the person. */
+export interface UndoRow { portal: string; contactId: string; property: string; previous: string; value: string }
+
+/** A new undo file (refuses to overwrite one), owner-only; returns the append function. Each row is on disk before the write it records. */
+export function openUndoFile(path: string): (row: UndoRow) => void {
+  closeSync(openSync(path, 'wx', 0o600));
+  return (row) => appendFileSync(path, `${JSON.stringify(row)}\n`);
+}
+
+const UNDO_PROPERTY = /^[a-z][a-z0-9_]{0,99}$/;
+/** Parses an undo file; any malformed line refuses the whole file (an undo must not half-understand what it restores). */
+export function parseUndoFile(text: string): UndoRow[] {
+  const rows: UndoRow[] = [];
+  const bad: number[] = [];
+  text.split(/\r?\n/).forEach((line, i) => {
+    if (!line.trim()) return;
+    try {
+      const v = JSON.parse(line);
+      const ok = v && typeof v === 'object' && typeof v.portal === 'string' && /^\d{1,20}$/.test(v.portal) && typeof v.contactId === 'string' && /^\d{1,20}$/.test(v.contactId)
+        && typeof v.property === 'string' && UNDO_PROPERTY.test(v.property) && !PROTECTED_PROPERTIES.has(v.property)
+        && typeof v.previous === 'string' && v.previous.length <= 10_000 && typeof v.value === 'string' && v.value.length <= 10_000;
+      if (ok) rows.push({ portal: v.portal, contactId: v.contactId, property: v.property, previous: v.previous, value: v.value });
+      else bad.push(i + 1);
+    } catch { bad.push(i + 1); }
+  });
+  if (bad.length) throw new Error(`undo file: malformed line(s) ${bad.slice(0, 20).join(', ')}${bad.length > 20 ? ', ...' : ''}`);
+  return rows;
+}
+
+export interface UndoCounts { rows: number; contacts: number; wouldRestore: number; restored: number; changedSince: number; otherPortal: number; notFound: number; lockBusy: number; failed: number }
+
+/** Puts back the previous values of an undo file where the contact still holds exactly what the backfill wrote. Dry run unless `apply`. */
+export async function undoBackfill(userId: string, apply: boolean, rows: UndoRow[], deps: { svc?: HubSpotService; pauseMs?: number } = {}): Promise<UndoCounts> {
+  const scope = await scopeOf(userId);
+  const config = await getActivitySyncConfig(scope, { fresh: true });
+  if (!config.hubspotAccountId) throw new Error('This account has no HubSpot account chosen (hubspotAccountId).');
+  const svc = deps.svc ?? (await HubSpotService.create(userId, config.hubspotAccountId));
+  const portalId = String(svc.portalId ?? '');
+  const counts: UndoCounts = { rows: rows.length, contacts: 0, wouldRestore: 0, restored: 0, changedSince: 0, otherPortal: 0, notFound: 0, lockBusy: 0, failed: 0 };
+  const byContact = new Map<string, UndoRow[]>();
+  for (const row of rows) {
+    if (!portalId || row.portal !== portalId) { counts.otherPortal++; continue; }
+    byContact.set(row.contactId, [...(byContact.get(row.contactId) ?? []), row]);
+  }
+  counts.contacts = byContact.size;
+  const pause = deps.pauseMs ?? PAUSE_MS;
+  for (const [contactId, list] of byContact) {
+    let release: (() => Promise<void>) | undefined;
+    try {
+      if (apply) {
+        const lock = await lockContact(`portal:${portalId}`, contactId, LOCK_MS);
+        if (!lock) { counts.lockBusy++; continue; }
+        release = lock.release;
+      }
+      let current: Record<string, any>;
+      try {
+        current = { ...(await svc.getContactForActivity(contactId, [...new Set(list.map((r) => r.property))])).properties };
+      } catch (err: any) {
+        if (Number(err?.response?.status) === 404) { counts.notFound++; continue; }
+        throw err;
+      }
+      const patch: Record<string, string> = {};
+      // Newest first, so several writes to one property unwind in order.
+      for (const row of [...list].reverse()) {
+        if (String(current[row.property] ?? '') !== row.value) { counts.changedSince++; continue; }
+        patch[row.property] = row.previous;
+        current[row.property] = row.previous;
+      }
+      const n = Object.keys(patch).length;
+      counts.wouldRestore += n;
+      if (apply && n) { await svc.patchContactProperties(contactId, patch); counts.restored += n; }
+    } catch (err: any) {
+      counts.failed++;
+      console.warn(`[backfill undo] one contact failed: ${err?.response?.status ? `http ${err.response.status}` : err?.name ?? 'Error'}`);
+    } finally {
+      if (release) await release();
+      if (pause) await new Promise((res) => setTimeout(res, pause));
+    }
+  }
+  return counts;
+}
+
 export async function backfill(
   userId: string,
   apply: boolean,
   deps: {
     svc?: HubSpotService; pauseMs?: number; appSourceId?: string | null; emailsFile?: string;
+    /** --apply: where each write is recorded before it is made (default: a new file in the working directory). Tests inject a recorder. */
+    undoOut?: string; undoLog?: (row: UndoRow) => void;
     /** Injected instead of reading the live sources (tests). */
     sources?: Partial<Record<SourceName, People>>; undated?: Set<string>; file?: EmailsFileReport;
     own?: { mailboxes: Set<string>; domains: Set<string> }; excluded?: Omit<Exclusions, 'ownMailboxOrDomain'>;
@@ -269,6 +364,13 @@ export async function backfill(
   if (apply && killSwitch) throw new Error('The HubSpot activity sync kill switch is on: --apply refused (a dry run still works).');
   const svc = deps.svc ?? (await HubSpotService.create(userId, config.hubspotAccountId));
   const portal = svc.portalId ? `portal:${svc.portalId}` : `scope:${scope}`; // the live sync's contact-lock key
+  let undoLog = deps.undoLog;
+  let undoFile: string | undefined;
+  if (apply && !undoLog) {
+    if (!svc.portalId) throw new Error('The HubSpot connection has no portal id: --apply refused (the undo file needs it).');
+    undoFile = deps.undoOut ?? `./hubspot-backfill-undo-${svc.portalId}-${new Date().toISOString().replace(/[:.]/g, '-')}.jsonl`;
+    undoLog = openUndoFile(undoFile);
+  }
   const defs = new Map<string, PropertyDef | null>();
   for (const m of config.mapping) defs.set(m.property, await svc.getContactPropertyDefinition(m.property));
   const read = deps.sources
@@ -284,6 +386,7 @@ export async function backfill(
   const counts: BackfillCounts = {
     inputs,
     wouldSet: 0, skippedExisting: 0, alreadySet: 0, notFound: 0, ambiguous: 0, failed: 0, lockBusy: 0, written: 0, perProperty, warnings: {}, createdByApp: null,
+    ...(undoFile ? { undoFile } : {}),
   };
   const pause = deps.pauseMs ?? PAUSE_MS;
   for (const [address, sentAt] of people) {
@@ -312,7 +415,13 @@ export async function backfill(
       }
       if (Object.keys(plan.properties).length) {
         counts.wouldSet++;
-        if (apply) { await svc.patchContactProperties(contact.id, plan.properties); counts.written++; }
+        if (apply) {
+          for (const [property, value] of Object.entries(plan.properties)) {
+            undoLog!({ portal: String(svc.portalId ?? ''), contactId: contact.id, property, previous: String(contact.properties[property] ?? ''), value });
+          }
+          await svc.patchContactProperties(contact.id, plan.properties);
+          counts.written++;
+        }
       } else if (plan.skippedExisting.length) counts.skippedExisting++;
       else counts.alreadySet++;
     } catch (err: any) {
@@ -343,13 +452,28 @@ if (require.main === module) {
   const fileAt = args.indexOf('--emails-file');
   const emailsFile = fileAt >= 0 ? args[fileAt + 1] : undefined;
   if (fileAt >= 0 && (!emailsFile || emailsFile.startsWith('--'))) { console.error('--emails-file needs a path'); process.exit(2); }
+  const undoAt = args.indexOf('--undo');
+  const undoIn = undoAt >= 0 ? args[undoAt + 1] : undefined;
+  if (undoAt >= 0 && (!undoIn || undoIn.startsWith('--'))) { console.error('--undo needs a path'); process.exit(2); }
+  const outAt = args.indexOf('--undo-out');
+  const undoOut = outAt >= 0 ? args[outAt + 1] : undefined;
+  if (outAt >= 0 && (!undoOut || undoOut.startsWith('--'))) { console.error('--undo-out needs a path'); process.exit(2); }
+  if (undoIn && args.includes('--user') && userId && !userId.startsWith('--')) {
+    let rows: UndoRow[];
+    try { rows = parseUndoFile(readFileSync(undoIn, 'utf8')); } catch (e: any) { console.error(e?.message ?? 'undo file unreadable'); process.exit(2); }
+    undoBackfill(userId, apply, rows!)
+      .then((c) => { console.log(`${apply ? 'UNDO APPLIED' : 'UNDO DRY RUN (nothing written; add --apply to restore)'}:`, JSON.stringify(c, null, 2)); process.exit(0); })
+      .catch((e) => { console.error('Undo failed:', e?.message ?? e?.name); process.exit(1); });
+  } else {
   const srcAt = args.indexOf('--app-source-id');
   const src = srcAt >= 0 ? args[srcAt + 1] : AGENTWEB_HUBSPOT_APP_ID;
   if (!args.includes('--user') || !userId || userId.startsWith('--') || !src || (src !== 'none' && !/^\d{1,20}$/.test(src))) {
-    console.error('Usage: backfill-hubspot-activity-mapping.ts --user <userId> [--apply] [--emails-file <path>] [--app-source-id <id>|none]');
+    console.error('Usage: backfill-hubspot-activity-mapping.ts --user <userId> [--apply] [--emails-file <path>] [--app-source-id <id>|none] [--undo-out <path>]\n'
+      + '       backfill-hubspot-activity-mapping.ts --user <userId> --undo <file> [--apply]');
     process.exit(2);
   }
-  backfill(userId, apply, { appSourceId: src === 'none' ? null : src, emailsFile })
+  backfill(userId, apply, { appSourceId: src === 'none' ? null : src, emailsFile, undoOut })
     .then((c) => { console.log(`${apply ? 'APPLIED' : 'DRY RUN (nothing written; add --apply to write)'}:`, JSON.stringify(c, null, 2)); process.exit(0); })
     .catch((e) => { console.error('Backfill failed:', e?.message ?? e?.name); process.exit(1); });
+  }
 }

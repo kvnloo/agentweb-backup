@@ -1,7 +1,7 @@
 /**
  * Admin endpoints for the HubSpot activity sync (services/hubspotActivitySync.ts). Admin only; writes only from a person's own admin session.
  *   GET /api/admin/hubspot-activity-sync/:userId          the account's config, status, the kill switch and how many events wait
- *   PUT /api/admin/hubspot-activity-sync/:userId          { enabled?, mapping?, hubspotAccountId?, timeZone?, logTimeline? }
+ *   PUT /api/admin/hubspot-activity-sync/:userId          { enabled?, mapping?, hubspotAccountId?, timeZone?, logTimeline?, createMissingContacts? }
  *                                                         enabling validates against the portal (reads only); refused with the problems
  *   PUT /api/admin/hubspot-activity-sync-kill-switch      { on: boolean }   stops (or resumes) every write by this feature, all accounts
  * The setting is per account scope: the user's organisation when they have one, otherwise the user (as outreach pause and reply stops). Every response
@@ -72,6 +72,10 @@ export function createAdminHubspotActivityRouter(deps: AdminHubspotActivityDeps 
       const problems: string[] = [];
       if (body.enabled !== undefined) { if (typeof body.enabled !== 'boolean') problems.push('enabled must be true or false'); else next.enabled = body.enabled; }
       if (body.logTimeline !== undefined) { if (typeof body.logTimeline !== 'boolean') problems.push('logTimeline must be true or false'); else next.logTimeline = body.logTimeline; }
+      if (body.createMissingContacts !== undefined) {
+        if (typeof body.createMissingContacts !== 'boolean') problems.push('createMissingContacts must be true or false');
+        else next.createMissingContacts = body.createMissingContacts;
+      }
       if (body.timeZone !== undefined) { if (!isValidTimeZone(body.timeZone)) problems.push('timeZone must be an IANA time zone'); else next.timeZone = body.timeZone; }
       if (body.hubspotAccountId !== undefined) {
         if (body.hubspotAccountId === null || body.hubspotAccountId === '') delete next.hubspotAccountId;

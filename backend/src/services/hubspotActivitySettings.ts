@@ -32,6 +32,12 @@ export interface ActivitySyncConfig {
   timeZone: string;
   /** Log the email and the reply on the contact's timeline. */
   logTimeline: boolean;
+  /**
+   * Opt-in, default false. On a SEND (never a reply, never the backfill), when no contact holds the lead's address, create one from the lead in the
+   * sender's own lists (email, first and last name, company, job title), then write the status and the mapped properties as usual. An ambiguous
+   * match still writes nothing; an address that is not one of the sender's leads is never created.
+   */
+  createMissingContacts: boolean;
   mapping: PropertyMapping[];
   updatedAt?: string;
   updatedBy?: string;
@@ -68,7 +74,7 @@ const PROPERTY_NAME = /^[a-z][a-z0-9_]{0,99}$/;
 export const PROTECTED_PROPERTIES = new Set(['hs_lead_status', 'email', 'hs_additional_emails', 'hs_object_id', 'lifecyclestage']);
 const TOKENS = new Set(['Month', 'MonthShort', 'YYYY', 'MM']);
 
-export const defaultConfig = (): ActivitySyncConfig => ({ v: 1, enabled: false, timeZone: DEFAULT_TIME_ZONE, logTimeline: true, mapping: [] });
+export const defaultConfig = (): ActivitySyncConfig => ({ v: 1, enabled: false, timeZone: DEFAULT_TIME_ZONE, logTimeline: true, createMissingContacts: false, mapping: [] });
 
 export function isValidTimeZone(tz: unknown): tz is string {
   if (typeof tz !== 'string' || !tz || tz.length > 64) return false;
@@ -98,6 +104,47 @@ export function renderTemplate(template: string, at: Date, timeZone: string): st
     MM: part({ month: '2-digit' }, 'month'),
   };
   return template.replace(/\{([A-Za-z]+)\}/g, (m, name: string) => values[name] ?? m);
+}
+
+const MONTHS_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/**
+ * The month a value of this template names (year * 12 + month index), or null when the value is not exactly the template for some month, or the
+ * template names no month and year (both {YYYY} and one of {Month} {MonthShort} {MM}). "AgentWeb Email November 2026" for
+ * "AgentWeb Email {Month} {YYYY}" -> 2026 * 12 + 10. Case and spacing must match exactly: a value a person typed differently is not ours.
+ */
+export function templatePeriod(template: string, value: string): number | null {
+  if (!/\{YYYY\}/.test(template) || !/\{(Month|MonthShort|MM)\}/.test(template)) return null;
+  const order: string[] = [];
+  const pattern = template.split(/(\{[A-Za-z]+\})/).map((piece) => {
+    const token = /^\{([A-Za-z]+)\}$/.exec(piece)?.[1];
+    if (!token) return piece.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    order.push(token);
+    return token === 'Month' ? `(${MONTHS_LONG.join('|')})` : token === 'MonthShort' ? `(${MONTHS_SHORT.join('|')})` : token === 'MM' ? '(0[1-9]|1[0-2])' : '(\\d{4})';
+  }).join('');
+  const m = new RegExp(`^${pattern}$`).exec(value);
+  if (!m) return null;
+  let year: number | null = null;
+  let month: number | null = null;
+  for (let i = 0; i < order.length; i++) {
+    const v = m[i + 1];
+    const read = order[i] === 'YYYY' ? null : order[i] === 'Month' ? MONTHS_LONG.indexOf(v) : order[i] === 'MonthShort' ? MONTHS_SHORT.indexOf(v) : Number(v) - 1;
+    if (order[i] === 'YYYY') { if (year !== null && year !== Number(v)) return null; year = Number(v); continue; }
+    if (month !== null && month !== read) return null; // the same template naming two different months is nobody's value
+    month = read;
+  }
+  return year === null || month === null ? null : year * 12 + month;
+}
+
+/**
+ * if_empty's one exception: the current value is our own value for an EARLIER month (the same template), so it may move forward to this month.
+ * A foreign value, a value for the same or a later month (an event processed late, the backfill's older month) is never replaced.
+ */
+export function isOwnEarlierValue(template: string, current: string, next: string): boolean {
+  const a = templatePeriod(template, current);
+  const b = templatePeriod(template, next);
+  return a !== null && b !== null && a < b;
 }
 
 /** Parses an admin's mapping. Throws an Error listing every problem; returns the normalised mapping. */
@@ -137,6 +184,7 @@ export function parseStoredConfig(raw: string | undefined | null): ActivitySyncC
       ...(typeof v.hubspotAccountId === 'string' && /^\d{1,20}$/.test(v.hubspotAccountId) ? { hubspotAccountId: v.hubspotAccountId } : {}),
       timeZone: isValidTimeZone(v.timeZone) ? v.timeZone : DEFAULT_TIME_ZONE,
       logTimeline: v.logTimeline !== false,
+      createMissingContacts: v.createMissingContacts === true,
       mapping,
       ...(typeof v.updatedAt === 'string' ? { updatedAt: v.updatedAt } : {}),
       ...(typeof v.updatedBy === 'string' ? { updatedBy: v.updatedBy } : {}),
@@ -216,7 +264,7 @@ export const NEUTRAL_OUTCOMES = new Set(['contact_not_found', 'feature_off']);
  * Records one finished event. Best effort, never throws. Read-modify-write without a condition: two finishing at once may lose a
  * count, which is acceptable for an informational line.
  */
-export async function recordActivityOutcome(scope: string, outcome: string, extra: { timelineMode?: ActivitySyncStatus['timelineMode']; warnings?: string[]; skippedExisting?: number } = {}): Promise<void> {
+export async function recordActivityOutcome(scope: string, outcome: string, extra: { timelineMode?: ActivitySyncStatus['timelineMode']; warnings?: string[]; skippedExisting?: number; createdContact?: boolean } = {}): Promise<void> {
   try {
     const now = new Date().toISOString();
     const prev = await getActivitySyncStatus(scope);
@@ -224,6 +272,7 @@ export async function recordActivityOutcome(scope: string, outcome: string, extr
     counts[outcome] = (Number(counts[outcome]) || 0) + 1;
     // Mapped properties left alone because the contact already held a different value (if_empty). Counted per property, not an outcome.
     if (extra.skippedExisting) counts.skipped_existing = (Number(counts.skipped_existing) || 0) + extra.skippedExisting;
+    if (extra.createdContact) counts.contacts_created = (Number(counts.contacts_created) || 0) + 1;
     const ok = SUCCESS_OUTCOMES.has(outcome);
     const neutral = NEUTRAL_OUTCOMES.has(outcome);
     const next: ActivitySyncStatus = {

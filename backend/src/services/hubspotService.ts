@@ -2595,6 +2595,21 @@ export class HubSpotService {
     return list;
   }
 
+  /**
+   * Creates a contact (activity sync's opt-in createMissingContacts, send events only). Returns its id. A 409 (another contact has this email) is
+   * thrown: the caller reads the existing id from it.
+   */
+  async createContactForActivity(properties: Record<string, string>): Promise<string> {
+    const res = await axiosInstance.post(
+      `${HUBSPOT_API_BASE}/crm/v3/objects/contacts`,
+      { properties },
+      { headers: await this.authHeaders(), ...ACTIVITY_CALL } as any,
+    );
+    const id = (res.data as any)?.id;
+    if (id === undefined || id === null || id === '') throw new Error('HubSpot created a contact without returning its id');
+    return String(id);
+  }
+
   /** One contact read directly by id (consistent, unlike search): the given properties plus email and hs_additional_emails. 404 is thrown. */
   async getContactForActivity(contactId: string, properties: string[]): Promise<{ id: string; properties: Record<string, any> }> {
     const props = [...new Set(['email', 'hs_additional_emails', ...properties])];
