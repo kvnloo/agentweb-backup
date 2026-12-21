@@ -126,9 +126,39 @@ export function leadHasVariable(lead: Record<string, any>, varName: string): boo
   return val != null && val !== '';
 }
 
-/** The standard unsubscribe footer appended to an email that has no unsubscribe link of its own. */
-export function defaultUnsubscribeFooterHtml(unsubscribeUrl: string): string {
-  return `<div style="text-align:center;margin-top:40px;padding-top:20px;border-top:1px solid #eee;font-size:12px;color:#999;"><a href="${unsubscribeUrl}" style="color:#999;">Unsubscribe</a> from future emails</div>`;
+/** The standard unsubscribe footer appended to an email that has no unsubscribe link of its own. With a mailing address, the address is its first line. */
+export function defaultUnsubscribeFooterHtml(unsubscribeUrl: string, mailingAddress?: string | null): string {
+  const address = mailingAddress ? `<div style="margin-bottom:6px;">${mailingAddressHtml(mailingAddress)}</div>` : '';
+  return `<div style="text-align:center;margin-top:40px;padding-top:20px;border-top:1px solid #eee;font-size:12px;color:#999;">${address}<a href="${unsubscribeUrl}" style="color:#999;">Unsubscribe</a> from future emails</div>`;
+}
+
+const ADDRESS_HTML_ESCAPES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+
+/** The company mailing address as HTML: escaped, one line per line. */
+export function mailingAddressHtml(address: string): string {
+  return address
+    .split(/\r\n?|\n/)
+    .map((line) => line.trim().replace(/[&<>"']/g, (c) => ADDRESS_HTML_ESCAPES[c]))
+    .filter(Boolean)
+    .join('<br>');
+}
+
+/** The small grey address line added after an email's own unsubscribe link (a placeholder, its own anchor or a custom footer). */
+export function mailingAddressFooterHtml(address: string): string {
+  return `<div style="text-align:center;margin-top:12px;font-size:12px;color:#999;">${mailingAddressHtml(address)}</div>`;
+}
+
+/** Adds the address to a plain-text body as its last line(s). Always: a body that already shows it gets it twice (harmless), never none. */
+export function appendMailingAddressText(text: string, mailingAddress?: string | null): string {
+  if (!mailingAddress) return text;
+  return `${text.trimEnd()}\n\n--\n${mailingAddress}\n`;
+}
+
+/** Adds the address line to an HTML body (before </body> when there is one). Always, as appendMailingAddressText. */
+export function appendMailingAddressHtml(html: string, mailingAddress?: string | null): string {
+  if (!mailingAddress) return html;
+  const footer = mailingAddressFooterHtml(mailingAddress);
+  return /<\/body>/i.test(html) ? html.replace(/<\/body>/i, () => `${footer}</body>`) : `${html}${footer}`;
 }
 
 /**
@@ -137,13 +167,18 @@ export function defaultUnsubscribeFooterHtml(unsubscribeUrl: string): string {
  * 2. If the HTML already has an unsubscribe anchor (href="#" near "Unsubscribe" text),
  *    update that href to the real URL
  * 3. If neither exists, append a plain footer before </body> (or at the end)
+ *
+ * `mailingAddress` (the account's company mailing address, CAN-SPAM): with the standard footer it is the footer's first line; otherwise (steps 1 and 2,
+ * or a custom footer) a small grey line with it follows, always (a signature that already shows it gets it twice). Without it the result is exactly as
+ * before.
  */
-export function injectUnsubscribeUrl(html: string, unsubscribeUrl: string, fallbackFooterHtml?: string): string {
+export function injectUnsubscribeUrl(html: string, unsubscribeUrl: string, fallbackFooterHtml?: string, mailingAddress?: string | null): string {
   if (!html) return html;
+  const address = mailingAddress || null;
 
   // Step 1: replace {{unsubscribeUrl}} or {{unsubscribe_url}} variable
   if (/\{\{unsubscribe(?:Url|_url)\}\}/i.test(html)) {
-    return html.replace(/\{\{unsubscribe(?:Url|_url)\}\}/gi, unsubscribeUrl);
+    return appendMailingAddressHtml(html.replace(/\{\{unsubscribe(?:Url|_url)\}\}/gi, unsubscribeUrl), address);
   }
 
   // Step 2: update existing unsubscribe anchor href
@@ -161,15 +196,16 @@ export function injectUnsubscribeUrl(html: string, unsubscribeUrl: string, fallb
   );
 
   if (updatedHtml !== html) {
-    return updatedHtml;
+    return appendMailingAddressHtml(updatedHtml, address);
   }
 
   // Step 3: no unsubscribe link found — append a footer
   const footer = fallbackFooterHtml
-    ? fallbackFooterHtml.replace(/\{\{unsubscribeUrl\}\}/gi, unsubscribeUrl)
-    : defaultUnsubscribeFooterHtml(unsubscribeUrl);
+    ? fallbackFooterHtml.replace(/\{\{unsubscribeUrl\}\}/gi, unsubscribeUrl) + (address ? mailingAddressFooterHtml(address) : '')
+    : defaultUnsubscribeFooterHtml(unsubscribeUrl, address);
 
-  return html.replace(/<\/body>/i, `${footer}</body>`) + (/<\/body>/i.test(html) ? '' : footer);
+  // A function replacement: the footer may now hold customer text (the address), and a `$&` in a replacement string would be expanded.
+  return html.replace(/<\/body>/i, () => `${footer}</body>`) + (/<\/body>/i.test(html) ? '' : footer);
 }
 
 /**
@@ -390,32 +426,44 @@ export function unsupportedVariablesError(tokens: string[], action: string): {
   };
 }
 
-export function substituteVariables(template: string, lead: Record<string, any>): string {
+const escapeForRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** {{field}}, {{alias}} or {{customFields.name}}. A name never runs into the next token, so a long run of unclosed ones costs linear time. */
+const MERGE_TOKEN = new RegExp(
+  `\\{\\{(?:(${STANDARD_FIELDS.map(escapeForRegExp).join('|')})|(${Object.keys(VARIABLE_ALIASES).map(escapeForRegExp).join('|')})|customFields\\.((?:(?!\\{\\{customFields\\.)[^}])+))\\}\\}`,
+  'g',
+);
+
+export interface SubstituteOptions {
+  /**
+   * ENG-3261, LinkedIn notes: each value on one line, without control characters; a standard field (name, company, title and the like) at most this many
+   * characters. A custom field is not capped: it is bounded by the limit of the whole text, which the caller checks after merging.
+   */
+  valueMaxChars?: number;
+  /** Told of each standard-field value longer than `valueMaxChars`, so the caller can refuse the text rather than send a value cut short. */
+  onValueTooLong?: (value: string) => void;
+}
+
+/**
+ * One pass over the template: a value is put in as it is written. It is never read as a merge field itself, and `$&` or `$'` in a name stay literal.
+ */
+export function substituteVariables(template: string, lead: Record<string, any>, options: SubstituteOptions = {}): string {
   if (!template) return template;
-
-  let result = template;
-
-  // Replace standard fields: {{firstName}}, {{lastName}}, etc.
-  for (const field of STANDARD_FIELDS) {
-    const regex = new RegExp(`\\{\\{${field}\\}\\}`, 'g');
-    result = result.replace(regex, lead[field] != null ? String(lead[field]) : '');
-  }
-
-  // Replace aliased field names: {{first name}}, {{last name}}, etc.
-  for (const [alias, canonical] of Object.entries(VARIABLE_ALIASES)) {
-    const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const regex = new RegExp(`\\{\\{${escaped}\\}\\}`, 'g');
-    result = result.replace(regex, lead[canonical] != null ? String(lead[canonical]) : '');
-  }
-
-  // Replace custom fields: {{customFields.xxx}}. A name never runs into the next token, so a long run of unclosed ones costs linear time.
-  result = result.replace(/\{\{customFields\.((?:(?!\{\{customFields\.)[^}])+)\}\}/g, (_match, fieldName) => {
+  const shown = (value: unknown, capped = true): string => {
+    if (value == null) return '';
+    const text = String(value);
+    if (!options.valueMaxChars) return text;
+    const oneLine = text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!capped) return oneLine;
+    const chars = Array.from(oneLine);
+    if (chars.length > options.valueMaxChars) options.onValueTooLong?.(oneLine);
+    return chars.slice(0, options.valueMaxChars).join('').trim();
+  };
+  return template.replace(MERGE_TOKEN, (_token, field?: string, alias?: string, custom?: string) => {
+    if (field) return shown(lead[field]);
+    if (alias) return shown(lead[VARIABLE_ALIASES[alias]]);
     const customFields = lead.customFields;
-    if (customFields && typeof customFields === 'object' && fieldName in customFields) {
-      return String(customFields[fieldName]);
-    }
-    return '';
+    if (!customFields || typeof customFields !== 'object' || !((custom as string) in customFields)) return '';
+    const value = customFields[custom as string];
+    return options.valueMaxChars ? shown(value, false) : String(value); // as before: a field that is there but empty reads as written
   });
-
-  return result;
 }

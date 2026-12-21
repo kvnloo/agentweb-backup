@@ -396,7 +396,7 @@ router.post('/email', async (req: Request, res: Response) => {
         if (blocked.length > 0) return res.status(409).json({ code: 'do_not_contact', message: blockedMessage(blocked), blocked });
         // ENG-3401: cold outreach to leads must not go out unverified without the caller's explicit yes.
         {
-          const { checkOutreach, undeliverableMessage, confirmationMessage, validationLookupFailedMessage } = await import('../services/outreachReadiness');
+          const { checkOutreach, undeliverableMessage, confirmationMessage, validationLookupFailedMessage, stoppedMessage, stopUnverifiedMessage } = await import('../services/outreachReadiness');
           let gate;
           try {
             const { loadSenderConfig } = await import('../services/crmSenderService');
@@ -414,6 +414,8 @@ router.post('/email', async (req: Request, res: Response) => {
             if (/Too many recipients/.test(why)) return res.status(422).json({ code: 'too_many_recipients', message: tooManyRecipientsError });
             return res.status(503).json({ code: 'email_validation_unverified', message: validationLookupFailedMessage });
           }
+          if (gate.stopUnverified) return res.status(503).json({ code: 'replied_unverified', message: stopUnverifiedMessage });
+          if (gate.stopped) return res.status(409).json({ code: 'replied', message: stoppedMessage(gate.stopped, gate.stoppedNotInterested), stopped: gate.stopped });
           if (gate.undeliverable.length > 0) return res.status(409).json({ code: 'undeliverable', message: undeliverableMessage(gate.undeliverable), undeliverable: gate.undeliverable });
           if (gate.needsConfirmation) {
             // The yes is a person's: it is not taken from an agent's call that has nobody to ask (see agentCallHasNoUserToAsk).
@@ -424,11 +426,20 @@ router.post('/email', async (req: Request, res: Response) => {
             console.warn('[outreachGate] send to unverified recipients acknowledged', { userId: userId(req), unvalidated: gate.unvalidated.length, risky: gate.risky.length, senderWarnings: gate.senderWarnings.length });
           }
         }
+        // ENG-3401: the account-level outreach pause (of the caller's account and the mailbox owner's), right before the limit, so a paused send uses no slot.
+        {
+          const { outreachPauseRefusal } = await import('../services/outreachPause');
+          const paused = await outreachPauseRefusal([userId(req), ownerUserId]);
+          if (paused) return res.status(paused.status).json({ code: paused.code, message: paused.message });
+        }
         // ENG-3401: a direct send to exactly one lead of ours carries its unsubscribe link (and List-Unsubscribe where the provider can set it).
         let unsubscribe: { body: string; headers?: Record<string, string> };
+        let mailingAddress: string | null = null;
         try {
           const { unsubscribeForDirectSend } = await import('../services/directSendUnsubscribe');
-          unsubscribe = await unsubscribeForDirectSend({ userIds: [userId(req), ownerUserId], to: req.body.to, cc: req.body.cc, bcc: req.body.bcc, body: String(req.body.body ?? ''), isHtml: req.body.is_html });
+          const { getMailingAddressOrNull } = await import('../services/mailingAddress');
+          mailingAddress = await getMailingAddressOrNull(ownerUserId); // CAN-SPAM: the company address in the same footer (the mailbox owner's account)
+          unsubscribe = await unsubscribeForDirectSend({ userIds: [userId(req), ownerUserId], to: req.body.to, cc: req.body.cc, bcc: req.body.bcc, body: String(req.body.body ?? ''), isHtml: req.body.is_html, mailingAddress });
         } catch (e) {
           console.error('[emmaApi] unsubscribe link could not be prepared, not sending:', e instanceof Error ? e.name : 'UnknownError');
           return res.status(503).json({ code: 'unsubscribe_unavailable', message: 'Not sent: the unsubscribe link for this lead could not be prepared, so nothing was sent. Try again shortly.' });
@@ -449,7 +460,14 @@ router.post('/email', async (req: Request, res: Response) => {
           replyToMessageId: req.body.reply_to_message_id,
           isHtml: req.body.is_html,
         });
+        const { recordSuccessfulSend } = await import('../services/sentMessageShadow');
+        recordSuccessfulSend({ channel: 'email', userId: ownerUserId, recipients: [req.body.to, req.body.cc, req.body.bcc].flat().filter((v): v is string => typeof v === 'string' && !!v), providerId: sendResult.messageId, adapter: 'emmaApi:email' });
         result = { success: true, messageId: sendResult.messageId, threadId: sendResult.threadId };
+        // An email to a lead went out without the company mailing address: say so, and where to add it.
+        if (unsubscribe.headers && !mailingAddress) {
+          const { MAILING_ADDRESS_MISSING_NOTE } = await import('../services/mailingAddress');
+          result = { ...result, mailingAddressMissing: true, note: MAILING_ADDRESS_MISSING_NOTE };
+        }
         break;
       }
       default:

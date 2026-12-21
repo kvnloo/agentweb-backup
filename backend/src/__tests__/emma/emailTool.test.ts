@@ -17,6 +17,12 @@ const mockSendEmail = jest.fn();
 
 const mockBlockedRecipients = jest.fn().mockResolvedValue([]);
 const mockRecipientTrust = jest.fn().mockResolvedValue([]);
+const mockStopped = jest.fn().mockResolvedValue([]);
+jest.mock('../../services/outreachStop', () => ({ stoppedRecipients: (...a: any[]) => mockStopped(...a) }));
+const mockRecord = jest.fn();
+jest.mock('../../services/sentMessageShadow', () => ({ recordSuccessfulSend: (...a: any[]) => mockRecord(...a) }));
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../../services/outreachPause', () => ({ ...jest.requireActual('../../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../../services/senderDomainAge', () => ({ youngSenderWarning: jest.fn().mockResolvedValue(null) }));
 jest.mock('../../services/contactGuard', () => ({
   blockedRecipients: (...a: any[]) => mockBlockedRecipients(...a),
@@ -51,6 +57,7 @@ import { emmaToolRegistry } from '../../emma/registry';
 
 // Import tools.ts to ensure tools are registered.
 import '../../emma/tools';
+import { AGENT_MODE_SYSTEM_PROMPT } from '../../docs/agentModeSystemPrompt';
 
 const tool = emmaToolRegistry.getTool('email');
 if (!tool) throw new Error('email tool not registered');
@@ -332,3 +339,100 @@ describe('email tool — mailbox daily limit (ENG-3401)', () => {
   });
 });
 
+describe('email tool: somebody who replied to our outreach (ENG-3401)', () => {
+  const send = (extra: Record<string, unknown> = {}, over: Record<string, unknown> = {}) =>
+    tool.execute({ action: 'send', account_id: ACCOUNT_ID, to: 'someone@example.com', subject: 'Hi', body: 'Hello', ...extra }, { ...context, ...over });
+  beforeEach(() => {
+    mockSendEmail.mockReset().mockResolvedValue({ messageId: 'm', threadId: 't' });
+    mockResolveEmailAccount.mockReset().mockResolvedValue({ ...ORG_SHARED_ACCOUNT, ownerUserId: OWNER_USER_ID });
+    mockStopped.mockReset().mockResolvedValue([]);
+    mockBlockedRecipients.mockReset().mockResolvedValue([]);
+    mockRecord.mockReset();
+  });
+
+  it.each([
+    ['a turn in the app', { isUnattendedRun: false }],
+    ['a scheduled run', { isUnattendedRun: true }],
+    ['a run of unknown attendance (Slack, a chatbot reply, MCP)', {}],
+  ])('refused in %s, acknowledged or not, answering their own message or not; the text sends the user to the contact page', async (_n, over) => {
+    mockStopped.mockResolvedValue([{ address: 'someone@example.com', kind: 'replied' }]);
+    const refusal = await send({ acknowledge_unverified: true, reply_to_message_id: 'm7' }, over);
+    expect(refusal).toMatchObject({ success: false, blocked: true, reason: 'replied' });
+    expect(refusal.error).toBe('Not sent: someone@example.com replied to one of your outreach emails, so automated outreach to them is stopped. Do not try to reach them another way, and do not retry. Tell the user that only a person can bring them back, on their contact page in the CRM; if they are not in the CRM yet, add them as a lead first, then bring them back on their contact page.');
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('names both kinds when both are among the recipients', async () => {
+    mockStopped.mockResolvedValue([{ address: 'someone@example.com', kind: 'replied' }, { address: 'no@example.com', kind: 'not_interested' }]);
+    const refusal = await send({ cc: 'no@example.com' }, { isUnattendedRun: false });
+    expect(refusal.error).toBe('Not sent: someone@example.com replied to one of your outreach emails; no@example.com said they are not interested, or asked you to stop, so automated outreach to them is stopped. Do not try to reach them another way, and do not retry. Tell the user that only a person can bring them back, on their contact page in the CRM; if they are not in the CRM yet, add them as a lead first, then bring them back on their contact page.');
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('never recorded as outreach (a reply to it stops nobody), whatever a purpose argument says; checked with the caller and the mailbox owner', async () => {
+    expect(await send({ purpose: 'outreach' })).toEqual({ success: true, messageId: 'm', threadId: 't' });
+    expect(mockSendEmail.mock.calls[0][2]).not.toHaveProperty('outreach');
+    expect(mockStopped.mock.calls[0][0]).toEqual([CALLER_USER_ID, OWNER_USER_ID]);
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({ adapter: 'emma:email', userId: OWNER_USER_ID }));
+  });
+});
+
+describe('email send and the account-level outreach pause (ENG-3401)', () => {
+  it('a paused account sends nothing, uses no slot, and is told only the owner can resume; reading mail still works', async () => {
+    const { outreachPauseRefusal } = jest.requireMock('../../services/outreachPause');
+    mockResolveEmailAccount.mockResolvedValue(ORG_SHARED_ACCOUNT);
+    mockBlockedRecipients.mockResolvedValue([]); mockRecipientTrust.mockResolvedValue([]); mockReserveDirectSend.mockReset().mockResolvedValue(null); mockSendEmail.mockClear();
+    mockSearchEmails.mockResolvedValue([{ id: 'm1' }]);
+    outreachPauseRefusal.mockResolvedValue({ status: 423, code: 'outreach_paused', message: 'Outreach is paused for this account.' });
+    const r: any = await tool.execute({ action: 'send', account_id: ACCOUNT_ID, to: 'x@y.com', subject: 's', body: 'b', acknowledge_unverified: true }, context as any);
+    expect(r).toEqual({ success: false, blocked: true, reason: 'outreach_paused', error: 'Outreach is paused for this account.' });
+    expect(outreachPauseRefusal).toHaveBeenCalledWith([CALLER_USER_ID, OWNER_USER_ID]);
+    expect(mockReserveDirectSend).not.toHaveBeenCalled();
+    expect(mockSendEmail).not.toHaveBeenCalled();
+    expect(await tool.execute({ action: 'search', account_id: ACCOUNT_ID, query: 'q' }, context as any)).toEqual(expect.objectContaining({ count: 1 }));
+    outreachPauseRefusal.mockResolvedValue(null);
+  });
+});
+
+describe('pause_outreach (ENG-3401)', () => {
+  const pauseTool = emmaToolRegistry.getTool('pause_outreach')!;
+  const pauseModule = jest.requireMock('../../services/outreachPause');
+  beforeEach(() => { pauseModule.pauseOutreach = jest.fn().mockResolvedValue({ paused: true, changed: true }); });
+
+  it('says when outreach was already paused (nothing changed), and that LinkedIn is covered', async () => {
+    pauseModule.pauseOutreach.mockResolvedValueOnce({ paused: true, changed: false });
+    const r: any = await pauseTool.execute({ reason: 'again' }, context as any);
+    expect(r).toEqual(expect.objectContaining({ success: true, paused: true, alreadyPaused: true }));
+    expect(r.message).toMatch(/already paused/);
+    expect(r.message).toMatch(/LinkedIn/);
+    expect((pauseTool.definition as any).description).not.toMatch(/one-off LinkedIn/);
+  });
+
+  it.each([[false, 'emma'], [true, 'emma_unattended']])('pauses as an agent (unattended %p)', async (isUnattendedRun, via) => {
+    const r: any = await pauseTool.execute({ reason: 'customer asked' }, { ...context, isUnattendedRun } as any);
+    expect(r).toEqual(expect.objectContaining({ success: true, paused: true }));
+    expect(pauseModule.pauseOutreach).toHaveBeenCalledWith(CALLER_USER_ID, { userId: CALLER_USER_ID, kind: 'agent', via }, 'customer asked');
+  });
+
+  it('says an owner or admin may resume, in the tool description and in the result, not only "the account owner"', async () => {
+    const r = (await pauseTool.execute({ reason: 'customer asked' }, context as never)) as { message: string };
+    const { description } = pauseTool.definition as { description: string };
+    expect(description).toMatch(/until an owner or admin resumes it in Settings\..*only an owner or admin can\./);
+    expect(r.message).toMatch(/Only an owner or admin can resume outreach, in Settings; you cannot\.$/);
+    expect(JSON.stringify([description, r.message])).not.toMatch(/account owner/i);
+  });
+
+  it("Emma's standing instructions say an owner or admin may resume, not only the account owner", () => {
+    const line = AGENT_MODE_SYSTEM_PROMPT.split('\n').find((l) => l.includes('call `pause_outreach` at once'))!;
+    expect(line).toContain('You cannot resume outreach: only an owner or admin can, in Settings.');
+    expect(line).not.toMatch(/account owner/i);
+  });
+
+  it('needs a reason, refuses a share-link visitor, and offers no way to resume', async () => {
+    expect(await pauseTool.execute({ reason: ' ' }, context as any)).toEqual(expect.objectContaining({ success: false }));
+    expect(await pauseTool.execute({ reason: 'x' }, { ...context, restrictionProfile: 'share_visitor' } as any)).toEqual(expect.objectContaining({ blocked: true }));
+    expect(pauseModule.pauseOutreach).not.toHaveBeenCalled();
+    expect(Object.keys((pauseTool.definition as any).inputSchema.properties)).toEqual(['reason']);
+    expect(emmaToolRegistry.getAllTools().map((t: any) => t.name).filter((n: string) => /(resume|unpause).*outreach|outreach.*(resume|unpause)/.test(n))).toEqual([]);
+  });
+});

@@ -113,10 +113,17 @@ const REFERRER_HOSTS: Array<[RegExp, LaunchChannel]> = [
   [/^(mail\.google\.com|outlook\.(live|office)\.com)$/, "email"],
 ];
 
-function lookupAlias(value: string | null | undefined): LaunchChannel | null {
-  if (!value) return null;
-  const key = value.trim().toLowerCase();
-  return SOURCE_ALIASES[key] ?? SOURCE_ALIASES[key.replace(/[\s-]+/g, "_")] ?? null;
+const own = <T>(table: Record<string, T>, key: string): T | undefined =>
+  Object.prototype.hasOwnProperty.call(table, key) ? table[key] : undefined;
+
+/** Visit parameters come from query strings, so a value may be an array or absent. Only a non-blank string counts. */
+const text = (value: unknown): string | null => (typeof value === "string" && value.trim() ? value : null);
+
+function lookupAlias(value: unknown): LaunchChannel | null {
+  const raw = text(value);
+  if (!raw) return null;
+  const key = raw.trim().toLowerCase();
+  return own(SOURCE_ALIASES, key) ?? own(SOURCE_ALIASES, key.replace(/[\s-]+/g, "_")) ?? null;
 }
 
 /**
@@ -124,14 +131,17 @@ function lookupAlias(value: string | null | undefined): LaunchChannel | null {
  * always beats inferred referrers. Returns exactly one channel.
  */
 export function classifyAcquisitionSource(input: AcquisitionInput): AttributedChannel {
-  const tagged = lookupAlias(input.utm_source) ?? lookupAlias(input.ref);
+  const visit: AcquisitionInput = input !== null && typeof input === "object" ? input : {};
+  const tagged = lookupAlias(visit.utm_source) ?? lookupAlias(visit.ref);
   if (tagged) return tagged;
-  if (input.utm_source && input.utm_source.trim()) return "other";
+  if (text(visit.utm_source)) return "other";
 
-  if (input.referrer) {
+  if (visit.referrer) {
+    const referrer = text(visit.referrer);
+    if (!referrer) return "other";
     let host: string;
     try {
-      host = new URL(input.referrer).hostname.toLowerCase().replace(/^www\./, "");
+      host = new URL(referrer).hostname.toLowerCase().replace(/^www\./, "");
     } catch {
       return "other";
     }
@@ -175,7 +185,7 @@ export function summarizeFunnel(records: FunnelRecord[]): Record<AttributedChann
     }
   }
   for (const r of byAccount.values()) {
-    const bucket = out[r.channel] ?? out.other;
+    const bucket = own(out, r.channel) ?? out.other;
     bucket.visitors += 1;
     if (r.signedUp) bucket.signups += 1;
     if (r.signedUp && r.firstAdLaunched) bucket.firstAds += 1;

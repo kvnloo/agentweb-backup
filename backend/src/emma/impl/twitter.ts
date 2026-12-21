@@ -477,6 +477,10 @@ async function _twitterOutreachImpl(userId: string, args: any): Promise<any> {
         const target = recipient_handle || handle;
         if (!target) throw new Error('handle is required for send_dm');
         if (!text) throw new Error('text is required for send_dm');
+        // ENG-3401: a lead who replied to our outreach gets no automated X message either (setting reply_stops_outreach_mode = mark).
+        const { xDmRefusal } = await import('../../services/outreachStop');
+        const stopRefusal = await xDmRefusal(userId, ownerUserId, { list_id, lead_id, lead_email });
+        if (stopRefusal) return stopRefusal;
         const result = await twitterService.sendDm(ownerUserId, account_id, target, text);
         await logCrm(result?.dm_event_id || `${account_id}_dm`, text);
         return { success: true, data: result };

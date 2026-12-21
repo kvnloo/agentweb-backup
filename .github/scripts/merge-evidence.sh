@@ -139,8 +139,10 @@
 #                               and the normal CI gate decides.
 #   PR_NUMBER                   pull request number
 #   GH_TOKEN                    token for `gh`
-#   MERGE_EVIDENCE_DRAFT_JOB    discriminator job name
-#                               (default "Detect changed projects")
+#   MERGE_EVIDENCE_DRAFT_JOB    discriminator job name. Default is per REPO
+#                               (ENG-3481): "static-checks" for
+#                               AgentWebPro/agentweb-customer-portal,
+#                               "Detect changed projects" for everything else
 #   MERGE_EVIDENCE_BACKEND_JOBS newline-separated build jobs that must carry a
 #                               `success` when the diff touches backend paths
 #   MERGE_EVIDENCE_RETIRED_CHECKS newline-separated check-run names ignored
@@ -151,7 +153,22 @@ set -uo pipefail
 
 REPO="${REPO:?REPO must be set}"
 PR_NUMBER="${PR_NUMBER:?PR_NUMBER must be set}"
-DRAFT_JOB="${MERGE_EVIDENCE_DRAFT_JOB:-Detect changed projects}"
+# ENG-3481: the discriminator default is per repository. It is matched by exact
+# name and fails closed on absence, so one global default made every PR in a
+# repo without that job NO_EVIDENCE — which is what happened to the portal,
+# whose tests.yml has no `Detect changed projects`. Its `static-checks` job has
+# the required shape: `if: github.event.pull_request.draft == false`, no
+# `needs`, no path filter (read from the portal's origin/main tests.yml on
+# 2026-12-19). Add a repo here only after checking that property in ITS
+# workflow; an unknown repo keeps the agentweb default and so still fails
+# closed. GitHub repo names are case-insensitive, hence the lowercase compare.
+default_draft_job() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    agentwebpro/agentweb-customer-portal) printf '%s' 'static-checks' ;;
+    *) printf '%s' 'Detect changed projects' ;;
+  esac
+}
+DRAFT_JOB="${MERGE_EVIDENCE_DRAFT_JOB:-$(default_draft_job "${REPO}")}"
 
 # Mirrors the `backend` filter in .github/workflows/tests.yml, including the two
 # CI-path entries that filter counts as backend changes (ENG-743). A prefix here

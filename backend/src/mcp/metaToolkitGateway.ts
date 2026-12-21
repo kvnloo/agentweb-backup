@@ -12,6 +12,7 @@
  * Storage: reuses agent API keys, MCP OAuth tokens, connected accounts and MCP usage events
  * only. No new table, key or persistence model (data-plane gate respected).
  */
+import { redactMetaToken } from '../utils/metaReadErrorClass';
 import { withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { mcpOAuthService } from './oauth/oauthService';
@@ -31,7 +32,7 @@ import { explainMetaError, isDiagnosticsRead } from './metaToolkitDiagnostics';
 import { getMetaHelpArticles } from './metaToolkitHelp';
 import { executeMetaToolkitWrite, isGuardedWriteRequest } from './metaToolkitWrites';
 import { runZomaTool, ZomaNotReadyError } from './zomaOnboarding';
-import { googleToolkitEnabled, META_PROVIDER, resolveProviderAccount } from './zomaProviders';
+import { googleToolkitEnabled, META_PROVIDER, resolveProviderAccount, type ConnectionRecovery } from './zomaProviders';
 import { validateZomaToken, ZOMA_TOKEN_PREFIX } from './zomaDeviceFlow';
 import { isMetaHealthTool, runMetaHealthTool } from './metaToolkitHealth';
 import { isMetaCatalogTool, runMetaCatalogTool } from './metaToolkitCatalogs';
@@ -46,7 +47,16 @@ import { executeMetaToolkitCreative, isCreativeAssetRequest, prepareZomaUpload }
 import { isLifecycleWriteRequest } from './metaToolkitWriteSurface';
 import { executeMetaToolkitLifecycle } from './metaToolkitLifecycle';
 import { executeMetaToolkitAudience } from './metaToolkitAudiences';
-import { DATABRICKS_READ_ONLY_MESSAGE, isDatabricksAllowedCall, isDatabricksClient } from './zomaDatabricksReadOnly';
+import { isDatabricksClient } from './zomaDatabricksOrigin';
+import {
+  databricksApprovalMissing,
+  DATABRICKS_APPROVAL_REQUIRED_MESSAGE,
+  needsDatabricksApproval,
+  previewTokenExpiry,
+  withDatabricksApprovalLink,
+} from './zomaDatabricksApproval';
+import { defaultZomaApprovalStore, type ZomaApprovalStore } from './zomaApprovalStore';
+import { withoutPreviewInternals } from './zomaChangeReview';
 import { directoryClientOf, type ZomaDirectoryClient } from './zomaDirectoryClients';
 import { isCatalogGatedTool, zomaUnavailableToolMessage } from './zomaUnavailableTools';
 import { isMissingCatalogPermission, metaCatalogReconnectMessage, metaCatalogsEnabledForUserId } from './zomaCatalogAccess';
@@ -81,7 +91,7 @@ function journeyAfterCall(userId: string, event: 'first_read' | 'first_write', p
 export class MetaToolkitAuthError extends Error {
   readonly status: 401 | 403 | 429 | 503;
   readonly retryAfterSeconds?: number;
-  constructor(message: string, status: 401 | 403 | 429 | 503, retryAfterSeconds?: number) {
+  constructor(message: string, status: 401 | 403 | 429 | 503, retryAfterSeconds?: number, readonly connectionRecovery?: ConnectionRecovery) {
     super(message);
     this.name = 'MetaToolkitAuthError';
     this.status = status;
@@ -102,7 +112,7 @@ export interface MetaToolkitCaller {
   clientId?: string;
   /** ENG-2496 device-flow Zoma token id (never the token). */
   zomaTokenId?: string;
-  /** ENG-2747: OAuth client registered from a Databricks workspace; only reads and stage-1 writes are open to it. */
+  /** ENG-2747: OAuth client registered from a Databricks workspace; changes that can raise spend need the user's approval (zomaDatabricksApproval.ts). */
   databricksOrigin?: boolean;
   /**
    * OAuth client registered from the Claude connectors directory or the ChatGPT apps directory
@@ -120,6 +130,8 @@ export interface MetaToolkitGatewayDeps {
   listAccounts: (userId: string) => Promise<ConnectedAccount[]>;
   execute: typeof executeMetaToolkitCall;
   recordUsage: typeof recordMcpToolUse;
+  /** Databricks "Approve makes the change": where a preview awaiting approval is kept; defaults to AW-ZomaDeviceAuth. */
+  approvalStore?: () => ZomaApprovalStore;
   /** Injectable bounded BUC backoff sleep. */
   sleep?: (ms: number) => Promise<void>;
   now: () => number;
@@ -246,7 +258,7 @@ export async function authenticateMetaToolkitCaller(
   const oauth = await deps.validateOAuthToken(token);
   if (!oauth?.userId) throw new MetaToolkitAuthError('Invalid access token.', 401);
   enforceCredentialLimit(deps, `oauth:${oauth.userId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
-  // ENG-2747: a client registered from a Databricks workspace gets reads and stage-1 writes only (zomaDatabricksReadOnly.ts).
+  // ENG-2747: a client registered from a Databricks workspace; its spend-raising changes need the user's approval (zomaDatabricksApproval.ts).
   // Fail closed: if the client lookup fails, the call is refused (retryable), never let through.
   let origin: OAuthClientOrigin;
   try {
@@ -266,7 +278,7 @@ export async function authenticateMetaToolkitCaller(
 
 /** Where an OAuth client was registered from, read from its redirect URIs. */
 interface OAuthClientOrigin {
-  /** ENG-2747: a Databricks workspace (reads and stage-1 writes only). */
+  /** ENG-2747: a Databricks workspace (spend-raising changes need the user's approval). */
   databricks: boolean;
   /** The Claude or ChatGPT app directory (ChatGPT callers get neutral billing text). */
   directoryClient?: ZomaDirectoryClient;
@@ -345,7 +357,7 @@ export async function resolveMetaToolkitAdAccount(
     if (picked) return picked;
     throw new MetaToolkitRefusal(ambiguousAccountMessage(usable));
   }
-  throw new MetaToolkitAuthError(resolved.message, 403);
+  throw new MetaToolkitAuthError(resolved.message, 403, undefined, resolved.connectionRecovery);
 }
 
 /**
@@ -428,14 +440,21 @@ const SECRET_KEYS = new Set(['access_token', 'page_access_token', 'accessToken',
 // query parameter, so strings are scrubbed too, not only credential-named keys.
 const TOKEN_IN_URL = /([?&](?:access_token|appsecret_proof|input_token)=)[^&#\s"']*/gi;
 
-export function stripCredentials<T>(value: T, depth = 0): T {
-  if (typeof value === 'string') return value.replace(TOKEN_IN_URL, '$1[redacted]') as unknown as T;
+export function stripCredentials<T>(value: T, depth = 0, failed = false): T {
+  // ENG-3459: a token Graph echoed in prose ("Malformed access token EAAB...") is cut out too, but
+  // only inside a failure result (success: false). A successful read carries the customer's own
+  // names and links, and a token-shaped pattern there rewrote "EAABlackFriday2026Retargeting".
+  if (typeof value === 'string') {
+    const scrubbed = value.replace(TOKEN_IN_URL, '$1[redacted]');
+    return (failed ? redactMetaToken(scrubbed) : scrubbed) as unknown as T;
+  }
   if (depth > 12 || value === null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map((v) => stripCredentials(v, depth + 1)) as unknown as T;
+  if (Array.isArray(value)) return value.map((v) => stripCredentials(v, depth + 1, failed)) as unknown as T;
+  const inFailure = failed || (value as Record<string, unknown>).success === false;
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
     if (SECRET_KEYS.has(k)) continue;
-    out[k] = stripCredentials(v, depth + 1);
+    out[k] = stripCredentials(v, depth + 1, inFailure);
   }
   return out as T;
 }
@@ -470,18 +489,36 @@ const defaultCatalogReconnectLink = async (userId: string) =>
 export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, deps: MetaToolkitGatewayDeps = defaultDeps) {
   const caller = await authenticateMetaToolkitCaller(request.authorization, deps);
   request.onCaller?.(caller);
+  return handleAuthenticatedMetaToolkitCall(caller, request, deps);
+}
+
+/**
+ * The call for an already-authenticated caller. Also used by the Databricks approval page, which makes a previewed
+ * change as the caller that previewed it when the user clicks Approve (zomaApprovalExecution.ts).
+ */
+export async function handleAuthenticatedMetaToolkitCall(
+  caller: MetaToolkitCaller,
+  request: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>,
+  deps: MetaToolkitGatewayDeps = defaultDeps,
+) {
   const reconnectRefusal = async () => {
     const link = await (deps.catalogReconnectLink ?? defaultCatalogReconnectLink)(caller.userId).catch(() => undefined);
     return new MetaToolkitRefusal(metaCatalogReconnectMessage(link));
   };
   try {
-    const result: any = await runAuthenticatedMetaToolkitCall(caller, request, deps);
+    let result: any = await runAuthenticatedMetaToolkitCall(caller, request, deps);
+    // Databricks stage 2: a preview of a change that can raise spend carries the link where the user approves it.
+    if (caller.databricksOrigin && needsDatabricksApproval(request.toolName, request.args)) {
+      const executesOnApprove = await keepForApproval(caller, request.toolName, request.args, result, deps);
+      result = withDatabricksApprovalLink(result, caller.userId, request.toolName, undefined, { executesOnApprove });
+    }
     // A catalog write Meta refused in-band (nothing changed) for a missing permission, e.g. catalog_management
     // declined while business_management was granted: same reconnect message as a refused read.
     if (isCatalogGatedTool(request.toolName) && result?.success === false && typeof result?.message === 'string' && isMissingCatalogPermission(result.message)) {
       throw await reconnectRefusal();
     }
-    return result;
+    // The change review (sealed into approval_url above) and the cannot-raise-spend mark are Zoma's own; no agent receives them.
+    return withoutPreviewInternals(result);
   } catch (raw) {
     // A catalog tool on a Meta connection that did not grant the catalog permissions: say how to fix it
     // (reconnect and approve) instead of passing on Meta's raw "(#100) Requires business_management permission".
@@ -490,7 +527,7 @@ export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, dep
       error = await reconnectRefusal();
     }
     // Databricks' gateway replaces the text of every MCP tool error with a generic "The external MCP tool
-    // failed" line, so the model and the user never see why a call was refused (read-only gate, Meta
+    // failed" line, so the model and the user never see why a call was refused (a missing approval, Meta
     // rejecting a read, no Meta account connected). Answer those to a Databricks-origin caller as a normal
     // result carrying the reason. Nothing is loosened: the call was still refused or failed, and it is not
     // metered (ENG-2747).
@@ -501,9 +538,84 @@ export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, dep
   }
 }
 
-async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advertised: MetaToolkitCallRequest, deps: MetaToolkitGatewayDeps) {
+/** JSON with object keys sorted, so the same arguments compare equal whatever their key order. */
+function stableJson(value: unknown): string {
+  return JSON.stringify(value, (_k, v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]])) : v));
+}
+
+/** The previewed arguments without the confirm fields: what the Approve click repeats with confirm=true. */
+function previewedArgs(args: Record<string, any> | undefined): Record<string, unknown> {
+  const { confirm: _c, preview_token: _p, approval_code: _a, ...rest } = args ?? {};
+  return rest;
+}
+
+/**
+ * Databricks "Approve makes the change": keep a preview that needs approval so the Approve click can make it
+ * (zomaApprovalStore.ts). False when it was not kept (a cut, a result without a preview, too large, or a store
+ * error); the link then falls back to showing an approval code.
+ */
+async function keepForApproval(caller: MetaToolkitCaller, toolName: string, args: Record<string, any> | undefined, result: any, deps: MetaToolkitGatewayDeps): Promise<boolean> {
+  if (!result || typeof result !== 'object' || typeof result.preview_token !== 'string' || !result.preview_token || result.spend_cannot_rise === true) return false;
+  try {
+    const store = (deps.approvalStore ?? defaultZomaApprovalStore)();
+    return await store.putPending(result.preview_token, {
+      userId: caller.userId,
+      toolName,
+      args: previewedArgs(args),
+      caller: { ...caller },
+      expiresAt: previewTokenExpiry(result.preview_token, deps.now()),
+    });
+  } catch (error) {
+    console.error('[meta-toolkit] could not keep the preview for approval:', error instanceof Error ? error.message : error);
+    return false;
+  }
+}
+
+/**
+ * A Databricks confirm without a valid code, of a preview kept for the Approve click: the outcome of that click
+ * (not made again, not metered again), or that the user has not approved yet. Null when nothing was kept for it.
+ */
+async function approvalClickOutcome(caller: MetaToolkitCaller, toolName: string, args: Record<string, any> | undefined, deps: MetaToolkitGatewayDeps) {
+  const previewToken = args?.preview_token;
+  if (typeof previewToken !== 'string' || !previewToken) return null;
+  const stored = await (deps.approvalStore ?? defaultZomaApprovalStore)().get(previewToken).catch(() => null);
+  // Only the same user repeating the same call (tool and arguments) gets this preview's outcome.
+  if (!stored || stored.userId !== caller.userId || stored.toolName !== toolName || stableJson(stored.args) !== stableJson(previewedArgs(args))) return null;
+  if (stored.status === 'done' && stored.outcome) {
+    const o = stored.outcome;
+    const result = o.result && typeof o.result === 'object' ? o.result : { success: o.success, message: o.message };
+    const note = o.unconfirmed
+      ? 'The user approved this change and Zoma tried to make it, but could not confirm the result. Check the current state before trying again; this call did not change anything.'
+      : o.success
+        ? 'Zoma made this change when the user clicked Approve; this call did not change anything again.'
+        : 'The user approved this change, but it was not made (see message). This call did not change anything; to try again, preview the change again.';
+    return { ...(result as object), note };
+  }
+  return {
+    success: false,
+    status: stored.status === 'executing' ? 'APPROVED_IN_PROGRESS' : 'AWAITING_APPROVAL',
+    message: stored.status === 'executing'
+      ? 'The user approved this change and Zoma is making it now. Call again in a few seconds for the result.'
+      : 'The user has not approved this change yet, so nothing has changed. Ask them to open approval_url and click Approve, then call again.',
+  };
+}
+
+async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advertised: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>, deps: MetaToolkitGatewayDeps) {
+  // ENG-3463: every advertised `action` is a string enum. A non-text action (e.g. {"toString":1}) is refused here,
+  // before any tool coerces it with String() and answers an internal TypeError instead of a refusal (Opslane run 3249).
+  const action = advertised.args?.action;
+  if (action !== undefined && action !== null && typeof action !== 'string') {
+    throw new MetaToolkitRefusal(`${String(advertised.toolName).slice(0, 80)} action must be a string.`);
+  }
   // ENG-3193: a split ads tool (meta_ads_read, google_ads_write, ...) first passes its own action-set check, then
   // runs as its legacy tool through the unchanged dispatch below. Gating, scope and metering use the advertised name.
+  // Databricks stage 2: approval_code is checked here and never passed on, so it is not part of the change a
+  // preview_token is bound to (the confirm must match its preview exactly).
+  const approvalCode = advertised.args?.approval_code;
+  if (advertised.args && 'approval_code' in advertised.args) {
+    const { approval_code: _approvalCode, ...rest } = advertised.args;
+    advertised = { ...advertised, args: rest };
+  }
   const legacyToolName = resolveSplitAdsToolCall(advertised.toolName, advertised.args);
   const request = legacyToolName ? { ...advertised, toolName: legacyToolName } : advertised;
   const toolName = advertised.toolName;
@@ -513,14 +625,17 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   const catalogsEnabled = isCatalogGatedTool(toolName) && (await (deps.metaCatalogsEnabledFor ?? metaCatalogsEnabledForUserId)(caller.userId));
   const unavailable = (deps.unavailableToolMessage ?? zomaUnavailableToolMessage)(toolName, catalogsEnabled);
   if (unavailable) throw new MetaToolkitRefusal(unavailable);
-  // ENG-2747 / Databricks stage 1: anything outside reads and stage-1 writes is refused before any upstream call or metering.
-  if (caller.databricksOrigin && !isDatabricksAllowedCall(toolName, request.args)) {
-    // Tool name and action only: arguments can hold ad copy and ids. Shows a model retrying a write.
-    console.warn('[meta-toolkit] databricks gate refused', {
+  // Databricks stage 2: every tool is open, but confirming a change that can raise spend needs the approval code the
+  // signed-in user got from the preview's approval link. Checked before any upstream call or metering.
+  if (caller.databricksOrigin && databricksApprovalMissing(caller.userId, toolName, request.args, approvalCode)) {
+    const clicked = await approvalClickOutcome(caller, toolName, request.args, deps);
+    if (clicked) return clicked;
+    // Tool name and action only: arguments can hold ad copy and ids. Shows a model confirming without the user.
+    console.warn('[meta-toolkit] databricks approval missing', {
       tool: String(toolName).slice(0, 80),
       action: typeof request.args?.action === 'string' ? request.args.action.slice(0, 40) : undefined,
     });
-    throw new MetaToolkitRefusal(DATABRICKS_READ_ONLY_MESSAGE);
+    throw new MetaToolkitRefusal(DATABRICKS_APPROVAL_REQUIRED_MESSAGE);
   }
   // ENG-3130: a call is billable only when it succeeded. Thrown calls never get here; a result
   // that reports failure in-band (success:false, not a preview or a dispatched write) is not
@@ -640,8 +755,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     assertMetaToolkitScope(caller, request.toolName, request.toolName === 'zoma_support_ticket');
     let result;
     try {
-      // Databricks stage 1: a Databricks-origin caller gets its own setup state (changes that cannot raise spend
-      // need no payment method; no checkout link). ENG-3225 had made it read-only.
+      // A Databricks-origin caller gets the same setup state as every client, plus a note on approvals.
       result = await (deps.runZomaTool ?? runZomaTool)(request.toolName, request.args ?? {}, {
         userId: caller.userId,
         ...(caller.databricksOrigin ? { databricks: true } : {}),
@@ -682,7 +796,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           journeyAfterCall(caller.userId, 'first_write', { platform: 'google_ads', toolName });
           return recorded;
         },
-        accessError: (message) => new MetaToolkitAuthError(message, 403),
+        accessError: (message, recovery) => new MetaToolkitAuthError(message, 403, undefined, recovery),
       });
       if (!googleWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'google_ads', toolName });
       return stripCredentials(googleResult);
@@ -710,7 +824,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           journeyAfterCall(caller.userId, 'first_write', { platform: 'google_ads', toolName });
           return recorded;
         },
-        accessError: (message) => new MetaToolkitAuthError(message, 403),
+        accessError: (message, recovery) => new MetaToolkitAuthError(message, 403, undefined, recovery),
       });
       if (!ytWrite && youtubeResult?.success !== false) journeyAfterCall(caller.userId, 'first_read', { platform: 'google_ads', toolName });
       return stripCredentials(youtubeResult);
@@ -734,7 +848,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           journeyAfterCall(caller.userId, 'first_write', { platform: 'x_ads', toolName: request.toolName });
           return recorded;
         },
-        accessError: (message) => new MetaToolkitAuthError(message, 403),
+        accessError: (message, recovery) => new MetaToolkitAuthError(message, 403, undefined, recovery),
         assertPublishAllowed: () => assertPublishAllowed('x_ads'),
       });
       if (!xWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'x_ads', toolName: request.toolName });
@@ -764,7 +878,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           journeyAfterCall(caller.userId, 'first_write', { platform: 'linkedin_ads', toolName: request.toolName });
           return recorded;
         },
-        accessError: (message) => new MetaToolkitAuthError(message, 403),
+        accessError: (message, recovery) => new MetaToolkitAuthError(message, 403, undefined, recovery),
         sleep: deps.sleep,
       });
       if (!liWrite && liResult?.success !== false) journeyAfterCall(caller.userId, 'first_read', { platform: 'linkedin_ads', toolName: request.toolName });

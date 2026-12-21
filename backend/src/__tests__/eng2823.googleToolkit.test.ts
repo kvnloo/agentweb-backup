@@ -339,7 +339,7 @@ describe('ENG-2823 gateway', () => {
 
 describe('ENG-2823 providers and setup status', () => {
   it('one resolver, two providers: Meta messages unchanged, Google by customer_id', () => {
-    expect(resolveProviderAccount(META_PROVIDER, [], undefined, NOW)).toEqual({ ok: false, kind: 'forbidden', message: 'No usable Meta ad account is connected. Connect or reconnect Meta.' });
+    expect(resolveProviderAccount(META_PROVIDER, [], undefined, NOW)).toEqual({ ok: false, kind: 'forbidden', connectionRecovery: { error: 'not_connected', platform: 'meta' }, message: 'No usable Meta ad account is connected. Connect or reconnect Meta.' });
     expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [googleAccount(), googleAccount('222')], undefined, NOW))
       .toMatchObject({ ok: false, kind: 'ambiguous', message: 'Multiple Google Ads accounts are connected; pass customer_id.' });
     expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [googleAccount()], '123-456-7890', NOW)).toMatchObject({ ok: true, accountId: CID });

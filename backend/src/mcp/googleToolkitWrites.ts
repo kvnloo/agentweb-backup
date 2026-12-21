@@ -36,6 +36,7 @@
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, SPEND_CEILING_RAISE_PATH, type MetaSpendCeilingPolicy, type MetaSpendCeilingVerdict } from '../services/agentMode/metaSpendCeiling';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { spendCannotRise } from './zomaSpendDirection';
 import { youtubeAdsWritesEnabled } from './zomaToolDefinitions';
 import { assertBidTargetIsAddressable } from '../services/googleAdsBidTargets';
 import { resolveZomaImageUrl } from './metaToolkitCreatives';
@@ -1252,7 +1253,14 @@ export async function executeGoogleToolkitWrite(
   const fingerprint = previewFingerprint({ platform: 'google_ads', userId, args: validated.dispatchArgs, state, currency });
   const now = deps.now();
   const secret = deps.secret();
-  const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: lines.filter(Boolean).join('\n') });
+  // A proven cut needs no browser approval on Databricks (zomaSpendDirection); a classification failure means it can raise spend.
+  let cannotRise = false;
+  try {
+    cannotRise = spendCannotRise(googleWriteToCampaignChanges(userId, cid, entity, action, validated, state.prior), Object.keys(args));
+  } catch {
+    cannotRise = false;
+  }
+  const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: lines.filter(Boolean).join('\n'), spendCannotRise: cannotRise });
 
   if (confirm !== true) {
     // Shadow mode (ENG-3264): no standing authorization is passed; classification is telemetry only.
