@@ -443,7 +443,7 @@ describe('Databricks stage 2: approval code and link', () => {
   it('seals the request so it cannot be read, altered or used after the preview expires', () => {
     const sealed = sealApprovalRequest(secret, { userId: 'u1', previewToken: 'v1.1.a', preview: 'Raise budget to $90', toolName: 'meta_ads_write', exp: now + 60_000 });
     expect(sealed).not.toContain('Raise');
-    expect(openApprovalRequest(secret, sealed, now)).toEqual({ userId: 'u1', previewToken: 'v1.1.a', preview: 'Raise budget to $90', toolName: 'meta_ads_write', exp: now + 60_000 });
+    expect(openApprovalRequest(secret, sealed, now)).toEqual({ userId: 'u1', previewToken: 'v1.1.a', preview: 'Raise budget to $90', review: null, toolName: 'meta_ads_write', exp: now + 60_000 });
     expect(openApprovalRequest(secret, sealed, now + 60_000)).toBeNull();
     expect(openApprovalRequest('other-secret', sealed, now)).toBeNull();
     const flipped = sealed.slice(0, 30) + (sealed[30] === 'A' ? 'B' : 'A') + sealed.slice(31);

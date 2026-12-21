@@ -26,6 +26,7 @@ import { mcpOAuthService } from './oauth/oauthService';
 import { getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } from './oauth/authChallenge';
 import { isZomaPublishWrite } from './zomaBilling';
 import { PREVIEW_TOKEN_TTL_MS } from './zomaWriteGuard';
+import { asChangeReview, type ChangeReview } from './zomaChangeReview';
 import { ZOMA_APPROVAL_OAUTH_CLIENT_ID } from '../services/journeyAttribution';
 
 export const ZOMA_APPROVAL_CLIENT_ID = ZOMA_APPROVAL_OAUTH_CLIENT_ID;
@@ -39,6 +40,8 @@ export const ZOMA_APPROVAL_REQUEST_COOKIE = 'zoma_approval_req';
 export const ZOMA_APPROVAL_STATE_TTL_SEC = 900;
 /** The change text kept in the link: previews are short; a longer one is cut, never dropped. */
 const MAX_PREVIEW_CHARS = 1200;
+/** A sealed request longer than this is refused unread (a full review seals to about 4,000 characters). */
+const MAX_SEALED_CHARS = 6000;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Which calls need an approval
@@ -177,8 +180,10 @@ export interface ApprovalRequest {
   /** The Zoma user who owns the preview. */
   userId: string;
   previewToken: string;
-  /** The change as the server described it in the preview. */
+  /** The change as the server described it in the preview (shown only when there is no review). */
   preview: string;
+  /** The change written for the user (zomaChangeReview.ts), when the tool made one. */
+  review?: ChangeReview | null;
   toolName: string;
   /** When the preview_token expires (ms). */
   exp: number;
@@ -189,14 +194,18 @@ const key = (secret: string) => crypto.createHmac('sha256', secret).update('zoma
 export function sealApprovalRequest(secret: string, request: ApprovalRequest): string {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key(secret), iv);
-  const plain = JSON.stringify({ u: request.userId, t: request.previewToken, p: request.preview.slice(0, MAX_PREVIEW_CHARS), n: request.toolName, e: request.exp });
+  const plain = JSON.stringify({
+    u: request.userId, t: request.previewToken, n: request.toolName, e: request.exp,
+    // The review replaces the agent-facing text; the text is kept only as the fallback.
+    ...(request.review ? { r: request.review, p: '' } : { p: request.preview.slice(0, MAX_PREVIEW_CHARS) }),
+  });
   const body = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
   return Buffer.concat([iv, cipher.getAuthTag(), body]).toString('base64url');
 }
 
 /** The request, or null when it is malformed, altered or expired. */
 export function openApprovalRequest(secret: string, sealed: unknown, now: number): ApprovalRequest | null {
-  if (typeof sealed !== 'string' || sealed.length < 40 || sealed.length > 3000) return null;
+  if (typeof sealed !== 'string' || sealed.length < 40 || sealed.length > MAX_SEALED_CHARS) return null;
   try {
     const raw = Buffer.from(sealed, 'base64url');
     const decipher = crypto.createDecipheriv('aes-256-gcm', key(secret), raw.subarray(0, 12));
@@ -205,7 +214,7 @@ export function openApprovalRequest(secret: string, sealed: unknown, now: number
     const v = JSON.parse(plain);
     if (typeof v?.u !== 'string' || typeof v?.t !== 'string' || typeof v?.p !== 'string' || typeof v?.n !== 'string' || !Number.isSafeInteger(v?.e)) return null;
     if (v.e <= now) return null;
-    return { userId: v.u, previewToken: v.t, preview: v.p, toolName: v.n, exp: v.e };
+    return { userId: v.u, previewToken: v.t, preview: v.p, review: v.r === undefined ? null : asChangeReview(v.r), toolName: v.n, exp: v.e };
   } catch {
     return null;
   }
@@ -240,7 +249,7 @@ export function withDatabricksApprovalLink<T>(result: T, userId: string, toolNam
   if (!r || typeof r !== 'object' || typeof r.preview_token !== 'string' || !r.preview_token) return result;
   const now = deps.now();
   const preview = typeof r.preview === 'string' && r.preview ? r.preview : 'A change to your ads (the preview had no description).';
-  const sealed = sealApprovalRequest(deps.secret(), { userId, previewToken: r.preview_token, preview, toolName, exp: previewTokenExp(r.preview_token, now) });
+  const sealed = sealApprovalRequest(deps.secret(), { userId, previewToken: r.preview_token, preview, review: asChangeReview(r.review), toolName, exp: previewTokenExp(r.preview_token, now) });
   const url = `${base(deps)}${ZOMA_APPROVE_PATH}?d=${sealed}`;
   return {
     ...r,
@@ -300,11 +309,11 @@ export function readCookie(cookieHeader: string | undefined, name: string): stri
 export type ApprovalPageResult =
   | { kind: 'redirect'; url: string; state: string; sealed: string }
   | { kind: 'page'; status: number; title: string; text: string }
-  | { kind: 'review'; preview: string; toolName: string; sealed: string; session: string }
+  | { kind: 'review'; preview: string; review: ChangeReview | null; toolName: string; sealed: string; session: string }
   | { kind: 'approved'; code: string }
   | { kind: 'rejected' };
 
-const TITLE = 'Approve a change in your ads';
+const TITLE = 'Approve a change to your ads';
 const expired = (status = 400): ApprovalPageResult => ({
   kind: 'page', status, title: TITLE,
   text: 'This approval link has expired or is not valid, so nothing was changed. Ask your assistant to preview the change again for a fresh link.',
@@ -362,7 +371,7 @@ export async function completeApprovalSignIn(
   }
   const exp = Math.floor(now / 1000) + ZOMA_APPROVAL_STATE_TTL_SEC;
   const sealed = params.cookieRequest as string;
-  return { kind: 'review', preview: request.preview, toolName: request.toolName, sealed, session: `${exp}.${sessionMac(deps.secret(), request.userId, sealed, exp)}` };
+  return { kind: 'review', preview: request.preview, review: request.review ?? null, toolName: request.toolName, sealed, session: `${exp}.${sessionMac(deps.secret(), request.userId, sealed, exp)}` };
 }
 
 /** POST /api/zoma/approve/decision: Approve shows the approval code; Reject shows that nothing changed. */

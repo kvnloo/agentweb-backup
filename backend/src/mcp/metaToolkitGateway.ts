@@ -53,6 +53,7 @@ import {
   needsDatabricksApproval,
   withDatabricksApprovalLink,
 } from './zomaDatabricksApproval';
+import { withoutChangeReview } from './zomaChangeReview';
 import { directoryClientOf, type ZomaDirectoryClient } from './zomaDirectoryClients';
 import { isCatalogGatedTool, zomaUnavailableToolMessage } from './zomaUnavailableTools';
 import { isMissingCatalogPermission, metaCatalogReconnectMessage, metaCatalogsEnabledForUserId } from './zomaCatalogAccess';
@@ -496,7 +497,8 @@ export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, dep
     if (isCatalogGatedTool(request.toolName) && result?.success === false && typeof result?.message === 'string' && isMissingCatalogPermission(result.message)) {
       throw await reconnectRefusal();
     }
-    return result;
+    // The change review is for the approval page only (sealed into approval_url above); no agent receives it.
+    return withoutChangeReview(result);
   } catch (raw) {
     // A catalog tool on a Meta connection that did not grant the catalog permissions: say how to fix it
     // (reconnect and approve) instead of passing on Meta's raw "(#100) Requires business_management permission".
