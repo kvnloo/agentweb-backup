@@ -20,6 +20,7 @@ import {
 import { crmDb } from '../services/db';
 import { isSessionList, SESSION_LIST_SEQUENCE_ERROR } from '../utils/sessionList';
 import { resolveSenderForRouteSend, loadSenderConfig } from '../services/crmSenderService';
+import { getMailingAddressOrNull, isMailingAddressMissing, mailingAddressRefusal, sequenceHasEmailStep } from '../services/mailingAddress';
 import { testRecipientRefusals } from '../services/crmSendGuard';
 import { sendSenderRefusal } from '../services/senderAddressPolicy';
 import { CrmSender } from '../services/crmSenderTypes';
@@ -177,8 +178,9 @@ const router = express.Router();
 router.get('/', authenticateToken, async (req: Request, res: Response) => {
   const authReq = req as AuthenticatedRequest;
   try {
-    const sequences = await dripSequenceDb.listSequences(authReq.user!.userId);
-    res.json({ sequences });
+    const [sequences, mailingAddressMissing] = await Promise.all([dripSequenceDb.listSequences(authReq.user!.userId), isMailingAddressMissing(authReq.user!.userId)]);
+    // CAN-SPAM: the account has no company mailing address. Active sequences still send (without it); the portal and the agent say so.
+    res.json({ sequences, mailingAddressMissing });
   } catch (err) {
     console.error('[sequences] listSequences error:', err);
     res.status(500).json({ error: 'Failed to fetch sequences' });
@@ -280,6 +282,9 @@ router.post('/', authenticateToken, async (req: Request, res: Response) => {
     if (status === 'active') {
       const unsupported = unsupportedVariablesInSteps(steps);
       if (unsupported.length > 0) return res.status(422).json(unsupportedVariablesError(unsupported, 'activate this sequence'));
+      // CAN-SPAM: a sequence that sends email is not started without the account's company mailing address.
+      const noAddress = sequenceHasEmailStep(steps) ? await mailingAddressRefusal(authReq.user!.userId, 'activate this sequence') : null;
+      if (noAddress) return res.status(noAddress.status).json({ error: noAddress.message, code: noAddress.code });
     }
     const input: CreateSequenceInput = {
       userId: authReq.user!.userId,
@@ -311,7 +316,7 @@ router.get('/:sequenceId', authenticateToken, async (req: Request, res: Response
     if (sequence.userId !== authReq.user!.userId) return res.status(403).json({ error: 'Forbidden' });
     // ENG-2573: read-only hint so UI/Emma can warn that open/click exits may be machine-triggered.
     const { machineSusceptibleExits } = await import('../services/exitConditionTrust');
-    res.json({ sequence, machineSusceptibleExits: machineSusceptibleExits(sequence.exitConditions) });
+    res.json({ sequence, machineSusceptibleExits: machineSusceptibleExits(sequence.exitConditions), mailingAddressMissing: await isMailingAddressMissing(authReq.user!.userId) });
   } catch (err) {
     console.error('[sequences] getSequence error:', err);
     res.status(500).json({ error: 'Failed to fetch sequence' });
@@ -367,6 +372,12 @@ router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response
       if (willBeActive) {
         const unsupported = unsupportedVariablesInSteps(Array.isArray(steps) ? steps : own?.steps);
         if (unsupported.length > 0) return res.status(422).json(unsupportedVariablesError(unsupported, activates ? 'activate this sequence' : 'save these steps on an active sequence'));
+        // CAN-SPAM: activating a sequence that sends email needs the account's company mailing address. Only an activation: a sequence that is already
+        // active is never stopped or blocked from saving by this (it sends without the address and says so: mailingAddressMissing).
+        if (activates) {
+          const noAddress = sequenceHasEmailStep(Array.isArray(steps) ? steps : own?.steps) ? await mailingAddressRefusal(authReq.user!.userId, 'activate this sequence') : null;
+          if (noAddress) return res.status(noAddress.status).json({ error: noAddress.message, code: noAddress.code });
+        }
       }
     }
     // A window without a timezone (or its mode) keeps the stored one. Read only for the caller's own sequence; anyone else gets updateSequence's 403.
@@ -958,7 +969,8 @@ router.post(
     const withRewrittenImages = rewriteS3ImageUrls(withBanner, assetBaseUrl);
     const withNormalizedUrls = normalizeYoutubeUrls(withRewrittenImages);
     // Wire up unsubscribe URL with the real portal domain
-    const testHtml = injectUnsubscribeUrl(withNormalizedUrls, testUnsubscribeUrl);
+    // The company mailing address goes in, as in the real send, so the test shows what leads get (none set: the test shows none).
+    const testHtml = injectUnsubscribeUrl(withNormalizedUrls, testUnsubscribeUrl, undefined, await getMailingAddressOrNull(userId));
 
     // ENG-266 Part 3: route through the sender's real provider (same fallback pattern
     // as the crm.ts send sites).

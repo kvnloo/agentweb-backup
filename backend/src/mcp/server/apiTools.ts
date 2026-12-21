@@ -1246,6 +1246,8 @@ mcpToolRegistry.register({
 
 Use this to answer "are any email campaigns running for our CRM leads?". Each entry reports \`name\`, \`status\` (draft | active | paused | archived), \`audience\` (who the drip worker actually enrolls — auto-enroll lists, never the aspirational trigger), \`step_count\`, \`is_sending\` (true ONLY for \`active\` sequences, because the drip worker mails nothing for a draft/paused/archived sequence), and \`enrollment_count\` when a single sequence is inspected.
 
+\`mailing_address_missing: true\` means the account has no company mailing address: tell the user that emails from active sequences go out without the postal address US law (CAN-SPAM) requires, and that they set it in CRM > Configure Email Senders > Company mailing address.
+
 An account with no sequences returns \`{ total: 0, sequences: [] }\` with a summary line. That is a valid answer meaning "no campaigns exist", not an error — report it as such instead of retrying or guessing.`,
     inputSchema: {
       type: 'object',
@@ -1298,6 +1300,7 @@ An account with no sequences returns \`{ total: 0, sequences: [] }\` with a summ
         }
         return jsonResult({
           ...summarizeSequence(sequence),
+          ...(data?.mailingAddressMissing === true ? { mailing_address_missing: true, mailing_address_note: (await import('../../services/mailingAddress')).MAILING_ADDRESS_MISSING_SEQUENCE_NOTE } : {}),
           enrollment_count,
           ...(enrollment_error ? { enrollment_error } : {}),
         });
@@ -1315,10 +1318,12 @@ An account with no sequences returns \`{ total: 0, sequences: [] }\` with a summ
       const sequences = filtered.map(summarizeSequence);
       const activeCount = sequences.filter((s: any) => s.is_sending).length;
 
+      const mailingAddressNote = data?.mailingAddressMissing === true ? (await import('../../services/mailingAddress')).MAILING_ADDRESS_MISSING_SEQUENCE_NOTE : null;
       return jsonResult({
         total: sequences.length,
         active_count: activeCount,
         sequences,
+        ...(mailingAddressNote ? { mailing_address_missing: true, mailing_address_note: mailingAddressNote } : {}),
         summary:
           sequences.length === 0
             ? typeof args?.status === 'string'
@@ -1445,7 +1450,7 @@ mcpToolRegistry.register({
 - Send window (create/update, \`send_window\`): email steps go out only on these weekdays and local hours, and each mailbox's daily limit is spread across the window (one email every window length / daily limit, a little jitter; a mailbox with no limit is paced as 50 a day) instead of all at once; a backlog trickles out at that pace. Without one (the default, and every older sequence) emails go out at any hour as soon as due, unpaced: right for onboarding, welcome and conversion mail. For cold outreach to prospects, PROPOSE a window to the user (usually business hours: days [1,2,3,4,5], 9 to 17, timezone_mode recipient, timezone = the user's zone) and, whenever you set or change one, tell the user the window in plain words (the result's send_window.summary).
 - "external_activation_preview" / "external_activate_confirm" (external MCP callers only, e.g. an aw_ key acting on a human's out-of-chat approval): preview returns a digest bound to the current sequence version and the named \`approver\`, with no side effects; confirm activates only if the digest, approver and sequence are all unchanged since that preview.
 
-Use list_crm_sequences to find sequence ids.`,
+Use list_crm_sequences to find sequence ids. Activating a sequence with an email step needs the account's company mailing address (US law, CAN-SPAM; added to each email's footer): without it preview and activation are refused, and only the user can set it (CRM > Configure Email Senders > Company mailing address).`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -1511,10 +1516,18 @@ Use list_crm_sequences to find sequence ids.`,
     const refuse = (code: string, error: string) => ({ success: false, blocked: true, code, error });
     const isSequenceConflict = (err: any) => /API error \(409\)/.test(String(err?.message ?? ''));
     const path = `/api/crm/sequences/${encodeURIComponent(sequenceId)}`;
+    let mailingAddressMissing = false; // from the last loadSequence: the account has no company mailing address (CAN-SPAM)
     const loadSequence = async () => {
       const data = await mcpFetch({ method: 'GET', path, context: ctx(context) });
       if (!data?.sequence) throw new Error(`Sequence not found: ${sequenceId}`);
+      mailingAddressMissing = data.mailingAddressMissing === true;
       return data.sequence;
+    };
+    /** Refused before any preview: an email sequence is not started without the company mailing address (the route refuses the activation too). */
+    const mailingAddressBlock = async (sequence: any) => {
+      if (!mailingAddressMissing) return null;
+      const { sequenceHasEmailStep, mailingAddressRequiredMessage } = await import('../../services/mailingAddress');
+      return sequenceHasEmailStep(sequence?.steps) ? refuse('mailing_address_required', `${mailingAddressRequiredMessage('activate this sequence')} Nothing was previewed or activated. Only the user can set it.`) : null;
     };
 
     try {
@@ -1629,6 +1642,8 @@ Use list_crm_sequences to find sequence ids.`,
           if (!Array.isArray(sequence.steps) || sequence.steps.length === 0) {
             return { success: false, error: 'This sequence has no steps, so there is nothing to send.' };
           }
+          const noAddressExternal = await mailingAddressBlock(sequence);
+          if (noAddressExternal) return noAddressExternal;
 
           if (action === 'external_activation_preview') {
             const digest = ext.buildExternalActivationPreview(sequence, { approverPrincipal: approver });
@@ -1704,6 +1719,8 @@ Use list_crm_sequences to find sequence ids.`,
           if (!Array.isArray(sequence.steps) || sequence.steps.length === 0) {
             return { success: false, error: 'This sequence has no steps, so there is nothing to send.' };
           }
+          const noAddress = await mailingAddressBlock(sequence);
+          if (noAddress) return noAddress;
           const token = gate.computeSequencePreviewToken(sequence);
 
           if (action === 'preview_activation') {
