@@ -143,6 +143,7 @@ export async function sweepGmailOptOuts(
         }
       }
       if (ourOutreach && !isAbsenceNotice(reply.subject, ourOutreach.subject)) {
+        reportReplyToHubSpot(userId, accountId, sender, reply);
         const answer = readOutreachReply(reply.bodyText, reply.from);
         outreach.replies++;
         if (answer === 'stop') outreach.stops++;
@@ -177,4 +178,20 @@ export async function sweepGmailOptOuts(
   for (const key of opts.seen) { if (opts.seen.size <= SEEN_LIMIT) break; opts.seen.delete(key); } // oldest first
   if (stopMode !== 'off') Object.assign(result, { outreachReplies: outreach.replies, stops: outreach.stops, notInterested: outreach.notInterested, stopped: outreach.stopped, complete: complete && result.failed === 0 });
   return result;
+}
+
+/**
+ * HubSpot activity sync: a reply to an email recorded as outreach is reported, after the fact. Fire-and-forget: returns at once, never throws, and the
+ * sweep never waits on it. One event per reply (its Gmail id): read again by a later sweep, it is not logged twice.
+ */
+function reportReplyToHubSpot(userId: string, accountId: string, sender: string, reply: { id: string; subject: string; bodyText: string; receivedAt?: string }): void {
+  try {
+    void import('./hubspotActivitySync').then(({ notifyHubSpotActivity }) => notifyHubSpotActivity({
+      kind: 'replied', userId, addresses: [sender], dedupeKey: `reply:gmail:${reply.id}`,
+      ...(reply.receivedAt ? { at: reply.receivedAt } : {}), subject: reply.subject, text: reply.bodyText,
+      ...(accountId.includes('@') ? { mailbox: accountId } : {}),
+    })).catch(() => undefined);
+  } catch {
+    // never reaches the sweep
+  }
 }

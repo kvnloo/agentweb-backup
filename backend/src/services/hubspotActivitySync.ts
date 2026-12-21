@@ -1,0 +1,515 @@
+/**
+ * HubSpot activity sync (Keensight): when AgentWeb sends outreach to a lead, or detects the lead's reply, the matching HubSpot
+ * contact is updated (hs_lead_status, the account's mapped properties) and the email / reply is logged on its timeline.
+ *
+ * Shape (full design and reasoning: PR description):
+ *   hooks (sendAsSender after an `outreach` send; dripNativeMailCheck and gmailOptOutSweep on a proven reply)
+ *     -> notifyHubSpotActivity(): synchronous, returns void, never throws, never awaited by the send or the reply check
+ *     -> detached: kill switch, account config (OFF unless an admin enabled it), ledger + queue write (hubspotActivityStore)
+ *     -> processed at once (bounded) or by the sweep (runHubSpotActivitySweep, every minute)
+ *
+ * Rules that must hold:
+ *   - Never create a HubSpot contact. Only an existing contact matched exactly by its primary email or one of its additional
+ *     emails is touched; two or more matches = nothing written.
+ *   - Never downgrade hs_lead_status (decideLeadStatus).
+ *   - Never log a token, an address, a name or a message body. Logs carry an event digest prefix and codes.
+ *   - The same event (a resend of the same step, the same reply read twice, two instances) writes once.
+ */
+import { HubSpotService } from './hubspotService';
+import { htmlToPlainText } from './dripPlainTextAlternative';
+import { stopAddress, scopeOf } from './outreachStopStore';
+import {
+  getActivitySyncConfig, getActivitySyncStatus, isKillSwitchOn, recordActivityOutcome, renderTemplate,
+  type ActivitySyncConfig, type PropertyMapping,
+} from './hubspotActivitySettings';
+import {
+  claimActivity, deferActivity, dueActivities, enqueueActivity, finishActivity, lockPerson, rescheduleActivity, saveProgress,
+  SUBJECT_MAX, TEXT_MAX, type ActivityKind, type QueueItem,
+} from './hubspotActivityStore';
+
+// ─── Lead status ordering ───────────────────────────────────────────────
+
+/** Statuses that mean "not worked yet": ours to move forward. */
+const NOT_WORKED = new Set(['', 'NEW', 'OPEN']);
+export const STATUS_ATTEMPTED = 'ATTEMPTED_TO_CONTACT';
+export const STATUS_CONNECTED = 'CONNECTED';
+
+/**
+ * The hs_lead_status this event may write, or null to leave it as it is. Only three states are ours: not worked (unset, NEW, OPEN)
+ * -> ATTEMPTED_TO_CONTACT -> CONNECTED. Every other value (CONNECTED itself, IN_PROGRESS, OPEN_DEAL, UNQUALIFIED, BAD_TIMING, any custom
+ * option) was set by a person or a later process and is never changed: HubSpot's options are not one progression, and a value we do
+ * not know is not ours to rank. UNQUALIFIED + a reply stays UNQUALIFIED (Keensight marks bounced and opted-out leads so); the reply
+ * still goes on the timeline for a person to judge.
+ */
+export function decideLeadStatus(kind: ActivityKind, current: unknown): string | null {
+  const cur = String(current ?? '').trim().toUpperCase();
+  if (kind === 'sent') return NOT_WORKED.has(cur) ? STATUS_ATTEMPTED : null;
+  return NOT_WORKED.has(cur) || cur === STATUS_ATTEMPTED ? STATUS_CONNECTED : null;
+}
+
+// ─── Matching ───────────────────────────────────────────────────────────
+
+/** Candidates whose primary email or one of whose additional emails is exactly this address (both lower-cased). */
+export function exactMatches<T extends { properties: Record<string, any> }>(candidates: T[], address: string): T[] {
+  const want = address.trim().toLowerCase();
+  return candidates.filter((c) => {
+    if (String(c.properties?.email ?? '').trim().toLowerCase() === want) return true;
+    return String(c.properties?.hs_additional_emails ?? '').split(';').some((a) => a.trim().toLowerCase() === want);
+  });
+}
+
+// ─── Property plan ──────────────────────────────────────────────────────
+
+export type PropertyDef = NonNullable<Awaited<ReturnType<HubSpotService['getContactPropertyDefinition']>>>;
+
+/**
+ * What one event writes to the contact. Pure. Problems with the portal's properties come back as warnings (the rest is still written):
+ * `lead_status_option_missing`, `property_missing:<name>`, `property_read_only:<name>`, `invalid_option:<name>`, `unsupported_type:<name>`.
+ */
+export function planContactWrite(
+  kind: ActivityKind,
+  current: Record<string, any>,
+  defs: Map<string, PropertyDef | null>,
+  config: Pick<ActivitySyncConfig, 'mapping' | 'timeZone'>,
+  at: Date,
+): { properties: Record<string, string>; warnings: string[] } {
+  const properties: Record<string, string> = {};
+  const warnings: string[] = [];
+  const target = decideLeadStatus(kind, current.hs_lead_status);
+  if (target) {
+    const def = defs.get('hs_lead_status');
+    const option = def?.options.find((o) => o.value.toUpperCase() === target);
+    if (!def || !option) warnings.push('lead_status_option_missing');
+    else if (String(current.hs_lead_status ?? '') !== option.value) properties.hs_lead_status = option.value;
+  }
+  if (kind === 'sent') {
+    const mapped = planMappingWrite(current, defs, config, at);
+    Object.assign(properties, mapped.properties);
+    warnings.push(...mapped.warnings);
+  }
+  return { properties, warnings };
+}
+
+/** The mapped properties alone (the send's part of planContactWrite; also the backfill's whole write). Pure. */
+export function planMappingWrite(
+  current: Record<string, any>,
+  defs: Map<string, PropertyDef | null>,
+  config: Pick<ActivitySyncConfig, 'mapping' | 'timeZone'>,
+  at: Date,
+): { properties: Record<string, string>; warnings: string[] } {
+  const properties: Record<string, string> = {};
+  const warnings: string[] = [];
+  for (const m of config.mapping) {
+    const r = mappedValue(m, defs.get(m.property) ?? null, config.timeZone, at);
+    if ('warning' in r) { warnings.push(r.warning); continue; }
+    const existing = String(current[m.property] ?? '');
+    if (m.mode === 'if_empty' && existing.trim()) continue;
+    const value = r.multi && existing.trim() ? mergeMulti(existing, r.value) : r.value;
+    if (existing !== value) properties[m.property] = value;
+  }
+  return { properties, warnings };
+}
+
+function mappedValue(m: PropertyMapping, def: PropertyDef | null, timeZone: string, at: Date): { value: string; multi: boolean } | { warning: string } {
+  if (!def || def.archived) return { warning: `property_missing:${m.property}` };
+  if (def.readOnlyValue || def.calculated) return { warning: `property_read_only:${m.property}` };
+  const rendered = renderTemplate(m.valueTemplate, at, timeZone);
+  if (def.type === 'string') return { value: rendered, multi: false };
+  if (def.type === 'enumeration') {
+    const option = def.options.find((o) => o.value === rendered) ?? def.options.find((o) => o.label.trim().toLowerCase() === rendered.trim().toLowerCase());
+    if (!option) return { warning: `invalid_option:${m.property}` };
+    return { value: option.value, multi: def.fieldType === 'checkbox' };
+  }
+  return { warning: `unsupported_type:${m.property}` };
+}
+
+/** A multi-checkbox value with one more option (HubSpot keeps them `;`-separated). */
+const mergeMulti = (existing: string, add: string): string => {
+  const parts = existing.split(';').map((s) => s.trim()).filter(Boolean);
+  return parts.includes(add) ? existing : [...parts, add].join(';');
+};
+
+// ─── Timeline content ───────────────────────────────────────────────────
+
+const esc = (s: string): string => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+export function emailEngagementProperties(item: Pick<QueueItem, 'kind' | 'at' | 'subject' | 'text' | 'address' | 'mailbox'>): Record<string, string> {
+  const sent = item.kind === 'sent';
+  const from = sent ? item.mailbox : item.address;
+  const to = sent ? item.address : item.mailbox;
+  return {
+    hs_timestamp: String(Date.parse(item.at)),
+    hs_email_direction: sent ? 'EMAIL' : 'INCOMING_EMAIL',
+    hs_email_status: 'SENT',
+    hs_email_subject: (item.subject ?? '').slice(0, SUBJECT_MAX),
+    hs_email_text: (item.text ?? '').slice(0, TEXT_MAX),
+    hs_email_headers: JSON.stringify({ ...(from ? { from: { email: from } } : {}), ...(to ? { to: [{ email: to }] } : {}) }),
+  };
+}
+
+/** A note that is clearly an email log. Every value from the email is escaped: a reply's text is anyone's words. */
+export function noteEngagementProperties(item: Pick<QueueItem, 'kind' | 'at' | 'subject' | 'text' | 'address' | 'mailbox'>): Record<string, string> {
+  const sent = item.kind === 'sent';
+  const title = sent ? 'Email sent by AgentWeb' : 'Reply received (detected by AgentWeb)';
+  const lines = [
+    sent ? `To: ${esc(item.address)}` : `From: ${esc(item.address)}`,
+    ...(item.mailbox ? [sent ? `From: ${esc(item.mailbox)}` : `To: ${esc(item.mailbox)}`] : []),
+    `Subject: ${esc((item.subject ?? '').slice(0, SUBJECT_MAX))}`,
+    `${sent ? 'Sent' : 'Received'}: ${esc(new Date(Date.parse(item.at)).toISOString())}`,
+  ];
+  const body = esc((item.text ?? '').slice(0, TEXT_MAX)).replace(/\r?\n/g, '<br>');
+  return {
+    hs_timestamp: String(Date.parse(item.at)),
+    hs_note_body: `<p><strong>${title}</strong></p><p>${lines.join('<br>')}</p>${body ? `<p>${body}</p>` : ''}`,
+  };
+}
+
+// ─── Hook entry ─────────────────────────────────────────────────────────
+
+export interface ActivityNotice {
+  kind: ActivityKind;
+  userId: string;
+  /** Lead addresses (sent: the outreach recipients; replied: the person who replied): strings or arrays, display names allowed. */
+  addresses: unknown;
+  /** What makes this event one event: sent = the drip step key or the provider message id; replied = the reply's message id. */
+  dedupeKey: string;
+  at?: string;
+  subject?: string;
+  html?: string;
+  text?: string;
+  mailbox?: string;
+}
+
+let enabledInJest = false;
+/** Tests only: let notifyHubSpotActivity run under jest. */
+export const __enableHubSpotActivityInJestForTests = (on = true): void => { enabledInJest = on; };
+
+/** Addresses from strings ("A <a@x.com>, b@y.com"), arrays of them, or both. Anything that is not one plain address is dropped by stopAddress afterwards. */
+export function splitAddresses(value: unknown): string[] {
+  const out: string[] = [];
+  const walk = (v: unknown, depth: number) => {
+    if (depth > 3 || out.length > 200) return;
+    if (Array.isArray(v)) { for (const x of v) walk(x, depth + 1); return; }
+    if (typeof v !== 'string' || v.length > 10_000) return;
+    for (const piece of v.split(/[,;]/)) {
+      const angle = /<([^<>]+)>/.exec(piece);
+      out.push((angle ? angle[1] : piece).trim());
+    }
+  };
+  walk(value, 0);
+  return out;
+}
+
+const MAX_IN_FLIGHT = 4;
+let inFlight = 0;
+let enqueueFailures = 0;
+export const hubspotActivityEnqueueFailures = (): number => enqueueFailures;
+
+/** For tests: wait until detached work started by notify has finished. */
+let pending: Promise<unknown> = Promise.resolve();
+export const __drainHubSpotActivityForTests = (): Promise<unknown> => pending;
+
+/**
+ * The hook. Returns at once; never throws; never makes the caller wait. The kill switch, the config and the queue write all happen
+ * detached; a failure is logged (codes only) and counted.
+ */
+export function notifyHubSpotActivity(notice: ActivityNotice): void {
+  try {
+    // Under jest, only suites that ask for it run this (the hook sits in sendAsSender and the reply checks, which many unrelated suites exercise).
+    if (process.env.JEST_WORKER_ID !== undefined && !enabledInJest) return;
+    if (!notice || (notice.kind !== 'sent' && notice.kind !== 'replied') || typeof notice.userId !== 'string' || !notice.userId) return;
+    const key = String(notice.dedupeKey ?? '').trim();
+    if (!key) return;
+    const addresses = [...new Set(splitAddresses(notice.addresses).map(stopAddress).filter((a): a is string => !!a))].slice(0, 50);
+    if (!addresses.length) return;
+    const work = admit({ ...notice, dedupeKey: key }, addresses).catch((err) => {
+      enqueueFailures++;
+      console.warn(`[hubspotActivity] could not queue a ${notice.kind} event (${enqueueFailures} since start):`, (err as Error)?.name ?? 'Error');
+    });
+    if (enabledInJest) pending = Promise.all([pending, work]); // tracked for tests only: production keeps no reference to finished work
+  } catch {
+    // never reaches the caller
+  }
+}
+
+async function admit(notice: ActivityNotice, addresses: string[]): Promise<void> {
+  if (await isKillSwitchOn()) return;
+  const scope = await scopeOf(notice.userId);
+  const config = await getActivitySyncConfig(scope);
+  if (!config.enabled) return; // OFF: nothing is written anywhere
+  const at = Number.isFinite(Date.parse(notice.at ?? '')) ? new Date(Date.parse(notice.at!)).toISOString() : new Date().toISOString();
+  const text = notice.text ?? (notice.html ? htmlToPlainText(notice.html) : '');
+  for (const address of addresses) {
+    const { admitted, id } = await enqueueActivity(`${notice.kind}|${scope}|${address}|${notice.dedupeKey}`, {
+      kind: notice.kind, userId: notice.userId, scope, address, at,
+      ...(notice.subject ? { subject: notice.subject } : {}),
+      ...(text ? { text } : {}),
+      ...(notice.mailbox ? { mailbox: notice.mailbox } : {}),
+    });
+    if (admitted && inFlight < MAX_IN_FLIGHT) await runOne(id); // otherwise the sweep takes it
+  }
+}
+
+// ─── Worker ─────────────────────────────────────────────────────────────
+
+export const LEASE_MS = 120_000;
+const LOCK_MS = 90_000;
+export const MAX_TRIES = 6;
+const BACKOFF_MS = [30_000, 120_000, 600_000, 1_800_000, 7_200_000, 21_600_000];
+const EMAIL_REFUSED_MS = 6 * 3600_000;
+const DEF_TTL_MS = 10 * 60_000;
+const KILL_DEFER_MS = 5 * 60_000;
+
+/** Per portal (or account scope before the portal is known): HubSpot told us to slow down until then. */
+const pausedUntil = new Map<string, number>();
+/** Per portal: an email engagement was refused (403); notes are used until then. */
+const emailRefusedUntil = new Map<string, number>();
+const defCache = new Map<string, { def: PropertyDef | null; until: number }>();
+
+export function __resetHubSpotActivityStateForTests(): void { pausedUntil.clear(); emailRefusedUntil.clear(); defCache.clear(); inFlight = 0; enqueueFailures = 0; pending = Promise.resolve(); }
+
+type Classified = { retry: boolean; code: string; waitMs?: number };
+
+/** What a failure means: retry later (transient, rate limit, a grant that may be reconnected) or stop (with a code). */
+export function classifyFailure(err: any): Classified {
+  const status = Number(err?.response?.status);
+  if (Number.isFinite(status) && status > 0) {
+    if (status === 429) {
+      const ra = parseInt(String(err.response?.headers?.['retry-after'] ?? ''), 10);
+      return { retry: true, code: 'rate_limited', waitMs: Math.min(Number.isFinite(ra) && ra > 0 ? ra : 10, 300) * 1000 };
+    }
+    if (status >= 500) return { retry: true, code: 'hubspot_unavailable' };
+    if (status === 401) return { retry: true, code: 'reconnect_required' };
+    if (status === 403) return { retry: false, code: 'scope_missing' };
+    if (status === 404) return { retry: false, code: 'contact_not_found' };
+    if (status === 400 || status === 422) return { retry: false, code: 'invalid_property' };
+    return { retry: false, code: `http_${status}` };
+  }
+  if (err?.isAxiosError || typeof err?.code === 'string') return { retry: true, code: 'network' };
+  const msg = String(err?.message ?? '');
+  if (/multiple hubspot accounts/i.test(msg)) return { retry: false, code: 'multiple_hubspot_accounts' };
+  // Before the reconnect test: "account "<id>" not found. Please reconnect your account." means the chosen account is no longer connected at all.
+  if (/not connected|not found/i.test(msg)) return { retry: false, code: 'no_hubspot' };
+  if (/reconnect/i.test(msg)) return { retry: true, code: 'reconnect_required' };
+  return { retry: true, code: 'error' };
+}
+
+const logFail = (id: string, code: string, err: any) => {
+  const status = err?.response?.status ? ` http ${err.response.status}` : '';
+  const category = typeof err?.response?.data?.category === 'string' ? ` ${String(err.response.data.category).slice(0, 40)}` : '';
+  console.warn(`[hubspotActivity] event ${id.slice(0, 12)}: ${code}${status}${category}`);
+};
+
+async function propertyDefs(svc: HubSpotService, portal: string, names: string[]): Promise<Map<string, PropertyDef | null>> {
+  const out = new Map<string, PropertyDef | null>();
+  for (const name of [...new Set(names)]) {
+    const key = `${portal}|${name}`;
+    const hit = defCache.get(key);
+    if (hit && hit.until > Date.now()) { out.set(name, hit.def); continue; }
+    const def = await svc.getContactPropertyDefinition(name);
+    if (defCache.size > 2000) defCache.clear();
+    defCache.set(key, { def, until: Date.now() + DEF_TTL_MS });
+    out.set(name, def);
+  }
+  return out;
+}
+
+const is403 = (e: any) => Number(e?.response?.status) === 403;
+const is400 = (e: any) => [400, 422].includes(Number(e?.response?.status));
+
+/** Claims one queued event and processes it. Never throws. Returns the outcome (or why it did not run). */
+export async function runOne(id: string): Promise<string> {
+  inFlight++;
+  try {
+    const item = await claimActivity(id, LEASE_MS);
+    if (!item) return 'not_claimed';
+    return await processItem(item);
+  } catch (err) {
+    console.warn(`[hubspotActivity] event ${id.slice(0, 12)} could not be run:`, (err as Error)?.name ?? 'Error');
+    return 'store_error';
+  } finally {
+    inFlight--;
+  }
+}
+
+async function finish(item: QueueItem, outcome: string, result: Record<string, string | number | boolean> = {}, extra: Parameters<typeof recordActivityOutcome>[2] = {}): Promise<string> {
+  await finishActivity(item.id, outcome, result);
+  await recordActivityOutcome(item.scope, outcome, extra);
+  return outcome;
+}
+
+async function processItem(item: QueueItem): Promise<string> {
+  if (await isKillSwitchOn({ fresh: true })) { await deferActivity(item.id, Date.now() + KILL_DEFER_MS, 'kill_switch'); return 'kill_switch'; }
+  const scopePause = pausedUntil.get(`scope:${item.scope}`) ?? 0;
+  if (scopePause > Date.now()) { await deferActivity(item.id, scopePause, 'rate_limited'); return 'rate_limited'; }
+  const release = await lockPerson(item.scope, item.address, LOCK_MS);
+  if (!release) { await deferActivity(item.id, Date.now() + 20_000, 'lock_busy'); return 'lock_busy'; }
+  let portal = `scope:${item.scope}`;
+  try {
+    const config = await getActivitySyncConfig(item.scope, { fresh: true });
+    if (!config.enabled) return await finish(item, 'feature_off');
+    // The HubSpot account is always the one an admin chose (the admin route pins it when enabling): a user may have several connected, and guessing
+    // could write to the wrong portal. A config without one does nothing and says so.
+    if (!config.hubspotAccountId) return await finish(item, 'no_hubspot_account_chosen');
+
+    const svc = await HubSpotService.create(item.userId, config.hubspotAccountId);
+    portal = svc.portalId ? `portal:${svc.portalId}` : portal;
+    if ((pausedUntil.get(portal) ?? 0) > Date.now()) { await deferActivity(item.id, pausedUntil.get(portal)!, 'rate_limited'); return 'rate_limited'; }
+
+    const mapped = item.kind === 'sent' ? config.mapping.map((m) => m.property) : [];
+    const matches = exactMatches(await svc.searchContactsForAddress(item.address, ['hs_lead_status', ...mapped]), item.address);
+    if (matches.length === 0) return await finish(item, 'contact_not_found');
+    if (matches.length > 1) return await finish(item, 'ambiguous_contact', { matches: matches.length });
+    const contact = matches[0];
+
+    const warnings: string[] = [];
+    let wrote = false;
+    if (!item.statusDone) {
+      const defs = await propertyDefs(svc, portal, ['hs_lead_status', ...mapped]);
+      const plan = planContactWrite(item.kind, contact.properties, defs, config, new Date(Date.parse(item.at)));
+      warnings.push(...plan.warnings);
+      if (Object.keys(plan.properties).length) {
+        try {
+          await svc.patchContactProperties(contact.id, plan.properties);
+        } catch (err) {
+          // A mapped property the portal rejects must not cost the status: once more with the status alone.
+          if (!is400(err) || !plan.properties.hs_lead_status || Object.keys(plan.properties).length === 1) throw err;
+          warnings.push('mapping_rejected');
+          await svc.patchContactProperties(contact.id, { hs_lead_status: plan.properties.hs_lead_status });
+        }
+        wrote = true;
+      }
+      await saveProgress(item.id, { statusDone: true });
+    }
+
+    let timelineMode: 'email' | 'note' | 'none' | undefined;
+    let timelineId = item.timelineId;
+    if (config.logTimeline && !timelineId) {
+      const ts = Date.parse(item.at);
+      if (item.timelineAttempted) {
+        // An earlier try may have created it and not heard back: look before creating again (never two entries).
+        try {
+          timelineId = (await svc.findEngagementAt('emails', contact.id, ts)) ?? (await svc.findEngagementAt('notes', contact.id, ts)) ?? undefined;
+        } catch (err) {
+          if (!is403(err)) throw err;
+          warnings.push('timeline_unverified');
+          timelineMode = 'none';
+        }
+      } else {
+        await saveProgress(item.id, { timelineAttempted: true });
+      }
+      if (!timelineId && timelineMode !== 'none') {
+        const r = await writeTimeline(svc, portal, contact.id, item);
+        timelineMode = r.mode;
+        timelineId = r.id;
+        if (r.mode === 'none') warnings.push('timeline_scope_missing');
+      }
+      if (timelineId) { await saveProgress(item.id, { timelineId }); wrote = true; }
+    }
+
+    const outcome = warnings.includes('timeline_scope_missing') ? 'timeline_scope_missing' : wrote ? 'done' : 'unchanged';
+    await finishActivity(item.id, outcome, { contactId: contact.id, ...(timelineId ? { timelineId } : {}), ...(warnings.length ? { warnings: warnings.join(',').slice(0, 500) } : {}) });
+    await recordActivityOutcome(item.scope, outcome, { ...(timelineMode ? { timelineMode } : {}), ...(warnings.length ? { warnings } : {}) });
+    if (warnings.length) console.warn(`[hubspotActivity] event ${item.id.slice(0, 12)}: ${outcome} with ${warnings.join(',')}`);
+    return outcome;
+  } catch (err) {
+    const c = classifyFailure(err);
+    logFail(item.id, c.code, err);
+    if (c.code === 'rate_limited' && c.waitMs) pausedUntil.set(portal, Date.now() + c.waitMs);
+    if (c.retry && item.tries < MAX_TRIES) {
+      const wait = Math.max(c.waitMs ?? 0, BACKOFF_MS[Math.min(item.tries - 1, BACKOFF_MS.length - 1)] ?? BACKOFF_MS[0]);
+      await rescheduleActivity(item.id, Date.now() + wait, c.code);
+      return `retry:${c.code}`;
+    }
+    return await finish(item, c.retry ? `failed:${c.code}` : c.code);
+  } finally {
+    await release();
+  }
+}
+
+/** Email engagement when the portal accepts it; a note when it refuses (403); nothing when it refuses notes too. */
+async function writeTimeline(svc: HubSpotService, portal: string, contactId: string, item: QueueItem): Promise<{ mode: 'email' | 'note' | 'none'; id?: string }> {
+  const granted = svc.grantedScopes;
+  const emailKnownRefused = (emailRefusedUntil.get(portal) ?? 0) > Date.now() && !granted?.includes('crm.objects.emails.write');
+  if (!emailKnownRefused) {
+    try {
+      const id = await svc.createEmailEngagement(contactId, emailEngagementProperties(item));
+      if (id) return { mode: 'email', id };
+    } catch (err) {
+      if (!is403(err)) throw err;
+      emailRefusedUntil.set(portal, Date.now() + EMAIL_REFUSED_MS);
+    }
+  }
+  try {
+    const id = await svc.createNoteEngagement(contactId, noteEngagementProperties(item));
+    return id ? { mode: 'note', id } : { mode: 'none' };
+  } catch (err) {
+    if (is403(err)) return { mode: 'none' };
+    throw err;
+  }
+}
+
+let sweeping = false;
+/** One pass over due events (the ones not processed at notify time, retries, and anything a crashed instance left). Never throws. */
+export async function runHubSpotActivitySweep(limit = 50): Promise<{ processed: number }> {
+  if (sweeping) return { processed: 0 };
+  sweeping = true;
+  let processed = 0;
+  try {
+    if (await isKillSwitchOn()) return { processed };
+    for (const item of await dueActivities(limit)) {
+      const outcome = await runOne(item.id);
+      if (outcome !== 'not_claimed') processed++;
+    }
+  } catch (err) {
+    console.warn('[hubspotActivity] sweep failed:', (err as Error)?.name ?? 'Error');
+  } finally {
+    sweeping = false;
+  }
+  return { processed };
+}
+
+// ─── Validation for the admin route ─────────────────────────────────────
+
+/**
+ * Checks a config against the portal (reads only): hs_lead_status has ATTEMPTED_TO_CONTACT and CONNECTED, and every mapped property
+ * exists, is writable and accepts this month's value. Returns problems (empty = valid) and what the timeline will be written as.
+ */
+export async function validateAgainstPortal(svc: HubSpotService, config: Pick<ActivitySyncConfig, 'mapping' | 'timeZone'>): Promise<{ problems: string[]; timeline: 'email' | 'email_or_note_unverified'; grantedScopes?: readonly string[] }> {
+  const defs = new Map<string, PropertyDef | null>();
+  for (const name of ['hs_lead_status', ...config.mapping.map((m) => m.property)]) defs.set(name, await svc.getContactPropertyDefinition(name));
+  const problems: string[] = [];
+  const ls = defs.get('hs_lead_status');
+  for (const want of [STATUS_ATTEMPTED, STATUS_CONNECTED]) if (!ls?.options.some((o) => o.value.toUpperCase() === want)) problems.push(`hs_lead_status has no ${want} option`);
+  const plan = planContactWrite('sent', {}, defs, config, new Date());
+  problems.push(...plan.warnings.filter((w) => w !== 'lead_status_option_missing'));
+  const granted = svc.grantedScopes;
+  if (granted && !granted.includes('crm.objects.contacts.write')) problems.push('the HubSpot connection was not granted crm.objects.contacts.write');
+  return { problems, timeline: granted?.includes('crm.objects.emails.write') ? 'email' : 'email_or_note_unverified', ...(granted ? { grantedScopes: granted } : {}) };
+}
+
+/**
+ * What the feature does for this user's account, read-only (Emma's ACTIVITY_SYNC GET_STATUS). No addresses, ids of contacts or tokens: the config,
+ * the operator switch and the last outcomes.
+ */
+export async function getHubSpotActivityView(userId: string): Promise<Record<string, unknown>> {
+  const scope = await scopeOf(userId);
+  const [config, status, killSwitch] = await Promise.all([getActivitySyncConfig(scope), getActivitySyncStatus(scope), isKillSwitchOn()]);
+  return {
+    enabled: config.enabled,
+    paused_by_operator: killSwitch,
+    hubspot_portal_id: config.hubspotAccountId ?? null,
+    log_timeline: config.logTimeline,
+    time_zone: config.timeZone,
+    mapping: config.mapping,
+    lead_status_rule: 'Sent outreach sets Lead Status to Attempted to contact (only from empty, New or Open); a detected reply sets Connected (only from empty, New, Open or Attempted to contact). Any other status is never changed. Contacts are never created.',
+    last_event_at: status.lastEventAt ?? null,
+    last_outcome: status.lastOutcome ?? null,
+    last_success_at: status.lastSuccessAt ?? null,
+    last_failure_at: status.lastFailureAt ?? null,
+    last_failure_code: status.lastFailureCode ?? null,
+    last_warnings: status.lastWarnings ?? [],
+    timeline_mode: status.timelineMode ?? null,
+    counts: status.counts ?? {},
+  };
+}

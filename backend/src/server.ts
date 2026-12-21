@@ -912,6 +912,22 @@ createTestAccount().then(async () => {
         console.error('[signup-attribution] Failed to start the recovery:', error);
       }
 
+      // HubSpot activity sync (hubspotActivitySync.ts): events not processed when they were queued, retries, and anything an instance left when it stopped.
+      // Every minute; nothing happens for an account that has not been switched on, or while the operator kill switch is on.
+      try {
+        const { runHubSpotActivitySweep } = await import('./services/hubspotActivitySync');
+        setTimeout(() => {
+          const pass = () => {
+            if (!isCronEnabled()) return;
+            cronJobRegistry.track('HubSpotActivitySweep', runHubSpotActivitySweep()).catch(e => console.error('[hubspotActivity] sweep error:', e?.name));
+          };
+          pass();
+          setInterval(pass, 60 * 1000).unref();
+        }, 120 * 1000).unref();
+      } catch (error) {
+        console.error('[hubspotActivity] Failed to start the sweep:', (error as Error)?.name);
+      }
+
       // Zoma daily key usage: the preceding UTC day is reported once, from 00:05 UTC. A check every 15 minutes (not a timer for exactly 00:05) so that a deploy, a restart or a failed read
       // around 00:05 is retried for up to six hours; it does something only for the one instance that wins the day's conditional claim.
       try {

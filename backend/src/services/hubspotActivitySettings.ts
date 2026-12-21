@@ -1,0 +1,231 @@
+/**
+ * HubSpot activity sync: per-account settings, the operator kill switch and the per-account status (design: hubspotActivitySync.ts).
+ *
+ * Storage: AW-Settings rows, no new table.
+ *   hubspot_activity_sync:<scope>        the account's config (scope = org:<orgId> or user:<userId>, as outreachStopStore.scopeOf). Absent = OFF.
+ *   hubspot_activity_status:<scope>      what happened last (times, outcome codes). Informational, last writer wins, never PII.
+ *   hubspot_activity_sync_kill_switch    "on" stops every write to HubSpot by this feature, for every account. Unreadable = on (fail closed).
+ *
+ * Everything an admin sends is untrusted: property names, templates and the time zone are checked here, before they are stored.
+ */
+import { settingsService } from './settingsService';
+
+export const CONFIG_PREFIX = 'hubspot_activity_sync:';
+export const STATUS_PREFIX = 'hubspot_activity_status:';
+export const KILL_SWITCH_SETTING = 'hubspot_activity_sync_kill_switch';
+
+export type MappingMode = 'always' | 'if_empty';
+export interface PropertyMapping { property: string; valueTemplate: string; mode: MappingMode }
+
+export interface ActivitySyncConfig {
+  v: 1;
+  enabled: boolean;
+  /** HubSpot portal (hub) id to use; absent = the user's only connection (HubSpotService.create's own/org-shared rule). */
+  hubspotAccountId?: string;
+  /** IANA zone the month in a template is read in. */
+  timeZone: string;
+  /** Log the email and the reply on the contact's timeline. */
+  logTimeline: boolean;
+  mapping: PropertyMapping[];
+  updatedAt?: string;
+  updatedBy?: string;
+  validatedAt?: string;
+}
+
+export interface ActivitySyncStatus {
+  lastEventAt?: string;
+  lastOutcome?: string;
+  lastSuccessAt?: string;
+  lastFailureAt?: string;
+  lastFailureCode?: string;
+  /** How the timeline was last written: an email engagement, a note (email scope refused), or not at all. */
+  timelineMode?: 'email' | 'note' | 'none';
+  /** Problems with the portal's properties on the last event that had any (e.g. invalid_option:outreach_campaign). */
+  lastWarningAt?: string;
+  lastWarnings?: string[];
+  counts?: Record<string, number>;
+}
+
+/** Keensight's portal (244540068), from a read-only audit 2026-12-21. Offered when an admin enables without a mapping; validated against the portal like any mapping. */
+export const DEFAULT_MAPPING: PropertyMapping[] = [
+  { property: 'lead_source___campaign', valueTemplate: 'AgentWeb', mode: 'always' },
+  { property: 'outreach_campaign', valueTemplate: 'AgentWeb Email {Month} {YYYY}', mode: 'always' },
+];
+
+export const MAX_MAPPINGS = 5;
+export const MAX_TEMPLATE_CHARS = 200;
+const PROPERTY_NAME = /^[a-z][a-z0-9_]{0,99}$/;
+/** Ours (hs_lead_status), identity (email, additional emails, id) or lifecycle: never writable through a mapping. */
+export const PROTECTED_PROPERTIES = new Set(['hs_lead_status', 'email', 'hs_additional_emails', 'hs_object_id', 'lifecyclestage']);
+const TOKENS = new Set(['Month', 'MonthShort', 'YYYY', 'MM']);
+
+export const defaultConfig = (): ActivitySyncConfig => ({ v: 1, enabled: false, timeZone: 'UTC', logTimeline: true, mapping: [] });
+
+export function isValidTimeZone(tz: unknown): tz is string {
+  if (typeof tz !== 'string' || !tz || tz.length > 64) return false;
+  try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return true; } catch { return false; }
+}
+
+/** Problems with a template: tokens outside the closed set, unbalanced braces, length, control characters. */
+export function templateProblems(t: unknown): string[] {
+  if (typeof t !== 'string') return ['valueTemplate must be a string'];
+  const out: string[] = [];
+  if (!t.trim()) out.push('valueTemplate is empty');
+  if (t.length > MAX_TEMPLATE_CHARS) out.push(`valueTemplate is longer than ${MAX_TEMPLATE_CHARS} characters`);
+  if (/[\u0000-\u001f\u007f]/.test(t)) out.push('valueTemplate contains control characters');
+  const stripped = t.replace(/\{([A-Za-z]+)\}/g, (_m, name: string) => { if (!TOKENS.has(name)) out.push(`unknown token {${name}} (allowed: {Month} {MonthShort} {YYYY} {MM})`); return ''; });
+  if (/[{}]/.test(stripped)) out.push('valueTemplate has an unmatched { or }');
+  return out;
+}
+
+/** The template's value for an instant, in a zone: {Month} "January", {MonthShort} "Jan", {YYYY} "2027", {MM} "01". */
+export function renderTemplate(template: string, at: Date, timeZone: string): string {
+  const zone = isValidTimeZone(timeZone) ? timeZone : 'UTC';
+  const part = (opts: Intl.DateTimeFormatOptions, type: string) => new Intl.DateTimeFormat('en-US', { timeZone: zone, ...opts }).formatToParts(at).find((p) => p.type === type)?.value ?? '';
+  const values: Record<string, string> = {
+    Month: part({ month: 'long' }, 'month'),
+    MonthShort: part({ month: 'short' }, 'month'),
+    YYYY: part({ year: 'numeric' }, 'year'),
+    MM: part({ month: '2-digit' }, 'month'),
+  };
+  return template.replace(/\{([A-Za-z]+)\}/g, (m, name: string) => values[name] ?? m);
+}
+
+/** Parses an admin's mapping. Throws an Error listing every problem; returns the normalised mapping. */
+export function parseMapping(input: unknown): PropertyMapping[] {
+  if (!Array.isArray(input)) throw new Error('mapping must be an array');
+  if (input.length > MAX_MAPPINGS) throw new Error(`mapping has more than ${MAX_MAPPINGS} entries`);
+  const problems: string[] = [];
+  const seen = new Set<string>();
+  const out: PropertyMapping[] = [];
+  input.forEach((raw, i) => {
+    const property = typeof raw?.property === 'string' ? raw.property.trim() : '';
+    if (!PROPERTY_NAME.test(property)) { problems.push(`mapping[${i}].property must be a HubSpot internal name (lowercase letters, digits, underscores)`); return; }
+    if (PROTECTED_PROPERTIES.has(property)) { problems.push(`mapping[${i}].property ${property} cannot be mapped`); return; }
+    if (seen.has(property)) { problems.push(`mapping[${i}].property ${property} is listed twice`); return; }
+    seen.add(property);
+    const tp = templateProblems(raw?.valueTemplate);
+    if (tp.length) { problems.push(...tp.map((p) => `mapping[${i}]: ${p}`)); return; }
+    const mode = raw?.mode === undefined ? 'always' : raw.mode;
+    if (mode !== 'always' && mode !== 'if_empty') { problems.push(`mapping[${i}].mode must be "always" or "if_empty"`); return; }
+    out.push({ property, valueTemplate: String(raw.valueTemplate), mode });
+  });
+  if (problems.length) throw new Error(problems.join('; '));
+  return out;
+}
+
+/** A stored config as read: anything malformed reads as OFF (a broken row must never start writing to a customer's CRM). */
+export function parseStoredConfig(raw: string | undefined | null): ActivitySyncConfig {
+  if (!raw) return defaultConfig();
+  try {
+    const v = JSON.parse(raw);
+    if (!v || typeof v !== 'object' || v.v !== 1) return defaultConfig();
+    let mapping: PropertyMapping[] = [];
+    try { mapping = parseMapping(v.mapping ?? []); } catch { return defaultConfig(); }
+    return {
+      v: 1,
+      enabled: v.enabled === true,
+      ...(typeof v.hubspotAccountId === 'string' && /^\d{1,20}$/.test(v.hubspotAccountId) ? { hubspotAccountId: v.hubspotAccountId } : {}),
+      timeZone: isValidTimeZone(v.timeZone) ? v.timeZone : 'UTC',
+      logTimeline: v.logTimeline !== false,
+      mapping,
+      ...(typeof v.updatedAt === 'string' ? { updatedAt: v.updatedAt } : {}),
+      ...(typeof v.updatedBy === 'string' ? { updatedBy: v.updatedBy } : {}),
+      ...(typeof v.validatedAt === 'string' ? { validatedAt: v.validatedAt } : {}),
+    };
+  } catch {
+    return defaultConfig();
+  }
+}
+
+// ─── Reads (cached) ─────────────────────────────────────────────────────
+
+const CONFIG_TTL_MS = 60_000;
+const KILL_TTL_MS = 30_000;
+const configCache = new Map<string, { config: ActivitySyncConfig; until: number }>();
+let killCache: { on: boolean; until: number } | null = null;
+
+/** Tests and the admin route (after a write on this instance). */
+export function clearActivitySettingsCache(): void { configCache.clear(); killCache = null; }
+
+/** The account's config, cached a minute. Throws when the row cannot be read (the caller decides: the hook skips, the worker retries). */
+export async function getActivitySyncConfig(scope: string, opts: { fresh?: boolean } = {}): Promise<ActivitySyncConfig> {
+  const hit = configCache.get(scope);
+  if (!opts.fresh && hit && hit.until > Date.now()) return hit.config;
+  const row = await settingsService.getSettingConsistent(CONFIG_PREFIX + scope);
+  const config = parseStoredConfig(row?.settingValue);
+  if (configCache.size > 5000) configCache.clear();
+  configCache.set(scope, { config, until: Date.now() + CONFIG_TTL_MS });
+  return config;
+}
+
+export async function saveActivitySyncConfig(scope: string, config: ActivitySyncConfig, updatedBy: string): Promise<ActivitySyncConfig> {
+  const stored: ActivitySyncConfig = { ...config, v: 1, updatedAt: new Date().toISOString(), updatedBy };
+  await settingsService.setSetting(CONFIG_PREFIX + scope, JSON.stringify(stored), 'HubSpot activity sync config (hubspotActivitySettings.ts)', updatedBy);
+  configCache.set(scope, { config: stored, until: Date.now() + CONFIG_TTL_MS });
+  return stored;
+}
+
+/** True when the operator stopped the feature, or when that cannot be read (fail closed). Cached 30 s. */
+export async function isKillSwitchOn(opts: { fresh?: boolean } = {}): Promise<boolean> {
+  if (!opts.fresh && killCache && killCache.until > Date.now()) return killCache.on;
+  let on: boolean;
+  try {
+    const row = await settingsService.getSettingConsistent(KILL_SWITCH_SETTING);
+    on = String(row?.settingValue ?? '').trim().toLowerCase() === 'on';
+  } catch {
+    on = true;
+    console.warn('[hubspotActivity] the kill switch could not be read; treated as on (nothing is written to HubSpot until it can be read)');
+  }
+  killCache = { on, until: Date.now() + KILL_TTL_MS };
+  return on;
+}
+
+export async function setKillSwitch(on: boolean, updatedBy: string): Promise<void> {
+  await settingsService.setSetting(KILL_SWITCH_SETTING, on ? 'on' : 'off', 'HubSpot activity sync operator kill switch', updatedBy);
+  killCache = { on, until: Date.now() + KILL_TTL_MS };
+}
+
+// ─── Status ─────────────────────────────────────────────────────────────
+
+export function parseStatus(raw: string | undefined | null): ActivitySyncStatus {
+  if (!raw) return {};
+  try { const v = JSON.parse(raw); return v && typeof v === 'object' && !Array.isArray(v) ? v as ActivitySyncStatus : {}; } catch { return {}; }
+}
+
+export async function getActivitySyncStatus(scope: string): Promise<ActivitySyncStatus> {
+  const row = await settingsService.getSettingConsistent(STATUS_PREFIX + scope);
+  return parseStatus(row?.settingValue);
+}
+
+/** Outcomes that count as a success for the status line (the event was handled as designed, even when nothing needed writing). */
+export const SUCCESS_OUTCOMES = new Set(['done', 'unchanged']);
+/** Expected, neither success nor failure: the lead is not in HubSpot (the customer keeps them out until they approve), or the feature was switched off meanwhile. */
+export const NEUTRAL_OUTCOMES = new Set(['contact_not_found', 'feature_off']);
+
+/**
+ * Records one finished event. Best effort, never throws. Read-modify-write without a condition: two finishing at once may lose a
+ * count, which is acceptable for an informational line.
+ */
+export async function recordActivityOutcome(scope: string, outcome: string, extra: { timelineMode?: ActivitySyncStatus['timelineMode']; warnings?: string[] } = {}): Promise<void> {
+  try {
+    const now = new Date().toISOString();
+    const prev = await getActivitySyncStatus(scope);
+    const counts = { ...(prev.counts ?? {}) };
+    counts[outcome] = (Number(counts[outcome]) || 0) + 1;
+    const ok = SUCCESS_OUTCOMES.has(outcome);
+    const neutral = NEUTRAL_OUTCOMES.has(outcome);
+    const next: ActivitySyncStatus = {
+      ...prev,
+      lastEventAt: now,
+      lastOutcome: outcome,
+      ...(ok ? { lastSuccessAt: now } : neutral ? {} : { lastFailureAt: now, lastFailureCode: outcome }),
+      ...(extra.timelineMode ? { timelineMode: extra.timelineMode } : {}),
+      ...(extra.warnings?.length ? { lastWarningAt: now, lastWarnings: extra.warnings.slice(0, 10).map((w) => w.slice(0, 120)) } : {}),
+      counts,
+    };
+    await settingsService.setSetting(STATUS_PREFIX + scope, JSON.stringify(next), 'HubSpot activity sync status (hubspotActivitySettings.ts)', 'system');
+  } catch (err) {
+    console.warn('[hubspotActivity] could not record the status:', (err as Error)?.name);
+  }
+}

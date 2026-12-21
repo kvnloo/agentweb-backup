@@ -1241,6 +1241,7 @@ async function sendEmailStep(
       html: bodyHtml,
       headers: unsubscribeHeaders,
       outreach: true,
+      activityKey: `drip:${enrollment.enrollmentId}:${step.stepNumber}`, // HubSpot activity sync: a step sent twice is logged once
       ...(correlationId ? { correlationId } : {}),
       // ENG-3401: after every check of this pass and of sendAsSender (pause, daily limit), right before Gmail is called: a proven reply of the lead that Gmail
       // filed in Spam stops this send. Fail-open: an error or timeout of that check sends exactly as without it. Gmail only; Outlook and Resend are untouched.
