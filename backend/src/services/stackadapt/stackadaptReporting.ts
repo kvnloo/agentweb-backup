@@ -163,7 +163,8 @@ function dateRange(args: StackAdaptToolArgs): { from: string; to: string } {
 const nodesOf = (conn: any, strict = false, preserveMalformed = false): any[] => {
   if (strict && (typeof conn?.pageInfo?.hasNextPage !== 'boolean')) throw new StackAdaptError('Missing pagination evidence.', 'api_error');
   if (!Array.isArray(conn?.nodes)) throw new StackAdaptError('StackAdapt answered without a list of results.', 'api_error');
-  if (conn.nodes.length > 100 || (!preserveMalformed && conn.nodes.some((node: any) => !node || typeof node !== 'object' || Array.isArray(node)))) throw new StackAdaptError('Invalid result row.', 'api_error');
+  // Row-shape and page-size checks are dashboard-only (strict): Emma's own StackAdapt tool keeps its earlier tolerance.
+  if (strict && (conn.nodes.length > 100 || (!preserveMalformed && conn.nodes.some((node: any) => !node || typeof node !== 'object' || Array.isArray(node))))) throw new StackAdaptError('Invalid result row.', 'api_error');
   return conn.nodes;
 };
 const nextCursor = (conn: any): string | null =>

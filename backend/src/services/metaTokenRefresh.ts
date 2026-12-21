@@ -131,7 +131,10 @@ export async function ensureFreshMetaAdAccountToken(
     refreshPromise.finally(() => inFlightRefreshes.delete(key));
   }
 
-  const result = await refreshPromise;
+  const rawResult = await refreshPromise;
+  // The shared refresh always carries the real Meta error (a normal caller, e.g. the cron, needs code 190 to decide the
+  // reconnect handoff). Only a strict (dashboard) caller gets the masked form.
+  const result = safeErrors && rawResult.error ? { ...rawResult, error: 'reauthorization_required' } : rawResult;
 
   // The singleflight promise mutates the FIRST caller's account object. Any
   // other caller racing in with its own separate account object (e.g. a
@@ -214,9 +217,9 @@ async function performRefresh(
     );
     return { attempted: true, refreshed: true, newExpiresAt, newAccessToken: access_token };
   } catch (error: any) {
-    const message = safeErrors ? 'reauthorization_required' : describeMetaRefreshError(error);
+    const message = describeMetaRefreshError(error);
     console.warn(
-      `[MetaTokenRefresh] Failed to refresh token for user ${userId} account ${account.account_id}: refresh_failed`
+      `[MetaTokenRefresh] Failed to refresh token for user ${userId} account ${account.account_id}: ${safeErrors ? 'refresh_failed' : message}`
     );
     return { attempted: true, refreshed: false, error: message };
   }

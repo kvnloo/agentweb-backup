@@ -12,6 +12,8 @@ const platforms: Record<Channel, string> = { google: 'google_ads', meta: 'meta',
 const TTL = 15 * 60 * 1000;
 const MAX_CACHE = 200;
 const MAX_ACCOUNTS = 20;
+// One request-wide budget for provider reads: accounts that cannot start inside it come back as 'timeout' (status partial), never as zeros.
+const REQUEST_MS = 45_000;
 const cache = new Map<string, { viewer: string; channel: Channel; expires: number; result: any }>();
 const invalidate = (viewer: string) => { for (const [key, entry] of cache) if (entry.viewer === viewer) cache.delete(key); };
 const connectionRevision = (account: ConnectedAccountWithUser) => createHash('sha256').update(JSON.stringify(account)).digest('hex');
@@ -60,6 +62,7 @@ export async function dashboardAccess(req: AuthenticatedRequest) {
 export async function dashboardReport(req: AuthenticatedRequest, query: Record<string, unknown>) {
   if (Object.keys(query).some(k => k !== 'range' && k !== 'channel') || !['7','14','30'].includes(query.range as string) ||
     typeof query.channel !== 'string' || !Object.prototype.hasOwnProperty.call(platforms, query.channel)) throw new DashboardError('invalid_query');
+  const deadline = Date.now() + REQUEST_MS;
   const gate = await access(req);
   if (!gate.allowed || !gate.user || !gate.org) throw new DashboardError('forbidden');
   const viewer = gate.user.userId, orgId = gate.org.orgId, channel = query.channel as Channel, range = Number(query.range);
@@ -76,6 +79,8 @@ export async function dashboardReport(req: AuthenticatedRequest, query: Record<s
     if (channel === 'linkedin' && current.config?.account_type !== 'ad_account') continue;
     const identity = `${current.userId}:${current.account_id}`;
     if (!seen.has(identity)) { valid.push(current); seen.add(identity); }
+    // One more than the cap is enough to know the list is truncated; do not pay consistent reads for the rest.
+    if (valid.length > MAX_ACCOUNTS) break;
   }
   if (channel === 'stackadapt' && valid.length > 1) {
     invalidate(viewer);
@@ -88,8 +93,6 @@ export async function dashboardReport(req: AuthenticatedRequest, query: Record<s
   const accounts: any[] = [];
   const delivered = new Map<any, { account: ConnectedAccountWithUser; revision: string }>();
   for (const candidate of valid.slice(0, MAX_ACCOUNTS)) {
-    const currentGate = await access(req);
-    if (!currentGate.allowed || currentGate.org?.orgId !== orgId) { invalidate(viewer); throw new DashboardError('forbidden'); }
     const account = await freshConnection(candidate, viewer, orgId);
     if (!account) { invalidate(viewer); continue; }
     // Hash connection revision/config so reconnects and sharing changes cannot reuse old data. Never store tokens in cache keys.
@@ -104,8 +107,14 @@ export async function dashboardReport(req: AuthenticatedRequest, query: Record<s
       if (entry.result.startDate === d.startDate && entry.result.endDate === d.endDate) { entryKey = key; break; }
     }
     if (entryKey) { keys.add(entryKey); const result = cache.get(entryKey)!.result; accounts.push(result); delivered.set(result, { account, revision }); continue; }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      const result = { accountId: account.account_id, status: 'error', error: 'timeout' };
+      accounts.push(result); delivered.set(result, { account, revision });
+      continue;
+    }
     try {
-      const result = await readAccount(channel, account, viewer, range, now);
+      const result = await readAccount(channel, account, viewer, range, now, remaining);
       const refreshed = await freshConnection(account, viewer, orgId);
       if (!refreshed) { invalidate(viewer); continue; }
       // A fresh read may save rotated credentials. Pin its post-read revision;

@@ -70,3 +70,35 @@ test('Meta strict dashboard and normal Emma callers share one refresh/save', asy
   expect(axios.get).toHaveBeenCalledTimes(1);
   expect(updateAccountTokens).toHaveBeenCalledTimes(1);
 });
+// ENG-3414 review fixes: the dashboard's strict mode must not change what existing callers see or log.
+describe('Meta refresh failure detail for existing callers', () => {
+  const failing = () => (axios.get as jest.Mock).mockRejectedValue(Object.assign(new Error('Request failed'), { response: { data: { error: { message: 'graph-detail-xyz', type: 'OAuthException', code: 190 } } } }));
+  test('a normal caller keeps the real Meta error in its result and in the log', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    failing();
+    const { ensureFreshMetaAdAccountToken } = await import('../services/metaTokenRefresh');
+    const result = await ensureFreshMetaAdAccountToken(row('meta'), 'owner');
+    expect(result.error).toContain('code 190');
+    expect(JSON.stringify(warn.mock.calls)).toContain('code 190');
+  });
+  test('a strict caller gets only the masked error and a masked log', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    failing();
+    const { ensureFreshMetaAdAccountToken } = await import('../services/metaTokenRefresh');
+    const result = await ensureFreshMetaAdAccountToken(row('meta'), 'owner', NOW, true);
+    expect(result.error).toBe('reauthorization_required');
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('graph-detail-xyz');
+    expect(JSON.stringify(warn.mock.calls)).toContain('refresh_failed');
+  });
+  test.each([['strict starts first', true], ['normal starts first', false]])('one shared refresh, each caller sees its own form of the error: %s', async (_name, strictFirst) => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    failing();
+    const { ensureFreshMetaAdAccountToken } = await import('../services/metaTokenRefresh');
+    const strict = () => ensureFreshMetaAdAccountToken(row('meta'), 'owner', NOW, true);
+    const normal = () => ensureFreshMetaAdAccountToken(row('meta'), 'owner');
+    const [a, b] = strictFirst ? await Promise.all([strict(), normal()]) : (await Promise.all([normal(), strict()])).reverse();
+    expect(axios.get).toHaveBeenCalledTimes(1);
+    expect(a.error).toBe('reauthorization_required');
+    expect(b.error).toContain('code 190');
+  });
+});

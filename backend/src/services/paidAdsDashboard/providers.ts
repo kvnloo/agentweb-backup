@@ -68,7 +68,7 @@ function metadata(currency: unknown, timezone: unknown) {
   return { currency, timezone };
 }
 /** Only fixed report reads. Credentials may perform the existing provider refresh + exact connection token save. */
-export async function readAccount(channel: Channel, account: ConnectedAccountWithUser, viewer: string, range: number, now: Date) {
+export async function readAccount(channel: Channel, account: ConnectedAccountWithUser, viewer: string, range: number, now: Date, budgetMs: number = REPORT_MS) {  // budgetMs: what is left of the request-wide budget; never above REPORT_MS
   const cfg = account.config as any;
   let id = account.account_id, token: string, manager: string | undefined, developer: string | undefined;
   let stack: Awaited<ReturnType<typeof resolveStackAdapt>> | undefined;
@@ -105,7 +105,7 @@ export async function readAccount(channel: Channel, account: ConnectedAccountWit
   } catch (error) { throw error instanceof DashboardError ? error : new DashboardError('reauthorization_required'); }
 
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), REPORT_MS);
+  const timer = setTimeout(() => abort.abort(), Math.min(REPORT_MS, budgetMs));
   const request = async (url: string, method: 'GET' | 'POST', params?: object, data?: object): Promise<any> => {
     if (abort.signal.aborted) throw new DashboardError('timeout');
     try {

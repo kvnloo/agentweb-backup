@@ -252,3 +252,47 @@ test('process cache is bounded to 200 complete account reports', async () => {
   await dashboardReport({ user: { userId: user.userId } } as any, query);
   expect(readAccount).toHaveBeenCalledTimes(202);
 });
+// ENG-3414 review fixes: one request budget, access checked at start and end only, bounded discovery.
+const many = (n: number) => Array.from({ length: n }, (_, i) => ({ ...account, account_id: `${1000 + i}`, config: { ...account.config, customer_id: `${1000 + i}` } }));
+const wire = (list: any[]) => {
+  (connections.getAccountsWithOwnerIncludingOrgShared as jest.Mock).mockResolvedValue(list);
+  (connections.getAccountWithOwnerConsistent as jest.Mock).mockImplementation(async (id: string) => ({ account: list.find(a => a.account_id === id) ?? { ...account, account_id: id }, owner: source }));
+};
+test('request budget: accounts that cannot start in time come back as timeout and the report is partial', async () => {
+  wire(many(3));
+  (readAccount as jest.Mock).mockImplementationOnce(async () => {
+    jest.setSystemTime(Date.now() + 46_000);
+    return { status: 'complete', accountId: '1000', currency: 'USD', timezone: 'UTC', startDate: '2026-12-10', endDate: '2026-12-16' };
+  });
+  const result = await dashboardReport(request(), query);
+  expect(readAccount).toHaveBeenCalledTimes(1);
+  expect((readAccount as jest.Mock).mock.calls[0][5]).toBe(45_000);
+  expect(result.status).toBe('partial');
+  expect(result.accounts.map((a: any) => a.error ?? a.status)).toEqual(['complete', 'timeout', 'timeout']);
+});
+test('a later account gets only what is left of the budget', async () => {
+  wire(many(2));
+  (readAccount as jest.Mock).mockImplementation(async (_c: any, a: any) => {
+    jest.setSystemTime(Date.now() + 10_000);
+    return { status: 'complete', accountId: a.account_id, currency: 'USD', timezone: 'UTC', startDate: '2026-12-10', endDate: '2026-12-16' };
+  });
+  await dashboardReport(request(), query);
+  expect((readAccount as jest.Mock).mock.calls.map(c => c[5])).toEqual([45_000, 35_000]);
+});
+test('access is re-read at the start and end of a report, not once per account', async () => {
+  wire(many(3));
+  await dashboardReport(request(), query);
+  expect(orgDb.getOrgById).toHaveBeenCalledTimes(2);
+});
+test('removal during reporting is still caught by the final access check', async () => {
+  wire(many(2));
+  (readAccount as jest.Mock).mockImplementationOnce(async () => { org.paidAdsDashboardEnabled = false; return { status: 'complete', accountId: '1000', currency: 'USD', timezone: 'UTC', startDate: '2026-12-10', endDate: '2026-12-16' }; });
+  await expect(dashboardReport(request(), query)).rejects.toMatchObject({ code: 'forbidden' });
+});
+test('discovery stops after one connection past the cap and the report says truncated', async () => {
+  wire(many(200));
+  const result = await dashboardReport(request(), query);
+  expect(result.truncated).toBe(true);
+  expect(result.accounts).toHaveLength(20);
+  expect((connections.getAccountWithOwnerConsistent as jest.Mock).mock.calls.length).toBeLessThan(100);
+});
