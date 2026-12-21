@@ -8,6 +8,9 @@ import { getAccountsByUserId, getAccountById, getAccountsWithOwnerIncludingOrgSh
 const _created = axios.create?.({ timeout: 15000 });
 const axiosInstance: typeof axios = (_created ?? axios) as typeof axios;
 
+/** Request config for the activity-sync calls: no sleep-and-retry on 429 (the interceptor below skips a request already marked retried). */
+const ACTIVITY_CALL = { __hubspotRetried: true } as const;
+
 // Retry once on 429 — respect Retry-After header, default 10s.
 if (_created) {
   _created.interceptors.response.use(
@@ -2561,30 +2564,46 @@ export class HubSpotService {
 
   // ─── Activity sync (hubspotActivitySync) ──────────────────────────────────────
   // Small, single-purpose calls. Errors are thrown as axios errors (callers classify by status); nothing here logs.
+  // They skip the module's 429 sleep-and-retry (ACTIVITY_CALL): the worker handles 429 itself (portal pause), and a call must end within the
+  // 15 s timeout so that the worker's lock and lease outlast every write it starts.
 
   /**
    * Candidate contacts for one address: a contacts search on `email EQ address` and a free-text search (`query`), which HubSpot
    * documents as covering hs_additional_emails. Results are merged by id. The CALLER must still compare addresses exactly: the
-   * free-text search is fuzzy. At most 20 candidates per search.
+   * free-text search is fuzzy. `truncated` is set when the free-text search had more than 100 results (an exact match may then be
+   * missing: the caller treats it as ambiguous). Search results can lag recent writes: decide nothing from their property values
+   * (read the matched contact with getContactForActivity).
    */
-  async searchContactsForAddress(address: string, properties: string[]): Promise<Array<{ id: string; properties: Record<string, any> }>> {
+  async searchContactsForAddress(address: string, properties: string[]): Promise<Array<{ id: string; properties: Record<string, any> }> & { truncated?: boolean }> {
     const props = [...new Set(['email', 'hs_additional_emails', ...properties])];
-    const headers = await this.authHeaders();
     const byEmail = await axiosInstance.post(
       `${HUBSPOT_API_BASE}/crm/v3/objects/contacts/search`,
       { filterGroups: [{ filters: [{ propertyName: 'email', operator: 'EQ', value: address }] }], properties: props, limit: 20 },
-      { headers },
+      { headers: await this.authHeaders(), ...ACTIVITY_CALL } as any,
     );
     const byText = await axiosInstance.post(
       `${HUBSPOT_API_BASE}/crm/v3/objects/contacts/search`,
-      { query: address, properties: props, limit: 20 },
-      { headers: await this.authHeaders() },
+      { query: address, properties: props, limit: 100 },
+      { headers: await this.authHeaders(), ...ACTIVITY_CALL } as any,
     );
     const out = new Map<string, { id: string; properties: Record<string, any> }>();
     for (const r of [...((byEmail.data as any)?.results ?? []), ...((byText.data as any)?.results ?? [])]) {
       if (r && r.id !== undefined && r.id !== null) out.set(String(r.id), { id: String(r.id), properties: r.properties ?? {} });
     }
-    return [...out.values()];
+    const list = [...out.values()] as Array<{ id: string; properties: Record<string, any> }> & { truncated?: boolean };
+    if ((byText.data as any)?.paging?.next?.after || (byEmail.data as any)?.paging?.next?.after) list.truncated = true;
+    return list;
+  }
+
+  /** One contact read directly by id (consistent, unlike search): the given properties plus email and hs_additional_emails. 404 is thrown. */
+  async getContactForActivity(contactId: string, properties: string[]): Promise<{ id: string; properties: Record<string, any> }> {
+    const props = [...new Set(['email', 'hs_additional_emails', ...properties])];
+    const res = await axiosInstance.get(
+      `${HUBSPOT_API_BASE}/crm/v3/objects/contacts/${encodeURIComponent(contactId)}`,
+      { headers: await this.authHeaders(), params: { properties: props.join(','), archived: false }, ...ACTIVITY_CALL } as any,
+    );
+    const d = res.data as any;
+    return { id: String(d?.id ?? contactId), properties: d?.properties ?? {} };
   }
 
   /**
@@ -2620,7 +2639,7 @@ export class HubSpotService {
     try {
       const res = await axiosInstance.get(
         `${HUBSPOT_API_BASE}/crm/v3/properties/contacts/${encodeURIComponent(name)}`,
-        { headers: await this.authHeaders() },
+        { headers: await this.authHeaders(), ...ACTIVITY_CALL } as any,
       );
       const d = res.data as any;
       return {
@@ -2643,7 +2662,7 @@ export class HubSpotService {
     await axiosInstance.patch(
       `${HUBSPOT_API_BASE}/crm/v3/objects/contacts/${encodeURIComponent(contactId)}`,
       { properties },
-      { headers: await this.authHeaders() },
+      { headers: await this.authHeaders(), ...ACTIVITY_CALL } as any,
     );
   }
 
@@ -2652,7 +2671,7 @@ export class HubSpotService {
     const res = await axiosInstance.post(
       `${HUBSPOT_API_BASE}/crm/v3/objects/emails`,
       { properties, associations: [{ to: { id: contactId }, types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 198 }] }] },
-      { headers: await this.authHeaders() },
+      { headers: await this.authHeaders(), ...ACTIVITY_CALL } as any,
     );
     return String((res.data as any)?.id ?? '');
   }
@@ -2662,7 +2681,7 @@ export class HubSpotService {
     const res = await axiosInstance.post(
       `${HUBSPOT_API_BASE}/crm/v3/objects/notes`,
       { properties, associations: [{ to: { id: contactId }, types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 202 }] }] },
-      { headers: await this.authHeaders() },
+      { headers: await this.authHeaders(), ...ACTIVITY_CALL } as any,
     );
     return String((res.data as any)?.id ?? '');
   }
@@ -2682,7 +2701,7 @@ export class HubSpotService {
         properties: ['hs_timestamp'],
         limit: 1,
       },
-      { headers: await this.authHeaders() },
+      { headers: await this.authHeaders(), ...ACTIVITY_CALL } as any,
     );
     const first = ((res.data as any)?.results ?? [])[0];
     return first?.id !== undefined && first?.id !== null ? String(first.id) : null;

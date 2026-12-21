@@ -396,15 +396,21 @@ function reportRepliesToHubSpot(enrollment: SequenceEnrollment, send: SequenceEm
   try {
     const lead = plainMailbox(send.to);
     if (!lead || replyIds.length === 0) return;
-    const ids = new Set(replyIds);
-    const replies = messages.filter((m) => ids.has(m.id)).sort((a, b) => (Date.parse(b.receivedAt ?? '') || 0) - (Date.parse(a.receivedAt ?? '') || 0)).slice(0, 3);
+    // Only a proven reply is reported, with the proofs the stop logic needs (searchedReplies): written by the lead's own address and verified by the
+    // provider (isSenderAuthenticated), personal mail (no bulk, bounce, auto-reply or receipt), after the enrollment began, not an absence notice.
+    // A forged From, a colleague's answer citing our email, or Outlook mail (which carries no such proof) is not reported.
+    const replies = searchedReplies(messages, lead, Date.parse(enrollment.enrolledAt), replyIds)
+      .sort((a, b) => (Date.parse(b.receivedAt ?? '') || 0) - (Date.parse(a.receivedAt ?? '') || 0)).slice(0, 3);
+    if (!replies.length) return;
     const mailbox = send.accountId && send.accountId.includes('@') ? send.accountId : undefined;
     // Loaded lazily: keeps the HubSpot client out of this module's import graph.
     void import('./hubspotActivitySync').then(({ notifyHubSpotActivity }) => {
       for (const m of replies) {
+        const askedToStop = readOptOut(m.bodyText, m.from) === 'opt_out' || readOutreachReply(m.bodyText, m.from) === 'stop';
         notifyHubSpotActivity({
           kind: 'replied', userId: enrollment.userId, addresses: [lead], dedupeKey: `reply:${send.provider}:${m.id}`,
           ...(m.receivedAt ? { at: m.receivedAt } : {}), subject: m.subject, text: m.bodyText, ...(mailbox ? { mailbox } : {}),
+          ...(askedToStop ? { askedToStop: true } : {}),
         });
       }
     }).catch(() => undefined);

@@ -13,13 +13,19 @@
  * latest record for the person, in the account's time zone:
  *   enrollments      AW-SequenceEnrollments of the user's sequences with lastEmailSentAt (addresses in emailSends[].to, else leadEmail)
  *   sentMessages     AW-SentMessages rows of the user (orgId = "USER#<userId>", and the user's org when there is one, filtered to the user),
- *                    sk begins_with "SENT#", channel email, written by sendAsSender: every address in `recipients` (To, Cc and Bcc), at `sentAt`
+ *                    sk begins_with "SENT#", channel email, written by sendAsSender, at `sentAt`. A row stores To, Cc and Bcc in one `recipients`
+ *                    list and does not say whether the send was outreach, so this source is narrowed instead: an address counts only when
+ *                    it is a lead in one of the user's own lists (a Cc'd colleague, a test send to staff or a Bcc copy is not)
  *   leadEngagements  AW-Leads rows in the user's own lists: each `custom.email_sent` engagement (its createdAt) on the lead's email
  *   emailsFile       --emails-file lines; a line without a month takes the latest month from the other sources, or is skipped (noMonth)
  * Reported, never written: contacts AgentWeb's HubSpot app CREATED (HubSpot search hs_object_source_id = app id), split into also-emailed and
  * never-emailed, because "AgentWeb Email <Month>" on a contact that was never emailed would be false.
- * Every address is matched against existing HubSpot contacts only: nothing is created. A Cc'd or Bcc'd address in sentMessages counts as
- * emailed; it is written only if it is an existing HubSpot contact with an empty mapped value.
+ * Excluded from every source: the account's own sender mailboxes and the user's own address, and any address at their company domains
+ * (free-mail domains such as gmail.com are not treated as company domains). Excluded counts are reported by reason.
+ * Every address is matched against existing HubSpot contacts only: nothing is created. The matched contact is read directly (not from search,
+ * which lags), and with --apply it is written under the same per-contact lock the live sync takes, so the two never interleave.
+ * With --apply the run refuses to start while the kill switch is on (a dry run still reports). Opening the HubSpot connection may refresh
+ * its token, which writes the new token to the database: that is the only write a dry run can cause.
  * Writes follow each mapping's mode, like the live sync: if_empty (default) fills only an empty value and never replaces another value
  * (counted skipped_existing); overwrite replaces it. Never changes hs_lead_status, never logs on a timeline, never creates a contact.
  * Matching is the live sync's (primary or additional email, exact; two matches = ambiguous, skipped). Idempotent. Prints counts only.
@@ -30,7 +36,10 @@ import AWS from 'aws-sdk';
 import { HubSpotService } from '../services/hubspotService';
 import { dripSequenceDb, type SequenceEnrollment } from '../services/dripSequenceDb';
 import { scopeOf, stopAddress } from '../services/outreachStopStore';
-import { getActivitySyncConfig } from '../services/hubspotActivitySettings';
+import { getActivitySyncConfig, isKillSwitchOn } from '../services/hubspotActivitySettings';
+import { LOCK_MS } from '../services/hubspotActivitySync';
+import { lockContact } from '../services/hubspotActivityStore';
+import { isCompanyEmail } from '../utils/validation';
 import { exactMatches, planMappingWrite, splitAddresses, type PropertyDef } from '../services/hubspotActivitySync';
 import { crmDb, userDb } from '../services/db';
 import { readFileSync } from 'fs';
@@ -45,9 +54,13 @@ export const AGENTWEB_HUBSPOT_APP_ID = '42952843';
 
 export interface BackfillCounts {
   /** Distinct addresses per source, the union, and how many came from one source only. */
-  inputs: { perSource: Record<SourceName, number>; onlyIn: Record<SourceName, number>; union: number; inSeveralSources: number; file?: EmailsFileReport };
+  inputs: {
+    perSource: Record<SourceName, number>; onlyIn: Record<SourceName, number>; union: number; inSeveralSources: number; file?: EmailsFileReport;
+    /** Left out before matching, by reason. */
+    excluded?: Exclusions;
+  };
   /** Emailed people, by what happened to their contact (each person counted once). */
-  wouldSet: number; skippedExisting: number; alreadySet: number; notFound: number; ambiguous: number; failed: number;
+  wouldSet: number; skippedExisting: number; alreadySet: number; notFound: number; ambiguous: number; failed: number; lockBusy: number;
   written: number;
   perProperty: Record<string, { wouldSet: number; skippedExisting: number; alreadySet: number }>;
   warnings: Record<string, number>;
@@ -90,7 +103,9 @@ export async function enrollmentPeople(userId: string, db: AWS.DynamoDB.Document
 }
 
 /** AW-SentMessages: every successful send through sendAsSender (Emma's direct sends included), recorded since the sent-message ledger existed. */
-export async function sentMessagePeople(userId: string, db: AWS.DynamoDB.DocumentClient = defaultDb(), orgId?: string | null): Promise<People> {
+export interface Exclusions { sentMessagesOtherRows: number; sentMessagesNotALead: number; ownMailboxOrDomain: number }
+
+export async function sentMessagePeople(userId: string, db: AWS.DynamoDB.DocumentClient = defaultDb(), orgId?: string | null, skipped = { rows: 0 }): Promise<People> {
   const people: People = new Map();
   const org = orgId === undefined ? ((await userDb.getUserById(userId)) as any)?.orgId : orgId;
   for (const partition of [...new Set([`USER#${userId}`, ...(org ? [String(org)] : [])])]) {
@@ -102,7 +117,7 @@ export async function sentMessagePeople(userId: string, db: AWS.DynamoDB.Documen
       }).promise();
       for (const row of page.Items ?? []) {
         // An org partition holds every member's sends: only this user's, only email, only sendAsSender's.
-        if (row.userId !== userId || row.channel !== 'email' || !String(row.adapter ?? '').startsWith('sendAsSender')) continue;
+        if (row.userId !== userId || row.channel !== 'email' || !String(row.adapter ?? '').startsWith('sendAsSender')) { skipped.rows++; continue; }
         const at = Date.parse(row.sentAt ?? '');
         for (const a of splitAddresses(row.recipients)) note(people, a, at);
       }
@@ -116,11 +131,14 @@ export async function sentMessagePeople(userId: string, db: AWS.DynamoDB.Documen
 export async function leadEngagementPeople(
   userId: string,
   crm: { getLeadListsByUserId(u: string): Promise<any[]>; getAllLeadsByListId(l: string): Promise<any[]> } = crmDb as any,
+  leadAddresses: Set<string> = new Set(),
 ): Promise<People> {
   const people: People = new Map();
   for (const list of (await crm.getLeadListsByUserId(userId)) ?? []) {
     if (!list?.listId) continue;
     for (const lead of (await crm.getAllLeadsByListId(String(list.listId))) ?? []) {
+      const own = stopAddress(lead?.email);
+      if (own) leadAddresses.add(own);
       for (const e of Array.isArray(lead?.engagements) ? lead.engagements : []) {
         if (e?.eventType !== 'custom.email_sent') continue;
         note(people, lead.email, Date.parse(e.createdAt ?? e.eventData?.timestamp ?? e.eventData?.sentAt ?? ''));
@@ -182,18 +200,55 @@ export function unionPeople(
   return { people, inputs: { perSource, onlyIn, union: people.size, inSeveralSources: several }, noMonth };
 }
 
-/** Every source, read live. */
-export async function readSources(userId: string, emailsFile?: string): Promise<{ sources: Partial<Record<SourceName, People>>; undated: Set<string>; file?: EmailsFileReport }> {
+/** The account's own mailboxes (CRM senders, the user's own address) and their company domains: never written as "emailed by AgentWeb". */
+export async function ownAddresses(userId: string): Promise<{ mailboxes: Set<string>; domains: Set<string> }> {
+  const mailboxes = new Set<string>();
+  const user = (await userDb.getUserById(userId)) as any;
+  for (const a of [user?.email]) { const x = stopAddress(a); if (x) mailboxes.add(x); }
+  try {
+    const { loadSenderConfig } = await import('../services/crmSenderService');
+    for (const s of (await loadSenderConfig(userId)).senders ?? []) { const x = stopAddress((s as any)?.email); if (x) mailboxes.add(x); }
+  } catch { /* no sender config: the user's own address still counts */ }
+  return { mailboxes, domains: companyDomainsOf(mailboxes) };
+}
+export const companyDomainsOf = (mailboxes: Iterable<string>): Set<string> => new Set([...mailboxes].filter(isCompanyEmail).map((a) => a.slice(a.lastIndexOf('@') + 1)));
+
+/** sentMessages narrowed to leads of the user's own lists. Pure. */
+export function onlyLeads(people: People, leadAddresses: Set<string>): { kept: People; dropped: number } {
+  const kept: People = new Map();
+  let dropped = 0;
+  for (const [a, at] of people) { if (leadAddresses.has(a)) kept.set(a, at); else dropped++; }
+  return { kept, dropped };
+}
+
+/** The union without the account's own mailboxes and company domains. Pure. */
+export function withoutOwn(people: People, own: { mailboxes: Set<string>; domains: Set<string> }): { kept: People; dropped: number } {
+  const kept: People = new Map();
+  let dropped = 0;
+  for (const [a, at] of people) {
+    if (own.mailboxes.has(a) || own.domains.has(a.slice(a.lastIndexOf('@') + 1))) dropped++;
+    else kept.set(a, at);
+  }
+  return { kept, dropped };
+}
+
+/** Every source, read live (sentMessages already narrowed to leads). */
+export async function readSources(userId: string, emailsFile?: string): Promise<{
+  sources: Partial<Record<SourceName, People>>; undated: Set<string>; file?: EmailsFileReport; own: { mailboxes: Set<string>; domains: Set<string> };
+  excluded: Omit<Exclusions, 'ownMailboxOrDomain'>;
+}> {
   const db = defaultDb();
-  const sources: Partial<Record<SourceName, People>> = {
-    enrollments: await enrollmentPeople(userId, db),
-    sentMessages: await sentMessagePeople(userId, db),
-    leadEngagements: await leadEngagementPeople(userId),
-  };
-  if (!emailsFile) return { sources, undated: new Set() };
+  const leadAddresses = new Set<string>();
+  const leadEngagements = await leadEngagementPeople(userId, crmDb as any, leadAddresses);
+  const skipped = { rows: 0 };
+  const narrowed = onlyLeads(await sentMessagePeople(userId, db, undefined, skipped), leadAddresses);
+  const sources: Partial<Record<SourceName, People>> = { enrollments: await enrollmentPeople(userId, db), sentMessages: narrowed.kept, leadEngagements };
+  const excluded = { sentMessagesOtherRows: skipped.rows, sentMessagesNotALead: narrowed.dropped };
+  const own = await ownAddresses(userId);
+  if (!emailsFile) return { sources, undated: new Set(), own, excluded };
   const parsed = parseEmailsFile(readFileSync(emailsFile, 'utf8'));
   sources.emailsFile = parsed.dated;
-  return { sources, undated: parsed.undated, file: parsed.report };
+  return { sources, undated: parsed.undated, file: parsed.report, own, excluded };
 }
 
 export async function backfill(
@@ -203,30 +258,50 @@ export async function backfill(
     svc?: HubSpotService; pauseMs?: number; appSourceId?: string | null; emailsFile?: string;
     /** Injected instead of reading the live sources (tests). */
     sources?: Partial<Record<SourceName, People>>; undated?: Set<string>; file?: EmailsFileReport;
+    own?: { mailboxes: Set<string>; domains: Set<string> }; excluded?: Omit<Exclusions, 'ownMailboxOrDomain'>;
   } = {},
 ): Promise<BackfillCounts> {
   const scope = await scopeOf(userId);
   const config = await getActivitySyncConfig(scope, { fresh: true });
   if (!config.mapping.length) throw new Error('This account has no property mapping set (PUT /api/admin/hubspot-activity-sync/:userId).');
   if (!config.hubspotAccountId) throw new Error('This account has no HubSpot account chosen (hubspotAccountId); set it with the admin route first.');
+  const killSwitch = await isKillSwitchOn({ fresh: true });
+  if (apply && killSwitch) throw new Error('The HubSpot activity sync kill switch is on: --apply refused (a dry run still works).');
   const svc = deps.svc ?? (await HubSpotService.create(userId, config.hubspotAccountId));
+  const portal = svc.portalId ? `portal:${svc.portalId}` : `scope:${scope}`; // the live sync's contact-lock key
   const defs = new Map<string, PropertyDef | null>();
   for (const m of config.mapping) defs.set(m.property, await svc.getContactPropertyDefinition(m.property));
-  const read = deps.sources ? { sources: deps.sources, undated: deps.undated ?? new Set<string>(), file: deps.file } : await readSources(userId, deps.emailsFile);
-  const { people, inputs, noMonth } = unionPeople(read.sources, read.undated);
+  const read = deps.sources
+    ? { sources: deps.sources, undated: deps.undated ?? new Set<string>(), file: deps.file, own: deps.own ?? { mailboxes: new Set<string>(), domains: new Set<string>() }, excluded: deps.excluded ?? { sentMessagesOtherRows: 0, sentMessagesNotALead: 0 } }
+    : await readSources(userId, deps.emailsFile);
+  const union = unionPeople(read.sources, read.undated);
+  const { inputs, noMonth } = union;
+  const own = withoutOwn(union.people, read.own);
+  const people = own.kept;
+  inputs.excluded = { ...read.excluded, ownMailboxOrDomain: own.dropped };
   if (read.file) inputs.file = { ...read.file, noMonth };
   const perProperty: BackfillCounts['perProperty'] = Object.fromEntries(config.mapping.map((m) => [m.property, { wouldSet: 0, skippedExisting: 0, alreadySet: 0 }]));
   const counts: BackfillCounts = {
     inputs,
-    wouldSet: 0, skippedExisting: 0, alreadySet: 0, notFound: 0, ambiguous: 0, failed: 0, written: 0, perProperty, warnings: {}, createdByApp: null,
+    wouldSet: 0, skippedExisting: 0, alreadySet: 0, notFound: 0, ambiguous: 0, failed: 0, lockBusy: 0, written: 0, perProperty, warnings: {}, createdByApp: null,
   };
   const pause = deps.pauseMs ?? PAUSE_MS;
   for (const [address, sentAt] of people) {
+    let release: (() => Promise<void>) | undefined;
     try {
-      const matches = exactMatches(await svc.searchContactsForAddress(address, config.mapping.map((m) => m.property)), address);
+      const candidates = await svc.searchContactsForAddress(address, []);
+      const matches = exactMatches(candidates, address);
+      if (candidates.truncated || matches.length > 1) { counts.ambiguous++; continue; }
       if (matches.length === 0) { counts.notFound++; continue; }
-      if (matches.length > 1) { counts.ambiguous++; continue; }
-      const plan = planMappingWrite(matches[0].properties, defs, config, new Date(sentAt));
+      if (apply) {
+        const lock = await lockContact(portal, matches[0].id, LOCK_MS);
+        if (!lock) { counts.lockBusy++; continue; } // the live sync is writing this contact: a re-run picks it up
+        release = lock.release;
+      }
+      // Read directly: search values lag recent writes (a value the live sync or a person just set must not be missed).
+      const contact = await svc.getContactForActivity(matches[0].id, config.mapping.map((m) => m.property));
+      if (exactMatches([contact], address).length !== 1) { counts.notFound++; continue; }
+      const plan = planMappingWrite(contact.properties, defs, config, new Date(sentAt));
       for (const w of plan.warnings) counts.warnings[w] = (counts.warnings[w] ?? 0) + 1;
       const warned = new Set(plan.warnings.map((w) => w.slice(w.indexOf(':') + 1)));
       for (const m of config.mapping) {
@@ -237,13 +312,14 @@ export async function backfill(
       }
       if (Object.keys(plan.properties).length) {
         counts.wouldSet++;
-        if (apply) { await svc.patchContactProperties(matches[0].id, plan.properties); counts.written++; }
+        if (apply) { await svc.patchContactProperties(contact.id, plan.properties); counts.written++; }
       } else if (plan.skippedExisting.length) counts.skippedExisting++;
       else counts.alreadySet++;
     } catch (err: any) {
       counts.failed++;
       console.warn(`[backfill] one person failed: ${err?.response?.status ? `http ${err.response.status}` : err?.name ?? 'Error'}`);
     } finally {
+      if (release) await release();
       if (pause) await new Promise((r) => setTimeout(r, pause));
     }
   }

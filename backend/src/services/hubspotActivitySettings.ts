@@ -52,8 +52,11 @@ export interface ActivitySyncStatus {
   counts?: Record<string, number>;
 }
 
-/** Keensight's portal (244540068), from a read-only audit 2026-12-21. Offered when an admin enables without a mapping; validated against the portal like any mapping. */
-export const DEFAULT_MAPPING: PropertyMapping[] = [
+/**
+ * Keensight's mapping (portal 244540068, read-only audit 2026-12-21). NOT applied by default: an account switched on without a mapping writes the
+ * lead status only. An admin sets this one explicitly (PUT mapping); it is here for the backfill's tests and as the documented example.
+ */
+export const KEENSIGHT_MAPPING: PropertyMapping[] = [
   { property: 'lead_source___campaign', valueTemplate: 'AgentWeb', mode: 'if_empty' },
   { property: 'outreach_campaign', valueTemplate: 'AgentWeb Email {Month} {YYYY}', mode: 'if_empty' },
 ];
