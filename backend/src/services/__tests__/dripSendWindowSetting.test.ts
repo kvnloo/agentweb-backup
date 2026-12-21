@@ -79,7 +79,10 @@ describe('recipientTimezoneOf', () => {
   it('reads the lead field or a custom field, and ignores invalid zones', () => {
     expect(recipientTimezoneOf({ timezone: 'Europe/Paris' })).toBe('Europe/Paris');
     expect(recipientTimezoneOf({ customFields: { time_zone: 'europe/madrid' } })).toBe('Europe/Madrid');
-    expect(recipientTimezoneOf({ customFields: { timeZone: 'Asia/Kolkata' } })).toBe('Asia/Kolkata'); // an alias ICU does not list is kept, never renamed
+    const kolkata = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Kolkata' }).resolvedOptions().timeZone; // 'Asia/Calcutta' on Node 22's ICU
+    expect(recipientTimezoneOf({ customFields: { timeZone: 'Asia/Kolkata' } })).toBe(kolkata);
+    // Every spelling of an alias Intl does not list is one name (the formatter caches stay small whatever the lead fields hold).
+    expect(new Set(['us/eastern', 'US/EASTERN', 'Us/Eastern', 'US/Eastern'].map((z) => recipientTimezoneOf({ timezone: z }))).size).toBe(1);
     expect(recipientTimezoneOf({ timezone: 'Not/AZone', customFields: { timezone: 'Europe/Rome' } })).toBe('Europe/Rome');
     expect(recipientTimezoneOf({ timezone: 'EST5EDT; rm -rf' })).toBeNull();
     expect(recipientTimezoneOf(null)).toBeNull();

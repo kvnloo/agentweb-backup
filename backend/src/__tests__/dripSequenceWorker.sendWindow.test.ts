@@ -161,7 +161,7 @@ describe('outside the window', () => {
     expect(stats).toMatchObject({ sent: 0, errors: 0 });
     expect(pacing.rows.size).toBe(0);
     const [s] = snoozes();
-    expect(s.mode).toBe('keep_hold'); // a hold reason already shown stays: the checks that would end it did not run
+    expect(s.mode).toBe('next_only'); // only the next look moves: holds and streaks stay, as the checks that would change them did not run
     expect(s.at).toBeGreaterThanOrEqual(Date.parse('2026-12-21T14:00:00Z'));
     expect(s.at).toBeLessThan(Date.parse('2026-12-21T14:10:00Z'));
     expect(mockDb.snoozeEnrollment.mock.calls[0][5]).toEqual({ step: 0, claimedAt: expect.any(String) }); // only while this pass holds the row
@@ -193,7 +193,7 @@ describe('outside the window', () => {
     mockDb.getAllDueEnrollments.mockResolvedValue([enrollment(1)] as any);
     await processDueEnrollments();
     expect(mockSendAsSender).not.toHaveBeenCalled();
-    expect(snoozes()[0].mode).toBe('keep_hold');
+    expect(snoozes()[0].mode).toBe('next_only');
   });
 
   it('DST spring forward: a Sunday 2:00-6:00 window on 2027-03-14 opens at 3:00 EDT (07:00Z)', async () => {
@@ -209,7 +209,7 @@ describe('outside the window', () => {
     setNow('2026-12-19T15:00:00Z');
     mockDb.getAllDueEnrollments.mockResolvedValue([enrollment(1, { heldReason: 'mailbox_unreadable', heldAt: '2026-12-18T00:00:00Z' })] as any);
     await processDueEnrollments();
-    expect(snoozes()[0].mode).toBe('keep_hold');
+    expect(snoozes()[0].mode).toBe('next_only');
     expect(mockDb.releaseEnrollmentClaim).not.toHaveBeenCalled();
   });
 });
@@ -227,7 +227,7 @@ describe('inside the window: pacing', () => {
     const waits = snoozes();
     expect(waits).toHaveLength(9);
     for (const w of waits) {
-      expect(w.mode).toBe('keep_hold'); // the cheap look, before any mailbox read
+      expect(w.mode).toBe('next_only'); // the cheap look, before any mailbox read
       expect(w.at).toBeGreaterThanOrEqual(slot);
       expect(w.at).toBeLessThan(slot + 36 * MIN);
     }
@@ -271,6 +271,15 @@ describe('inside the window: pacing', () => {
     expect(s.at).toBeGreaterThanOrEqual(Date.now() + 30 * MIN);
   });
 
+  it('a hold about the SENDER survives that wait (sendAsSender, after the gate, is what judges it)', async () => {
+    setNow('2026-12-21T15:00:00Z');
+    pacing.setInterleave(() => pacing.rows.set('user-1|mailbox:g1', Date.now() + 30 * MIN));
+    mockDb.getAllDueEnrollments.mockResolvedValue([enrollment(1, { heldReason: 'sender_not_allowed', heldAt: '2026-12-20T00:00:00Z' })] as any);
+    await processDueEnrollments();
+    expect(mockSendAsSender).not.toHaveBeenCalled();
+    expect(snoozes()[0].mode).toBe('next_only');
+  });
+
   it('daily cap 0: no pacing slot is used, and the send path refuses it as before (until UTC midnight)', async () => {
     setNow('2026-12-21T15:00:00Z');
     (settingsService.getSetting as jest.Mock).mockResolvedValue(senderSetting(0));
@@ -307,6 +316,16 @@ describe('inside the window: pacing', () => {
 });
 
 describe('what comes before the window', () => {
+  it('an email step that will be passed over (the lead has no usable address) does not wait for the window', async () => {
+    setNow('2026-12-19T15:00:00Z'); // Sat 10:00 New York: outside
+    (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: '', firstName: 'P', contactStatus: 'active' });
+    mockDb.getAllDueEnrollments.mockResolvedValue([enrollment(1, { leadEmail: '' })] as any);
+    await processDueEnrollments();
+    expect(mockSendAsSender).not.toHaveBeenCalled();
+    expect(snoozes().filter((x) => x.mode === 'next_only')).toHaveLength(0); // no window wait: handled now, as before
+    expect(pacing.reads).toHaveLength(0);
+  });
+
   it('a paused or draft sequence is skipped as before: no window look, no wait written', async () => {
     setNow('2026-12-19T15:00:00Z');
     for (const status of ['paused', 'draft']) {
@@ -326,7 +345,7 @@ describe('what comes before the window', () => {
     await processDueEnrollments();
     expect(crmDb.getLeadById).not.toHaveBeenCalled();
     const [s] = snoozes();
-    expect(s.mode).toBe('keep_hold');
+    expect(s.mode).toBe('keep_hold'); // the pause's own wait, unchanged
     expect(s.at - Date.now()).toBeGreaterThanOrEqual(30 * MIN); // the pause's half-hour look, not Monday's window
     expect(s.at - Date.now()).toBeLessThan(36 * MIN);
   });

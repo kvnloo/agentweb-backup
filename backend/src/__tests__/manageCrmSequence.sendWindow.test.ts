@@ -142,6 +142,14 @@ describe("manage_crm_sequence send_window", () => {
     expect(cleared.success).toBe(true);
   });
 
+  it("update without a timezone keeps the stored zone and mode (the model changed only days or hours)", async () => {
+    const london = { days: [1, 2, 3], startHour: 8, endHour: 12, timezone: "Europe/London", timezoneMode: "sequence" };
+    storedSequence = baseSequence({ sendWindow: london });
+    const r = await run({ action: "update", sequence_id: "seq-1", send_window: { days: ["mon", "fri"], start_hour: 10, end_hour: 16 } });
+    expect(r.success).toBe(true);
+    expect(putCalls[0].sendWindow).toEqual({ days: [1, 5], startHour: 10, endHour: 16, timezone: "Europe/London", timezoneMode: "sequence" });
+  });
+
   it("preview_activation shows the window", async () => {
     storedSequence = baseSequence({ sendWindow: NY });
     const { chatbotDb } = require("../services/chatbotService");
@@ -167,6 +175,7 @@ describe("activation token and external digest", () => {
   it("the approval question says when emails go out", () => {
     expect(buildActivationQuestion({ ...seq, sendWindow: NY } as any, "t", "list").question).toContain("Send window: Mon–Fri, 09:00–17:00");
     expect(buildActivationQuestion(seq as any, "t", "list").question).toContain("No send window");
+    expect(buildActivationQuestion(seq as any, "t", "list").question).not.toContain("Send window: No");
   });
   it("list_crm_sequences summaries carry the window (null when none)", () => {
     expect(summarizeSequence({ ...seq, sendWindow: NY } as any).send_window).toMatchObject({ timezone_mode: "recipient" });
