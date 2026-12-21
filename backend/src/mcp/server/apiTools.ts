@@ -12,6 +12,7 @@ import { carryStoredStepModels } from '../../services/agentMode/workPlanStepMode
  */
 
 import { createHash } from 'node:crypto';
+import { describeSendWindow, parseSendWindowToolInput, sendWindowForTool, type SequenceSendWindow } from '../../services/dripSendWindowSetting';
 import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
 import { KB_WRITE_REQUEST_REF_MAX_CHARS, runGatedKbWrite } from './kbWriteGate';
@@ -1418,6 +1419,17 @@ export function mapExitConditions(raw: unknown, isCreate: boolean): {
   return Object.keys(out).length ? { exitConditions: out } : {};
 }
 
+/**
+ * The tool's send_window: undefined (not given: create gets the default window, update leaves it), null (none: email steps go out at any hour, unpaced),
+ * or a validated window in the API shape. Validated here so the model reads a precise error; the route validates again.
+ */
+export function mapSendWindowArg(raw: unknown): { sendWindow?: SequenceSendWindow | null; error?: string } {
+  if (raw === undefined) return {};
+  if (raw === null || raw === 'none' || raw === 'null') return { sendWindow: null };
+  const parsed = parseSendWindowToolInput(raw);
+  return parsed.ok ? { sendWindow: parsed.value } : { error: parsed.error };
+}
+
 mcpToolRegistry.register({
   name: 'manage_crm_sequence',
   definition: {
@@ -1429,6 +1441,7 @@ mcpToolRegistry.register({
 - "preview_activation": shows the user the exact steps, audience and timing and asks them to approve. Always do this before "activate".
 - "activate": starts sending. Only works in a live chat, after "preview_activation", once the user has picked "Activate" on the approval card, and only if the sequence has not changed since the preview. Never call it in the same turn as the preview — wait for the user's choice.
 - "pause": stops sending. Always allowed.
+- Send window (create/update, \`send_window\`): email steps go out only on these weekdays and local hours, and each mailbox's daily limit is spread across the window (one email every window length / daily limit, a little jitter; a mailbox with no limit is paced as 50 a day) instead of all at once. A new sequence defaults to Mon–Fri 9:00–17:00 in each lead's own time zone (America/New_York when the lead's zone is unknown). Pass null for no window (sends at any hour, as soon as due, unpaced; older sequences have none). Enrollments already overdue trickle out at that pace once active.
 - "external_activation_preview" / "external_activate_confirm" (external MCP callers only, e.g. an aw_ key acting on a human's out-of-chat approval): preview returns a digest bound to the current sequence version and the named \`approver\`, with no side effects; confirm activates only if the digest, approver and sequence are all unchanged since that preview.
 
 Use list_crm_sequences to find sequence ids.`,
@@ -1471,6 +1484,17 @@ Use list_crm_sequences to find sequence ids.`,
             on_linkedin_reply: { type: 'boolean', description: 'Exit when the lead replies on LinkedIn. Defaults to true when a connection-request step is added.' },
           },
         },
+        send_window: {
+          type: ['object', 'null'],
+          description: 'create/update: when email steps may go out. Omit on create for Mon–Fri 9–17 in the lead\'s time zone; omit on update to keep it; null for no window (any hour, unpaced).',
+          properties: {
+            days: { type: 'array', items: { type: ['integer', 'string'] }, description: 'Weekdays allowed: 0=Sunday..6=Saturday, or names such as "mon".' },
+            start_hour: { type: 'integer', minimum: 0, maximum: 23, description: 'Local hour the window opens (inclusive).' },
+            end_hour: { type: 'integer', minimum: 1, maximum: 24, description: 'Local hour it closes (exclusive), after start_hour; 24 = midnight.' },
+            timezone: { type: 'string', description: 'IANA zone, e.g. America/Chicago: the sequence\'s zone, and the fallback when a lead\'s own zone is unknown.' },
+            timezone_mode: { type: 'string', enum: ['recipient', 'sequence'], description: '"recipient" (default): each lead\'s own zone when known; "sequence": always timezone.' },
+          },
+        },
         preview_token: { type: 'string', description: 'activate only: the preview_token returned by preview_activation.' },
         approver: { type: 'string', description: 'external_* actions only: identity of the human who approved activation (e.g. slack:U123).' },
         digest: { type: 'object', description: 'external_activate_confirm only: the `digest` object returned by external_activation_preview, unmodified.' },
@@ -1505,13 +1529,18 @@ Use list_crm_sequences to find sequence ids.`,
           if (audience.error) return { success: false, error: audience.error };
           const exits = mapExitConditions(args?.exit_conditions, true);
           if (exits.error) return { success: false, error: exits.error };
+          const window = mapSendWindowArg(args?.send_window);
+          if (window.error) return { success: false, error: window.error };
           // No status, no enrollmentTrigger: the route defaults to draft, and the
           // drip worker enrolls from autoEnrollListIds, not the trigger.
           const created = await mcpFetch({
             method: 'POST',
             path: '/api/crm/sequences',
             context: ctx(context),
-            body: { name, description: args?.description, campaignType: args?.campaign_type, steps: steps.steps, exitConditions: exits.exitConditions },
+            body: {
+              name, description: args?.description, campaignType: args?.campaign_type, steps: steps.steps, exitConditions: exits.exitConditions,
+              ...(window.sendWindow !== undefined ? { sendWindow: window.sendWindow } : {}),
+            },
           });
           let sequence = created?.sequence;
           if (!sequence?.sequenceId) return { success: false, error: 'Sequence creation returned no sequence' };
@@ -1533,7 +1562,7 @@ Use list_crm_sequences to find sequence ids.`,
               };
             }
           }
-          return { success: true, sequence_id: sequence.sequenceId, status: sequence.status, audience: describeSequenceAudience(sequence) };
+          return { success: true, sequence_id: sequence.sequenceId, status: sequence.status, audience: describeSequenceAudience(sequence), send_window: sendWindowForTool(sequence.sendWindow) ?? describeSendWindow(null) };
         }
 
         case 'update': {
@@ -1554,6 +1583,9 @@ Use list_crm_sequences to find sequence ids.`,
           const exits = mapExitConditions(args?.exit_conditions, false);
           if (exits.error) return { success: false, error: exits.error };
           if (exits.exitConditions) body.exitConditions = exits.exitConditions;
+          const window = mapSendWindowArg(args?.send_window);
+          if (window.error) return { success: false, error: window.error };
+          if (window.sendWindow !== undefined) body.sendWindow = window.sendWindow;
           if (Object.keys(body).length === 0) return { success: false, error: 'Nothing to update' };
           // Atomic: the route refuses (409) if the sequence went active after the check above.
           body.requireStatusNot = 'active';
@@ -1564,7 +1596,10 @@ Use list_crm_sequences to find sequence ids.`,
             if (isSequenceConflict(err)) return refuse('active_sequence', 'This sequence became active while editing. Pause it before editing, then preview and activate it again.');
             throw err;
           }
-          return { success: true, sequence_id: sequenceId, status: data?.sequence?.status, audience: describeSequenceAudience(data?.sequence ?? {}) };
+          return {
+            success: true, sequence_id: sequenceId, status: data?.sequence?.status, audience: describeSequenceAudience(data?.sequence ?? {}),
+            send_window: sendWindowForTool(data?.sequence?.sendWindow) ?? describeSendWindow(null),
+          };
         }
 
         case 'pause': {
@@ -1603,6 +1638,7 @@ Use list_crm_sequences to find sequence ids.`,
                 sequence_id: sequenceId,
                 name: sequence.name,
                 audience: describeSequenceAudience(sequence),
+                send_window: sendWindowForTool(sequence.sendWindow) ?? describeSendWindow(null),
                 steps: sequence.steps.map((s: any) => ({
                   name: s.name,
                   delay_days: s.delayDays,
@@ -1687,6 +1723,7 @@ Use list_crm_sequences to find sequence ids.`,
                 sequence_id: sequenceId,
                 name: sequence.name,
                 audience,
+                send_window: sendWindowForTool(sequence.sendWindow) ?? describeSendWindow(null),
                 steps: sequence.steps.map((s: any) => ({
                   name: s.name,
                   delay_days: s.delayDays,

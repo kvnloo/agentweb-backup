@@ -32,6 +32,7 @@ import {
   type QuestionDeckQuestionInput,
 } from './agentMode/core/approvalDeck';
 import { hasInviteStep } from '../utils/linkedInStep';
+import { describeSendWindow, effectiveSendWindow } from './dripSendWindowSetting';
 
 export const ACTIVATION_KIND_PREFIX = 'crm_sequence_activation';
 export const ACTIVATE_OPTION_ID = 'activate';
@@ -45,6 +46,8 @@ export interface ActivationSequenceInput {
   autoEnrollListIds?: unknown;
   enrollmentCondition?: unknown;
   exitConditions?: unknown;
+  /** The send window decides WHEN the approved emails go out, so it is part of what was approved. Absent: left out of the token (older tokens hold). */
+  sendWindow?: unknown;
 }
 
 function canonical(value: unknown): unknown {
@@ -83,6 +86,7 @@ export function computeSequencePreviewToken(sequence: ActivationSequenceInput): 
       onNoteRefused: s?.onNoteRefused,
     })),
     cadence: steps.map((s) => s?.delayDays ?? null),
+    sendWindow: sequence?.sendWindow ?? undefined, // canonical() drops undefined: a sequence without a window keeps its token
     audience: {
       autoEnrollListIds: Array.isArray(sequence?.autoEnrollListIds)
         ? [...(sequence.autoEnrollListIds as unknown[])].map(String).sort()
@@ -175,6 +179,7 @@ export function buildActivationQuestion(
     question:
       `Activate the email sequence "${sequence?.name ?? sequence?.sequenceId}"? ` +
       `${stepCount} step(s); audience: ${audienceSummary}. Real emails ${hasInviteStep(sequence?.steps) ? 'and LinkedIn connection requests ' : ''}will be sent.` +
+      ` Send window: ${describeSendWindow(effectiveSendWindow(sequence?.sendWindow).window)}` +
       (inviteWarning ? ` ${inviteWarning}` : ''),
     options,
     allowEmmaDecide: false,

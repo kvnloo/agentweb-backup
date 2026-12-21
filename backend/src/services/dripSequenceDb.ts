@@ -27,6 +27,7 @@ import { rowHoldsPass } from './dripPassGuard'; // type-only imports there: no i
 import { createHash } from 'crypto';
 import { hasInviteStep, isUnsetChoice, withoutUnsetStepChoices } from '../utils/linkedInStep';
 import { isMailboxHoldReason, type HeldAccount, type MailFailureDetail, type MailHoldReason } from './mailFailureClass';
+import type { SequenceSendWindow } from './dripSendWindowSetting';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
@@ -204,6 +205,12 @@ export interface DripSequence {
    */
   mailboxHolds?: Record<string, MailboxHoldNote>;
 
+  /**
+   * When email steps may go out (weekdays, local hours, whose clock), and so how a mailbox's daily allowance is spread (dripSendPacing). Absent on every
+   * sequence made before it: those send at any hour, unpaced, exactly as before. Validated on write (dripSendWindowSetting.parseSendWindowInput).
+   */
+  sendWindow?: SequenceSendWindow;
+
   // Lists configured to auto-enroll new leads into this sequence.
   // Set automatically when user enrolls via by-list; can be cleared to disable.
   autoEnrollListIds?: string[];
@@ -226,6 +233,8 @@ export interface CreateSequenceInput {
   enrollmentCondition?: StepCondition;
   exitConditions?: Partial<DripSequence['exitConditions']>;
   allowUnvalidated?: boolean;
+  /** Already validated by the caller. Absent or null: no window (the route applies the default for new sequences). */
+  sendWindow?: SequenceSendWindow | null;
   steps?: Omit<SequenceStep, 'stepId'>[];
   status?: SequenceStatus;
 }
@@ -239,6 +248,8 @@ export interface UpdateSequenceInput {
   exitConditions?: Partial<DripSequence['exitConditions']>;
   autoEnrollListIds?: string[] | null;
   allowUnvalidated?: boolean;
+  /** Already validated by the caller. undefined: unchanged; null: removed (send at any hour, unpaced). */
+  sendWindow?: SequenceSendWindow | null;
   steps?: Omit<SequenceStep, 'stepId'>[];
   status?: SequenceStatus;
 }
@@ -481,6 +492,7 @@ async function createSequence(input: CreateSequenceInput): Promise<DripSequence>
       onUnsubscribe: true,
     },
     ...(input.allowUnvalidated === true ? { allowUnvalidated: true } : {}),
+    ...(input.sendWindow ? { sendWindow: input.sendWindow } : {}),
     steps,
     status: input.status ?? 'draft',
     createdAt: ts,
@@ -539,6 +551,8 @@ async function updateSequence(
     (updates as any).enrollmentCondition = input.enrollmentCondition ?? null;
   }
   if (typeof input.allowUnvalidated === 'boolean') updates.allowUnvalidated = input.allowUnvalidated;
+  // null removes the window (REMOVE below), an object replaces it whole.
+  if (input.sendWindow !== undefined) (updates as any).sendWindow = input.sendWindow ?? null;
   // ENG-3261: the save that adds the first connection request turns on stopping at a LinkedIn reply, unless that save says otherwise. A value stored before,
   // true or false, is never changed; sequences with messages only are never touched.
   const stopOnLinkedInReply = input.exitConditions?.onLinkedInReply == null && existing.exitConditions?.onLinkedInReply == null
