@@ -3,7 +3,7 @@
  * zomaDatabricksApproval.ts). A preview's text is written for the agent: it carries instructions, raw field
  * names and minor units. The review is written for the user: what changes, as a title, labelled rows and
  * plain notes. It never reaches an agent: the gateway seals it into the approval link and strips it from
- * every result (withoutChangeReview).
+ * every result (withoutPreviewInternals).
  */
 import { formatMetaMinor } from '../utils/metaCurrency';
 
@@ -51,11 +51,15 @@ export function asChangeReview(value: unknown): ChangeReview | null {
   return changeReview(v.title, rows, v.notes.filter((n: unknown) => typeof n === 'string'));
 }
 
-/** The result without its review: what an agent receives. */
-export function withoutChangeReview<T>(result: T): T {
+/** Fields of a preview that are for Zoma itself (the approval page and the Databricks approval check), never for an agent. */
+const PREVIEW_INTERNALS = ['review', 'spend_cannot_rise'];
+
+/** The result without its internal fields: what an agent receives. */
+export function withoutPreviewInternals<T>(result: T): T {
   const r = result as any;
-  if (!r || typeof r !== 'object' || Array.isArray(r) || !('review' in r)) return result;
-  const { review: _review, ...rest } = r;
+  if (!r || typeof r !== 'object' || Array.isArray(r) || !PREVIEW_INTERNALS.some((k) => k in r)) return result;
+  const rest = { ...r };
+  for (const k of PREVIEW_INTERNALS) delete rest[k];
   return rest as T;
 }
 

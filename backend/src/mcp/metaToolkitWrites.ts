@@ -37,6 +37,7 @@ import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../servic
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { metaChangeReview } from './zomaChangeReview';
+import { spendCannotRise } from './zomaSpendDirection';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import { flattenNestedCampaignCreate } from '../services/agentMode/metaCampaignCreateParams';
 import { metaPageAccessRefusalText } from './metaPageAccessRefusal';
@@ -601,7 +602,15 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
       tracking && 'waived' in tracking ? 'Meta\'s tracking check blocks this launch. Approving launches it anyway, so Meta may not be able to measure conversions from it.' : '',
     ],
   });
-  const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText, review });
+  // A proven cut needs no browser approval on Databricks (zomaDatabricksApproval spendCannotRise). Same classification
+  // as the shadow risk policy below; any failure to classify means it can raise spend.
+  let cannotRise = false;
+  try {
+    cannotRise = spendCannotRise(metaWriteToCampaignChanges(userId, accountId, entity, action, priorId, money.params, prior), Object.keys(params));
+  } catch {
+    cannotRise = false;
+  }
+  const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText, review, spendCannotRise: cannotRise });
 
   if (confirm !== true) {
     // Shadow mode (ENG-3267): no standing authorization is passed; classification is telemetry only.

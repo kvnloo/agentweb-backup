@@ -11,7 +11,7 @@ import {
   changeReview,
   metaChangeReview,
   reviewFromPreviewLines,
-  withoutChangeReview,
+  withoutPreviewInternals,
 } from '../mcp/zomaChangeReview';
 import { previewResponse } from '../mcp/zomaWriteGuard';
 import { openApprovalRequest, sealApprovalRequest } from '../mcp/zomaDatabricksApproval';
@@ -124,8 +124,8 @@ describe('the review in the approval link', () => {
   });
 
   it('is stripped from what an agent receives', () => {
-    expect(withoutChangeReview({ status: 'PREVIEW', review: { title: 't' } })).toEqual({ status: 'PREVIEW' });
-    expect(withoutChangeReview({ rows: [] })).toEqual({ rows: [] });
+    expect(withoutPreviewInternals({ status: 'PREVIEW', review: { title: 't' } })).toEqual({ status: 'PREVIEW' });
+    expect(withoutPreviewInternals({ rows: [] })).toEqual({ rows: [] });
   });
 });
 
