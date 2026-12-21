@@ -839,9 +839,15 @@ IFS="${SEP}" read -r n_pending n_bad n_success n_unknown n_cancelled \
 # incidental array order to break that tie is the same mistake that produced
 # this bug in the first place. Ties (no suite id, as in the older fixtures)
 # resolve to the last element, matching the previous behaviour exactly.
+#
+# ENG-3493: a run that was not skipped outranks one that was, whatever their
+# suite ids. A push to a draft and the ready flip can start two runs in the same
+# second, and #4650's draft-time run got the higher id and hid a green one. This
+# job is gated on draft state alone, so any other conclusion proves a real run at
+# this immutable head. Failures in that run still block in section 6.
 discriminator="$(printf '%s' "${runs_json}" | jq -r --arg job "${DRAFT_JOB}" '
     [ .check_runs[] | select(.name == $job) ]
-    | max_by(.check_suite.id // 0)
+    | max_by([(.conclusion // "") != "skipped", (.check_suite.id // 0)])
     | if . == null then "ABSENT" else (.conclusion // "pending") end' 2>/dev/null)"
 jq_exit=$?
 

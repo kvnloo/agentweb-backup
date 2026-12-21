@@ -1984,5 +1984,61 @@ changed_files "${d}" 'src/pages/Settings.tsx'
 run_gate_repo "${d}" "${PORTAL_REPO}" MERGE_EVIDENCE_DRAFT_JOB='Renamed job'
 check 'ENG-3481: MERGE_EVIDENCE_DRAFT_JOB overrides the portal default and fails closed' 3 "'Renamed job' is not present"
 
+# ---------------------------------------------------------------------------
+# ENG-3493 — a draft-time run can have the higher check-suite id
+# ---------------------------------------------------------------------------
+#
+# agentweb#4650 at b7d8dbcf9, trimmed: a push to the draft and the ready flip
+# started two Build runs in the same second. Both completed, so neither is
+# superseded, and the draft-time run (all skipped) got the higher suite id.
+
+# race_runs <discriminator conclusion> <backend build conclusion> of the ready run
+race_runs() {
+  printf '[
+    {"id":157186829022,"app":{"id":15368},"check_suite":{"id":137576182381},"name":"Backend build","status":"completed","conclusion":"skipped"},
+    {"id":157186827775,"app":{"id":15368},"check_suite":{"id":137576182381},"name":"Detect changed projects","status":"completed","conclusion":"skipped"},
+    {"id":157186979641,"app":{"id":15368},"check_suite":{"id":137576179751},"name":"Backend build","status":"completed","conclusion":"%s"},
+    {"id":157186819799,"app":{"id":15368},"check_suite":{"id":137576179751},"name":"Detect changed projects","status":"completed","conclusion":"%s"},
+    {"id":157186822423,"app":{"id":15368},"check_suite":{"id":137576182184},"name":"dev.md fragment guard","status":"completed","conclusion":"success"}
+  ]' "$2" "$1"
+}
+
+RACE_WFRUNS='[
+  {"id":50920214342,"workflow_id":191827888,"run_number":9001,"run_attempt":1,"status":"completed","conclusion":"success","check_suite_id":137576179751},
+  {"id":50920215386,"workflow_id":191827888,"run_number":9002,"run_attempt":1,"status":"completed","conclusion":"skipped","check_suite_id":137576182381}
+]'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "$(race_runs success success)"
+workflowruns "${d}" "${RACE_WFRUNS}"
+changed_files "${d}" 'backend/src/__tests__/eng3372.zomaErrorPageBoundary.test.ts'
+run_gate_repo "${d}" 'AgentWebPro/agentweb'
+check 'ENG-3493: a newer draft-time run does not hide a green ready run' 0 'VERDICT: PASS'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "$(race_runs success failure)"
+workflowruns "${d}" "${RACE_WFRUNS}"
+changed_files "${d}" 'backend/src/index.ts'
+run_gate_repo "${d}" 'AgentWebPro/agentweb'
+check 'ENG-3493: a failed ready run behind a newer draft-time run is FAIL' 1 'Backend build (failure)'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "$(race_runs cancelled skipped)"
+workflowruns "${d}" "${RACE_WFRUNS}"
+changed_files "${d}" 'backend/src/index.ts'
+run_gate_repo "${d}" 'AgentWebPro/agentweb'
+check 'ENG-3493: a cancelled ready discriminator is still NO_EVIDENCE' 3 'was CANCELLED'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "$(race_runs skipped skipped)"
+workflowruns "${d}" "${RACE_WFRUNS}"
+changed_files "${d}" 'backend/src/index.ts'
+run_gate_repo "${d}" 'AgentWebPro/agentweb'
+check 'ENG-3493: two draft-time runs and no real one is NO_EVIDENCE' 3 'is a draft-time run'
+
 printf '\n%s tests, %s failed\n' "${TESTS_RUN}" "${TESTS_FAILED}"
 [ "${TESTS_FAILED}" -eq 0 ]
