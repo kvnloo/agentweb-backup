@@ -34,7 +34,7 @@ import {
   enrollmentIdentityCandidates,
 } from '../utils/leadReachability';
 import { INVITE_NOTE_MAX_CHARS, inviteStepProblem, withoutUnsetStepChoices } from '../utils/linkedInStep';
-import { defaultSendWindow, parseSendWindowInput, type SequenceSendWindow } from '../services/dripSendWindowSetting';
+import { parseSendWindowInput, type SequenceSendWindow } from '../services/dripSendWindowSetting';
 import { ACTION_COPY, actorOf, isContinuable, mayAct, notContinuableMessage, personOf, plausibleId, stateOf } from '../services/heldEnrollmentActions';
 
 /**
@@ -262,10 +262,11 @@ router.post('/', authenticateToken, async (req: Request, res: Response) => {
   if (!name || typeof name !== 'string' || !name.trim()) {
     return res.status(400).json({ error: 'name is required' });
   }
-  // A new sequence gets the default window (Mon-Fri 9-17 in each lead's own zone) unless the body sets one, or sends null for none.
+  // No window unless the body sets one (absent or null: email steps go out at any hour as soon as they are due, as before, which onboarding and
+  // conversion mail needs). The portal and the tools offer business hours for cold outreach.
   const window = sendWindowOfBody(req.body.sendWindow);
   if (window.error) return res.status(400).json(invalidSendWindow(window.error));
-  const sendWindow = window.value === undefined ? defaultSendWindow() : window.value;
+  const sendWindow = window.value ?? null;
 
   try {
     if (await stepsReferenceForeignLinkedInAccount(authReq.user!.userId, steps)) {

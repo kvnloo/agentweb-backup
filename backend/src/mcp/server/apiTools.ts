@@ -1420,8 +1420,9 @@ export function mapExitConditions(raw: unknown, isCreate: boolean): {
 }
 
 /**
- * The tool's send_window: undefined (not given: create gets the default window, update leaves it), null (none: email steps go out at any hour, unpaced),
- * or a validated window in the API shape. Validated here so the model reads a precise error; the route validates again.
+ * The tool's send_window: undefined (not given: create has no window, update leaves it), null (none: email steps go out at any hour, unpaced), or a
+ * validated window in the API shape; on update, fields left out keep the stored window's values. Validated here so the model reads a precise error; the
+ * route validates again.
  */
 export function mapSendWindowArg(raw: unknown, current?: SequenceSendWindow | null): { sendWindow?: SequenceSendWindow | null; error?: string } {
   if (raw === undefined) return {};
@@ -1441,7 +1442,7 @@ mcpToolRegistry.register({
 - "preview_activation": shows the user the exact steps, audience and timing and asks them to approve. Always do this before "activate".
 - "activate": starts sending. Only works in a live chat, after "preview_activation", once the user has picked "Activate" on the approval card, and only if the sequence has not changed since the preview. Never call it in the same turn as the preview — wait for the user's choice.
 - "pause": stops sending. Always allowed.
-- Send window (create/update, \`send_window\`): email steps go out only on these weekdays and local hours, and each mailbox's daily limit is spread across the window (one email every window length / daily limit, a little jitter; a mailbox with no limit is paced as 50 a day) instead of all at once. A new sequence defaults to Mon–Fri 9:00–17:00 in each lead's own time zone (America/New_York when the lead's zone is unknown). Pass null for no window (sends at any hour, as soon as due, unpaced; older sequences have none). Enrollments already overdue trickle out at that pace once active.
+- Send window (create/update, \`send_window\`): email steps go out only on these weekdays and local hours, and each mailbox's daily limit is spread across the window (one email every window length / daily limit, a little jitter; a mailbox with no limit is paced as 50 a day) instead of all at once; a backlog trickles out at that pace. Without one (the default, and every older sequence) emails go out at any hour as soon as due, unpaced: right for onboarding, welcome and conversion mail. For cold outreach to prospects, PROPOSE a window to the user (usually business hours: days [1,2,3,4,5], 9 to 17, timezone_mode recipient, timezone = the user's zone) and, whenever you set or change one, tell the user the window in plain words (the result's send_window.summary).
 - "external_activation_preview" / "external_activate_confirm" (external MCP callers only, e.g. an aw_ key acting on a human's out-of-chat approval): preview returns a digest bound to the current sequence version and the named \`approver\`, with no side effects; confirm activates only if the digest, approver and sequence are all unchanged since that preview.
 
 Use list_crm_sequences to find sequence ids.`,
@@ -1486,7 +1487,7 @@ Use list_crm_sequences to find sequence ids.`,
         },
         send_window: {
           type: ['object', 'null'],
-          description: 'create/update: when email steps may go out. Omit on create for Mon–Fri 9–17 in the lead\'s time zone; omit on update to keep it; null for no window (any hour, unpaced).',
+          description: 'create/update: when email steps may go out. Omit on create for no window (any hour, unpaced); propose business hours for cold outreach. On update omit to keep it, send only the fields to change (the rest keep their stored values), or null to remove it.',
           properties: {
             days: { type: 'array', items: { type: ['integer', 'string'] }, description: 'Weekdays allowed: 0=Sunday..6=Saturday, or names such as "mon".' },
             start_hour: { type: 'integer', minimum: 0, maximum: 23, description: 'Local hour the window opens (inclusive).' },
@@ -1583,7 +1584,7 @@ Use list_crm_sequences to find sequence ids.`,
           const exits = mapExitConditions(args?.exit_conditions, false);
           if (exits.error) return { success: false, error: exits.error };
           if (exits.exitConditions) body.exitConditions = exits.exitConditions;
-          const window = mapSendWindowArg(args?.send_window, existing.sendWindow); // a window without a timezone keeps the stored zone and mode
+          const window = mapSendWindowArg(args?.send_window, existing.sendWindow); // a partial window keeps the stored values of the fields it leaves out
           if (window.error) return { success: false, error: window.error };
           if (window.sendWindow !== undefined) body.sendWindow = window.sendWindow;
           if (Object.keys(body).length === 0) return { success: false, error: 'Nothing to update' };

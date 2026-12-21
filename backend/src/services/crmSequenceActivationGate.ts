@@ -155,7 +155,7 @@ export function checkAttendedSession(facts: ActivationSessionFacts): GateOutcome
 /** When the approved emails go out, as the approval card says it: "Send window: Mon–Fri, …" or "No send window: … any hour …". */
 function sendWindowSentence(stored: unknown): string {
   const window = effectiveSendWindow(stored).window;
-  return window ? `Send window: ${describeSendWindow(window)}` : describeSendWindow(null);
+  return window ? `Send window: ${describeSendWindow(window)}` : `${describeSendWindow(null)} For cold outreach, set business hours first.`;
 }
 
 /** The deck-of-one approval card the preview surfaces. */
