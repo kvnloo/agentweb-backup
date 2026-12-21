@@ -27,6 +27,7 @@ import { getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } from './oauth/authChall
 import { isZomaPublishWrite } from './zomaBilling';
 import { PREVIEW_TOKEN_TTL_MS } from './zomaWriteGuard';
 import { asChangeReview, type ChangeReview } from './zomaChangeReview';
+import { SPEND_FIELD } from './zomaSpendDirection';
 import { ZOMA_APPROVAL_OAUTH_CLIENT_ID } from '../services/journeyAttribution';
 
 export const ZOMA_APPROVAL_CLIENT_ID = ZOMA_APPROVAL_OAUTH_CLIENT_ID;
@@ -47,12 +48,6 @@ const MAX_SEALED_CHARS = 6000;
 // Which calls need an approval
 // ---------------------------------------------------------------------------------------------------------------
 
-/**
- * Field names that can change what an existing item spends: budgets, bids, costs, spend caps, amounts and schedules.
- * Matched on any key of an UPDATE, case-insensitively, so a field added later needs an approval rather than slipping
- * through. A cut cannot be told from a raise without a read, so both need one.
- */
-const SPEND_FIELD = /budget|bid|cost|spend|amount|micro|cap|start_time|end_time|schedule/i;
 
 /** Tools whose changes cannot raise spend on any action: no approval. Everything else that confirms needs one. */
 const SPEND_NEUTRAL_TOOLS: ReadonlySet<string> = new Set([
@@ -247,6 +242,18 @@ const base = (deps: Pick<DatabricksApprovalDeps, 'backendUrl'>) => deps.backendU
 export function withDatabricksApprovalLink<T>(result: T, userId: string, toolName: string, deps: DatabricksApprovalDeps = defaultDatabricksApprovalDeps): T {
   const r = result as any;
   if (!r || typeof r !== 'object' || typeof r.preview_token !== 'string' || !r.preview_token) return result;
+  // A previewed cut (spendCannotRise, set by the tool at preview time): no browser step. The agent gets the code for
+  // this one preview and confirms after the user's OK in the chat, as on every other client.
+  if (r.spend_cannot_rise === true) {
+    return {
+      ...r,
+      approval_required: false,
+      approval_code: approvalCode(deps.secret(), userId, r.preview_token),
+      next_step:
+        'This change cannot raise spend, so no browser approval is needed. Show the preview; only after the user explicitly approves it, ' +
+        'repeat this exact call with confirm=true, this preview_token and this approval_code (single use, 15 minutes).',
+    } as T;
+  }
   const now = deps.now();
   const preview = typeof r.preview === 'string' && r.preview ? r.preview : 'A change to your ads (the preview had no description).';
   const sealed = sealApprovalRequest(deps.secret(), { userId, previewToken: r.preview_token, preview, review: asChangeReview(r.review), toolName, exp: previewTokenExp(r.preview_token, now) });

@@ -119,7 +119,11 @@ export function replayTokenOutcome(outcomes: Map<string, { exp: number; outcome:
 }
 
 /** The PREVIEW response every provider returns for an unconfirmed call. */
-export function previewResponse(params: { secret: string; userId: string; now: number; fingerprint: string; preview: string; review?: ChangeReview }) {
+export function previewResponse(params: {
+  secret: string; userId: string; now: number; fingerprint: string; preview: string; review?: ChangeReview;
+  /** The tool proved at preview time that this change cannot raise spend (zomaDatabricksApproval spendCannotRise). */
+  spendCannotRise?: boolean;
+}) {
   const exp = params.now + PREVIEW_TOKEN_TTL_MS;
   return {
     status: 'PREVIEW',
@@ -127,6 +131,8 @@ export function previewResponse(params: { secret: string; userId: string; now: n
     preview: params.preview,
     // For the approval page only (zomaChangeReview.ts); the gateway strips it from what an agent receives.
     review: params.review ?? reviewFromPreviewLines(params.preview.split('\n')),
+    // Internal, like review: read by the gateway (Databricks approval) and stripped before any agent sees it.
+    ...(params.spendCannotRise === true ? { spend_cannot_rise: true as const } : {}),
     preview_token: signPreviewToken(params.secret, params.userId, exp, params.fingerprint),
     expires_at: new Date(exp).toISOString(),
     next_step: 'Show this preview to the user. Only after they explicitly approve it, repeat this exact call with confirm=true and this preview_token (single use, 15 minutes).',
