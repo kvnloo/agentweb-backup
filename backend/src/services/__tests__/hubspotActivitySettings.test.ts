@@ -7,7 +7,7 @@ const mockSetSetting = jest.fn();
 jest.mock('../settingsService', () => ({ settingsService: { getSettingConsistent: (...a: unknown[]) => mockGetSetting(...a), setSetting: (...a: unknown[]) => mockSetSetting(...a) } }));
 
 import {
-  clearActivitySettingsCache, getActivitySyncConfig, isKillSwitchOn, parseMapping, parseStoredConfig, recordActivityOutcome, renderTemplate, templateProblems, DEFAULT_MAPPING,
+  clearActivitySettingsCache, getActivitySyncConfig, isKillSwitchOn, parseMapping, parseStoredConfig, recordActivityOutcome, renderTemplate, templateProblems, DEFAULT_MAPPING, DEFAULT_TIME_ZONE, defaultConfig,
 } from '../hubspotActivitySettings';
 import { claimActivity, enqueueActivity, eventIdOf, lockPerson, setActivityStoreClient } from '../hubspotActivityStore';
 
@@ -39,7 +39,23 @@ describe('mapping input (untrusted)', () => {
     expect(templateProblems('AgentWeb Email {Month} {YYYY}')).toEqual([]);
     expect(renderTemplate('AgentWeb Email {Month} {YYYY}', new Date('2027-01-15T10:00:00Z'), 'UTC')).toBe('AgentWeb Email January 2027');
     expect(renderTemplate('{MonthShort}-{MM}-{YYYY}', new Date('2027-01-01T03:00:00Z'), 'America/New_York')).toBe('Dec-12-2026');
-    expect(renderTemplate('{Month} {YYYY}', new Date('2027-01-01T03:00:00Z'), 'Not/AZone')).toBe('January 2027');
+    // An unusable zone falls back to the default, America/Los_Angeles (03:00 UTC on Jan 1 is still Dec 31 there).
+    expect(renderTemplate('{Month} {YYYY}', new Date('2027-01-01T03:00:00Z'), 'Not/AZone')).toBe('December 2026');
+  });
+
+  it('the default zone is America/Los_Angeles: the year boundary falls at local midnight', () => {
+    expect(DEFAULT_TIME_ZONE).toBe('America/Los_Angeles');
+    expect(defaultConfig().timeZone).toBe('America/Los_Angeles');
+    expect(parseStoredConfig(JSON.stringify({ v: 1, enabled: true, mapping: [] })).timeZone).toBe('America/Los_Angeles');
+    expect(renderTemplate('AgentWeb Email {Month} {YYYY}', new Date('2026-12-31T23:30:00-08:00'), DEFAULT_TIME_ZONE)).toBe('AgentWeb Email December 2026');
+    expect(renderTemplate('AgentWeb Email {Month} {YYYY}', new Date('2027-01-01T00:30:00-08:00'), DEFAULT_TIME_ZONE)).toBe('AgentWeb Email January 2027');
+  });
+
+  it('mapping mode: fill only when empty by default; overwrite only when asked; anything else refused', () => {
+    expect(parseMapping([{ property: 'a', valueTemplate: 'x' }])[0].mode).toBe('if_empty');
+    expect(parseMapping([{ property: 'a', valueTemplate: 'x', mode: 'overwrite' }])[0].mode).toBe('overwrite');
+    expect(() => parseMapping([{ property: 'a', valueTemplate: 'x', mode: 'always' }])).toThrow(/if_empty" or "overwrite/);
+    expect(DEFAULT_MAPPING.every((m) => m.mode === 'if_empty')).toBe(true);
   });
 });
 
@@ -86,6 +102,11 @@ describe('status', () => {
     mockGetSetting.mockResolvedValue({ settingValue: mockSetSetting.mock.calls[0][1] });
     await recordActivityOutcome('user:u1', 'scope_missing');
     expect(JSON.parse(mockSetSetting.mock.calls[1][1])).toMatchObject({ lastFailureCode: 'scope_missing', counts: { contact_not_found: 1, scope_missing: 1 } });
+  });
+  it('skipped_existing: mapped properties left alone because they held another value are counted, per property', async () => {
+    mockGetSetting.mockResolvedValue({ settingValue: JSON.stringify({ counts: { done: 1, skipped_existing: 2 } }) });
+    await recordActivityOutcome('user:u1', 'done', { skippedExisting: 2 });
+    expect(JSON.parse(mockSetSetting.mock.calls[0][1]).counts).toEqual({ done: 2, skipped_existing: 4 });
   });
   it('never throws', async () => {
     mockGetSetting.mockRejectedValue(new Error('down'));

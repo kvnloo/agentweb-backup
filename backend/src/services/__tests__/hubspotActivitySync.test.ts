@@ -52,10 +52,10 @@ jest.mock('../hubspotActivityStore', () => {
 });
 
 import { HubSpotService } from '../hubspotService';
-import { getActivitySyncConfig, isKillSwitchOn, recordActivityOutcome } from '../hubspotActivitySettings';
+import { DEFAULT_TIME_ZONE, getActivitySyncConfig, isKillSwitchOn, recordActivityOutcome } from '../hubspotActivitySettings';
 import { enqueueActivity } from '../hubspotActivityStore';
 import {
-  classifyFailure, decideLeadStatus, emailEngagementProperties, exactMatches, noteEngagementProperties, notifyHubSpotActivity, planContactWrite, runHubSpotActivitySweep,
+  classifyFailure, decideLeadStatus, emailEngagementProperties, exactMatches, noteEngagementProperties, notifyHubSpotActivity, planContactWrite, planMappingWrite, runHubSpotActivitySweep,
   runOne, splitAddresses, validateAgainstPortal, getHubSpotActivityView, __drainHubSpotActivityForTests, __enableHubSpotActivityInJestForTests, __resetHubSpotActivityStateForTests, MAX_TRIES,
 } from '../hubspotActivitySync';
 
@@ -68,8 +68,8 @@ const enumDef = (name: string, values: string[]) => ({ name, type: 'enumeration'
 const CONFIG = {
   v: 1 as const, enabled: true, timeZone: 'UTC', logTimeline: true, hubspotAccountId: '244540068',
   mapping: [
-    { property: 'lead_source___campaign', valueTemplate: 'AgentWeb', mode: 'always' as const },
-    { property: 'outreach_campaign', valueTemplate: 'AgentWeb Email {Month} {YYYY}', mode: 'always' as const },
+    { property: 'lead_source___campaign', valueTemplate: 'AgentWeb', mode: 'if_empty' as const },
+    { property: 'outreach_campaign', valueTemplate: 'AgentWeb Email {Month} {YYYY}', mode: 'if_empty' as const },
   ],
 };
 
@@ -137,12 +137,12 @@ describe('property plan', () => {
 
   it('a send writes Attempted to contact, the lead source and this month\'s campaign', () => {
     expect(planContactWrite('sent', { hs_lead_status: 'NEW' }, defs(), CONFIG, at)).toEqual({
-      properties: { hs_lead_status: 'ATTEMPTED_TO_CONTACT', lead_source___campaign: 'AgentWeb', outreach_campaign: 'AgentWeb Email January 2027' }, warnings: [],
+      properties: { hs_lead_status: 'ATTEMPTED_TO_CONTACT', lead_source___campaign: 'AgentWeb', outreach_campaign: 'AgentWeb Email January 2027' }, warnings: [], skippedExisting: [],
     });
   });
 
   it('a reply writes only the status (never the mapping)', () => {
-    expect(planContactWrite('replied', { hs_lead_status: 'ATTEMPTED_TO_CONTACT' }, defs(), CONFIG, at)).toEqual({ properties: { hs_lead_status: 'CONNECTED' }, warnings: [] });
+    expect(planContactWrite('replied', { hs_lead_status: 'ATTEMPTED_TO_CONTACT' }, defs(), CONFIG, at)).toEqual({ properties: { hs_lead_status: 'CONNECTED' }, warnings: [], skippedExisting: [] });
   });
 
   it('a property missing in the portal is reported and the rest is still written', () => {
@@ -158,15 +158,44 @@ describe('property plan', () => {
     expect(r.warnings).toEqual(['invalid_option:outreach_campaign']);
   });
 
-  it('if_empty keeps an existing value; an unchanged value is not sent again', () => {
-    const cfg = { ...CONFIG, mapping: [{ ...CONFIG.mapping[0], mode: 'if_empty' as const }, CONFIG.mapping[1]] };
-    expect(planContactWrite('sent', { hs_lead_status: 'ATTEMPTED_TO_CONTACT', lead_source___campaign: 'Trade show', outreach_campaign: 'AgentWeb Email January 2027' }, defs(), cfg, at))
-      .toEqual({ properties: {}, warnings: [] });
+  it('fill only when empty (the default): empty -> set', () => {
+    expect(planMappingWrite({ lead_source___campaign: '', outreach_campaign: '  ' }, defs(), CONFIG, at))
+      .toEqual({ properties: { lead_source___campaign: 'AgentWeb', outreach_campaign: 'AgentWeb Email January 2027' }, warnings: [], skippedExisting: [] });
+  });
+
+  it('fill only when empty: the same value -> no write, not counted as skipped', () => {
+    expect(planMappingWrite({ lead_source___campaign: 'AgentWeb', outreach_campaign: 'AgentWeb Email January 2027' }, defs(), CONFIG, at))
+      .toEqual({ properties: {}, warnings: [], skippedExisting: [] });
+  });
+
+  it('fill only when empty: another campaign\'s value -> untouched and counted skipped_existing (the status is still written)', () => {
+    expect(planContactWrite('sent', { hs_lead_status: 'NEW', lead_source___campaign: 'Penguin Program Dec 2026', outreach_campaign: 'AgentWeb Email December' }, defs(), CONFIG, at))
+      .toEqual({ properties: { hs_lead_status: 'ATTEMPTED_TO_CONTACT' }, warnings: [], skippedExisting: ['lead_source___campaign', 'outreach_campaign'] });
+  });
+
+  it('a multi-checkbox already holding another option is skipped under if_empty, merged under overwrite', () => {
+    const multi = { ...enumDef('lead_source___campaign', ['AgentWeb', 'Penguin']), fieldType: 'checkbox' };
+    const cfg = (mode: 'if_empty' | 'overwrite') => ({ ...CONFIG, mapping: [{ ...CONFIG.mapping[0], mode }] });
+    expect(planMappingWrite({ lead_source___campaign: 'penguin' }, defs({ lead_source___campaign: multi }), cfg('if_empty'), at).skippedExisting).toEqual(['lead_source___campaign']);
+    expect(planMappingWrite({ lead_source___campaign: 'penguin;agentweb' }, defs({ lead_source___campaign: multi }), cfg('if_empty'), at)).toEqual({ properties: {}, warnings: [], skippedExisting: [] });
+    expect(planMappingWrite({ lead_source___campaign: 'penguin' }, defs({ lead_source___campaign: multi }), cfg('overwrite'), at).properties).toEqual({ lead_source___campaign: 'penguin;agentweb' });
+  });
+
+  it('overwrite (explicit, per mapping) replaces another value; the same value is still not sent again', () => {
+    const cfg = { ...CONFIG, mapping: CONFIG.mapping.map((m) => ({ ...m, mode: 'overwrite' as const })) };
+    expect(planMappingWrite({ lead_source___campaign: 'Penguin BDR', outreach_campaign: 'AgentWeb Email January 2027' }, defs(), cfg, at))
+      .toEqual({ properties: { lead_source___campaign: 'AgentWeb' }, warnings: [], skippedExisting: [] });
+  });
+
+  it('the month is read in America/Los_Angeles by default: 23:30 on Dec 31 is December, 00:30 on Jan 1 is January', () => {
+    const la = { ...CONFIG, timeZone: DEFAULT_TIME_ZONE };
+    expect(planMappingWrite({}, defs(), la, new Date('2026-12-31T23:30:00-08:00')).properties.outreach_campaign).toBe('AgentWeb Email December 2026');
+    expect(planMappingWrite({}, defs(), la, new Date('2027-01-01T00:30:00-08:00')).properties.outreach_campaign).toBe('AgentWeb Email January 2027');
   });
 
   it('a portal without the status option is reported', () => {
     const r = planContactWrite('replied', {}, defs({ hs_lead_status: { ...LEAD_STATUS_DEF, options: [{ value: 'NEW', label: 'New', hidden: false }] } }), CONFIG, at);
-    expect(r).toEqual({ properties: {}, warnings: ['lead_status_option_missing'] });
+    expect(r).toEqual({ properties: {}, warnings: ['lead_status_option_missing'], skippedExisting: [] });
   });
 
   it('a read-only or calculated property is never written', () => {
@@ -310,6 +339,14 @@ describe('the worker', () => {
     expect(await runOne(await queue('sent'))).toBe('done');
     expect(hs.patchContactProperties).toHaveBeenCalledWith('c1', { hs_lead_status: 'ATTEMPTED_TO_CONTACT', lead_source___campaign: 'AgentWeb' });
     expect(recordActivityOutcome).toHaveBeenCalledWith('user:u1', 'done', expect.objectContaining({ warnings: ['property_missing:outreach_campaign'] }));
+  });
+
+  it('a contact holding another campaign\'s attribution: the status is written, the attribution is not, the skip is counted in the status', async () => {
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD, hs_lead_status: 'NEW', lead_source___campaign: 'Penguin BDR' } }]);
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    expect(await runOne(await queue('sent'))).toBe('done');
+    expect(hs.patchContactProperties).toHaveBeenCalledWith('c1', { hs_lead_status: 'ATTEMPTED_TO_CONTACT', outreach_campaign: 'AgentWeb Email January 2027' });
+    expect(recordActivityOutcome).toHaveBeenCalledWith('user:u1', 'done', expect.objectContaining({ skippedExisting: 1 }));
   });
 
   it('the portal rejects a mapped value (400): once more with the status alone', async () => {

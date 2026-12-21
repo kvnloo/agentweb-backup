@@ -63,7 +63,7 @@ it('enabling without a mapping validates Keensight\'s defaults against the porta
   const create = jest.fn(async () => portal({ hs_lead_status: leadStatus, lead_source___campaign: str('lead_source___campaign'), outreach_campaign: str('outreach_campaign') }));
   const res = await request(appWith(create)).put('/api/admin/hubspot-activity-sync/u1').set(admin).send({ enabled: true });
   expect(res.status).toBe(200);
-  expect(res.body.config).toMatchObject({ enabled: true, hubspotAccountId: '244540068', mapping: [{ property: 'lead_source___campaign' }, { property: 'outreach_campaign' }] });
+  expect(res.body.config).toMatchObject({ enabled: true, hubspotAccountId: '244540068', timeZone: 'America/Los_Angeles', mapping: [{ property: 'lead_source___campaign', mode: 'if_empty' }, { property: 'outreach_campaign', mode: 'if_empty' }] });
   expect(mockSetSetting).toHaveBeenCalledWith('hubspot_activity_sync:org:o-u1', expect.any(String), expect.any(String), 'admin-1@x.test');
 });
 
