@@ -31,13 +31,18 @@
  * Matching is the live sync's (primary or additional email, exact; two matches = ambiguous, skipped). Idempotent. Prints counts only.
  *
  * Undo. With --apply every write is first appended to a local undo file (JSON lines: portal, contact id, property, previous value, new value;
- * no addresses), created new with owner-only permissions: --undo-out <path>, default ./hubspot-backfill-undo-<portal>-<time>.jsonl. A row is
- * written before its PATCH, so a crash in between leaves a row whose value was never written; the undo skips it (the current value differs).
+ * no addresses), created new with owner-only permissions, named hubspot-backfill-undo-<portal>-<time>.jsonl, in an owner-only (700) directory
+ * OUTSIDE any git checkout: --undo-dir <dir>, default $HOME/.agentweb-hubspot-undo. A directory inside a git checkout is refused (the file
+ * holds contact ids and previous values and must never be committed). Keep the file until the run is confirmed good; on a server, copy it off
+ * before the next deploy replaces the instance. A row is written before its PATCH, so a crash in between leaves a row whose value was never
+ * written; the undo skips it (the current value differs).
  *   ... --user <userId> --undo <file>            dry run: counts what would be restored
  *   ... --user <userId> --undo <file> --apply    restores each previous value ONLY where the contact still holds exactly what the backfill
  *                                                wrote (a value changed since, by a person or the live sync, is left alone and counted), under
- *                                                the same contact lock. Rows of another portal are refused. The kill switch does not block an
- *                                                undo (an operator may need to undo while the live sync is held).
+ *                                                the same contact lock. Rows of another portal, and rows for a property that is not in the
+ *                                                account's current mapping, are refused. The kill switch does not block an undo (an operator
+ *                                                may need to undo while the live sync is held). Compare-by-value: if the live sync later wrote
+ *                                                the very same value (e.g. the same month), the undo cannot tell and restores the previous one.
  * Needs the account's mapping and HubSpot account to be set (admin route); the account need not be switched on. Run only with the owner's
  * explicit OK (a bulk write to a customer's CRM; CLAUDE.md: data-plane backfills need Harsha before they run).
  */
@@ -51,7 +56,9 @@ import { lockContact } from '../services/hubspotActivityStore';
 import { isCompanyEmail } from '../utils/validation';
 import { exactMatches, planMappingWrite, splitAddresses, type PropertyDef } from '../services/hubspotActivitySync';
 import { crmDb, userDb } from '../services/db';
-import { appendFileSync, closeSync, openSync, readFileSync } from 'fs';
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync } from 'fs';
+import { homedir } from 'os';
+import { dirname, join, resolve } from 'path';
 
 const TABLE_PREFIX = process.env.NODE_ENV === 'development' ? 'Dev-' : '';
 const ENROLLMENTS_TABLE = `${TABLE_PREFIX}AW-SequenceEnrollments`;
@@ -271,6 +278,31 @@ export function openUndoFile(path: string): (row: UndoRow) => void {
   return (row) => appendFileSync(path, `${JSON.stringify(row)}\n`);
 }
 
+export const DEFAULT_UNDO_DIR = join(homedir(), '.agentweb-hubspot-undo');
+
+/** The git checkout that contains `path` (a `.git` in it or any parent), or null. */
+export function gitCheckoutOf(path: string): string | null {
+  let dir = resolve(path);
+  for (;;) {
+    if (existsSync(join(dir, '.git'))) return dir;
+    const up = dirname(dir);
+    if (up === dir) return null;
+    dir = up;
+  }
+}
+
+/** The undo directory, made ready: outside every git checkout, created if needed, owner-only (700). Throws otherwise. */
+export function prepareUndoDir(dir: string): string {
+  const abs = resolve(dir);
+  const repo = gitCheckoutOf(abs);
+  if (repo) throw new Error(`The undo directory ${abs} is inside a git checkout (${repo}); use --undo-dir with a private directory outside it.`);
+  mkdirSync(abs, { recursive: true, mode: 0o700 });
+  chmodSync(abs, 0o700);
+  const st = statSync(abs);
+  if (!st.isDirectory() || (st.mode & 0o077) !== 0) throw new Error(`The undo directory ${abs} is not a private (700) directory.`);
+  return abs;
+}
+
 const UNDO_PROPERTY = /^[a-z][a-z0-9_]{0,99}$/;
 /** Parses an undo file; any malformed line refuses the whole file (an undo must not half-understand what it restores). */
 export function parseUndoFile(text: string): UndoRow[] {
@@ -291,7 +323,7 @@ export function parseUndoFile(text: string): UndoRow[] {
   return rows;
 }
 
-export interface UndoCounts { rows: number; contacts: number; wouldRestore: number; restored: number; changedSince: number; otherPortal: number; notFound: number; lockBusy: number; failed: number }
+export interface UndoCounts { rows: number; contacts: number; wouldRestore: number; restored: number; changedSince: number; otherPortal: number; notMapped: number; notFound: number; lockBusy: number; failed: number }
 
 /** Puts back the previous values of an undo file where the contact still holds exactly what the backfill wrote. Dry run unless `apply`. */
 export async function undoBackfill(userId: string, apply: boolean, rows: UndoRow[], deps: { svc?: HubSpotService; pauseMs?: number } = {}): Promise<UndoCounts> {
@@ -300,10 +332,12 @@ export async function undoBackfill(userId: string, apply: boolean, rows: UndoRow
   if (!config.hubspotAccountId) throw new Error('This account has no HubSpot account chosen (hubspotAccountId).');
   const svc = deps.svc ?? (await HubSpotService.create(userId, config.hubspotAccountId));
   const portalId = String(svc.portalId ?? '');
-  const counts: UndoCounts = { rows: rows.length, contacts: 0, wouldRestore: 0, restored: 0, changedSince: 0, otherPortal: 0, notFound: 0, lockBusy: 0, failed: 0 };
+  const counts: UndoCounts = { rows: rows.length, contacts: 0, wouldRestore: 0, restored: 0, changedSince: 0, otherPortal: 0, notMapped: 0, notFound: 0, lockBusy: 0, failed: 0 };
+  const mapped = new Set(config.mapping.map((m) => m.property)); // only what the backfill can have written
   const byContact = new Map<string, UndoRow[]>();
   for (const row of rows) {
     if (!portalId || row.portal !== portalId) { counts.otherPortal++; continue; }
+    if (!mapped.has(row.property)) { counts.notMapped++; continue; }
     byContact.set(row.contactId, [...(byContact.get(row.contactId) ?? []), row]);
   }
   counts.contacts = byContact.size;
@@ -349,8 +383,8 @@ export async function backfill(
   apply: boolean,
   deps: {
     svc?: HubSpotService; pauseMs?: number; appSourceId?: string | null; emailsFile?: string;
-    /** --apply: where each write is recorded before it is made (default: a new file in the working directory). Tests inject a recorder. */
-    undoOut?: string; undoLog?: (row: UndoRow) => void;
+    /** --apply: the private directory the undo file is created in (default DEFAULT_UNDO_DIR). Tests inject a recorder instead. */
+    undoDir?: string; undoLog?: (row: UndoRow) => void;
     /** Injected instead of reading the live sources (tests). */
     sources?: Partial<Record<SourceName, People>>; undated?: Set<string>; file?: EmailsFileReport;
     own?: { mailboxes: Set<string>; domains: Set<string> }; excluded?: Omit<Exclusions, 'ownMailboxOrDomain'>;
@@ -368,7 +402,7 @@ export async function backfill(
   let undoFile: string | undefined;
   if (apply && !undoLog) {
     if (!svc.portalId) throw new Error('The HubSpot connection has no portal id: --apply refused (the undo file needs it).');
-    undoFile = deps.undoOut ?? `./hubspot-backfill-undo-${svc.portalId}-${new Date().toISOString().replace(/[:.]/g, '-')}.jsonl`;
+    undoFile = join(prepareUndoDir(deps.undoDir ?? DEFAULT_UNDO_DIR), `hubspot-backfill-undo-${svc.portalId}-${new Date().toISOString().replace(/[:.]/g, '-')}.jsonl`);
     undoLog = openUndoFile(undoFile);
   }
   const defs = new Map<string, PropertyDef | null>();
@@ -455,9 +489,9 @@ if (require.main === module) {
   const undoAt = args.indexOf('--undo');
   const undoIn = undoAt >= 0 ? args[undoAt + 1] : undefined;
   if (undoAt >= 0 && (!undoIn || undoIn.startsWith('--'))) { console.error('--undo needs a path'); process.exit(2); }
-  const outAt = args.indexOf('--undo-out');
-  const undoOut = outAt >= 0 ? args[outAt + 1] : undefined;
-  if (outAt >= 0 && (!undoOut || undoOut.startsWith('--'))) { console.error('--undo-out needs a path'); process.exit(2); }
+  const dirAt = args.indexOf('--undo-dir');
+  const undoDir = dirAt >= 0 ? args[dirAt + 1] : undefined;
+  if (dirAt >= 0 && (!undoDir || undoDir.startsWith('--'))) { console.error('--undo-dir needs a path'); process.exit(2); }
   if (undoIn && args.includes('--user') && userId && !userId.startsWith('--')) {
     let rows: UndoRow[];
     try { rows = parseUndoFile(readFileSync(undoIn, 'utf8')); } catch (e: any) { console.error(e?.message ?? 'undo file unreadable'); process.exit(2); }
@@ -468,11 +502,11 @@ if (require.main === module) {
   const srcAt = args.indexOf('--app-source-id');
   const src = srcAt >= 0 ? args[srcAt + 1] : AGENTWEB_HUBSPOT_APP_ID;
   if (!args.includes('--user') || !userId || userId.startsWith('--') || !src || (src !== 'none' && !/^\d{1,20}$/.test(src))) {
-    console.error('Usage: backfill-hubspot-activity-mapping.ts --user <userId> [--apply] [--emails-file <path>] [--app-source-id <id>|none] [--undo-out <path>]\n'
+    console.error('Usage: backfill-hubspot-activity-mapping.ts --user <userId> [--apply] [--emails-file <path>] [--app-source-id <id>|none] [--undo-dir <dir>]\n'
       + '       backfill-hubspot-activity-mapping.ts --user <userId> --undo <file> [--apply]');
     process.exit(2);
   }
-  backfill(userId, apply, { appSourceId: src === 'none' ? null : src, emailsFile, undoOut })
+  backfill(userId, apply, { appSourceId: src === 'none' ? null : src, emailsFile, undoDir })
     .then((c) => { console.log(`${apply ? 'APPLIED' : 'DRY RUN (nothing written; add --apply to write)'}:`, JSON.stringify(c, null, 2)); process.exit(0); })
     .catch((e) => { console.error('Backfill failed:', e?.message ?? e?.name); process.exit(1); });
   }

@@ -380,10 +380,18 @@ async function finish(item: QueueItem, outcome: string, result: Record<string, s
   return outcome;
 }
 
+/** A reason found by guard() to stop before a write. Never a HubSpot failure: no retry classification, no attempt mark cleared. */
+class StopSignal extends Error {}
 /** This holder lost its lease or a lock: it stops at once and leaves the item to whoever has it (or to the next sweep). */
-class HoldLost extends Error { constructor() { super('hold lost'); this.name = 'HoldLost'; } }
-/** The try ran out of its time budget before a write: it is put back for a new try. */
-class DeadlineHit extends Error { constructor() { super('deadline'); this.name = 'DeadlineHit'; } }
+class HoldLost extends StopSignal { constructor() { super('hold lost'); this.name = 'HoldLost'; } }
+/** The try ran out of its time budget before a write: it is put back for a new try (with backoff, at most MAX_DEADLINES times). */
+class DeadlineHit extends StopSignal { constructor() { super('deadline'); this.name = 'DeadlineHit'; } }
+/** The operator switched the kill switch on while this try ran: nothing more is written; the event is held. */
+class KillSwitchHeld extends StopSignal { constructor() { super('kill switch'); this.name = 'KillSwitchHeld'; } }
+
+/** Tries that may run out of time before the event is given up as deadline_exhausted (backoff 5 s doubling, at most 10 minutes: about 2.5 h). */
+export const MAX_DEADLINES = 20;
+export const deadlineBackoffMs = (hits: number): number => Math.min(5_000 * 2 ** Math.max(0, hits - 1), 600_000);
 /** A refusal with an answer (4xx, 429): the create certainly made nothing. A timeout, a network error or a 5xx may have made it. */
 const definitelyNotCreated = (e: any) => { const st = Number(e?.response?.status); return Number.isFinite(st) && st > 0 && st < 500; };
 
@@ -395,9 +403,10 @@ async function processItem(item: QueueItem): Promise<string> {
   const personLock = await lockPerson(item.scope, item.address, LOCK_MS);
   if (!personLock) { await deferActivity(item.id, Date.now() + 20_000, 'lock_busy', item.claimedUntil); return 'lock_busy'; }
   const locks: HeldLock[] = [personLock];
-  /** Right before every write: inside the time budget, and still holding the lease and every lock. */
+  /** Right before every write: inside the time budget, the kill switch off (fresh read), and still holding the lease and every lock. */
   const guard = async () => {
     if (Date.now() - started > DEADLINE_MS) throw new DeadlineHit();
+    if (await isKillSwitchOn({ fresh: true })) throw new KillSwitchHeld();
     if (!(await confirmHold(item.id, item.claimedUntil, locks))) throw new HoldLost();
   };
   let portal = `scope:${item.scope}`;
@@ -456,7 +465,7 @@ async function processItem(item: QueueItem): Promise<string> {
           await svc.patchContactProperties(contact.id, plan.properties);
           wrote = true;
         } catch (err) {
-          if (err instanceof HoldLost || err instanceof DeadlineHit) throw err;
+          if (err instanceof StopSignal) throw err;
           const c = classifyFailure(err);
           if (c.retry) throw err; // the whole item again (the timeline has not been tried yet)
           if (c.code === 'contact_not_found') return await finish(item, 'contact_not_found');
@@ -469,7 +478,7 @@ async function processItem(item: QueueItem): Promise<string> {
               await svc.patchContactProperties(contact.id, { hs_lead_status: plan.properties.hs_lead_status });
               wrote = true;
             } catch (again) {
-              if (again instanceof HoldLost || again instanceof DeadlineHit) throw again;
+              if (again instanceof StopSignal) throw again;
               const c2 = classifyFailure(again);
               if (c2.retry) throw again;
               statusFailed = c2.code;
@@ -506,7 +515,7 @@ async function processItem(item: QueueItem): Promise<string> {
           timelineId = r.id;
           if (r.mode === 'none') warnings.push('timeline_scope_missing');
         } catch (err) {
-          if (!(err instanceof HoldLost) && !(err instanceof DeadlineHit) && definitelyNotCreated(err)) await saveProgress(item.id, { timelineAttempted: false });
+          if (!(err instanceof StopSignal) && definitelyNotCreated(err)) await saveProgress(item.id, { timelineAttempted: false });
           throw err;
         }
       }
@@ -529,9 +538,19 @@ async function processItem(item: QueueItem): Promise<string> {
       console.warn(`[hubspotActivity] event ${item.id.slice(0, 12)}: lease or lock lost before a write; stopped (another holder or the next sweep finishes it)`);
       return 'hold_lost';
     }
+    if (err instanceof KillSwitchHeld) {
+      // Held, not lost: progress already saved stands; the rest is written once the switch is off. The try is given back.
+      await deferActivity(item.id, Date.now() + KILL_DEFER_MS, 'kill_switch', item.claimedUntil);
+      return 'kill_switch';
+    }
     if (err instanceof DeadlineHit) {
-      console.warn(`[hubspotActivity] event ${item.id.slice(0, 12)}: out of time before a write; put back`);
-      await rescheduleActivity(item.id, Date.now() + 5_000, 'deadline', item.claimedUntil);
+      const hits = (item.deadlines ?? 0) + 1;
+      if (hits >= MAX_DEADLINES) {
+        console.warn(`[hubspotActivity] event ${item.id.slice(0, 12)}: out of time on ${hits} tries; given up`);
+        return await finish(item, 'deadline_exhausted', { deadlines: hits });
+      }
+      console.warn(`[hubspotActivity] event ${item.id.slice(0, 12)}: out of time before a write; put back (${hits})`);
+      await rescheduleActivity(item.id, Date.now() + deadlineBackoffMs(hits), 'deadline', item.claimedUntil, { countDeadline: true });
       return 'retry:deadline';
     }
     const c = classifyFailure(err);

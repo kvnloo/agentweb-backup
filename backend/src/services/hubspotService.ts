@@ -2568,30 +2568,34 @@ export class HubSpotService {
   // 15 s timeout so that the worker's lock and lease outlast every write it starts.
 
   /**
-   * Candidate contacts for one address: a contacts search on `email EQ address` and a free-text search (`query`), which HubSpot
-   * documents as covering hs_additional_emails. Results are merged by id. The CALLER must still compare addresses exactly: the
-   * free-text search is fuzzy. `truncated` is set when the free-text search had more than 100 results (an exact match may then be
-   * missing: the caller treats it as ambiguous). Search results can lag recent writes: decide nothing from their property values
-   * (read the matched contact with getContactForActivity).
+   * Candidate contacts for one address: ONE contacts search with two filter groups (OR between groups): `email EQ address`, and
+   * `hs_additional_emails CONTAINS_TOKEN address`. No free-text `query`: it matches by token, so a company domain could bring back every contact
+   * at that company. The CALLER must still compare addresses exactly (exactMatches). `truncated` is set when there are more than 100 results,
+   * and for an address holding `*` (CONTAINS_TOKEN's wildcard), which cannot be searched exactly: the caller treats either as ambiguous.
+   * Search results can lag recent writes: decide nothing from their property values (read the matched contact with getContactForActivity).
    */
   async searchContactsForAddress(address: string, properties: string[]): Promise<Array<{ id: string; properties: Record<string, any> }> & { truncated?: boolean }> {
+    const empty = [] as Array<{ id: string; properties: Record<string, any> }> & { truncated?: boolean };
+    if (address.includes('*')) { empty.truncated = true; return empty; }
     const props = [...new Set(['email', 'hs_additional_emails', ...properties])];
-    const byEmail = await axiosInstance.post(
+    const res = await axiosInstance.post(
       `${HUBSPOT_API_BASE}/crm/v3/objects/contacts/search`,
-      { filterGroups: [{ filters: [{ propertyName: 'email', operator: 'EQ', value: address }] }], properties: props, limit: 20 },
-      { headers: await this.authHeaders(), ...ACTIVITY_CALL } as any,
-    );
-    const byText = await axiosInstance.post(
-      `${HUBSPOT_API_BASE}/crm/v3/objects/contacts/search`,
-      { query: address, properties: props, limit: 100 },
+      {
+        filterGroups: [
+          { filters: [{ propertyName: 'email', operator: 'EQ', value: address }] },
+          { filters: [{ propertyName: 'hs_additional_emails', operator: 'CONTAINS_TOKEN', value: address }] },
+        ],
+        properties: props,
+        limit: 100,
+      },
       { headers: await this.authHeaders(), ...ACTIVITY_CALL } as any,
     );
     const out = new Map<string, { id: string; properties: Record<string, any> }>();
-    for (const r of [...((byEmail.data as any)?.results ?? []), ...((byText.data as any)?.results ?? [])]) {
+    for (const r of (res.data as any)?.results ?? []) {
       if (r && r.id !== undefined && r.id !== null) out.set(String(r.id), { id: String(r.id), properties: r.properties ?? {} });
     }
     const list = [...out.values()] as Array<{ id: string; properties: Record<string, any> }> & { truncated?: boolean };
-    if ((byText.data as any)?.paging?.next?.after || (byEmail.data as any)?.paging?.next?.after) list.truncated = true;
+    if ((res.data as any)?.paging?.next?.after) list.truncated = true;
     return list;
   }
 

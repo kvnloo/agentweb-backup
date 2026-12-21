@@ -50,6 +50,8 @@ export interface QueueItem extends ActivityPayload {
   statusDone?: boolean;
   timelineId?: string;
   timelineAttempted?: boolean;
+  /** How many tries ran out of their time budget (DeadlineHit); capped by the worker. */
+  deadlines?: number;
 }
 
 export const QUEUE_PK = 'hubspot-activity-queue';
@@ -136,6 +138,7 @@ const toQueueItem = (row: any): QueueItem | null => {
     ...(row.statusDone === true ? { statusDone: true } : {}),
     ...(typeof row.timelineId === 'string' && row.timelineId ? { timelineId: row.timelineId } : {}),
     ...(row.timelineAttempted === true ? { timelineAttempted: true } : {}),
+    ...(Number(row.deadlines) > 0 ? { deadlines: Number(row.deadlines) } : {}),
     ...(row.askedStop === true ? { askedToStop: true } : {}),
   };
 };
@@ -223,15 +226,15 @@ const leaseHeld = (claimedUntil: number | undefined) => (claimedUntil === undefi
   ? { cond: 'attribute_exists(pk)', values: {} as Record<string, unknown> }
   : { cond: 'attribute_exists(pk) AND claimedUntil = :cu', values: { ':cu': claimedUntil } as Record<string, unknown> });
 
-export async function rescheduleActivity(id: string, nextAttemptAt: number, reason: string, claimedUntil?: number): Promise<void> {
+export async function rescheduleActivity(id: string, nextAttemptAt: number, reason: string, claimedUntil?: number, opts: { countDeadline?: boolean } = {}): Promise<void> {
   const held = leaseHeld(claimedUntil);
   try {
     await db().update({
       TableName: SMARTLEAD_PUSH_RUNS_TABLE,
       Key: { pk: QUEUE_PK, sk: id },
-      UpdateExpression: 'SET nextAttemptAt = :next, lastError = :why REMOVE claimedUntil',
+      UpdateExpression: `SET nextAttemptAt = :next, lastError = :why${opts.countDeadline ? ', deadlines = if_not_exists(deadlines, :zero) + :one' : ''} REMOVE claimedUntil`,
       ConditionExpression: held.cond,
-      ExpressionAttributeValues: { ':next': nextAttemptAt, ':why': reason.slice(0, 100), ...held.values },
+      ExpressionAttributeValues: { ':next': nextAttemptAt, ':why': reason.slice(0, 100), ...(opts.countDeadline ? { ':zero': 0, ':one': 1 } : {}), ...held.values },
     }).promise();
   } catch (e) {
     if (!isConditional(e)) throw e;
