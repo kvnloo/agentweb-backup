@@ -13,7 +13,7 @@
 
 import { recordSuccessfulSend } from './sentMessageShadow';
 import { resendService } from './resendService';
-import { getEmailProvider, bootstrapEmailProviders, type IEmailService, type SentEmailResult } from './emailProviderService';
+import { getEmailProvider, bootstrapEmailProviders, type IEmailService, type ReplyThread, type SentEmailResult } from './emailProviderService';
 import { CrmSender, SenderProvider, PROVIDER_TO_PLATFORM, isMailboxSender } from './crmSenderTypes';
 import { effectiveDailyLimit, SenderDailyLimitExceededError, SenderLimitUnverifiedError } from './senderUsageTracker';
 import { senderUsageTracker } from './senderUsageTrackerFactory';
@@ -53,6 +53,8 @@ export interface SendAsSenderParams {
    * through). Anything else, a rejection included, sends exactly as without it. Absent for every other caller.
    */
   vetoBeforeDispatch?: () => Promise<boolean>;
+  /** Mailbox senders only (see SendEmailParams.replyThread): send as a real reply in that thread. Ignored for Resend, which cannot cite our own Message-ID. */
+  replyThread?: ReplyThread;
 }
 
 /** ENG-3401: the caller's vetoBeforeDispatch stopped a mailbox send before the provider was called. Nothing was sent. */
@@ -230,6 +232,7 @@ export async function sendAsSender(
         signal: controller.signal,
         ...(params.correlationId ? { correlationId: params.correlationId } : {}),
         ...(params.outreach ? { outreach: params.outreach } : {}),
+        ...(params.replyThread ? { replyThread: params.replyThread } : {}),
       }),
       timeout,
     ]);

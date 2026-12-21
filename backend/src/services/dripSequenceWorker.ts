@@ -29,6 +29,7 @@ import { emailEventsDb } from './emailEventsDb';
 import { isDoNotContact } from '../utils/leadContactStatus';
 import { substituteVariables, injectUnsubscribeUrl, rewriteS3ImageUrls, normalizeYoutubeUrls, unsupportedVariablesInStep } from '../utils/emailVariables';
 import { getMailingAddressOrNull } from './mailingAddress';
+import { planFollowUp } from './sequenceFollowUpThread';
 import { listUnsubscribeHeaders, signOneClickUnsubscribeUrl, signUnsubscribeUrl } from '../utils/unsubscribeUrl';
 import { loadSenderConfig as loadCrmSenderConfig } from './crmSenderService';
 import { CrmSender } from './crmSenderTypes';
@@ -1363,12 +1364,18 @@ async function sendEmailStep(
 
   // Graph's sendMail returns no id, so an Outlook send carries one we choose.
   const correlationId = sender.senderProvider === 'outlook' ? uuidv4() : undefined;
+  // A follow-up to the lead's previous email from this mailbox goes out as a real reply in its thread; anything else is a new email with no "Re:"
+  // (sequenceFollowUpThread). Before the claim renewal, which stays the last thing before the send. Never throws.
+  const followUp = await planFollowUp({
+    userId: enrollment.userId, enrollmentId: enrollment.enrollmentId, sends: enrollment.emailSends, sender, recipient, stepSubject: subject,
+    sequenceId: enrollment.sequenceId, stepNumber: Number(step.stepNumber), msgVars,
+  });
   await holdClaimForSend(enrollment, 'email'); // ENG-3261: the last thing before the send
   let sendResult;
   try {
     sendResult = await sendAsSender(enrollment.userId, sender, {
       to: recipient,
-      subject,
+      subject: followUp.subject,
       html: bodyHtml,
       headers: unsubscribeHeaders,
       outreach: true,
@@ -1377,6 +1384,7 @@ async function sendEmailStep(
       // ENG-3401: after every check of this pass and of sendAsSender (pause, daily limit), right before Gmail is called: a proven reply of the lead that Gmail
       // filed in Spam stops this send. Fail-open: an error or timeout of that check sends exactly as without it. Gmail only; Outlook and Resend are untouched.
       ...(exitOnReply && sender.senderProvider === 'gmail' ? { vetoBeforeDispatch: async () => (await findProvenSpamReply(enrollment)) !== null } : {}),
+      ...(followUp.replyThread ? { replyThread: followUp.replyThread } : {}),
     });
   } catch (error) {
     if ((error as Error)?.name === 'SendVetoedError') return 'replied_in_spam'; // sendAsSender's SendVetoedError: nothing was sent (read by name, as suites that stub sendAsSender have no such class)
