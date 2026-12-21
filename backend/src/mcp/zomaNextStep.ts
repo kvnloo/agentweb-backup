@@ -51,8 +51,8 @@ const SETUP_FAILURE =
 
 /** A Databricks confirm of a spend-raising change without a valid approval code (zomaDatabricksApproval.ts). */
 const DATABRICKS_APPROVAL_NEXT =
-  'Call again without confirm to get a fresh preview with an approval_url. Send the user that link; after they approve the change there, ' +
-  'they give you an approval code. Then repeat the call with confirm=true, the new preview_token and approval_code. Never confirm without their code.';
+  'Call again without confirm to get a fresh preview with an approval_url, and follow its next_step: send the user that link; when they ' +
+  'click Approve, Zoma makes the change itself. Then repeat the call with confirm=true and the new preview_token to get the result.';
 
 /** ENG-3246: asset-tier Meta refusal (metaAdsScope.ts META_ADS_ASSET_ACCESS_MESSAGE). */
 const META_ASSET_ACCESS_REFUSAL = /ad account itself has not granted this person access/i;

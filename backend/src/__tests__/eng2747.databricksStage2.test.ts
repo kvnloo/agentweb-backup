@@ -69,6 +69,9 @@ function makeDeps(redirectUris: (() => Promise<string[] | null>) | string[] | nu
     runZomaTool: jest.fn().mockResolvedValue({ ok: true }),
     getOAuthClientRedirectUris:
       typeof redirectUris === 'function' ? jest.fn(redirectUris) : jest.fn().mockResolvedValue(redirectUris),
+    // Nothing kept for the Approve click: these cases cover the approval-code flow (Approve makes the change:
+    // eng2747.approveMakesChange.test.ts).
+    approvalStore: () => ({ putPending: async () => false, get: async () => null, claim: async () => null, finish: async () => undefined }),
   };
   return { deps: deps as unknown as MetaToolkitGatewayDeps, raw: deps };
 }
@@ -339,11 +342,11 @@ describe('ENG-2747 Databricks tools/list view', () => {
     const dbx = zomaMcpInstructions(true, true, true);
     const other = zomaMcpInstructions(true, true, false);
     expect(dbx).toMatch(/approval_url/);
-    expect(dbx).toMatch(/approval_code/);
+    expect(dbx).toMatch(/click Approve there, Zoma makes the change itself/);
     expect(other).not.toMatch(/approval_url/);
     expect(dbx).not.toMatch(/cannot raise spend|not available on this connection/);
     expect(dbx).toContain('zoma_support_ticket');
-    expect(dbx.replace(/On this connection a change that can raise spend[^]*?give you\. /, '')).toBe(other);
+    expect(dbx.replace(/On this connection a change that can raise spend[^]*?to get the result\. /, '')).toBe(other);
   });
 });
 

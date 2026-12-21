@@ -24,7 +24,7 @@
  *   GET  /api/zoma/plan/callback      sign-in result -> the same Stripe Checkout, or a page saying no plan is needed
  *   GET  /api/zoma/approve            Databricks change-approval link -> Zoma sign-in (mcp/zomaDatabricksApproval.ts)
  *   GET  /api/zoma/approve/callback   sign-in result -> the change to approve (the signed-in user must own it)
- *   POST /api/zoma/approve/decision   Approve -> the approval code; Reject -> nothing changed
+ *   POST /api/zoma/approve/decision   Approve -> makes the change (or the approval code); Reject -> nothing changed
  *
  * None of these read the browser's AgentWeb session: the setup's user always comes from the
  * device item (bound at approval), named by a signed state/link.
@@ -56,7 +56,6 @@ import { openZomaCheckout, recordZomaCheckoutCanceled } from '../mcp/zomaBilling
 import {
   beginApproval,
   completeApprovalSignIn,
-  decideApproval,
   defaultApprovalPageDeps,
   readCookie,
   zomaApprovalCookie,
@@ -66,6 +65,7 @@ import {
   type ApprovalPageDeps,
   type ApprovalPageResult,
 } from '../mcp/zomaDatabricksApproval';
+import { approveAndMakeChange, defaultApprovalExecutionDeps, type ApprovalExecutionDeps } from '../mcp/zomaApprovalExecution';
 import {
   beginZomaPlanStart,
   completeZomaPlanStart,
@@ -217,6 +217,7 @@ export function createZomaRouter(
   linkedInDeps: ZomaLinkedInAdsDeps = defaultZomaLinkedInAdsDeps,
   planDeps: ZomaPlanStartDeps = defaultZomaPlanStartDeps,
   approvalDeps: ApprovalPageDeps = defaultApprovalPageDeps,
+  approvalExecutionDeps: ApprovalExecutionDeps = { ...defaultApprovalExecutionDeps, now: approvalDeps.now, secret: approvalDeps.secret },
 ): Router {
   const router = Router();
 
@@ -400,7 +401,7 @@ export function createZomaRouter(
 
   // Databricks stage 2: a change that can raise spend, previewed from Databricks, is approved here by the signed-in
   // user (zomaDatabricksApproval.ts). GET checks the link and starts the Zoma sign-in; the callback shows the change;
-  // the POST shows the approval code (or that nothing changed). Nothing is stored.
+  // the POST makes the change on Approve (zomaApprovalExecution.ts), or shows the approval code when the preview was not kept.
   const approvalPage = (res: Response, result: ApprovalPageResult) => {
     const title = 'Approve a change to your ads';
     if (result.kind === 'page') return page(res, result.status, result.title, `<p>${escapeHtml(result.text)}</p>`);
@@ -418,15 +419,27 @@ export function createZomaRouter(
         change +
         `<form method="post" action="/api/zoma/approve/decision"><input type="hidden" name="d" value="${escapeHtml(result.sealed)}">` +
         `<input type="hidden" name="s" value="${escapeHtml(result.session)}">` +
-        '<button type="submit" name="decision" value="approve">Approve</button>' +
+        `<button type="submit" name="decision" value="approve">${result.executes ? 'Approve and make this change' : 'Approve'}</button>` +
         '<button type="submit" class="choice center" name="decision" value="reject">Reject</button></form>' +
-        '<p class="fine">Nothing changes until your assistant uses the code you get after approving.</p>');
+        (result.executes
+          ? '<p class="fine">Approving makes this change right away. Nothing changes if you reject it or close this page.</p>'
+          : '<p class="fine">Nothing changes until your assistant uses the code you get after approving.</p>'));
     }
     if (result.kind === 'approved') {
       return page(res, 200, 'Change approved',
         '<p>Approved. Give your assistant this code:</p>' +
         `<p style="font-size:1.6em;font-weight:600;letter-spacing:.08em">${escapeHtml(result.code)}</p>` +
         '<p>Nothing has changed yet: your assistant makes the change after you give it the code. The code works once, for this change only, and expires 15 minutes after the preview.</p>');
+    }
+    if (result.kind === 'made') {
+      const change = result.review
+        ? `<section class="change"><h2>${escapeHtml(result.review.title)}</h2>` +
+          (result.review.rows.length ? `<dl>${result.review.rows.map((r) => `<dt>${escapeHtml(r.label)}</dt><dd>${escapeHtml(r.value)}</dd>`).join('')}</dl>` : '') +
+          '</section>'
+        : `<section class="change"><p class="text">${escapeHtml(result.preview)}</p></section>`;
+      return page(res, 200, result.unconfirmed ? 'Change not confirmed' : result.success ? 'Change made' : 'Change not made',
+        `<p>${escapeHtml(result.message)}</p>` + change +
+        '<p class="fine">You can close this page. Your assistant can see the result.</p>');
     }
     if (result.kind === 'rejected') {
       return page(res, 200, 'Change rejected', '<p>Rejected. Nothing was changed. You can close this page and tell your assistant you said no.</p>');
@@ -473,9 +486,9 @@ export function createZomaRouter(
     }
   });
 
-  router.post('/approve/decision', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), (req: Request, res: Response) => {
+  router.post('/approve/decision', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
     try {
-      return approvalPage(res, decideApproval({ d: req.body?.d, s: req.body?.s, decision: req.body?.decision }, approvalDeps));
+      return approvalPage(res, await approveAndMakeChange({ d: req.body?.d, s: req.body?.s, decision: req.body?.decision }, approvalExecutionDeps));
     } catch (error) {
       return failPage(res, 'change_approval_decision', error);
     }

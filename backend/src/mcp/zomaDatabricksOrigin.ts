@@ -39,8 +39,8 @@ export function isDatabricksClient(redirectUris: readonly string[] | null | unde
 const APPROVAL_CODE_PROPERTY = {
   type: 'string',
   description:
-    "Only when confirming a change whose preview returned approval_url: the approval code (ZA-…) the user got after approving the change " +
-    'at that link. Never invent one; without it a change that can raise spend is refused.',
+    'Only when a preview result or the user gave you an approval code (ZA-…): pass it when confirming that change. Never invent one; ' +
+    'a change that can raise spend is otherwise made only when the user clicks Approve at its approval_url.',
 } as const;
 
 /**
