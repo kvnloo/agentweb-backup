@@ -128,6 +128,12 @@ describe('PUT /:id (update)', () => {
     await request(app).put('/seq_1').send({ sendWindow: { days: [1], startHour: 8, endHour: 12 } });
     expect(dripSequenceDb.updateSequence.mock.calls[0][2].sendWindow.timezone).toBe('America/New_York');
   });
+  it("a partial window is never completed from another user's stored window", async () => {
+    dripSequenceDb.getSequence.mockResolvedValue(seq([goodStep], { userId: 'someone-else', sendWindow: { ...NY, days: [0, 6] } }));
+    const res = await request(app).put('/seq_1').send({ sendWindow: { startHour: 8 } });
+    expect(res.status).toBe(400);
+    expect(dripSequenceDb.updateSequence).not.toHaveBeenCalled();
+  });
   it('refuses an invalid window with 400 and writes nothing', async () => {
     const res = await request(app).put('/seq_1').send({ sendWindow: { days: [9], startHour: 9, endHour: 17 } });
     expect(res.status).toBe(400);
