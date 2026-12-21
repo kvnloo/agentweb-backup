@@ -73,6 +73,7 @@ import { getJwtSecret } from '../config/jwt';
 import type { MetaFinalizeResult, MetaAdAccountSelection } from '../services/metaOAuthFinalize';
 import { MCP_CONSENT_SIGNUP_SOURCE, validateRef, validateChoice, ZOMA_DEVICE_OAUTH_CLIENT_ID } from '../services/journeyAttribution';
 import { aliasJourney, anonymousSetupId, trackJourney } from '../services/journeyTracking';
+import { safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import { noteProductUse, noteSignup, zomaMilestone } from '../services/journeyMilestones';
 import { ZOMA_AGENT_CONTINUES } from './zomaPageText';
 import { clearZomaConnectFailure, defaultZomaConnectFailureStore, isSpentAuthorizationCode, noteZomaConnectFailure, type ZomaConnectFailureStore } from './zomaConnectFailure';
@@ -233,10 +234,12 @@ const mcpUrl = (deps: ZomaDeviceFlowDeps) => `${deps.backendUrl().replace(/\/+$/
 
 // ─── 1. Start ─────────────────────────────────────────────────────────────────
 
-export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlowDeps, opts: { ref?: unknown; chose?: unknown } = {}) {
+export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlowDeps, opts: { ref?: unknown; chose?: unknown; trackingCode?: unknown } = {}) {
   const now = deps.now();
   const ref = validateRef(opts.ref);
   const chose = validateChoice(opts.chose);
+  // Optional `aim_code`: only a safe token is kept; anything else is dropped and setup starts anyway.
+  const trackingCode = safeTrackingCode(opts.trackingCode);
   for (let attempt = 0; attempt < 5; attempt++) {
     const deviceCode = crypto.randomBytes(32).toString('base64url');
     const userCode = newUserCode();
@@ -252,6 +255,7 @@ export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlo
       events: [],
       ...(ref ? { ref } : {}),
       ...(chose ? { chose } : {}),
+      ...(trackingCode ? { trackingCode } : {}),
     });
     if (!created) continue; // user_code collision
     await track(deps, deviceId, undefined, 'setup_started', 'ok');
@@ -308,6 +312,9 @@ export async function beginVerification(rawUserCode: unknown, deps: ZomaDeviceFl
   // ENG-2906: RFC 8707 resource names the product; ref rides to the auth code / signup.
   authorize.searchParams.set('resource', mcpUrl(deps));
   if (device.ref) authorize.searchParams.set('ref', device.ref);
+  // The authorize route forwards it to the consent page, which hands it to registration (signup attribution).
+  const trackingCode = safeTrackingCode(device.trackingCode);
+  if (trackingCode) authorize.searchParams.set(TRACKING_CODE_PARAM, trackingCode);
   return { ok: true, redirect: authorize.toString() };
 }
 

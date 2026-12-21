@@ -1,7 +1,7 @@
 /**
  * ZOMA_YOUTUBE_ADS_ENABLED — YouTube Ads, read only. Invariants:
  *   - one variable, strict states, and it needs Google on; off, the product is what Meta, Google and X alone produce;
- *   - youtube_ads_read is a read: read scope, no paywall, read-only on Databricks, one metering event on the Google
+ *   - youtube_ads_read is a read: read scope, no paywall, listed on Databricks, one metering event on the Google
  *     platform carrying the tool name; a call that reports failure is not metered;
  *   - a write attempt is refused before any account lookup or Google call, and in read mode youtube_ads_write is refused too;
  *   - every query is a fixed GAQL string: a hostile id never reaches Google;
@@ -31,7 +31,7 @@ import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 import { getMetaToolkitManifest } from '../mcp/metaToolkitManifest';
 import { getGoogleToolkitManifest } from '../mcp/googleToolkitManifest';
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
-import { databricksToolView, isDatabricksAllowedCall } from '../mcp/zomaDatabricksReadOnly';
+import { databricksToolView } from '../mcp/zomaDatabricksOrigin';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
 import { youtubeAdsMode, youtubeAdsToolkitEnabled } from '../mcp/zomaToolDefinitions';
 import { assertYouTubeAdsToolkitCall } from '../mcp/youtubeAdsToolkitManifest';
@@ -151,8 +151,7 @@ describe('flag "read": youtube_ads_read is a read and there is no write tool', (
     expect(zomaSkillDoc(doc)).not.toContain('zoma-youtube:');
   });
 
-  it('is allowed and listed on Databricks (a read)', () => {
-    expect(isDatabricksAllowedCall('youtube_ads_read', { entity_type: 'CAMPAIGN', action: 'LIST' })).toBe(true);
+  it('is listed on Databricks', () => {
     expect(databricksToolView(toolkitManifest(false)).map((t: any) => t.name)).toContain('youtube_ads_read');
   });
 

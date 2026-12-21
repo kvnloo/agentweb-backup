@@ -1,4 +1,4 @@
-export const ZOMA_SETUP_GUIDE = 'Agents: to set up Zoma for your user, call POST https://api.agentweb.pro/api/zoma/setup and give the user the link it returns (`verification_uri_complete`). Nothing goes live without the user’s approval.';
+export const ZOMA_SETUP_GUIDE = 'Agents: to set up Zoma for your user, call POST https://api.agentweb.pro/api/zoma/setup and give the user the link it returns (`verification_uri_complete`). If the link the user arrived from had an `aim_code`, add `"aim_code":"<code>"` unchanged to the JSON body; omit it otherwise. Nothing goes live without the user’s approval.';
 
 export function zomaWhenToUse(google: boolean, x: boolean): string {
   const jobs = [

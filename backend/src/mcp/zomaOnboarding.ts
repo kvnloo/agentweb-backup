@@ -171,9 +171,9 @@ export interface ZomaReadiness {
   /** ENG-3134: Zoma's guide. */
   docs_url?: string;
   /**
-   * A Databricks-origin connection (zomaDatabricksReadOnly.ts). Since Databricks stage 1 it can make changes
-   * that cannot raise spend, which are free, so writes_enabled ignores the payment method and nothing that only
-   * matters for turning ads on (payment method, plan) is a step. ENG-3225 had made it read-only.
+   * A Databricks-origin connection (zomaDatabricksOrigin.ts). Since Databricks stage 2 it has the same setup,
+   * plan and tools as every client; changes that can raise spend also need the user's approval in the browser
+   * (zomaDatabricksApproval.ts), which ZOMA_DATABRICKS_STATUS_NOTE explains.
    */
   databricks?: true;
   /**
@@ -460,7 +460,7 @@ export async function getZomaReadiness(
   const payment: ZomaReadiness['payment'] = zomaPaymentMethodRequired() ? { ready: false } : { ready: false, required: false };
   try {
     payment.ready = await hasPaymentMethod(user, userId, deps);
-    if (!payment.ready && mintLinks && !databricks && !restrictsInChatSelling(audience)) payment.link = await paymentSetupLink(user, userId, deps);
+    if (!payment.ready && mintLinks && !restrictsInChatSelling(audience)) payment.link = await paymentSetupLink(user, userId, deps);
   } catch (error) {
     // Fail closed: an unreadable payment state never enables writes.
     payment.ready = false;
@@ -481,7 +481,6 @@ export async function getZomaReadiness(
 
   // A connection without a recorded ads_management grant reads fine, but the write gate refuses every
   // change on it and tells the user to get a reconnect link from zoma_status, so offer that link here.
-  // Read-only callers never change ads, so it does not apply to them.
   // ENG-3246: an asset-tier refusal (ad account not shared with this person) is not fixed by reconnecting.
   const lackingAdsPermission = meta.accounts
     .filter((a, i) => a.ads_management !== 'granted' && (accounts[i]?.config as any)?.ads_scope_tier !== 'asset')
@@ -498,9 +497,7 @@ export async function getZomaReadiness(
     }
   }
 
-  // Databricks can only make changes that cannot raise spend (no go-live), and those are free: no payment needed.
-  const paidOrFree = databricks || payment.ready;
-  const writes_enabled = paidOrFree && meta.ready && meta.accounts.some((a) => a.ads_management === 'granted');
+  const writes_enabled = payment.ready && meta.ready && meta.accounts.some((a) => a.ads_management === 'granted');
   let blocker = metaPageBlocker(accounts);
   if (blocker && mintLinks) {
     try {
@@ -523,7 +520,7 @@ export async function getZomaReadiness(
       available: true,
       ready: google.length > 0,
       accounts: google.map(summarizeGoogle),
-      writes_enabled: paidOrFree && google.length > 0,
+      writes_enabled: payment.ready && google.length > 0,
     };
     if (!g.ready && mintLinks) {
       try {
@@ -541,7 +538,7 @@ export async function getZomaReadiness(
       available: true,
       ready: xAccounts.length > 0,
       accounts: xAccounts.map((a) => ({ account_id: String((a.config as any)?.ad_account_id ?? a.account_id), name: a.account_name, currency: (a.config as any)?.currency })),
-      writes_enabled: paidOrFree && xAccounts.length > 0,
+      writes_enabled: payment.ready && xAccounts.length > 0,
     };
     if (!x.ready && mintLinks) {
       try {
@@ -566,7 +563,7 @@ export async function getZomaReadiness(
       available: true,
       ready: readReady.length > 0,
       accounts: liAccounts.map((a) => ({ account_id: a.account_id, name: a.account_name, currency: (a.config as any)?.currency })),
-      writes_enabled: writesOn && paidOrFree && canChange,
+      writes_enabled: writesOn && payment.ready && canChange,
       ...(!writesOn ? { reason: 'linkedin_standard_tier_pending' as const } : readReady.length > 0 && !canChange ? { reason: 'linkedin_reconnect_for_changes' as const } : {}),
     };
     if (mintLinks && (!li.ready || li.reason === 'linkedin_reconnect_for_changes')) {
@@ -583,25 +580,21 @@ export async function getZomaReadiness(
   if (failure && (failure.platform === 'meta' || readiness[failure.platform]?.available)) {
     readiness.connect_failure = failure;
   }
-  if (mintLinks && deps.getPlan && !databricks) {
+  if (mintLinks && deps.getPlan) {
     const plan = await deps.getPlan(userId, audience);
     if (plan) readiness.plan = plan;
-  } else if (opts.planState && deps.getPlan && !databricks && adsExperience !== null && adsExperience !== 'not_interested') {
+  } else if (opts.planState && deps.getPlan && adsExperience !== null && adsExperience !== 'not_interested') {
     // Same rule as the minting read above, so a wait never sees a plan step the plain status does not show.
     // zoma_status wait: plan state only (no Checkout session), to see a plan the user just started.
     const plan = await deps.getPlan(userId, { mintLink: false });
     if (plan) readiness.plan = plan;
   }
-  // A Databricks caller never needs a payment method: reads and its changes work without one.
-  readiness.next_step = nextStep(adsExperience, databricks ? { ready: true } : payment, meta, readiness.google_ads, readiness.x_ads, readiness.linkedin_ads, audience)
+  readiness.next_step = nextStep(adsExperience, payment, meta, readiness.google_ads, readiness.x_ads, readiness.linkedin_ads, audience)
     ?? (blocker ? formatMetaPageBlocker(blocker) : null)
     ?? (meta.reason === 'meta_reconnect_for_changes' && adsExperience !== null && adsExperience !== 'not_interested'
       ? metaReconnectForChangesText(meta.link, meta.reconnect_account_ids, meta.accounts.length)
       : null);
-  if (databricks) {
-    readiness.payment = { ready: payment.ready, required: false };
-    readiness.databricks = true;
-  }
+  if (databricks) readiness.databricks = true;
   readiness.docs_url = zomaDocsUrl(deps);
   return readiness;
 }
@@ -792,11 +785,12 @@ export function formatZomaUsage(
   return lines.join('\n');
 }
 
-/** ENG-3225: what zoma_status tells a read-only (Databricks) caller in place of any change wording. */
+/** ENG-3225 / Databricks stage 2: what zoma_status adds for a Databricks caller (the approval step for spend-raising changes). */
 export const ZOMA_DATABRICKS_STATUS_NOTE =
-  'From Databricks, Zoma reads and reports, and makes changes that cannot raise spend: creating paused or draft items, pausing, ' +
-  'editing names, targeting and ads, and audiences. Turning ads on, budget, bid or schedule changes and deletes are not available here yet; ' +
-  'they need Zoma connected from Claude, ChatGPT, Codex or Cursor.';
+  'From Databricks, Zoma works as it does everywhere: every change is previewed first. A change that can raise spend ' +
+  '(turning ads on, budget, bid or schedule changes, boosting a post, experiments) also needs the user\'s approval: its ' +
+  'preview returns an approval_url, and when the user clicks Approve there, Zoma makes the change itself. Then repeat ' +
+  'the call with confirm=true and the preview_token to get the result.';
 
 /**
  * zoma_status wait=true: the agent hands the user a setup link (Meta, Google, X, LinkedIn, payment) and then
@@ -1036,7 +1030,6 @@ export async function runZomaTool(
     return { summary: `${lead}\n\n${waited.changed ? withWaitHint(summary, readiness, setupState) : summary}`, ...readiness, setup_state: setupState, waited };
   }
   if (name === 'zoma_support_ticket') {
-    if (context.databricks) throw new ZomaNotReadyError('Support tickets are not available from Databricks.');
     const text = args && typeof args === 'object' && 'description' in args ? args.description : null;
     if (typeof text !== 'string' || !text.trim() || text.trim().length > 2000 ||
         /\bbearer\s+[\w.+/~=-]{12,}|(?:access_token|password|api[_-]?key|cookie)\s*[:=]\s*\S+|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{10,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+/i.test(text)) {

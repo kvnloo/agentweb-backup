@@ -434,9 +434,12 @@ router.post('/email', async (req: Request, res: Response) => {
         }
         // ENG-3401: a direct send to exactly one lead of ours carries its unsubscribe link (and List-Unsubscribe where the provider can set it).
         let unsubscribe: { body: string; headers?: Record<string, string> };
+        let mailingAddress: string | null = null;
         try {
           const { unsubscribeForDirectSend } = await import('../services/directSendUnsubscribe');
-          unsubscribe = await unsubscribeForDirectSend({ userIds: [userId(req), ownerUserId], to: req.body.to, cc: req.body.cc, bcc: req.body.bcc, body: String(req.body.body ?? ''), isHtml: req.body.is_html });
+          const { getMailingAddressOrNull } = await import('../services/mailingAddress');
+          mailingAddress = await getMailingAddressOrNull(ownerUserId); // CAN-SPAM: the company address in the same footer (the mailbox owner's account)
+          unsubscribe = await unsubscribeForDirectSend({ userIds: [userId(req), ownerUserId], to: req.body.to, cc: req.body.cc, bcc: req.body.bcc, body: String(req.body.body ?? ''), isHtml: req.body.is_html, mailingAddress });
         } catch (e) {
           console.error('[emmaApi] unsubscribe link could not be prepared, not sending:', e instanceof Error ? e.name : 'UnknownError');
           return res.status(503).json({ code: 'unsubscribe_unavailable', message: 'Not sent: the unsubscribe link for this lead could not be prepared, so nothing was sent. Try again shortly.' });
@@ -460,6 +463,11 @@ router.post('/email', async (req: Request, res: Response) => {
         const { recordSuccessfulSend } = await import('../services/sentMessageShadow');
         recordSuccessfulSend({ channel: 'email', userId: ownerUserId, recipients: [req.body.to, req.body.cc, req.body.bcc].flat().filter((v): v is string => typeof v === 'string' && !!v), providerId: sendResult.messageId, adapter: 'emmaApi:email' });
         result = { success: true, messageId: sendResult.messageId, threadId: sendResult.threadId };
+        // An email to a lead went out without the company mailing address: say so, and where to add it.
+        if (unsubscribe.headers && !mailingAddress) {
+          const { MAILING_ADDRESS_MISSING_NOTE } = await import('../services/mailingAddress');
+          result = { ...result, mailingAddressMissing: true, note: MAILING_ADDRESS_MISSING_NOTE };
+        }
         break;
       }
       default:

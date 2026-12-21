@@ -19,7 +19,7 @@ import { getMetaToolkitManifest, MetaToolkitRefusal } from '../mcp/metaToolkitMa
 import { googleToolkitEnabled, linkedInAdsOfferedTo, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsMediaEnabled, xAdsMediaEnabledForUser, xAdsToolkitEnabled, youtubeAdsToolkitEnabled, youtubeAdsWritesEnabled } from '../mcp/zomaToolDefinitions';
 import type { ZomaDirectoryClient } from '../mcp/zomaDirectoryClients';
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
-import { databricksToolView } from '../mcp/zomaDatabricksReadOnly';
+import { databricksToolView } from '../mcp/zomaDatabricksOrigin';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
 import { recordToolListRead } from '../services/signupAttributionService';
 import { metaCatalogsEnabledForUserId, metaCatalogsOnForEveryone } from '../mcp/zomaCatalogAccess';
@@ -46,7 +46,7 @@ export function zomaNotConnectedMessage(ref?: string | null, trackingCode?: stri
   const poll = `${api}/api/zoma/setup/poll`;
   return [
     'Zoma is not connected. If your MCP client has its own Connect or Sign in button for Zoma, ask the user to use that. Otherwise:',
-    `1. POST {"chose":"<how>"} as JSON to ${start}. Set "chose" to how Zoma was picked, if you know: user_named, searched, memory, in_project or unsure. Omit it otherwise.`,
+    `1. POST {"chose":"<how>"} as JSON to ${start}. Set "chose" to how Zoma was picked, if you know: user_named, searched, memory, in_project or unsure. Omit it otherwise. If the link the user arrived from had an aim_code, add "aim_code":"<code>" unchanged.`,
     '2. Show the user verification_uri_complete and user_code from the answer. Keep device_code private.',
     `3. POST {"device_code":"..."} as JSON to ${poll} every "interval" seconds. Relay any question or link it returns to the user.`,
     '4. When it returns access_token, send it as "Authorization: Bearer <access_token>" (in an MCP client, add it to this server) and call zoma_status. Never show the token.',
@@ -139,7 +139,7 @@ export function toolkitManifest(
 }
 
 /**
- * ENG-2747 (option B): Databricks-origin callers see only the tools they may call.
+ * Databricks stage 2: Databricks-origin callers see every tool, and confirming tools also take approval_code.
  * ENG-3155: the measurement report tools are listed when the flag is on or this caller is allowlisted.
  */
 async function toolsFor(caller: { userId: string; databricksOrigin?: boolean; directoryClient?: ZomaDirectoryClient }) {
@@ -311,29 +311,26 @@ function toolResultContent(result: unknown, nextStep: string | null) {
 export function zomaMcpInstructions(
   google: boolean = googleToolkitEnabled(),
   linkedin: boolean = linkedInAdsToolkitEnabled(),
-  // A Databricks-origin connection: reads and changes that cannot raise spend only (zomaDatabricksReadOnly.ts).
+  // A Databricks-origin connection: same tools; spend-raising changes need the user's approval (zomaDatabricksApproval.ts).
   databricks = false,
 ): string {
   const others = [google ? 'Google' : '', linkedin ? 'LinkedIn' : ''].filter(Boolean);
   const names = `Meta (Facebook and Instagram)${others.length ? ` and ${others.join(' and ')}` : ''}`;
   return [
-    ...(databricks ? [] : [zomaWhenToUse(google, xAdsToolkitEnabled())]),
+    zomaWhenToUse(google, xAdsToolkitEnabled()),
     'Call zoma_status first.',
-    databricks
-      ? `Zoma connects to the user's ${names} ads. On this connection it reports and makes changes that cannot raise spend.`
-      : `Zoma connects to the user's ${names} ads.`,
+    `Zoma connects to the user's ${names} ads.`,
     'It covers how the ads are doing and what they spent, why ads aren\'t spending, delivering or got rejected, ' +
       // ENG-3226: no client lists Ad Library search (zomaUnavailableTools.ts), so competitor ads are not offered.
-      (databricks
-        ? 'pausing ads, creating paused or draft campaigns, editing names, targeting and ads, and audiences and retargeting.'
-        : 'pausing or changing ads, budgets or targeting, and audiences and retargeting.'),
-    ...(databricks ? [] : ['Only with write access: for suspected Zoma bugs or persistent failures, you can call zoma_support_ticket once with the tool, reproduction steps and expected vs actual results. Omit secrets, personal data and raw logs. Give the user the returned ticket ID.']),
+      'pausing or changing ads, budgets or targeting, and audiences and retargeting.',
+    'Only with write access: for suspected Zoma bugs or persistent failures, you can call zoma_support_ticket once with the tool, reproduction steps and expected vs actual results. Omit secrets, personal data and raw logs. Give the user the returned ticket ID.',
     'zoma_status shows the connection and setup state and the next setup step. Before anything is set up, that step is one question about ' +
       'how familiar the user is with ads; call zoma_status again with ads_experience set to their answer to get the following step (usually the Meta connect link). Setup links are made for this user; pass them on unchanged.',
     'Once an ad account is connected, zoma_ads_report answers spend, impressions, clicks, CTR, CPC, conversions and ROAS by campaign for any date range. ' +
+      'Every change to ads is a two-step preview → confirm; never confirm without the user\'s explicit approval. ' +
       (databricks
-        ? 'Every change is a two-step preview → confirm; never confirm without the user\'s explicit approval. Turning ads on, changing a budget, bid or schedule, and deleting are not available on this connection: never offer them, and if the user asks for one, say it needs Zoma connected from Claude, ChatGPT, Codex or Cursor. '
-        : 'Every change to ads is a two-step preview → confirm; never confirm without the user\'s explicit approval. ') +
+        ? 'On this connection a change that can raise spend also needs the user\'s approval in their browser: its preview returns an approval_url; send it to the user. When they click Approve there, Zoma makes the change itself; then repeat the call with confirm=true and the preview_token to get the result. '
+        : '') +
       'Each tool response ends with the next step to take.',
   ].join('\n');
 }

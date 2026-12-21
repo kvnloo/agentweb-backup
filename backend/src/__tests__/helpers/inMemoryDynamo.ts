@@ -618,6 +618,14 @@ export class InMemoryDynamo {
             const store = self.store(params.TableName);
             const key = keyOf(self.schema(params.TableName), params.Key);
             const old = store.get(key);
+            // A conditional delete (a lock released only by its holder's token) is refused like the real service refuses it.
+            if (params.ConditionExpression) {
+              const values = params.ExpressionAttributeValues || {};
+              assertPlaceholdersResolved(params.ConditionExpression, values);
+              if (!evaluateCondition(params.ConditionExpression, old, params.ExpressionAttributeNames || {}, values)) {
+                throw Object.assign(new Error('The conditional request failed'), { code: 'ConditionalCheckFailedException' });
+              }
+            }
             store.delete(key);
             // ReturnValues: 'ALL_OLD' answers with the item that was deleted, and with nothing when there was none: how a caller learns
             // whether a delete found a row.

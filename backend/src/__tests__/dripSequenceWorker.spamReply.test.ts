@@ -77,6 +77,8 @@ import { dripSequenceDb } from '../services/dripSequenceDb';
 import { crmDb, userDb } from '../services/db';
 import { emailEventsDb } from '../services/emailEventsDb';
 import { settingsService } from '../services/settingsService';
+/** The spam check's own metadata reads: not the follow-up's read of the previous send it replies to (sequenceFollowUpThread: Message-ID, References, Subject). */
+const spamCheckReads = () => mockMessageGet.mock.calls.filter((c) => c[0].format === 'metadata' && !(c[0].metadataHeaders ?? []).includes('References'));
 import * as spamCheck from '../services/dripSpamReplyCheck';
 
 const db = dripSequenceDb as jest.Mocked<typeof dripSequenceDb>;
@@ -241,7 +243,7 @@ describe('a proven reply in Gmail Spam stops the next step right before it goes 
     expect(mainCalls().map((c) => c[0].q)).toEqual([MAIN_QUERY]);
     expect(spamCalls()).toHaveLength(1);
     expect(spamCalls()[0][0]).toEqual({ userId: 'me', q: SPAM_QUERY, maxResults: 10, includeSpamTrash: true });
-    const metadataReads = mockMessageGet.mock.calls.filter((c) => c[0].format === 'metadata').map((c) => c[0].id).sort();
+    const metadataReads = spamCheckReads().map((c) => c[0].id).sort();
     expect(metadataReads).toEqual(['gm-1', 'gm-9']);
     // the Spam check runs after main's reads of this pass (the conversation and main's search)
     expect(mockList.mock.invocationCallOrder[mockList.mock.calls.findIndex((c) => isSpamQuery(c[0].q))]).toBeGreaterThan(mockThreadGet.mock.invocationCallOrder[0]);
@@ -252,7 +254,7 @@ describe('a proven reply in Gmail Spam stops the next step right before it goes 
     await processDueEnrollments();
     expect(step2Sent()).toBe(true);
     expect(spamCalls()).toHaveLength(1);
-    expect(mockMessageGet.mock.calls.filter((c) => c[0].format === 'metadata')).toHaveLength(0);
+    expect(spamCheckReads()).toHaveLength(0);
     expect(db.exitEnrollment).not.toHaveBeenCalled();
   });
 });

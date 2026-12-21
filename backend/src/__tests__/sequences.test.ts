@@ -31,6 +31,13 @@ jest.mock('../services/agentMode/linkedInDailyVolumeGate', () => ({
   resolveLinkedInAccountForWrite: (...args: any[]) => mockResolveLinkedInAccountForWrite(...args),
 }));
 
+// The company mailing address gate (CAN-SPAM) has its own suite (sequences.mailingAddress.test.ts): here every account has one.
+jest.mock('../services/mailingAddress', () => ({
+  ...jest.requireActual('../services/mailingAddress'),
+  mailingAddressRefusal: jest.fn(async () => null),
+  isMailingAddressMissing: jest.fn(async () => false),
+}));
+
 jest.mock('../services/settingsService', () => {
   const getSetting = jest.fn();
   // ENG-3401: the same stored value as getSetting, read consistently (a mailbox send checks its limit on it).

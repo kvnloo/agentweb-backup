@@ -1386,3 +1386,82 @@ describe('B1-M: which failure decides the hold', () => {
     expect(held('e1')![6]).toMatchObject({ busyCount: 1 });
   });
 });
+
+describe('a follow-up is a real Gmail reply in the thread, and a reply to it still stops the sequence (CAN-SPAM)', () => {
+  const rawOf = (call: any[]) => Buffer.from(call[0].requestBody.raw, 'base64url').toString();
+  const headerOf = (raw: string, name: string) => new RegExp(`^${name}: (.*)$`, 'mi').exec(raw.split('\r\n\r\n')[0])?.[1];
+  const outbound2 = {
+    ...outbound, id: 'gm-3', internalDate: String(Date.parse('2026-12-03T10:00:00Z')),
+    payload: { ...outbound.payload, headers: header({ From: MAILBOX, To: LEAD, Subject: 'Re: Step 1', 'Message-ID': '<out-2@mail.gmail.com>', 'In-Reply-To': '<out-1@mail.gmail.com>' }) },
+  };
+  /** Steps 2 and 3 have no subject of their own: they follow up in step 1's thread. */
+  const followUpSequence = () => ({ ...sequence(), steps: sequence().steps.map((s) => (s.stepNumber === 1 ? s : { ...s, subject: '' })) });
+  /** What getReplyThread reads of the previous send (format metadata, Message-ID/References/Subject). */
+  const metadataOf = (msg: any) => ({ data: { id: msg.id, threadId: msg.threadId, payload: { headers: msg.payload.headers } } });
+
+  beforeEach(() => {
+    db.getSequence.mockResolvedValue(followUpSequence() as any);
+    mockMessageGet.mockImplementation(async ({ id }: { id: string }) => metadataOf(id === 'gm-3' ? outbound2 : outbound));
+    mockSend.mockResolvedValueOnce({ data: { id: 'gm-1', threadId: 'th-1' } }).mockResolvedValueOnce({ data: { id: 'gm-3', threadId: 'th-1' } });
+  });
+
+  it('step 2 goes into step 1\'s thread with In-Reply-To, References and "Re: <step 1 subject>"', async () => {
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(2);
+    const [, second] = mockSend.mock.calls;
+    expect(second[0].requestBody.threadId).toBe('th-1');
+    const raw = rawOf(second);
+    expect(headerOf(raw, 'Subject')).toBe('Re: Step 1');
+    expect(headerOf(raw, 'In-Reply-To')).toBe('<out-1@mail.gmail.com>');
+    expect(headerOf(raw, 'References')).toBe('<out-1@mail.gmail.com>');
+    expect(mockMessageGet).toHaveBeenCalledWith(expect.objectContaining({ id: 'gm-1', format: 'metadata', metadataHeaders: ['Message-ID', 'References', 'Subject'] }), expect.anything());
+    expect(enrollment.emailSends[1]).toEqual({ provider: 'gmail', accountId: MAILBOX, messageId: 'gm-3', threadId: 'th-1', to: LEAD });
+  });
+
+  it('the lead answers the threaded step 2: step 3 is never sent and the enrollment ends as engagement', async () => {
+    await sendStep1ThenRunStep2();
+    expect(mockSend).toHaveBeenCalledTimes(2);
+    mockThreadGet.mockResolvedValue({ data: { id: 'th-1', messages: [outbound, outbound2, { ...inbound({ 'In-Reply-To': '<out-2@mail.gmail.com>', Subject: 'Re: Step 1' }, 'Sure, Tuesday works.'), id: 'gm-4', internalDate: String(Date.parse('2026-12-04T10:00:00Z')) }] } });
+    const stats = await processDueEnrollments();
+    expect(mockSend).toHaveBeenCalledTimes(2);
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(stats).toMatchObject({ sent: 0, exited: 1 });
+  });
+
+  it('the previous email is gone (404): step 2 goes as a new email with step 1\'s subject, never "Re:"', async () => {
+    mockMessageGet.mockRejectedValue(Object.assign(new Error('Requested entity was not found.'), { code: 404 }));
+    await sendStep1ThenRunStep2();
+    const raw = rawOf(mockSend.mock.calls[1]);
+    expect(mockSend.mock.calls[1][0].requestBody.threadId).toBeUndefined();
+    expect(headerOf(raw, 'Subject')).toBe('Step 1');
+    expect(headerOf(raw, 'In-Reply-To')).toBeUndefined();
+  });
+
+  it('step 3 answers step 2: In-Reply-To is step 2\'s Message-ID and References carry the whole chain; one read per follow-up', async () => {
+    mockSend.mockReset()
+      .mockResolvedValueOnce({ data: { id: 'gm-1', threadId: 'th-1' } })
+      .mockResolvedValueOnce({ data: { id: 'gm-3', threadId: 'th-1' } })
+      .mockResolvedValueOnce({ data: { id: 'gm-5', threadId: 'th-1' } });
+    const step2Meta = { ...outbound2, payload: { ...outbound2.payload, headers: header({ Subject: 'Re: Step 1', 'Message-ID': '<out-2@mail.gmail.com>', References: '<out-1@mail.gmail.com>' }) } };
+    mockMessageGet.mockImplementation(async ({ id }: { id: string }) => metadataOf(id === 'gm-3' ? step2Meta : outbound));
+    mockThreadGet.mockImplementation(async () => ({ data: { id: 'th-1', messages: [outbound, outbound2] } }));
+    await sendStep1ThenRunStep2();
+    mockMessageGet.mockClear();
+    await processDueEnrollments();
+    expect(mockSend).toHaveBeenCalledTimes(3);
+    const raw = rawOf(mockSend.mock.calls[2]);
+    expect(headerOf(raw, 'Subject')).toBe('Re: Step 1');
+    expect(headerOf(raw, 'In-Reply-To')).toBe('<out-2@mail.gmail.com>');
+    expect(headerOf(raw, 'References')).toBe('<out-1@mail.gmail.com> <out-2@mail.gmail.com>');
+    const threadReads = mockMessageGet.mock.calls.filter((c) => (c[0].metadataHeaders ?? []).includes('References'));
+    expect(threadReads.map((c) => c[0].id)).toEqual(['gm-3']); // the previous send only, and the send itself reads nothing more
+  });
+
+  it('a step with a subject of its own starting "Re:" is sent as a new email without it', async () => {
+    db.getSequence.mockResolvedValue({ ...sequence(), steps: sequence().steps.map((s) => (s.stepNumber === 2 ? { ...s, subject: 'Re: Something else' } : s)) } as any);
+    await sendStep1ThenRunStep2();
+    const raw = rawOf(mockSend.mock.calls[1]);
+    expect(headerOf(raw, 'Subject')).toBe('Something else');
+    expect(headerOf(raw, 'In-Reply-To')).toBeUndefined();
+  });
+});

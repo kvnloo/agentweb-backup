@@ -20,6 +20,7 @@ import {
 import { crmDb } from '../services/db';
 import { isSessionList, SESSION_LIST_SEQUENCE_ERROR } from '../utils/sessionList';
 import { resolveSenderForRouteSend, loadSenderConfig } from '../services/crmSenderService';
+import { getMailingAddressOrNull, isMailingAddressMissing, mailingAddressRefusal, sequenceHasEmailStep } from '../services/mailingAddress';
 import { testRecipientRefusals } from '../services/crmSendGuard';
 import { sendSenderRefusal } from '../services/senderAddressPolicy';
 import { CrmSender } from '../services/crmSenderTypes';
@@ -34,6 +35,7 @@ import {
   enrollmentIdentityCandidates,
 } from '../utils/leadReachability';
 import { INVITE_NOTE_MAX_CHARS, inviteStepProblem, withoutUnsetStepChoices } from '../utils/linkedInStep';
+import { parseSendWindowInput, type SequenceSendWindow } from '../services/dripSendWindowSetting';
 import { ACTION_COPY, actorOf, isContinuable, mayAct, notContinuableMessage, personOf, plausibleId, stateOf } from '../services/heldEnrollmentActions';
 
 /**
@@ -155,16 +157,35 @@ function heldUnvalidated(sequence: any, leads: any[], channels: ReadonlySet<stri
   return { ...(held > 0 ? { held } : {}), heldNote: [heldPart, deadPart].filter(Boolean).join(' ') };
 }
 
+/**
+ * The send window a write asks for: undefined (not given), null (none: send at any hour, unpaced) or a validated window. `current` (an update) supplies
+ * the timezone and its mode when the body leaves them out. An invalid one is refused with a 400 before anything is written.
+ */
+function sendWindowOfBody(raw: unknown, current?: SequenceSendWindow | null): { value?: SequenceSendWindow | null; error?: string } {
+  if (raw === undefined) return {};
+  if (raw === null) return { value: null };
+  const parsed = parseSendWindowInput(raw, current);
+  return parsed.ok ? { value: parsed.value } : { error: parsed.error };
+}
+
+const invalidSendWindow = (error: string) => ({ error: `Invalid send window: ${error}`, code: 'invalid_send_window' });
+
 const router = express.Router();
 
 // ─── Sequences CRUD ───────────────────────────────────────────────────────────
+
+/** A sequence whose missing mailing address matters: it has an email step and sends or can be started (not archived). */
+const emailSequenceInPlay = (s: { status?: string; steps?: unknown } | null | undefined): boolean => !!s && s.status !== 'archived' && sequenceHasEmailStep(s.steps);
 
 // GET /api/crm/sequences
 router.get('/', authenticateToken, async (req: Request, res: Response) => {
   const authReq = req as AuthenticatedRequest;
   try {
-    const sequences = await dripSequenceDb.listSequences(authReq.user!.userId);
-    res.json({ sequences });
+    const [sequences, addressMissing] = await Promise.all([dripSequenceDb.listSequences(authReq.user!.userId), isMailingAddressMissing(authReq.user!.userId)]);
+    // CAN-SPAM: the account has no company mailing address and has an email sequence that sends or can be started (active, paused or draft). Active
+    // sequences still send (without it); the portal and the agent say so. An account with no such sequence is not told.
+    const mailingAddressMissing = addressMissing && sequences.some(emailSequenceInPlay);
+    res.json({ sequences, mailingAddressMissing });
   } catch (err) {
     console.error('[sequences] listSequences error:', err);
     res.status(500).json({ error: 'Failed to fetch sequences' });
@@ -248,6 +269,11 @@ router.post('/', authenticateToken, async (req: Request, res: Response) => {
   if (!name || typeof name !== 'string' || !name.trim()) {
     return res.status(400).json({ error: 'name is required' });
   }
+  // No window unless the body sets one (absent or null: email steps go out at any hour as soon as they are due, as before, which onboarding and
+  // conversion mail needs). The portal and the tools offer business hours for cold outreach.
+  const window = sendWindowOfBody(req.body.sendWindow);
+  if (window.error) return res.status(400).json(invalidSendWindow(window.error));
+  const sendWindow = window.value ?? null;
 
   try {
     if (await stepsReferenceForeignLinkedInAccount(authReq.user!.userId, steps)) {
@@ -261,6 +287,9 @@ router.post('/', authenticateToken, async (req: Request, res: Response) => {
     if (status === 'active') {
       const unsupported = unsupportedVariablesInSteps(steps);
       if (unsupported.length > 0) return res.status(422).json(unsupportedVariablesError(unsupported, 'activate this sequence'));
+      // CAN-SPAM: a sequence that sends email is not started without the account's company mailing address.
+      const noAddress = sequenceHasEmailStep(steps) ? await mailingAddressRefusal(authReq.user!.userId, 'activate this sequence') : null;
+      if (noAddress) return res.status(noAddress.status).json({ error: noAddress.message, code: noAddress.code });
     }
     const input: CreateSequenceInput = {
       userId: authReq.user!.userId,
@@ -271,6 +300,7 @@ router.post('/', authenticateToken, async (req: Request, res: Response) => {
       enrollmentCondition,
       exitConditions,
       ...(typeof allowUnvalidated === 'boolean' ? { allowUnvalidated } : {}),
+      sendWindow,
       steps,
       status,
     };
@@ -291,7 +321,8 @@ router.get('/:sequenceId', authenticateToken, async (req: Request, res: Response
     if (sequence.userId !== authReq.user!.userId) return res.status(403).json({ error: 'Forbidden' });
     // ENG-2573: read-only hint so UI/Emma can warn that open/click exits may be machine-triggered.
     const { machineSusceptibleExits } = await import('../services/exitConditionTrust');
-    res.json({ sequence, machineSusceptibleExits: machineSusceptibleExits(sequence.exitConditions) });
+    const mailingAddressMissing = emailSequenceInPlay(sequence) ? await isMailingAddressMissing(authReq.user!.userId) : false;
+    res.json({ sequence, machineSusceptibleExits: machineSusceptibleExits(sequence.exitConditions), mailingAddressMissing });
   } catch (err) {
     console.error('[sequences] getSequence error:', err);
     res.status(500).json({ error: 'Failed to fetch sequence' });
@@ -347,8 +378,26 @@ router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response
       if (willBeActive) {
         const unsupported = unsupportedVariablesInSteps(Array.isArray(steps) ? steps : own?.steps);
         if (unsupported.length > 0) return res.status(422).json(unsupportedVariablesError(unsupported, activates ? 'activate this sequence' : 'save these steps on an active sequence'));
+        // CAN-SPAM: starting to send email needs the account's company mailing address: activating a sequence with an email step, or giving an active
+        // sequence (LinkedIn-only until now) its first email step. A sequence that already sends email is never stopped or blocked from saving by this
+        // (it sends without the address and says so: mailingAddressMissing).
+        const addsFirstEmailStep = !activates && own !== null && Array.isArray(steps) && sequenceHasEmailStep(steps) && !sequenceHasEmailStep(own.steps);
+        if (activates || addsFirstEmailStep) {
+          const noAddress = sequenceHasEmailStep(Array.isArray(steps) ? steps : own?.steps)
+            ? await mailingAddressRefusal(authReq.user!.userId, activates ? 'activate this sequence' : 'add email steps to this active sequence')
+            : null;
+          if (noAddress) return res.status(noAddress.status).json({ error: noAddress.message, code: noAddress.code });
+        }
       }
     }
+    // A window without a timezone (or its mode) keeps the stored one. Read only for the caller's own sequence; anyone else gets updateSequence's 403.
+    let windowBase: SequenceSendWindow | null | undefined = own?.sendWindow;
+    if (req.body.sendWindow && typeof req.body.sendWindow === 'object' && !own) {
+      const read = await dripSequenceDb.getSequence(req.params.sequenceId);
+      windowBase = read && read.userId === authReq.user!.userId ? read.sendWindow : undefined;
+    }
+    const window = sendWindowOfBody(req.body.sendWindow, windowBase);
+    if (window.error) return res.status(400).json(invalidSendWindow(window.error));
     const input: UpdateSequenceInput = {
       name,
       description,
@@ -358,6 +407,7 @@ router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response
       exitConditions,
       autoEnrollListIds,
       ...(typeof allowUnvalidated === 'boolean' ? { allowUnvalidated } : {}),
+      ...(window.value !== undefined ? { sendWindow: window.value } : {}),
       steps,
       status,
     };
@@ -929,7 +979,8 @@ router.post(
     const withRewrittenImages = rewriteS3ImageUrls(withBanner, assetBaseUrl);
     const withNormalizedUrls = normalizeYoutubeUrls(withRewrittenImages);
     // Wire up unsubscribe URL with the real portal domain
-    const testHtml = injectUnsubscribeUrl(withNormalizedUrls, testUnsubscribeUrl);
+    // The company mailing address goes in, as in the real send, so the test shows what leads get (none set: the test shows none).
+    const testHtml = injectUnsubscribeUrl(withNormalizedUrls, testUnsubscribeUrl, undefined, await getMailingAddressOrNull(userId));
 
     // ENG-266 Part 3: route through the sender's real provider (same fallback pattern
     // as the crm.ts send sites).

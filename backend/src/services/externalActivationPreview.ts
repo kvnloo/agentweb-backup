@@ -20,6 +20,7 @@ export interface ExternalActivationSequence {
   enrollmentCondition?: unknown;
   exitConditions?: unknown;
   recipientsCount?: number;
+  sendWindow?: unknown;
 }
 
 export interface ExternalActivationPreview {
@@ -82,6 +83,7 @@ export function computeExternalVersionHash(sequence: ExternalActivationSequence)
       enrollmentCondition: sequence?.enrollmentCondition ?? null,
       exitConditions: sequence?.exitConditions ?? null,
     },
+    sendWindow: sequence?.sendWindow ?? undefined, // when the emails go out; canonical() drops undefined, so a sequence without a window keeps its hash
   });
 }
 

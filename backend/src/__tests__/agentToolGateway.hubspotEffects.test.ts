@@ -34,3 +34,11 @@ it('a write gets the confirmation flag', () => {
   const d = evaluateAgentToolPolicy({ toolName: 'call_hubspot_api', args: { action: 'ENABLE' } } as any);
   expect(d.flags.map((f) => f.code)).toContain('confirmation_recommended');
 });
+
+it('ACTIVITY_SYNC GET_STATUS is a read (AgentWeb\'s own setting, no HubSpot call); GET_STATUS on any other entity stays fail-closed', () => {
+  const eff = (entity_type: string, action: string) => evaluateAgentToolPolicy({ toolName: 'call_hubspot_api', args: { action, entity_type } } as any).effect;
+  expect(eff('ACTIVITY_SYNC', 'GET_STATUS')).toBe('read');
+  expect(eff('activity_sync', 'get_status')).toBe('read');
+  expect(eff('WORKFLOW', 'GET_STATUS')).toBe('internal_write');
+  expect(eff('ACTIVITY_SYNC', 'UPDATE')).toBe('internal_write');
+});

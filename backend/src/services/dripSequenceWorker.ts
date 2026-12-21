@@ -28,6 +28,8 @@ import { crmDb, userDb } from './db';
 import { emailEventsDb } from './emailEventsDb';
 import { isDoNotContact } from '../utils/leadContactStatus';
 import { substituteVariables, injectUnsubscribeUrl, rewriteS3ImageUrls, normalizeYoutubeUrls, unsupportedVariablesInStep } from '../utils/emailVariables';
+import { getMailingAddress } from './mailingAddress';
+import { planFollowUp } from './sequenceFollowUpThread';
 import { listUnsubscribeHeaders, signOneClickUnsubscribeUrl, signUnsubscribeUrl } from '../utils/unsubscribeUrl';
 import { loadSenderConfig as loadCrmSenderConfig } from './crmSenderService';
 import { CrmSender } from './crmSenderTypes';
@@ -49,6 +51,8 @@ import { emailTrust, type EmailTrust } from './emailTrust';
 import { leadAddressVerdicts } from './contactGuard';
 import { OUTREACH_GATE_FROM_MS } from './outreachGateConfig';
 import { withoutAddresses } from '../utils/withoutAddresses';
+import { effectiveSendWindow, sendWindowDecision, windowDay, windowLengthMs, type SequenceSendWindow } from './dripSendWindowSetting';
+import { claimSendSlot, pacingGapMs, pacingStore, pacingTarget, peekSendSlot, WORKER_TICK_MS } from './dripSendPacing';
 
 // Identifies this process for the claimedBy field — mirrors
 // socialEngagementExecutor.ts's INSTANCE_ID, used for log correlation only.
@@ -179,6 +183,83 @@ function assertStepRenderable(step: any): void {
   if (tokens.length > 0) throw new UnsupportedStepVariablesError(step?.stepNumber, tokens);
 }
 
+/**
+ * An email step of a sequence with a send window was due outside it (for this lead's clock). Nothing was sent, no daily slot or pacing slot was used:
+ * the enrollment waits until `retryAt`, when the window next opens.
+ */
+export class SendWindowDeferredError extends Error {
+  constructor(public readonly retryAt: string) {
+    super(`outside the sequence's send window; next window opens at ${retryAt}`);
+    this.name = 'SendWindowDeferredError';
+  }
+}
+
+/** The mailbox's next pacing slot (dripSendPacing) is taken: another sequence email from it went out moments ago. Nothing was sent; waits until `retryAt`. */
+export class SendPacedError extends Error {
+  constructor(public readonly retryAt: string) {
+    super(`the mailbox's next send slot frees at ${retryAt} (sends are spread over the send window)`);
+    this.name = 'SendPacedError';
+  }
+}
+
+/**
+ * The queues of a paced mailbox (owner + pacing key), as this process hands them out: one per window day, keyed by that day's close, so leads whose
+ * window days differ (another zone, another sequence's window) never push each other's queue. An enrollment told to wait for a slot gets the next
+ * position after the last one given in its window day (the tail), so a backlog wakes about once each, at its turn, instead of all of it every slot; the
+ * tail carries over from pass to pass, so a backlog read over several passes is not queued twice into the same slots. Never beyond its window day: what
+ * does not fit in the slots left (spaced by TODAY's limit, warmup included, as the gap was computed now) waits for the next opening, spread over its
+ * first quarter, and is queued again then with that day's limit. Window days that overlap in time (two zones' afternoons) hand out positions for the
+ * same slots: extra wakes, never an extra send (the slot is compare-and-swap). So a raised limit, the warmup ramp, another mailbox or a removed window
+ * reach a waiting backlog within a day, and no enrollment sleeps on an old pace.
+ *
+ * Positions are a little closer than the mean gap (QUEUE_SPACING): the slot itself moves by a random 80-120% of the gap per send, so a woken enrollment
+ * is then more often a little early than late. Early, its slot is still taken: it was given its position by this process, so it waits once for the exact
+ * time the slot frees (queuedSlot), instead of going to the back of the queue; a late one would leave the slot idle. Only a wake-time hint, per process
+ * (another server keeps its own): the slot is still taken by compare-and-swap, so two servers handing out the same position make one of the two wait
+ * again, at the back of its server's queue (the next day at worst).
+ */
+const QUEUE_SPACING = 0.9;
+let queueTail = new Map<string, { tail: number; closesAt: number }>();
+let queuedSlot = new Map<string, number>();
+function queuedWaitUntil(
+  enrollmentId: string, ownerUserId: string, key: string, freesAt: number, gap: number, window: SequenceSendWindow, lead: unknown,
+  random: () => number = Math.random,
+): string {
+  const day = windowDay(window, lead, new Date(freesAt));
+  // Woken at its turn (its position came in the last gap and pass), the slot before it ran a little long: it waits for the moment the slot frees, once.
+  const position = queuedSlot.get(enrollmentId);
+  queuedSlot.delete(enrollmentId);
+  const now = Date.now();
+  if (position !== undefined && position <= now && now - position <= gap + WORKER_TICK_MS && day.opensAt.getTime() === freesAt) return new Date(freesAt).toISOString();
+  const closesAt = day.closesAt.getTime();
+  const id = `${ownerUserId}|${key}|${closesAt}`;
+  const at = Math.max(day.opensAt.getTime(), queueTail.get(id)?.tail ?? 0);
+  if (at < closesAt) {
+    queueTail.set(id, { tail: at + QUEUE_SPACING * gap, closesAt });
+    queuedSlot.set(enrollmentId, at);
+    return new Date(at).toISOString();
+  }
+  // Spread over the next opening's first quarter: the backlog re-queues over many passes, not in one or two.
+  const opens = sendWindowDecision(window, lead, day.closesAt).nextAt.getTime();
+  return new Date(opens + Math.floor(random() * (windowLengthMs(window) / 4))).toISOString();
+}
+/** Forgets window days that have closed, and queue positions a day old (kept that long for the one exact retry), so the maps stay small. */
+function pruneSendQueue(now: number): void {
+  for (const [id, q] of queueTail) if (q.closesAt <= now) queueTail.delete(id);
+  for (const [id, at] of queuedSlot) if (at < now - 24 * 60 * 60 * 1000) queuedSlot.delete(id);
+}
+/** Tests: a fresh queue (the queue is per process and outlives a pass). */
+export function resetSendQueueForTests(): void {
+  queueTail = new Map();
+  queuedSlot = new Map();
+}
+
+/** Spread a window opening over its first minutes (at most 10, never past a quarter of the window), so a backlog does not wake in one instant. */
+const WINDOW_OPEN_JITTER_MS = 10 * 60 * 1000;
+function windowRetryAt(opensAt: Date, window: SequenceSendWindow, random: () => number = Math.random): string {
+  return new Date(opensAt.getTime() + Math.floor(random() * Math.min(WINDOW_OPEN_JITTER_MS, windowLengthMs(window) / 4))).toISOString();
+}
+
 /** A LinkedIn step pins an account the sequence owner no longer owns or shares. */
 export class PinnedLinkedInAccountNotConnectedError extends Error {
   constructor(stepNumber: number, userId: string) {
@@ -229,6 +310,7 @@ async function runDuePass(): Promise<DripPassStats> {
   const notedThisPass = new Set<string>(); // ENG-3401: sequence and note already written in this pass
   const mailboxHolds = newMailboxHoldPass(); // B1-M: leads held because something could not be read; the owners are told after the pass
   startLinkedInPass(); // ENG-3261: the LinkedIn profiles a pass may read are counted per pass
+  pruneSendQueue(Date.now()); // send window: the mailbox queues outlive a pass
 
   let due: SequenceEnrollment[];
   try {
@@ -288,6 +370,15 @@ async function runDuePass(): Promise<DripPassStats> {
         const retryAt = new Date(Date.now() + (age > OUTREACH_LONG_HOLD_AFTER_MS ? OUTREACH_LONG_HOLD_SNOOZE_MS : OUTREACH_HOLD_SNOOZE_MS) + jitter).toISOString();
         await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, retryAt, undefined, undefined, 'mailbox', guard).catch(() => {});
         console.log(`[dripWorker] Held enrollment ${enrollment.enrollmentId} until ${retryAt}: its lead's ${err.message} (validate the list, or set allowUnvalidated on the sequence)`);
+        continue;
+      }
+      if (err instanceof SendWindowDeferredError || err instanceof SendPacedError) {
+        // Send window / pacing, found right before the send (after every reply check of this pass completed): not an error, nothing sent, no daily slot
+        // used. An ordinary snooze, as for the daily limit below (the reply checks read the mailbox: its streaks and holds end), except for a hold about
+        // the step's SENDER: that is judged in sendAsSender, after this gate, so it was not looked at and stays.
+        const senderHold = enrollment.heldReason === 'sender_not_allowed' || enrollment.heldReason === 'sender_check_unavailable';
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, err.retryAt, senderHold ? 'next_only' : undefined, undefined, 'mailbox', guard).catch(() => {});
+        console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${err.retryAt}, nothing sent: ${err.message}`);
         continue;
       }
       if (err instanceof SenderAddressNotAllowedError) {
@@ -415,6 +506,20 @@ async function processEnrollment(
   // ENG-3401: the account-level outreach pause holds every step (email and LinkedIn) before anything else is looked at. sendAsSender checks it
   // again right before an email goes out.
   await assertOutreachNotPaused([enrollment.userId, (sequence as { userId?: string }).userId], 'sequence');
+
+  // The send window, for a sequence that has one (absent on older sequences: nothing below changes for them). Looked at before the reply checks, so a
+  // step that may not go out yet costs no mailbox read: outside the window, or the mailbox's pacing slot taken, the enrollment waits (only its next look
+  // changes: holds and streaks stay, as the checks that would change them did not run). sendEmailStep looks again, authoritatively, right before the send.
+  const { window: sendWindow, corrupt: corruptWindow } = effectiveSendWindow((sequence as { sendWindow?: unknown }).sendWindow);
+  if (corruptWindow) console.warn(`[dripWorker] Sequence ${sequence.sequenceId} has a send window that does not validate; the default window (Mon-Fri 9-17) is applied`);
+  if (sendWindow) {
+    const waitUntil = await sendWindowPreGate(enrollment, sequence.steps[enrollment.currentStep], sendWindow);
+    if (waitUntil) {
+      await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, waitUntil, 'next_only', undefined, 'mailbox', passGuard(enrollment));
+      console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} waits until ${waitUntil}, nothing sent: outside the send window, or its mailbox's next send slot is taken`);
+      return;
+    }
+  }
 
   // ENG-3261: a LinkedIn message after a request that will not go out on this pass (decided on our own records) is held before anything else, so no LinkedIn
   // reply check is made for it either: the reply watch reads the account's conversations meanwhile.
@@ -575,7 +680,7 @@ async function processEnrollment(
   const addressWasGiven = /^[^\s@/]+@[^\s@/]+$/.test(String(enrollment.leadEmail ?? '').trim());
   const holdUnvalidated = sequence.allowUnvalidated !== true && !(enrollment.autoEnrolled === true && addressWasGiven) && !(Date.parse(enrollment.enrolledAt) < OUTREACH_GATE_FROM_MS);
   const exitOnReply = !!sequence.exitConditions?.onEmailEngagement?.includes('replied');
-  const emailSend = channel === 'linkedin' ? null : await sendEmailStep(enrollment, step, user, msgVars, lead, holdUnvalidated, exitOnReply).catch((e) => {
+  const emailSend = channel === 'linkedin' ? null : await sendEmailStep(enrollment, step, user, msgVars, lead, holdUnvalidated, exitOnReply, sendWindow).catch((e) => {
     const where = refusedAt.get(e);
     if (where) where.known = sequence.senderRefusals?.[where.key]; // ENG-3401: the note as this pass read it
     throw e;
@@ -631,7 +736,10 @@ async function processEnrollment(
     );
   } else {
     const nextStep = sequence.steps[nextStepIndex];
-    const nextSendAt = addDays(new Date(), nextStep.delayDays).toISOString();
+    // With a send window, an email step's due time is moved to the window's next opening for this lead, so the time shown is the time it will go out.
+    const due = addDays(new Date(), nextStep.delayDays);
+    const nextIsEmail = String(nextStep.channel ?? 'email').trim().toLowerCase() !== 'linkedin';
+    const nextSendAt = (sendWindow && nextIsEmail ? sendWindowDecision(sendWindow, lead, due).nextAt : due).toISOString();
     moved = await dripSequenceDb.advanceEnrollment(
       enrollment.enrollmentId, nextStepIndex, nextSendAt, channel, delivered,
       emailSend ?? undefined, stepGuard,
@@ -1137,6 +1245,8 @@ async function sendEmailStep(
   holdUnvalidated: boolean = false,
   /** ENG-3401: the sequence ends on a reply: a Gmail send asks dripSpamReplyCheck right before it goes out (vetoBeforeDispatch). */
   exitOnReply: boolean = false,
+  /** The sequence's send window: checked again, and the mailbox's pacing slot taken, right before the send. Null: neither (older sequences). */
+  sendWindow: SequenceSendWindow | null = null,
 ): Promise<SequenceEmailSend | 'do_not_contact' | 'replied_in_spam' | null> {
   // The enrollment's `leadEmail` is its dedup IDENTITY, not necessarily an address: a
   // lead with no email carries its LinkedIn URL there (see sequences.ts
@@ -1221,7 +1331,16 @@ async function sendEmailStep(
   const unsubscribeIds = { listId: enrollment.listId, leadId: enrollment.leadId, email: recipient };
   const unsubscribeUrl = signUnsubscribeUrl({ baseUrl: CUSTOMER_FRONTEND_URL, ...unsubscribeIds });
   const unsubscribeHeaders = listUnsubscribeHeaders(signOneClickUnsubscribeUrl({ baseUrl: process.env.BACKEND_URL || 'https://api.agentweb.pro', ...unsubscribeIds }));
-  bodyHtml = injectUnsubscribeUrl(bodyHtml, unsubscribeUrl);
+  // CAN-SPAM: the account's company mailing address goes in the same footer. A sequence that is already active keeps sending without one (activation
+  // needs it; see routes/sequences.ts), and that is logged here and shown on the sequence (mailingAddressMissing).
+  let mailingAddress: string | null = null;
+  try {
+    mailingAddress = await getMailingAddress(enrollment.userId);
+    if (!mailingAddress) console.warn(`[dripWorker] Enrollment ${enrollment.enrollmentId} of sequence ${enrollment.sequenceId}: user ${enrollment.userId} has no company mailing address; sending without it`);
+  } catch (error) {
+    console.warn(`[dripWorker] Enrollment ${enrollment.enrollmentId} of sequence ${enrollment.sequenceId}: company mailing address of user ${enrollment.userId} could not be read (${(error as Error)?.name ?? 'Error'}); sending without it`);
+  }
+  bodyHtml = injectUnsubscribeUrl(bodyHtml, unsubscribeUrl, undefined, mailingAddress);
 
   const sender = resolveStepSender(step, senderConfig, user);
 
@@ -1230,21 +1349,47 @@ async function sendEmailStep(
     throw new Error(`No email sender configured for user ${enrollment.userId}`);
   }
 
+  if (sendWindow) {
+    // After every check that can skip or hold this step (so a skipped step costs no slot), before the claim renewal and the daily-limit reservation in
+    // sendAsSender (so a deferred step uses neither).
+    const now = Date.now();
+    const decision = sendWindowDecision(sendWindow, lead, new Date(now));
+    const target = pacingTarget(sender, senderConfig.senders, new Date(now));
+    const gap = pacingGapMs(sendWindow, target); // null: not paced (a limit of 0 is refused by sendAsSender as before; a Resend sender with no limit)
+    if (!decision.inside) {
+      throw new SendWindowDeferredError(gap === null
+        ? windowRetryAt(decision.nextAt, sendWindow)
+        : queuedWaitUntil(enrollment.enrollmentId, enrollment.userId, target.key, decision.nextAt.getTime(), gap, sendWindow, lead));
+    }
+    if (gap !== null) {
+      const slot = await claimSendSlot(pacingStore(), enrollment.userId, target.key, gap, now);
+      if (!slot.ok) throw new SendPacedError(queuedWaitUntil(enrollment.enrollmentId, enrollment.userId, target.key, slot.retryAt, gap, sendWindow, lead));
+    }
+  }
+
   // Graph's sendMail returns no id, so an Outlook send carries one we choose.
   const correlationId = sender.senderProvider === 'outlook' ? uuidv4() : undefined;
+  // A follow-up to the lead's previous email from this mailbox goes out as a real reply in its thread; anything else is a new email with no "Re:"
+  // (sequenceFollowUpThread). Before the claim renewal, which stays the last thing before the send. Never throws.
+  const followUp = await planFollowUp({
+    userId: enrollment.userId, enrollmentId: enrollment.enrollmentId, sends: enrollment.emailSends, sender, recipient, stepSubject: subject,
+    sequenceId: enrollment.sequenceId, stepNumber: Number(step.stepNumber), msgVars,
+  });
   await holdClaimForSend(enrollment, 'email'); // ENG-3261: the last thing before the send
   let sendResult;
   try {
     sendResult = await sendAsSender(enrollment.userId, sender, {
       to: recipient,
-      subject,
+      subject: followUp.subject,
       html: bodyHtml,
       headers: unsubscribeHeaders,
       outreach: true,
+      activityKey: `drip:${enrollment.enrollmentId}:${step.stepNumber}`, // HubSpot activity sync: a step sent twice is logged once
       ...(correlationId ? { correlationId } : {}),
       // ENG-3401: after every check of this pass and of sendAsSender (pause, daily limit), right before Gmail is called: a proven reply of the lead that Gmail
       // filed in Spam stops this send. Fail-open: an error or timeout of that check sends exactly as without it. Gmail only; Outlook and Resend are untouched.
       ...(exitOnReply && sender.senderProvider === 'gmail' ? { vetoBeforeDispatch: async () => (await findProvenSpamReply(enrollment)) !== null } : {}),
+      ...(followUp.replyThread ? { replyThread: followUp.replyThread } : {}),
     });
   } catch (error) {
     if ((error as Error)?.name === 'SendVetoedError') return 'replied_in_spam'; // sendAsSender's SendVetoedError: nothing was sent (read by name, as suites that stub sendAsSender have no such class)
@@ -1265,6 +1410,35 @@ async function sendEmailStep(
     ...(sendResult.threadId ? { threadId: sendResult.threadId } : {}),
     ...(correlationId ? { correlationId } : {}),
   });
+}
+
+/**
+ * The cheap look before the reply checks, for an email step of a sequence with a send window: when the step should wait (an ISO time), or null to go on.
+ * Outside the window → its next opening; inside with the mailbox's pacing slot taken → when it frees. Either way, for a paced mailbox, the enrollment
+ * takes the mailbox's next queue position (queuedWaitUntil), so a backlog is spread over its slots instead of all waking at the same time. Anything
+ * it cannot read (the lead, the senders) → null: the reply checks run and sendEmailStep decides, as it always does.
+ */
+async function sendWindowPreGate(enrollment: SequenceEnrollment, step: SequenceStep | undefined, window: SequenceSendWindow): Promise<string | null> {
+  if (!step || String(step.channel ?? 'email').trim().toLowerCase() === 'linkedin') return null; // LinkedIn steps keep their own pacing and waits
+  const lead = await crmDb.getLeadById(enrollment.listId, enrollment.leadId).catch(() => null);
+  if (!lead) return null; // gone or unreadable: the checks below deal with it
+  // A step that will be skipped (no address, or the lead is emailed from Smartlead or Lemlist) neither waits for the window nor for a slot: it is passed
+  // over now, as before, and the lead's next step (a LinkedIn one, say) is not held up.
+  if (!isReachableEmail(String((lead as any).email ?? enrollment.leadEmail ?? '').trim()) || isPushedToSmartlead(lead) || isPushedToLemlist(lead)) return null;
+  const now = Date.now();
+  const decision = sendWindowDecision(window, lead, new Date(now));
+  try {
+    const config = await loadSenderConfig(enrollment.userId);
+    const sender = resolveStepSender(step, config, null);
+    const target = sender ? pacingTarget(sender, config.senders, new Date(now)) : null;
+    const gap = target ? pacingGapMs(window, target) : null;
+    if (!decision.inside) return target && gap !== null ? queuedWaitUntil(enrollment.enrollmentId, enrollment.userId, target.key, decision.nextAt.getTime(), gap, window, lead) : windowRetryAt(decision.nextAt, window);
+    if (!target || gap === null) return null;
+    const freesAt = await peekSendSlot(pacingStore(), enrollment.userId, target.key, now, gap);
+    return freesAt === null ? null : queuedWaitUntil(enrollment.enrollmentId, enrollment.userId, target.key, freesAt, gap, window, lead);
+  } catch {
+    return decision.inside ? null : windowRetryAt(decision.nextAt, window);
+  }
 }
 
 /** ENG-3401: remembers which sender a send went out through (for clearing held-step notes), without changing the record that is stored. */
