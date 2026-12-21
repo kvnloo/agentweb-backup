@@ -56,9 +56,9 @@ import { lockContact } from '../services/hubspotActivityStore';
 import { isCompanyEmail } from '../utils/validation';
 import { exactMatches, planMappingWrite, splitAddresses, type PropertyDef } from '../services/hubspotActivitySync';
 import { crmDb, userDb } from '../services/db';
-import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync } from 'fs';
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, statSync } from 'fs';
 import { homedir } from 'os';
-import { dirname, join, resolve } from 'path';
+import { dirname, join, relative, resolve } from 'path';
 
 const TABLE_PREFIX = process.env.NODE_ENV === 'development' ? 'Dev-' : '';
 const ENROLLMENTS_TABLE = `${TABLE_PREFIX}AW-SequenceEnrollments`;
@@ -291,16 +291,33 @@ export function gitCheckoutOf(path: string): string | null {
   }
 }
 
-/** The undo directory, made ready: outside every git checkout, created if needed, owner-only (700). Throws otherwise. */
+/** The real path of `path` (symlinks resolved), for a path that may not exist yet: its nearest existing ancestor's real path, plus the rest. */
+function realPathOf(path: string): string {
+  let existing = resolve(path);
+  while (!existsSync(existing) && dirname(existing) !== existing) existing = dirname(existing);
+  return join(realpathSync(existing), relative(existing, resolve(path)));
+}
+
+/**
+ * The undo directory, made ready, or a throw. Its REAL path (a symlink into a checkout is refused) must be outside every git checkout. A missing
+ * directory is created owner-only (700). An existing one is never changed: it must already be a directory owned by this user with no group or
+ * world access (so `--undo-dir /tmp`, or a shared directory, is refused rather than locked down).
+ */
 export function prepareUndoDir(dir: string): string {
-  const abs = resolve(dir);
-  const repo = gitCheckoutOf(abs);
-  if (repo) throw new Error(`The undo directory ${abs} is inside a git checkout (${repo}); use --undo-dir with a private directory outside it.`);
-  mkdirSync(abs, { recursive: true, mode: 0o700 });
-  chmodSync(abs, 0o700);
-  const st = statSync(abs);
-  if (!st.isDirectory() || (st.mode & 0o077) !== 0) throw new Error(`The undo directory ${abs} is not a private (700) directory.`);
-  return abs;
+  const real = realPathOf(dir);
+  const repo = gitCheckoutOf(real);
+  if (repo) throw new Error(`The undo directory ${real} is inside a git checkout (${repo}); use --undo-dir with a private directory outside it.`);
+  const mine = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  if (existsSync(real)) {
+    const st = statSync(real);
+    if (!st.isDirectory() || (mine !== undefined && st.uid !== mine) || (st.mode & 0o077) !== 0) {
+      throw new Error(`The undo directory ${real} already exists and is not a private (700) directory owned by you; choose another --undo-dir.`);
+    }
+    return real;
+  }
+  mkdirSync(real, { recursive: true, mode: 0o700 });
+  chmodSync(real, 0o700); // only the directory just created (the umask may have narrowed the mode; never widens it)
+  return real;
 }
 
 const UNDO_PROPERTY = /^[a-z][a-z0-9_]{0,99}$/;

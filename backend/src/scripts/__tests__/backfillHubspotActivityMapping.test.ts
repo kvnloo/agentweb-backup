@@ -355,14 +355,24 @@ describe('r2-4: the undo file lives in a private directory outside any git check
     expect(fs.existsSync(path.join(dir, 'repo', 'a'))).toBe(false); // refused before anything is created
   });
 
-  it('created owner-only (700), and an existing open directory is tightened to 700', () => {
+  it('r3-2: a missing directory is created 700; an existing one is never changed: used only if it is already private, else refused', () => {
     const made = prepareUndoDir(path.join(dir, 'new', 'undo'));
     expect(fs.statSync(made).mode & 0o777).toBe(0o700);
+    expect(prepareUndoDir(made)).toBe(made); // existing, private, ours: used as is
     const open = path.join(dir, 'open');
-    fs.mkdirSync(open, { mode: 0o755 });
+    fs.mkdirSync(open);
     fs.chmodSync(open, 0o755);
-    prepareUndoDir(open);
-    expect(fs.statSync(open).mode & 0o777).toBe(0o700);
+    expect(() => prepareUndoDir(open)).toThrow(/not a private \(700\) directory owned by you/);
+    expect(fs.statSync(open).mode & 0o777).toBe(0o755); // untouched (e.g. --undo-dir /tmp is refused, not locked down)
+    expect(() => prepareUndoDir(os.tmpdir())).toThrow(/not a private/);
+  });
+
+  it('r3-2: a symlink that points into a git checkout is refused (the real path is checked)', () => {
+    const link = path.join(dir, 'link-into-repo');
+    fs.symlinkSync(__dirname, link);
+    expect(() => prepareUndoDir(link)).toThrow(/inside a git checkout/);
+    expect(() => prepareUndoDir(path.join(link, 'not-yet', 'undo'))).toThrow(/inside a git checkout/);
+    expect(fs.existsSync(path.join(__dirname, 'not-yet'))).toBe(false);
   });
 
   it('--apply without a recorder writes its undo file into --undo-dir (owner-only), and refuses a directory inside the repo before writing anything', async () => {

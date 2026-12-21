@@ -10,7 +10,7 @@ const svc = () => Object.assign(Object.create(HubSpotService.prototype), { authH
 beforeEach(() => { post.mockReset(); get.mockReset(); });
 
 describe('searchContactsForAddress', () => {
-  it('one search, two filter groups (email EQ, hs_additional_emails CONTAINS_TOKEN), no free-text query; marked so the 429 sleep is skipped', async () => {
+  it('one search, three filter groups (email EQ, hs_additional_emails EQ, hs_additional_emails CONTAINS_TOKEN), no free-text query; marked so the 429 sleep is skipped', async () => {
     post.mockResolvedValue({ data: { results: [{ id: 1, properties: { email: 'pat@clinic.com' } }, { id: '1', properties: {} }, { id: 2, properties: { hs_additional_emails: 'pat@clinic.com' } }] } });
     const r = await svc().searchContactsForAddress('pat@clinic.com', ['hs_lead_status']);
     expect(post).toHaveBeenCalledTimes(1);
@@ -19,6 +19,7 @@ describe('searchContactsForAddress', () => {
     expect(body).toEqual({
       filterGroups: [
         { filters: [{ propertyName: 'email', operator: 'EQ', value: 'pat@clinic.com' }] },
+        { filters: [{ propertyName: 'hs_additional_emails', operator: 'EQ', value: 'pat@clinic.com' }] },
         { filters: [{ propertyName: 'hs_additional_emails', operator: 'CONTAINS_TOKEN', value: 'pat@clinic.com' }] },
       ],
       properties: ['email', 'hs_additional_emails', 'hs_lead_status'],

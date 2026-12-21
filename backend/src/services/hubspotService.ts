@@ -2568,8 +2568,9 @@ export class HubSpotService {
   // 15 s timeout so that the worker's lock and lease outlast every write it starts.
 
   /**
-   * Candidate contacts for one address: ONE contacts search with two filter groups (OR between groups): `email EQ address`, and
-   * `hs_additional_emails CONTAINS_TOKEN address`. No free-text `query`: it matches by token, so a company domain could bring back every contact
+   * Candidate contacts for one address: ONE contacts search with three filter groups (OR between groups): `email EQ address`,
+   * `hs_additional_emails EQ address` (reported to work where CONTAINS_TOKEN finds nothing for a full address), and
+   * `hs_additional_emails CONTAINS_TOKEN address` (for a contact holding several additional emails). No free-text `query`: it matches by token, so a company domain could bring back every contact
    * at that company. The CALLER must still compare addresses exactly (exactMatches). `truncated` is set when there are more than 100 results,
    * and for an address holding `*` (CONTAINS_TOKEN's wildcard), which cannot be searched exactly: the caller treats either as ambiguous.
    * Search results can lag recent writes: decide nothing from their property values (read the matched contact with getContactForActivity).
@@ -2583,6 +2584,7 @@ export class HubSpotService {
       {
         filterGroups: [
           { filters: [{ propertyName: 'email', operator: 'EQ', value: address }] },
+          { filters: [{ propertyName: 'hs_additional_emails', operator: 'EQ', value: address }] },
           { filters: [{ propertyName: 'hs_additional_emails', operator: 'CONTAINS_TOKEN', value: address }] },
         ],
         properties: props,

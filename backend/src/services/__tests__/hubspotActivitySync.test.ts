@@ -622,6 +622,19 @@ describe('the worker', () => {
     expect(hs.patchContactProperties).not.toHaveBeenCalled();
   });
 
+  it('r3-3: a slow kill-switch / hold read that crosses the deadline: the write does not start (deadline checked after the reads)', async () => {
+    const real = Date.now.bind(Date);
+    let offset = 0;
+    jest.spyOn(Date, 'now').mockImplementation(() => real() + offset);
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD, hs_lead_status: 'NEW' } }]);
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    let calls = 0;
+    (isKillSwitchOn as jest.Mock).mockImplementation(async () => { if (++calls === 2) offset = DEADLINE_MS + 1_000; return false; }); // the read inside the pre-write check is slow
+    const id = await queue('sent');
+    expect(await runOne(id)).toBe('retry:deadline');
+    expect(hs.patchContactProperties).not.toHaveBeenCalled();
+  });
+
   it('r2-2: the kill switch turned on while a try runs: the next write does not happen; the event is held (try given back), then written once off', async () => {
     const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD, hs_lead_status: 'NEW' } }]);
     (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
@@ -921,6 +934,17 @@ describe('decision 1: createMissingContacts (opt-in, sends only, the sender\'s o
     expect(contacts).toHaveLength(1);
     expect(hs.createContactForActivity).toHaveBeenCalledTimes(2);
     expect(hs.patchContactProperties).toHaveBeenCalledWith('9001', expect.objectContaining({ hs_lead_status: 'ATTEMPTED_TO_CONTACT' }));
+  });
+
+  it('r3-1: both searches find nothing (e.g. the address is held in a way search misses) and HubSpot answers 409 with an id: that contact is used, none created', async () => {
+    const { hs } = emptyHubSpot();
+    hs.searchContactsForAddress.mockResolvedValue([]);
+    hs.createContactForActivity.mockRejectedValue(httpError(409, {}, { message: 'Contact already exists. Existing ID: 4242', category: 'CONFLICT' }));
+    hs.getContactForActivity.mockResolvedValue({ id: '4242', properties: { email: 'other@clinic.com', hs_additional_emails: LEAD, hs_lead_status: 'NEW' } });
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    expect(await runOne(await queue('sent'))).toBe('done');
+    expect(hs.patchContactProperties).toHaveBeenCalledWith('4242', expect.objectContaining({ hs_lead_status: 'ATTEMPTED_TO_CONTACT' }));
+    expect(recordActivityOutcome).not.toHaveBeenCalledWith('user:u1', 'done', expect.objectContaining({ createdContact: true }));
   });
 
   it('ON: the hold is lost right before the create: nothing is created', async () => {
