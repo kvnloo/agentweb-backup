@@ -698,6 +698,8 @@ export async function checkNativeMailbox(
   let failure: (DeferredFailure & { message: string }) | null = null;
   const noteFailure = (f: DeferredFailure, message: string) => { failure = morePressing(failure, { ...f, message }); };
   let stopNotRecorded: string | null = null; // ENG-3401: see StopNotRecordedError
+  // ENG-3401: a proven reply in Gmail Spam was counted on some send (see the end of this function: it ends the enrollment only where nothing else was decided).
+  let spamReplied = false;
   const newlyDown = new Map<string, MailFailure>();
 
   // B2: what the owner continued past (Continue on a held lead): a send whose conversation cannot be found, or single delivery notices that cannot be read.
@@ -779,7 +781,9 @@ export async function checkNativeMailbox(
           if (exitOnReply) return { exit: 'engagement' };
         }
         // ENG-3401: the lead's proven reply that Gmail filed in Spam ends a sequence that is set to end on a reply, and does nothing else (no stop, no opt-out, no write: those keep rejecting Spam).
-        if (spamCounted.length && exitOnReply) return { exit: 'engagement' };
+        // It is only noted here and decided after every send was read: it may add an exit where main has none, and never replaces or pre-empts one main produces (a later send's reply that asks to stop,
+        // a hard bounce, a read that must be held, a stop that could not be recorded).
+        if (spamCounted.length && exitOnReply) spamReplied = true;
         if (superseded) continue;
         if (verdict.bounce === 'hard') { hardBounce = true; if (verdict.bounceProven) provenHardBounce = true; }
         else if (verdict.bounce === 'unknown') {
@@ -823,5 +827,7 @@ export async function checkNativeMailbox(
   // `bounced_unproven`: the notice reads like a dead address only from its words. The enrollment still stops (nothing more is sent to it), but the lead is not written off.
   if (hardBounce) return { exit: provenHardBounce ? 'bounced' : 'bounced_unproven' };
   if (decided) throw new NativeMailCheckDeferredError(decided.message, isAccountWide(decided.cls), false, decided);
+  // ENG-3401: nothing else decided this enrollment (every exit main takes returned above or in the loop, every hold threw), so a proven reply in Spam ends it as a reply in the inbox does.
+  if (spamReplied) return { exit: 'engagement' };
   return null;
 }

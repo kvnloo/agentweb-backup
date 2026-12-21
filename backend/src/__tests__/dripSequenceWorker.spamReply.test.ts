@@ -197,7 +197,7 @@ const OUR_ID = 'out-1@mail.gmail.com';
 const SENT_AT_S = Math.floor(Date.parse('2026-12-01T00:00:00.000Z') / 1000);
 
 /** A message of the mailbox as Gmail returns it from a search (and from a conversation), written by the lead unless `headers` says otherwise. A `null` header is left out. */
-const mail = (labelIds: string[], headers: Record<string, string | null> = {}, body = 'Yes, call me Friday.', extra: { id?: string; more?: [string, string][] } = {}) => {
+const mail = (labelIds: string[], headers: Record<string, string | null> = {}, body = 'Yes, call me Friday.', extra: { id?: string; more?: [string, string][]; at?: string } = {}) => {
   const all: Record<string, string | null> = {
     From: `Lead <${LEAD}>`, To: MAILBOX, Subject: 'Re: [EXTERNAL] Step 1', 'In-Reply-To': `<${OUR_ID}>`, 'Authentication-Results': AUTH, ...headers,
   };
@@ -205,7 +205,7 @@ const mail = (labelIds: string[], headers: Record<string, string | null> = {}, b
     id: extra.id ?? 'gm-9',
     threadId: 'th-9',
     labelIds,
-    internalDate: String(Date.parse('2026-12-02T10:00:00Z')),
+    internalDate: String(Date.parse(extra.at ?? '2026-12-02T10:00:00Z')),
     payload: {
       mimeType: 'text/plain',
       headers: [...header(Object.fromEntries(Object.entries(all).filter(([, v]) => v !== null) as [string, string][])), ...(extra.more ?? []).map(([name, value]) => ({ name, value }))],
@@ -213,7 +213,7 @@ const mail = (labelIds: string[], headers: Record<string, string | null> = {}, b
     },
   };
 };
-const spam = (headers: Record<string, string | null> = {}, body?: string, extra?: { id?: string; more?: [string, string][] }) => mail(['SPAM'], headers, body, extra);
+const spam = (headers: Record<string, string | null> = {}, body?: string, extra?: { id?: string; more?: [string, string][]; at?: string }) => mail(['SPAM'], headers, body, extra);
 
 /** The search for the lead's mail returns these (the sent conversation holds only our email). */
 const searchFinds = (...messages: any[]) => {
@@ -352,6 +352,61 @@ describe('a proven reply in Gmail Spam ends the enrollment (ENG-3401)', () => {
     expect(db.exitEnrollment).not.toHaveBeenCalled();
   });
 
+  it('c) a sender-written Authentication-Results BELOW Google\'s is never read: only the first header counts (Google says fail, the forged one says pass)', async () => {
+    searchFinds(spam({ 'Authentication-Results': AUTH.replace('dmarc=pass', 'dmarc=fail') }, undefined, { more: [['Authentication-Results', AUTH]] }));
+    await sendStep1ThenRunStep2();
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(step2Sent()).toBe(true);
+    expect(logged()).toContain('spamRepliesCounted=0 spamRepliesIgnored=1 (gm-9)');
+  });
+
+  it.each([
+    ['DKIM alone, signed by the lead\'s own domain', 'mx.google.com; dkim=pass header.i=@contractor.com header.s=s header.b=b'],
+    ['SPF alone, with the lead\'s own address as the envelope sender', 'mx.google.com; spf=pass smtp.mailfrom=lead@contractor.com'],
+  ])('c) with no DMARC result, %s is a proof on the Spam path too (the DKIM and SPF rules of optOutReply, unchanged)', async (_n, authenticationResults) => {
+    searchFinds(spam({ 'Authentication-Results': authenticationResults }));
+    await sendStep1ThenRunStep2();
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(mockSend).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['DKIM alone, signed by another domain', 'mx.google.com; dkim=pass header.i=@evil.example header.s=s header.b=b'],
+    ['DKIM alone, that failed', 'mx.google.com; dkim=fail header.i=@contractor.com header.s=s header.b=b'],
+    ['SPF alone, for another domain', 'mx.google.com; spf=pass smtp.mailfrom=lead@evil.example'],
+    ['SPF alone, that failed', 'mx.google.com; spf=fail smtp.mailfrom=lead@contractor.com'],
+  ])('c) ... but %s is not', async (_n, authenticationResults) => {
+    searchFinds(spam({ 'Authentication-Results': authenticationResults }));
+    await sendStep1ThenRunStep2();
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(step2Sent()).toBe(true);
+  });
+
+  it('b) a quoted display name that holds the lead\'s address in front of another real address is not the lead (a display name makes no sender)', async () => {
+    searchFinds(spam({ From: `"${LEAD}" <eve@evil.example>` }));
+    await sendStep1ThenRunStep2();
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(step2Sent()).toBe(true);
+    expect(logged()).toContain('spamRepliesCounted=0 spamRepliesIgnored=1 (gm-9)');
+  });
+
+  it.each([
+    ['<ours> <x>: the first id is ours', `<${OUR_ID}> <x@x>`, true],
+    ['<x> <ours>: the first id is another email, ours is only further down', `<x@x> <${OUR_ID}>`, false],
+  ])('d) an In-Reply-To with several ids answers the FIRST of them (%s)', async (_n, inReplyTo, exits) => {
+    searchFinds(spam({ 'In-Reply-To': inReplyTo }));
+    await sendStep1ThenRunStep2();
+    if (exits) expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    else { expect(db.exitEnrollment).not.toHaveBeenCalled(); expect(step2Sent()).toBe(true); }
+  });
+
+  it('d) a Message-ID that differs from ours only in case is not ours: the match is exact and case-sensitive, and a reply that quotes our id differently stays missed, as today', async () => {
+    searchFinds(spam({ 'In-Reply-To': `<${OUR_ID.toUpperCase()}>` }));
+    await sendStep1ThenRunStep2();
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(step2Sent()).toBe(true);
+  });
+
   it('l) a sequence that does not end on a reply keeps going: the proven reply is counted in the log and does nothing else', async () => {
     db.getSequence.mockResolvedValue(sequence([]) as any);
     searchFinds(spam());
@@ -461,19 +516,22 @@ describe('what is read as before (ENG-3401: nothing that counted as a reply, or 
   });
 });
 
+/** reply_opt_out_mode and reply_stops_outreach_mode at mark, and the lead known in the CRM (so a request to stop writes do-not-contact and the stop row). */
+function useMarkMode() {
+  (crmDb.getLeadById as jest.Mock).mockImplementation(async (listId: string, leadId: string) => ({ listId, leadId, email: LEAD }));
+  (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
+  (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'list-1' }]);
+  (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD });
+  (crmDb.findAllLeadsByEmail as jest.Mock).mockResolvedValue([{ listId: 'list-1', leadId: 'lead-1', userId: 'user-1' }]);
+  (crmDb.updateLead as jest.Mock).mockResolvedValue(undefined);
+  (settingsService.getSettingConsistent as jest.Mock).mockImplementation(async (name: string) =>
+    (name === 'reply_opt_out_mode' || name === 'reply_stops_outreach_mode' ? { settingValue: 'mark' } : settingsService.getSetting(name)));
+}
+
 describe('the stop rule and the opt-out reader still ignore Spam (ENG-3401, reply_stops_outreach_mode and reply_opt_out_mode at mark)', () => {
   const { getStop } = jest.requireActual('../services/outreachStopStore');
   const SCOPE = 'user:user-1';
-  beforeEach(() => {
-    (crmDb.getLeadById as jest.Mock).mockImplementation(async (listId: string, leadId: string) => ({ listId, leadId, email: LEAD }));
-    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'user-1' });
-    (crmDb.getLeadListsByUserId as jest.Mock).mockResolvedValue([{ listId: 'list-1' }]);
-    (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD });
-    (crmDb.findAllLeadsByEmail as jest.Mock).mockResolvedValue([{ listId: 'list-1', leadId: 'lead-1', userId: 'user-1' }]);
-    (crmDb.updateLead as jest.Mock).mockResolvedValue(undefined);
-    (settingsService.getSettingConsistent as jest.Mock).mockImplementation(async (name: string) =>
-      (name === 'reply_opt_out_mode' || name === 'reply_stops_outreach_mode' ? { settingValue: 'mark' } : settingsService.getSetting(name)));
-  });
+  beforeEach(useMarkMode);
 
   it('control: the same request to stop, as an inbox reply of the conversation, marks the lead and writes the stop (so the setup below would show a write)', async () => {
     db.getSequence.mockResolvedValue(sequence([]) as any);
@@ -522,6 +580,168 @@ describe('the stop rule and the opt-out reader still ignore Spam (ENG-3401, repl
     const sent = { id: 'gm-1', isCorrelatedSend: true, fromMailbox: true, from: MAILBOX, subject: 'Step 1', labelIds: ['SENT'], toHeaders: [LEAD], headers: { 'message-id': `<${OUR_ID}>` }, bodyText: '' };
     expect(provenOptOutReply([sent as any, reply as any], LEAD, Date.parse('2026-12-01T00:00:00Z'))).toBeNull();
     expect(provenOptOutReply([sent as any, { ...reply, labelIds: ['INBOX'] } as any], LEAD, Date.parse('2026-12-01T00:00:00Z'))).toMatchObject({ address: LEAD }); // control: the same mail outside Spam is read
+  });
+});
+
+/**
+ * The rule these pin: a proven reply in Spam may only ADD an exit where main has none. It never replaces or pre-empts an outcome main produces for the same enrollment, whichever send it
+ * sits on: the Spam search result is only noted while the sends are read, and decided after all of them (and after every exit, bounce and hold main would have produced).
+ * Each case runs with the Spam message and without it (what main sees) and expects the same outcome.
+ */
+describe('a proven Spam reply only adds an exit where main has none: every later send is read first (ENG-3401)', () => {
+  const { getStop } = jest.requireActual('../services/outreachStopStore');
+  const SCOPE = 'user:user-1';
+  const OUT2_ID = 'out-3@mail.gmail.com';
+  const LATER = '2026-12-19T10:00:00Z';
+  const GOOGLE_AUTH = 'mx.google.com; dkim=pass header.i=@googlemail.com header.s=20230601 header.b=abc; spf=pass smtp.mailfrom=mailer-daemon@googlemail.com';
+  const sentMessage = (id: string, threadId: string, subject: string, messageId: string, iso: string) =>
+    ({ ...outbound, id, threadId, internalDate: String(Date.parse(iso)), payload: { ...outbound.payload, headers: header({ From: MAILBOX, To: LEAD, Subject: subject, 'Message-ID': `<${messageId}>` }) } });
+  const out1 = sentMessage('gm-1', 'th-1', 'Step 1', OUR_ID, '2026-12-18T10:00:00Z');
+  const out2 = sentMessage('gm-3', 'th-3', 'Step 2', OUT2_ID, '2026-12-18T11:00:00Z');
+  /** A proven Spam reply to step 1's email, or to step 2's. */
+  const spamToStep1 = () => spam({}, undefined, { id: 'gm-s1', at: LATER });
+  const spamToStep2 = () => spam({ 'In-Reply-To': `<${OUT2_ID}>` }, undefined, { id: 'gm-s2', at: LATER });
+  /** The lead's inbox reply asking to stop, to step 1's email or to step 2's. */
+  const stopToStep = (id: string, answers: string) => mail(['INBOX'], { 'In-Reply-To': `<${answers}>` }, 'Please stop emailing me.', { id, at: LATER });
+  /** A hard bounce of step 2's email, in its own conversation. */
+  const bounceOfStep2 = () => ({
+    id: 'gm-b2', threadId: 'th-3', labelIds: ['INBOX'], internalDate: String(Date.parse('2026-12-18T12:00:00Z')),
+    payload: {
+      mimeType: 'multipart/report',
+      headers: header({
+        'Authentication-Results': GOOGLE_AUTH, From: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>', Subject: 'Delivery Status Notification (Failure)', To: MAILBOX,
+        'Content-Type': 'multipart/report; report-type=delivery-status', 'X-Failed-Recipients': LEAD,
+      }),
+      parts: [
+        { mimeType: 'text/plain', body: { data: b64('Your message was not delivered.') } },
+        { mimeType: 'message/delivery-status', parts: [{ mimeType: 'text/plain', body: { data: b64(`Final-Recipient: rfc822; ${LEAD}\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550-5.1.1 The email account that you tried to reach does not exist.`) } }] },
+        { mimeType: 'message/rfc822', parts: [{ mimeType: 'text/plain', body: { data: b64('user unknown spam 5.1.1') } }] },
+      ],
+    },
+  });
+  let threads: Record<string, any[]>;
+
+  beforeEach(() => {
+    useMarkMode();
+    enrollment.enrolledAt = '2026-12-18T00:00:00.000Z'; // after the day send ids were kept: a reply that answers another send's email is not this send's reply
+    db.getSequence.mockResolvedValue({ ...sequence(), allowUnvalidated: true } as any);
+    threads = { 'th-1': [out1], 'th-3': [out2] };
+    mockThreadGet.mockImplementation(async ({ id }: { id: string }) => {
+      if (!threads[id]) throw new Error('Requested entity was not found.');
+      return { data: { id, messages: threads[id] } };
+    });
+    mockSend.mockReset();
+    mockSend.mockResolvedValueOnce({ data: { id: 'gm-1', threadId: 'th-1' } }).mockResolvedValueOnce({ data: { id: 'gm-3', threadId: 'th-3' } }).mockResolvedValue({ data: { id: 'gm-5', threadId: 'th-5' } });
+  });
+
+  /** Steps 1 and 2 go out; the next pass (step 3 due) is the one that reads both sends. */
+  async function bothStepsSent() {
+    await processDueEnrollments();
+    await processDueEnrollments();
+    expect(mockSend).toHaveBeenCalledTimes(2);
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+  }
+  const expectUnsubscribed = async (replyId: string) => {
+    expect(db.exitEnrollment).toHaveBeenCalledTimes(1);
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'unsubscribed');
+    expect(crmDb.updateLead).toHaveBeenCalled(); // do-not-contact
+    expect(await getStop(SCOPE, LEAD)).toMatchObject({ kind: 'asked_to_stop', replyId });
+    expect(mockSend).toHaveBeenCalledTimes(2);
+  };
+  const lastHold = () => db.snoozeEnrollment.mock.calls[db.snoozeEnrollment.mock.calls.length - 1];
+
+  it.each([[true], [false]])('a proven Spam reply to step 1 and the lead\'s inbox "Please stop emailing me." to step 2 (Spam message present: %s): unsubscribed, marked do-not-contact, asked_to_stop written', async (withSpam) => {
+    await bothStepsSent();
+    searchFinds(...(withSpam ? [spamToStep1()] : []), stopToStep('gm-i2', OUT2_ID));
+    await processDueEnrollments();
+    await expectUnsubscribed('gm-i2');
+    if (withSpam) expect(logged()).toContain('send #1: spamRepliesCounted=1 (gm-s1)'); // it was read, and counted, and then outranked
+  });
+
+  it.each([[true], [false]])('... and the other way round: the lead\'s inbox "stop" to step 1, a proven Spam reply to step 2 (Spam message present: %s): unsubscribed, the same', async (withSpam) => {
+    await bothStepsSent();
+    searchFinds(stopToStep('gm-i1', OUR_ID), ...(withSpam ? [spamToStep2()] : []));
+    await processDueEnrollments();
+    await expectUnsubscribed('gm-i1');
+  });
+
+  it.each([[true], [false]])('a proven Spam reply to step 1 and a hard bounce of step 2 (Spam message present: %s): bounced, as main', async (withSpam) => {
+    await bothStepsSent();
+    threads['th-3'] = [out2, bounceOfStep2()];
+    searchFinds(...(withSpam ? [spamToStep1()] : []));
+    await processDueEnrollments();
+    expect(db.exitEnrollment).toHaveBeenCalledTimes(1);
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'bounced');
+    expect(mockSend).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([[true], [false]])('a proven Spam reply to step 1 and a read of step 2 that must be held (Spam message present: %s): held, no exit, nothing sent, nobody marked, as main', async (withSpam) => {
+    await bothStepsSent();
+    delete threads['th-3']; // Gmail cannot find step 2's conversation
+    searchFinds(...(withSpam ? [spamToStep1()] : []));
+    await processDueEnrollments();
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(mockSend).toHaveBeenCalledTimes(2);
+    expect(crmDb.updateLead).not.toHaveBeenCalled();
+    expect(db.snoozeEnrollment).toHaveBeenCalledTimes(1);
+    expect(lastHold()[3]).toBe('message_unreadable');
+  });
+
+  it.each([[true], [false]])('a proven Spam reply to step 1 and a request to stop on step 2 that cannot be recorded (Spam message present: %s): held until it can be, no exit, as main', async (withSpam) => {
+    await bothStepsSent();
+    const client = jest.requireActual('../services/__tests__/helpers/fakeOutreachStoreClient').fakeOutreachStoreClient();
+    jest.requireActual('../services/outreachStopStore').setOutreachStoreClient(client);
+    client.fail.put = { code: 'ProvisionedThroughputExceededException', times: 99 };
+    client.fail.update = { code: 'ProvisionedThroughputExceededException', times: 99 };
+    searchFinds(...(withSpam ? [spamToStep1()] : []), stopToStep('gm-i2', OUT2_ID));
+    await processDueEnrollments();
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(mockSend).toHaveBeenCalledTimes(2);
+    expect(db.snoozeEnrollment).toHaveBeenCalledTimes(1);
+    expect(lastHold()[3]).toBe('reply_record_unavailable');
+  });
+
+  it('control: the same Spam reply to step 1 with nothing else on step 2 ends the enrollment as a reply (the exit it adds where main has none)', async () => {
+    await bothStepsSent();
+    searchFinds(spamToStep1());
+    await processDueEnrollments();
+    expect(db.exitEnrollment).toHaveBeenCalledTimes(1);
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(crmDb.updateLead).not.toHaveBeenCalled();
+    expect(await getStop(SCOPE, LEAD)).toBeNull();
+    expect(mockSend).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('a failed read of Spam holds the enrollment, never ends it and never sends (ENG-3401)', () => {
+  const news = (id: string, labels: string[]) => ({ data: mail(labels, { From: 'News <news@other.example>', 'In-Reply-To': null, 'Authentication-Results': null }, 'weekly news', { id }) });
+  const refs = (ids: string[]) => ({ data: { messages: ids.map((id) => ({ id, threadId: `t-${id}` })) } });
+
+  it('the search outside Spam that runs when the ten newest are full and hold Spam fails: held, no exit, no step 2, and the pass does not throw', async () => {
+    const ids = ['gm-s0', ...Array.from({ length: 9 }, (_, i) => `gm-i${i}`)];
+    mockList.mockResolvedValueOnce(refs(ids)).mockRejectedValueOnce(new Error('backend error'));
+    mockMessageGet.mockImplementation(async ({ id }: { id: string }) => news(id, id.startsWith('gm-s') ? ['SPAM'] : ['INBOX']));
+    await sendStep1ThenRunStep2();
+    expect(mockList).toHaveBeenCalledTimes(2);
+    expect(mockList.mock.calls[1][0].q).toContain('-in:spam');
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(db.snoozeEnrollment).toHaveBeenCalledTimes(1);
+    expect(crmDb.updateLead).not.toHaveBeenCalled();
+  });
+
+  it('a Spam message that Gmail purged between the list and the read: held, no exit, no step 2, and the pass does not throw', async () => {
+    mockList.mockResolvedValue(refs(['gm-s0', 'gm-i0']));
+    mockMessageGet.mockImplementation(async ({ id }: { id: string }) => {
+      if (id === 'gm-s0') throw new Error('Requested entity was not found.');
+      return news(id, ['INBOX']);
+    });
+    await sendStep1ThenRunStep2();
+    expect(mockMessageGet).toHaveBeenCalledWith(expect.objectContaining({ id: 'gm-s0' }));
+    expect(db.exitEnrollment).not.toHaveBeenCalled();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(db.snoozeEnrollment).toHaveBeenCalledTimes(1);
+    expect(crmDb.updateLead).not.toHaveBeenCalled();
   });
 });
 
