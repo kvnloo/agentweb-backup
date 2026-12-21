@@ -18,6 +18,7 @@ import { isReachableEmail, canonicalLinkedInProfile, leadLinkedInProfile } from 
 import { isPushedToSmartlead } from './smartleadMarkers';
 import { isPushedToLemlist } from './lemlistMarkers';
 import { sendAsSender, SenderDailyLimitExceededError } from './sendAsSender';
+import { findProvenSpamReply } from './dripSpamReplyCheck';
 import { SenderLimitUnverifiedError } from './senderUsageTracker';
 import { SenderAddressNotAllowedError, SENDER_CHECK_UNAVAILABLE_CODE } from './senderAddressPolicy';
 import { escapeHtml } from './dripSequenceMergeFields';
@@ -573,11 +574,20 @@ async function processEnrollment(
   // (it began as a person's own address, and a correction by the customer is not a guess).
   const addressWasGiven = /^[^\s@/]+@[^\s@/]+$/.test(String(enrollment.leadEmail ?? '').trim());
   const holdUnvalidated = sequence.allowUnvalidated !== true && !(enrollment.autoEnrolled === true && addressWasGiven) && !(Date.parse(enrollment.enrolledAt) < OUTREACH_GATE_FROM_MS);
-  const emailSend = channel === 'linkedin' ? null : await sendEmailStep(enrollment, step, user, msgVars, lead, holdUnvalidated).catch((e) => {
+  const exitOnReply = !!sequence.exitConditions?.onEmailEngagement?.includes('replied');
+  const emailSend = channel === 'linkedin' ? null : await sendEmailStep(enrollment, step, user, msgVars, lead, holdUnvalidated, exitOnReply).catch((e) => {
     const where = refusedAt.get(e);
     if (where) where.known = sequence.senderRefusals?.[where.key]; // ENG-3401: the note as this pass read it
     throw e;
   });
+  if (emailSend === 'replied_in_spam') {
+    // ENG-3401: the last-moment veto (dripSpamReplyCheck): every check above let this step through, and right before it went out a proven reply of the lead was
+    // found in Gmail Spam. It ends as a reply in the inbox ends a sequence set to end on a reply: no cause, no stop, nobody marked. Nothing was sent.
+    console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: engagement (replied_in_spam), the lead's reply was found in Gmail Spam right before step ${step.stepNumber}; nothing sent`);
+    await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'engagement');
+    stats.exited++;
+    return;
+  }
   if (emailSend === 'do_not_contact') {
     console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: the lead's address is marked do-not-contact on another lead of this account`);
     await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'unsubscribed');
@@ -1125,7 +1135,9 @@ async function sendEmailStep(
   msgVars: Record<string, any>,
   lead: any,
   holdUnvalidated: boolean = false,
-): Promise<SequenceEmailSend | 'do_not_contact' | null> {
+  /** ENG-3401: the sequence ends on a reply: a Gmail send asks dripSpamReplyCheck right before it goes out (vetoBeforeDispatch). */
+  exitOnReply: boolean = false,
+): Promise<SequenceEmailSend | 'do_not_contact' | 'replied_in_spam' | null> {
   // The enrollment's `leadEmail` is its dedup IDENTITY, not necessarily an address: a
   // lead with no email carries its LinkedIn URL there (see sequences.ts
   // enrollmentIdentity). Sending to that would hand a profile URL to the mail provider.
@@ -1230,8 +1242,12 @@ async function sendEmailStep(
       headers: unsubscribeHeaders,
       outreach: true,
       ...(correlationId ? { correlationId } : {}),
+      // ENG-3401: after every check of this pass and of sendAsSender (pause, daily limit), right before Gmail is called: a proven reply of the lead that Gmail
+      // filed in Spam stops this send. Fail-open: an error or timeout of that check sends exactly as without it. Gmail only; Outlook and Resend are untouched.
+      ...(exitOnReply && sender.senderProvider === 'gmail' ? { vetoBeforeDispatch: async () => (await findProvenSpamReply(enrollment)) !== null } : {}),
     });
   } catch (error) {
+    if ((error as Error)?.name === 'SendVetoedError') return 'replied_in_spam'; // sendAsSender's SendVetoedError: nothing was sent (read by name, as suites that stub sendAsSender have no such class)
     console.error(`[dripWorker] Send failed for step ${step.stepNumber} of enrollment ${enrollment.enrollmentId}:`, withoutAddresses(error));
     if (error instanceof SenderAddressNotAllowedError) {
       const senderId = String(sender.id ?? '');

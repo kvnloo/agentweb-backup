@@ -620,20 +620,14 @@ export class GmailService implements IEmailService {
   /**
    * Mail this mailbox received from one address since a time, in any conversation. A reply that changes the subject ("Re: [EXTERNAL] ...")
    * starts a new Gmail conversation, which the sent message's own thread never shows. At most the ten newest.
-   *
-   * ENG-3401: Spam is searched too (Trash always was), because Gmail files real replies in Spam; the caller holds a Spam message to proof
-   * (dripNativeMailCheck.readSpamSearchResults). The ten newest may now include Spam that crowds a reply out of the ten, so when the list is
-   * full and has Spam in it, the search outside Spam (the one this always was) is read as well: what was returned before is returned still.
    */
   async findInboundFrom(userId: string, accountId: string, query: { from: string; after: Date }): Promise<ThreadMessage[]> {
     // The address goes into a Gmail search: only a plain address is searched for, never one that could carry search operators.
     if (!/^[^\s()"<>{}:,;\\]+@[^\s()"<>{}:,;\\]+$/.test(query.from)) return []; // an apostrophe is part of a real address (o'brien@...) and is not a search operator
     const gmail = await this.getGmailClient(userId, accountId);
     const after = Math.floor(query.after.getTime() / 1000);
-    const MAX = 10;
-    const search = `from:${query.from} after:${after} -in:sent -in:drafts`;
     const { data } = await this.withQuotaRetry(() =>
-      gmail.users.messages.list({ userId: 'me', q: search, maxResults: MAX, includeSpamTrash: true })
+      gmail.users.messages.list({ userId: 'me', q: `from:${query.from} after:${after} -in:sent -in:drafts -in:spam`, maxResults: 10, includeSpamTrash: true })
     );
     const out: ThreadMessage[] = [];
     for (const ref of data.messages || []) {
@@ -641,18 +635,37 @@ export class GmailService implements IEmailService {
       const { data: m } = await this.withQuotaRetry(() => gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'full' }));
       out.push(this.toThreadMessage(m));
     }
-    if (out.some((m) => m.labelIds?.includes('SPAM')) && ((data.messages?.length ?? 0) >= MAX || data.nextPageToken)) {
-      const { data: outsideSpam } = await this.withQuotaRetry(() =>
-        gmail.users.messages.list({ userId: 'me', q: `${search} -in:spam`, maxResults: MAX, includeSpamTrash: true })
-      );
-      const have = new Set(out.map((m) => m.id));
-      for (const ref of outsideSpam.messages || []) {
-        if (!ref.id || have.has(ref.id)) continue;
-        const { data: m } = await this.withQuotaRetry(() => gmail.users.messages.get({ userId: 'me', id: ref.id!, format: 'full' }));
-        out.push(this.toThreadMessage(m));
-      }
+    return out;
+  }
+
+  /**
+   * ENG-3401 (dripSpamReplyCheck only): mail from one address that Gmail filed in Spam since a time, newest first, at most `max`, HEADERS ONLY
+   * (format metadata: no body is fetched). One list call, then one metadata read per message. No retry and no other effect: any failure throws to
+   * the caller, which treats it as "nothing found". Read-only. Kept apart from findInboundFrom, whose search and results stay exactly as they are.
+   */
+  async listSpamFrom(userId: string, accountId: string, query: { from: string; after: Date; max: number }, signal?: AbortSignal): Promise<ThreadMessage[]> {
+    if (!/^[^\s()"<>{}:,;\\]+@[^\s()"<>{}:,;\\]+$/.test(query.from)) return []; // as findInboundFrom: only a plain address is searched for
+    const gmail = await this.getGmailClient(userId, accountId);
+    const after = Math.floor(query.after.getTime() / 1000);
+    const max = Math.max(1, Math.min(Math.floor(query.max) || 1, 10));
+    if (signal?.aborted) throw new Error('aborted');
+    const { data } = await gmail.users.messages.list({ userId: 'me', q: `in:spam from:${query.from} after:${after}`, maxResults: max, includeSpamTrash: true });
+    const out: ThreadMessage[] = [];
+    for (const ref of (data.messages || []).slice(0, max)) {
+      if (!ref.id) continue;
+      if (signal?.aborted) throw new Error('aborted');
+      const { data: m } = await gmail.users.messages.get({ userId: 'me', id: ref.id, format: 'metadata' });
+      out.push(this.toThreadMessage(m));
     }
     return out;
+  }
+
+  /** ENG-3401 (dripSpamReplyCheck only): one message of this mailbox, HEADERS ONLY (format metadata). No retry; a failure throws. Read-only. */
+  async getMessageHeaders(userId: string, accountId: string, messageId: string, signal?: AbortSignal): Promise<ThreadMessage> {
+    const gmail = await this.getGmailClient(userId, accountId);
+    if (signal?.aborted) throw new Error('aborted');
+    const { data } = await gmail.users.messages.get({ userId: 'me', id: messageId, format: 'metadata' });
+    return this.toThreadMessage(data, messageId);
   }
 
   /** Delivery-failure notices this mailbox received since a time (mailer-daemon / postmaster), newest first. Read-only. */

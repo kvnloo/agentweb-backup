@@ -42,6 +42,20 @@ export interface SendAsSenderParams {
   correlationId?: string;
   /** ENG-3401: see SendEmailParams.outreach. */
   outreach?: true | { leads: string[] };
+  /**
+   * ENG-3401 (drip worker only): asked for a MAILBOX send after every refusal, the outreach pause and the daily-limit reservation passed, right before the
+   * provider is called. Resolving true stops the send (SendVetoedError, nothing dispatched; the reserved slot stays used, as for any send that was let
+   * through). Anything else, a rejection included, sends exactly as without it. Absent for every other caller.
+   */
+  vetoBeforeDispatch?: () => Promise<boolean>;
+}
+
+/** ENG-3401: the caller's vetoBeforeDispatch stopped a mailbox send before the provider was called. Nothing was sent. */
+export class SendVetoedError extends Error {
+  constructor() {
+    super('The send was stopped by its caller before it was dispatched; nothing was sent.');
+    this.name = 'SendVetoedError';
+  }
 }
 
 export interface SendAsSenderResult {
@@ -179,6 +193,9 @@ export async function sendAsSender(
     recordSuccessfulSend({ channel: 'email', userId, recipients: [params.to, params.cc, params.bcc].flat().filter((v): v is string => !!v), providerId: result.id, adapter: 'sendAsSender:resend' });
     return { provider: 'resend', messageId: result.id };
   }
+
+  // ENG-3401: the caller's last-moment veto (drip worker: a proven reply in Gmail Spam), after every check above; a rejection never stops the send.
+  if (params.vetoBeforeDispatch && (await Promise.resolve().then(params.vetoBeforeDispatch).catch(() => false)) === true) throw new SendVetoedError();
 
   await waitForMailboxSendWindow();
 
