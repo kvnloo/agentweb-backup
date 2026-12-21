@@ -11,8 +11,9 @@
  * failed or took too long, and every Outlook and custom-domain (Resend) sender (see below).
  *
  * Outlook: Graph's sendMail sets no In-Reply-To or References (only x- headers), and a reply created from the sent item needs Mail.ReadWrite, which
- * connected Outlook accounts are not asked for. Custom domain (Resend): its API returns only Resend's own id, never the Message-ID it sent, so there is
- * nothing true to cite. Both get the honest fallback until a real reply path exists for them.
+ * connected Outlook accounts are not asked for (Graph's /reply on the sent item is the candidate, untested here). Custom domain (Resend): the send answers
+ * with Resend's own id only; the Message-ID it sent would need a second call (GET /emails/:id) per step, which is not built. Both get the honest
+ * fallback until a real reply path exists for them.
  *
  * A step with an empty subject that cannot be threaded takes the subject of the nearest earlier email step that has one (rendered the same way, markers
  * removed), so it is never sent with an empty subject line when the sequence has a subject to give it.
