@@ -117,8 +117,8 @@ export interface SendEmailParams {
   outreach?: true | { leads: string[] };
   /**
    * Send this as a real reply to one message this mailbox sent (a sequence follow-up), as getReplyThread found it. Gmail: the thread id and the
-   * In-Reply-To/References headers (no second read). Outlook: a reply created from the sent item (Exchange writes the headers). Takes the place of
-   * replyToMessageId when both are given.
+   * In-Reply-To/References headers (no second read). Only Gmail reads it today: Outlook and custom-domain (Resend) senders never get one (see
+   * sequenceFollowUpThread). Takes the place of replyToMessageId when both are given.
    */
   replyThread?: ReplyThread;
 }
@@ -133,8 +133,6 @@ export interface ReplyThread {
   references?: string;
   /** Gmail thread id. */
   threadId?: string;
-  /** Outlook: the Graph id of the sent item, which the reply is created from. */
-  providerMessageId?: string;
 }
 
 export interface SentEmailResult {
