@@ -1423,10 +1423,10 @@ export function mapExitConditions(raw: unknown, isCreate: boolean): {
  * The tool's send_window: undefined (not given: create gets the default window, update leaves it), null (none: email steps go out at any hour, unpaced),
  * or a validated window in the API shape. Validated here so the model reads a precise error; the route validates again.
  */
-export function mapSendWindowArg(raw: unknown): { sendWindow?: SequenceSendWindow | null; error?: string } {
+export function mapSendWindowArg(raw: unknown, current?: SequenceSendWindow | null): { sendWindow?: SequenceSendWindow | null; error?: string } {
   if (raw === undefined) return {};
   if (raw === null || raw === 'none' || raw === 'null') return { sendWindow: null };
-  const parsed = parseSendWindowToolInput(raw);
+  const parsed = parseSendWindowToolInput(raw, current);
   return parsed.ok ? { sendWindow: parsed.value } : { error: parsed.error };
 }
 
@@ -1583,7 +1583,7 @@ Use list_crm_sequences to find sequence ids.`,
           const exits = mapExitConditions(args?.exit_conditions, false);
           if (exits.error) return { success: false, error: exits.error };
           if (exits.exitConditions) body.exitConditions = exits.exitConditions;
-          const window = mapSendWindowArg(args?.send_window);
+          const window = mapSendWindowArg(args?.send_window, existing.sendWindow); // a window without a timezone keeps the stored zone and mode
           if (window.error) return { success: false, error: window.error };
           if (window.sendWindow !== undefined) body.sendWindow = window.sendWindow;
           if (Object.keys(body).length === 0) return { success: false, error: 'Nothing to update' };

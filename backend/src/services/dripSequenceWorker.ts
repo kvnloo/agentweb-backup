@@ -319,8 +319,10 @@ async function runDuePass(): Promise<DripPassStats> {
       }
       if (err instanceof SendWindowDeferredError || err instanceof SendPacedError) {
         // Send window / pacing, found right before the send (after every reply check of this pass completed): not an error, nothing sent, no daily slot
-        // used. An ordinary snooze, as for the daily limit below.
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, err.retryAt, undefined, undefined, 'mailbox', guard).catch(() => {});
+        // used. An ordinary snooze, as for the daily limit below (the reply checks read the mailbox: its streaks and holds end), except for a hold about
+        // the step's SENDER: that is judged in sendAsSender, after this gate, so it was not looked at and stays.
+        const senderHold = enrollment.heldReason === 'sender_not_allowed' || enrollment.heldReason === 'sender_check_unavailable';
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, err.retryAt, senderHold ? 'next_only' : undefined, undefined, 'mailbox', guard).catch(() => {});
         console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${err.retryAt}, nothing sent: ${err.message}`);
         continue;
       }
@@ -451,14 +453,14 @@ async function processEnrollment(
   await assertOutreachNotPaused([enrollment.userId, (sequence as { userId?: string }).userId], 'sequence');
 
   // The send window, for a sequence that has one (absent on older sequences: nothing below changes for them). Looked at before the reply checks, so a
-  // step that may not go out yet costs no mailbox read: outside the window, or the mailbox's pacing slot taken, the enrollment waits (its hold, if it
-  // has one, is kept: the checks that would end it did not run). sendEmailStep looks again, authoritatively, right before the send.
+  // step that may not go out yet costs no mailbox read: outside the window, or the mailbox's pacing slot taken, the enrollment waits (only its next look
+  // changes: holds and streaks stay, as the checks that would change them did not run). sendEmailStep looks again, authoritatively, right before the send.
   const { window: sendWindow, corrupt: corruptWindow } = effectiveSendWindow((sequence as { sendWindow?: unknown }).sendWindow);
   if (corruptWindow) console.warn(`[dripWorker] Sequence ${sequence.sequenceId} has a send window that does not validate; the default window (Mon-Fri 9-17) is applied`);
   if (sendWindow) {
     const waitUntil = await sendWindowPreGate(enrollment, sequence.steps[enrollment.currentStep], sendWindow);
     if (waitUntil) {
-      await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, waitUntil, 'keep_hold', undefined, 'mailbox', passGuard(enrollment));
+      await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, waitUntil, 'next_only', undefined, 'mailbox', passGuard(enrollment));
       console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} waits until ${waitUntil}, nothing sent: outside the send window, or its mailbox's next send slot is taken`);
       return;
     }
@@ -1344,6 +1346,9 @@ async function sendWindowPreGate(enrollment: SequenceEnrollment, step: SequenceS
   if (!step || String(step.channel ?? 'email').trim().toLowerCase() === 'linkedin') return null; // LinkedIn steps keep their own pacing and waits
   const lead = await crmDb.getLeadById(enrollment.listId, enrollment.leadId).catch(() => null);
   if (!lead) return null; // gone or unreadable: the checks below deal with it
+  // A step that will be skipped (no address, or the lead is emailed from Smartlead or Lemlist) neither waits for the window nor for a slot: it is passed
+  // over now, as before, and the lead's next step (a LinkedIn one, say) is not held up.
+  if (!isReachableEmail(String((lead as any).email ?? enrollment.leadEmail ?? '').trim()) || isPushedToSmartlead(lead) || isPushedToLemlist(lead)) return null;
   const now = Date.now();
   const decision = sendWindowDecision(window, lead, new Date(now));
   if (!decision.inside) return windowRetryAt(decision.nextAt, window);

@@ -1133,7 +1133,7 @@ async function snoozeEnrollment(
    * detail, account and holdStartedAt) stays, so the pause never erases why a step was held before it. The unreadable streaks end, as with every other hold
    * (this wait is not a run of failed reads).
    */
-  mailboxUnreadable?: 'continue' | 'restart' | 'keep_hold' | boolean,
+  mailboxUnreadable?: 'continue' | 'restart' | 'keep_hold' | 'next_only' | boolean,
   /** ENG-3401: the step is held for this reason (shown with the enrollment); any other snooze clears it. */
   heldReason?: SequenceEnrollment['heldReason'],
   /**
@@ -1151,6 +1151,16 @@ async function snoozeEnrollment(
    */
   hold: { detail?: MailFailureDetail; account?: HeldAccount; keepProfileStreak?: boolean; send?: HeldSend; busyCount?: number } = {},
 ): Promise<boolean> { // B1-M: whether it was written (false: the guard refused, the row moved on)
+  if (mailboxUnreadable === 'next_only') {
+    // The send window or the mailbox's pacing slot (see the worker): only when it is looked at next changes, and the claim is let go. Every hold, its
+    // detail and every streak stay exactly as they are: this wait says nothing about any of them.
+    return updateEnrollment({
+      TableName: ENROLLMENTS_TABLE,
+      Key: { enrollmentId },
+      UpdateExpression: 'SET nextSendAt = :next REMOVE claimedAt',
+      ExpressionAttributeValues: { ':next': retryAt },
+    }, 'its wait for the send window', guard);
+  }
   if (mailboxUnreadable === 'keep_hold') {
     return updateEnrollment({
       TableName: ENROLLMENTS_TABLE,

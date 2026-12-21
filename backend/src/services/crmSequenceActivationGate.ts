@@ -152,6 +152,12 @@ export function checkAttendedSession(facts: ActivationSessionFacts): GateOutcome
   return { allowed: true };
 }
 
+/** When the approved emails go out, as the approval card says it: "Send window: Mon–Fri, …" or "No send window: … any hour …". */
+function sendWindowSentence(stored: unknown): string {
+  const window = effectiveSendWindow(stored).window;
+  return window ? `Send window: ${describeSendWindow(window)}` : describeSendWindow(null);
+}
+
 /** The deck-of-one approval card the preview surfaces. */
 export function buildActivationQuestion(
   sequence: ActivationSequenceInput,
@@ -178,8 +184,7 @@ export function buildActivationQuestion(
   return {
     question:
       `Activate the email sequence "${sequence?.name ?? sequence?.sequenceId}"? ` +
-      `${stepCount} step(s); audience: ${audienceSummary}. Real emails ${hasInviteStep(sequence?.steps) ? 'and LinkedIn connection requests ' : ''}will be sent.` +
-      ` Send window: ${describeSendWindow(effectiveSendWindow(sequence?.sendWindow).window)}` +
+      `${stepCount} step(s); audience: ${audienceSummary}. ${sendWindowSentence(sequence?.sendWindow)} Real emails ${hasInviteStep(sequence?.steps) ? 'and LinkedIn connection requests ' : ''}will be sent.` +
       (inviteWarning ? ` ${inviteWarning}` : ''),
     options,
     allowEmmaDecide: false,
