@@ -186,3 +186,32 @@ describe('addWindowTime (queue positions across days)', () => {
     expect(addWindowTime(all, null, at('2026-12-21T15:00:00Z'), 50 * 60 * 60e3).toISOString()).toBe('2026-12-23T17:00:00.000Z');
   });
 });
+
+describe('zones kept as given still compute on one name', () => {
+  const rec: any = { days: [1, 2, 3, 4, 5], startHour: 9, endHour: 17, timezone: 'America/New_York', timezoneMode: 'recipient' };
+  it('every spelling of a lead zone is read on Intl\'s one name (the formatter caches stay small), with the same answer', () => {
+    const at = new Date('2026-12-21T05:00:00Z'); // 10:30 in India
+    const names = ['Asia/Kolkata', 'asia/kolkata', 'ASIA/KOLKATA', 'Asia/Calcutta'].map((z) => sendWindowDecision(rec, { timezone: z }, at));
+    const intl = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Kolkata' }).resolvedOptions().timeZone;
+    expect(new Set(names.map((d) => d.timezone))).toEqual(new Set([intl]));
+    expect(names.every((d) => d.inside)).toBe(true);
+  });
+});
+
+describe('partial windows on update', () => {
+  const stored: SequenceSendWindow = { days: [1, 2, 3], startHour: 8, endHour: 12, timezone: 'Asia/Kolkata', timezoneMode: 'sequence' };
+  it('fields left out keep the stored values', () => {
+    expect(parseSendWindowInput({ endHour: 18 }, stored)).toEqual({ ok: true, value: { ...stored, endHour: 18 } });
+    expect(parseSendWindowToolInput({ days: ['fri'] }, stored)).toEqual({ ok: true, value: { ...stored, days: [5] } });
+  });
+  it('a merge that breaks a rule is refused (start moved past the stored end)', () => {
+    const r = parseSendWindowInput({ startHour: 13 }, stored);
+    expect(r.ok).toBe(false);
+  });
+  it('a stored window that does not validate is not merged into a new one', () => {
+    expect(parseSendWindowInput({ startHour: 8 }, { days: [], startHour: 9, endHour: 17, timezone: 'Nope/Nope', timezoneMode: 'x' } as any).ok).toBe(false);
+  });
+  it('without a stored window a partial is refused, as before', () => {
+    expect(parseSendWindowInput({ startHour: 8 }).ok).toBe(false);
+  });
+});
