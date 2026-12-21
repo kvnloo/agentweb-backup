@@ -83,11 +83,6 @@ export const ZOMA_CHATGPT_CONNECTOR_REDIRECT_URIS: ReadonlySet<string> = new Set
 
 const authorizationParams = ['client_id', 'redirect_uri', 'scope', 'state', 'code_challenge', 'code_challenge_method'];
 
-/**
- * ENG-2906 product attribution for an authorization request. The RFC 8707 `resource` is the
- * explicit signal; the first-party Zoma device client is a reliable endpoint hint. Anything
- * else is `unknown`. Attribution only — it never changes what is authorized.
- */
 /** ENG-3489: `aim_code` from an MCP URL's query string; undefined when absent, malformed or not a safe token. */
 export function trackingCodeFromResource(resource: unknown): string | undefined {
   if (typeof resource !== 'string') return undefined;
@@ -98,6 +93,11 @@ export function trackingCodeFromResource(resource: unknown): string | undefined 
   }
 }
 
+/**
+ * ENG-2906 product attribution for an authorization request. The RFC 8707 `resource` is the
+ * explicit signal; the first-party Zoma device client is a reliable endpoint hint. Anything
+ * else is `unknown`. Attribution only — it never changes what is authorized.
+ */
 function authorizationAttribution(clientId: string, resource: unknown): { product: JourneyProduct; confidence: AttributionConfidence } {
   const fromResource = productFromResource(resource);
   if (fromResource.product !== 'unknown') return fromResource;
