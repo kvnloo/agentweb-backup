@@ -402,16 +402,25 @@ export function createZomaRouter(
   // user (zomaDatabricksApproval.ts). GET checks the link and starts the Zoma sign-in; the callback shows the change;
   // the POST shows the approval code (or that nothing changed). Nothing is stored.
   const approvalPage = (res: Response, result: ApprovalPageResult) => {
-    const title = 'Approve a change in your ads';
+    const title = 'Approve a change to your ads';
     if (result.kind === 'page') return page(res, result.status, result.title, `<p>${escapeHtml(result.text)}</p>`);
     if (result.kind === 'review') {
+      const change = result.review
+        ? `<section class="change"><h2>${escapeHtml(result.review.title)}</h2>` +
+          (result.review.rows.length
+            ? `<dl>${result.review.rows.map((r) => `<dt>${escapeHtml(r.label)}</dt><dd>${escapeHtml(r.value)}</dd>`).join('')}</dl>`
+            : '') +
+          '</section>' +
+          result.review.notes.map((n) => `<p class="warn">${escapeHtml(n)}</p>`).join('')
+        : `<section class="change"><p class="text">${escapeHtml(result.preview)}</p></section>`;
       return page(res, 200, title,
-        '<p>Your assistant on Databricks wants to make this change in your ads. It can raise what you spend, so it needs your OK first.</p>' +
-        `<pre style="white-space:pre-wrap;font:inherit;background:rgba(127,127,127,.08);padding:12px;border-radius:8px">${escapeHtml(result.preview)}</pre>` +
+        '<p>Your assistant on Databricks wants to make this change. It can raise what you spend, so it needs your OK first.</p>' +
+        change +
         `<form method="post" action="/api/zoma/approve/decision"><input type="hidden" name="d" value="${escapeHtml(result.sealed)}">` +
         `<input type="hidden" name="s" value="${escapeHtml(result.session)}">` +
-        '<button type="submit" class="button" name="decision" value="approve">Approve</button> ' +
-        '<button type="submit" class="choice" name="decision" value="reject">Reject</button></form>');
+        '<button type="submit" name="decision" value="approve">Approve</button>' +
+        '<button type="submit" class="choice center" name="decision" value="reject">Reject</button></form>' +
+        '<p class="fine">Nothing changes until your assistant uses the code you get after approving.</p>');
     }
     if (result.kind === 'approved') {
       return page(res, 200, 'Change approved',

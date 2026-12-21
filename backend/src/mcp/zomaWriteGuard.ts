@@ -10,6 +10,7 @@
  * verifies and consumes tokens only.
  */
 import crypto from 'crypto';
+import { reviewFromPreviewLines, type ChangeReview } from './zomaChangeReview';
 
 export const PREVIEW_TOKEN_TTL_MS = 15 * 60 * 1000;
 
@@ -118,12 +119,14 @@ export function replayTokenOutcome(outcomes: Map<string, { exp: number; outcome:
 }
 
 /** The PREVIEW response every provider returns for an unconfirmed call. */
-export function previewResponse(params: { secret: string; userId: string; now: number; fingerprint: string; preview: string }) {
+export function previewResponse(params: { secret: string; userId: string; now: number; fingerprint: string; preview: string; review?: ChangeReview }) {
   const exp = params.now + PREVIEW_TOKEN_TTL_MS;
   return {
     status: 'PREVIEW',
     success: false,
     preview: params.preview,
+    // For the approval page only (zomaChangeReview.ts); the gateway strips it from what an agent receives.
+    review: params.review ?? reviewFromPreviewLines(params.preview.split('\n')),
     preview_token: signPreviewToken(params.secret, params.userId, exp, params.fingerprint),
     expires_at: new Date(exp).toISOString(),
     next_step: 'Show this preview to the user. Only after they explicitly approve it, repeat this exact call with confirm=true and this preview_token (single use, 15 minutes).',
