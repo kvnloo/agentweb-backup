@@ -4108,7 +4108,7 @@
   {
     "name": "manage_crm_sequence",
     "listed": false,
-    "description": "Create, edit, preview, activate, or pause a CRM email drip sequence on the caller's account.\n\n- \"create\": builds a new sequence as a DRAFT (nothing is sent). `audience_list_ids` are the lead lists whose new leads auto-enroll once it is active.\n- \"update\": edits a draft or paused sequence. An active sequence must be paused first.\n- \"preview_activation\": shows the user the exact steps, audience and timing and asks them to approve. Always do this before \"activate\".\n- \"activate\": starts sending. Only works in a live chat, after \"preview_activation\", once the user has picked \"Activate\" on the approval card, and only if the sequence has not changed since the preview. Never call it in the same turn as the preview — wait for the user's choice.\n- \"pause\": stops sending. Always allowed.\n- \"external_activation_preview\" / \"external_activate_confirm\" (external MCP callers only, e.g. an aw_ key acting on a human's out-of-chat approval): preview returns a digest bound to the current sequence version and the named `approver`, with no side effects; confirm activates only if the digest, approver and sequence are all unchanged since that preview.\n\nUse list_crm_sequences to find sequence ids. Activating a sequence with an email step needs the account's company mailing address (US law, CAN-SPAM; added to each email's footer): without it preview and activation are refused, and only the user can set it (CRM > Configure Email Senders > Company mailing address).",
+    "description": "Create, edit, preview, activate, or pause a CRM email drip sequence on the caller's account.\n\n- \"create\": builds a new sequence as a DRAFT (nothing is sent). `audience_list_ids` are the lead lists whose new leads auto-enroll once it is active.\n- \"update\": edits a draft or paused sequence. An active sequence must be paused first.\n- \"preview_activation\": shows the user the exact steps, audience and timing and asks them to approve. Always do this before \"activate\".\n- \"activate\": starts sending. Only works in a live chat, after \"preview_activation\", once the user has picked \"Activate\" on the approval card, and only if the sequence has not changed since the preview. Never call it in the same turn as the preview — wait for the user's choice.\n- \"pause\": stops sending. Always allowed.\n- Send window (create/update, `send_window`): email steps go out only on these weekdays and local hours, and each mailbox's daily limit is spread across the window (one email every window length / daily limit, a little jitter; a mailbox with no limit is paced as 50 a day) instead of all at once; a backlog trickles out at that pace. Without one (the default, and every older sequence) emails go out at any hour as soon as due, unpaced: right for onboarding, welcome and conversion mail. For cold outreach to prospects, PROPOSE a window to the user (usually business hours: days [1,2,3,4,5], 9 to 17, timezone_mode recipient, timezone = the user's zone) and, whenever you set or change one, tell the user the window in plain words (the result's send_window.summary).\n- \"external_activation_preview\" / \"external_activate_confirm\" (external MCP callers only, e.g. an aw_ key acting on a human's out-of-chat approval): preview returns a digest bound to the current sequence version and the named `approver`, with no side effects; confirm activates only if the digest, approver and sequence are all unchanged since that preview.\n\nUse list_crm_sequences to find sequence ids. Activating a sequence with an email step needs the account's company mailing address (US law, CAN-SPAM; added to each email's footer): without it preview and activation are refused, and only the user can set it (CRM > Configure Email Senders > Company mailing address).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -4223,6 +4223,49 @@
             "on_linkedin_reply": {
               "type": "boolean",
               "description": "Exit when the lead replies on LinkedIn. Defaults to true when a connection-request step is added."
+            }
+          }
+        },
+        "send_window": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "create/update: when email steps may go out. Omit on create for no window (any hour, unpaced); propose business hours for cold outreach. On update omit to keep it, send only the fields to change (the rest keep their stored values), or null to remove it.",
+          "properties": {
+            "days": {
+              "type": "array",
+              "items": {
+                "type": [
+                  "integer",
+                  "string"
+                ]
+              },
+              "description": "Weekdays allowed: 0=Sunday..6=Saturday, or names such as \"mon\"."
+            },
+            "start_hour": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 23,
+              "description": "Local hour the window opens (inclusive)."
+            },
+            "end_hour": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 24,
+              "description": "Local hour it closes (exclusive), after start_hour; 24 = midnight."
+            },
+            "timezone": {
+              "type": "string",
+              "description": "IANA zone, e.g. America/Chicago: the sequence's zone, and the fallback when a lead's own zone is unknown."
+            },
+            "timezone_mode": {
+              "type": "string",
+              "enum": [
+                "recipient",
+                "sequence"
+              ],
+              "description": "\"recipient\" (default): each lead's own zone when known; \"sequence\": always timezone."
             }
           }
         },
