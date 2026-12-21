@@ -234,31 +234,23 @@ export function sendWindowDecision(window: SequenceSendWindow, lead: unknown, at
   return { inside: r.sendAt.getTime() === at.getTime(), nextAt: r.sendAt, timezone: r.timezone };
 }
 
-const DAY_MS = 24 * 60 * 60 * 1000;
-
 /**
- * The instant `offsetMs` of WINDOW time after `start` for this lead: time outside the window does not count. Used to give the k-th enrollment waiting
- * for one mailbox a wake time k slots ahead, so a backlog that outlasts today's window carries over to the next openings instead of waking at once.
- * Whole weeks are skipped arithmetically; a DST change inside a skipped week can shift the result by an hour (a wake time only: the gates decide).
+ * The window day `at` falls in (or, outside the window, the next one) for this lead: when it opens (`at` itself when inside) and when it closes.
+ * The queue for a mailbox never reaches past `closesAt`: what does not fit waits for the next opening and is queued again then.
  */
-export function addWindowTime(window: SequenceSendWindow, lead: unknown, start: Date, offsetMs: number): Date {
-  let t = sendWindowDecision(window, lead, start);
-  let remaining = Math.max(0, offsetMs);
-  const perWeek = windowLengthMs(window) * window.days.length;
-  for (let i = 0; i < 16; i++) {
-    if (perWeek > 0 && remaining >= perWeek) {
-      const weeks = Math.floor(remaining / perWeek);
-      remaining -= weeks * perWeek;
-      t = sendWindowDecision(window, lead, new Date(t.nextAt.getTime() + weeks * 7 * DAY_MS));
-    }
-    const at = t.nextAt.getTime();
-    const l = localParts(at, t.timezone);
-    const close = localToUtc(l.year, l.month, l.day, window.endHour, t.timezone); // end hour 24: Date.UTC rolls it to the next midnight
-    if (!(close > at) || at + remaining < close) return new Date(at + remaining);
-    remaining -= close - at;
-    t = sendWindowDecision(window, lead, new Date(close));
-  }
-  return t.nextAt;
+export function windowDay(window: SequenceSendWindow, lead: unknown, at: Date): { opensAt: Date; closesAt: Date } {
+  const d = sendWindowDecision(window, lead, at);
+  const start = d.nextAt.getTime();
+  const l = localParts(start, d.timezone);
+  const close = localToUtc(l.year, l.month, l.day, window.endHour, d.timezone); // end hour 24: Date.UTC rolls it to the next midnight
+  return { opensAt: d.nextAt, closesAt: new Date(close > start ? close : start + windowLengthMs(window)) };
+}
+
+/** Whether two stored windows say the same (field by field: a stored map may come back with its keys in another order). */
+export function sameSendWindow(a: SequenceSendWindow | null | undefined, b: SequenceSendWindow | null | undefined): boolean {
+  if (!a || !b) return !a && !b;
+  const days = (w: SequenceSendWindow) => (Array.isArray(w.days) ? w.days.join(',') : String(w.days));
+  return days(a) === days(b) && a.startHour === b.startHour && a.endHour === b.endHour && a.timezone === b.timezone && a.timezoneMode === b.timezoneMode;
 }
 
 /** The window length in milliseconds on one day (nominal: a DST day is not shortened). */
