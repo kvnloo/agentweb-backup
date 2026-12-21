@@ -57,11 +57,11 @@ describe('ENG-2288 Meta Toolkit HTTP routes', () => {
     expect(res.body.tools).toEqual([{ name: 'meta_get_insights', title: 'Meta Get Insights', annotations: { title: 'Meta Get Insights', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } }]);
   });
 
-  it('GET /tools shows a Databricks-origin caller only the tools it may call (ENG-2747)', async () => {
+  it('GET /tools shows a Databricks-origin caller every tool other clients get (stage 2 parity)', async () => {
     mockAuthenticate.mockResolvedValue({ userId: 'u1', authMethod: 'oauth', databricksOrigin: true });
-    mockManifest.mockReturnValueOnce([{ name: 'list_meta_ads_campaigns' }, { name: 'zoma_custom_audiences' }] as unknown as [{ name: string }]);
+    mockManifest.mockReturnValueOnce([{ name: 'list_meta_ads_campaigns' }, { name: 'meta_ads_write' }, { name: 'meta_list_catalogs' }] as unknown as [{ name: string }]);
     const res = await request(app).get('/api/meta-toolkit/tools').set('Authorization', 'Bearer t').expect(200);
-    expect(res.body.tools.map((t: { name: string }) => t.name)).toEqual(['list_meta_ads_campaigns']);
+    expect(res.body.tools.map((t: { name: string }) => t.name)).toEqual(['list_meta_ads_campaigns', 'meta_ads_write']);
   });
 
   it('POST call maps auth errors to their status (401/403)', async () => {
@@ -101,7 +101,7 @@ describe('ENG-2288 Meta Toolkit HTTP routes', () => {
       args: { account_id: '123', toolName: 'evil' },
       sessionId: 's-1',
       userAgent: 'claude-agent/1.0',
-      onCaller: expect.any(Function), // ENG-3225: read-only (Databricks) callers get a read-only next step
+      onCaller: expect.any(Function), // ENG-3225: Databricks callers get the next step with the approval step
     });
   });
 

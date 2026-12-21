@@ -27,13 +27,14 @@ import {
   validateRef,
   ZOMA_DEVICE_OAUTH_CLIENT_ID,
   ZOMA_PLAN_OAUTH_CLIENT_ID,
+  ZOMA_APPROVAL_OAUTH_CLIENT_ID,
   type AttributionConfidence,
   type JourneyProduct,
 } from '../../services/journeyAttribution';
 import { admitZomaAuthorizationSignup } from '../../services/zomaAuthorizationAdmission';
 import { waitlistedResponse, zomaAdmissionEnabled } from '../../services/zomaAdmission';
 import { mintZomaSignupIntent } from '../../services/zomaSignupIntent';
-import { isDatabricksClient } from '../zomaDatabricksReadOnly';
+import { isDatabricksClient } from '../zomaDatabricksOrigin';
 import { zomaDatabricksLaunchEnabled } from '../../services/zomaOpenWindow';
 import { trackJourney } from '../../services/journeyTracking';
 import { noteProductUse, noteSignup, zomaMilestone } from '../../services/journeyMilestones';
@@ -144,10 +145,10 @@ async function allowZomaSignupAuthorization(
 ): Promise<boolean> {
   if (product !== 'zoma') return true;
   try {
-    // ENG-2781: the same registered-redirect-URI test the Zoma gateway uses to make tokens issued to
-    // this client read-only. Read-only binds those tokens, not the account, and anyone can register a
-    // client with a Databricks redirect URI, so this is a cost bypass, not proof the caller is
-    // Databricks. Gate off: the call is the unchanged one-argument call.
+    // ENG-2781: the same registered-redirect-URI test the Zoma gateway uses to recognise Databricks
+    // (since stage 2 it adds the browser approval for spend-raising changes). Anyone can register a
+    // client with a Databricks redirect URI, so this skips only the free-seat cap, not proof the caller
+    // is Databricks; making ads live still needs a plan. Gate off: the call is the unchanged one-argument call.
     const databricks = zomaAdmissionEnabled() && zomaDatabricksLaunchEnabled() && isDatabricksClient(client.redirectUris);
     const admission = databricks
       ? await admitZomaAuthorizationSignup(userId, { databricks, clientId: client.clientId })
@@ -486,8 +487,8 @@ export function setupMcpOAuth(app: express.Express) {
     // here, where the client and product are finally known.
     const clientType = classifyMcpClient({ clientName: client.clientName, redirectUri: redirect_uri });
     void attributeConsentSignup(userId, client_id, clientType, attribution, pending?.ref, { state, codeChallenge: code_challenge });
-    // The website "Start your plan" sign-in issues no token, so it is not counted as an MCP authorization.
-    if (client_id !== ZOMA_PLAN_OAUTH_CLIENT_ID) recordMcpOAuthAuthorized({
+    // The website "Start your plan" and change-approval sign-ins issue no token, so they are not counted as MCP authorizations.
+    if (client_id !== ZOMA_PLAN_OAUTH_CLIENT_ID && client_id !== ZOMA_APPROVAL_OAUTH_CLIENT_ID) recordMcpOAuthAuthorized({
       product: attribution.product,
       userId,
       clientId: client_id,

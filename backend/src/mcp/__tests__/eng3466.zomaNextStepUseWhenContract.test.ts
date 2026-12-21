@@ -32,6 +32,7 @@ import { ZOMA_USE_WHEN, zomaUseWhen, withUseWhen } from '../zomaUseWhen';
 import { zomaUnavailableToolMessage } from '../zomaUnavailableTools';
 import { metaCatalogReconnectMessage } from '../zomaCatalogAccess';
 import { ZOMA_NOT_INTERESTED_MESSAGE } from '../zomaAdsExperience';
+import { DATABRICKS_APPROVAL_REQUIRED_MESSAGE } from '../zomaDatabricksApproval';
 
 const GOOGLE_FLAG = 'ZOMA_GOOGLE_ENABLED';
 const X_MEDIA_FLAG = 'ZOMA_X_ADS_MEDIA_ENABLED';
@@ -53,7 +54,7 @@ const CLASS = {
   unavailable: /not available in Zoma yet/,
   assetAccess: /whoever manages this ad account/,
   catalogReconnect: /approve product catalog access/,
-  databricksRefusal: /not available from Databricks yet/,
+  databricksApproval: /fresh preview with an approval_url/,
   linkedInWhichAccount: /which LinkedIn ad account/,
   whichAccount: /^Ask the user which account to use/,
   rateLimited: /retry_after_seconds/,
@@ -64,10 +65,8 @@ const CLASS = {
   freshPreview: /fresh PREVIEW/,
   metaBilling: /billing_hub/,
   zomaPayment: /how to add a payment method/,
-  readOnly: /^Use a read tool here/,
   setup: /^Call zoma_status: it returns the exact fix/,
   metaFix: /preview the corrected call again/,
-  metaFixDatabricks: /retry the corrected call \(a change is previewed again first\)/,
   metaPermission: /^Meta refused this for a permission on its side/,
   other: /^Fix what the error above names/,
 } as const;
@@ -110,7 +109,7 @@ describe('ENG-3466 zomaErrorNextStep: one class per message', () => {
     ['Meta ad account has no card', 'No Payment Method: add one to run ads.', 'metaBilling'],
     ['Meta billing centre', 'Go to the Billing and payment center.', 'metaBilling'],
     ['Zoma plan has no card', 'No payment method on file.', 'zomaPayment'],
-    ['read-only connection', 'This connection is read-only.', 'readOnly'],
+    ['read-only wording has no class of its own', 'This connection is read-only.', 'other'],
     ['Meta token invalid (code 190)', 'Meta error code 190.', 'setup'],
     ['Meta token invalid (code 102)', 'Meta error code 102.', 'setup'],
     ['Meta session expired', 'Error validating access token: Session has expired.', 'setup'],
@@ -140,7 +139,7 @@ describe('ENG-3466 zomaErrorNextStep: one class per message', () => {
 
   it('every class above is reachable', () => {
     const reached = new Set(cases.map(([, , c]) => c));
-    const viaOptions: ClassName[] = ['databricksRefusal', 'metaFixDatabricks'];
+    const viaOptions: ClassName[] = ['databricksApproval'];
     expect([...reached, ...viaOptions].sort()).toEqual((Object.keys(CLASS) as ClassName[]).sort());
   });
 });
@@ -157,7 +156,6 @@ describe('ENG-3466 zomaErrorNextStep: which class wins', () => {
     ['stale preview beats a Meta validation error', 'preview_token expired (#100) Invalid parameter', 'freshPreview'],
     ['Meta billing beats the Zoma card', 'No Payment Method. Add a payment method.', 'metaBilling'],
     ['Zoma card beats read-only', 'No payment method on file for this read-only plan.', 'zomaPayment'],
-    ['read-only beats a Meta token error', 'This connection is read-only (code 190).', 'readOnly'],
     ['Meta token error beats Meta validation', '(#100) Invalid parameter, code 190', 'setup'],
     ['Meta permission beats Meta fix on the same error', '(#100) Invalid parameter: missing permission', 'metaPermission'],
     ['ads_management inside a Meta error is setup', 'OAuthException: ads_management permission missing', 'setup'],
@@ -197,15 +195,15 @@ describe('ENG-3466 zomaErrorNextStep: which class wins', () => {
 describe('ENG-3466 zomaErrorNextStep: Databricks callers', () => {
   const dbx = { databricks: true };
 
-  it('the Databricks gate refusal gets its own step only for a Databricks caller', () => {
-    const message = 'Not available from Databricks: this change can raise spend.';
-    expect(classesOf(zomaErrorNextStep(message, dbx))).toEqual(['databricksRefusal']);
-    expect(classesOf(zomaErrorNextStep(message))).not.toContain('databricksRefusal');
-    expect(classesOf(zomaErrorNextStep(message, { databricks: false }))).not.toContain('databricksRefusal');
+  it('a missing approval gets the approval steps only for a Databricks caller', () => {
+    const message = DATABRICKS_APPROVAL_REQUIRED_MESSAGE;
+    expect(classesOf(zomaErrorNextStep(message, dbx))).toEqual(['databricksApproval']);
+    expect(classesOf(zomaErrorNextStep(message))).not.toContain('databricksApproval');
+    expect(classesOf(zomaErrorNextStep(message, { databricks: false }))).not.toContain('databricksApproval');
   });
 
-  it('a Meta fix is worded as retry for Databricks and as preview-again otherwise', () => {
-    expect(classesOf(zomaErrorNextStep('(#100) Invalid parameter', dbx))).toEqual(['metaFixDatabricks']);
+  it('a Meta fix is the same step for Databricks as everywhere', () => {
+    expect(classesOf(zomaErrorNextStep('(#100) Invalid parameter', dbx))).toEqual(['metaFix']);
     expect(classesOf(zomaErrorNextStep('(#100) Invalid parameter'))).toEqual(['metaFix']);
   });
 
@@ -219,7 +217,7 @@ describe('ENG-3466 zomaErrorNextStep: Databricks callers', () => {
     ['Meta is not connected.', 'setup'],
     ['(#200) Requires business_management permission', 'metaPermission'],
     ['The campaign name is too long.', 'other'],
-    ['This connection is read-only.', 'readOnly'],
+    ['This connection is read-only.', 'other'],
   ] as Array<[string, ClassName]>)('%s is the same class with or without Databricks', (message, expected) => {
     expect(classesOf(zomaErrorNextStep(message, dbx))).toEqual([expected]);
     expect(zomaErrorNextStep(message, dbx)).toBe(zomaErrorNextStep(message));
@@ -356,9 +354,9 @@ describe('ENG-3466 zomaNextStep: result states, in order', () => {
   });
 
   it('a failure passes the Databricks option through', () => {
-    const result = { success: false, message: 'Not available from Databricks: can raise spend.' };
-    expect(classesOf(zomaNextStep('meta_ads_write', {}, result, { databricks: true }) as string)).toEqual(['databricksRefusal']);
-    expect(classesOf(zomaNextStep('meta_ads_write', {}, result) as string)).not.toContain('databricksRefusal');
+    const result = { success: false, message: DATABRICKS_APPROVAL_REQUIRED_MESSAGE };
+    expect(classesOf(zomaNextStep('meta_ads_write', {}, result, { databricks: true }) as string)).toEqual(['databricksApproval']);
+    expect(classesOf(zomaNextStep('meta_ads_write', {}, result) as string)).not.toContain('databricksApproval');
   });
 
   it('a failure wins over a preview token and a verification on the same result', () => {
@@ -421,7 +419,7 @@ describe('ENG-3466 zomaNextStep: result states, in order', () => {
 
 describe('ENG-3466 zomaNextStep: follow-up by tool', () => {
   const EVERY_CHANGE = /Changes are available too; every change is previewed before it runs\.$/;
-  const DATABRICKS_CHANGES = /Changes that cannot raise spend are available too/;
+  const DATABRICKS_CHANGES = /Changes are available too; every change is previewed before it runs, and a change that can raise spend also needs the user's approval at the preview's approval_url\.$/;
 
   const withChanges: Array<[string, RegExp]> = [
     ['zoma_ads_report', /^zoma_ads_report can be rerun/],
@@ -447,8 +445,6 @@ describe('ENG-3466 zomaNextStep: follow-up by tool', () => {
     const dbx = zomaNextStep(tool, {}, {}, { databricks: true }) as string;
     expect(dbx).toMatch(lead);
     expect(dbx).toMatch(DATABRICKS_CHANGES);
-    expect(dbx).not.toMatch(/every change is previewed/);
-    expect(dbx).toMatch(/turning ads on, budget, bid or schedule changes and deletes are not available/);
   });
 
   const fixed: Array<[string, RegExp]> = [
