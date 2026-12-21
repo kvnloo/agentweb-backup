@@ -56,7 +56,7 @@ jest.mock('../hubspotActivityStore', () => {
       if (timelineAttempted === true) q.timelineAttempted = true;
       if (timelineAttempted === false) delete q.timelineAttempted;
     }),
-    rescheduleActivity: jest.fn(async (id: string, next: number, why: string, cu?: number) => { const q = mockQueue.get(id); if (q && held(id, cu)) { q.nextAttemptAt = next; q.lastError = why; delete q.claimedUntil; } }),
+    rescheduleActivity: jest.fn(async (id: string, next: number, why: string, cu?: number, opts: { countDeadline?: boolean } = {}) => { const q = mockQueue.get(id); if (q && held(id, cu)) { q.nextAttemptAt = next; q.lastError = why; if (opts.countDeadline) q.deadlines = (q.deadlines ?? 0) + 1; delete q.claimedUntil; } }),
     deferActivity: jest.fn(async (id: string, next: number, why: string, cu?: number) => { const q = mockQueue.get(id); if (q && held(id, cu)) { q.nextAttemptAt = next; q.lastError = why; q.tries -= 1; delete q.claimedUntil; } }),
     finishActivity: jest.fn(async (id: string, outcome: string, result: any, cu?: number) => { mockLedger.set(id, { outcome, result }); if (held(id, cu)) mockQueue.delete(id); }),
     dueActivities: jest.fn(async () => [...mockQueue.values()].filter((q) => q.nextAttemptAt <= Date.now() && !((q.claimedUntil ?? 0) >= Date.now())).map((q) => ({ ...q }))),
@@ -76,7 +76,7 @@ import { crmDb } from '../db';
 import {
   classifyFailure, decideLeadStatus, emailEngagementProperties, exactMatches, noteEngagementProperties, notifyHubSpotActivity, planContactWrite, planMappingWrite, runHubSpotActivitySweep,
   runOne, splitAddresses, validateAgainstPortal, LEASE_MS, LOCK_MS, DEADLINE_MS, getHubSpotActivityView, __drainHubSpotActivityForTests, __enableHubSpotActivityInJestForTests, __resetHubSpotActivityStateForTests, MAX_TRIES,
-  MAX_EVENT_AGE_MS, contactPropertiesFromLead,
+  MAX_EVENT_AGE_MS, contactPropertiesFromLead, MAX_DEADLINES, deadlineBackoffMs,
 } from '../hubspotActivitySync';
 
 const LEAD = 'pat@clinic.com';
@@ -598,6 +598,53 @@ describe('the worker', () => {
     expect(await runOne(id)).toBe('retry:deadline');
     expect(hs.patchContactProperties).not.toHaveBeenCalled();
     expect(mockQueue.get(id)).toMatchObject({ lastError: 'deadline' });
+  });
+
+  it('r2-1: deadline retries back off (5 s doubling, at most 10 min) and are capped: after MAX_DEADLINES the event ends deadline_exhausted', async () => {
+    expect([1, 2, 3, 8, 30].map(deadlineBackoffMs)).toEqual([5_000, 10_000, 20_000, 600_000, 600_000]);
+    expect(MAX_DEADLINES).toBe(20);
+    const real = Date.now.bind(Date);
+    let offset = 0;
+    jest.spyOn(Date, 'now').mockImplementation(() => real() + offset);
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD } }]);
+    hs.getContactForActivity.mockImplementation(async (cid: string) => { offset += DEADLINE_MS + 1_000; return { id: cid, properties: { email: LEAD } }; });
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    const id = await queue('sent');
+    const before = Date.now();
+    expect(await runOne(id)).toBe('retry:deadline');
+    expect(mockQueue.get(id)).toMatchObject({ deadlines: 1 });
+    expect(mockQueue.get(id).nextAttemptAt - before).toBeGreaterThanOrEqual(DEADLINE_MS + 5_000); // backoff counted from now (clock moved)
+    mockQueue.get(id).deadlines = MAX_DEADLINES - 1;
+    mockQueue.get(id).nextAttemptAt = 0;
+    expect(await runOne(id)).toBe('deadline_exhausted');
+    expect(outcomeOf(id)).toBe('deadline_exhausted');
+    expect(mockQueue.has(id)).toBe(false);
+    expect(hs.patchContactProperties).not.toHaveBeenCalled();
+  });
+
+  it('r2-2: the kill switch turned on while a try runs: the next write does not happen; the event is held (try given back), then written once off', async () => {
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD, hs_lead_status: 'NEW' } }]);
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    const id = await queue('sent');
+    let calls = 0;
+    (isKillSwitchOn as jest.Mock).mockImplementation(async () => ++calls > 1); // off at the start of the try, on by the first write
+    expect(await runOne(id)).toBe('kill_switch');
+    expect(hs.patchContactProperties).not.toHaveBeenCalled();
+    expect(hs.createEmailEngagement).not.toHaveBeenCalled();
+    expect(mockQueue.get(id)).toMatchObject({ lastError: 'kill_switch', tries: 0 });
+    // Switched on between the status write and the timeline: the status stands (saved), the timeline waits.
+    (isKillSwitchOn as jest.Mock).mockReset().mockImplementation(async () => false);
+    hs.patchContactProperties.mockImplementation(async () => { (isKillSwitchOn as jest.Mock).mockImplementation(async () => true); });
+    mockQueue.get(id).nextAttemptAt = 0;
+    expect(await runOne(id)).toBe('kill_switch');
+    expect(hs.patchContactProperties).toHaveBeenCalledTimes(1);
+    expect(hs.createEmailEngagement).not.toHaveBeenCalled();
+    expect(mockQueue.get(id)).toMatchObject({ statusDone: true });
+    (isKillSwitchOn as jest.Mock).mockImplementation(async () => false);
+    mockQueue.get(id).nextAttemptAt = 0;
+    expect(await runOne(id)).toBe('done');
+    expect(hs.patchContactProperties).toHaveBeenCalledTimes(1); // not written again
+    expect(hs.createEmailEngagement).toHaveBeenCalledTimes(1);
   });
 
   it('M5: a contact already being written through another of its addresses: deferred (lock_busy), no try spent', async () => {
