@@ -37,7 +37,7 @@ import './publishWorkflowTools';
 import './reviewSiteTool';
 // ENG-983: progressive disclosure — tools/list returns the workflow layer plus
 // emma_search_tools; the granular catalogue stays callable and discoverable.
-import { getListedToolDefinitions } from './toolDiscovery';
+import { connectedToolNamesFor, getListedToolDefinitions } from './toolDiscovery';
 import { API_KEY_SCOPE_EMAIL_READ } from './apiKeyScopes';
 import { sanitizePublicToolResult, shouldSanitizePublicResponse } from './publicResponseSanitizer';
 
@@ -109,7 +109,9 @@ export function createMcpServer(serverName: string = "Emma - GTM Automation Spec
     return { tools: getListedToolDefinitions(
       sessionContext?.authMethod === 'api_key' ? sessionContext.apiKeyScopes
         : sessionContext?.authMethod === 'oauth' ? [API_KEY_SCOPE_EMAIL_READ]
-        : undefined
+        : undefined,
+      // ENG-2491: connection-gated tools (StackAdapt reporting) are listed only for a caller whose org has the connection.
+      await connectedToolNamesFor(sessionContext?.agentUserId),
     ) };
   });
   /**

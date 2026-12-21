@@ -102,6 +102,108 @@ describe('LinkedInOutreachService', () => {
     (UnipileClient as jest.Mock).mockImplementation(() => mockUnipileClient);
   });
 
+  it('getAccountMemberId: the LinkedIn member behind an account; null when it cannot be read (ENG-3261)', async () => {
+    (mockUnipileClient.account.getOne as jest.Mock).mockResolvedValueOnce({ id: 'a1', connection_params: { im: { id: 'ACoAAmember' } } });
+    expect(await linkedInOutreachService.getAccountMemberId('a1')).toBe('ACoAAmember');
+    (mockUnipileClient.account.getOne as jest.Mock).mockResolvedValueOnce({ id: 'a1' });
+    expect(await linkedInOutreachService.getAccountMemberId('a1')).toBeNull();
+    (mockUnipileClient.account.getOne as jest.Mock).mockRejectedValueOnce(new Error('gone'));
+    expect(await linkedInOutreachService.getAccountMemberId('a1')).toBeNull();
+  });
+
+  it('getAccountMemberId: not kept on the account: the account\'s own profile is looked up by its public identifier (ENG-3261)', async () => {
+    const send = mockUnipileClient.request.send as jest.Mock;
+    send.mockReset();
+    (mockUnipileClient.account.getOne as jest.Mock).mockResolvedValueOnce({ id: 'a1', connection_params: { im: { publicIdentifier: 'our-own' } } });
+    send.mockResolvedValueOnce({ provider_id: 'ACoAAourown' });
+    expect(await linkedInOutreachService.getAccountMemberId('a1')).toBe('ACoAAourown');
+    expect(send).toHaveBeenCalledWith({ method: 'GET', path: ['users', 'our-own'], parameters: { account_id: 'a1' } });
+    // That lookup fails, or answers without an id: null (the step then waits, as for any unread member id).
+    (mockUnipileClient.account.getOne as jest.Mock).mockResolvedValueOnce({ id: 'a1', connection_params: { im: { publicIdentifier: 'our-own' } } });
+    send.mockRejectedValueOnce(new Error('timeout'));
+    expect(await linkedInOutreachService.getAccountMemberId('a1')).toBeNull();
+    (mockUnipileClient.account.getOne as jest.Mock).mockResolvedValueOnce({ id: 'a1', connection_params: { im: { publicIdentifier: 'our-own' } } });
+    send.mockResolvedValueOnce({});
+    expect(await linkedInOutreachService.getAccountMemberId('a1')).toBeNull();
+  });
+
+  it('sendMessage to a LinkedIn id the caller checked: no profile read (ENG-3261); an address, or an unchecked id, is still checked', async () => {
+    const send = mockUnipileClient.request.send as jest.Mock;
+    send.mockReset();
+    const startNewChat = jest.fn().mockResolvedValue({ chat_id: 'c1' });
+    (mockUnipileClient.messaging as any).startNewChat = startNewChat;
+    await linkedInOutreachService.sendMessage('a1', 'ACoAAlead', false, 'Hi', { targetChecked: true });
+    expect(send).not.toHaveBeenCalled();
+    expect(startNewChat).toHaveBeenCalledTimes(1);
+    send.mockResolvedValueOnce({ provider_id: 'ACoAAlead', network_distance: 'FIRST_DEGREE' });
+    await linkedInOutreachService.sendMessage('a1', 'ACoAAlead', false, 'Hi');
+    expect(send).toHaveBeenCalledTimes(1);
+    // Not connected yet: LinkedIn's own answer to the message is what the sequence waits on.
+    startNewChat.mockRejectedValueOnce(Object.assign(new Error('422'), { body: { type: 'errors/no_connection_with_recipient' } }));
+    await expect(linkedInOutreachService.sendMessage('a1', 'ACoAAlead', false, 'Hi', { targetChecked: true })).rejects.toThrow('not a 1st-degree connection');
+  });
+
+  it('sendMessage marks an error raised once the send itself was called, and times only the send (ENG-3261)', async () => {
+    const send = mockUnipileClient.request.send as jest.Mock;
+    send.mockReset();
+    const startNewChat = jest.fn();
+    (mockUnipileClient.messaging as any).startNewChat = startNewChat;
+    // Before the send (the profile read that resolves the address fails with a server error): not marked, the send was never called.
+    send.mockRejectedValueOnce(Object.assign(new Error('Bad gateway'), { response: { status: 502, data: {} } }));
+    const before = await linkedInOutreachService.sendMessage('a1', 'https://www.linkedin.com/in/lead/', true, 'Hi', { sendTimeoutMs: 1000 }).catch((e: any) => e);
+    expect(before).toBeInstanceOf(Error);
+    expect(before.sendAttempted).toBeUndefined();
+    expect(startNewChat).not.toHaveBeenCalled();
+    // The send answers with a server error: marked.
+    startNewChat.mockRejectedValueOnce(Object.assign(new Error('Bad gateway'), { body: { type: 'errors/unexpected_error', status: 502 } }));
+    const after = await linkedInOutreachService.sendMessage('a1', 'ACoAAlead', false, 'Hi', { targetChecked: true, sendTimeoutMs: 1000 }).catch((e: any) => e);
+    expect(after.sendAttempted).toBe(true);
+    expect(after.structuredError.status).toBe(502);
+    // The send hangs: given up after the timeout, marked, and read as a timeout; a success that comes later is still recorded.
+    const shadow = jest.spyOn(require('../services/sentMessageShadow'), 'recordSuccessfulSend').mockImplementation(() => undefined as any);
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
+    try {
+      let late: (v: any) => void = () => {};
+      startNewChat.mockImplementationOnce(() => new Promise((resolve) => { late = resolve; }));
+      const hung = linkedInOutreachService.sendMessage('a1', 'ACoAAlead', false, 'Hi', { targetChecked: true, sendTimeoutMs: 30_000 }).catch((e: any) => e);
+      await jest.advanceTimersByTimeAsync(30_000);
+      const err = await hung;
+      expect(err.sendAttempted).toBe(true);
+      expect(err.structuredError.isTimeout).toBe(true);
+      expect(shadow).not.toHaveBeenCalled();
+      late({ message_id: 'm-late' });
+      await Promise.resolve(); await Promise.resolve();
+      expect(shadow).toHaveBeenCalledWith(expect.objectContaining({ channel: 'linkedin', accountId: 'a1', providerId: 'm-late' }));
+    } finally {
+      jest.useRealTimers();
+      shadow.mockRestore();
+    }
+  });
+
+  it('listRecentChats: stops at the first page that is older, and after five pages (ENG-3261)', async () => {
+    const getAllChats = jest.fn();
+    (mockUnipileClient.messaging as any).getAllChats = getAllChats;
+    const chat = (id: string, timestamp: string | null) => ({ id, attendee_provider_id: `p-${id}`, timestamp });
+    getAllChats
+      .mockResolvedValueOnce({ items: [chat('1', '2026-12-20T10:00:00Z'), chat('2', null)], cursor: 'x' })
+      .mockResolvedValueOnce({ items: [chat('3', '2026-12-01T10:00:00Z')], cursor: 'y' });
+    expect((await linkedInOutreachService.listRecentChats('a', Date.parse('2026-12-19T00:00:00Z'))).map((c) => c.id)).toEqual(['1']);
+    expect(getAllChats).toHaveBeenCalledTimes(2);
+    getAllChats.mockReset().mockResolvedValue({ items: [chat('1', '2026-12-20T10:00:00Z')], cursor: 'x' });
+    await linkedInOutreachService.listRecentChats('a', 0);
+    expect(getAllChats).toHaveBeenCalledTimes(5);
+  });
+
+  it('listRecentChats: only conversations with one person; a group is not a reply to us (ENG-3261)', async () => {
+    (mockUnipileClient.messaging as any).getAllChats = jest.fn().mockResolvedValue({ items: [
+      { id: '1', attendee_provider_id: 'p1', timestamp: '2026-12-20T10:00:00Z', type: 0 },
+      { id: '2', attendee_provider_id: 'p2', timestamp: '2026-12-20T10:00:00Z', type: 1 },
+      { id: '3', attendee_provider_id: 'p3', timestamp: '2026-12-20T10:00:00Z', type: 2 },
+      { id: '4', attendee_provider_id: 'p4', timestamp: '2026-12-20T10:00:00Z' },
+    ] });
+    expect((await linkedInOutreachService.listRecentChats('a', 0)).map((c) => c.id)).toEqual(['1', '4']);
+  });
+
   describe('credentials caching', () => {
     it('should cache credentials and not call getUnipileCredentials on subsequent calls', async () => {
       // First call should fetch credentials
@@ -181,6 +283,18 @@ describe('LinkedInOutreachService', () => {
         provider_id: 'provider-id',
         message: 'Hello',
       });
+    });
+
+    it('targetChecked: the caller read this profile just now, so there is no second read (ENG-3261)', async () => {
+      await linkedInOutreachService.sendInvitation('account-id', 'provider-id', false, 'Hi', undefined, { targetChecked: true });
+      expect(mockUnipileClient.request.send).not.toHaveBeenCalled();
+      expect(mockUnipileClient.users.sendInvitation).toHaveBeenCalledWith(expect.objectContaining({ provider_id: 'provider-id', message: 'Hi' }));
+    });
+
+    it('targetChecked is ignored for an address: that still needs the read that resolves it', async () => {
+      (mockUnipileClient.request.send as jest.Mock).mockResolvedValueOnce({ provider_id: 'prov-x', network_distance: 'DISTANCE_2' });
+      await linkedInOutreachService.sendInvitation('account-id', 'https://www.linkedin.com/in/x/', true, 'Hi', undefined, { targetChecked: true });
+      expect(mockUnipileClient.request.send).toHaveBeenCalled();
     });
 
     it('should reject with a helpful error when target is already a 1st-degree connection (FIRST_DEGREE)', async () => {
@@ -2086,6 +2200,21 @@ describe('LinkedInOutreachService', () => {
 
         expect(await linkedInOutreachService.resolveAccountId('user-1', { verifiedOnly: true })).toBe('own-live');
       });
+
+      it.each([
+        ['every own account is dead', [{ platform: 'unipile', account_id: 'own-dead' }], null],
+        ['the owner has none', [], null],
+        ['an own account cannot be checked right now', [{ platform: 'unipile', account_id: 'own-dead' }, { platform: 'unipile', account_id: 'own-unverifiable' }], 'own-unverifiable'],
+        ['one own account is dead and one is live', [{ platform: 'unipile', account_id: 'own-dead' }, { platform: 'unipile', account_id: 'own-live' }], 'own-live'],
+      ])('ownOnly never uses a live shared account: %s (ENG-3261)', async (_case, rows, expected) => {
+        mockGetAccountsByUserId.mockResolvedValue(rows);
+        pool();
+        (probeSpy = jest.spyOn(linkedInOutreachService, 'probeAccountSession')).mockImplementation(
+          async (id: string) => (id.endsWith('live') ? 'connected' : id.endsWith('dead') ? 'disconnected' : 'unknown'));
+
+        expect(await linkedInOutreachService.resolveAccountId('user-1', { ownOnly: true })).toBe(expected);
+        expect(mockGetSetting).not.toHaveBeenCalled();
+      });
     });
 
     it('returns site-wide account_id when user has no account but site-wide accounts are configured', async () => {
@@ -2375,7 +2504,7 @@ describe('LinkedInOutreachService', () => {
         { id: 'm2', provider_id: 'prov-2', text: 'Hi back!', is_sender: 0, is_event: 0, sender_id: 'lead-1', timestamp: '2026-01-01T10:01:00.000Z' },
       ];
       (mockUnipileClient.messaging.getAllChatsFromAttendee as jest.Mock).mockResolvedValueOnce({
-        items: [{ id: 'chat-456' }],
+        items: [{ id: 'chat-456', type: 0 }],
       });
       (mockUnipileClient.messaging.getAllMessagesFromChat as jest.Mock).mockResolvedValueOnce({
         items: mockMessages,
@@ -2395,6 +2524,47 @@ describe('LinkedInOutreachService', () => {
       expect(result[0].provider_id).toBe('prov-1');
       expect(result[0].is_sender).toBe(1);
       expect(result[1].is_sender).toBe(0);
+      expect(result.map((m) => m.chat_type)).toEqual([0, 0]); // ENG-3261: whether this is a conversation with only this person
+    });
+
+    it('oneToOne (ENG-3261): reads every conversation with only this person among 10, merged newest first, each message once; only groups: nothing is read', async () => {
+      const chats = mockUnipileClient.messaging.getAllChatsFromAttendee as jest.Mock;
+      const read = mockUnipileClient.messaging.getAllMessagesFromChat as jest.Mock;
+      const msg = (id: string, at: string) => ({ id, is_sender: 0, is_event: 0, sender_id: 'x', timestamp: at });
+      chats.mockResolvedValueOnce({ items: [{ id: 'group', type: 1 }, { id: 'unknown' }, { id: 'one', type: 0 }, { id: 'two', type: 0 }] });
+      read.mockImplementation(async (p: any) => ({ items: p.chat_id === 'one'
+        ? [msg('a', '2026-01-01T00:00:00Z'), msg('b', '2026-01-03T00:00:00Z')]
+        : [msg('b', '2026-01-03T00:00:00Z'), msg('c', '2026-01-02T00:00:00Z')] }));
+      const result = await linkedInOutreachService.getMessagesWithContact('attendee-id', 'acct-1', { oneToOne: true });
+      expect(chats).toHaveBeenLastCalledWith({ attendee_id: 'attendee-id', account_id: 'acct-1', limit: 10 });
+      expect(read.mock.calls.map((c: any[]) => c[0].chat_id)).toEqual(['one', 'two']);
+      expect(result.map((m) => m.id)).toEqual(['b', 'c', 'a']);
+      expect(result.every((m) => m.chat_type === 0)).toBe(true);
+      read.mockReset();
+      chats.mockResolvedValueOnce({ items: [{ id: 'group', type: 1 }, { id: 'unknown' }] });
+      read.mockResolvedValueOnce({ items: [msg('d', '2026-01-01T00:00:00Z')] });
+      expect((await linkedInOutreachService.getMessagesWithContact('attendee-id', 'acct-1', { oneToOne: true })).map((m) => m.id)).toEqual(['d']);
+      expect(read.mock.calls.map((c: any[]) => c[0].chat_id)).toEqual(['unknown']);
+      // A conversation with no type that names another person is not this one; one that names this person is.
+      read.mockReset();
+      chats.mockResolvedValueOnce({ items: [{ id: 'other', attendee_provider_id: 'someone-else' }, { id: 'theirs', attendee_provider_id: 'attendee-id' }] });
+      read.mockResolvedValueOnce({ items: [msg('e', '2026-01-01T00:00:00Z')] });
+      await linkedInOutreachService.getMessagesWithContact('attendee-id', 'acct-1', { oneToOne: true });
+      expect(read.mock.calls.map((c: any[]) => c[0].chat_id)).toEqual(['theirs']);
+      read.mockClear();
+      chats.mockResolvedValueOnce({ items: [{ id: 'group', type: 1 }, { id: 'channel', type: 2 }] });
+      expect(await linkedInOutreachService.getMessagesWithContact('attendee-id', 'acct-1', { oneToOne: true })).toEqual([]);
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    it('getMessagesInChat: a known conversation is read directly, never with an empty id', async () => {
+      const read = mockUnipileClient.messaging.getAllMessagesFromChat as jest.Mock;
+      read.mockResolvedValueOnce({ items: [{ id: 'e', is_event: 1 }, { id: 'm', is_sender: 0, is_event: 0 }] });
+      expect((await linkedInOutreachService.getMessagesInChat('chat-9', 0)).map((m) => [m.id, m.chat_type])).toEqual([['m', 0]]);
+      expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ chat_id: 'chat-9' }));
+      read.mockClear();
+      expect(await linkedInOutreachService.getMessagesInChat('', 0)).toEqual([]);
+      expect(read).not.toHaveBeenCalled();
     });
 
     it('returns empty array when no chat found for attendee', async () => {

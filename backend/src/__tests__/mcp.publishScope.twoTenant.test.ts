@@ -21,7 +21,10 @@ jest.mock('../utils/secretsManager', () => ({
   getMetaAccessToken: jest.fn().mockResolvedValue('mock-token'),
   getSecret: jest.fn().mockResolvedValue('mock-secret'),
 }));
-jest.mock('../middleware/emmaTokenBudget', () => ({ requireEmmaTokenBudget: (_req: any, _res: any, next: any) => next() }));
+jest.mock('../middleware/emmaTokenBudget', () => ({
+  requireEmmaTokenBudget: (_req: any, _res: any, next: any) => next(),
+  requireUsageAdmission: (_req: any, _res: any, next: any) => next(),
+}));
 
 import app from '../app';
 import { socialPlatformService } from '../services/socialPlatformService';

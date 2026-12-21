@@ -32,6 +32,7 @@ import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
   rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
 } from './zomaWriteGuard';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 
 export const META_CATALOG_FEED_TOOL_NAMES = [
   'meta_catalog_create', 'meta_catalog_update', 'meta_catalog_delete',
@@ -117,6 +118,36 @@ export interface MetaCatalogFeedDeps {
   now: () => number;
   consumedTokens: ConsumedTokens;
   tokenOutcomes: Map<string, { exp: number; outcome: any }>;
+  /** ENG-3270: shadow-only risk telemetry on delete PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
+}
+
+const DELETE_FIELD: Partial<Record<MetaCatalogFeedToolName, 'catalog' | 'product_feed' | 'feed_rule'>> = {
+  meta_catalog_delete: 'catalog', meta_product_feed_delete: 'product_feed', meta_feed_rule_delete: 'feed_rule',
+};
+
+/**
+ * ENG-3270 (child of ENG-1970): map a catalog / product feed / feed rule delete to a risk-policy
+ * change. Deletes are irreversible. Shadow/telemetry only; returns null for non-delete tools.
+ */
+export function metaCatalogFeedDeleteToCampaignChange(
+  name: MetaCatalogFeedToolName, userId: string, accountId: string, input: Record<string, unknown>,
+): CampaignChange | null {
+  const field = DELETE_FIELD[name];
+  if (!field) return null;
+  const id = String(field === 'catalog' ? input.catalogId : field === 'product_feed' ? input.feedId : input.ruleId);
+  const accountNum = String(accountId).replace(/^act_/, '');
+  return {
+    orgId: userId, provider: 'meta_ads', objectId: `${accountNum}:${field}:${id}`,
+    kind: 'delete', field, value: input, reversible: false,
+  };
+}
+
+function defaultMetaCatalogFeedShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
 }
 
 const ams = async () => (await import('../services/agentModeService')).agentModeService;
@@ -249,7 +280,19 @@ export async function runMetaCatalogFeedTool(
     const now = deps.now();
     const secret = deps.secret();
     const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText });
-    if (confirm !== true) return freshPreview();
+    if (confirm !== true) {
+      // Shadow mode (ENG-3270): no standing authorization is passed; classification is telemetry only.
+      try {
+        const change = metaCatalogFeedDeleteToCampaignChange(name, userId, accountId, fingerprintInput);
+        if (change) {
+          const pending = (deps.shadowClassify ?? defaultMetaCatalogFeedShadowClassify)(change, classifyCampaignChange(change, null));
+          if (pending) pending.catch(() => undefined);
+        }
+      } catch {
+        /* telemetry must never break a preview */
+      }
+      return freshPreview();
+    }
     if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
       return {
         ...freshPreview(),

@@ -108,18 +108,18 @@ export function zomaNewToAdsSteps(
 }
 
 /** Agent-facing question block: greet, ask the one question, and how to record each answer. */
-export function adsExperienceQuestionText(recordWith: string): string {
+export function adsExperienceQuestionText(recordWith: string, linkedin: boolean = linkedInAdsToolkitEnabled()): string {
   return [
     ZOMA_WELCOME,
     '',
     `Say "${ZOMA_WELCOME}" to the user, then ask this one question: "${ZOMA_ADS_EXPERIENCE_QUESTION}"`,
-    ...zomaAdsExperienceOptions().map((o, i) => `  ${i + 1}. ${o.label}  → ${o.value}`),
+    ...zomaAdsExperienceOptions(undefined, linkedin).map((o, i) => `  ${i + 1}. ${o.label}  → ${o.value}`),
     `Record their answer with ${recordWith}.`,
   ].join('\n');
 }
 
-export function newToAdsGuideText(): string {
-  return ['No Meta ad account yet? Set one up, then connect with a fresh Meta link (links expire after 10 minutes):', ...zomaNewToAdsSteps().map((s, i) => `  ${i + 1}. ${s}`)].join('\n');
+export function newToAdsGuideText(linkedin: boolean = linkedInAdsToolkitEnabled()): string {
+  return ['No Meta ad account yet? Set one up, then connect with a fresh Meta link (links expire after 10 minutes):', ...zomaNewToAdsSteps(undefined, linkedin).map((s, i) => `  ${i + 1}. ${s}`)].join('\n');
 }
 
 export interface ZomaAdsExperienceStore {

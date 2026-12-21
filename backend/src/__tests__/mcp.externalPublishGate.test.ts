@@ -235,8 +235,13 @@ describe('limits', () => {
     expect(() => admit('acc', { page_id: 'p', branch: 'b' })).not.toThrow();
   });
 
-  describe.each(['publish_landing_page_changes', 'enable_session_tracking', 'delete_landing_page'])('%s, which writes nothing twice', (tool) => {
-    const start = () => admit('acc', { page_id: 'p' }, {}, tool);
+  describe.each([
+    ['publish_landing_page_changes', { page_id: 'p' }],
+    ['emma_edit_landing_page', { page_id: 'p', publish: true }],
+    ['enable_session_tracking', { page_id: 'p' }],
+    ['delete_landing_page', { page_id: 'p' }],
+  ])('%s, which writes nothing twice', (tool, args) => {
+    const start = () => admit('acc', args, {}, tool);
     const finish = (work: () => Promise<unknown>) => async (admitted: ReturnType<typeof start>) => {
       await admitted.run(async () => {
         await admitted.context.assertPublishStillAuthorized();
@@ -440,7 +445,7 @@ describe('rolling a publish back, and publishing through the edit tool', () => {
     ['revert_landing_page_publish', { page_id: 'page-1' }],
     ['emma_edit_landing_page', { page_id: 'page-1', revert_last_publish: true }],
   ];
-  const edit = { page_id: 'page-1', instructions: 'new headline', publish: true };
+  const edit = { page_id: 'page-1', publish: true };
 
   describe.each(ROLLBACKS)('%s', (tool, args) => {
     it.each([
@@ -480,7 +485,7 @@ describe('rolling a publish back, and publishing through the edit tool', () => {
     });
   });
 
-  it('emma_edit_landing_page with publish: refused for a default key before anything is revised', async () => {
+  it('emma_edit_landing_page with publish: refused for a default key before anything is sent', async () => {
     await expect(mcpToolRegistry.execute('emma_edit_landing_page', edit, outside(nextUser(), { apiKeyScopes: DEFAULT_SCOPES }))).rejects.toThrow(SCOPE);
     expect(events).toEqual([]);
   });
@@ -497,7 +502,7 @@ describe('rolling a publish back, and publishing through the edit tool', () => {
   });
 
   it('only publish or rollback calls of the edit tool are held', () => {
-    expect(liveAction('emma_edit_landing_page', { page_id: 'p', instructions: 'x' })).toBeNull();
+    expect(liveAction('emma_edit_landing_page', { page_id: 'p' })).toBeNull();
     expect(liveAction('emma_edit_landing_page', { publish: 'true' })).toBeNull();
     expect(liveAction('emma_edit_landing_page', { publish: true, revert_last_publish: true })).toBe('rollback');
     expect(liveAction('edit_landing_page_file', {})).toBeNull();

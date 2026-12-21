@@ -59,7 +59,6 @@ function graph(opts: { targetIds?: unknown[] | 'omit'; readable: string[]; timeo
             }
             return body({ data: ADS_SCOPES.map(permission => ({ permission, status: 'granted' })) });
         }
-        if (u.includes('/me?fields=id')) return body({ id: 'fb-user-1' });
         if (u.includes('/debug_token')) {
             const scope: any = { scope: 'pages_show_list' };
             if (opts.targetIds !== 'omit') scope.target_ids = opts.targetIds;
@@ -100,6 +99,16 @@ describe('Meta connect with Business Manager-granted Pages (/me/accounts empty)'
         expect(acc.config.meta_page_health_error).toBeUndefined();
         expect(cap.ads_capable).toBe(true);
         expect(res.accountsMissingPages).toEqual([]);
+    });
+
+    it('ENG-3238: does not fetch or log the Facebook user ID, keeps the Page ID log', async () => {
+        fetchSpy = graph({ targetIds: ['1499619153225877'], readable: ['1499619153225877'] });
+        const logSpy = jest.spyOn(console, 'log');
+        await connect();
+        expect(fetchSpy.mock.calls.some(([u]) => String(u).includes('/me?fields=id'))).toBe(false);
+        const lines = logSpy.mock.calls.map(c => c.join(' '));
+        expect(lines.some(l => l.includes('facebook_user_id'))).toBe(false);
+        expect(lines.some(l => l.includes('page_ids=1499619153225877'))).toBe(true);
     });
 
     it('case 1: one of two Pages unreadable -> keeps the readable one, ads-capable, not blocked (even on reconnect over has_meta_pages:false)', async () => {

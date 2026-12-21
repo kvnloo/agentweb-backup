@@ -118,10 +118,10 @@ describe('ENG-3226 a direct call is refused with the reason, before any Meta cal
 });
 
 describe('ENG-3226 the next step after the refusal is a dead end for retries, not a setup fix', () => {
-  it.each(['meta_list_catalogs', 'meta_catalog_create', 'ads_get_pages_for_business', 'ads_library_search'])('%s, normal and read-only', (toolName) => {
+  it.each(['meta_list_catalogs', 'meta_catalog_create', 'ads_get_pages_for_business', 'ads_library_search'])('%s, normal and Databricks', (toolName) => {
     const refused = { success: false, message: zomaUnavailableToolMessage(toolName) };
-    for (const readOnly of [false, true]) {
-      const step = zomaNextStep(toolName, {}, refused, { readOnly }) ?? '';
+    for (const databricks of [false, true]) {
+      const step = zomaNextStep(toolName, {}, refused, { databricks }) ?? '';
       expect(step).toMatch(/^Tell the user this is not available in Zoma yet\. Do not retry it, do not call zoma_status and do not suggest reconnecting/);
       expect(step).not.toMatch(/then retry|Call zoma_status/);
     }

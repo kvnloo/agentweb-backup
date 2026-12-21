@@ -95,15 +95,15 @@ export const REPLY_TEXT_MAX = 1000;
 // just "wrote:", is alone on the next line), the same in English, French, Spanish, German and Italian, an "Original Message" or underscore rule, or an
 // Outlook "From: ... Sent: ... To: ..." block. Every pattern is bounded, so none can take long on a hostile line.
 const QUOTED_LINE = /^\s*>/;
-const WROTE_HEADER = /^\s*(On|Le|El|Am|Il)\s.{3,300}$/;
+const WROTE_HEADER = /^\s*(On|Le|El|Am|Il|Em|Op)\s.{3,300}$/;
 // German puts the name after the verb: "Am 03.11.2026 um 09:23 schrieb Max Mustermann <max@x.de>:".
-const WROTE_END = /(wrote|a \u00e9crit|escribi\u00f3|ha scritto)\s*:\s*$|schrieb\b[^:]{0,200}:\s*$/i;
+const WROTE_END = /(wrote|a \u00e9crit|escribi\u00f3|ha scritto|escreveu)\s*:\s*$|(schrieb|schreef)\b[^:]{0,200}:\s*$/i;
 // The optional token group starts with a non-space, so the leading and the inner whitespace can never split the same run of spaces (that made an earlier form quadratic).
-const WROTE_NEXT = /^\s*(?:\S{1,120}\s*)?(wrote|a \u00e9crit|escribi\u00f3|schrieb|ha scritto)\s*:\s*$/i;
+const WROTE_NEXT = /^\s*(?:\S{1,120}\s*)?(wrote|a \u00e9crit|escribi\u00f3|schrieb|ha scritto|escreveu|schreef)\s*:\s*$/i;
 const GERMAN_NEXT = /^\s*\S{0,120}:\s*$/;
-const ORIGINAL_RULE = /^\s*(-{2,}\s*(original message|forwarded message)\s*-{2,}|_{10,})\s*$/i;
-const OUTLOOK_FROM = /^\s*From:\s.+/i;
-const OUTLOOK_FIELD = /^\s*(Sent|Date|To|Cc|Subject):\s/i;
+const ORIGINAL_RULE = /^\s*(-{2,}\s*(original message|forwarded message|urspr\u00fcngliche nachricht|message d['\u2019]origine|mensaje original|messaggio originale|oorspronkelijk bericht|mensagem original)\s*-{2,}|_{10,})\s*$/i;
+const OUTLOOK_FROM = /^\s*(From|De|Von|Da|Van)\s*:\s.+/i;
+const OUTLOOK_FIELD = /^\s*(Sent|Date|To|Cc|Subject|Envoy\u00e9|\u00c0|Objet|Gesendet|Datum|An|Betreff|Inviato|Data|A|Oggetto|Enviado|Fecha|Para|Asunto|Assunto|Verzonden|Aan|Onderwerp)\s*:\s/i;
 /** Only this much of a reply is read at all (the webhook body may be 256 KB, and a reply is a few paragraphs). */
 const REPLY_SCAN_MAX = 10_000;
 /** Most lines of a reply kept. */

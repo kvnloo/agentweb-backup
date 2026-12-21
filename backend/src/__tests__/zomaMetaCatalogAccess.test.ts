@@ -47,6 +47,12 @@ describe('who gets the catalog tools', () => {
     expect(await metaCatalogsEnabledForUserId('x', {}, async () => undefined)).toBe(false);
   });
 
+  it('a non-admin with zomaMetaCatalogs (the App Review reviewer login) gets them; the flag must be exactly true', async () => {
+    expect(await metaCatalogsEnabledForUserId('r', {}, async () => ({ isAdmin: false, zomaMetaCatalogs: true }))).toBe(true);
+    expect(await metaCatalogsEnabledForUserId('s', {}, async () => ({ isAdmin: false, zomaMetaCatalogs: false }))).toBe(false);
+    expect(await metaCatalogsEnabledForUserId('t', {}, async () => ({ zomaMetaCatalogs: 'true' as unknown as boolean }))).toBe(false);
+  });
+
   it('a failed user read fails closed and is not cached', async () => {
     const load = jest.fn().mockRejectedValueOnce(new Error('dynamo down')).mockResolvedValueOnce({ isAdmin: true });
     const spy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
