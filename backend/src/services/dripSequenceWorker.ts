@@ -247,16 +247,6 @@ export function resetSendQueueForTests(): void {
   queuedSlot = new Map();
 }
 
-/**
- * What a wait for the window or a pacing slot records (SequenceEnrollment.windowWait): the step and when it was due. The time it was first due is kept
- * across waits for the same step, so releasing it (the window removed or changed) never makes it later than it was.
- */
-function windowWaitOf(enrollment: SequenceEnrollment): { step: number; dueAt: string } {
-  const kept = enrollment.windowWait;
-  if (kept && kept.step === enrollment.currentStep && typeof kept.dueAt === 'string') return { step: kept.step, dueAt: kept.dueAt };
-  return { step: enrollment.currentStep, dueAt: enrollment.nextSendAt };
-}
-
 /** Spread a window opening over its first minutes (at most 10, never past a quarter of the window), so a backlog does not wake in one instant. */
 const WINDOW_OPEN_JITTER_MS = 10 * 60 * 1000;
 function windowRetryAt(opensAt: Date, window: SequenceSendWindow, random: () => number = Math.random): string {
@@ -380,7 +370,7 @@ async function runDuePass(): Promise<DripPassStats> {
         // used. An ordinary snooze, as for the daily limit below (the reply checks read the mailbox: its streaks and holds end), except for a hold about
         // the step's SENDER: that is judged in sendAsSender, after this gate, so it was not looked at and stays.
         const senderHold = enrollment.heldReason === 'sender_not_allowed' || enrollment.heldReason === 'sender_check_unavailable';
-        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, err.retryAt, senderHold ? 'next_only' : undefined, undefined, 'mailbox', guard, {}, windowWaitOf(enrollment)).catch(() => {});
+        await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, err.retryAt, senderHold ? 'next_only' : undefined, undefined, 'mailbox', guard).catch(() => {});
         console.log(`[dripWorker] Deferred enrollment ${enrollment.enrollmentId} until ${err.retryAt}, nothing sent: ${err.message}`);
         continue;
       }
@@ -518,7 +508,7 @@ async function processEnrollment(
   if (sendWindow) {
     const waitUntil = await sendWindowPreGate(enrollment, sequence.steps[enrollment.currentStep], sendWindow);
     if (waitUntil) {
-      await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, waitUntil, 'next_only', undefined, 'mailbox', passGuard(enrollment), {}, windowWaitOf(enrollment));
+      await dripSequenceDb.snoozeEnrollment(enrollment.enrollmentId, waitUntil, 'next_only', undefined, 'mailbox', passGuard(enrollment));
       console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} waits until ${waitUntil}, nothing sent: outside the send window, or its mailbox's next send slot is taken`);
       return;
     }
@@ -743,11 +733,9 @@ async function processEnrollment(
     const due = addDays(new Date(), nextStep.delayDays);
     const nextIsEmail = String(nextStep.channel ?? 'email').trim().toLowerCase() !== 'linkedin';
     const nextSendAt = (sendWindow && nextIsEmail ? sendWindowDecision(sendWindow, lead, due).nextAt : due).toISOString();
-    // Moved for the window: remembered, so removing or changing the window lets it go at its own due time (releaseSendWindowWaits).
-    const windowMoved = Date.parse(nextSendAt) > due.getTime() ? { step: nextStepIndex, dueAt: due.toISOString() } : undefined;
     moved = await dripSequenceDb.advanceEnrollment(
       enrollment.enrollmentId, nextStepIndex, nextSendAt, channel, delivered,
-      emailSend ?? undefined, stepGuard, ...(windowMoved ? [windowMoved] as const : []),
+      emailSend ?? undefined, stepGuard,
     );
   }
 
