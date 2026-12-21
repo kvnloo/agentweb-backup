@@ -426,6 +426,9 @@ export class HubSpotService {
   private readonly _accountId?: string;
   private _tokenExpiresAt?: number;
   private readonly _portalId?: string;
+  // The scopes HubSpot granted the OAuth account this instance was built from (config.granted_scopes, written at connect time),
+  // or undefined on the pasted-token path and on accounts connected before scopes were recorded. Read by hubspotActivitySync.
+  private _grantedScopes?: readonly string[];
   // Per-instance caches of properties already ensured this connection, so a
   // multi-chunk push (which reuses one instance) ensures each property once
   // instead of issuing a redundant GET per 500-lead chunk. Instance-scoped so a
@@ -470,6 +473,11 @@ export class HubSpotService {
     return this._portalId;
   }
 
+  /** The scopes HubSpot granted this OAuth connection, or undefined when not known (pasted token, or an account connected before they were recorded). */
+  get grantedScopes(): readonly string[] | undefined {
+    return this._grantedScopes;
+  }
+
   // ─── Factories ────────────────────────────────────────────────────────────
 
   /**
@@ -492,8 +500,14 @@ export class HubSpotService {
     // proceed costs one API call on a genuinely dead grant and lets a recovered one heal
     // itself on the next use.
 
+    const granted: readonly string[] | undefined = Array.isArray(config.granted_scopes)
+      ? config.granted_scopes.filter((s: unknown): s is string => typeof s === 'string')
+      : undefined;
+
     if (expiresAt - Date.now() > TOKEN_REFRESH_BUFFER_MS) {
-      return new HubSpotService(config.access_token, ownerUserId, account.account_id, expiresAt, portalId);
+      const fresh = new HubSpotService(config.access_token, ownerUserId, account.account_id, expiresAt, portalId);
+      fresh._grantedScopes = granted;
+      return fresh;
     }
 
     if (!config.refresh_token) {
@@ -502,6 +516,7 @@ export class HubSpotService {
 
     // Token is expiring — create provisional instance, refresh, then return it.
     const instance = new HubSpotService(config.access_token, ownerUserId, account.account_id, expiresAt, portalId);
+    instance._grantedScopes = granted;
     await instance.doRefresh(ownerUserId, account.account_id, config.refresh_token, !!config.needs_reconnect);
     return instance;
   }
@@ -2542,5 +2557,106 @@ export class HubSpotService {
 
     // Surface a 207 partial failure rather than silently treating it as success.
     throwIfBatchPartialFailure(res);
+  }
+
+  // ─── Activity sync (hubspotActivitySync) ──────────────────────────────────────
+  // Small, single-purpose calls. Errors are thrown as axios errors (callers classify by status); nothing here logs.
+
+  /**
+   * Candidate contacts for one address: a contacts search on `email EQ address` and a free-text search (`query`), which HubSpot
+   * documents as covering hs_additional_emails. Results are merged by id. The CALLER must still compare addresses exactly: the
+   * free-text search is fuzzy. At most 20 candidates per search.
+   */
+  async searchContactsForAddress(address: string, properties: string[]): Promise<Array<{ id: string; properties: Record<string, any> }>> {
+    const props = [...new Set(['email', 'hs_additional_emails', ...properties])];
+    const headers = await this.authHeaders();
+    const byEmail = await axiosInstance.post(
+      `${HUBSPOT_API_BASE}/crm/v3/objects/contacts/search`,
+      { filterGroups: [{ filters: [{ propertyName: 'email', operator: 'EQ', value: address }] }], properties: props, limit: 20 },
+      { headers },
+    );
+    const byText = await axiosInstance.post(
+      `${HUBSPOT_API_BASE}/crm/v3/objects/contacts/search`,
+      { query: address, properties: props, limit: 20 },
+      { headers: await this.authHeaders() },
+    );
+    const out = new Map<string, { id: string; properties: Record<string, any> }>();
+    for (const r of [...((byEmail.data as any)?.results ?? []), ...((byText.data as any)?.results ?? [])]) {
+      if (r && r.id !== undefined && r.id !== null) out.set(String(r.id), { id: String(r.id), properties: r.properties ?? {} });
+    }
+    return [...out.values()];
+  }
+
+  /** One contact property's definition, or null when the portal has no such property (404). */
+  async getContactPropertyDefinition(name: string): Promise<{ name: string; type: string; fieldType?: string; readOnlyValue: boolean; calculated: boolean; archived: boolean; options: Array<{ value: string; label: string; hidden: boolean }> } | null> {
+    try {
+      const res = await axiosInstance.get(
+        `${HUBSPOT_API_BASE}/crm/v3/properties/contacts/${encodeURIComponent(name)}`,
+        { headers: await this.authHeaders() },
+      );
+      const d = res.data as any;
+      return {
+        name: String(d?.name ?? name),
+        type: String(d?.type ?? ''),
+        ...(d?.fieldType ? { fieldType: String(d.fieldType) } : {}),
+        readOnlyValue: !!d?.modificationMetadata?.readOnlyValue,
+        calculated: !!d?.calculated,
+        archived: !!d?.archived,
+        options: (Array.isArray(d?.options) ? d.options : []).map((o: any) => ({ value: String(o?.value ?? ''), label: String(o?.label ?? o?.value ?? ''), hidden: !!o?.hidden })),
+      };
+    } catch (e: any) {
+      if (e?.response?.status === 404) return null;
+      throw e;
+    }
+  }
+
+  /** PATCH raw contact properties (already validated by the caller). */
+  async patchContactProperties(contactId: string, properties: Record<string, string>): Promise<void> {
+    await axiosInstance.patch(
+      `${HUBSPOT_API_BASE}/crm/v3/objects/contacts/${encodeURIComponent(contactId)}`,
+      { properties },
+      { headers: await this.authHeaders() },
+    );
+  }
+
+  /** Logs an email on a contact's timeline (CRM v3 emails object, association 198 email -> contact). Returns its id. Sends nothing. */
+  async createEmailEngagement(contactId: string, properties: Record<string, string>): Promise<string> {
+    const res = await axiosInstance.post(
+      `${HUBSPOT_API_BASE}/crm/v3/objects/emails`,
+      { properties, associations: [{ to: { id: contactId }, types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 198 }] }] },
+      { headers: await this.authHeaders() },
+    );
+    return String((res.data as any)?.id ?? '');
+  }
+
+  /** Adds a note to a contact's timeline (CRM v3 notes object, association 202 note -> contact). Returns its id. */
+  async createNoteEngagement(contactId: string, properties: Record<string, string>): Promise<string> {
+    const res = await axiosInstance.post(
+      `${HUBSPOT_API_BASE}/crm/v3/objects/notes`,
+      { properties, associations: [{ to: { id: contactId }, types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 202 }] }] },
+      { headers: await this.authHeaders() },
+    );
+    return String((res.data as any)?.id ?? '');
+  }
+
+  /**
+   * The id of an email or note already on this contact with exactly this hs_timestamp (ms), or null. Used before re-creating a
+   * timeline entry on a retry, when an earlier attempt may have succeeded without our hearing it.
+   */
+  async findEngagementAt(objectType: 'emails' | 'notes', contactId: string, timestampMs: number): Promise<string | null> {
+    const res = await axiosInstance.post(
+      `${HUBSPOT_API_BASE}/crm/v3/objects/${objectType}/search`,
+      {
+        filterGroups: [{ filters: [
+          { propertyName: 'associations.contact', operator: 'EQ', value: contactId },
+          { propertyName: 'hs_timestamp', operator: 'EQ', value: String(timestampMs) },
+        ] }],
+        properties: ['hs_timestamp'],
+        limit: 1,
+      },
+      { headers: await this.authHeaders() },
+    );
+    const first = ((res.data as any)?.results ?? [])[0];
+    return first?.id !== undefined && first?.id !== null ? String(first.id) : null;
   }
 }
