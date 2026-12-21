@@ -3,8 +3,8 @@
  * all-day, single-day and endHour 24 windows), and the fail-safe for a stored window that does not validate.
  */
 import {
-  addWindowTime, canonicalTimezone, defaultSendWindow, describeSendWindow, effectiveSendWindow, parseSendWindowInput, parseSendWindowToolInput,
-  recipientTimezoneOf, sendWindowDecision, type SequenceSendWindow,
+  canonicalTimezone, defaultSendWindow, describeSendWindow, effectiveSendWindow, parseSendWindowInput, parseSendWindowToolInput,
+  recipientTimezoneOf, sendWindowDecision, windowDay, type SequenceSendWindow,
 } from '../dripSendWindowSetting';
 
 const w = (over: Partial<SequenceSendWindow> = {}): SequenceSendWindow => ({ ...defaultSendWindow('America/New_York'), ...over });
@@ -165,25 +165,27 @@ describe('a lead zone must name a place (abbreviations count as unknown)', () =>
   });
 });
 
-describe('addWindowTime (queue positions across days)', () => {
+describe('windowDay (the queue of a mailbox never reaches past the close of the current window day)', () => {
   const ny: any = { days: [1, 2, 3, 4, 5], startHour: 9, endHour: 17, timezone: 'America/New_York', timezoneMode: 'sequence' };
   const at = (iso: string) => new Date(iso);
-  it('inside the window it simply adds', () => {
-    expect(addWindowTime(ny, null, at('2026-12-21T15:00:00Z'), 60 * 60e3).toISOString()).toBe('2026-12-21T16:00:00.000Z');
+  const iso = (d: { opensAt: Date; closesAt: Date }) => [d.opensAt.toISOString(), d.closesAt.toISOString()];
+  it('inside the window: from now to today\'s close', () => {
+    expect(iso(windowDay(ny, null, at('2026-12-21T15:00:00Z')))).toEqual(['2026-12-21T15:00:00.000Z', '2026-12-21T22:00:00.000Z']);
   });
-  it('time past the close carries to the next opening (Friday → Monday)', () => {
-    // Fri 16:00 NY + 2 h of window time = Mon 10:00 NY.
-    expect(addWindowTime(ny, null, at('2026-12-25T21:00:00Z'), 2 * 60 * 60e3).toISOString()).toBe('2026-12-28T15:00:00.000Z');
+  it('outside the window: the next window day, whole (Friday evening → Monday)', () => {
+    expect(iso(windowDay(ny, null, at('2026-12-25T23:00:00Z')))).toEqual(['2026-12-28T14:00:00.000Z', '2026-12-28T22:00:00.000Z']);
   });
-  it('a start outside the window begins at the opening', () => {
-    expect(addWindowTime(ny, null, at('2026-12-19T15:00:00Z'), 30 * 60e3).toISOString()).toBe('2026-12-21T14:30:00.000Z');
+  it('an end hour of 24 closes at the next midnight', () => {
+    const late: any = { ...ny, days: [0, 1, 2, 3, 4, 5, 6], startHour: 20, endHour: 24 };
+    expect(iso(windowDay(late, null, at('2026-12-22T02:00:00Z')))).toEqual(['2026-12-22T02:00:00.000Z', '2026-12-22T05:00:00.000Z']);
   });
-  it('weeks are skipped arithmetically: 41 h of window time from Monday 9:00 = the next Monday 10:00', () => {
-    expect(addWindowTime(ny, null, at('2026-12-21T14:00:00Z'), 41 * 60 * 60e3).toISOString()).toBe('2026-12-28T15:00:00.000Z');
+  it("the recipient's zone: a London lead's day closes at 17:00 London", () => {
+    const rec: any = { ...ny, timezoneMode: 'recipient' };
+    expect(iso(windowDay(rec, { timezone: 'Europe/London' }, at('2026-12-21T10:00:00Z')))).toEqual(['2026-12-21T10:00:00.000Z', '2026-12-21T17:00:00.000Z']);
   });
-  it('an all-day window adds straight through', () => {
-    const all: any = { ...ny, days: [0, 1, 2, 3, 4, 5, 6], startHour: 0, endHour: 24 };
-    expect(addWindowTime(all, null, at('2026-12-21T15:00:00Z'), 50 * 60 * 60e3).toISOString()).toBe('2026-12-23T17:00:00.000Z');
+  it('DST spring forward (Sunday 2:00-6:00 New York on 2027-03-14) opens at 3:00 and still closes at 6:00', () => {
+    const sun: any = { ...ny, days: [0], startHour: 2, endHour: 6 };
+    expect(iso(windowDay(sun, null, at('2027-03-14T05:00:00Z')))).toEqual(['2027-03-14T07:00:00.000Z', '2027-03-14T10:00:00.000Z']);
   });
 });
 
