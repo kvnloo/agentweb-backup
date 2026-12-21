@@ -72,10 +72,11 @@ jest.mock('../hubspotActivityStore', () => {
 import { HubSpotService } from '../hubspotService';
 import { DEFAULT_TIME_ZONE, getActivitySyncConfig, isKillSwitchOn, recordActivityOutcome } from '../hubspotActivitySettings';
 import { enqueueActivity } from '../hubspotActivityStore';
+import { crmDb } from '../db';
 import {
   classifyFailure, decideLeadStatus, emailEngagementProperties, exactMatches, noteEngagementProperties, notifyHubSpotActivity, planContactWrite, planMappingWrite, runHubSpotActivitySweep,
   runOne, splitAddresses, validateAgainstPortal, LEASE_MS, LOCK_MS, DEADLINE_MS, getHubSpotActivityView, __drainHubSpotActivityForTests, __enableHubSpotActivityInJestForTests, __resetHubSpotActivityStateForTests, MAX_TRIES,
-  MAX_EVENT_AGE_MS,
+  MAX_EVENT_AGE_MS, contactPropertiesFromLead,
 } from '../hubspotActivitySync';
 
 const LEAD = 'pat@clinic.com';
@@ -85,7 +86,7 @@ const stringDef = (name: string) => ({ name, type: 'string', fieldType: 'text', 
 const enumDef = (name: string, values: string[]) => ({ name, type: 'enumeration', fieldType: 'select', readOnlyValue: false, calculated: false, archived: false, options: values.map((v) => ({ value: v.toLowerCase().replace(/\s+/g, '_'), label: v, hidden: false })) });
 
 const CONFIG = {
-  v: 1 as const, enabled: true, timeZone: 'UTC', logTimeline: true, hubspotAccountId: '244540068',
+  v: 1 as const, enabled: true, timeZone: 'UTC', logTimeline: true, createMissingContacts: false, hubspotAccountId: '244540068',
   mapping: [
     { property: 'lead_source___campaign', valueTemplate: 'AgentWeb', mode: 'if_empty' as const },
     { property: 'outreach_campaign', valueTemplate: 'AgentWeb Email {Month} {YYYY}', mode: 'if_empty' as const },
@@ -139,7 +140,7 @@ describe('lead status ordering (never downgrade)', () => {
 
 describe('a reply that asks to stop', () => {
   it.each<[string, string | null]>([
-    ['', 'UNQUALIFIED'], ['NEW', 'UNQUALIFIED'], ['OPEN', 'UNQUALIFIED'], ['ATTEMPTED_TO_CONTACT', 'UNQUALIFIED'], ['CONNECTED', 'UNQUALIFIED'],
+    ['', 'UNQUALIFIED'], ['NEW', 'UNQUALIFIED'], ['OPEN', 'UNQUALIFIED'], ['ATTEMPTED_TO_CONTACT', 'UNQUALIFIED'], ['CONNECTED', null],
     ['UNQUALIFIED', null], ['IN_PROGRESS', null], ['OPEN_DEAL', null], ['BAD_TIMING', null], ['SOME_CUSTOM_STAGE', null],
   ])('%s -> %s', (current, expected) => expect(decideLeadStatus('replied', current, true)).toBe(expected));
   it('a send is never affected by the flag', () => expect(decideLeadStatus('sent', 'NEW', true)).toBe('ATTEMPTED_TO_CONTACT'));
@@ -220,6 +221,19 @@ describe('property plan', () => {
     const cfg = { ...CONFIG, mapping: CONFIG.mapping.map((m) => ({ ...m, mode: 'overwrite' as const })) };
     expect(planMappingWrite({ lead_source___campaign: 'Penguin BDR', outreach_campaign: 'AgentWeb Email January 2027' }, defs(), cfg, at))
       .toEqual({ properties: { lead_source___campaign: 'AgentWeb' }, warnings: [], skippedExisting: [] });
+  });
+
+  it('decision 3: our own value for an EARLIER month moves forward under if_empty; nothing else is replaced', () => {
+    // Event in January 2027 (CONFIG zone UTC).
+    const plan = (outreach: string) => planMappingWrite({ lead_source___campaign: 'Penguin BDR', outreach_campaign: outreach }, defs(), CONFIG, at);
+    expect(plan('AgentWeb Email November 2026')).toEqual({ properties: { outreach_campaign: 'AgentWeb Email January 2027' }, warnings: [], skippedExisting: ['lead_source___campaign'] });
+    expect(plan('AgentWeb Email December 2026').properties).toEqual({ outreach_campaign: 'AgentWeb Email January 2027' });
+    // Regressions: a foreign value, a later month (an event processed late / the backfill's older month), a near-miss typed by a person.
+    for (const v of ['Penguin Program Dec 2026', 'AgentWeb Email February 2027', 'AgentWeb Email January 2028', 'agentweb email november 2026', 'AgentWeb Email November 2026 (JC)', 'AgentWeb Email Nov 2026']) {
+      expect(plan(v)).toEqual({ properties: {}, warnings: [], skippedExisting: ['lead_source___campaign', 'outreach_campaign'] });
+    }
+    // A template with no month (Lead Source "AgentWeb") is never "ours earlier": a foreign value stays.
+    expect(planMappingWrite({ lead_source___campaign: 'AgentWeb 2026' }, defs(), CONFIG, at).properties.lead_source___campaign).toBeUndefined();
   });
 
   it('the month is read in America/Los_Angeles by default: 23:30 on Dec 31 is December, 00:30 on Jan 1 is January', () => {
@@ -596,8 +610,16 @@ describe('the worker', () => {
     expect(hs.patchContactProperties).not.toHaveBeenCalled();
   });
 
-  it('S3: a reply asking to stop sets Unqualified (from Connected too) and logs "Asked to stop"', async () => {
-    const contact = { id: 'c1', properties: { email: LEAD, hs_lead_status: 'CONNECTED' } as Record<string, any> };
+  it('S3 (decision 4): a CONNECTED lead asking to stop keeps CONNECTED; the labelled timeline entry is still written', async () => {
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD, hs_lead_status: 'CONNECTED' } }]);
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    expect(await runOne(await queue('replied', 'r1', { askedToStop: true, text: 'Remove me' }))).toBe('done');
+    expect(hs.patchContactProperties).not.toHaveBeenCalled();
+    expect((hs.createEmailEngagement.mock.calls[0] as any[])[1].hs_email_text).toMatch(/^Asked to stop \(detected by AgentWeb\)/);
+  });
+
+  it('S3: a reply asking to stop sets Unqualified from Attempted and logs "Asked to stop"', async () => {
+    const contact = { id: 'c1', properties: { email: LEAD, hs_lead_status: 'ATTEMPTED_TO_CONTACT' } as Record<string, any> };
     const hs = fakeHubSpot([contact]);
     hs.createEmailEngagement.mockRejectedValue(httpError(403));
     (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
@@ -744,6 +766,130 @@ describe('portal validation and the read-only view', () => {
 
   it('the view carries config and outcomes, no contact data', async () => {
     const v = await getHubSpotActivityView('u1');
-    expect(v).toMatchObject({ enabled: true, paused_by_operator: false, mapping: CONFIG.mapping });
+    expect(v).toMatchObject({ enabled: true, paused_by_operator: false, mapping: CONFIG.mapping, create_missing_contacts: false });
+    expect(String(v.contact_rule)).toMatch(/never created/);
+    (getActivitySyncConfig as jest.Mock).mockResolvedValue({ ...CONFIG, createMissingContacts: true });
+    const on = await getHubSpotActivityView('u1');
+    expect(on).toMatchObject({ create_missing_contacts: true });
+    expect(String(on.contact_rule)).toMatch(/creates one/);
+    expect(String(on.lead_status_rule)).toMatch(/asking to stop sets Unqualified \(only from empty, New, Open or Attempted to contact\)/);
+  });
+});
+
+describe('decision 1: createMissingContacts (opt-in, sends only, the sender\'s own lead, once)', () => {
+  const ON = { ...CONFIG, createMissingContacts: true };
+  const OWN_LEAD = { listId: 'l1', leadId: 'x1', userId: 'u1', email: LEAD, firstName: ' Pat ', lastName: 'Lee', company: 'Clinic', title: 'Office Manager', phone: '555' };
+  let leads: any[];
+  /** A HubSpot with no contact for the address, whose create adds one (and refuses a second with 409, as HubSpot does). */
+  function emptyHubSpot() {
+    const contacts: Array<{ id: string; properties: Record<string, any> }> = [];
+    const hs = fakeHubSpot(contacts) as any;
+    hs.createContactForActivity = jest.fn(async (props: Record<string, string>) => {
+      const dupe = contacts.find((c) => c.properties.email === props.email);
+      if (dupe) throw httpError(409, {}, { message: `Contact already exists. Existing ID: ${dupe.id}`, category: 'CONFLICT' });
+      contacts.push({ id: '9001', properties: { ...props } });
+      return '9001';
+    });
+    return { hs, contacts };
+  }
+  beforeEach(() => {
+    leads = [OWN_LEAD];
+    jest.spyOn(crmDb, 'findAllLeadsByEmail').mockImplementation((async (_e: string, _max: number, keep?: (l: any, p: any[]) => boolean) => leads.filter((l) => !keep || keep(l, leads))) as any);
+    (getActivitySyncConfig as jest.Mock).mockResolvedValue(ON);
+  });
+
+  it('lead fields map to HubSpot properties (trimmed, empty ones left out, nothing else)', () => {
+    expect(contactPropertiesFromLead(LEAD, OWN_LEAD)).toEqual({ email: LEAD, firstname: 'Pat', lastname: 'Lee', company: 'Clinic', jobtitle: 'Office Manager' });
+    expect(contactPropertiesFromLead(LEAD, { firstName: '  ', title: 7 })).toEqual({ email: LEAD });
+  });
+
+  it('OFF (the default): no contact -> contact_not_found, nothing created', async () => {
+    (getActivitySyncConfig as jest.Mock).mockResolvedValue(CONFIG);
+    const { hs } = emptyHubSpot();
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    expect(await runOne(await queue('sent'))).toBe('contact_not_found');
+    expect(hs.createContactForActivity).not.toHaveBeenCalled();
+  });
+
+  it('ON, a send to our lead with no contact: created from the lead, then the status and the mapped properties, then the timeline; counted', async () => {
+    const { hs, contacts } = emptyHubSpot();
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    const id = await queue('sent');
+    expect(await runOne(id)).toBe('done');
+    expect(hs.createContactForActivity).toHaveBeenCalledWith({ email: LEAD, firstname: 'Pat', lastname: 'Lee', company: 'Clinic', jobtitle: 'Office Manager' });
+    expect(hs.patchContactProperties).toHaveBeenCalledWith('9001', { hs_lead_status: 'ATTEMPTED_TO_CONTACT', lead_source___campaign: 'AgentWeb', outreach_campaign: 'AgentWeb Email January 2027' });
+    expect(hs.createEmailEngagement).toHaveBeenCalledWith('9001', expect.any(Object));
+    expect(contacts).toHaveLength(1);
+    expect(mockLedger.get(id)).toMatchObject({ outcome: 'done' });
+    expect(recordActivityOutcome).toHaveBeenCalledWith('user:u1', 'done', expect.objectContaining({ createdContact: true }));
+  });
+
+  it('ON: a reply never creates a contact', async () => {
+    const { hs } = emptyHubSpot();
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    expect(await runOne(await queue('replied'))).toBe('contact_not_found');
+    expect(hs.createContactForActivity).not.toHaveBeenCalled();
+  });
+
+  it('ON: an address that is not the sender\'s own lead (another user\'s lead, or none) is never created', async () => {
+    leads = [{ ...OWN_LEAD, userId: 'someone-else' }];
+    const { hs } = emptyHubSpot();
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    const id = await queue('sent');
+    expect(await runOne(id)).toBe('contact_not_found');
+    expect(mockLedger.get(id)?.result).toMatchObject({ createSkipped: 'not_a_lead' });
+    expect(hs.createContactForActivity).not.toHaveBeenCalled();
+  });
+
+  it('ON: the search right before creating finds the contact (search lagged): it is used, nothing created', async () => {
+    const { hs } = emptyHubSpot();
+    hs.searchContactsForAddress.mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: 'c9', properties: { email: LEAD } }]);
+    hs.getContactForActivity.mockResolvedValue({ id: 'c9', properties: { email: LEAD, hs_lead_status: 'NEW' } });
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    expect(await runOne(await queue('sent'))).toBe('done');
+    expect(hs.createContactForActivity).not.toHaveBeenCalled();
+    expect(hs.patchContactProperties).toHaveBeenCalledWith('c9', expect.objectContaining({ hs_lead_status: 'ATTEMPTED_TO_CONTACT' }));
+  });
+
+  it('ON: two contacts by the second search: ambiguous, nothing created or written', async () => {
+    const { hs } = emptyHubSpot();
+    hs.searchContactsForAddress.mockResolvedValueOnce([]).mockResolvedValueOnce([{ id: 'a', properties: { email: LEAD } }, { id: 'b', properties: { hs_additional_emails: LEAD } }]);
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    expect(await runOne(await queue('sent'))).toBe('ambiguous_contact');
+    expect(hs.createContactForActivity).not.toHaveBeenCalled();
+    expect(hs.patchContactProperties).not.toHaveBeenCalled();
+  });
+
+  it('ON: a create that timed out (HubSpot made it) is retried without a second contact: the 409 names the contact, which is used', async () => {
+    const { hs, contacts } = emptyHubSpot();
+    const realCreate = hs.createContactForActivity.getMockImplementation();
+    hs.createContactForActivity.mockImplementationOnce(async (props: Record<string, string>) => { await realCreate(props); throw Object.assign(new Error('timeout of 15000ms exceeded'), { isAxiosError: true, code: 'ECONNABORTED' }); });
+    hs.searchContactsForAddress.mockResolvedValue([]); // search lags the create throughout
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    const id = await queue('sent');
+    expect(await runOne(id)).toBe('retry:network');
+    expect(hs.patchContactProperties).not.toHaveBeenCalled();
+    mockQueue.get(id).nextAttemptAt = 0;
+    expect(await runOne(id)).toBe('done'); // search (still lagging) finds nothing; the create gets 409 with the id
+    expect(contacts).toHaveLength(1);
+    expect(hs.createContactForActivity).toHaveBeenCalledTimes(2);
+    expect(hs.patchContactProperties).toHaveBeenCalledWith('9001', expect.objectContaining({ hs_lead_status: 'ATTEMPTED_TO_CONTACT' }));
+  });
+
+  it('ON: the hold is lost right before the create: nothing is created', async () => {
+    const { hs } = emptyHubSpot();
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    mockHold.lose = [false];
+    expect(await runOne(await queue('sent'))).toBe('hold_lost');
+    expect(hs.createContactForActivity).not.toHaveBeenCalled();
+  });
+
+  it('ON: an existing exact match is updated as before (no create, no lead lookup)', async () => {
+    const hs = fakeHubSpot([{ id: 'c1', properties: { email: LEAD, hs_lead_status: 'NEW' } }]) as any;
+    hs.createContactForActivity = jest.fn();
+    (HubSpotService.create as jest.Mock).mockResolvedValue(hs);
+    expect(await runOne(await queue('sent'))).toBe('done');
+    expect(hs.createContactForActivity).not.toHaveBeenCalled();
+    expect(crmDb.findAllLeadsByEmail).not.toHaveBeenCalled();
   });
 });

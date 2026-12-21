@@ -120,6 +120,18 @@ it('bad input is refused before anything is called', async () => {
   expect(create).not.toHaveBeenCalled();
 });
 
+it('createMissingContacts: off unless set; a boolean is stored and returned; anything else is refused', async () => {
+  const create = jest.fn(async () => portal({ hs_lead_status: leadStatus }));
+  const off = await request(appWith(create)).put('/api/admin/hubspot-activity-sync/u1').set(admin).send({ enabled: true });
+  expect(off.body.config.createMissingContacts).toBe(false);
+  const on = await request(appWith(create)).put('/api/admin/hubspot-activity-sync/u1').set(admin).send({ enabled: true, createMissingContacts: true });
+  expect(on.status).toBe(200);
+  expect(on.body.config.createMissingContacts).toBe(true);
+  expect(JSON.parse(mockSetSetting.mock.calls.at(-1)[1]).createMissingContacts).toBe(true);
+  const bad = await request(appWith(create)).put('/api/admin/hubspot-activity-sync/u1').set(admin).send({ enabled: true, createMissingContacts: 'yes' });
+  expect(bad.status).toBe(400);
+});
+
 it('disabling needs no portal', async () => {
   const create = jest.fn();
   const res = await request(appWith(create)).put('/api/admin/hubspot-activity-sync/u1').set(admin).send({ enabled: false });
