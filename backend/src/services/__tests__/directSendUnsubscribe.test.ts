@@ -96,3 +96,82 @@ describe('unsubscribeForDirectSend (ENG-3401)', () => {
     await expect(unsubscribeForDirectSend({ userIds: ['u1'], to: 'pat@clinic.example', body: 'x' }, { leadRows: jest.fn().mockRejectedValue(new Error('dynamo')) })).rejects.toThrow('dynamo');
   });
 });
+
+describe('the company mailing address in single sends to a lead (CAN-SPAM)', () => {
+  const { outreachFooterForLead, withLinkAndAddress } = require('../directSendUnsubscribe');
+  const ADDRESS = 'Acme <HQ>\n1 Main St';
+
+  it('unsubscribeForDirectSend without an address is exactly as before (HTML, text, placeholder)', async () => {
+    const html = await unsubscribeForDirectSend({ userIds: ['u1'], to: 'pat@clinic.example', body: '<html><body><p>Hi</p></body></html>', isHtml: true }, deps([lead()]));
+    expect(html.body).toMatch(/^<html><body><p>Hi<\/p><div style="text-align:center;margin-top:40px;[^"]*"><a href="https:\/\/app\.example\/crm-unsubscribe\?[^"]+" style="color:#999;">Unsubscribe<\/a> from future emails<\/div><\/body><\/html>$/);
+    const text = await unsubscribeForDirectSend({ userIds: ['u1'], to: 'pat@clinic.example', body: 'Hi', isHtml: false, mailingAddress: null }, deps([lead()]));
+    expect(text.body).toMatch(/^Hi\n\n--\nUnsubscribe: https:\/\/app\.example\/crm-unsubscribe\?\S+\n$/);
+    const placeholder = await unsubscribeForDirectSend({ userIds: ['u1'], to: 'pat@clinic.example', body: 'Bye {{unsubscribeUrl}}' }, deps([lead()]));
+    expect(placeholder.body).toMatch(/^Bye https:\/\/app\.example\/crm-unsubscribe\?\S+$/);
+  });
+
+  it('with an address: HTML footer first line (escaped), text block above "Unsubscribe:", placeholder body followed by it', async () => {
+    const html = await unsubscribeForDirectSend({ userIds: ['u1'], to: 'pat@clinic.example', body: '<p>Hi</p>', isHtml: true, mailingAddress: ADDRESS }, deps([lead()]));
+    expect(html.body).toContain('Acme &lt;HQ&gt;<br>1 Main St');
+    expect(html.body.indexOf('Acme &lt;HQ&gt;')).toBeLessThan(html.body.indexOf('>Unsubscribe</a>'));
+    const text = await unsubscribeForDirectSend({ userIds: ['u1'], to: 'pat@clinic.example', body: 'Hi', mailingAddress: ADDRESS }, deps([lead()]));
+    expect(text.body).toMatch(/^Hi\n\n--\nAcme <HQ>\n1 Main St\nUnsubscribe: https:\/\/app\.example\/\S+\n$/);
+    const placeholder = await unsubscribeForDirectSend({ userIds: ['u1'], to: 'pat@clinic.example', body: 'Bye {{unsubscribe_url}}', mailingAddress: ADDRESS }, deps([lead()]));
+    expect(placeholder.body).toMatch(/^Bye https:\/\/app\.example\/\S+\n\n--\nAcme <HQ>\n1 Main St\n$/);
+  });
+
+  it('an email to someone who is not a lead is unchanged, address or not', async () => {
+    expect(await unsubscribeForDirectSend({ userIds: ['u1'], to: 'friend@x.example', body: 'Hi', mailingAddress: ADDRESS }, deps([]))).toEqual({ body: 'Hi' });
+  });
+
+  it('outreachFooterForLead with known ids: both parts, a link signed for THAT lead, headers; no lookup', async () => {
+    const leadRows = jest.fn();
+    const r = await outreachFooterForLead(
+      { userIds: ['u1'], to: 'pat@clinic.example', lead: { listId: 'L9', leadId: 'D9', email: 'pat@clinic.example' }, html: '<p>Hi</p>', text: 'Hi', mailingAddress: ADDRESS },
+      { leadRows, customerFrontendUrl: 'https://app.example', backendUrl: 'https://api.example' },
+    );
+    expect(leadRows).not.toHaveBeenCalled();
+    const href = /href="([^"]+)"/.exec(r.html)?.[1] ?? '';
+    const q = new URL(href).searchParams;
+    expect([q.get('listId'), q.get('leadId')]).toEqual(['L9', 'D9']);
+    expect(verifyUnsubscribeSignature({ listId: 'L9', leadId: 'D9', email: 'pat@clinic.example', sig: q.get('sig') ?? '' })).toBe(true);
+    expect(r.html).toContain('Acme &lt;HQ&gt;');
+    expect(r.text).toMatch(/^Hi\n\n--\nAcme <HQ>\n1 Main St\nUnsubscribe: https:\/\/app\.example\//);
+    expect(r.headers?.['List-Unsubscribe']).toMatch(/lists\/L9\/leads\/D9/);
+  });
+
+  it('outreachFooterForLead looks up the newest lead row when no ids are given; parts not given stay absent', async () => {
+    const d = deps([lead({ leadId: 'old', createdAt: '2026-01-01T00:00:00Z' }), lead({ leadId: 'new', createdAt: '2026-12-01T00:00:00Z' })]);
+    const r = await outreachFooterForLead({ userIds: ['u1'], to: 'pat@clinic.example', text: 'Hi', mailingAddress: null }, d);
+    expect(r.html).toBeUndefined();
+    expect(r.text).toMatch(/leadId=new/);
+    expect(r.text).not.toContain('--\n\n'); // no empty address block
+  });
+
+  it('no lead row: requireLead returns nothing (sent as written); otherwise the address only', async () => {
+    expect(await outreachFooterForLead({ userIds: ['u1'], to: 'friend@x.example', html: '<p>x</p>', mailingAddress: ADDRESS, requireLead: true }, deps([]))).toEqual({});
+    const r = await outreachFooterForLead({ userIds: ['u1'], to: 'friend@x.example', html: '<p>x</p>', text: 'x', mailingAddress: ADDRESS }, deps([]));
+    expect(r.headers).toBeUndefined();
+    expect(r.html).toContain('Acme &lt;HQ&gt;');
+    expect(r.text).toBe('x\n\n--\nAcme <HQ>\n1 Main St\n');
+  });
+
+  it('a lookup that fails throws (the caller refuses the send)', async () => {
+    await expect(outreachFooterForLead({ userIds: ['u1'], to: 'pat@clinic.example', text: 'Hi', mailingAddress: null }, { leadRows: jest.fn().mockRejectedValue(new Error('down')) })).rejects.toThrow('down');
+  });
+
+  it("withLinkAndAddress never rewrites the agent's own links", () => {
+    const out = withLinkAndAddress('<a href="https://mine">unsubscribe from my newsletter</a>', true, 'https://u', 'A');
+    expect(out).toContain('href="https://mine"');
+    expect(out).toContain('href="https://u"');
+  });
+});
+
+describe('outreachFooterForLead: an empty part stays absent', () => {
+  const { outreachFooterForLead } = require('../directSendUnsubscribe');
+  it("a text-only draft (html '') never gets an HTML part that is only the footer", async () => {
+    const r = await outreachFooterForLead({ userIds: ['u1'], to: 'pat@clinic.example', lead: { listId: 'L', leadId: 'D' }, html: '', text: 'Hi', mailingAddress: 'A' }, deps([]));
+    expect(r.html).toBeUndefined();
+    expect(r.text).toMatch(/^Hi\n\n--\nA\nUnsubscribe: /);
+  });
+});
