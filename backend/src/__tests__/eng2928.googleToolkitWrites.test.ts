@@ -365,6 +365,9 @@ describe('ENG-2928 assets (non-spending: no preview token)', () => {
     const slow = writeDeps({ dispatch: jest.fn().mockRejectedValue(new Error('timeout of 30000ms exceeded')) });
     expect(await executeGoogleToolkitWrite('u1', args, 'USD', slow)).toMatchObject({ success: false, verification: 'UNCONFIRMED' });
 
+    const rejected = writeDeps({ dispatch: jest.fn().mockResolvedValue({ success: false, code: 400, error: 'IMAGE_TOO_LARGE' }) });
+    expect(await executeGoogleToolkitWrite('u1', args, 'USD', rejected)).toMatchObject({ status: 'FAILED', failed_step: 'UPLOAD ASSET' });
+
     const privateUrl = writeDeps({ resolveImageUrl: jest.fn().mockRejectedValue(new MetaToolkitRefusal('That URL does not point to a public address.')) });
     await expect(executeGoogleToolkitWrite('u1', args, 'USD', privateUrl)).rejects.toThrow(/public address/);
     expect(privateUrl.dispatch).not.toHaveBeenCalled();
