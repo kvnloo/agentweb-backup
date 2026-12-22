@@ -3825,14 +3825,14 @@ describe('GET/PUT /api/crm/mailing-address (CAN-SPAM)', () => {
     await layer('put')({ user: { userId: 'solo' }, delegateInfo: staff, body: { address: 'Solo LLC, 1 Main St' } } as any, r);
     expect(r.json).toHaveBeenCalledWith({ address: 'Solo LLC, 1 Main St', scope: 'user', canEdit: true });
     expect(settingsService.setSetting).toHaveBeenCalledWith('outreach_mailing_address:user:solo',
-      expect.stringContaining('"updatedBy":"staff:staff@agentweb.example for solo"'), expect.any(String), 'staff:staff@agentweb.example for solo');
+      expect.stringContaining('"updatedBy":"staff:staff@agentweb.example (staff-1) for solo"'), expect.any(String), 'staff:staff@agentweb.example (staff-1) for solo');
   });
 
   it('PUT by staff acting as an org owner: saved in the org row; GET shows it editable', async () => {
     const r = res();
     await layer('put')({ user: { userId: 'owner' }, delegateInfo: staff, body: { address: 'Org HQ, Austin TX' } } as any, r);
     expect(r.json).toHaveBeenCalledWith({ address: 'Org HQ, Austin TX', scope: 'org', canEdit: true });
-    expect(settingsService.setSetting).toHaveBeenCalledWith('outreach_mailing_address:org:org1', expect.any(String), expect.any(String), 'staff:staff@agentweb.example for owner');
+    expect(settingsService.setSetting).toHaveBeenCalledWith('outreach_mailing_address:org:org1', expect.any(String), expect.any(String), 'staff:staff@agentweb.example (staff-1) for owner');
     const g = res();
     await layer('get')({ user: { userId: 'owner' }, delegateInfo: staff } as any, g);
     expect(g.json).toHaveBeenCalledWith({ address: 'Org HQ, Austin TX', scope: 'org', canEdit: true });
