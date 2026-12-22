@@ -83,6 +83,8 @@ export interface XAdsWriteDeps {
   inspectImage?: (url: string) => Promise<{ format: string; bytes: number; width: number }>;
   /** The Zoma plan paywall, for a write that can start spend (PROMOTED_TWEET CREATE on an ACTIVE line item). */
   assertPublishAllowed?: (userId: string) => Promise<void>;
+  /** After a 401 during MEDIA UPLOAD: is the X login itself gone? The gateway answers this. */
+  loginRevoked?: () => Promise<boolean>;
 }
 
 export interface XMediaStream {
@@ -726,6 +728,8 @@ export async function executeXAdsWrite(
       await call({ method: 'PUT', path: `/accounts/${acct}/${PATH[v.target!.kind]}/${encodeURIComponent(v.target!.id)}`, query: v.fields });
     }
   } catch (error) {
+    // X did not accept the login, so nothing was changed: the gateway decides whether a reconnect is needed.
+    if (error instanceof XAdsApiError && error.status === 401 && !cardUri) throw error;
     if (v.op === 'AD_POST CREATE' && !postAttempted) {
       // The website card failed before the post was sent: no post exists, whatever X answered.
       throw new MetaToolkitRefusal(`${outcomeUnknown(error) ? 'X did not give a definite answer creating the website card' : 'X rejected the website card'} `
@@ -944,12 +948,17 @@ async function uploadXMedia(
     message: `${what} The file reached X as media_key ${key}, but ${where}.`,
     next_step: `Wait about a minute, then re-check: ${recheck(key)}. If the re-check says X no longer has it, upload the file again with media_url.`,
   });
+  /** A dead login cannot be re-checked or retried: hand the 401 to the gateway, which asks for a reconnect. */
+  const throwIfLoginRevoked = async (error: unknown) => {
+    if (error instanceof XAdsApiError && error.status === 401 && await deps.loginRevoked?.()) throw error;
+  };
   /** The library row, or a resumable result when X errors on the read (the file is on X either way). */
   const readMediaOrResume = async (key: string): Promise<{ row: any } | { resume: ReturnType<typeof resumable> }> => {
     try {
       return { row: await readMedia(key) };
     } catch (error) {
       if (!(error instanceof XAdsApiError)) throw error;
+      await throwIfLoginRevoked(error);
       return { resume: resumable(key, `X returned an error reading the media library (${error.message}).`, 'it is not yet known whether it is in the media library') };
     }
   };
@@ -981,8 +990,10 @@ async function uploadXMedia(
     try {
       upload = await (deps.pollMedia ?? pollXMediaStatus)(mediaKey.split('_')[1], { credentials: session.credentials, now: deps.now }, 1);
     } catch (error) {
+      await throwIfLoginRevoked(error);
       const status = error instanceof XAdsApiError ? error.status : 0;
-      if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+      // A 401 is about the login, so it does not show that X lost the file.
+      if (status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429) {
         throw new MetaToolkitRefusal(`X no longer has an upload for media_key ${mediaKey} (${(error as Error).message}). Upload the file again with media_url. Nothing was added to the media library.`);
       }
       return resumable(mediaKey, `X returned an error while checking this ${noun} (${(error as Error).message}).`);
@@ -1049,6 +1060,7 @@ async function uploadXMedia(
           mediaKey = done.mediaKey;
           upload = done;
         } catch (error) {
+          await throwIfLoginRevoked(error);
           if (error instanceof XMediaUploadError && error.mediaKey && (error.stage === 'status' || (error.stage === 'finalize' && outcomeUnknown(error)))) {
             return resumable(error.mediaKey, error.stage === 'status'
               ? `The upload finished, but X returned an error while processing the ${noun} (${error.message}).`
@@ -1085,6 +1097,7 @@ async function uploadXMedia(
     try {
       await call({ method: 'POST', path: `/accounts/${acct}/media_library`, query: { media_key: mediaKey, ...(media.name ? { name: media.name } : {}) } });
     } catch (error) {
+      await throwIfLoginRevoked(error);
       if (outcomeUnknown(error)) {
         return {
           success: false, op, id: mediaKey, media_key: mediaKey, verification: 'UNCONFIRMED' as WriteVerification,
@@ -1102,7 +1115,8 @@ async function uploadXMedia(
   try {
     row = await readMedia(mediaKey);
     verification = row && String(row.media_key) === mediaKey ? 'CONFIRMED' : 'MISMATCH';
-  } catch {
+  } catch (error) {
+    await throwIfLoginRevoked(error);
     verification = 'UNCONFIRMED';
   }
   return {

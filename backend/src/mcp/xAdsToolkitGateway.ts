@@ -8,12 +8,15 @@
  *      connected ids; no usable connection is a 403;
  *   3. decrypt that connection's OAuth 1.0a token pair and attach the app consumer key/secret;
  *   4. reads → executeXAdsRead; writes → executeXAdsWrite (preview → confirm → apply → read-back);
+ *      an X 401 is checked (confirmXLoginRevoked) and, when the login really is gone, the row is
+ *      marked needs_reconnect and the caller is asked to reconnect X;
  *   5. meter: one tool-use event per call, plus one write event per write that reached X —
  *      both with platform 'x_ads'.
  */
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import type { McpAuthMethod, recordMcpWriteExecuted } from '../services/mcpUsageEventsService';
 import type { XAdsCredentials } from '../utils/secretsManager';
+import { confirmXLoginRevoked, XAdsApiError } from '../services/xAdsClient';
 import { xAdsMediaEnabledForUser } from './zomaToolDefinitions';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import {
@@ -39,6 +42,10 @@ export interface XAdsToolkitGatewayDeps {
   getAppCredentials?: () => Promise<XAdsCredentials>;
   /** Encrypted stored value → plaintext (utils/crypto decryptPassword). */
   decrypt?: (ciphertext: string) => string;
+  /** After a 401: is the user's X login really gone? (services/xAdsClient.ts) */
+  confirmRevoked?: (session: XAdsSession) => Promise<boolean>;
+  /** Sets needs_reconnect on the owner's row, so zoma_status offers a connect link. */
+  markNeedsReconnect?: (ownerUserId: string, account: ConnectedAccount) => Promise<void>;
   executeRead?: typeof executeXAdsRead;
   executeWrite?: (userId: string, args: any, session: XAdsSession, currency: string, extra?: XAdsWriteExtra) => Promise<any>;
   /** The gateway's Zoma plan paywall, for writes the args alone cannot classify (ENG-3231 PROMOTED_TWEET on an ACTIVE line item). */
@@ -47,6 +54,8 @@ export interface XAdsToolkitGatewayDeps {
 
 export interface XAdsWriteExtra {
   assertPublishAllowed?: () => Promise<void>;
+  /** MEDIA UPLOAD answers most X errors itself, so it asks this before explaining a 401. */
+  loginRevoked?: () => Promise<boolean>;
 }
 
 const defaultDecrypt = (ciphertext: string) => {
@@ -57,10 +66,55 @@ const defaultDecrypt = (ciphertext: string) => {
 
 const defaultAppCredentials = async () => (await import('../utils/secretsManager')).getXAdsCredentials();
 
+const defaultMarkNeedsReconnect = async (ownerUserId: string, account: ConnectedAccount) =>
+  (await import('../services/connectedAccountsDb')).updateAccountConfig(ownerUserId, 'x_ads', account.account_id,
+    // The user may have reconnected while this call was running: only the login that failed is marked.
+    (fresh) => ({ updates: { needs_reconnect: true }, skip: fresh.access_token !== account.config.access_token }));
+
+const defaultConfirmRevoked = async (session: XAdsSession) => {
+  const [{ X_ADS_CALLBACK_PATH }, { getBackendUrl }] = await Promise.all([import('./zomaXAdsConnect'), import('./oauth/authChallenge')]);
+  return confirmXLoginRevoked(session, `${getBackendUrl().replace(/\/+$/, '')}${X_ADS_CALLBACK_PATH}`);
+};
+
+/**
+ * Turns a 4xx from X into an answer the caller can act on; anything else is returned unchanged.
+ * A revoked login marks every ad account saved from it (one X login can hold several), so
+ * zoma_status stops showing X as connected. A flag that cannot be saved never hides the message.
+ */
+async function xCallError(
+  error: unknown, caller: XAdsToolkitCaller, accounts: ConnectedAccount[], account: ConnectedAccount,
+  session: XAdsSession, confirming: boolean, deps: XAdsToolkitGatewayDeps, loginRevoked: () => Promise<boolean>,
+): Promise<unknown> {
+  if (!(error instanceof XAdsApiError) || error.status < 400 || error.status >= 500) return error;
+  if (error.status === 401 && await loginRevoked()) {
+    const ownerOf = (a: ConnectedAccount) => (a as ConnectedAccount & { userId?: string }).userId ?? caller.userId;
+    const holdsLogin = (a: ConnectedAccount) => {
+      try {
+        return (deps.decrypt ?? defaultDecrypt)(String(a.config.access_token)) === session.credentials.token;
+      } catch {
+        return false;
+      }
+    };
+    const sameLogin = accounts.filter((a) => X_ADS_PROVIDER.isAdAccount(a) && ownerOf(a) === ownerOf(account) && holdsLogin(a));
+    // One at a time: each update rewrites the same user's connection list.
+    for (const a of sameLogin) {
+      await (deps.markNeedsReconnect ?? defaultMarkNeedsReconnect)(ownerOf(a), a).catch((e) => {
+        console.error('[x-ads-toolkit] could not mark the X Ads connection as revoked:', e instanceof Error ? e.message : e);
+      });
+    }
+    return deps.accessError('The X Ads connection for this account was revoked or expired. Reconnect X Ads.', { error: 'authorization_expired', platform: 'x_ads' });
+  }
+  return new MetaToolkitRefusal(confirming ? `X rejected the change, so nothing was changed: ${error.message}` : error.message);
+}
+
 const defaultWrite = async (userId: string, args: any, session: XAdsSession, currency: string, extra?: XAdsWriteExtra) => {
   const w = await import('./xAdsToolkitWrites');
   const paywall = extra?.assertPublishAllowed;
-  return w.executeXAdsWrite(userId, args, session, currency, paywall ? { ...w.defaultXAdsWriteDeps, assertPublishAllowed: () => paywall() } : w.defaultXAdsWriteDeps);
+  return w.executeXAdsWrite(userId, args, session, currency, {
+    ...w.defaultXAdsWriteDeps,
+    ...(paywall ? { assertPublishAllowed: () => paywall() } : {}),
+    loginRevoked: extra?.loginRevoked,
+  });
 };
 
 export async function handleXAdsToolkitCall(
@@ -101,10 +155,19 @@ export async function handleXAdsToolkitCall(
   };
   const currency = String(cfg.currency || 'USD');
 
+  // X is asked at most once per call, however many steps need the answer.
+  let revoked: Promise<boolean> | undefined;
+  const loginRevoked = () => (revoked ??= (deps.confirmRevoked ?? defaultConfirmRevoked)(session));
+
   const write = isXAdsToolkitWrite(request.toolName);
-  const result = write
-    ? await (deps.executeWrite ?? defaultWrite)(caller.userId, args, session, currency, { assertPublishAllowed: deps.assertPublishAllowed })
-    : await (deps.executeRead ?? executeXAdsRead)(args, session);
+  let result: any;
+  try {
+    result = write
+      ? await (deps.executeWrite ?? defaultWrite)(caller.userId, args, session, currency, { assertPublishAllowed: deps.assertPublishAllowed, loginRevoked })
+      : await (deps.executeRead ?? executeXAdsRead)(args, session);
+  } catch (error) {
+    throw await xCallError(error, caller, accounts, resolved.account, session, write && args.confirm === true, deps, loginRevoked);
+  }
 
   // Only a write with a read-back verdict reached X (same rule as Meta/Google).
   if (write && typeof result?.verification === 'string') {
