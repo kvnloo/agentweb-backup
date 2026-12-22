@@ -12,6 +12,7 @@
  */
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import { normalizeMetaCampaignIds } from '../utils/metaCampaignIds';
+import { normalizeMetaInsightsFiltering } from '../utils/metaInsightsFiltering';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 
 export const ZOMA_ADS_REPORT_TOOL = 'zoma_ads_report';
@@ -239,7 +240,7 @@ function graphError(status: number, body: any): MetaToolkitRefusal {
  */
 async function campaignsMissingFromAccount(
   ids: string[], accountId: string, token: string, deps: ZomaAdsReportDeps,
-): Promise<Pick<ZomaAdsReport, 'campaign_ids_not_in_account' | 'campaign_ids_not_checked'>> {
+): Promise<MissingCampaigns> {
   if (ids.length === 0) return {};
   const params = new URLSearchParams({
     fields: 'id',
@@ -264,24 +265,54 @@ async function campaignsMissingFromAccount(
   }
 }
 
-/**
- * ENG-3532: get_meta_ads_metrics also reports $0 for another account's campaign. Its handler is shared with Emma, so
- * the check is made here, on the finished answer. `totalCampaigns` counts the requested campaigns Meta listed: when it
- * covers all of them there is nothing to ask.
- */
-export async function noteCampaignsNotInAccount(
-  result: any, args: any, loadAccount: () => Promise<ConnectedAccount | undefined>, accountId: string, deps: ZomaAdsReportDeps = defaultDeps(),
-): Promise<any> {
-  const listed = result?.success === true ? result.campaignSummary?.totalCampaigns : undefined;
-  const requested = normalizeMetaCampaignIds(args?.campaign_ids, args?.campaign_id);
-  if (typeof listed !== 'number' || listed >= requested.length) return result;
-  // Like a failed Meta call, a failed account read never costs the caller the metrics.
-  const token = ((await loadAccount().catch(() => undefined))?.config as any)?.access_token;
-  const missing = typeof token === 'string' && token
-    ? await campaignsMissingFromAccount(requested, accountId, token, deps)
-    : { campaign_ids_not_checked: requested };
+type MissingCampaigns = Pick<ZomaAdsReport, 'campaign_ids_not_in_account' | 'campaign_ids_not_checked'>;
+
+/** Adds what the check found to a finished answer; the numbers in it stay as they were. */
+export function withMissingCampaigns(result: any, missing: MissingCampaigns): any {
   const sentences = (missing.campaign_ids_not_in_account ?? []).map(notInAccountSentence);
   return { ...result, ...missing, ...(sentences.length ? { message: [result.message, ...sentences].filter(Boolean).join(' ') } : {}) };
+}
+
+/**
+ * The campaigns a finished Meta answer cannot vouch for: asked for, but not shown to be in the ad account.
+ *  - get_meta_ads_metrics (ENG-3532) reports $0 for them. `totalCampaigns` counts the requested campaigns Meta listed.
+ *  - meta_learning_phase (ENG-3535) reports 0 ad sets.
+ *  - call_meta_ads_insights_api (ENG-3535) reads a campaign by its id alone, so it returns another account's spend under
+ *    this account's id. On the account itself, a campaign filter leaves such a campaign without a row.
+ */
+function unprovenCampaigns(toolName: string, args: any, result: any): string[] {
+  if (toolName === 'meta_learning_phase') {
+    return args?.campaign_id !== undefined && result?.summary?.total === 0 ? [String(args.campaign_id)] : [];
+  }
+  if (result?.success !== true) return [];
+  if (toolName === 'get_meta_ads_metrics') {
+    const requested = normalizeMetaCampaignIds(args?.campaign_ids, args?.campaign_id);
+    const listed = result.campaignSummary?.totalCampaigns;
+    return typeof listed === 'number' && listed < requested.length ? requested : [];
+  }
+  if (toolName !== 'call_meta_ads_insights_api') return [];
+  const numeric = (ids: unknown[]) => [...new Set(ids.map(String))].filter((id) => /^\d+$/.test(id));
+  if (args?.object_type === 'campaign') return numeric([args.object_id]);
+  if (args?.object_type !== 'account') return [];
+  const withRow = new Set((Array.isArray(result.data) ? result.data : []).map((r: any) => String(r?.campaign_id ?? '')));
+  const filtered = (normalizeMetaInsightsFiltering(args.filtering) ?? [])
+    .filter((f) => f.field === 'campaign.id' && (f.operator === 'IN' || f.operator === 'EQUAL'))
+    .flatMap((f) => (Array.isArray(f.value) ? f.value : [f.value]));
+  return numeric(filtered).filter((id) => !withRow.has(id));
+}
+
+/** Names the campaigns of another ad account in a Meta read. Done here because the handlers are shared with Emma. */
+export async function noteCampaignsNotInAccount(
+  toolName: string, result: any, args: any, loadAccount: () => Promise<ConnectedAccount | undefined>, accountId: string,
+  deps: ZomaAdsReportDeps = defaultDeps(),
+): Promise<any> {
+  const ids = unprovenCampaigns(toolName, args, result);
+  if (ids.length === 0) return result;
+  // Like a failed Meta call, a failed account read never costs the caller the numbers.
+  const token = ((await loadAccount().catch(() => undefined))?.config as any)?.access_token;
+  return withMissingCampaigns(result, typeof token === 'string' && token
+    ? await campaignsMissingFromAccount(ids, accountId, token, deps)
+    : { campaign_ids_not_checked: ids });
 }
 
 export async function runZomaAdsReport(

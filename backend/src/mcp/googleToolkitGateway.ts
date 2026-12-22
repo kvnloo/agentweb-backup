@@ -21,6 +21,8 @@ import {
 import { executeGoogleToolkitWrite } from './googleToolkitWrites';
 import { assertGoogleLoginAlive } from './googleAdsLogin';
 import { GOOGLE_ADS_PROVIDER, resolveProviderAccount } from './zomaProviders';
+import { withMissingCampaigns } from './zomaAdsReport';
+import { normalizeMetaCampaignIds } from '../utils/metaCampaignIds';
 import { zomaWriteKindFor } from '../services/zomaWriteKind';
 
 export { isGoogleToolkitTool, isGoogleGuardedWrite, isGoogleToolkitWrite };
@@ -53,6 +55,23 @@ export function googleWriteKind(args: Record<string, unknown>) {
   return kind === 'approve' && !GO_LIVE_ENTITIES.has(String(args.entity_type)) ? 'edit' : kind;
 }
 
+/**
+ * ENG-3535: the dashboard shows an empty table and 0.00 spend for a campaign that is not in the account, exactly like one
+ * that had no delivery. Ask the account which of the campaigns without a row it has. A failed check keeps the numbers.
+ */
+async function noteCampaignsMissingFromDashboard(result: any, args: any, read: (args: any) => Promise<any>): Promise<any> {
+  if (args.mode !== 'dashboard' || result?.success !== true || !Array.isArray(result.summary?.campaigns)) return result;
+  const withRow = new Set(result.summary.campaigns.map((c: any) => String(c?.id)));
+  const ids = normalizeMetaCampaignIds(args.campaign_ids).filter((id) => /^\d+$/.test(id) && !withRow.has(id));
+  if (ids.length === 0) return result;
+  const found = await read({ customer_id: args.customer_id, mode: 'raw', query: `SELECT campaign.id FROM campaign WHERE campaign.id IN (${ids.join(',')})` })
+    .catch(() => undefined);
+  if (found?.success !== true || !Array.isArray(found.results)) return withMissingCampaigns(result, { campaign_ids_not_checked: ids });
+  const inAccount = new Set(found.results.map((r: any) => String(r?.campaign?.id)));
+  const missing = ids.filter((id) => !inAccount.has(id));
+  return missing.length ? withMissingCampaigns(result, { campaign_ids_not_in_account: missing }) : result;
+}
+
 export async function handleGoogleToolkitCall(
   caller: GoogleToolkitCaller,
   request: { toolName: string; args?: any; sessionId?: string; userAgent?: string },
@@ -72,9 +91,11 @@ export async function handleGoogleToolkitCall(
   const currency = String((resolved.account.config as any)?.currency || 'USD');
 
   const write = isGoogleToolkitWrite(request.toolName, args);
+  const read = (readArgs: any) =>
+    (deps.executeRead ?? executeGoogleToolkitRead)(request.toolName, readArgs, { userId: caller.userId, sessionId: request.sessionId });
   const result = write
     ? await (deps.executeWrite ?? executeGoogleToolkitWrite)(caller.userId, args, currency)
-    : await (deps.executeRead ?? executeGoogleToolkitRead)(request.toolName, args, { userId: caller.userId, sessionId: request.sessionId });
+    : await noteCampaignsMissingFromDashboard(await read(args), args, read);
 
   // Same rule as Meta (ENG-2303 P4): only a write with a read-back verdict reached Google.
   // A metering failure never makes an executed write look failed (that invites a retry).
