@@ -73,11 +73,11 @@ const normalizeGoogleId = (id: unknown) => String(id ?? '').trim().replace(/-/g,
  * A Google Ads connection (routes/googleAdsAuth.ts /connect) carries customer_id +
  * login_customer_id. googleAdsService refreshes an expired access token with the refresh
  * token, so expiry alone does not make it unusable; no refresh token and an expired
- * access token does.
+ * access token does. So does needs_reconnect: Google refused the refresh token (googleAdsLogin.ts).
  */
 export function googleAdsConnectionIsUsable(account: ConnectedAccount, now: number): boolean {
   const cfg: any = account.config;
-  if (!cfg?.customer_id) return false;
+  if (!cfg?.customer_id || cfg.needs_reconnect) return false;
   if (cfg.refresh_token) return true;
   if (!cfg.access_token) return false;
   return !(typeof cfg.token_expires_at === 'number' && cfg.token_expires_at < now);

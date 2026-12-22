@@ -19,6 +19,7 @@ import {
   assertGoogleToolkitCall, executeGoogleToolkitRead, isGoogleGuardedWrite, isGoogleToolkitTool, isGoogleToolkitWrite,
 } from './googleToolkitManifest';
 import { executeGoogleToolkitWrite } from './googleToolkitWrites';
+import { assertGoogleLoginAlive } from './googleAdsLogin';
 import { GOOGLE_ADS_PROVIDER, resolveProviderAccount } from './zomaProviders';
 import { zomaWriteKindFor } from '../services/zomaWriteKind';
 
@@ -67,6 +68,7 @@ export async function handleGoogleToolkitCall(
     throw deps.accessError(resolved.message, resolved.connectionRecovery);
   }
   args.customer_id = resolved.accountId;
+  await assertGoogleLoginAlive(caller.userId, resolved.account, deps);
   const currency = String((resolved.account.config as any)?.currency || 'USD');
 
   const write = isGoogleToolkitWrite(request.toolName, args);

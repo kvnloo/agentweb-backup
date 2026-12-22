@@ -17,6 +17,7 @@ import {
   assertYouTubeAdsToolkitCall, executeYouTubeAdsToolkitRead, isYouTubeAdsToolkitTool, isYouTubeAdsToolkitWrite, refuseYouTubeWriteWhenNotOffered,
 } from './youtubeAdsToolkitManifest';
 import { executeYouTubeAdsWrite, youtubeWriteKind } from './youtubeAdsToolkitWrites';
+import { assertGoogleLoginAlive } from './googleAdsLogin';
 import { GOOGLE_ADS_PROVIDER, resolveProviderAccount } from './zomaProviders';
 
 export { isYouTubeAdsToolkitTool, isYouTubeAdsToolkitWrite, refuseYouTubeWriteWhenNotOffered };
@@ -55,6 +56,7 @@ export async function handleYouTubeAdsToolkitCall(
     throw deps.accessError(resolved.message, resolved.connectionRecovery);
   }
   args.customer_id = resolved.accountId;
+  await assertGoogleLoginAlive(caller.userId, resolved.account, deps);
 
   if (isYouTubeAdsToolkitWrite(request.toolName)) {
     // The currency exactly as Zoma holds it: the per-currency limits refuse a missing or unlisted one.
