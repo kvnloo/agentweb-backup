@@ -1,3 +1,91 @@
+## ENG-3517: a revoked LinkedIn Ads login asks for a reconnect and stops showing as connected (2026-12-22)
+
+When LinkedIn refused a saved login, Zoma asked for a reconnect but recorded nothing, so `zoma_status` kept showing
+LinkedIn as connected and gave no link. Now, when LinkedIn says the login is dead, every account its owner saved from
+that login is marked `needs_reconnect` (`mcp/adsLoginMark.ts`, shared with Google). A timeout, a 5xx or a refused app
+key marks nothing. An access token refused before its stored expiry is first renewed with the refresh token, and the
+refused call is sent again. Reconnecting clears the mark.
+
+## ENG-3514: an X Ads reply that cannot be read is unconfirmed, not rejected (2026-12-22)
+
+`x_ads_write` said "X rejected the change, so nothing was changed" when X answered 200 with a body that was not
+JSON or was cut off, so a retry could create a duplicate. Only a definite 4xx (other than 408) now counts as a
+rejection. Anything else is `UNCONFIRMED`. New line item targeting with an unclear answer is settled by reading it back.
+
+## ENG-3513: every unusable ad connection tells the agent how to reconnect (2026-12-22)
+
+`resolveProviderAccount` (Zoma) returned `authorization_expired` recovery data only when a stored expiry date had
+passed. A Meta connection that lost its ads permission, or a Google connection marked `needs_reconnect`, could have a
+future expiry, so the agent got an HTTP 403 instead of a tool result with `next_tool: zoma_status`. Any connection that
+reconnecting fixes now returns the recovery data. Meta ad accounts never shared with the person keep their own message,
+and several such accounts now get it too when the call names none (before: "connect or reconnect Meta").
+
+## ENG-3512: the pre-push hook checks `git push origin HEAD` (2026-12-22)
+
+Git gives the hook the source ref as typed, so `git push origin HEAD` and pushes by commit SHA did not look
+like branch pushes. `parsePushLine` dropped them and the hook exited 0 with no output. It now decides by the
+remote ref: any push to a branch is checked, and tag pushes and deletes are still skipped.
+
+## ENG-3511: Google campaigns are created with their locations in one request (2026-12-22)
+
+`googleAdsService.createCampaign` sent the campaign first and its locations second. When Google refused a
+location, the campaign already existed but was reported as failed, and a retry made a duplicate. Both now go in
+one all-or-nothing `googleAds:mutate`, so a refused location creates nothing. Zoma and Emma share this code.
+
+## ENG-3510: MCP usage report first-use rate stays at or below 100% (2026-12-22)
+
+`buildMcpUsageReport`: `firstUseRate` now counts only users who also connected in the date range. A user who
+connected earlier could push it above 100%. The rate is therefore not always `firstUseUsers / connectedUsers`;
+the counts themselves are unchanged. The admin tab captions now say which users each number counts.
+
+## ENG-3509: merge-evidence waits 60 minutes for Opslane, not 30 (2026-12-22)
+
+`merge-evidence.sh` treated an Opslane run as hung after 30 minutes and could say PASS before Opslane posted
+its findings (#4669). Healthy runs take up to 39 minutes, so the default of
+`MERGE_EVIDENCE_OPSLANE_STALE_MINUTES` is now 60. A PR whose Opslane run really is hung waits up to 30 minutes longer.
+
+## ENG-3506: a revoked Google login asks for a reconnect (2026-12-21)
+
+A Google Ads row keeps its refresh token after the customer revokes Zoma, so `zoma_status` kept showing
+Google as connected and tool calls failed with a raw HTTP error. Before a Google Ads or YouTube Ads tool
+runs, `mcp/googleAdsLogin.ts` now lets `googleAdsService` renew the token if it is due. If Google answers
+`invalid_grant`, every Google Ads row from that login gets `config.needs_reconnect`, the call returns the
+existing "revoked or expired. Reconnect Google Ads." refusal, and `zoma_status` offers the connect link.
+Settings, the org's shared accounts, Emma's account list and Client Health treat a marked connection as
+disconnected. `utils/deadLoginStatus.ts` is the one list of platforms where the mark means that.
+Reconnecting replaces the row's config, which clears the mark. Timeouts and 5xx mark nothing.
+
+## ENG-3501: Zoma connection and launch tests now run on the live code (2026-12-21)
+
+Four modules in `backend/src/mcp/` were imported only by tests: `zomaPlatformConnectionPreflight`,
+`zomaOnboardingPrerequisites`, `zomaLaunchStatus` and `zomaFreshAccountRunHarness`. They are deleted.
+The connection check Zoma users hit is `assertZomaWriteReady` plus `getZomaReadiness` in
+`zomaOnboarding.ts`; Meta's `ads_management` check is `assertAdsManagementGranted` in
+`metaToolkitWrites.ts`.
+
+Where each case is proven now:
+
+- Meta and Google connection cases: `eng3320.zomaOnboardingPreflightContract`.
+- X connection cases, and three fresh accounts in a row: `eng3501.zomaLiveConnectionGate`.
+- Meta without `ads_management`: `eng2303.metaToolkitWrites`.
+- Google consent without the Ads permission: `googleAdsAuth` (refused before any row is saved).
+- Partial or rejected launches: `eng3304.*LaunchFailureContract` and `eng3331.zomaFirstAdLaunch`.
+
+A rejected launch step now also returns `failed_step` (for example `CREATE AD_SET`): `meta_ads_write`,
+Meta creatives, image and video uploads, a boosted Instagram post and Google writes. The message text is
+unchanged.
+
+`zomaReadinessBaseline.ts` still has no production caller. It is a report formatter, not a
+connection or launch check, so it was left alone.
+
+## ENG-3093: termination guard keeps retrying the lifecycle hook answer until the hook opens (2026-11-16)
+
+- `backend/src/services/asgLifecycleGuard.ts`: `COMPLETION_MAX_ATTEMPTS` 15 -> 49 and `COMPLETION_RETRY_DELAY_MS` 1000 -> 15000. The guard now retries the "No active Lifecycle Action found" reply every 15 s for up to 12 minutes, instead of giving up after 14 s. The hook only opens after the load balancer's 600 s connection draining.
+- Any other `CompleteLifecycleAction` error is still not retried. The answer is still sent only after the app's drain has returned.
+- The 12 minutes stay under `runDrain`'s force-exit timer (drain ceiling + 3 min) in `backend/src/server.ts`.
+- Not changed: the 600 s draining, the hook, the Auto Scaling group, the deploy script.
+- Tests: `backend/src/__tests__/asgLifecycleGuard.test.ts` (18 cases; one new, one updated).
+
 ## ENG-3507: the MCP usage report counts Zoma first use (2026-12-21)
 
 Zoma records connections (ENG-3504) but no `mcp_first_tool_used` row, so each Zoma user lowered the admin
