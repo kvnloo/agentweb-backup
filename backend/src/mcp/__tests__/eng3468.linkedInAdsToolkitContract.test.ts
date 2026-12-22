@@ -541,6 +541,7 @@ describe('ENG-3468 LinkedIn Ads gateway', () => {
         accessToken: FRESH_TOKEN,
         currency: 'EUR',
         freshToken: true,
+        renewToken: expect.any(Function),
         connectedAccountIds: ['5001'],
         scopes: ['r_ads', '7'],
         sleep,
