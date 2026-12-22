@@ -316,6 +316,19 @@ describe('ENG-3033 gateway, manifest and matrix', () => {
     expect(w.raw.recordWrite).toHaveBeenCalledWith(expect.objectContaining({ entityType: 'AD', action: 'CREATE', verification: 'CONFIRMED', objectId: '4001' }));
   });
 
+  it.each([
+    ['a confirm that matches no preview', { success: false, status: 'PREVIEW_MISMATCH' }, 0],
+    ['a preview', { success: false, status: 'PREVIEW', preview_token: 'v1.x' }, 1],
+    ['a boost that left a campaign behind', { success: false, status: 'PARTIAL', verification: 'UNCONFIRMED', id: '4001' }, 1],
+  ])('ENG-3530: %s is counted and billed only if something was previewed or created', async (_label, result, billed) => {
+    const { raw } = gateway(['tools:read', 'tools:execute'], result);
+    const deps = { ...raw, recordFailure: jest.fn().mockResolvedValue(true), reportBillableCall: jest.fn().mockResolvedValue(true) };
+    await handleMetaToolkitCall(call(), deps as unknown as MetaToolkitGatewayDeps);
+    expect(deps.recordUsage).toHaveBeenCalledTimes(billed);
+    expect(deps.reportBillableCall).toHaveBeenCalledTimes(billed);
+    expect(deps.recordFailure).toHaveBeenCalledTimes(1 - billed);
+  });
+
   it('is advertised in the manifest and AC8: the matrix row is covered', () => {
     expect(isMetaBoostTool(TOOL)).toBe(true);
     expect(getMetaToolkitManifest().map((d: any) => d.name)).toContain(TOOL);
