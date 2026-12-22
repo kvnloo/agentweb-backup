@@ -210,6 +210,29 @@ describe('runScheduledDigest', () => {
     expect(w.collectCalls[0][1]).toBe(w.now - INGEST_LAG_MS);
   });
 
+  it('reading cut short by the deadline: the period does not move on (the next digest reads it again), and the state and slot record say so', async () => {
+    const w = new World();
+    w.state.set('org:org1', { lastPeriodEnd: '2026-12-20T09:00:00.000Z' });
+    w.collected = { items: [item()], truncated: true, cutShort: true };
+    expect(await runScheduledDigest(ORG, w.deps())).toBe('sent');
+    expect(w.state.get('org:org1')).toMatchObject({ lastPeriodEnd: '2026-12-20T09:00:00.000Z', truncated: true, cutShort: true, lastStatus: 'sent' });
+    expect(w.claims.get('org:org1:2026-12-21T09:00:00.000Z')).toMatchObject({ truncated: true, cutShort: true });
+    expect(w.sent[0].text).toContain('The next digest will cover this period again');
+    w.collected = { items: [], truncated: false };
+    w.now = Date.parse('2026-12-22T09:01:00Z');
+    await runScheduledDigest(ORG, w.deps());
+    expect(w.collectCalls[1][0]).toBe(Date.parse('2026-12-20T09:00:00.000Z'));
+  });
+
+  it('incomplete for another reason (page cap, failed read): recorded, but the period moves on (reading again would hit the same wall)', async () => {
+    const w = new World();
+    w.state.set('org:org1', { lastPeriodEnd: '2026-12-20T09:00:00.000Z' });
+    w.collected = { items: [item()], truncated: true };
+    await runScheduledDigest(ORG, w.deps());
+    expect(w.state.get('org:org1')).toMatchObject({ lastPeriodEnd: new Date(w.now - INGEST_LAG_MS).toISOString(), truncated: true });
+    expect(w.state.get('org:org1')).not.toHaveProperty('cutShort');
+  });
+
   it('reading has a deadline (a scheduled digest sends what it read by then, marked incomplete)', async () => {
     const w = new World();
     await runScheduledDigest(ORG, w.deps());
@@ -268,6 +291,17 @@ describe('sendTestDigest', () => {
     expect(await sendTestDigest('u2', w.deps(), { toEmail: 'staff@agentweb.pro' })).toEqual({ sent: true, items: 1 });
     expect(w.sent.map((s) => s.to)).toEqual(['staff@agentweb.pro']);
     expect(w.textWanted[0]!('u1')).toBe(false); // still only what u2 may read
+  });
+
+  it('a staff copy carries no reply text at all (names, tags and links only), even for an owner\'s view, and reads no mailbox', async () => {
+    const w = new World();
+    w.collected = { items: [item({ snippet: 'Call me Tuesday at 555-0100.' })], truncated: false };
+    expect(await sendTestDigest('u1', w.deps(), { toEmail: 'staff@agentweb.pro' })).toEqual({ sent: true, items: 1 });
+    expect(w.textWanted[0]!('u1')).toBe(false);
+    expect(w.sent[0].text).not.toContain('555-0100');
+    expect(w.sent[0].html).not.toContain('555-0100');
+    expect(w.sent[0].text).toContain('sent to AgentWeb staff');
+    expect(w.sent[0].text).toContain('Jane');
   });
   it('refuses a caller whose address bounced', async () => {
     const w = new World();
@@ -375,6 +409,21 @@ describe('runReplyDigestTick', () => {
     w.now += RECONCILE_EVERY_MS;
     await svc.runReplyDigestTick({ ...w.deps(), reconcile }, async () => false);
     expect(reconcile).toHaveBeenCalledTimes(2);
+    jest.dontMock('../services/settingsService');
+  });
+
+  it('a re-derive that failed is tried again on the next tick, not a day later', async () => {
+    jest.resetModules();
+    jest.doMock('../services/settingsService', () => ({ settingsService: { getSetting: async () => null, getSettingConsistent: async () => null } }));
+    const svc = require('../services/replyDigestService') as typeof import('../services/replyDigestService');
+    const w = new World();
+    const reconcile = jest.fn().mockRejectedValueOnce(new Error('throttled')).mockResolvedValue(undefined);
+    await svc.runReplyDigestTick({ ...w.deps(), reconcile }, async () => false);
+    w.now += 5 * 60_000;
+    await svc.runReplyDigestTick({ ...w.deps(), reconcile }, async () => false);
+    w.now += 5 * 60_000;
+    await svc.runReplyDigestTick({ ...w.deps(), reconcile }, async () => false);
+    expect(reconcile).toHaveBeenCalledTimes(2); // failed, retried and worked, then not again the same day
     jest.dontMock('../services/settingsService');
   });
 
