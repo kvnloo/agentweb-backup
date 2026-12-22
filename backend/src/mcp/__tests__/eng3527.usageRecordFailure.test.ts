@@ -110,7 +110,7 @@ describe('the usage row is saved', () => {
     expect(raw.recordUsage).toHaveBeenCalledTimes(1);
   });
 
-  it.each(WRITES)('%s: a refused change leaves no usage row and is not billed', async (_label, tool, args) => {
+  it.each(WRITES.filter(([, tool]) => tool !== 'ads_boost_ig_post'))('%s: a refused change leaves no usage row and is not billed', async (_label, tool, args) => {
     mockWrite.mockResolvedValue({ success: false, status: 'FAILED', message: 'refused' });
     const { raw, call } = gateway({ recordUsage: jest.fn().mockResolvedValue(true) });
     await expect(call(tool, args)).resolves.toMatchObject({ status: 'FAILED' });

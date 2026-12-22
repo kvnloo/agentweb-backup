@@ -1015,7 +1015,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   if (isMetaBoostTool(request.toolName)) {
     const result: any = await (deps.runBoostTool ?? runMetaBoostTool)(request.toolName, caller.userId, accountId, args);
     await recordExecutedWrite('AD', 'CREATE', result);
-    await meter('meta', result);
+    if ((await meter('meta')) === false) markWriteNotRecorded(result);
     return stripCredentials(result);
   }
 
