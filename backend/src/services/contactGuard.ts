@@ -1,5 +1,5 @@
 import { crmDb, orgDb, userDb } from "./db";
-import { isDoNotContact } from "../utils/leadContactStatus";
+import { isBounceMark, isDoNotContact } from "../utils/leadContactStatus";
 import { emailTrustReading, addressTrust, type EmailTrust } from "./emailTrust";
 
 /**
@@ -349,8 +349,8 @@ export async function recipientTrust(userIds: Array<string | undefined>, ...reci
 
 /**
  * One address's verdict. `blocked`: a copy of ours is do-not-contact (any reason, bounces included). `optedOut`: a copy of ours is do-not-contact and is
- * not a bounce (a bounce is status `do-not-contact` with reason `bounced`; status `unsubscribed` counts as an opt-out whatever reason it still carries,
- * since the status writers keep an earlier reason); the call list export tells the two apart, since a bounced person may still be phoned. Only the
+ * not a bounce (isBounceMark: status `do-not-contact` with reason `bounced`, written by a machine; anything else, such as `unsubscribed` or a person's
+ * re-mark that kept an old `bounced` reason, is an opt-out); the call list export tells the two apart, since a bounced person may still be phoned. Only the
  * export reads `optedOut`: no send decision uses it. `unsure`: too many contacts share the address to see all of ours.
  */
 export interface LeadAddressVerdict { blocked: boolean; optedOut: boolean; unsure: boolean; trust: EmailTrust }
@@ -382,7 +382,7 @@ export async function leadAddressVerdicts(userIds: Array<string | undefined>, le
       out.set(address, {
         blocked: mine.some((l) => isDoNotContact(l)),
         // A bounce is status do-not-contact with reason bounced; status unsubscribed is an opt-out whatever reason it still carries.
-        optedOut: mine.some((l) => isDoNotContact(l) && !(l?.contactStatus === 'do-not-contact' && l?.contactStatusReason === 'bounced')),
+        optedOut: mine.some((l) => isDoNotContact(l) && !isBounceMark(l)),
         unsure,
         trust: addressTrust(strict.map(emailTrustReading)),
       });
