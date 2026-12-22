@@ -712,6 +712,8 @@ export async function buildMcpUsageReport(
 
   const connectedUsers = users.filter((u) => u.connectionAttempts > 0).length;
   const firstUseUsers = users.filter((u) => Boolean(u.firstUsedAt)).length;
+  // ENG-3510: a user who connected before the range can first use a tool inside it, so the rate counts only connected users.
+  const connectedFirstUseUsers = users.filter((u) => u.connectionAttempts > 0 && Boolean(u.firstUsedAt)).length;
   const clients = [...byClient.values()]
     .map((acc) => ({
       clientType: acc.clientType,
@@ -738,7 +740,7 @@ export async function buildMcpUsageReport(
       connectedUsers,
       toolCalls: rows.filter((row) => row.eventType === EVT_MCP_TOOL_USED).length,
       firstUseUsers,
-      firstUseRate: connectedUsers === 0 ? 0 : firstUseUsers / connectedUsers,
+      firstUseRate: connectedUsers === 0 ? 0 : connectedFirstUseUsers / connectedUsers,
     },
     clients,
     users,

@@ -368,6 +368,17 @@ describe('mcpUsageEventsService', () => {
       expect(report.users[0]).toMatchObject({ firstUsedAt: at(1).toISOString(), firstToolName: 'zoma_status' });
       expect(Object.fromEntries(report.clients.map((c) => [c.clientType, c.firstUseUsers]))).toEqual({ claude_code: 1, codex: 1 });
     });
+
+    it('ENG-3510: a first use by someone who connected before the range is not in the rate', async () => {
+      const store = fakeStore();
+      await connect(store, 'connected-the-day-before', 'emma_mcp', -24 * 60);
+      await firstUse(store, 'connected-the-day-before', 'install_skills', 1);
+      await connect(store, 'connected-and-used', 'zoma', 2);
+      await use(store, 'connected-and-used', 'zoma', 'zoma_status', 3);
+      await connect(store, 'connected-only', 'zoma', 4);
+
+      expect((await build(store)).summary).toMatchObject({ connectedUsers: 2, firstUseUsers: 2, firstUseRate: 0.5 });
+    });
   });
 
   it('returns an empty report when there are no events in the requested range', async () => {
