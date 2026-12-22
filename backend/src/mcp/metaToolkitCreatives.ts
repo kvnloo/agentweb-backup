@@ -690,7 +690,7 @@ async function createCreative(userId: string, accountId: string, input: any, dep
     };
   }
   if (!result?.success || result?.blocked || result?.throttled) {
-    return { success: false, status: 'FAILED', message: String(result?.error || result?.message || 'Meta did not create the creative.') };
+    return { success: false, status: 'FAILED', failed_step: 'CREATE AD_CREATIVE', message: String(result?.error || result?.message || 'Meta did not create the creative.') };
   }
   if (!createdId) {
     return {
