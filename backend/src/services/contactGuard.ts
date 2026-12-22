@@ -348,13 +348,20 @@ export async function recipientTrust(userIds: Array<string | undefined>, ...reci
 }
 
 /**
+ * One address's verdict. `blocked`: a copy of ours is do-not-contact (any reason, bounces included). `optedOut`: a copy of ours is do-not-contact for a
+ * reason other than a bounce (unsubscribed, complaint, asked to be removed, marked by hand ...); the call list export tells the two apart, since a
+ * bounced person may still be phoned. `unsure`: too many contacts share the address to see all of ours.
+ */
+export interface LeadAddressVerdict { blocked: boolean; optedOut: boolean; unsure: boolean; trust: EmailTrust }
+
+/**
  * The same two questions for leads' own addresses, one or many (a group email, a sequence step, the form auto-reply): is the address do-not-contact anywhere in our CRM, and what does validation
  * say about it. One lookup per address, a few at a time. `unsure`: too many contacts share the address to see all of ours, so it must not be sent to.
  * A lookup that fails throws. Addresses are taken as the plain address a lead holds, not parsed as a recipient header.
  */
-export async function leadAddressVerdicts(userIds: Array<string | undefined>, leadAddresses: string[]): Promise<Map<string, { blocked: boolean; unsure: boolean; trust: EmailTrust }>> {
+export async function leadAddressVerdicts(userIds: Array<string | undefined>, leadAddresses: string[]): Promise<Map<string, LeadAddressVerdict>> {
   const addresses = [...new Set(leadAddresses.map((a) => a.trim().toLowerCase()))];
-  const out = new Map<string, { blocked: boolean; unsure: boolean; trust: EmailTrust }>();
+  const out = new Map<string, LeadAddressVerdict>();
   if (addresses.length === 0) return out;
   const owners = await ownerSet(userIds);
   const listOwners = new ListOwners();
@@ -371,7 +378,12 @@ export async function leadAddressVerdicts(userIds: Array<string | undefined>, le
         unsure = true;
       }
       const strict = mine.filter((l) => isOurs(l, owners, listOwners));
-      out.set(address, { blocked: mine.some((l) => isDoNotContact(l)), unsure, trust: addressTrust(strict.map(emailTrustReading)) });
+      out.set(address, {
+        blocked: mine.some((l) => isDoNotContact(l)),
+        optedOut: mine.some((l) => isDoNotContact(l) && l?.contactStatusReason !== 'bounced'),
+        unsure,
+        trust: addressTrust(strict.map(emailTrustReading)),
+      });
     }));
   }
   return out;

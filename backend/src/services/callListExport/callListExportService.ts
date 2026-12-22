@@ -1,18 +1,22 @@
 /**
- * Call list export: builds one export from a sequence (all its enrollments) or from several lead lists, writes the call list and the do-not-contact file
- * to the caller's private storage, records the export in the caller's own history, and returns short-lived download links.
+ * Call list export: builds one export from one or more sequences (all their enrollments) or from several lead lists, writes the call list and the
+ * do-not-contact file to the caller's private storage, records the export in the caller's own history, and returns short-lived download links. The files
+ * are deleted EXPORT_RETENTION_DAYS after the export (callListSources.sweepExpiredCallListExports).
  *
- * Permissions are the existing CRM export's: a list must be one the caller may edit (canDestructiveCrmList); a sequence must be the caller's own (the
- * sequence routes' rule). Statuses are read in the scopes of the caller and of the owners of the lists the people are in (as group email does), and never
- * from anyone else: sent-message rows of other people in the same organisation are ignored.
+ * Who it is for: the account owner exports for their sales reps (several sequences at once: an account may run one per segment); a list editor may export
+ * lists. Permissions are the existing CRM export's: a list must be one the caller may edit (canDestructiveCrmList); a sequence must be the caller's own
+ * (the sequence routes' rule). Statuses are read in the scopes of the caller and of the owners of the lists the people are in (as group email does), and
+ * never from anyone else: sent-message rows of other people in the same organisation are ignored. Do-not-contact is checked account-wide, with the same
+ * check every send uses (contactGuard.leadAddressVerdicts), so a person who opted out in a list that was not exported is still left off the call list.
  */
 import {
-  HISTORY_LIMIT, MAX_PEOPLE, PeopleBook, buildCsvFiles, emailKey, personKey, summarizeEnrollment, type Person,
+  EXPORT_RETENTION_DAYS, HISTORY_LIMIT, MAX_PEOPLE, PeopleBook, buildCsvFiles, emailKey, knownTimeZone, personKey, summarizeEnrollment, type Person,
 } from './callListModel';
 import type { CallListDeps, CallListHistoryEntry } from './callListSources';
 import { CRM_EDITOR_REQUIRED_MESSAGE } from '../crmAccessControl';
 
 export const MAX_LISTS = 25;
+export const MAX_SEQUENCES = 25;
 const MAX_ENROLLMENT_PAGES = 2000;
 const MAX_LEAD_PAGES = 5000;
 const MAX_LEDGER_PAGES = 500;
@@ -22,11 +26,13 @@ export class CallListError extends Error {
   constructor(public readonly status: number, public readonly code: string, message: string) { super(message); }
 }
 
-export interface CallListExportRequest { sequenceId?: unknown; listIds?: unknown }
+export interface CallListExportRequest { sequenceId?: unknown; sequenceIds?: unknown; listIds?: unknown; timeZone?: unknown }
 
 export interface CallListExportResult {
   exportId: string;
   exportedAt: string;
+  /** When the files are deleted (EXPORT_RETENTION_DAYS after the export). */
+  expiresAt: string;
   source: CallListHistoryEntry['source'];
   callListCount: number;
   doNotContactCount: number;
@@ -44,6 +50,9 @@ const plainId = (v: unknown): string | null => {
 const tooMany = () => new CallListError(422, 'too_many_contacts',
   `This export would hold more than ${MAX_PEOPLE.toLocaleString('en-US')} people, the most one call list can hold. Export fewer lists at a time.`);
 
+const unverified = () => new CallListError(503, 'status_unverified',
+  'Nothing was exported: we could not check who replied or asked us to stop. Try again in a minute.');
+
 const incomplete = (what: string) => new CallListError(503, 'status_unverified',
   `Nothing was exported: ${what} could not be read in full, so some outreach statuses would be wrong. Try again in a minute.`);
 
@@ -60,21 +69,29 @@ async function eachPage<T>(read: (start?: unknown) => Promise<{ items: T[]; next
   } while (start);
 }
 
-export function parseCallListRequest(body: CallListExportRequest | null | undefined): { type: 'sequence'; sequenceId: string } | { type: 'lists'; listIds: string[] } {
-  const hasSequence = body?.sequenceId !== undefined && body?.sequenceId !== null && body?.sequenceId !== '';
-  const hasLists = body?.listIds !== undefined && body?.listIds !== null;
-  if (hasSequence === hasLists) throw new CallListError(400, 'invalid_request', 'Send either sequenceId or listIds (one of them, not both).');
-  if (hasSequence) {
+type ParsedRequest = { type: 'sequences'; sequenceIds: string[] } | { type: 'lists'; listIds: string[] };
+
+function idList(value: unknown, what: string, max: number): string[] {
+  if (!Array.isArray(value) || value.length === 0) throw new CallListError(400, 'invalid_request', `${what} must be a non-empty list of ids.`);
+  const ids = value.map(plainId);
+  if (ids.some((id) => !id)) throw new CallListError(400, 'invalid_request', `Every entry of ${what} must be an id.`);
+  const unique = [...new Set(ids as string[])];
+  if (unique.length > max) throw new CallListError(400, 'invalid_request', `At most ${max} ${what === 'listIds' ? 'lists' : 'sequences'} can be exported at once.`);
+  return unique;
+}
+
+/** Exactly one source: `sequenceIds` (or one `sequenceId`), or `listIds`. */
+export function parseCallListRequest(body: CallListExportRequest | null | undefined): ParsedRequest {
+  const given = (v: unknown) => v !== undefined && v !== null && v !== '';
+  const sources = [given(body?.sequenceId), given(body?.sequenceIds), given(body?.listIds)].filter(Boolean).length;
+  if (sources !== 1) throw new CallListError(400, 'invalid_request', 'Send one of sequenceIds or listIds (not both).');
+  if (given(body!.sequenceId)) {
     const id = plainId(body!.sequenceId);
     if (!id) throw new CallListError(400, 'invalid_request', 'sequenceId must be a sequence id.');
-    return { type: 'sequence', sequenceId: id };
+    return { type: 'sequences', sequenceIds: [id] };
   }
-  if (!Array.isArray(body!.listIds) || body!.listIds.length === 0) throw new CallListError(400, 'invalid_request', 'listIds must be a non-empty list of lead list ids.');
-  const ids = body!.listIds.map(plainId);
-  if (ids.some((id) => !id)) throw new CallListError(400, 'invalid_request', 'Every entry of listIds must be a lead list id.');
-  const unique = [...new Set(ids as string[])];
-  if (unique.length > MAX_LISTS) throw new CallListError(400, 'invalid_request', `At most ${MAX_LISTS} lists can be exported at once.`);
-  return { type: 'lists', listIds: unique };
+  if (given(body!.sequenceIds)) return { type: 'sequences', sequenceIds: idList(body!.sequenceIds, 'sequenceIds', MAX_SEQUENCES) };
+  return { type: 'lists', listIds: idList(body!.listIds, 'listIds', MAX_LISTS) };
 }
 
 const safeBase = (name: string) => (name || 'contacts').replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 50) || 'contacts';
@@ -95,25 +112,35 @@ export async function runCallListExport(callerId: string, body: CallListExportRe
     byRef.set(`${lead?.listId}|${lead?.leadId}`, p);
   };
 
-  if (request.type === 'sequence') {
-    const sequence = await deps.getSequence(request.sequenceId);
-    if (!sequence) throw new CallListError(404, 'not_found', 'Sequence not found');
-    if (sequence.userId !== callerId) throw new CallListError(403, 'forbidden', 'Forbidden');
-    source = { type: 'sequence', sequenceId: request.sequenceId, name: String(sequence.name ?? '') };
-    baseName = String(sequence.name ?? 'sequence');
+  const timeZone = knownTimeZone(body?.timeZone) ?? 'UTC';
+
+  if (request.type === 'sequences') {
+    // Every sequence is checked before anything is read: one that is missing or not the caller's refuses the whole export.
+    const chosen: any[] = [];
+    for (const id of request.sequenceIds) {
+      const sequence = await deps.getSequence(id);
+      if (!sequence) throw new CallListError(404, 'not_found', 'Sequence not found');
+      if (sequence.userId !== callerId) throw new CallListError(403, 'forbidden', 'Forbidden');
+      chosen.push(sequence);
+    }
+    const names = chosen.map((q) => String(q.name ?? ''));
+    source = { type: 'sequences', sequenceIds: request.sequenceIds, names };
+    baseName = chosen.length === 1 ? names[0] || 'sequence' : `${chosen.length}_sequences`;
 
     // Only the ids are kept of each enrollment here; the full rows are read again with the owner's enrollments below.
     const byList = new Map<string, Array<{ leadId: string; leadEmail: string }>>();
     let count = 0;
-    await eachPage((start) => deps.pageSequenceEnrollments(request.sequenceId, start), MAX_ENROLLMENT_PAGES, (items) => {
-      for (const e of items) {
-        const listId = String(e?.listId ?? '');
-        const refs = byList.get(listId) ?? [];
-        refs.push({ leadId: String(e?.leadId ?? ''), leadEmail: String(e?.leadEmail ?? '') });
-        byList.set(listId, refs);
-        if (++count > MAX_PEOPLE * 4) throw tooMany(); // re-enrolments make rows exceed people; this bounds memory before merging
-      }
-    }, 'the sequence enrollments');
+    for (const sequenceId of request.sequenceIds) {
+      await eachPage((start) => deps.pageSequenceEnrollments(sequenceId, start), MAX_ENROLLMENT_PAGES, (items) => {
+        for (const e of items) {
+          const listId = String(e?.listId ?? '');
+          const refs = byList.get(listId) ?? [];
+          refs.push({ leadId: String(e?.leadId ?? ''), leadEmail: String(e?.leadEmail ?? '') });
+          byList.set(listId, refs);
+          if (++count > MAX_PEOPLE * 4) throw tooMany(); // re-enrolments make rows exceed people; this bounds memory before merging
+        }
+      }, 'the sequence enrollments');
+    }
 
     for (const [listId, refs] of byList) {
       const list = listId ? await deps.getLeadList(listId) : null;
@@ -219,7 +246,7 @@ export async function runCallListExport(callerId: string, body: CallListExportRe
     stops = await deps.activeStops(ownerIds, emails);
   } catch (err) {
     console.warn('[callListExport] reply stops unreadable:', (err as Error)?.name ?? 'error');
-    throw new CallListError(503, 'status_unverified', 'Nothing was exported: we could not check who replied or asked us to stop. Try again in a minute.');
+    throw unverified();
   }
   for (const p of book.all()) {
     const stop = stops.get(emailKey(p.email));
@@ -229,17 +256,46 @@ export async function runCallListExport(callerId: string, body: CallListExportRe
     }
   }
 
+  // Do-not-contact across the whole account (every copy of each address, also in lists not exported and in teammates' lists): the check every send uses.
+  // The caller first, so the caller's organisation is included. A failed check stops the export, like a failed stop read: an opted-out person must never
+  // reach the call list because a read failed.
+  let verdicts: Map<string, { blocked: boolean; optedOut: boolean; unsure: boolean }>;
+  try {
+    verdicts = await deps.addressVerdicts([callerId, ...ownerIds.filter((o) => o !== callerId)], emails);
+  } catch (err) {
+    console.warn('[callListExport] do-not-contact check failed:', (err as Error)?.name ?? 'error');
+    throw new CallListError(503, 'status_unverified', 'Nothing was exported: we could not check who must not be contacted. Try again in a minute.');
+  }
+  for (const p of book.all()) {
+    const e = emailKey(p.email);
+    if (!e) continue;
+    const v = verdicts.get(e);
+    // An address the check did not answer for is not assumed safe.
+    if (!v) { p.verdict = { optedOut: false, bounced: false, unsure: true }; continue; }
+    p.verdict = { optedOut: v.optedOut, bounced: v.blocked && !v.optedOut, unsure: v.unsure };
+  }
+
   if (skipped.noAccess > 0) {
     notes.push(`${skipped.noAccess} enrolled contact${skipped.noAccess === 1 ? ' is' : 's are'} in lists you can no longer edit, so ${skipped.noAccess === 1 ? 'it was' : 'they were'} left out.`);
   }
 
-  const files = buildCsvFiles(book.all());
+  notes.push(`Dates are in the ${timeZone} time zone.`);
+  const files = buildCsvFiles(book.all(), { timeZone });
   const now = deps.now();
   const exportedAt = new Date(now).toISOString();
   const exportId = `${now}-${deps.randomId()}`;
   const stamp = exportedAt.replace(/[:.]/g, '-');
   const folder = `users/${callerId}/exports/call-lists/${exportId}`;
   const base = safeBase(baseName);
+  const expiresAt = new Date(now + EXPORT_RETENTION_DAYS * 86_400_000).toISOString();
+
+  // The deletion is booked before any file is written, so no file can outlive its retention because a later write failed.
+  try {
+    await deps.scheduleExpiry({ userId: callerId, exportId, exportedAt, folder, expiresAt });
+  } catch (err) {
+    console.warn('[callListExport] expiry not booked:', (err as Error)?.name ?? 'error');
+    throw new CallListError(503, 'storage_failed', 'Nothing was exported: the files could not be set up. Try again in a minute.');
+  }
 
   const written: CallListHistoryEntry['files'] = [];
   const callName = `${base}_call_list_${stamp}.csv`;
@@ -254,7 +310,7 @@ export async function runCallListExport(callerId: string, body: CallListExportRe
   }
 
   const entry: CallListHistoryEntry = {
-    exportId, exportedAt, exportedBy: callerId, source: source!, callListCount: files.callListRows, doNotContactCount: files.doNotContactRows, files: written,
+    exportId, exportedAt, exportedBy: callerId, expiresAt, source: source!, callListCount: files.callListRows, doNotContactCount: files.doNotContactRows, files: written,
   };
   try {
     await deps.saveHistory(entry);
@@ -264,7 +320,7 @@ export async function runCallListExport(callerId: string, body: CallListExportRe
   }
 
   return {
-    exportId, exportedAt, source: source!, callListCount: files.callListRows, doNotContactCount: files.doNotContactRows,
+    exportId, exportedAt, expiresAt, source: source!, callListCount: files.callListRows, doNotContactCount: files.doNotContactRows,
     byStatus: files.byCategory, skipped, notes,
     files: await Promise.all(written.map(async (f) => ({ kind: f.kind, filename: f.filename, rows: f.rows, downloadUrl: await deps.downloadLink(callerId, f.key, f.filename) }))),
   };
@@ -272,13 +328,16 @@ export async function runCallListExport(callerId: string, body: CallListExportRe
 
 /** The caller's own recent exports, newest first, optionally only those of one sequence or one list, with fresh download links. */
 export async function listCallListExports(callerId: string, filter: { sequenceId?: string; listId?: string }, deps: CallListDeps) {
+  const now = deps.now();
   const entries = (await deps.listHistory(callerId)).filter((e) => e.exportedBy === callerId).filter((e) => {
-    if (filter.sequenceId) return e.source?.type === 'sequence' && e.source.sequenceId === filter.sequenceId;
+    // Past its retention the files are deleted (or about to be): the export is no longer offered.
+    if (typeof e.expiresAt === 'string' && Date.parse(e.expiresAt) <= now) return false;
+    if (filter.sequenceId) return e.source?.type === 'sequences' && Array.isArray(e.source.sequenceIds) && e.source.sequenceIds.includes(filter.sequenceId);
     if (filter.listId) return e.source?.type === 'lists' && Array.isArray(e.source.listIds) && e.source.listIds.includes(filter.listId);
     return true;
   }).slice(0, HISTORY_LIMIT);
   return Promise.all(entries.map(async (e) => ({
-    exportId: e.exportId, exportedAt: e.exportedAt, source: e.source, callListCount: e.callListCount, doNotContactCount: e.doNotContactCount,
+    exportId: e.exportId, exportedAt: e.exportedAt, expiresAt: e.expiresAt, source: e.source, callListCount: e.callListCount, doNotContactCount: e.doNotContactCount,
     files: await Promise.all((e.files ?? []).map(async (f) => ({
       kind: f.kind, filename: f.filename, rows: f.rows,
       // The key was written by this server under the caller's own folder; the storage policy is asked again anyway.
