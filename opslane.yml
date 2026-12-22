@@ -32,7 +32,13 @@ verify_setup:
     A customer account exists (verify@agentweb.local / OpslaneVerify123!). Signed-in calls: use http with
     sign_in: true, which sends its JWT as `Authorization: Bearer <token>`; don't sign in yourself.
     Other outside services (Bedrock, Stripe, Slack, Meta, AWS Secrets Manager) are NOT reachable: their
-    keys are placeholders, so features that call them fail. Model calls are the exception (below).
+    keys are placeholders, so features that call them fail. Model calls are the exception (below), and
+    so is Meta when the run has a Meta twin.
+    Counting Meta requests: don't use GET /__twin/requests?contains=... on the Meta twin. In runs 2207,
+    3204 and 3402 it returned count 0 for Graph reads the app had made. Fetch GET /__twin/requests with
+    no filter and match the method and path yourself (paths look like /v25.0/act_<id>/campaigns). If
+    that list is empty too, but the app's answer needs Meta's reply, report the count as something you
+    couldn't test, not as a problem in the app.
     There is no Postgres: check state through the API (and the logs), not SQL.
     Email addresses: the app treats test domains as unreachable (example.com/.net/.org/.edu and any
     .test, .example, .invalid or .localhost domain): such leads are skipped as "no email". Seed and
