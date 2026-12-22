@@ -1799,7 +1799,7 @@ export async function setLeadContactStatus(
   ): Promise<any> {
     try {
       const { crmDb } = await import('../../services/db');
-      const { isDoNotContact } = await import('../../utils/leadContactStatus');
+      const { isDoNotContact, staleBounceReasonUpdate } = await import('../../utils/leadContactStatus');
 
       const validStatuses = ['active', 'do-not-contact', 'unsubscribed'];
       if (!validStatuses.includes(contactStatus)) {
@@ -1854,6 +1854,8 @@ export async function setLeadContactStatus(
           if (contactStatusNote) {
             updates.contactStatusNote = contactStatusNote;
           }
+          // A person marking do not contact / unsubscribed with no reason: an earlier "bounced" reason must not survive (it would read as a bounce).
+          Object.assign(updates, staleBounceReasonUpdate(existing, contactStatus, contactStatusReason, contactStatusNote));
           if (contactStatus === 'active') {
             updates.unsubscribedFromGroupEmail = false;
             updates.contactStatusReason = null;

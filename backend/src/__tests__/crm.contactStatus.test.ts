@@ -310,6 +310,35 @@ describe('PUT /lists/:listId/leads/bulk-contact-status', () => {
     await handler()!(mockReq, mockRes);
     expect(mockRes.json).toHaveBeenCalledWith({ updated: 1, failed: 1, total: 2 });
   });
+
+  it('a person marking do not contact or unsubscribed with no reason replaces a stale "bounced" reason and its note', async () => {
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'test-user-id' });
+    (crmDb.updateLead as jest.Mock).mockResolvedValue({});
+    (crmDb.getLeadById as jest.Mock).mockImplementation(async (_l: string, leadId: string) => (
+      leadId === 'bounced' ? { leadId, contactStatus: 'do-not-contact', contactStatusReason: 'bounced', contactStatusNote: 'Hard bounce' } : { leadId, contactStatusReason: 'opted-out' }
+    ));
+    for (const contactStatus of ['do-not-contact', 'unsubscribed']) {
+      (crmDb.updateLead as jest.Mock).mockClear();
+      mockReq.body = { leadIds: ['bounced', 'other'], contactStatus };
+      await handler()!(mockReq, mockRes);
+      const [first, second] = (crmDb.updateLead as jest.Mock).mock.calls;
+      expect(first[2]).toMatchObject({ contactStatus, contactStatusReason: 'admin-flagged', contactStatusNote: null, contactStatusUpdatedBy: 'test-user-id' });
+      expect(second[2]).not.toHaveProperty('contactStatusReason'); // nothing stale: the stored reason stays, as before
+    }
+  });
+
+  it('a reason or note given by the person is kept; marking "bounced" on purpose stays a bounce', async () => {
+    (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'test-user-id' });
+    (crmDb.updateLead as jest.Mock).mockResolvedValue({});
+    (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'x', contactStatus: 'do-not-contact', contactStatusReason: 'bounced' });
+    mockReq.body = { leadIds: ['x'], contactStatus: 'do-not-contact', contactStatusReason: 'bounced' };
+    await handler()!(mockReq, mockRes);
+    expect((crmDb.updateLead as jest.Mock).mock.calls[0][2]).toMatchObject({ contactStatusReason: 'bounced' });
+    (crmDb.updateLead as jest.Mock).mockClear();
+    mockReq.body = { leadIds: ['x'], contactStatus: 'do-not-contact', contactStatusNote: 'Called us' };
+    await handler()!(mockReq, mockRes);
+    expect((crmDb.updateLead as jest.Mock).mock.calls[0][2]).toMatchObject({ contactStatusReason: 'admin-flagged', contactStatusNote: 'Called us' });
+  });
 });
 
 // ─── Group email preview with DNC leads ──────────────────────────────────────
