@@ -224,6 +224,32 @@ describe('runScheduledDigest', () => {
     expect(w.collectCalls[1][0]).toBe(Date.parse('2026-12-20T09:00:00.000Z'));
   });
 
+  it('a FIRST digest cut short: the next run reads again from this slot\'s start (nothing before the slot is lost)', async () => {
+    const w = new World();
+    w.collected = { items: [item()], truncated: true, cutShort: true };
+    expect(await runScheduledDigest(ORG, w.deps())).toBe('sent');
+    const firstStart = w.collectCalls[0][0];
+    expect(w.state.get('org:org1')?.lastPeriodEnd).toBe(new Date(firstStart).toISOString());
+    w.collected = { items: [], truncated: false };
+    w.now = Date.parse('2026-12-22T09:01:00Z');
+    await runScheduledDigest(ORG, w.deps());
+    expect(w.collectCalls[1][0]).toBe(firstStart);
+  });
+
+  it('cut short with the last end beyond the 8-day cap: the next run reads again from this run\'s (fallback) start, not a stale end', async () => {
+    const w = new World();
+    w.state.set('org:org1', { lastPeriodEnd: '2026-12-10T09:00:00.000Z' }); // 11 days back: outside MAX_PERIOD_MS
+    w.collected = { items: [item()], truncated: true, cutShort: true };
+    await runScheduledDigest(ORG, w.deps());
+    const start = w.collectCalls[0][0];
+    expect(start).toBe(Date.parse('2026-12-20T09:00:00.000Z')); // the fallback: one slot back
+    expect(w.state.get('org:org1')?.lastPeriodEnd).toBe(new Date(start).toISOString());
+    w.collected = { items: [], truncated: false };
+    w.now = Date.parse('2026-12-22T09:01:00Z');
+    await runScheduledDigest(ORG, w.deps());
+    expect(w.collectCalls[1][0]).toBe(start);
+  });
+
   it('incomplete for another reason (page cap, failed read): recorded, but the period moves on (reading again would hit the same wall)', async () => {
     const w = new World();
     w.state.set('org:org1', { lastPeriodEnd: '2026-12-20T09:00:00.000Z' });
