@@ -1316,14 +1316,16 @@ export class GoogleAdsService {
     };
 
     let campaignResourceName: string;
+    const hasPmaxBrand = params.type === 'PERFORMANCE_MAX' && Boolean(params.brandBusinessName || params.brandLogoAssetResourceName);
 
-    if (params.type === 'PERFORMANCE_MAX' && (params.brandBusinessName || params.brandLogoAssetResourceName)) {
+    // ENG-3511: locations go in the same all-or-nothing request as the campaign. They used to follow in a
+    // second one, so a refused location left behind a campaign that was reported as failed, and a retry
+    // created a duplicate.
+    if (hasPmaxBrand || params.locationTargetIds.length > 0) {
       const tempCampaignName = `customers/${customerId}/campaigns/-1`;
       const mutateOps: any[] = [];
-      let textAssetIndex = -1;
 
-      if (params.brandBusinessName) {
-        textAssetIndex = mutateOps.length;
+      if (hasPmaxBrand && params.brandBusinessName) {
         mutateOps.push({
           assetOperation: {
             create: {
@@ -1336,16 +1338,17 @@ export class GoogleAdsService {
         });
       }
 
+      const campaignOpIndex = mutateOps.length;
       mutateOps.push({ campaignOperation: { create: { resourceName: tempCampaignName, ...campaignCreate } } });
 
-      if (params.brandBusinessName) {
+      if (hasPmaxBrand && params.brandBusinessName) {
         mutateOps.push({
           campaignAssetOperation: {
             create: { campaign: tempCampaignName, asset: `customers/${customerId}/assets/-2`, fieldType: 'BUSINESS_NAME' },
           },
         });
       }
-      if (params.brandLogoAssetResourceName) {
+      if (hasPmaxBrand && params.brandLogoAssetResourceName) {
         mutateOps.push({
           campaignAssetOperation: {
             create: { campaign: tempCampaignName, asset: params.brandLogoAssetResourceName, fieldType: 'LOGO' },
@@ -1353,21 +1356,19 @@ export class GoogleAdsService {
         });
       }
 
+      for (const id of params.locationTargetIds) {
+        mutateOps.push({
+          campaignCriterionOperation: {
+            create: { campaign: tempCampaignName, location: { geoTargetConstant: `geoTargetConstants/${id}` } },
+          },
+        });
+      }
+
       const batchResult = await this.batchMutate(customerId, accessToken, mutateOps, loginCustomerId);
-      const campaignOpIndex = params.brandBusinessName ? 1 : 0;
       campaignResourceName = batchResult.mutateOperationResponses[campaignOpIndex].campaignResult.resourceName;
     } else {
       const data = await this.mutate(customerId, accessToken, 'campaigns', [{ create: campaignCreate }], loginCustomerId);
       campaignResourceName = data.results[0].resourceName;
-    }
-
-    if (params.locationTargetIds.length > 0) {
-      await this.mutate(customerId, accessToken, 'campaignCriteria', params.locationTargetIds.map(id => ({
-        create: {
-          campaign: campaignResourceName,
-          location: { geoTargetConstant: `geoTargetConstants/${id}` },
-        },
-      })), loginCustomerId);
     }
 
     return { resourceName: campaignResourceName };
