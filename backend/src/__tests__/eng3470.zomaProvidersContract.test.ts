@@ -134,6 +134,8 @@ describe('ENG-3470 Meta asset-tier refusal', () => {
     };
     expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, revokedApp], '2', NOW)).toEqual(reconnect);
     expect(resolveProviderAccount(META_PROVIDER, [metaAd('4', { token_expires_at: NOW - 1 })], 'act_4', NOW)).toEqual(reconnect);
+    // ENG-3521: not shared and expired needs the reconnect first.
+    expect(resolveProviderAccount(META_PROVIDER, [metaAd('1', { ads_scope_revoked_at: NOW - 1, ads_scope_tier: 'asset', token_expires_at: NOW - 1 })], '1', NOW)).toEqual(reconnect);
   });
 
   it('with no account requested, the asset message is used only when every Meta ad account is asset tier', () => {

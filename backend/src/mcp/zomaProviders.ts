@@ -45,9 +45,11 @@ export function metaConnectionIsUsable(account: ConnectedAccount, now: number): 
 /**
  * ENG-3246: an asset-tier refusal (app grant present, ad account never shared
  * with this person) is not fixed by reconnecting; say who can fix it instead.
+ * ENG-3521: an expired login does need a reconnect, whatever else is wrong with it.
  */
-export function metaUnusableMessage(account: ConnectedAccount, _now: number): string | undefined {
+export function metaUnusableMessage(account: ConnectedAccount, now: number): string | undefined {
   const config: any = account.config;
+  if (typeof config?.token_expires_at === 'number' && config.token_expires_at < now) return undefined;
   if (config?.ads_scope_revoked_at && config?.ads_scope_tier === 'asset') return META_ADS_ASSET_ACCESS_MESSAGE;
   return undefined;
 }
@@ -173,6 +175,23 @@ export type AccountResolution =
   | { ok: true; accountId: string; account: ConnectedAccount }
   | { ok: false; kind: 'forbidden' | 'ambiguous'; message: string; connectionRecovery?: ConnectionRecovery };
 
+/** What a tool says when the login behind a connected account is gone; "Reconnect <platform>" follows it. */
+export const connectionGoneMessage = ({ label, accountNoun }: ZomaProvider): string =>
+  `The ${label} connection for this ${accountNoun.replace(`${label} `, '')} was revoked or expired.`;
+
+/**
+ * ENG-3519: ids of the caller's own connected accounts whose login is gone and that a reconnect fixes: the ones
+ * resolveProviderAccount answers with authorization_expired. A teammate's shared account is left out, because
+ * only its owner can reconnect it.
+ */
+export function ownAccountsToReconnect(provider: ZomaProvider, accounts: ConnectedAccount[], userId: string, now: number): string[] {
+  const gone = accounts.filter((a) => {
+    const owner = (a as { userId?: string }).userId;
+    return provider.isAdAccount(a) && !provider.isUsable(a, now) && !provider.unusableMessage?.(a, now) && (!owner || owner === userId);
+  });
+  return [...new Set(gone.map((a) => provider.accountIds(a)[0]).filter(Boolean))];
+}
+
 /**
  * Resolve the account a call runs against, from the caller's own + org-shared connections.
  * A requested account must be one the caller can see and its connection must be usable;
@@ -195,7 +214,7 @@ export function resolveProviderAccount(
     if (!provider.isUsable(match, now)) {
       const specific = provider.unusableMessage?.(match, now);
       if (specific) return { ok: false, kind: 'forbidden', message: specific };
-      return { ok: false, kind: 'forbidden', ...recovery('authorization_expired'), message: `The ${label} connection for this ${provider.accountNoun.replace(`${label} `, '')} was revoked or expired. Reconnect ${label}.` };
+      return { ok: false, kind: 'forbidden', ...recovery('authorization_expired'), message: `${connectionGoneMessage(provider)} Reconnect ${label}.` };
     }
     return { ok: true, accountId: requested, account: match };
   }
