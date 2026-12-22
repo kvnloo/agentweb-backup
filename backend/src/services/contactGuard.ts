@@ -348,9 +348,10 @@ export async function recipientTrust(userIds: Array<string | undefined>, ...reci
 }
 
 /**
- * One address's verdict. `blocked`: a copy of ours is do-not-contact (any reason, bounces included). `optedOut`: a copy of ours is do-not-contact for a
- * reason other than a bounce (unsubscribed, complaint, asked to be removed, marked by hand ...); the call list export tells the two apart, since a
- * bounced person may still be phoned. `unsure`: too many contacts share the address to see all of ours.
+ * One address's verdict. `blocked`: a copy of ours is do-not-contact (any reason, bounces included). `optedOut`: a copy of ours is do-not-contact and is
+ * not a bounce (a bounce is status `do-not-contact` with reason `bounced`; status `unsubscribed` counts as an opt-out whatever reason it still carries,
+ * since the status writers keep an earlier reason); the call list export tells the two apart, since a bounced person may still be phoned. Only the
+ * export reads `optedOut`: no send decision uses it. `unsure`: too many contacts share the address to see all of ours.
  */
 export interface LeadAddressVerdict { blocked: boolean; optedOut: boolean; unsure: boolean; trust: EmailTrust }
 
@@ -380,7 +381,8 @@ export async function leadAddressVerdicts(userIds: Array<string | undefined>, le
       const strict = mine.filter((l) => isOurs(l, owners, listOwners));
       out.set(address, {
         blocked: mine.some((l) => isDoNotContact(l)),
-        optedOut: mine.some((l) => isDoNotContact(l) && l?.contactStatusReason !== 'bounced'),
+        // A bounce is status do-not-contact with reason bounced; status unsubscribed is an opt-out whatever reason it still carries.
+        optedOut: mine.some((l) => isDoNotContact(l) && !(l?.contactStatus === 'do-not-contact' && l?.contactStatusReason === 'bounced')),
         unsure,
         trust: addressTrust(strict.map(emailTrustReading)),
       });

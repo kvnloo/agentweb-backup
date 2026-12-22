@@ -2,7 +2,7 @@
  * /api/crm/call-list: a call list of outreach contacts, for a sales rep to phone the people being emailed (from one or more sequences, or from lead lists).
  *
  *   POST /export   { sequenceIds: [...] } (or { sequenceId }) or { listIds: [...] }, plus { timeZone } (the browser's IANA zone; dates are written in it)
- *                  -> the export, with short-lived download links to the call list and the do-not-contact file
+ *                  -> the export, with signed download links (1 hour) to the call list and the do-not-contact file
  *   GET  /exports  ?sequenceId= | ?listId=  -> the caller's own recent exports, with fresh links
  *
  * Same permissions as the CRM list export (an editor of every list; the owner of every sequence). A delegated session acts as its target user; an aw_ key

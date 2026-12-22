@@ -43,10 +43,16 @@ export interface Validation { word: ValidationWord; at?: number }
  */
 export interface AddressVerdict { optedOut: boolean; bounced: boolean; unsure: boolean }
 
-/** One person (one row). Contact fields: the first non-blank value wins, in the order the copies were read. */
+/**
+ * One person (one row). Copies of a person are merged when they share an email address or a LinkedIn profile, and a copy with neither (only a phone) joins
+ * the person with the same phone number; so an opt-out on any copy read here reaches the row. Contact fields: the first non-blank value wins, in the order
+ * the copies were read.
+ */
 export interface Person {
   key: string;
   email: string;             // as written on the first copy that had one
+  /** Every address of the person (matched form), in the order seen: the account-wide check, stops, sequences and sent emails are matched on all of them. */
+  emails: string[];
   firstName: string; lastName: string; title: string; company: string; phone: string; linkedin: string; location: string;
   linkedToHubSpot: boolean;
   lists: string[];
@@ -56,10 +62,15 @@ export interface Person {
   signals: LeadSignals[];
   validations: Validation[];
   enrollments: EnrollmentSummary[];
-  ledger: Array<{ at: number; id?: string }>;
+  /** Sent-email records. `own`: sent by the caller (counted); a teammate's send only dates the last email. */
+  ledger: Array<{ at: number; id?: string; own: boolean }>;
   stop?: { at?: number; kind: string };
   verdict?: AddressVerdict;
   notes: string[];
+  /** Internal: every copy so far had neither an address nor a LinkedIn profile (it was matched by phone only). */
+  phoneOnly: boolean;
+  /** Internal: this record was merged into another one (follow it). */
+  mergedInto?: Person;
 }
 
 /** The parts of one enrollment the status needs. `emailSendIds`: provider ids of sends the enrollment recorded (no time is kept for them). */
@@ -72,8 +83,15 @@ export interface EnrollmentSummary {
   replyKind?: string;
   /** The sequence ends an enrollment with `engagement` only for a reply (not an open or a click), so that exit is a reply. */
   engagementIsReply: boolean;
-  /** The exit recorded its cause as a reply (`exitCause: { cause: 'reply' }`, written on exits since the reply digest work). */
-  exitCauseIsReply: boolean;
+  /** An engagement exit could be a reply: the sequence also stops on replies (or its settings are not known). */
+  engagementMayBeReply: boolean;
+  /**
+   * What the exit recorded as its cause: `reply` for `exitCause.cause` 'reply' or 'reply_rule' (label from `stopKind`), `open_or_click` for 'open' or
+   * 'click' (not a reply). Undefined for older rows with no cause.
+   */
+  exitCauseKind?: 'reply' | 'open_or_click';
+  /** The sequence is the caller's own. A teammate's sequence is not named, and its sends are not counted (only dated). */
+  own: boolean;
   linkedInReplyAt?: number;
   completedAt?: number;
   lastEmailSentAt?: number;
@@ -93,10 +111,34 @@ const ms = (v: unknown): number | undefined => {
 };
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : typeof v === 'number' && Number.isFinite(v) ? String(v) : '');
 
-/** The form an address is matched under everywhere in the export: trimmed, lower-cased in full. Empty when it is not an address. */
+/**
+ * The form an address is matched under everywhere in the export: trimmed, one pair of angle brackets removed, lower-cased in full. The same rule as the
+ * reply-stop store's stopAddress, so a lead stored as `<a@b.com>` finds its stop. Empty when it is not an address.
+ */
 export function emailKey(value: unknown): string {
-  const s = str(value).toLowerCase();
-  return s.includes('@') && !/\s/.test(s) ? s : '';
+  const raw = str(value);
+  if (!raw || raw.length > 320) return '';
+  const inner = raw.startsWith('<') && raw.endsWith('>') ? raw.slice(1, -1).trim() : raw;
+  return /^[^\s@<>",;()]+@[^\s@<>",;()]+$/.test(inner) ? inner.toLowerCase() : '';
+}
+
+/** The addresses in a stored recipient value, which may be `"Name <a@x.com>"` or `"a@x.com, b@y.com"` (sent-email records keep to/cc as given). */
+export function recipientAddresses(value: unknown): string[] {
+  const text = typeof value === 'string' ? value.slice(0, 2000) : '';
+  const found = text.match(/[^\s<>",;()]+@[^\s<>",;()]+/g) ?? [];
+  return [...new Set(found.map(emailKey).filter(Boolean))];
+}
+
+/** A LinkedIn profile URL in one form: no scheme, no www or country subdomain, no query or fragment, no trailing slash, lower case. */
+export function linkedInKey(value: unknown): string {
+  const s = str(value).toLowerCase().replace(/^https?:\/\//, '').replace(/^(www|[a-z]{2})\.(?=linkedin\.)/, '').replace(/[?#].*$/, '').replace(/\/+$/, '');
+  return s.length >= 3 ? s : '';
+}
+
+/** A phone number's last ten digits (country code and formatting ignored, an extension dropped); empty below seven digits. */
+export function phoneKey(value: unknown): string {
+  const digits = str(value).replace(/(?:x|ext\.?|extension) *[0-9]+ *$/i, '').replace(/[^0-9]/g, '');
+  return digits.length >= 7 ? digits.slice(-10) : '';
 }
 
 /**
@@ -114,12 +156,21 @@ function optOutWords(lead: any): string {
   return 'Marked do not contact';
 }
 
+/**
+ * A do-not-contact mark that is a bounce (the phone may still be called): status `do-not-contact` with reason `bounced`. Status `unsubscribed` is an opt-out
+ * whatever its reason says: the status writers keep an earlier reason when a new status comes without one, so a person who bounced and later asked to be
+ * removed can read `unsubscribed` + `bounced`.
+ */
+export function isBounceMark(lead: any): boolean {
+  return lead?.contactStatus === 'do-not-contact' && lead?.contactStatusReason === 'bounced';
+}
+
 /** What one lead item says. Reads the engagements once; keeps only the few signals the status needs. */
 export function leadSignals(lead: any): LeadSignals {
   const out: LeadSignals = { replies: [] };
   if (isDoNotContact(lead)) {
     const at = ms(lead?.contactStatusUpdatedAt);
-    if (lead?.contactStatusReason === 'bounced') {
+    if (isBounceMark(lead)) {
       // The validation auto-mark (enrichSoLeadValidation / crmEnrichSo) writes reason "bounced" with this note: the address is undeliverable, nothing bounced.
       out.bounce = { at, undeliverable: str(lead?.contactStatusNote) === 'Email undeliverable' };
     } else {
@@ -174,32 +225,61 @@ export function linkedToHubSpot(lead: any): boolean {
   return !!(str(lead?.syncMetadata?.hubspot_contact_id) || str(lead?.customFields?.hubspot_contact_id));
 }
 
-/** The person key of a lead: its address; with none, its LinkedIn profile; with neither, the lead itself (never merged with anyone). */
-export function personKey(email: unknown, linkedin: unknown, listId: string, leadId: string): string {
-  const e = emailKey(email);
-  if (e) return `e:${e}`;
-  const li = str(linkedin).toLowerCase().replace(/^https?:\/\/(www\.)?/, '').replace(/\/+$/, '');
-  if (li) return `l:${li}`;
-  return `id:${listId}:${leadId}`;
-}
-
-/** Collects people, merging copies of one person. Keeps nothing of a lead but the projected fields and signals. */
+/** Collects people, merging copies of one person (see Person). Keeps nothing of a lead but the projected fields and signals. */
 export class PeopleBook {
   private readonly people = new Map<string, Person>();
+  /** `e:<address>`, `l:<linkedin>`, `p:<phone>`, `id:<list>:<lead>` -> the person (follow mergedInto). */
+  private readonly aliases = new Map<string, Person>();
+  private seq = 0;
   get size(): number { return this.people.size; }
   all(): Person[] { return [...this.people.values()]; }
-  get(key: string): Person | undefined { return this.people.get(key); }
+  /** The person a key belongs to (an address as `e:<address>`), after any merge. */
+  get(key: string): Person | undefined { const p = this.aliases.get(key); return p ? this.resolve(p) : undefined; }
+  /** The record a person was merged into, or itself. */
+  resolve(p: Person): Person { let q = p; while (q.mergedInto) q = q.mergedInto; return q; }
 
-  /** True when adding this key would take the book past MAX_PEOPLE. */
-  wouldOverflow(key: string, max = MAX_PEOPLE): boolean { return !this.people.has(key) && this.people.size >= max; }
+  private create(): Person {
+    const key = `p${++this.seq}`;
+    const p: Person = { key, email: '', emails: [], firstName: '', lastName: '', title: '', company: '', phone: '', linkedin: '', location: '', linkedToHubSpot: false,
+      lists: [], sequences: [], refs: [], signals: [], validations: [], enrollments: [], ledger: [], notes: [], phoneOnly: true };
+    this.people.set(key, p);
+    return p;
+  }
 
-  private ensure(key: string): Person {
-    let p = this.people.get(key);
-    if (!p) {
-      p = { key, email: '', firstName: '', lastName: '', title: '', company: '', phone: '', linkedin: '', location: '', linkedToHubSpot: false,
-        lists: [], sequences: [], refs: [], signals: [], validations: [], enrollments: [], ledger: [], notes: [] };
-      this.people.set(key, p);
-    }
+  /** Folds `other` into `into` (the one read first stays). */
+  private merge(into: Person, other: Person): Person {
+    if (into === other) return into;
+    for (const f of ['email', 'firstName', 'lastName', 'title', 'company', 'phone', 'linkedin', 'location'] as const) if (!into[f]) into[f] = other[f];
+    for (const e of other.emails) if (!into.emails.includes(e)) into.emails.push(e);
+    for (const l of other.lists) if (!into.lists.includes(l)) into.lists.push(l);
+    for (const q of other.sequences) if (!into.sequences.includes(q)) into.sequences.push(q);
+    for (const n of other.notes) if (!into.notes.includes(n)) into.notes.push(n);
+    into.refs.push(...other.refs); into.signals.push(...other.signals); into.validations.push(...other.validations);
+    into.enrollments.push(...other.enrollments); into.ledger.push(...other.ledger);
+    into.linkedToHubSpot = into.linkedToHubSpot || other.linkedToHubSpot;
+    into.phoneOnly = into.phoneOnly && other.phoneOnly;
+    into.stop = into.stop ?? other.stop;
+    other.mergedInto = into;
+    this.people.delete(other.key);
+    return into;
+  }
+
+  /** The person for a copy with these identities, merging the people it joins. */
+  private place(e: string, l: string, ph: string, fallback: string): Person {
+    const hits: Person[] = [];
+    const hit = (key: string, only?: (p: Person) => boolean) => { const p = this.get(key); if (p && (!only || only(p)) && !hits.includes(p)) hits.push(p); };
+    if (e) hit(`e:${e}`);
+    if (l) hit(`l:${l}`);
+    if (!e && !l) { if (ph) hit(`p:${ph}`); else hit(fallback); }
+    else if (ph) hit(`p:${ph}`, (p) => p.phoneOnly); // a phone-only copy read earlier joins this person
+    hits.sort((a, b) => Number(a.key.slice(1)) - Number(b.key.slice(1)));
+    let p = hits[0] ?? this.create();
+    for (const other of hits.slice(1)) p = this.merge(p, other);
+    if (e || l) p.phoneOnly = false;
+    if (e) { this.aliases.set(`e:${e}`, p); if (!p.emails.includes(e)) p.emails.push(e); }
+    if (l) this.aliases.set(`l:${l}`, p);
+    if (ph && !this.get(`p:${ph}`)) this.aliases.set(`p:${ph}`, p); // first come: a shared number never merges two people with addresses
+    if (!e && !l && !ph) this.aliases.set(fallback, p);
     return p;
   }
 
@@ -207,11 +287,11 @@ export class PeopleBook {
   addLead(lead: any, listName: string): Person {
     const listId = str(lead?.listId);
     const leadId = str(lead?.leadId);
-    const p = this.ensure(personKey(lead?.email, lead?.linkedin, listId, leadId));
+    const p = this.place(emailKey(lead?.email), linkedInKey(lead?.linkedin), phoneKey(lead?.phone), `id:${listId}:${leadId}`);
     const fill = (field: 'email' | 'firstName' | 'lastName' | 'title' | 'company' | 'phone' | 'linkedin' | 'location', value: unknown) => {
       if (!p[field]) p[field] = str(value);
     };
-    fill('email', lead?.email);
+    if (emailKey(lead?.email)) fill('email', lead?.email);
     fill('firstName', lead?.firstName);
     fill('lastName', lead?.lastName);
     fill('title', lead?.title);
@@ -232,10 +312,10 @@ export class PeopleBook {
     const listId = str(enrollment.listId);
     const leadId = str(enrollment.leadId);
     const identity = str(enrollment.leadEmail);
-    const isEmail = !!emailKey(identity);
-    const p = this.ensure(personKey(isEmail ? identity : '', isEmail ? '' : identity, listId, leadId));
-    if (isEmail && !p.email) p.email = identity;
-    if (!isEmail && identity && !p.linkedin) p.linkedin = identity;
+    const e = emailKey(identity);
+    const p = this.place(e, e ? '' : linkedInKey(identity), '', `id:${listId}:${leadId}`);
+    if (e && !p.email) p.email = identity;
+    if (!e && identity && !p.linkedin) p.linkedin = identity;
     if (listName && !p.lists.includes(listName)) p.lists.push(listName);
     p.refs.push({ listId, leadId });
     if (!p.notes.includes(NOTE_NOT_IN_CRM)) p.notes.push(NOTE_NOT_IN_CRM);
@@ -245,23 +325,32 @@ export class PeopleBook {
 
 export const NOTE_NOT_IN_CRM = 'No longer in your CRM (only the address the sequence used is known)';
 export const DELETED_SEQUENCE_NAME = '(deleted sequence)';
+/** A sequence the caller cannot see (sequences are visible to their owner only): its effect on the status is kept, its name is not shown. */
+export const TEAMMATE_SEQUENCE_NAME = "A teammate's sequence";
 
-/** The parts of one enrollment the status needs, from the stored row and its sequence (absent when the sequence was deleted). */
-export function summarizeEnrollment(row: any, sequence: any | null | undefined): EnrollmentSummary {
+/**
+ * The parts of one enrollment the status needs, from the stored row and its sequence (absent when the sequence was deleted). `callerId`: the person
+ * exporting; an enrollment of anyone else's sequence is not named and its sends are not counted. Omitted: the enrollment is taken as the caller's.
+ */
+export function summarizeEnrollment(row: any, sequence: any | null | undefined, callerId?: string): EnrollmentSummary {
   const steps: any[] = Array.isArray(sequence?.steps) ? sequence.steps : [];
   const isEmailStep = (s: any) => String(s?.channel ?? 'email').trim().toLowerCase() !== 'linkedin';
   const current = typeof row?.currentStep === 'number' && row.currentStep >= 0 ? row.currentStep : 0;
   const engagement: unknown[] = Array.isArray(sequence?.exitConditions?.onEmailEngagement) ? sequence.exitConditions.onEmailEngagement : [];
   const cause = row?.exitCause && typeof row.exitCause === 'object' ? row.exitCause : {};
+  const causeName = str(cause.cause);
+  const own = callerId === undefined || str(row?.userId) === callerId;
   return {
     sequenceId: str(row?.sequenceId),
-    sequenceName: str(sequence?.name) || DELETED_SEQUENCE_NAME,
+    sequenceName: !own ? TEAMMATE_SEQUENCE_NAME : str(sequence?.name) || DELETED_SEQUENCE_NAME,
     status: str(row?.status),
     exitReason: str(row?.exitReason) || undefined,
     replyAt: ms(cause.stopAt) ?? ms(cause.at) ?? ms(row?.completedAt),
     replyKind: str(cause.stopKind) || undefined,
     engagementIsReply: engagement.length > 0 && engagement.every((e) => e === 'replied'),
-    exitCauseIsReply: str(cause.cause) === 'reply',
+    engagementMayBeReply: !sequence || engagement.length === 0 || engagement.includes('replied'),
+    exitCauseKind: causeName === 'reply' || causeName === 'reply_rule' ? 'reply' : causeName === 'open' || causeName === 'click' ? 'open_or_click' : undefined,
+    own,
     linkedInReplyAt: ms(row?.linkedInReplyAt),
     completedAt: ms(row?.completedAt),
     lastEmailSentAt: ms(row?.lastEmailSentAt),
@@ -325,13 +414,14 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 /**
  * The emails we have a record of for one person, and the last one's time. Counted: every send an enrollment recorded (`emailSends`, by message id), and every
  * sent-email record with a provider id that is not one of those (a direct, group or agent send). A record with no id cannot be told apart from a sequence send,
- * so it is not counted (its time still dates the last email). The sent-email record starts late and can miss sends, so a count is a floor, never proof that
+ * so it is not counted (its time still dates the last email). A teammate's sends (their sequences, their sent emails) date the last email but are not
+ * counted: those records are theirs. The sent-email record starts late and can miss sends, so a count is a floor, never proof that
  * nothing was sent: the status never rests on its absence.
  */
 export function countSends(p: Person): { count: number; last?: number } {
   const ids = new Set<string>();
-  for (const e of p.enrollments) for (const id of e.emailSendIds) ids.add(id);
-  for (const row of p.ledger) if (row.id) ids.add(row.id);
+  for (const e of p.enrollments) if (e.own) for (const id of e.emailSendIds) ids.add(id);
+  for (const row of p.ledger) if (row.id && row.own) ids.add(row.id);
   const times = [
     ...p.ledger.map((r) => r.at),
     ...p.enrollments.map((e) => e.lastEmailSentAt).filter((t): t is number => t !== undefined),
@@ -345,6 +435,7 @@ const REASON_UNSURE = 'Could not be checked against your do-not-contact records'
 const NOTE_EMAIL_ONLY = 'Unsubscribed from email. That is not a phone opt-out, but they are kept off the call list to be safe: check with your team before calling.';
 const NOTE_UNSURE = 'So many contacts share this address that not all of them could be checked, so this person is kept off the call list to be safe.';
 const NOTE_ENGAGED = 'The sequence stopped after a reply, an open or a click; the record does not say which.';
+const NOTE_OPENED = 'The sequence stopped after they opened or clicked an email (not a reply).';
 
 /** The person's outreach status. Strongest first: opted out, bounced, replied, emailed, waiting for the first email, not emailed. */
 export function decideStatus(p: Person, opts: DateOptions = {}): PersonStatus {
@@ -358,9 +449,11 @@ export function decideStatus(p: Person, opts: DateOptions = {}): PersonStatus {
   for (const s of p.signals) if (s.optOut) optOuts.push(s.optOut);
   for (const s of p.signals) if (s.stopCopy?.kind === 'asked_to_stop') optOuts.push({ at: s.stopCopy.at, reason: 'Asked us to stop' });
   if (p.stop?.kind === 'asked_to_stop') optOuts.push({ at: p.stop.at, reason: 'Asked us to stop' });
+  // An exit known to be a reply: a reply to another outreach email (`replied`), or a mailbox reply the exit recorded (`engagement` with a reply cause).
+  const knownReply = (e: EnrollmentSummary) => e.exitReason === 'replied' || (e.exitReason === 'engagement' && e.exitCauseKind === 'reply');
   for (const e of p.enrollments) {
     if (e.status === 'unsubscribed') optOuts.push({ at: e.completedAt, reason: REASON_UNSUBSCRIBED });
-    if (e.exitReason === 'replied' && e.replyKind === 'asked_to_stop') optOuts.push({ at: e.replyAt, reason: 'Asked us to stop' });
+    if (knownReply(e) && e.replyKind === 'asked_to_stop') optOuts.push({ at: e.replyAt, reason: 'Asked us to stop' });
   }
   // The account-wide check (every copy of the address, also in lists not exported, also teammates' lists). Undated, so a dated reason of a copy read here wins.
   if (p.verdict?.optedOut && optOuts.length === 0) optOuts.push({ reason: REASON_OTHER_COPY });
@@ -377,15 +470,18 @@ export function decideStatus(p: Person, opts: DateOptions = {}): PersonStatus {
     if (s.stopCopy && s.stopCopy.kind !== 'asked_to_stop') replies.push({ at: s.stopCopy.at ?? 0, label: s.stopCopy.kind === 'not_interested' ? 'Not interested' : 'Replied' });
   }
   if (p.stop && p.stop.kind !== 'asked_to_stop') replies.push({ at: p.stop.at ?? 0, label: p.stop.kind === 'not_interested' ? 'Not interested' : 'Replied' });
+  let openedOrClicked = false;
   for (const e of p.enrollments) {
-    if (e.exitReason === 'replied' && e.replyKind !== 'asked_to_stop') replies.push({ at: e.replyAt ?? 0, label: e.replyKind === 'not_interested' ? 'Not interested' : 'Replied' });
-    // An engagement exit: a reply when the exit says so, or (older rows, no cause) when the sequence stops on replies alone. Otherwise it may have been an
-    // open or a click: shown as such, never hidden and never called a reply.
-    if (e.exitReason === 'engagement') {
-      replies.push({ at: e.replyAt ?? e.completedAt ?? 0, label: e.exitCauseIsReply || e.engagementIsReply ? 'Replied' : 'Replied or engaged' });
+    if (knownReply(e) && e.replyKind !== 'asked_to_stop') replies.push({ at: e.replyAt ?? 0, label: e.replyKind === 'not_interested' ? 'Not interested' : 'Replied' });
+    // An engagement exit with no recorded cause (older rows): a reply when the sequence stops on replies alone; "Replied or engaged" when it stops on
+    // replies and on opens or clicks; an open or a click when it does not stop on replies at all. A recorded open or click is never a reply.
+    if (e.exitReason === 'engagement' && e.exitCauseKind !== 'reply') {
+      if (e.exitCauseKind === 'open_or_click' || !e.engagementMayBeReply) openedOrClicked = true;
+      else replies.push({ at: e.replyAt ?? e.completedAt ?? 0, label: e.engagementIsReply ? 'Replied' : 'Replied or engaged' });
     }
     if (e.linkedInReplyAt !== undefined) replies.push({ at: e.linkedInReplyAt, label: 'Replied on LinkedIn' });
   }
+  if (openedOrClicked) notes.push(NOTE_OPENED);
 
   const pushed = p.signals.map((s) => s.pushedTo).find(Boolean);
   if (pushed && sends.count === 0 && sends.last === undefined) notes.push(`In a ${pushed} campaign: ${pushed} sends those emails and AgentWeb has no record of them`);
@@ -441,11 +537,19 @@ export function decideStatus(p: Person, opts: DateOptions = {}): PersonStatus {
 // ─── CSV ──────────────────────────────────────────────────────────────────────
 
 /**
- * A phone number as people write it: digits, spaces, + ( ) . - and an extension (x 12, ext. 12). Such a value cannot run anything in a spreadsheet, and a
- * dialer importing the file needs it exactly as written, so it is never prefixed. It must hold a digit and may not start with a tab or a line break.
+ * A phone number as people write it: an optional leading +, digits, spaces, ( ) . - and an extension after a digit (x 12, ext. 12), with at least five
+ * digits. Such a value is not a formula a spreadsheet would compute (no second operator, no cell reference), and a dialer importing the file needs it
+ * exactly as written, so it is never prefixed. Values like -2+3 or +1+x1 are not phone-shaped and get the guard.
  */
 const MAX_PHONE_LENGTH = 40;
-const PHONE_SHAPED = /^ *[+(]?[0-9 ().+-]*[0-9][0-9 ().+-]*(?:(?:x|ext\.?|extension) *[0-9]+)? *$/i;
+const PHONE_SHAPED = /^ *(?:\+ ?)?(?=[0-9(])[0-9 ().-]*[0-9](?: *(?:x|ext\.?|extension) *[0-9]+)? *$/i;
+const MIN_PHONE_DIGITS = 5;
+/** Phone-shaped: an optional leading +, then digits, spaces, ( ) . - only (no second + or any other operator), an extension only after a digit. */
+export function isPhoneShaped(s: string): boolean {
+  if (s.length > MAX_PHONE_LENGTH || !PHONE_SHAPED.test(s)) return false;
+  const main = s.replace(/(?:x|ext\.?|extension) *[0-9]+ *$/i, '');
+  return (main.match(/[0-9]/g) ?? []).length >= MIN_PHONE_DIGITS;
+}
 
 /**
  * One CSV cell. A value a spreadsheet would run as a formula (first character, or first after leading spaces, is = + - @; or it starts with a tab or a
@@ -455,7 +559,7 @@ const PHONE_SHAPED = /^ *[+(]?[0-9 ().+-]*[0-9][0-9 ().+-]*(?:(?:x|ext\.?|extens
 export function csvCell(value: unknown): string {
   let s = value === null || value === undefined ? '' : String(value);
   s = s.replace(/\u0000/g, '');
-  if ((/^[\t\r]/.test(s) || /^\s*[=+\-@]/.test(s)) && !(s.length <= MAX_PHONE_LENGTH && PHONE_SHAPED.test(s))) s = `'${s}`;
+  if ((/^[\t\r]/.test(s) || /^\s*[=+\-@]/.test(s)) && !isPhoneShaped(s)) s = `'${s}`;
   return `"${s.replace(/"/g, '""')}"`;
 }
 
