@@ -168,6 +168,17 @@ export class GoogleAdsReadBackError extends Error {
   }
 }
 
+/**
+ * GAQL has no literal for these two presets (ENG-3534), so they are sent as dates in the
+ * ad account's time zone. LAST_90_DAYS ends yesterday, as Google's own LAST_30_DAYS does.
+ */
+function presetWithoutGaqlLiteral(preset: 'LAST_90_DAYS' | 'THIS_YEAR', timeZone: string): string {
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  if (preset === 'THIS_YEAR') return `BETWEEN '${today.slice(0, 4)}-01-01' AND '${today}'`;
+  const daysBefore = (days: number): string => new Date(Date.parse(`${today}T00:00:00Z`) - days * 86_400_000).toISOString().slice(0, 10);
+  return `BETWEEN '${daysBefore(90)}' AND '${daysBefore(1)}'`;
+}
+
 export class GoogleAdsService {
   /** ENG-1922: Search-only readback. Configuration and account-local TODAY metrics
    * are independent evidence. Historical delivery never overrides a blocked path.
@@ -2803,7 +2814,10 @@ export class GoogleAdsService {
     datePreset?: string;
   }): Promise<{ campaigns: any[]; totals: any; currency: string }> {
     const { accessToken, currency, loginCustomerId } = await this.getAccountCredentials(userId, customerId);
-    const dateClause = options.datePreset ? `DURING ${options.datePreset}` : 'DURING LAST_30_DAYS';
+    const datePreset = options.datePreset || 'LAST_30_DAYS';
+    const dateClause = datePreset === 'LAST_90_DAYS' || datePreset === 'THIS_YEAR'
+      ? presetWithoutGaqlLiteral(datePreset, await this.getAccountTimeZone(userId, customerId))
+      : `DURING ${datePreset}`;
     const whereClause = options.campaignIds?.length
       ? `WHERE campaign.id IN (${options.campaignIds.join(',')}) AND segments.date ${dateClause}`
       : `WHERE segments.date ${dateClause}`;

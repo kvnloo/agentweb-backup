@@ -204,7 +204,11 @@ function metrics(spend: number, impressions: number, clicks: number, conversions
 
 const money = (v: number | null, currency?: string) => (v === null ? '—' : `${v.toFixed(2)}${currency ? ` ${currency}` : ''}`);
 
-const notInAccountSentence = (id: string) => `Campaign ${id} is not in the selected ad account.`;
+type MissingCampaigns = Pick<ZomaAdsReport, 'campaign_ids_not_in_account' | 'campaign_ids_not_checked'>;
+const missingCampaignSentences = (missing: MissingCampaigns): string[] => [
+  ...(missing.campaign_ids_not_in_account ?? []).map((id) => `Campaign ${id} is not in the selected ad account.`),
+  ...(missing.campaign_ids_not_checked ?? []).map((id) => `Could not check whether campaign ${id} is in the selected ad account.`),
+];
 
 function summarize(r: Omit<ZomaAdsReport, 'summary'>, noneInAccount: boolean): string {
   const range = 'preset' in r.date_range ? r.date_range.preset : `${r.date_range.since} to ${r.date_range.until}`;
@@ -213,13 +217,13 @@ function summarize(r: Omit<ZomaAdsReport, 'summary'>, noneInAccount: boolean): s
     `${label}: spend ${money(m.spend, r.currency)}, ${m.impressions} impressions, ${m.clicks} clicks, CTR ${m.ctr === null ? '—' : `${m.ctr}%`}, ` +
     `CPC ${money(m.cpc, r.currency)}, ${m.conversions} conversions, ROAS ${m.roas === null ? '—' : m.roas}`;
   const head = `Meta ads report for act_${r.account_id}, ${range}${r.conversion_event ? ` (conversions = ${r.conversion_event})` : ' (no conversion actions recorded)'}:`;
-  const notInAccount = (r.campaign_ids_not_in_account ?? []).map(notInAccountSentence);
+  const missing = missingCampaignSentences(r);
   if (r.rows.length === 0) {
-    return [head, ...(noneInAccount ? [] : ['No delivery in this range (no spend or impressions).']), ...notInAccount].join('\n');
+    return [head, ...(noneInAccount ? [] : ['No delivery in this range (no spend or impressions).']), ...missing].join('\n');
   }
   return [
     head,
-    ...notInAccount,
+    ...missing,
     line('Total', t),
     ...(r.level === 'campaign' ? r.rows.map((row) => `• ${line(row.campaign_name || row.campaign_id || 'campaign', row)}`) : []),
   ].join('\n');
@@ -265,11 +269,9 @@ async function campaignsMissingFromAccount(
   }
 }
 
-type MissingCampaigns = Pick<ZomaAdsReport, 'campaign_ids_not_in_account' | 'campaign_ids_not_checked'>;
-
 /** Adds what the check found to a finished answer; the numbers in it stay as they were. */
 export function withMissingCampaigns(result: any, missing: MissingCampaigns): any {
-  const sentences = (missing.campaign_ids_not_in_account ?? []).map(notInAccountSentence);
+  const sentences = missingCampaignSentences(missing);
   return { ...result, ...missing, ...(sentences.length ? { message: [result.message, ...sentences].filter(Boolean).join(' ') } : {}) };
 }
 

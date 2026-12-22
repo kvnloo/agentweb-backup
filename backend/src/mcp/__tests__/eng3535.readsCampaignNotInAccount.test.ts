@@ -14,6 +14,8 @@ import { handleGoogleToolkitCall } from '../googleToolkitGateway';
 const NOW = Date.parse('2026-12-22T00:00:00Z');
 const MISSING = 'Campaign 9 is not in the selected ad account.';
 
+const notChecked = (r: any) => [r.message, 'Could not check whether campaign 9 is in the selected ad account.'].filter(Boolean).join(' ');
+
 describe('Meta reads', () => {
   const ACCOUNT = {
     platform: 'meta', account_id: '111', account_name: 'AgentWeb', created_at: '', updated_at: '',
@@ -59,7 +61,7 @@ describe('Meta reads', () => {
     await expect(call(tool, args, result)).resolves.toEqual(result);
 
     fetchMock.mockRejectedValue(new Error('timeout'));
-    await expect(call(tool, args, result)).resolves.toEqual({ ...result, campaign_ids_not_checked: ['9'] });
+    await expect(call(tool, args, result)).resolves.toEqual({ ...result, campaign_ids_not_checked: ['9'], message: notChecked(result) });
   });
 
   it('asks only about filtered campaigns without a row of their own', async () => {
@@ -114,7 +116,7 @@ describe('Google Ads dashboard', () => {
     ['fails', async () => ({ success: false, error: 'quota' })],
     ['throws', async () => { throw new Error('timeout'); }],
   ])('keeps the numbers and says the campaign was not checked when the check %s', async (_label, check) => {
-    await expect(run(['9'], dashboard(), check).answer).resolves.toEqual({ ...dashboard(), campaign_ids_not_checked: ['9'] });
+    await expect(run(['9'], dashboard(), check).answer).resolves.toEqual({ ...dashboard(), campaign_ids_not_checked: ['9'], message: notChecked(dashboard()) });
   });
 
   it('makes no second read when no campaign was asked for or the first read failed', async () => {

@@ -1,3 +1,73 @@
+## ENG-3541: The pre-push hook no longer tests all of main when an old branch merges main in (2026-12-22)
+
+When a push takes in newer `main`, the hook now compares with `main` instead of the branch's old commit on GitHub. It tests everything the branch changes and skips the files only `main` changed. PR #4313 changes 3 files and had 1,337 suites selected.
+
+Other pushes are checked as before. The full typecheck still runs on every push that has backend changes.
+
+## ENG-3540: Opslane is told how to count Meta requests (2026-12-22)
+
+Opslane failed #4695 and #4078 because `GET /__twin/requests?contains=...` on its Meta stand-in returned 0, while the app's answer in the same recording showed the read had happened. Why the search misses them is not known; it is Opslane's code.
+
+`opslane.yml` now tells the tester to read the unfiltered list and match the path itself, and to report the count as not testable if that list is empty too. The merge gate is unchanged.
+
+## ENG-3367: Zoma catalog checks no longer call an unreadable Meta answer healthy (2026-12-22)
+
+`meta_get_catalog_diagnostics` and `meta_get_dynamic_ads_health` treated a Meta answer with no list in it as an empty list, so the agent was told the catalog had no problems. Both now give the error they already give when a read fails. A real empty list is unchanged.
+
+The other catalog list tools still return an empty list in that case; `eng3364` pins that for product feeds.
+
+## ENG-3539: the pre-push typecheck now fits in swarm memory (2026-12-22)
+
+The hook typechecked the backend with TypeScript 5.7, which needs about 6.7 GB. Swarm jobs on Atem get 4.5 GB, so every backend push from them was killed.
+
+It now runs TypeScript 7.1.2 with one checker thread (`--singleThreaded`, `GOGC=60`): 56 seconds and 3.5 GB for the same 13,515 files. With the default number of checkers it was killed at 3 GB. TypeScript 7 loads no `@types` package unless told to, so the hook passes `--types '*'`; without it there are 291,039 false errors.
+
+The build and the on-demand GitHub typecheck stay on 5.7. The two versions can disagree: 7 found two `Buffer` type errors that 5.7 accepts.
+
+## ENG-3534: the Google Ads report works for the last 90 days and for this year (2026-12-22)
+
+`call_google_ads_reporting_api` in dashboard mode offers `LAST_90_DAYS` and `THIS_YEAR`, but Google's query
+language has no such literals, so both always failed. `getQuickMetrics` in `googleAdsService.ts` now sends
+them as dates in the ad account's time zone. The last 90 days end yesterday, as Google's `LAST_30_DAYS` does.
+
+## ENG-3529: Zoma says which Meta ad account an answer is about when it chose one (2026-12-22)
+
+- With several usable Meta ad accounts and no `account_id`, Zoma runs on the biggest spender of the last 30 days (ENG-3127) but the answer never said so. The result now carries `ad_account_used`: `account_id`, `name`, `chosen_by: "highest_spend_last_30_days"` and `other_accounts` (ids and names).
+- It is added in one place, at the end of `runAuthenticatedMetaToolkitCall` (`backend/src/mcp/metaToolkitGateway.ts`), so every Meta tool that runs on an ad account has it. It is left out when the caller passed `account_id` or only one account is usable.
+- Google, YouTube, X and LinkedIn refuse when several accounts match, so they do not need it.
+
+## ENG-3527: a completed Zoma ad change is no longer reported as an error when our usage row cannot be saved (2026-12-22)
+
+Every Zoma tool call ends by saving an `mcp_tool_used` row. When that save failed, the error replaced the
+result, even though the ad platform had already applied the change, so an agent could retry and create a
+duplicate. `meter` in `metaToolkitGateway.ts` now logs the failure and returns the result. An executed write
+says `metering: failed: this write executed but was not recorded in usage`, as it already did when the
+separate write record failed. YouTube Ads already did this.
+
+## ENG-3524: Zoma ads tools stop sending people to an admin over a teammate's unshared Meta ad account (2026-12-22)
+
+- When no Meta login works and the only ad account in view is a teammate's that was never shared in Meta, a Meta ads tool called without `account_id` now says to connect Meta, as `zoma_status` already does. It used to say only that an admin must grant access.
+- `resolveProviderAccount` (`backend/src/mcp/zomaProviders.ts`) takes the caller's `userId` and leaves teammates' accounts out of the reason it gives. This holds for every ad platform. A teammate's working account is still used.
+- Also fixes the `npm run typecheck` error on main in `eng3293.agentSuiteSlackProvision.test.ts` (missing `orgId`, since #4687).
+
+## ENG-3523: AgentSuite tries the next Slack channel name when the real client throws `name_taken` (2026-12-22)
+
+`hardenSlackConnectClient` only looked for `name_taken` in a returned response. The real
+`@slack/web-api` client throws API errors, so a taken channel name failed provisioning on the first
+try. A thrown `name_taken` now moves on to `-2`, `-3` and so on, up to `maxNameAttempts`. Any other
+thrown error still stops at once.
+
+Still dark: `SLACK_START_PROVISION_ENABLED` is off.
+
+## ENG-3296: AgentSuite Slack provisioning sends its funnel events (2026-12-22)
+
+`provisionAgentSuiteSlackConnect` now writes `slack_start_channel_created`, `slack_start_invite_sent` and
+`slack_start_invite_blocked` to the loop-events table. It takes a required `submittedAt` and `orgId`, so each event
+has its org and its time since the form was submitted. The steps are read from the Slack client's answers, because the
+real client throws on an API error and the result of a thrown invite does not say that a channel exists. For the same
+reason, the ops alert now names the invite step when the invite threw. Still switched off
+(`SLACK_START_PROVISION_ENABLED`), and nothing calls it yet.
+
 ## ENG-3522: merge-evidence.sh returns FAIL when QA's newest verdict is Fail (2026-12-22)
 
 - PR #4680 was merged five minutes after QA commented `QA: Fail` on its exact head. `merge-evidence.sh` read only check runs, so it said PASS.

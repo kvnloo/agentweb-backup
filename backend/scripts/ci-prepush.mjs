@@ -6,7 +6,7 @@
 //   2. If none of the pushed commits touch backend/ (or the CI path files that count as backend
 //      per .github/workflows/tests.yml `backend` filter), exit 0 in < 1s.
 //   3. Otherwise run, sequentially (never concurrently — both are memory-heavy):
-//        a. tsc --noEmit over backend/tsconfig.json     (budget TSC_BUDGET_MS)
+//        a. TypeScript 7 --noEmit over backend/tsconfig.json (budget TSC_BUDGET_MS)
 //        b. jest on: changed/added *.test.ts files  union  findRelatedTests(changed src files),
 //           capped at RELATED_CAP suites; above the cap only the directly changed test files run
 //           plus name-matched suites (hub files such as agentModeService.ts relate roughly half
@@ -31,6 +31,7 @@ import { checkNodeVersion, parsePushLine, isBackendPath, resolveBaseSha, classif
 
 const TSC_BUDGET_MS = Number(process.env.AGENTWEB_PREPUSH_TSC_BUDGET_MS || 4 * 60 * 1000);
 const JEST_BUDGET_MS = Number(process.env.AGENTWEB_PREPUSH_JEST_BUDGET_MS || 6 * 60 * 1000);
+const TS_VERSION = '7.1.2';
 const RELATED_CAP = Number(process.env.AGENTWEB_PREPUSH_RELATED_CAP || 150);
 
 function git(args, opts = {}) {
@@ -308,10 +309,12 @@ if (!existsSync(bin('tsc')) || !existsSync(bin('jest'))) {
 }
 
 // (a) type-check — the ONLY thing that type-checks __tests__ (ts-jest here is isolatedModules)
-// The heap is a ceiling, not a reservation. A full backend type-check measured about 6.7 GB of heap (`tsc --extendedDiagnostics`,
-// 12.8k files) on 2026-11-24, which crashed at the old 6144 MB cap even on a clean origin/main (exit 134), so every push failed here.
-run('tsc --noEmit (backend)', process.execPath,
-  ['--max-old-space-size=10240', path.join(backend, 'node_modules', 'typescript', 'bin', 'tsc'), '--noEmit', '-p', path.join(backend, 'tsconfig.json')],
+// TypeScript 7 with one checker thread needs about 3.5 GB here; the installed 5.7 needs 6.7 GB, more than a swarm job on Atem may
+// use (ENG-3539). `--types '*'` restores the 5.7 default of loading every @types package. The build stays on 5.7. TypeScript 7 runs
+// through npx because it cannot be installed next to 5.7: both packages provide a `tsc` command.
+process.env.GOGC ??= '60'; // TypeScript 7 is a Go program; collecting earlier keeps the peak down
+run(`typecheck with TypeScript ${TS_VERSION} (backend)`, 'npx',
+  ['--yes', '--prefer-offline', `--package=typescript@${TS_VERSION}`, '--', 'tsc', '--noEmit', '-p', path.join(backend, 'tsconfig.json'), '--singleThreaded', '--types', '*'],
   { cwd: backend, budgetMs: TSC_BUDGET_MS });
 
 // (b) targeted jest

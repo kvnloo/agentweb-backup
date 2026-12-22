@@ -76,6 +76,12 @@ describe('ENG-3531 zoma_ads_report on campaigns that are not in the ad account',
     expect(r).not.toHaveProperty('campaign_ids_not_in_account');
   });
 
+  it.each(['error', 'throws', 'malformed'] as const)('a failed check (%s) without rows says in the summary that the campaign was not checked', async (failure) => {
+    const r = await runZomaAdsReport(account, '123', { campaign_ids: ['9'] }, metaWith([], failure).deps);
+    expect(r.summary).toContain('Could not check whether campaign 9 is in the selected ad account.');
+    expect(r.summary).not.toContain('is not in the selected ad account');
+  });
+
   it('does not call a campaign missing while Meta still has another page of campaigns', async () => {
     const r = await runZomaAdsReport(account, '123', { campaign_ids: ['1', '2'] }, metaWith([], ['1'], 'https://graph.test/next').deps);
     expect(r.campaign_ids_not_checked).toEqual(['2']);

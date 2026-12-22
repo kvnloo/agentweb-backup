@@ -73,14 +73,17 @@ describe('ENG-3532 get_meta_ads_metrics on a campaign that is not in the ad acco
     expect(JSON.parse(new URL(fetchMock.mock.calls[0][0]).searchParams.get('filtering')!)[1].value).toContain('ARCHIVED');
   });
 
+  // Without a sentence next to them, zeros after a failed check read as "no delivery" (as in ENG-3531).
+  const notChecked = (r: any) => `${r.message ? `${r.message} ` : ''}Could not check whether campaign 9 is in the selected ad account.`;
+
   it('keeps the metrics and says which ids were not checked when Meta fails', async () => {
     fetchMock.mockRejectedValue(new Error('timeout'));
-    await expect(call(metrics(0), { campaign_ids: ['9'] })).resolves.toEqual({ ...metrics(0), campaign_ids_not_checked: ['9'] });
+    await expect(call(metrics(0), { campaign_ids: ['9'] })).resolves.toEqual({ ...metrics(0), campaign_ids_not_checked: ['9'], message: notChecked(metrics(0)) });
   });
 
   it('keeps the metrics when the second account read fails', async () => {
     const listAccounts = jest.fn().mockResolvedValueOnce([ACCOUNT]).mockRejectedValue(new Error('throttled'));
-    await expect(call(metrics(0), { campaign_ids: ['9'] }, { listAccounts })).resolves.toEqual({ ...metrics(0), campaign_ids_not_checked: ['9'] });
+    await expect(call(metrics(0), { campaign_ids: ['9'] }, { listAccounts })).resolves.toEqual({ ...metrics(0), campaign_ids_not_checked: ['9'], message: notChecked(metrics(0)) });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
