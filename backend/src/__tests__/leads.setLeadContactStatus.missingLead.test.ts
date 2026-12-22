@@ -70,3 +70,22 @@ describe('setLeadContactStatus: a lead that is not in the list is reported, neve
     expect(mockDb.getLeadById).not.toHaveBeenCalled();
   });
 });
+
+describe('setLeadContactStatus: a stale "bounced" reason does not survive a person\'s do-not-contact', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockDb.getLeadListById.mockResolvedValue({ listId: 'L1', userId: 'u1' });
+    mockDb.updateLead.mockResolvedValue({});
+  });
+  it.each(['do-not-contact', 'unsubscribed'])('%s with no reason over a bounce: reason becomes admin-flagged, the bounce note is cleared', async (status) => {
+    mockDb.getLeadById.mockResolvedValue({ listId: 'L1', leadId: 'A', contactStatus: 'do-not-contact', contactStatusReason: 'bounced', contactStatusNote: 'Hard bounce', contactStatusUpdatedBy: 'system' });
+    await setLeadContactStatus('L1', ['A'], status, undefined, undefined, 'u1');
+    expect(mockDb.updateLead.mock.calls[0][2]).toMatchObject({ contactStatus: status, contactStatusReason: 'admin-flagged', contactStatusNote: null, contactStatusUpdatedBy: 'u1' });
+  });
+  it('a reason the person gives is used as given', async () => {
+    mockDb.getLeadById.mockResolvedValue({ listId: 'L1', leadId: 'A', contactStatus: 'do-not-contact', contactStatusReason: 'bounced' });
+    await setLeadContactStatus('L1', ['A'], 'do-not-contact', 'requested-removal', undefined, 'u1');
+    expect(mockDb.updateLead.mock.calls[0][2]).toMatchObject({ contactStatusReason: 'requested-removal' });
+    expect(mockDb.updateLead.mock.calls[0][2]).not.toHaveProperty('contactStatusNote');
+  });
+});

@@ -87,12 +87,25 @@ test('isBackendPath: does not match portal/landing/unrelated files', () => {
   assert.equal(isBackendPath('.github/workflows/deploy.yml'), false); // only tests.yml is named
 });
 
-test('resolveBaseSha: known remote SHA diffs from itself', () => {
-  const base = resolveBaseSha(
-    { remoteSha: 'known123', localSha: 'local456' },
-    { commitExists: (sha) => sha === 'known123', mergeBase: () => { throw new Error('should not be called'); }, parentOf: () => { throw new Error('should not be called'); } }
-  );
-  assert.equal(base, 'known123');
+// `ancestors[x]` lists x and every commit before it, newest first.
+const mergeBaseFrom = (ancestors) => (a, b) => ancestors[a].find((c) => ancestors[b].includes(c)) ?? null;
+const noParent = () => { throw new Error('should not be called'); };
+
+test('resolveBaseSha: a push that takes in nothing from main diffs from the known remote SHA', () => {
+  const ancestors = { 'origin/main': ['m2', 'm1'], m1: ['m1'], remote: ['remote', 'm1'], local: ['local', 'remote', 'm1'] };
+  const base = resolveBaseSha({ remoteSha: 'remote', localSha: 'local' }, { commitExists: () => true, mergeBase: mergeBaseFrom(ancestors), parentOf: noParent });
+  assert.equal(base, 'remote');
+});
+
+test('resolveBaseSha: a push that merges newer main in diffs from that main commit (ENG-3541)', () => {
+  const ancestors = { 'origin/main': ['m2', 'm1'], m2: ['m2', 'm1'], remote: ['remote', 'm1'], local: ['local', 'm2', 'remote', 'm1'] };
+  const base = resolveBaseSha({ remoteSha: 'remote', localSha: 'local' }, { commitExists: () => true, mergeBase: mergeBaseFrom(ancestors), parentOf: noParent });
+  assert.equal(base, 'm2');
+});
+
+test('resolveBaseSha: known remote SHA with no history shared with main diffs from itself', () => {
+  const base = resolveBaseSha({ remoteSha: 'remote', localSha: 'local' }, { commitExists: () => true, mergeBase: () => null, parentOf: noParent });
+  assert.equal(base, 'remote');
 });
 
 test('resolveBaseSha: new branch (ZERO remote) falls back to merge-base with origin/main', () => {
