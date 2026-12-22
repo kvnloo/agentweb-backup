@@ -1161,10 +1161,21 @@ d="$(new_fixture_dir)"
 pr_view "${d}" 'MERGEABLE'
 checkruns "${d}" '[
   {"name":"Detect changed projects","status":"completed","conclusion":"success"},
-  '"$(opslane_live '2026-11-06T03:12:22Z')"'
+  '"$(opslane_live '2026-11-06T02:42:22Z')"'
 ]'
 MERGE_EVIDENCE_NOW="${eng2833_now}" run_gate "${d}"
 check 'ENG-2833: Opslane in_progress past the threshold does not block' 0 'VERDICT: PASS'
+check 'ENG-3509: the dropped run is logged with the 60 minute default' 0 'ignored 1 Opslane check-run(s) still running after 60m'
+
+# ENG-3509 — healthy runs take up to 39 minutes; 45 minutes is still testing.
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" '[
+  {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+  '"$(opslane_live '2026-11-06T02:57:57Z')"'
+]'
+MERGE_EVIDENCE_NOW="${eng2833_now}" run_gate "${d}"
+check 'ENG-3509: an Opslane run 45 minutes in still holds' 2 'PENDING'
 
 d="$(new_fixture_dir)"
 pr_view "${d}" 'MERGEABLE'
