@@ -83,7 +83,7 @@ export const ZOMA_CHATGPT_CONNECTOR_REDIRECT_URIS: ReadonlySet<string> = new Set
 
 const authorizationParams = ['client_id', 'redirect_uri', 'scope', 'state', 'code_challenge', 'code_challenge_method'];
 
-/** ENG-3489: `aim_code` from an MCP URL's query string; undefined when absent, malformed or not a safe token. */
+/** ENG-3489: the sign-up tracking code from an MCP URL's query string; undefined when absent, malformed or not a safe token. */
 export function trackingCodeFromResource(resource: unknown): string | undefined {
   if (typeof resource !== 'string') return undefined;
   try {
@@ -424,7 +424,7 @@ export function setupMcpOAuth(app: express.Express) {
       // never sees the OAuth client) can exempt it from the seat cap. Only while the gate is on:
       // dark, and for every other client, the intent is exactly what it always was.
       const databricks = zomaAdmissionEnabled() && zomaDatabricksLaunchEnabled() && isDatabricksClient(client.redirectUris);
-      // ENG-3489: from the authorize query, else from the resource (an MCP URL's ?aim_code=, echoed by the metadata document).
+      // ENG-3489: from the authorize query, else from the resource (an MCP URL's tracking code, echoed by the metadata document).
       const trackingCode = safeTrackingCode(req.query[TRACKING_CODE_PARAM]) ?? trackingCodeFromResource(resource);
       if (trackingCode) consentUrl.searchParams.set(TRACKING_CODE_PARAM, trackingCode);
       consentUrl.searchParams.set('mcp_signup_intent', databricks ? mintZomaSignupIntent({ databricks }) : mintZomaSignupIntent());

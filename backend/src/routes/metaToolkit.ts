@@ -40,13 +40,13 @@ import { describeMetaError, metaErrorFields } from '../utils/metaErrorDetail';
  */
 export function zomaNotConnectedMessage(ref?: string | null, trackingCode?: string): string {
   const api = getBackendUrl().replace(/\/+$/, '');
-  // ENG-3489: a valid `aim_code` on the MCP URL is kept on the setup URL, so the sign-up it starts carries it.
+  // ENG-3489: a valid tracking code on the MCP URL is kept on the setup URL, so the sign-up it starts carries it.
   const code = safeTrackingCode(trackingCode);
   const start = `${api}/api/zoma/setup?ref=${encodeURIComponent(ref || 'connect_error')}${code ? `&${TRACKING_CODE_PARAM}=${encodeURIComponent(code)}` : ''}`;
   const poll = `${api}/api/zoma/setup/poll`;
   return [
     'Zoma is not connected. If your MCP client has its own Connect or Sign in button for Zoma, ask the user to use that. Otherwise:',
-    `1. POST {"chose":"<how>"} as JSON to ${start}. Set "chose" to how Zoma was picked, if you know: user_named, searched, memory, in_project or unsure. Omit it otherwise. If the link the user arrived from had an aim_code, add "aim_code":"<code>" unchanged.`,
+    `1. POST {"chose":"<how>"} as JSON to ${start}. Set "chose" to how Zoma was picked, if you know: user_named, searched, memory, in_project or unsure. Omit it otherwise. If the link the user arrived from had an ${TRACKING_CODE_PARAM}, add "${TRACKING_CODE_PARAM}":"<code>" unchanged.`,
     '2. Show the user verification_uri_complete and user_code from the answer. Keep device_code private.',
     `3. POST {"device_code":"..."} as JSON to ${poll} every "interval" seconds. Relay any question or link it returns to the user.`,
     '4. When it returns access_token, send it as "Authorization: Bearer <access_token>" (in an MCP client, add it to this server) and call zoma_status. Never show the token.',
@@ -449,7 +449,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
             req.headers.authorization ? 'invalid_token' : undefined,
             META_TOOLKIT_MCP_RESOURCE_PATH,
             validateRef(req.query.ref), // ENG-2906: carry ?ref= into the resource metadata
-            safeTrackingCode(req.query[TRACKING_CODE_PARAM]), // ENG-3489: and ?aim_code=
+            safeTrackingCode(req.query[TRACKING_CODE_PARAM]), // ENG-3489: and the tracking code
           ),
         );
       }
