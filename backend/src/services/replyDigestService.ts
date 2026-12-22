@@ -18,7 +18,7 @@
 import { buildDigestEmail } from './replyDigestEmail';
 import { collectDigest, visibleTo, type CollectedDigest, type DigestItem } from './replyDigestCollect';
 import {
-  accountOfScope, accountOfUser, canManage, defaultConfig, enabledScopes, readConfig, readState, scopeKey, writeState,
+  accountOfScope, accountOfUser, canManage, defaultConfig, enabledScopes, readConfig, readState, reconcileAccountsSet, scopeKey, writeState,
   type DigestAccount, type DigestScope, type DigestState, type ReplyDigestConfig, type StoredConfig,
 } from './replyDigestConfig';
 import { dueSlot, isValidTimeZone, nextSlotAfter, previousSlotBefore } from './replyDigestSchedule';
@@ -31,6 +31,10 @@ const LATE_AFTER_MS = 15 * 60 * 1000;
 const SLOT_TTL_DAYS = 30;
 /** A period ends this long before the run: an exit written just before it may not be readable from the index yet, and the next period starts here. */
 export const INGEST_LAG_MS = 30_000;
+/** How long a scheduled digest may spend reading before it sends what it has (marked as possibly incomplete). */
+export const COLLECT_BUDGET_MS = 2 * 60 * 1000;
+/** The same for a test digest, which the person waits for. */
+export const TEST_COLLECT_BUDGET_MS = 25_000;
 
 export type SkipReason = 'not_a_member' | 'address_bounced' | 'notifications_off' | 'no_address' | 'nothing_new' | 'send_failed';
 
@@ -44,8 +48,11 @@ export interface RunDeps {
   claimSlot(scope: DigestScope, slotIso: string, value: Record<string, unknown>): Promise<boolean>;
   /** Records how the claimed slot went (best effort). */
   markSlot(scope: DigestScope, slotIso: string, value: Record<string, unknown>): Promise<void>;
-  /** `textWanted(ownerUserId)`: whether anyone getting this digest may read the reply text of that member's sequences (else their mailbox is not read). */
-  collect(account: DigestAccount, sinceMs: number, untilMs: number, textWanted?: (ownerUserId: string) => boolean): Promise<CollectedDigest>;
+  /**
+   * `textWanted(ownerUserId)`: whether anyone getting this digest may read the reply text of that member's sequences (else their mailbox is not read).
+   * `deadlineMs`: reading stops then; what was read is sent, marked as possibly incomplete.
+   */
+  collect(account: DigestAccount, sinceMs: number, untilMs: number, textWanted?: (ownerUserId: string) => boolean, deadlineMs?: number): Promise<CollectedDigest>;
   /** 'failed' (or a throw) when it could not be sent. */
   sendEmail(to: string, subject: string, text: string, html: string, headers?: Record<string, string>): Promise<string | void>;
   canReadList(userId: string, listOwnerId: string, listId: string): Promise<boolean>;
@@ -156,7 +163,7 @@ export async function runScheduledDigest(scope: DigestScope, deps: RunDeps): Pro
       return 'no_recipients';
     }
     const textForAll = recipients.some((r) => canManage(account, r.userId));
-    const collected = await deps.collect(account, start, end, (owner) => textForAll || recipients.some((r) => r.userId === owner));
+    const collected = await deps.collect(account, start, end, (owner) => textForAll || recipients.some((r) => r.userId === owner), deps.now() + COLLECT_BUDGET_MS);
     const lateFor = now - slot >= LATE_AFTER_MS ? slot : undefined;
     let sent = 0;
     let failed = 0;
@@ -189,20 +196,24 @@ export async function runScheduledDigest(scope: DigestScope, deps: RunDeps): Pro
 export type TestOutcome = { sent: true; items: number } | { sent: false; code: 'not_a_member' | 'no_address' | 'address_bounced' | 'send_failed' };
 
 /** "Send a test digest to me now": the caller's own digest (since the last digest sent, within 8 days, else the last 24 hours), to the caller only. Claims no slot, moves no state. */
-export async function sendTestDigest(userId: string, deps: RunDeps & { accountOfUser(userId: string): Promise<DigestAccount> }): Promise<TestOutcome> {
+export async function sendTestDigest(
+  userId: string, deps: RunDeps & { accountOfUser(userId: string): Promise<DigestAccount> },
+  /** `toEmail`: a staff member viewing the account gets the test at their own address (the content is still what this user may see). */
+  opts: { toEmail?: string } = {},
+): Promise<TestOutcome> {
   const account = await deps.accountOfUser(userId);
   const member = account.members.get(userId);
   if (!member) return { sent: false, code: 'not_a_member' };
-  const email = typeof member.email === 'string' ? member.email.trim() : '';
+  const email = (opts.toEmail ?? (typeof member.email === 'string' ? member.email : '')).trim();
   if (!/^[^\s@]+@[^\s@]+$/.test(email)) return { sent: false, code: 'no_address' };
-  if (member.emailUndeliverable === true) return { sent: false, code: 'address_bounced' };
+  if (opts.toEmail === undefined && member.emailUndeliverable === true) return { sent: false, code: 'address_bounced' };
   const [stored, state] = await Promise.all([deps.readConfig(account.scope), deps.readState(account.scope)]);
   const timeZone = stored.config && isValidTimeZone(stored.config.timeZone) ? stored.config.timeZone : 'UTC';
   const now = deps.now();
   const last = Date.parse(state.lastPeriodEnd ?? '');
   const start = Number.isFinite(last) && last < now && now - last <= MAX_PERIOD_MS ? last : now - DAY_MS;
   const admin = canManage(account, userId);
-  const collected = await deps.collect(account, start, now, (owner) => admin || owner === userId); // a member's test reads only their own mailbox
+  const collected = await deps.collect(account, start, now, (owner) => admin || owner === userId, now + TEST_COLLECT_BUDGET_MS); // a member's test reads only their own mailbox
   const items = await itemsFor(collected, userId, account, deps);
   const built = buildDigestEmail({ items, periodStart: start, periodEnd: now, timeZone, truncated: collected.truncated, portalUrl: deps.portalUrl, test: true });
   const ok = await sendTo({ userId, email }, built, deps, `[replyDigest] test ${scopeKey(account.scope)}`);
@@ -243,7 +254,15 @@ export async function digestView(userId: string, deps: Pick<RunDeps, 'readConfig
 
 // ─── Production wiring ──────────────────────────────────────────────────
 
-export async function realRunDeps(): Promise<RunDeps & { accountOfUser(userId: string): Promise<DigestAccount> }> {
+/**
+ * The digest's send, on the app's email service: the one-click unsubscribe headers go in the service's `headers` argument (6th, after cc), never in cc.
+ * Exported for its test: a positional slip would silently drop List-Unsubscribe.
+ */
+export function digestEmailSender(service: Pick<typeof import('./emailService')['emailService'], 'sendEmail'>): RunDeps['sendEmail'] {
+  return (to, subject, text, html, headers) => service.sendEmail(to, subject, text, html, undefined, headers);
+}
+
+export async function realRunDeps(): Promise<RunDeps & { accountOfUser(userId: string): Promise<DigestAccount>; reconcile(): Promise<void> }> {
   const { settingsService } = await import('./settingsService');
   const { emailService } = await import('./emailService');
   const { canAccessCrmList } = await import('./crmAccessControl');
@@ -257,8 +276,9 @@ export async function realRunDeps(): Promise<RunDeps & { accountOfUser(userId: s
     readConfig, readState, writeState, accountOfScope, accountOfUser,
     claimSlot: (scope, slotIso, value) => settingsService.setSettingIfAbsent(slotName(scope, slotIso), JSON.stringify(value), 'Claim of one scheduled reply digest (sent at most once).', 'system', ttl()),
     markSlot: async (scope, slotIso, value) => { await settingsService.setSetting(slotName(scope, slotIso), JSON.stringify(value), 'Claim of one scheduled reply digest (sent at most once).', 'system', ttl()); },
-    collect: (account, since, until, textWanted) => collectDigest(account, since, until, collectDeps, Date.now, textWanted),
-    sendEmail: (to, subject, text, html, headers) => emailService.sendEmail(to, subject, text, html, undefined, headers),
+    collect: (account, since, until, textWanted, deadlineMs) => collectDigest(account, since, until, collectDeps, Date.now, textWanted, deadlineMs),
+    reconcile: async () => { const r = await reconcileAccountsSet(); if (r.added || r.removed) console.log('[replyDigest] accounts list healed', JSON.stringify(r)); },
+    sendEmail: digestEmailSender(emailService),
     canReadList: (userId, listOwnerId) => canAccessCrmList(userId, { userId: listOwnerId }),
     stopUrl: (scope, userId) => stopUrl(scope, userId),
     portalUrl: process.env.CUSTOMER_FRONTEND_URL || 'https://app.agentweb.pro',
@@ -266,43 +286,53 @@ export async function realRunDeps(): Promise<RunDeps & { accountOfUser(userId: s
 }
 
 /**
- * Every scheduled digest stops, without a deploy, when either switch is off: the environment variable REPLY_DIGEST_DISABLED (true or 1), or the setting
- * reply_digest_mode = off. Both are read on every tick.
+ * Every digest (scheduled and test) stops, without a deploy, when either switch is off: the environment variable REPLY_DIGEST_DISABLED (true or 1), or the
+ * setting reply_digest_mode = off. Both are read on every tick and every test send. A switch that cannot be read counts as off (fails safe: the next tick
+ * reads it again).
  */
-export async function digestsSwitchedOff(env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+export async function digestsSwitchedOff(
+  env: NodeJS.ProcessEnv = process.env,
+  readMode: () => Promise<{ settingValue?: unknown } | null> = async () => (await import('./settingsService')).settingsService.getSetting('reply_digest_mode'),
+): Promise<boolean> {
   if (/^(1|true|yes|on)$/i.test(String(env.REPLY_DIGEST_DISABLED ?? '').trim())) return true;
-  const { settingsService } = await import('./settingsService');
-  const s = await settingsService.getSetting('reply_digest_mode').catch(() => null);
-  return String(s?.settingValue ?? '').trim().toLowerCase() === 'off';
+  try {
+    const s = await readMode();
+    return String(s?.settingValue ?? '').trim().toLowerCase() === 'off';
+  } catch (error) {
+    console.warn('[replyDigest] could not read reply_digest_mode; treating digests as switched off for now:', (error as Error)?.message);
+    return true;
+  }
 }
 
 /** How many accounts one instance works on at once: one slow account (reply text reads take up to a minute) does not hold up the rest. */
 export const ACCOUNT_CONCURRENCY = 4;
-const ACCOUNT_TIMEOUT_MS = 3 * 60 * 1000;
+/** How often an instance re-derives the accounts list from the stored settings (and on its first tick). */
+export const RECONCILE_EVERY_MS = 24 * 60 * 60 * 1000;
 let running = false;
+let lastReconcile = 0;
 
 /** One tick of the scheduler (every 5 minutes, every instance): each enabled account's digest, if due. One account's failure never stops the others. */
-export async function runReplyDigestTick(depsIn?: RunDeps): Promise<Record<string, number>> {
+export async function runReplyDigestTick(depsIn?: RunDeps & { reconcile?: () => Promise<void> }, switchedOff: () => Promise<boolean> = () => digestsSwitchedOff()): Promise<Record<string, number>> {
   const counts: Record<string, number> = {};
   if (running) return counts;
   running = true;
   try {
-    if (await digestsSwitchedOff()) return counts;
+    if (await switchedOff()) return counts;
     const deps = depsIn ?? (await realRunDeps());
+    if (deps.reconcile && deps.now() - lastReconcile >= RECONCILE_EVERY_MS) {
+      lastReconcile = deps.now();
+      await deps.reconcile().catch((error) => console.warn('[replyDigest] could not re-derive the accounts list:', (error as Error)?.message));
+    }
     const queue = await enabledScopes();
+    // Each account's work is bounded by its own reading deadline (COLLECT_BUDGET_MS), so a worker is only freed when the account is really done: never more
+    // than ACCOUNT_CONCURRENCY at once.
     const one = async (scope: DigestScope) => {
-      let timer: NodeJS.Timeout | undefined;
       try {
-        const outcome = await Promise.race([
-          runScheduledDigest(scope, deps),
-          new Promise<RunOutcome>((resolve) => { timer = setTimeout(() => resolve('failed'), ACCOUNT_TIMEOUT_MS); }),
-        ]);
+        const outcome = await runScheduledDigest(scope, deps);
         counts[outcome] = (counts[outcome] ?? 0) + 1;
       } catch (error) {
         counts.failed = (counts.failed ?? 0) + 1;
         console.error(`[replyDigest] ${scopeKey(scope)}:`, (error as Error)?.message);
-      } finally {
-        if (timer) clearTimeout(timer);
       }
     };
     // A small pool: at most ACCOUNT_CONCURRENCY accounts at a time, each worker taking the next account when it is done.
