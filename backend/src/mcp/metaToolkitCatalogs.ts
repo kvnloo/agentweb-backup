@@ -114,6 +114,12 @@ function parseLimit(raw: unknown): string {
   return String(n);
 }
 
+/** ENG-3367: a response with no row list is a failed read, not a catalog with nothing wrong. Rows that are not objects are dropped. */
+function catalogRows(res: any): any[] {
+  if (!Array.isArray(res?.data)) throw new MetaToolkitRefusal('Could not read catalogs from Meta: Meta request failed.');
+  return res.data.filter((row: any) => row && typeof row === 'object');
+}
+
 /**
  * The catalogs of the ad account's business (owned + client-shared), deduped. This is the
  * ownership set: every catalog-level read or write (ENG-2925) refuses a catalog outside it.
@@ -179,7 +185,7 @@ export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: stri
   if (name === 'meta_get_catalog_diagnostics') {
     const limit = parseLimit(args?.limit);
     const res = await read(`${catalogId}/diagnostics`, { fields: DIAGNOSTIC_FIELDS, limit });
-    return { account_id: accountId, catalog_id: catalogId, diagnostics: Array.isArray(res?.data) ? res.data : [] };
+    return { account_id: accountId, catalog_id: catalogId, diagnostics: catalogRows(res) };
   }
 
   if (name === 'meta_get_catalog_data_sources') {
@@ -201,7 +207,7 @@ export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: stri
       read(`${catalogId}/external_event_sources`, { fields: EVENT_SOURCE_FIELDS, limit: '100' }),
       read(`${catalogId}/diagnostics`, { fields: DIAGNOSTIC_FIELDS, limit: '100' }),
     ]);
-    const list = (r: any) => (Array.isArray(r?.data) ? r.data : []);
+    const list = catalogRows;
     const productCount = Number(catalogs.get(catalogId)?.product_count) || 0;
     const feedErrors = list(feeds).filter((f: any) => Number(f?.latest_upload?.error_count) > 0).map((f: any) => ({ feed_id: f.id, name: f.name, error_count: Number(f.latest_upload.error_count) }));
     const errorDiagnostics = list(diags).filter((d: any) => String(d?.severity ?? '').toUpperCase() === 'MUST_FIX');
