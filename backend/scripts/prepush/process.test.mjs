@@ -5,7 +5,6 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { runCheck, takeMachineLock } from './process.mjs';
 
 const dir = mkdtempSync(path.join(os.tmpdir(), 'prepush-process-'));
@@ -50,7 +49,7 @@ test('runCheck: a passing check is 0; a missing command is an error, never a pas
 
 test('runCheck: stopping the hook stops its check', posixOnly, async () => {
   const pidFile = path.join(dir, 'signal.pid');
-  const module = JSON.stringify(fileURLToPath(new URL('./process.mjs', import.meta.url)));
+  const module = JSON.stringify(new URL('./process.mjs', import.meta.url).href);
   const hook = spawn(process.execPath, ['--input-type=module', '-e', `
     import { runCheck } from ${module};
     await runCheck(process.execPath, ${JSON.stringify(wrapper(pidFile))}, { stdio: 'ignore', budgetMs: 60000 });`], { stdio: 'ignore' });
@@ -78,7 +77,7 @@ test('takeMachineLock: the second caller waits until the first releases', async 
 });
 
 test('takeMachineLock: a holder that was killed does not block the next push', async () => {
-  const module = JSON.stringify(fileURLToPath(new URL('./process.mjs', import.meta.url)));
+  const module = JSON.stringify(new URL('./process.mjs', import.meta.url).href);
   const holder = spawn(process.execPath, ['--input-type=module', '-e', `
     import { takeMachineLock } from ${module};
     await takeMachineLock({ port: ${port} }); console.log('held');`], { stdio: ['ignore', 'pipe', 'inherit'] });
