@@ -1,7 +1,7 @@
 jest.mock('../services/db', () => ({ orgDb: {}, userDb: {}, crmDb: {} }));
 jest.mock('../services/settingsService', () => ({ settingsService: {} }));
 
-import { runScheduledDigest, runReplyDigestTick, sendTestDigest, digestView, digestsSwitchedOff, ACCOUNT_CONCURRENCY, type RunDeps } from '../services/replyDigestService';
+import { runScheduledDigest, runReplyDigestTick, sendTestDigest, digestView, digestsSwitchedOff, ACCOUNT_CONCURRENCY, INGEST_LAG_MS, type RunDeps } from '../services/replyDigestService';
 import { canManage, parseConfig, validateChange, type DigestAccount, type DigestScope, type DigestState, type ReplyDigestConfig } from '../services/replyDigestConfig';
 import type { CollectedDigest, DigestItem } from '../services/replyDigestCollect';
 
@@ -33,6 +33,7 @@ class World {
   ]);
   collected: CollectedDigest = { items: [item()], truncated: false };
   collectCalls: Array<[number, number]> = [];
+  textWanted: Array<((owner: string) => boolean) | undefined> = [];
   readable = true;
 
   deps(): RunDeps & { accountOfUser(userId: string): Promise<DigestAccount> } {
@@ -51,7 +52,7 @@ class World {
         return true;
       },
       markSlot: async (scope, slotIso, value) => { this.claims.set(`${scope.kind}:${scope.id}:${slotIso}`, value); },
-      collect: async (_a, since, until) => { this.collectCalls.push([since, until]); return this.collected; },
+      collect: async (_a, since, until, textWanted) => { this.collectCalls.push([since, until]); this.textWanted.push(textWanted); return this.collected; },
       sendEmail: async (to, subject, text, html, headers) => {
         if (this.failFor.has(to)) return 'failed';
         this.sent.push({ to, subject, html, text, headers });
@@ -189,6 +190,36 @@ describe('runScheduledDigest', () => {
     expect(await runScheduledDigest(ORG, all.deps())).toBe('claimed_elsewhere'); // the slot is taken: never sent twice
   });
 
+  it('when every copy failed, the period is not lost: the next digest starts where the last one that went out ended', async () => {
+    const w = new World();
+    w.state.set('org:org1', { lastPeriodEnd: '2026-12-20T09:00:00.000Z' });
+    w.failFor = new Set(['owner@co.com', 'member@co.com']);
+    expect(await runScheduledDigest(ORG, w.deps())).toBe('failed');
+    expect(w.state.get('org:org1')).toMatchObject({ lastSlot: '2026-12-21T09:00:00.000Z', lastStatus: 'failed', lastPeriodEnd: '2026-12-20T09:00:00.000Z' });
+    w.failFor.clear();
+    w.now = Date.parse('2026-12-22T09:01:00Z');
+    expect(await runScheduledDigest(ORG, w.deps())).toBe('sent');
+    expect(w.collectCalls[1][0]).toBe(Date.parse('2026-12-20T09:00:00.000Z')); // covers Dec 20 to Dec 22, both days
+    expect(w.state.get('org:org1')?.lastPeriodEnd).toBe(new Date(w.now - INGEST_LAG_MS).toISOString());
+  });
+
+  it('the period ends a little before the run, so an exit written just before it is still being indexed is counted next time, not lost', async () => {
+    const w = new World();
+    expect(await runScheduledDigest(ORG, w.deps())).toBe('sent');
+    expect(w.collectCalls[0][1]).toBe(w.now - INGEST_LAG_MS);
+  });
+
+  it('reads a member\'s mailbox only when someone getting the digest may see that text (an owner or admin, or that member)', async () => {
+    const w = new World();
+    w.cfg = config({ recipientUserIds: ['u2'] }); // only a member gets it
+    await runScheduledDigest(ORG, w.deps());
+    expect(w.textWanted[0]!('u2')).toBe(true);
+    expect(w.textWanted[0]!('u1')).toBe(false);
+    const withOwner = new World();
+    await runScheduledDigest(ORG, withOwner.deps());
+    expect(withOwner.textWanted[0]!('u3')).toBe(true);
+  });
+
   it('a send that throws is caught the same way', async () => {
     const w = new World();
     const deps = { ...w.deps(), sendEmail: async () => { throw new Error('resend down'); } };
@@ -213,6 +244,8 @@ describe('sendTestDigest', () => {
     expect(w.sent[0].subject.startsWith('[Test] ')).toBe(true);
     expect(w.claims.size).toBe(0);
     expect(w.state.size).toBe(0);
+    expect(w.textWanted[0]!('u2')).toBe(true); // a member's test reads only their own mailbox
+    expect(w.textWanted[0]!('u1')).toBe(false);
   });
   it('refuses a caller whose address bounced', async () => {
     const w = new World();
