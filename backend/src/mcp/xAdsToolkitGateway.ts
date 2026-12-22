@@ -54,6 +54,8 @@ export interface XAdsToolkitGatewayDeps {
 
 export interface XAdsWriteExtra {
   assertPublishAllowed?: () => Promise<void>;
+  /** MEDIA UPLOAD answers most X errors itself, so it asks this before explaining a 401. */
+  loginRevoked?: () => Promise<boolean>;
 }
 
 const defaultDecrypt = (ciphertext: string) => {
@@ -81,10 +83,10 @@ const defaultConfirmRevoked = async (session: XAdsSession) => {
  */
 async function xCallError(
   error: unknown, caller: XAdsToolkitCaller, accounts: ConnectedAccount[], account: ConnectedAccount,
-  session: XAdsSession, confirming: boolean, deps: XAdsToolkitGatewayDeps,
+  session: XAdsSession, confirming: boolean, deps: XAdsToolkitGatewayDeps, loginRevoked: () => Promise<boolean>,
 ): Promise<unknown> {
   if (!(error instanceof XAdsApiError) || error.status < 400 || error.status >= 500) return error;
-  if (error.status === 401 && await (deps.confirmRevoked ?? defaultConfirmRevoked)(session)) {
+  if (error.status === 401 && await loginRevoked()) {
     const ownerOf = (a: ConnectedAccount) => (a as ConnectedAccount & { userId?: string }).userId ?? caller.userId;
     const holdsLogin = (a: ConnectedAccount) => {
       try {
@@ -108,7 +110,11 @@ async function xCallError(
 const defaultWrite = async (userId: string, args: any, session: XAdsSession, currency: string, extra?: XAdsWriteExtra) => {
   const w = await import('./xAdsToolkitWrites');
   const paywall = extra?.assertPublishAllowed;
-  return w.executeXAdsWrite(userId, args, session, currency, paywall ? { ...w.defaultXAdsWriteDeps, assertPublishAllowed: () => paywall() } : w.defaultXAdsWriteDeps);
+  return w.executeXAdsWrite(userId, args, session, currency, {
+    ...w.defaultXAdsWriteDeps,
+    ...(paywall ? { assertPublishAllowed: () => paywall() } : {}),
+    loginRevoked: extra?.loginRevoked,
+  });
 };
 
 export async function handleXAdsToolkitCall(
@@ -149,14 +155,18 @@ export async function handleXAdsToolkitCall(
   };
   const currency = String(cfg.currency || 'USD');
 
+  // X is asked at most once per call, however many steps need the answer.
+  let revoked: Promise<boolean> | undefined;
+  const loginRevoked = () => (revoked ??= (deps.confirmRevoked ?? defaultConfirmRevoked)(session));
+
   const write = isXAdsToolkitWrite(request.toolName);
   let result: any;
   try {
     result = write
-      ? await (deps.executeWrite ?? defaultWrite)(caller.userId, args, session, currency, { assertPublishAllowed: deps.assertPublishAllowed })
+      ? await (deps.executeWrite ?? defaultWrite)(caller.userId, args, session, currency, { assertPublishAllowed: deps.assertPublishAllowed, loginRevoked })
       : await (deps.executeRead ?? executeXAdsRead)(args, session);
   } catch (error) {
-    throw await xCallError(error, caller, accounts, resolved.account, session, write && args.confirm === true, deps);
+    throw await xCallError(error, caller, accounts, resolved.account, session, write && args.confirm === true, deps, loginRevoked);
   }
 
   // Only a write with a read-back verdict reached X (same rule as Meta/Google).
