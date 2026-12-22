@@ -139,14 +139,14 @@ describe('isTokenValid and a dead credential', () => {
     },
   });
 
-  it.each([['hubspot'], ['twitter']])(
+  it.each([['hubspot'], ['twitter'], ['google_ads']])(
     'reports a flagged %s account as invalid despite a refresh_token',
     async (platform) => {
       await expect(isTokenValid(account(platform, { needs_reconnect: true }))).resolves.toBe(false);
     },
   );
 
-  it.each([['hubspot'], ['twitter']])(
+  it.each([['hubspot'], ['twitter'], ['google_ads']])(
     'still reports an UNflagged %s account as valid', async (platform) => {
       await expect(isTokenValid(account(platform))).resolves.toBe(true);
       await expect(isTokenValid(account(platform, { needs_reconnect: false }))).resolves.toBe(true);
