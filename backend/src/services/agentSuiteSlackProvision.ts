@@ -35,7 +35,8 @@ export type AgentSuiteProvisionOutcome =
 
 export interface AgentSuiteProvisionInput {
   userId: string;
-  orgId?: string;
+  /** Every funnel event needs it, even when the allowlist matched on email or domain. */
+  orgId: string;
   companyName?: string;
   companyEmail: string;
   existingChannelId?: string;
@@ -154,7 +155,7 @@ export async function provisionAgentSuiteSlackConnect(
   let channelCreated = false;
   const observed = observeFunnelSteps(client, (step) => {
     if (step === "slack_start_channel_created") channelCreated = true;
-    return emit({ step, orgId: input.orgId ?? "", submittedAt: input.submittedAt, now: deps.now?.() });
+    return emit({ step, orgId: input.orgId, submittedAt: input.submittedAt, now: deps.now?.() });
   });
 
   const result = await provisionOnboardingSlackConnect(
