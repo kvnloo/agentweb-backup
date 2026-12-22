@@ -14,8 +14,9 @@ Where each case is proven now:
 - Google consent without the Ads permission: `googleAdsAuth` (refused before any row is saved).
 - Partial or rejected launches: `eng3304.*LaunchFailureContract` and `eng3331.zomaFirstAdLaunch`.
 
-A rejected Meta or Google write now also returns `failed_step` (for example `CREATE AD_SET`). The
-message text is unchanged.
+A rejected launch step now also returns `failed_step` (for example `CREATE AD_SET`): `meta_ads_write`,
+Meta creatives, image and video uploads, a boosted Instagram post and Google writes. The message text is
+unchanged.
 
 `zomaReadinessBaseline.ts` still has no production caller. It is a report formatter, not a
 connection or launch check, so it was left alone.
