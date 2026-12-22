@@ -62,14 +62,13 @@ export async function handleGoogleToolkitCall(
   // Surface check first: nothing outside the curated list touches accounts or Google.
   assertGoogleToolkitCall(request.toolName, args);
 
-  const accounts = await deps.listAccounts(caller.userId);
-  const resolved = resolveProviderAccount(GOOGLE_ADS_PROVIDER, accounts, args.customer_id, deps.now());
+  const resolved = resolveProviderAccount(GOOGLE_ADS_PROVIDER, await deps.listAccounts(caller.userId), args.customer_id, deps.now());
   if (!resolved.ok) {
     if (resolved.kind === 'ambiguous') throw new MetaToolkitRefusal(resolved.message);
     throw deps.accessError(resolved.message, resolved.connectionRecovery);
   }
   args.customer_id = resolved.accountId;
-  await assertGoogleLoginAlive(caller.userId, accounts, resolved.account, deps);
+  await assertGoogleLoginAlive(caller.userId, resolved.account, deps);
   const currency = String((resolved.account.config as any)?.currency || 'USD');
 
   const write = isGoogleToolkitWrite(request.toolName, args);

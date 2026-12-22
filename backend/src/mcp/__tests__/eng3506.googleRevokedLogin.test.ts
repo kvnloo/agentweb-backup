@@ -18,6 +18,7 @@ jest.mock('../../emma/impl/adsCrmApis', () => ({
 }));
 jest.mock('../../services/connectedAccountsDb', () => ({
   getAccountsByUserIdIncludingOrgShared: jest.fn(),
+  getAccountsByUserId: jest.fn(),
   updateAccountConfig: jest.fn(),
   updateAccountTokens: jest.fn(),
 }));
@@ -28,7 +29,7 @@ jest.mock('../../utils/secretsManager', () => ({
 
 import axios from 'axios';
 import * as adsCrmApis from '../../emma/impl/adsCrmApis';
-import { updateAccountConfig, updateAccountTokens } from '../../services/connectedAccountsDb';
+import { getAccountsByUserId, updateAccountConfig, updateAccountTokens } from '../../services/connectedAccountsDb';
 import { handleMetaToolkitCall, MetaToolkitAuthError, type MetaToolkitGatewayDeps } from '../metaToolkitGateway';
 import * as onboarding from '../zomaOnboarding';
 import { GOOGLE_ADS_PROVIDER } from '../zomaProviders';
@@ -37,6 +38,8 @@ const RECONNECT = 'The Google Ads connection for this account was revoked or exp
 const CID = '1234567890';
 const post = axios.post as jest.Mock;
 const mark = updateAccountConfig as jest.Mock;
+/** What is stored on the owner's own record. */
+const owned = (rows: any[]) => (getAccountsByUserId as jest.Mock).mockResolvedValue(rows);
 
 const row = (id = CID, over: Record<string, unknown> = {}, userId = 'u1'): any => ({
   platform: 'google_ads', account_id: id, account_name: id, userId,
@@ -65,6 +68,7 @@ const revoked = () => refreshFails(400, { error: 'invalid_grant', error_descript
 beforeEach(() => {
   jest.clearAllMocks();
   mark.mockResolvedValue(undefined);
+  owned([row()]);
   post.mockReset();
   (axios.get as jest.Mock).mockReset();
   jest.spyOn(onboarding, 'assertZomaWriteReady').mockResolvedValue(undefined);
@@ -92,9 +96,11 @@ describe('ENG-3506 a revoked Google login', () => {
     expect(mutate(row(CID, { refresh_token: 'r2' }).config).skip).toBe(true);
   });
 
-  it("marks every account saved from that login, on the owner's record, and no other login", async () => {
+  it("a teammate's call marks every account the owner saved from that login, shared or not, and no other login", async () => {
     revoked();
-    await failure(call(READ, [row(CID, {}, 'owner'), row('222', {}, 'owner'), row('333', { refresh_token: 'r2' }, 'owner'), row('444')]));
+    owned([row(CID, {}, 'owner'), row('222', {}, 'owner'), row('333', { refresh_token: 'r2' }, 'owner')]);
+    await failure(call(READ, [row(CID, {}, 'owner'), row('444')])); // 222 is not shared with the caller
+    expect(getAccountsByUserId).toHaveBeenCalledWith('owner');
     expect(mark.mock.calls.map((c) => [c[0], c[2]])).toEqual([['owner', CID], ['owner', '222']]);
   });
 

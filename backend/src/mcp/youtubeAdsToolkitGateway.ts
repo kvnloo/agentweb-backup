@@ -50,14 +50,13 @@ export async function handleYouTubeAdsToolkitCall(
   // Surface check first: nothing outside the curated list touches accounts or Google.
   assertYouTubeAdsToolkitCall(request.toolName, args);
 
-  const accounts = await deps.listAccounts(caller.userId);
-  const resolved = resolveProviderAccount(GOOGLE_ADS_PROVIDER, accounts, args.customer_id, deps.now());
+  const resolved = resolveProviderAccount(GOOGLE_ADS_PROVIDER, await deps.listAccounts(caller.userId), args.customer_id, deps.now());
   if (!resolved.ok) {
     if (resolved.kind === 'ambiguous') throw new MetaToolkitRefusal(resolved.message);
     throw deps.accessError(resolved.message, resolved.connectionRecovery);
   }
   args.customer_id = resolved.accountId;
-  await assertGoogleLoginAlive(caller.userId, accounts, resolved.account, deps);
+  await assertGoogleLoginAlive(caller.userId, resolved.account, deps);
 
   if (isYouTubeAdsToolkitWrite(request.toolName)) {
     // The currency exactly as Zoma holds it: the per-currency limits refuse a missing or unlisted one.

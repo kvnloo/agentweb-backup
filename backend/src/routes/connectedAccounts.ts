@@ -360,6 +360,10 @@ router.get('/connected-accounts', authenticateToken, async (req: any, res) => {
         // Lemlist rejected the API key (revoked or regenerated) — see services/lemlistConnection.ts.
         status = 'disconnected';
         expiryMessage = 'Reconnect required — Lemlist rejected the API key';
+      } else if (acc.platform === 'google_ads' && (acc.config as any).needs_reconnect) {
+        // ENG-3506: Google refused the refresh token (mcp/googleAdsLogin.ts sets this flag).
+        status = 'disconnected';
+        expiryMessage = 'Disconnected — please reconnect';
       } else if (metaStatus.override) {
         // ENG-1158 / ENG-2822 / ENG-3241 — shared with the org list (ENG-3245).
         status = metaStatus.override.status;
