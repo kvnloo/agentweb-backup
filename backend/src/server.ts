@@ -928,6 +928,26 @@ createTestAccount().then(async () => {
         console.error('[hubspotActivity] Failed to start the sweep:', (error as Error)?.name);
       }
 
+      // Call list exports (callListSources.ts): the files hold names, emails and phone numbers and are deleted 90 days after the export. Every 6 hours, first
+      // pass after 30 minutes; never two passes at once. Deleting is idempotent, so two instances running it is harmless.
+      try {
+        const { sweepExpiredCallListExports } = await import('./services/callListExport/callListSources');
+        setTimeout(() => {
+          let sweeping = false;
+          const pass = () => {
+            if (!isCronEnabled() || sweeping) return;
+            sweeping = true;
+            cronJobRegistry.track('CallListExportExpiry', sweepExpiredCallListExports())
+              .catch(e => console.error('[callListExport] expiry sweep error:', e?.name))
+              .finally(() => { sweeping = false; });
+          };
+          pass();
+          setInterval(pass, 6 * 60 * 60 * 1000).unref();
+        }, 30 * 60 * 1000).unref();
+      } catch (error) {
+        console.error('[callListExport] Failed to start the expiry sweep:', (error as Error)?.name);
+      }
+
       // Zoma daily key usage: the preceding UTC day is reported once, from 00:05 UTC. A check every 15 minutes (not a timer for exactly 00:05) so that a deploy, a restart or a failed read
       // around 00:05 is retried for up to six hours; it does something only for the one instance that wins the day's conditional claim.
       try {
