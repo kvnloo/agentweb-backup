@@ -25,11 +25,11 @@ function deps(over: Partial<CollectDeps> = {}, enrollments: Record<string, Enrol
 }
 
 describe('finding exits (the enrollment query)', () => {
-  it('has a lower bound on nextSendAt only: a reply between steps keeps a FUTURE next-step time and must still be found', () => {
+  it('puts no bound on nextSendAt: a reply between steps keeps a FUTURE next-step time, a long-paused one a far PAST one, and both must be found', () => {
     const q = exitedEnrollmentsQuery('u1', '2026-12-20T09:00:00.000Z', '2026-12-21T09:00:00.000Z');
     expect(q.IndexName).toBe('userId-nextSendAt-index');
-    expect(q.KeyConditionExpression).toBe('userId = :u AND nextSendAt >= :lo');
-    expect(q.KeyConditionExpression).not.toMatch(/BETWEEN|<=|</);
+    expect(q.KeyConditionExpression).toBe('userId = :u');
+    expect(q.ExpressionAttributeValues).not.toHaveProperty(':lo');
     expect(q.FilterExpression).toContain('completedAt >= :s AND completedAt < :e');
     expect(q.ExpressionAttributeValues).toMatchObject({ ':u': 'u1', ':s': '2026-12-20T09:00:00.000Z', ':e': '2026-12-21T09:00:00.000Z' });
   });
@@ -39,17 +39,18 @@ describe('finding exits (the enrollment query)', () => {
     const table = [
       { ...row({ enrollmentId: 'future' }), nextSendAt: '2026-12-25T09:00:00.000Z', completedAt: '2026-12-20T12:00:00.000Z' }, // replied on day 2, step 2 due day 5
       { ...row({ enrollmentId: 'past' }), nextSendAt: '2026-12-19T09:00:00.000Z', completedAt: '2026-12-20T13:00:00.000Z' },
+      { ...row({ enrollmentId: 'paused-a-year' }), nextSendAt: '2025-11-01T09:00:00.000Z', completedAt: '2026-12-20T14:00:00.000Z' }, // ended by a late LinkedIn reply
       { ...row({ enrollmentId: 'old-exit' }), nextSendAt: '2026-12-25T09:00:00.000Z', completedAt: '2026-12-10T12:00:00.000Z' }, // ended before the period
       { ...row({ enrollmentId: 'active' }), nextSendAt: '2026-12-26T09:00:00.000Z', completedAt: undefined, status: 'active', exitReason: undefined },
     ];
     const query = async (input: any) => {
       const v = input.ExpressionAttributeValues;
       const reasons = [v[':r1'], v[':r2'], v[':r3'], v[':r4']];
-      const items = table.filter((r) => r.userId === v[':u'] && r.nextSendAt >= v[':lo'] && !!r.completedAt && r.completedAt >= v[':s'] && r.completedAt < v[':e'] && reasons.includes(r.exitReason));
+      const items = table.filter((r) => r.userId === v[':u'] && !!r.completedAt && r.completedAt >= v[':s'] && r.completedAt < v[':e'] && reasons.includes(r.exitReason));
       return { Items: items } as any;
     };
     const out = await queryExitedEnrollments('u1', '2026-12-20T09:00:00.000Z', '2026-12-21T09:00:00.000Z', query);
-    expect(out.rows.map((r) => r.enrollmentId).sort()).toEqual(['future', 'past']);
+    expect(out.rows.map((r) => r.enrollmentId).sort()).toEqual(['future', 'past', 'paused-a-year']);
     expect(out.truncated).toBe(false);
   });
 });
@@ -89,9 +90,53 @@ describe('defangLinks', () => {
     expect(defangLinks('mail bob@acme.com')).toBe('mail bob@acme[.]com');
     expect(defangLinks('Sounds good. Call me at 3.30, e.g. Tuesday.')).toBe('Sounds good. Call me at 3.30, e.g. Tuesday.');
   });
+
+  it('also catches a domain right after an underscore, with full-width or ideographic dots, in another script, and a bare IP address', () => {
+    expect(defangLinks('go to x_evil.example now')).toBe('go to x_evil[.]example now');
+    expect(defangLinks('evil．example and evil。example and evil｡example')).toBe('evil[.]example and evil[.]example and evil[.]example');
+    expect(defangLinks('пример.рф')).toBe('пример[.]рф');
+    expect(defangLinks('log in at 203.0.113.7/login')).toBe('log in at 203[.]0[.]113[.]7/login');
+    expect(defangLinks('version 1.2.3')).toBe('version 1.2.3');
+  });
 });
 
 describe('collectDigest', () => {
+  it('one item per lead PER MEMBER: a teammate\'s bounce for the same lead never hides a reply to someone else\'s sequence', async () => {
+    const out = await collectDigest(account(), SINCE, UNTIL, deps({}, {
+      u1: [row({ enrollmentId: 'a', exitReason: 'engagement', exitCause: { cause: 'reply' } })],
+      u2: [row({ enrollmentId: 'b', userId: 'u2', exitReason: 'bounced' })], // same list, same lead
+    }));
+    expect(out.items.map((i) => [i.ownerUserId, i.category]).sort()).toEqual([['u1', 'replied'], ['u2', 'bounced']]);
+  });
+
+  it('an exit on an open or a click (recorded since causes were) is activity, never a reply needing attention, whatever the sequence ends on', async () => {
+    const anyEngagement = { getSequence: async () => ({ name: 'Q', exitConditions: { onEmailEngagement: ['replied', 'opened', 'clicked'] } }) };
+    const out = await collectDigest(account(['u1'], 'user'), SINCE, UNTIL, deps(anyEngagement, {
+      u1: [
+        row({ enrollmentId: 'o', leadId: 'D1', exitCause: { cause: 'open' } }),
+        row({ enrollmentId: 'c', leadId: 'D2', exitCause: { cause: 'click' } }),
+        row({ enrollmentId: 'r', leadId: 'D3', exitCause: { cause: 'reply' } }),
+      ],
+    }));
+    expect(Object.fromEntries(out.items.map((i) => [i.leadId, i.category]))).toEqual({ D1: 'engaged', D2: 'engaged', D3: 'replied' });
+  });
+
+  it('a LinkedIn reply exit is shown on LinkedIn even when emails were sent too (from its recorded channel)', async () => {
+    const out = await collectDigest(account(['u1'], 'user'), SINCE, UNTIL, deps({}, { u1: [row({ exitCause: { cause: 'reply', channel: 'linkedin' } })] }));
+    expect(out.items[0].channel).toBe('linkedin');
+  });
+
+  it('reads no mailbox for a member whose reply text nobody getting the digest may see', async () => {
+    const enrollmentReplyText = jest.fn(async () => 'Yes, let us talk.');
+    const out = await collectDigest(account(), SINCE, UNTIL, deps({ enrollmentReplyText }, {
+      u1: [row({ enrollmentId: 'a', exitCause: { cause: 'reply' } })],
+      u2: [row({ enrollmentId: 'b', userId: 'u2', leadId: 'D2', exitCause: { cause: 'reply' } })],
+    }), Date.now, (owner) => owner === 'u2');
+    expect(enrollmentReplyText).toHaveBeenCalledTimes(1);
+    expect(out.items.find((i) => i.ownerUserId === 'u1')?.snippet).toBeUndefined();
+    expect(out.items.find((i) => i.ownerUserId === 'u2')?.snippet).toBe('Yes, let us talk.');
+  });
+
   it('reads every member\'s finished enrollments in the period, one item per lead (the strongest outcome)', async () => {
     const out = await collectDigest(account(), SINCE, UNTIL, deps({}, {
       u1: [

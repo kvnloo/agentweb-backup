@@ -114,7 +114,7 @@ describe('drip engagement exit — the query must use a REAL partition key (ENG-
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'open', at: expect.any(String) });
   });
 
   it('exits on a clicked event', async () => {
@@ -123,7 +123,7 @@ describe('drip engagement exit — the query must use a REAL partition key (ENG-
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'click', at: expect.any(String) });
   });
 
   // THE ONE THAT MATTERS: a lead who REPLIED kept receiving sequence emails.
@@ -160,7 +160,7 @@ describe('drip engagement exit — the query must use a REAL partition key (ENG-
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).not.toHaveBeenCalledWith('e1', 'engagement');
+    expect((dripSequenceDb.exitEnrollment as jest.Mock).mock.calls.filter((c) => c[1] === 'engagement')).toHaveLength(0);
   });
 
   it('does NOT exit when there are no events', async () => {
@@ -169,7 +169,7 @@ describe('drip engagement exit — the query must use a REAL partition key (ENG-
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).not.toHaveBeenCalledWith('e1', 'engagement');
+    expect((dripSequenceDb.exitEnrollment as jest.Mock).mock.calls.filter((c) => c[1] === 'engagement')).toHaveLength(0);
   });
 
   // A mailbox-only user (Gmail/Outlook sender) has no Resend domain and therefore no events
@@ -181,7 +181,7 @@ describe('drip engagement exit — the query must use a REAL partition key (ENG-
     await processDueEnrollments();
 
     expect(mockEvents).not.toHaveBeenCalled();
-    expect(dripSequenceDb.exitEnrollment).not.toHaveBeenCalledWith('e1', 'engagement');
+    expect((dripSequenceDb.exitEnrollment as jest.Mock).mock.calls.filter((c) => c[1] === 'engagement')).toHaveLength(0);
   });
 
   // Opslane run 1268 P2: accounts set up after ENG-265 have only emailDomains[].
@@ -243,7 +243,7 @@ describe('drip engagement exit — must only count engagement AFTER enrollment',
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).not.toHaveBeenCalledWith('e1', 'engagement');
+    expect((dripSequenceDb.exitEnrollment as jest.Mock).mock.calls.filter((c) => c[1] === 'engagement')).toHaveLength(0);
   });
 
   it('DOES exit on engagement that happened after the enrollment', async () => {
@@ -254,7 +254,7 @@ describe('drip engagement exit — must only count engagement AFTER enrollment',
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'open', at: expect.any(String) });
   });
 
   it('ignores a stale event but still honours a fresh one in the same result set', async () => {
@@ -276,6 +276,6 @@ describe('drip engagement exit — must only count engagement AFTER enrollment',
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).not.toHaveBeenCalledWith('e1', 'engagement');
+    expect((dripSequenceDb.exitEnrollment as jest.Mock).mock.calls.filter((c) => c[1] === 'engagement')).toHaveLength(0);
   });
 });
