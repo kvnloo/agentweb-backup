@@ -1,11 +1,13 @@
 /**
- * /api/crm/call-list: a call list of outreach contacts, for a sales rep to phone the people being emailed (from a sequence, or from several lead lists).
+ * /api/crm/call-list: a call list of outreach contacts, for a sales rep to phone the people being emailed (from one or more sequences, or from lead lists).
  *
- *   POST /export   { sequenceId } or { listIds: [...] }  -> the export, with short-lived download links to the call list and the do-not-contact file
- *   GET  /exports  ?sequenceId= | ?listId=               -> the caller's own recent exports, with fresh links
+ *   POST /export   { sequenceIds: [...] } (or { sequenceId }) or { listIds: [...] }, plus { timeZone } (the browser's IANA zone; dates are written in it)
+ *                  -> the export, with short-lived download links to the call list and the do-not-contact file
+ *   GET  /exports  ?sequenceId= | ?listId=  -> the caller's own recent exports, with fresh links
  *
- * Same permissions as the CRM list export (an editor of every list; the owner of the sequence). A delegated session acts as its target user; an aw_ key as
- * its owner. A share-link visitor's call (a self-call made under a restriction profile) is refused: a visitor never takes the owner's contacts away.
+ * Same permissions as the CRM list export (an editor of every list; the owner of every sequence). A delegated session acts as its target user; an aw_ key
+ * as its owner. A share-link visitor's call (any session under a restriction profile) is refused on both routes: a visitor never takes the owner's
+ * contacts away, nor sees what was exported.
  */
 import express, { Request, Response } from 'express';
 import { authenticateToken, AuthenticatedRequest } from '../middleware/auth';
@@ -23,7 +25,11 @@ router.post('/export', async (req: Request, res: Response) => {
   if (!userId) return res.status(401).json({ message: 'Unauthorized' });
   if (authReq.restrictionProfile) return res.status(403).json({ code: 'forbidden', message: VISITOR_REFUSAL });
   try {
-    const result = await runCallListExport(userId, { sequenceId: req.body?.sequenceId, listIds: req.body?.listIds }, defaultCallListDeps());
+    const result = await runCallListExport(
+      userId,
+      { sequenceId: req.body?.sequenceId, sequenceIds: req.body?.sequenceIds, listIds: req.body?.listIds, timeZone: req.body?.timeZone },
+      defaultCallListDeps(),
+    );
     return res.json({ success: true, export: result });
   } catch (error: any) {
     if (error instanceof CallListError) return res.status(error.status).json({ code: error.code, message: error.message });

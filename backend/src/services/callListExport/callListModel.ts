@@ -13,20 +13,20 @@ import { isPushedToLemlist } from '../lemlistMarkers';
 export const MAX_PEOPLE = 25_000;
 /** How many of the caller's own exports the history shows. */
 export const HISTORY_LIMIT = 20;
-/** Two send records this close together (one with a provider id, one with only a time) are taken as the same email. */
-const SAME_SEND_WINDOW_MS = 10 * 60 * 1000;
+/** Exported files (names, emails, phones) are deleted this many days after the export, and the export leaves the history then. */
+export const EXPORT_RETENTION_DAYS = 90;
 
 export type ValidationWord = 'Valid' | 'Valid (catch-all)' | 'Risky' | 'Invalid' | 'Not checked';
 export type Category = 'opted_out' | 'bounced' | 'replied' | 'emailed' | 'waiting' | 'not_emailed';
 
 interface Timed { at: number }
-interface Reply extends Timed { label: 'Interested' | 'Not interested' | 'Replied' | 'Replied on LinkedIn' }
+/** `Replied or engaged`: a sequence that stops on a reply, an open or a click stopped, and the record cannot say which one it was. */
+interface Reply extends Timed { label: 'Interested' | 'Not interested' | 'Replied' | 'Replied on LinkedIn' | 'Replied or engaged' }
 interface OptOut { at?: number; reason: string }
 interface Bounce { at?: number; undeliverable: boolean }
 
 /** What one lead (one copy of a person, in one list) says about outreach. Built once per lead; the lead item itself is not kept. */
 export interface LeadSignals {
-  sends: number[];           // agent-logged email sends (custom.email_sent and the like), ms
   replies: Reply[];
   optOut?: OptOut;
   bounce?: Bounce;
@@ -35,6 +35,13 @@ export interface LeadSignals {
 }
 
 export interface Validation { word: ValidationWord; at?: number }
+
+/**
+ * What the do-not-contact check every send uses (contactGuard.leadAddressVerdicts) says about the person's address across every copy of it in the
+ * account, not only the lists exported. `optedOut`: a copy is do-not-contact for a reason other than a bounce. `bounced`: a copy is do-not-contact
+ * because the address bounced (or was found undeliverable). `unsure`: so many contacts share the address that not every copy could be seen.
+ */
+export interface AddressVerdict { optedOut: boolean; bounced: boolean; unsure: boolean }
 
 /** One person (one row). Contact fields: the first non-blank value wins, in the order the copies were read. */
 export interface Person {
@@ -51,6 +58,7 @@ export interface Person {
   enrollments: EnrollmentSummary[];
   ledger: Array<{ at: number; id?: string }>;
   stop?: { at?: number; kind: string };
+  verdict?: AddressVerdict;
   notes: string[];
 }
 
@@ -64,6 +72,8 @@ export interface EnrollmentSummary {
   replyKind?: string;
   /** The sequence ends an enrollment with `engagement` only for a reply (not an open or a click), so that exit is a reply. */
   engagementIsReply: boolean;
+  /** The exit recorded its cause as a reply (`exitCause: { cause: 'reply' }`, written on exits since the reply digest work). */
+  exitCauseIsReply: boolean;
   linkedInReplyAt?: number;
   completedAt?: number;
   lastEmailSentAt?: number;
@@ -89,8 +99,6 @@ export function emailKey(value: unknown): string {
   return s.includes('@') && !/\s/.test(s) ? s : '';
 }
 
-const SENT_EVENT = /^(custom\.)?email[._]sent$/i;
-
 /**
  * The plain words for a lead's own do-not-contact mark. Never the stored note: it may hold the person's own feedback text or a provider's message.
  */
@@ -108,7 +116,7 @@ function optOutWords(lead: any): string {
 
 /** What one lead item says. Reads the engagements once; keeps only the few signals the status needs. */
 export function leadSignals(lead: any): LeadSignals {
-  const out: LeadSignals = { sends: [], replies: [] };
+  const out: LeadSignals = { replies: [] };
   if (isDoNotContact(lead)) {
     const at = ms(lead?.contactStatusUpdatedAt);
     if (lead?.contactStatusReason === 'bounced') {
@@ -122,9 +130,7 @@ export function leadSignals(lead: any): LeadSignals {
   for (const e of engagements) {
     const type = str(e?.eventType);
     const at = ms(e?.createdAt);
-    if (!type) continue;
-    if (SENT_EVENT.test(type)) { if (at !== undefined) out.sends.push(at); continue; }
-    if (at === undefined) continue;
+    if (!type || at === undefined) continue;
     if (type === 'email.received') out.replies.push({ at, label: 'Replied' });
     else if (type === 'lemlist.interested') out.replies.push({ at, label: 'Interested' });
     else if (type === 'lemlist.not_interested') out.replies.push({ at, label: 'Not interested' });
@@ -255,6 +261,7 @@ export function summarizeEnrollment(row: any, sequence: any | null | undefined):
     replyAt: ms(cause.stopAt) ?? ms(cause.at) ?? ms(row?.completedAt),
     replyKind: str(cause.stopKind) || undefined,
     engagementIsReply: engagement.length > 0 && engagement.every((e) => e === 'replied'),
+    exitCauseIsReply: str(cause.cause) === 'reply',
     linkedInReplyAt: ms(row?.linkedInReplyAt),
     completedAt: ms(row?.completedAt),
     lastEmailSentAt: ms(row?.lastEmailSentAt),
@@ -277,41 +284,71 @@ export interface PersonStatus {
   validation: ValidationWord;
   optOutReason: string;
   optOutSince: string;
+  /** Do-not-contact file only: what the reason does and does not mean. */
+  optOutNote: string;
   notes: string[];
 }
 
-const day = (t: number | undefined): string => (t === undefined ? '' : new Date(t).toISOString().slice(0, 10));
+/** How dates are written: YYYY-MM-DD in one time zone (the caller's, sent by the browser; UTC when none was sent or it is not a real zone). */
+export interface DateOptions { timeZone?: string }
+
+/** The zone itself when it is a time zone this server knows (IANA name such as America/New_York), else undefined. */
+export function knownTimeZone(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value.trim() || value.length > 64) return undefined;
+  try {
+    return new Intl.DateTimeFormat('en-US', { timeZone: value.trim() }).resolvedOptions().timeZone;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A function writing a time (ms) as YYYY-MM-DD in the zone; '' for no time. */
+const formats = new Map<string, Intl.DateTimeFormat>();
+export function dayWriter(opts: DateOptions = {}): (t: number | undefined) => string {
+  const asked = typeof opts.timeZone === 'string' ? opts.timeZone : '';
+  let format = formats.get(asked);
+  if (!format) {
+    format = new Intl.DateTimeFormat('en-US', { timeZone: knownTimeZone(asked) ?? 'UTC', year: 'numeric', month: '2-digit', day: '2-digit' });
+    if (formats.size > 500) formats.clear();
+    formats.set(asked, format);
+  }
+  const f = format;
+  return (t) => {
+    if (t === undefined || !Number.isFinite(t)) return '';
+    const parts = Object.fromEntries(f.formatToParts(new Date(t)).map((x) => [x.type, x.value]));
+    return `${parts.year}-${parts.month}-${parts.day}`;
+  };
+}
+
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 /**
- * The distinct emails we have a record of for one person, and the last one's time. Provider ids join the sent-message ledger to the enrollment's own
- * record of its sends; a record that has only a time (the enrollment's last send, an agent-logged send) counts unless a counted send lies within 10 minutes.
+ * The emails we have a record of for one person, and the last one's time. Counted: every send an enrollment recorded (`emailSends`, by message id), and every
+ * sent-email record with a provider id that is not one of those (a direct, group or agent send). A record with no id cannot be told apart from a sequence send,
+ * so it is not counted (its time still dates the last email). The sent-email record starts late and can miss sends, so a count is a floor, never proof that
+ * nothing was sent: the status never rests on its absence.
  */
 export function countSends(p: Person): { count: number; last?: number } {
   const ids = new Set<string>();
-  const timed: number[] = [];
-  let count = 0;
-  for (const row of p.ledger) {
-    if (row.id) { if (ids.has(row.id)) continue; ids.add(row.id); }
-    count++;
-    timed.push(row.at);
-  }
-  for (const e of p.enrollments) for (const id of e.emailSendIds) if (!ids.has(id)) { ids.add(id); count++; }
-  const loose = [
+  for (const e of p.enrollments) for (const id of e.emailSendIds) ids.add(id);
+  for (const row of p.ledger) if (row.id) ids.add(row.id);
+  const times = [
+    ...p.ledger.map((r) => r.at),
     ...p.enrollments.map((e) => e.lastEmailSentAt).filter((t): t is number => t !== undefined),
-    ...p.signals.flatMap((s) => s.sends),
-  ].sort((a, b) => a - b);
-  for (const t of loose) {
-    if (timed.some((u) => Math.abs(u - t) <= SAME_SEND_WINDOW_MS)) continue;
-    timed.push(t);
-    count++;
-  }
-  const last = timed.length ? Math.max(...timed) : undefined;
-  return { count, last };
+  ];
+  return { count: ids.size, last: times.length ? Math.max(...times) : undefined };
 }
 
+export const REASON_UNSUBSCRIBED = 'Unsubscribed';
+const REASON_OTHER_COPY = 'Opted out or marked do not contact in another list';
+const REASON_UNSURE = 'Could not be checked against your do-not-contact records';
+const NOTE_EMAIL_ONLY = 'Unsubscribed from email. That is not a phone opt-out, but they are kept off the call list to be safe: check with your team before calling.';
+const NOTE_UNSURE = 'So many contacts share this address that not all of them could be checked, so this person is kept off the call list to be safe.';
+const NOTE_ENGAGED = 'The sequence stopped after a reply, an open or a click; the record does not say which.';
+
 /** The person's outreach status. Strongest first: opted out, bounced, replied, emailed, waiting for the first email, not emailed. */
-export function decideStatus(p: Person): PersonStatus {
+export function decideStatus(p: Person, opts: DateOptions = {}): PersonStatus {
+  const day = dayWriter(opts);
   const notes = [...p.notes];
   const validation = combineValidation(p.validations);
   const sends = countSends(p);
@@ -322,13 +359,17 @@ export function decideStatus(p: Person): PersonStatus {
   for (const s of p.signals) if (s.stopCopy?.kind === 'asked_to_stop') optOuts.push({ at: s.stopCopy.at, reason: 'Asked us to stop' });
   if (p.stop?.kind === 'asked_to_stop') optOuts.push({ at: p.stop.at, reason: 'Asked us to stop' });
   for (const e of p.enrollments) {
-    if (e.status === 'unsubscribed') optOuts.push({ at: e.completedAt, reason: 'Unsubscribed' });
+    if (e.status === 'unsubscribed') optOuts.push({ at: e.completedAt, reason: REASON_UNSUBSCRIBED });
     if (e.exitReason === 'replied' && e.replyKind === 'asked_to_stop') optOuts.push({ at: e.replyAt, reason: 'Asked us to stop' });
   }
+  // The account-wide check (every copy of the address, also in lists not exported, also teammates' lists). Undated, so a dated reason of a copy read here wins.
+  if (p.verdict?.optedOut && optOuts.length === 0) optOuts.push({ reason: REASON_OTHER_COPY });
+  if (p.verdict?.unsure && optOuts.length === 0) optOuts.push({ reason: REASON_UNSURE });
 
   const bounces: Bounce[] = [];
   for (const s of p.signals) if (s.bounce) bounces.push(s.bounce);
   for (const e of p.enrollments) if (e.status === 'bounced') bounces.push({ at: e.completedAt, undeliverable: false });
+  if (p.verdict?.bounced && bounces.length === 0) bounces.push({ undeliverable: false });
 
   const replies: Reply[] = [];
   for (const s of p.signals) {
@@ -338,29 +379,37 @@ export function decideStatus(p: Person): PersonStatus {
   if (p.stop && p.stop.kind !== 'asked_to_stop') replies.push({ at: p.stop.at ?? 0, label: p.stop.kind === 'not_interested' ? 'Not interested' : 'Replied' });
   for (const e of p.enrollments) {
     if (e.exitReason === 'replied' && e.replyKind !== 'asked_to_stop') replies.push({ at: e.replyAt ?? 0, label: e.replyKind === 'not_interested' ? 'Not interested' : 'Replied' });
-    if (e.exitReason === 'engagement' && e.engagementIsReply) replies.push({ at: e.completedAt ?? 0, label: 'Replied' });
+    // An engagement exit: a reply when the exit says so, or (older rows, no cause) when the sequence stops on replies alone. Otherwise it may have been an
+    // open or a click: shown as such, never hidden and never called a reply.
+    if (e.exitReason === 'engagement') {
+      replies.push({ at: e.replyAt ?? e.completedAt ?? 0, label: e.exitCauseIsReply || e.engagementIsReply ? 'Replied' : 'Replied or engaged' });
+    }
     if (e.linkedInReplyAt !== undefined) replies.push({ at: e.linkedInReplyAt, label: 'Replied on LinkedIn' });
   }
 
   const pushed = p.signals.map((s) => s.pushedTo).find(Boolean);
-  if (pushed && sends.count === 0) notes.push(`In a ${pushed} campaign: ${pushed} sends those emails and AgentWeb has no record of them`);
+  if (pushed && sends.count === 0 && sends.last === undefined) notes.push(`In a ${pushed} campaign: ${pushed} sends those emails and AgentWeb has no record of them`);
 
   const base = {
-    lastEmailed: day(sends.last), emailsSent: sends.count, nextScheduled: '', repliedOn: '', reply: '', validation, optOutReason: '', optOutSince: '', notes,
+    lastEmailed: day(sends.last), emailsSent: sends.count, nextScheduled: '', repliedOn: '', reply: '', validation, optOutReason: '', optOutSince: '', optOutNote: '', notes,
   };
 
   if (optOuts.length > 0) {
     // The reason shown is the latest dated one (an undated one only when none is dated).
     const pick = [...optOuts].sort((a, b) => (b.at ?? -Infinity) - (a.at ?? -Infinity))[0];
-    return { ...base, category: 'opted_out', status: 'Opted out – do not contact', optOutReason: pick.reason, optOutSince: day(pick.at) };
+    const optOutNote = pick.reason === REASON_UNSUBSCRIBED ? NOTE_EMAIL_ONLY : pick.reason === REASON_UNSURE ? NOTE_UNSURE : '';
+    return { ...base, category: 'opted_out', status: 'Opted out – do not contact', optOutReason: pick.reason, optOutSince: day(pick.at), optOutNote };
   }
 
-  const latestReply = replies.length ? [...replies].sort((a, b) => b.at - a.at)[0] : undefined;
-  // A labelled reply (Interested / Not interested) says more than a bare "replied" of the same person: show the latest label there is.
-  const labelled = [...replies].filter((r) => r.label === 'Interested' || r.label === 'Not interested').sort((a, b) => b.at - a.at)[0];
+  // A real reply says more than "replied or engaged"; a labelled reply (Interested / Not interested) more than a bare "replied" of the same person.
+  const byTime = (a: Reply, b: Reply) => b.at - a.at;
+  const real = replies.filter((r) => r.label !== 'Replied or engaged').sort(byTime);
+  const labelled = real.filter((r) => r.label === 'Interested' || r.label === 'Not interested')[0];
+  const latestReply = real[0] ?? [...replies].sort(byTime)[0];
   const replyWords = latestReply ? (labelled?.label ?? latestReply.label) : '';
   const replyDay = latestReply && latestReply.at > 0 ? day(latestReply.at) : '';
   const withReply = latestReply ? { repliedOn: replyDay, reply: replyWords } : {};
+  if (replyWords === 'Replied or engaged') notes.push(NOTE_ENGAGED);
 
   if (bounces.length > 0) {
     const undeliverable = bounces.every((b) => b.undeliverable);
@@ -373,11 +422,14 @@ export function decideStatus(p: Person): PersonStatus {
   const nextScheduled = scheduled ? day(ms(scheduled)) : active.length > 0 ? (active.every((e) => e.held) ? 'On hold' : 'After a LinkedIn step') : '';
 
   if (latestReply) {
-    return { ...base, ...withReply, nextScheduled, category: 'replied', status: `Replied${replyDay ? ` – ${replyDay}` : ''}, ${replyWords}` };
+    const status = replyWords === 'Replied or engaged'
+      ? `Replied or engaged${replyDay ? ` – ${replyDay}` : ''}`
+      : `Replied${replyDay ? ` – ${replyDay}` : ''}, ${replyWords}`;
+    return { ...base, ...withReply, nextScheduled, category: 'replied', status };
   }
-  if (sends.count > 0) {
-    const lastPart = sends.last !== undefined ? `last ${day(sends.last)}, ` : '';
-    return { ...base, nextScheduled, category: 'emailed', status: `Emailed – ${lastPart}${plural(sends.count, 'email', 'emails')}` };
+  if (sends.count > 0 || sends.last !== undefined) {
+    const parts = [sends.last !== undefined ? `last ${day(sends.last)}` : '', sends.count > 0 ? plural(sends.count, 'email', 'emails') : ''].filter(Boolean);
+    return { ...base, nextScheduled, category: 'emailed', status: `Emailed – ${parts.join(', ')}` };
   }
   if (active.length > 0) {
     const when = scheduled ? `scheduled ${day(ms(scheduled))}` : nextScheduled === 'On hold' ? 'on hold' : 'after a LinkedIn step';
@@ -389,13 +441,21 @@ export function decideStatus(p: Person): PersonStatus {
 // ─── CSV ──────────────────────────────────────────────────────────────────────
 
 /**
+ * A phone number as people write it: digits, spaces, + ( ) . - and an extension (x 12, ext. 12). Such a value cannot run anything in a spreadsheet, and a
+ * dialer importing the file needs it exactly as written, so it is never prefixed. It must hold a digit and may not start with a tab or a line break.
+ */
+const MAX_PHONE_LENGTH = 40;
+const PHONE_SHAPED = /^ *[+(]?[0-9 ().+-]*[0-9][0-9 ().+-]*(?:(?:x|ext\.?|extension) *[0-9]+)? *$/i;
+
+/**
  * One CSV cell. A value a spreadsheet would run as a formula (first character, or first after leading spaces, is = + - @; or it starts with a tab or a
- * carriage return) is turned into text with a leading apostrophe. Every cell is quoted, quotes doubled; NUL characters are dropped.
+ * carriage return) is turned into text with a leading apostrophe, unless it is shaped like a phone number (above). Every cell is quoted, quotes doubled;
+ * NUL characters are dropped.
  */
 export function csvCell(value: unknown): string {
   let s = value === null || value === undefined ? '' : String(value);
   s = s.replace(/\u0000/g, '');
-  if (/^[\t\r]/.test(s) || /^\s*[=+\-@]/.test(s)) s = `'${s}`;
+  if ((/^[\t\r]/.test(s) || /^\s*[=+\-@]/.test(s)) && !(s.length <= MAX_PHONE_LENGTH && PHONE_SHAPED.test(s))) s = `'${s}`;
   return `"${s.replace(/"/g, '""')}"`;
 }
 
@@ -403,11 +463,11 @@ export const csvRow = (cells: unknown[]): string => cells.map(csvCell).join(',')
 
 export const CALL_LIST_COLUMNS = [
   'First name', 'Last name', 'Title', 'Company', 'Email', 'Phone', 'LinkedIn', 'Location', 'List', 'Sequence',
-  'Outreach status', 'Last emailed', 'Emails sent', 'Next email scheduled', 'Replied on', 'Reply', 'Email check', 'Linked to HubSpot', 'Notes',
+  'Outreach status', 'Last emailed', 'Emails we have a record of', 'Next email scheduled', 'Replied on', 'Reply', 'Email check', 'Linked to HubSpot', 'Notes',
 ] as const;
 
 export const DO_NOT_CONTACT_COLUMNS = [
-  'First name', 'Last name', 'Title', 'Company', 'Email', 'Phone', 'LinkedIn', 'List', 'Sequence', 'Do not contact because', 'Since',
+  'First name', 'Last name', 'Title', 'Company', 'Email', 'Phone', 'LinkedIn', 'List', 'Sequence', 'Do not contact because', 'Since', 'Notes',
 ] as const;
 
 export function callListCells(p: Person, s: PersonStatus): unknown[] {
@@ -419,16 +479,16 @@ export function callListCells(p: Person, s: PersonStatus): unknown[] {
 }
 
 export function doNotContactCells(p: Person, s: PersonStatus): unknown[] {
-  return [p.firstName, p.lastName, p.title, p.company, p.email, p.phone, p.linkedin, p.lists.join('; '), p.sequences.join('; '), s.optOutReason, s.optOutSince];
+  return [p.firstName, p.lastName, p.title, p.company, p.email, p.phone, p.linkedin, p.lists.join('; '), p.sequences.join('; '), s.optOutReason, s.optOutSince, s.optOutNote];
 }
 
 /** The two files' text: UTF-8 with a byte order mark (spreadsheets then read accents and other scripts right), CRLF line ends. */
-export function buildCsvFiles(people: Person[]): { callList: string; doNotContact: string; callListRows: number; doNotContactRows: number; byCategory: Record<Category, number> } {
+export function buildCsvFiles(people: Person[], opts: DateOptions = {}): { callList: string; doNotContact: string; callListRows: number; doNotContactRows: number; byCategory: Record<Category, number> } {
   const call: string[] = [csvRow([...CALL_LIST_COLUMNS])];
   const dnc: string[] = [csvRow([...DO_NOT_CONTACT_COLUMNS])];
   const byCategory: Record<Category, number> = { opted_out: 0, bounced: 0, replied: 0, emailed: 0, waiting: 0, not_emailed: 0 };
   for (const p of people) {
-    const s = decideStatus(p);
+    const s = decideStatus(p, opts);
     byCategory[s.category]++;
     if (s.category === 'opted_out') dnc.push(csvRow(doNotContactCells(p, s)));
     else call.push(csvRow(callListCells(p, s)));
