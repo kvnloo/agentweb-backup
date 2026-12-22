@@ -86,7 +86,7 @@ function numberOrNull(value: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 const stringOrNull = (value: unknown): string | null => (typeof value === 'string' && value ? value : null);
-const rowsOf = (res: any): any[] => (Array.isArray(res?.data) ? res.data : []).filter((r: any) => r && typeof r === 'object' && !Array.isArray(r));
+const rowsOf = (res: any): any[] => res.data.filter((r: any) => r && typeof r === 'object' && !Array.isArray(r));
 
 /** Only when Meta says there is another page; the `next` URL itself carries the access token. */
 function nextCursor(res: any): string | undefined {
@@ -146,6 +146,8 @@ export async function runMetaAssetLibraryTool(
   let res: any;
   try {
     res = await deps.readAccountGraph(userId, accountId, images ? 'adimages' : 'advideos', params);
+    // An answer with no row list is a failed read, not an empty library: the caller would upload everything again.
+    if (!Array.isArray(res?.data)) throw new Error('Meta request failed');
   } catch (error: any) {
     // Re-thrown as a refusal with Meta's own message only (never the request, which holds the token).
     throw new MetaToolkitRefusal(`Could not read the ${images ? 'image' : 'video'} library from Meta: ${error?.metaError?.message || error?.message || 'Meta request failed'}.`);

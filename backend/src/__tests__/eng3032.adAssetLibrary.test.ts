@@ -103,9 +103,31 @@ describe('ENG-3032 ads_get_ad_videos', () => {
   });
 
   it('an empty library and malformed rows do not throw', async () => {
-    const readAccountGraph = jest.fn().mockResolvedValueOnce({}).mockResolvedValueOnce({ data: [null, 'x', []] });
+    const readAccountGraph = jest.fn().mockResolvedValueOnce({ data: [] }).mockResolvedValueOnce({ data: [null, 'x', []] });
     expect(await runMetaAssetLibraryTool('ads_get_ad_videos', 'u', '9', {}, { readAccountGraph })).toEqual({ account_id: '9', videos: [], count: 0 });
     expect(await runMetaAssetLibraryTool('ads_get_ad_videos', 'u', '9', {}, { readAccountGraph })).toEqual({ account_id: '9', videos: [], count: 0 });
+  });
+});
+
+describe('ENG-3032 an answer with no row list is a failed read, not an empty library', () => {
+  const unreadable: Array<[string, unknown]> = [
+    ['{}', {}],
+    ['a null list', { data: null }],
+    ['an object instead of a list', { data: { hash: 'h' } }],
+    ['an empty body', ''],
+    ['a null body', null],
+    ['an HTML page', '<html></html>'],
+    ['a 200 carrying an error', { error: { message: 'x' } }],
+  ];
+  it.each(unreadable)('images: %s', async (_label, body) => {
+    const failure = await runMetaAssetLibraryTool('ads_get_ad_images', 'u', '9', {}, { readAccountGraph: jest.fn().mockResolvedValue(body) }).catch((e) => e);
+    expect(failure).toBeInstanceOf(MetaToolkitRefusal);
+    expect(failure.message).toBe('Could not read the image library from Meta: Meta request failed.');
+  });
+  it.each(unreadable)('videos: %s', async (_label, body) => {
+    const failure = await runMetaAssetLibraryTool('ads_get_ad_videos', 'u', '9', {}, { readAccountGraph: jest.fn().mockResolvedValue(body) }).catch((e) => e);
+    expect(failure).toBeInstanceOf(MetaToolkitRefusal);
+    expect(failure.message).toBe('Could not read the video library from Meta: Meta request failed.');
   });
 });
 
