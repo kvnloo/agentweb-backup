@@ -1,0 +1,52 @@
+name: Backend typecheck
+
+# Full `tsc --noEmit`, test files included. It needs about 6.5 GB, more than the
+# swarm box usually has free. Run by hand for evidence; it is not a PR gate
+# (ENG-1463). The PR trigger covers changes to this file only.
+#   gh workflow run backend-typecheck.yml -f ref=<sha or branch>
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref or full SHA to typecheck'
+        required: true
+        default: main
+        type: string
+  pull_request:
+    paths:
+      - '.github/workflows/backend-typecheck.yml'
+
+concurrency:
+  group: backend-typecheck-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  typecheck:
+    name: Full backend typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Install dependencies
+        working-directory: backend
+        run: npm ci
+      - name: Typecheck source and tests
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          free -m
+          if npm run typecheck; then result=PASS; else result=FAIL; fi
+          echo "Full backend typecheck $result at $sha" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$result" = PASS ]
