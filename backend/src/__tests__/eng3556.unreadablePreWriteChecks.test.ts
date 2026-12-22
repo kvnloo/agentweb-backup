@@ -1,8 +1,15 @@
-// ENG-3556: a Meta answer without a list is a failed read. The checks before a boost must
-// say so, not that the customer's Instagram account, Page or post is missing.
+// ENG-3556: a Meta answer without a list is a failed read. The checks before a boost or an ad
+// set must say so, not that the customer's account, Page, post, conversion or pixel event is missing.
 jest.mock('../config/jwt', () => ({ getJwtSecret: () => 'test-secret' }));
+const mockGet = jest.fn();
+jest.mock('axios', () => {
+  const actual = jest.requireActual('axios');
+  return { ...actual, __esModule: true, default: Object.assign(Object.create(actual.default ?? actual), { get: mockGet }), get: mockGet };
+});
 
+import { AgentModeService } from '../services/agentModeService';
 import { runMetaBoostTool, type MetaBoostDeps } from '../mcp/metaToolkitBoost';
+import { assertOptimisationEventConfigured } from '../mcp/metaToolkitConversionGate';
 
 const UNREADABLE: Array<[string, any]> = [
   ['null', null],
@@ -51,5 +58,45 @@ describe('ENG-3556 ads_boost_ig_post', () => {
     ['555/media', 'Post 9001 was not found among the recent posts of Instagram account 555. Nothing was changed.'],
   ])('a real empty list from %s keeps its message', async (path, message) => {
     expect(await boost({ [path]: { data: [] } })).toBe(message);
+  });
+});
+
+// The real lookup and the real signals read; only the HTTP answer and the credentials are fake.
+describe('ENG-3556 conversion check before an ad set', () => {
+  const COULD_NOT_CHECK = 'Could not check the optimisation event with Meta right now (Meta read failed). Nothing was sent; try again shortly.';
+  const conversion = { custom_conversion_id: '42' };
+  const pixelEvent = { pixel_id: '9', custom_event_type: 'OTHER', custom_event_str: 'BookedCall' };
+
+  async function check(promoted: any, answer: (path: string, params: any) => any) {
+    mockGet.mockReset().mockImplementation(async (url: string, config: any) => {
+      const path = url.replace(/^https:\/\/graph\.facebook\.com\/[^/]+\//, '');
+      return { data: path === 'act_123/adspixels' ? { data: [{ id: '9' }] } : answer(path, config.params) };
+    });
+    const service = { getMetaCredentials: async () => ({ accountId: '123', accessToken: 'tok' }) };
+    const lookup = await AgentModeService.prototype.toolkitMetaConversionLookup.call(service as any, 'u1', '123');
+    return assertOptimisationEventConfigured(promoted, lookup).then(() => 'allowed', (e) => e.message);
+  }
+
+  it.each(UNREADABLE)('custom conversions: %s is a failed read', async (_label, body) => {
+    expect(await check(conversion, () => body)).toBe(COULD_NOT_CHECK);
+  });
+
+  it.each(UNREADABLE)('pixel events: %s is a failed read', async (_label, body) => {
+    expect(await check(pixelEvent, () => body)).toBe(COULD_NOT_CHECK);
+  });
+
+  it('an unreadable second page of custom conversions is a failed read', async () => {
+    const first = { data: [{ id: '1' }], paging: { cursors: { after: 'c1' }, next: 'https://graph.facebook.com/next' } };
+    expect(await check(conversion, (_path, params) => (params.after === 'c1' ? {} : first))).toBe(COULD_NOT_CHECK);
+  });
+
+  it('a real empty list keeps today\'s messages', async () => {
+    expect(await check(conversion, () => ({ data: [] }))).toMatch(/^Custom conversion 42 is not configured in this ad account\./);
+    expect(await check(pixelEvent, () => ({ data: [] }))).toMatch(/^Pixel 9 has not reported a "BookedCall" event/);
+  });
+
+  it('a configured conversion and a reported event still pass', async () => {
+    expect(await check(conversion, () => ({ data: [{ id: '42' }] }))).toBe('allowed');
+    expect(await check(pixelEvent, () => ({ data: [{ data: [{ value: 'BookedCall', count: 2 }] }] }))).toBe('allowed');
   });
 });

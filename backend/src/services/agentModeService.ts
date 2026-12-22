@@ -16642,6 +16642,8 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     const read = async (name: string, args: any) => {
       const body: any = await executeSignalsRead(name, args, credentials);
       if (body?.success === false) throw new Error(body.message || 'Meta read failed');
+      // ENG-3556: an answer without a list is a failed read, not "nothing is configured".
+      if (!Array.isArray(body?.data)) throw new Error('Meta read failed');
       return body;
     };
     return {
@@ -16650,7 +16652,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         let after: string | undefined;
         for (let pages = 0; pages < 20; pages += 1) {
           const body = await read('ads_get_customconversions', after ? { after } : {});
-          all.push(...(Array.isArray(body?.data) ? body.data : []));
+          all.push(...body.data);
           const next = body?.paging?.has_next ? body?.paging?.cursors?.after : undefined;
           if (typeof next !== 'string' || !next) break;
           after = next;
