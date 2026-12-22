@@ -157,16 +157,17 @@ export async function xAccessToken(
 /**
  * After a 401 on some call: has the user's X login really been revoked? One 401 is not proof. It
  * can also be a single badly signed request, or our own app keys being refused, and acting on it
- * would then disconnect customers whose login is fine. True only when a plain read of the ad
- * account is refused with 401 as well while X still accepts the app keys on their own.
+ * would then disconnect customers whose login is fine. True only when listing the login's ad
+ * accounts (the connect flow's own first read) is refused with 401 as well, while X still accepts
+ * the app keys on their own. The list, not one account: a single refused account is not a dead login.
  */
 export async function confirmXLoginRevoked(
-  session: { accountId: string; credentials: OAuth1Credentials; fetchImpl?: XFetch },
+  session: { credentials: OAuth1Credentials; fetchImpl?: XFetch },
   callbackUrl: string,
 ): Promise<boolean> {
-  const { accountId, credentials, fetchImpl } = session;
+  const { credentials, fetchImpl } = session;
   try {
-    await xAdsRequest({ path: `/accounts/${encodeURIComponent(accountId)}`, credentials, fetchImpl });
+    await xAdsRequest({ path: '/accounts', credentials, fetchImpl });
     return false;
   } catch (error) {
     if (!(error instanceof XAdsApiError) || error.status !== 401) return false;

@@ -3,8 +3,8 @@
 `needs_reconnect` on an `x_ads` row was read by `xAdsConnectionIsUsable` but nothing ever set it, so
 a 401 from X surfaced as "internal error (XAdsApiError) before Meta answered".
 
-`xAdsToolkitGateway.ts` now handles a 401: `confirmXLoginRevoked` (`xAdsClient.ts`) re-reads the ad
-account and checks that X still accepts our app keys. Only when the login alone is refused does it
+`xAdsToolkitGateway.ts` now handles a 401: `confirmXLoginRevoked` (`xAdsClient.ts`) lists the
+login's ad accounts and checks that X still accepts our app keys. Only when the login alone is refused does it
 set `needs_reconnect`, on every row of that owner holding the same token. If our app keys are what
 X refuses, no customer is marked.
 

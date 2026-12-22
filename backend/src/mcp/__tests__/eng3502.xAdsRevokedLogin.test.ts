@@ -36,10 +36,10 @@ const row = (id: string, token = 'user-token', userId = 'u1'): any => ({
     access_token: encryptPassword(token, userId), access_token_secret: encryptPassword('sec', userId) },
 });
 
-interface XWorld { reads?: number; accountRead?: number; put?: number; appKeys?: number; body?: string }
+interface XWorld { reads?: number; accountList?: number; put?: number; appKeys?: number; body?: string }
 let requests: Array<{ method: string; path: string }>;
 
-/** X, by status: every read, the plain account read used as the check, the PUT, and the app-key step. */
+/** X, by status: every read, the account list used as the check, the PUT, and the app-key step. */
 function fakeX(w: XWorld) {
   requests = [];
   (global as any).fetch = jest.fn(async (raw: string, init: any) => {
@@ -57,7 +57,7 @@ function fakeX(w: XWorld) {
       return reply(w.appKeys ?? 200, 'oauth_token=rt&oauth_token_secret=rs&oauth_callback_confirmed=true');
     }
     if (init.method === 'PUT') return reply(w.put ?? 200, { data: {} });
-    if (/\/accounts\/[^/]+$/.test(url.pathname)) return reply(w.accountRead ?? w.reads ?? 200, { data: { id: 'acc1' } });
+    if (url.pathname.endsWith('/accounts')) return reply(w.accountList ?? w.reads ?? 200, { data: [{ id: 'acc1' }] });
     return reply(w.reads ?? 200, { data: { id: 'c1', name: 'Launch', entity_status: 'ACTIVE' } });
   });
 }
@@ -108,7 +108,7 @@ describe('ENG-3502 a revoked X login', () => {
     const preview: any = await call('x_ads_write', PAUSE, deps);
     expect(preview.status).toBe('PREVIEW');
 
-    fakeX({ put: 401, accountRead: 401 });
+    fakeX({ put: 401, accountList: 401 });
     expectReconnect(await failure(call('x_ads_write', { ...PAUSE, confirm: true, preview_token: preview.preview_token }, deps)));
     expect(requests.filter((r) => r.method === 'PUT')).toHaveLength(1);
     expect(deps.recordWrite).not.toHaveBeenCalled();
@@ -156,9 +156,9 @@ describe('ENG-3502 a revoked X login', () => {
 
 describe('ENG-3502 a healthy login is never marked', () => {
   it.each<[string, XWorld]>([
-    ['one 401, but the account still reads', { reads: 401, accountRead: 200 }],
+    ['this ad account is refused, but the login still lists its accounts', { reads: 401, accountList: 200 }],
     ['X refuses our app keys too', { reads: 401, appKeys: 401 }],
-    ['the check gets no answer', { reads: 401, accountRead: 0 }],
+    ['the check gets no answer', { reads: 401, accountList: 0 }],
     ['the app-key step fails on X\'s side', { reads: 401, appKeys: 503 }],
     ['403', { reads: 403 }],
     ['429', { reads: 429 }],
