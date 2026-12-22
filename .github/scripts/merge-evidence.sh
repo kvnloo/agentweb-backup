@@ -647,8 +647,10 @@ fi
 # AND name AND a non-completed status AND started_at older than the threshold.
 # A fresh Opslane run still holds as PENDING; a completed Opslane failure still
 # blocks; no other app's run is touched. A dropped run is not evidence.
+# 60 minutes, not 30 (ENG-3509): 6 of 27 recent finished runs took 30 to 39
+# minutes and 4 of those 6 found problems, so 30 passed PRs still under test.
 # MERGE_EVIDENCE_NOW (epoch seconds) exists only so the test suite can pin time.
-OPSLANE_STALE_MINUTES="${MERGE_EVIDENCE_OPSLANE_STALE_MINUTES:-30}"
+OPSLANE_STALE_MINUTES="${MERGE_EVIDENCE_OPSLANE_STALE_MINUTES:-60}"
 if ! grep -qE '^[0-9]+$' <<<"${OPSLANE_STALE_MINUTES}"; then
   hard_fail "MERGE_EVIDENCE_OPSLANE_STALE_MINUTES must be a whole number of minutes, got '${OPSLANE_STALE_MINUTES}'"
 fi
