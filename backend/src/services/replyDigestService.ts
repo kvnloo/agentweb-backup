@@ -29,6 +29,8 @@ export const MAX_PERIOD_MS = 8 * DAY_MS;
 /** A digest sent this long after its slot or later says it is late. */
 const LATE_AFTER_MS = 15 * 60 * 1000;
 const SLOT_TTL_DAYS = 30;
+/** A period ends this long before the run: an exit written just before it may not be readable from the index yet, and the next period starts here. */
+export const INGEST_LAG_MS = 30_000;
 
 export type SkipReason = 'not_a_member' | 'address_bounced' | 'notifications_off' | 'no_address' | 'nothing_new' | 'send_failed';
 
@@ -42,7 +44,8 @@ export interface RunDeps {
   claimSlot(scope: DigestScope, slotIso: string, value: Record<string, unknown>): Promise<boolean>;
   /** Records how the claimed slot went (best effort). */
   markSlot(scope: DigestScope, slotIso: string, value: Record<string, unknown>): Promise<void>;
-  collect(account: DigestAccount, sinceMs: number, untilMs: number): Promise<CollectedDigest>;
+  /** `textWanted(ownerUserId)`: whether anyone getting this digest may read the reply text of that member's sequences (else their mailbox is not read). */
+  collect(account: DigestAccount, sinceMs: number, untilMs: number, textWanted?: (ownerUserId: string) => boolean): Promise<CollectedDigest>;
   /** 'failed' (or a throw) when it could not be sent. */
   sendEmail(to: string, subject: string, text: string, html: string, headers?: Record<string, string>): Promise<string | void>;
   canReadList(userId: string, listOwnerId: string, listId: string): Promise<boolean>;
@@ -136,11 +139,14 @@ export async function runScheduledDigest(scope: DigestScope, deps: RunDeps): Pro
   // From here on this run alone owns the slot: whatever happens, it is not sent again.
   try {
     const [account, state] = await Promise.all([deps.accountOfScope(scope), deps.readState(scope)]);
-    const end = now;
+    const end = now - INGEST_LAG_MS;
     const start = periodStartFor(slot, end, config, state);
     const { recipients, skipped } = resolveRecipients(config, account);
     const done = async (status: string, sent: number, failed = 0) => {
-      const next: DigestState = { lastSlot: slotIso, lastPeriodEnd: new Date(end).toISOString(), lastStatus: status, lastSentAt: new Date(now).toISOString(), sent, ...(failed ? { failed } : {}), skipped };
+      // When every copy failed, nobody got this period: the next digest starts where the last one that went out ended (still at most MAX_PERIOD_MS back).
+      // (A first digest that failed leaves none, so the next one covers the usual period.)
+      const periodEnd = sent === 0 && failed > 0 ? state.lastPeriodEnd : new Date(end).toISOString();
+      const next: DigestState = { lastSlot: slotIso, ...(periodEnd ? { lastPeriodEnd: periodEnd } : {}), lastStatus: status, lastSentAt: new Date(now).toISOString(), sent, ...(failed ? { failed } : {}), skipped };
       await deps.writeState(scope, next);
       await deps.markSlot(scope, slotIso, { status, sent, failed, periodStart: new Date(start).toISOString(), periodEnd: next.lastPeriodEnd }).catch(() => undefined);
     };
@@ -149,7 +155,8 @@ export async function runScheduledDigest(scope: DigestScope, deps: RunDeps): Pro
       await done('no_recipients', 0);
       return 'no_recipients';
     }
-    const collected = await deps.collect(account, start, end);
+    const textForAll = recipients.some((r) => canManage(account, r.userId));
+    const collected = await deps.collect(account, start, end, (owner) => textForAll || recipients.some((r) => r.userId === owner));
     const lateFor = now - slot >= LATE_AFTER_MS ? slot : undefined;
     let sent = 0;
     let failed = 0;
@@ -194,7 +201,8 @@ export async function sendTestDigest(userId: string, deps: RunDeps & { accountOf
   const now = deps.now();
   const last = Date.parse(state.lastPeriodEnd ?? '');
   const start = Number.isFinite(last) && last < now && now - last <= MAX_PERIOD_MS ? last : now - DAY_MS;
-  const collected = await deps.collect(account, start, now);
+  const admin = canManage(account, userId);
+  const collected = await deps.collect(account, start, now, (owner) => admin || owner === userId); // a member's test reads only their own mailbox
   const items = await itemsFor(collected, userId, account, deps);
   const built = buildDigestEmail({ items, periodStart: start, periodEnd: now, timeZone, truncated: collected.truncated, portalUrl: deps.portalUrl, test: true });
   const ok = await sendTo({ userId, email }, built, deps, `[replyDigest] test ${scopeKey(account.scope)}`);
@@ -249,7 +257,7 @@ export async function realRunDeps(): Promise<RunDeps & { accountOfUser(userId: s
     readConfig, readState, writeState, accountOfScope, accountOfUser,
     claimSlot: (scope, slotIso, value) => settingsService.setSettingIfAbsent(slotName(scope, slotIso), JSON.stringify(value), 'Claim of one scheduled reply digest (sent at most once).', 'system', ttl()),
     markSlot: async (scope, slotIso, value) => { await settingsService.setSetting(slotName(scope, slotIso), JSON.stringify(value), 'Claim of one scheduled reply digest (sent at most once).', 'system', ttl()); },
-    collect: (account, since, until) => collectDigest(account, since, until, collectDeps),
+    collect: (account, since, until, textWanted) => collectDigest(account, since, until, collectDeps, Date.now, textWanted),
     sendEmail: (to, subject, text, html, headers) => emailService.sendEmail(to, subject, text, html, undefined, headers),
     canReadList: (userId, listOwnerId) => canAccessCrmList(userId, { userId: listOwnerId }),
     stopUrl: (scope, userId) => stopUrl(scope, userId),

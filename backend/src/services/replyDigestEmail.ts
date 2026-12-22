@@ -36,11 +36,13 @@ export interface DigestEmail { subject: string; text: string; html: string }
 export const PRODUCT_NAME = 'AgentWeb daily reply digest';
 const TAG: Record<DigestCategory, string> = {
   replied: 'Replied', not_interested: 'Not interested', replied_or_engaged: 'Replied or engaged', asked_to_stop: 'Asked to stop', unsubscribed: 'Unsubscribed', bounced: 'Bounced',
+  engaged: 'Opened or clicked',
 };
 const ACTIVITY_GROUPS: Array<{ category: DigestCategory; title: string }> = [
   { category: 'asked_to_stop', title: 'Asked to stop' },
   { category: 'unsubscribed', title: 'Unsubscribed' },
   { category: 'bounced', title: 'Bounced' },
+  { category: 'engaged', title: 'Sequence stopped after an open or click' },
 ];
 export const COPY = {
   intro: 'Here is what happened to your sequence emails since your last digest.',
@@ -64,7 +66,7 @@ export function contactUrl(portalUrl: string, item: Pick<DigestItem, 'listId' | 
 
 /** What the digest calls the person: name (else address, else a fixed phrase), one safe line; a name that looks like a link is defanged. */
 export function personLabel(item: Pick<DigestItem, 'leadName' | 'leadEmail'>): string {
-  return defangLinks(oneLine(item.leadName, 80)) || oneLine(item.leadEmail, 120) || 'A person you emailed';
+  return defangLinks(oneLine(item.leadName, 80)) || defangLinks(oneLine(item.leadEmail, 120)) || 'A person you emailed';
 }
 const companyOf = (item: DigestItem): string => defangLinks(oneLine(item.company, 80));
 

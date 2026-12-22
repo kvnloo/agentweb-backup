@@ -436,6 +436,7 @@ const publicSubscriberBody = (limit: string) => [
 ];
 app.use(/^\/api\/tasks\/+[^\/]+\/+(?:subscribers\/+(?:join|confirm)|resubscribe)\/*$/i, ...publicSubscriberBody("8kb"));
 app.use(/^\/api\/tasks\/+[^\/]+\/+unsubscribe\/*$/i, ...publicSubscriberBody("32kb"));
+app.use("/api/reply-digest/stop", ...publicSubscriberBody("8kb")); // the reply digest's public stop link: a token, nothing more
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
 

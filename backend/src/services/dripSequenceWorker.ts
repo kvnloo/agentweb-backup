@@ -2005,7 +2005,7 @@ async function checkExitConditions(
             ipAddress: detail.ipAddress || null,
           }));
         }
-        // An inbound reply records why (exitCause reply), so it is never mistaken later for an open or a click.
+        // The exit records why (exitCause reply, open or click), so a reply is never mistaken later for an open or a click, nor one for a reply.
         const cause = exitCauseOfTrigger(t);
         return { exit: 'engagement', ...(cause ? { cause } : {}) };
       }

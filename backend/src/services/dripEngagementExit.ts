@@ -120,7 +120,12 @@ export function replyExitCause(extra: Partial<Pick<ExitCause, 'stopAt' | 'stopKi
   return { cause: 'reply', at: new Date().toISOString(), ...extra };
 }
 
-/** The cause of an engagement exit triggered by this stored event: `reply` for an inbound reply (email.received), none for an open or a click. */
+/** The cause of an engagement exit triggered by this stored event: `reply` for an inbound reply (email.received), `open` or `click` for those. */
 export function exitCauseOfTrigger(trigger: { eventType?: unknown } | null | undefined): ExitCause | undefined {
-  return trigger?.eventType === 'email.received' ? replyExitCause() : undefined;
+  switch (trigger?.eventType) {
+    case 'email.received': return replyExitCause();
+    case 'email.opened': return { cause: 'open', at: new Date().toISOString() };
+    case 'email.clicked': return { cause: 'click', at: new Date().toISOString() };
+    default: return undefined;
+  }
 }
