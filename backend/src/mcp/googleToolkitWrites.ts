@@ -1362,8 +1362,7 @@ export async function executeGoogleToolkitWrite(
   let locationNote = '';
   const wantedLocations = (validated.dispatchArgs.location_target_ids as number[] | undefined) ?? [];
   if (verification === 'CONFIRMED' && op === 'CAMPAIGN CREATE' && wantedLocations.length) {
-    // Locations are attached by a second request after the campaign exists; if it did not land,
-    // the campaign would serve in every country, so the approved locations are part of the proof.
+    // Without its locations the campaign would serve in every country, so the approved locations are part of the proof.
     const got: number[] | null = await deps.read(userId, cid, 'campaign_locations', id!).catch(() => null);
     const missing = Array.isArray(got) ? wantedLocations.filter((l) => !got.includes(l)) : wantedLocations;
     if (!Array.isArray(got)) verification = 'UNCONFIRMED';
