@@ -16434,7 +16434,9 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       wrapped.metaError = meta
         ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message, error_user_msg: meta.error_user_msg }
         : null;
+      const status = Number(error?.response?.status);
       wrapped.status = error?.response?.status;
+      wrapped.outcomeUnknown = !error?.response || status >= 500 || status === 408;
       throw wrapped;
     }
   }
