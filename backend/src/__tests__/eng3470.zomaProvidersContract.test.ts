@@ -136,11 +136,12 @@ describe('ENG-3470 Meta asset-tier refusal', () => {
     expect(resolveProviderAccount(META_PROVIDER, [metaAd('4', { token_expires_at: NOW - 1 })], 'act_4', NOW)).toEqual(reconnect);
   });
 
-  it('with no account requested, the asset message is used only when it is the single Meta ad account', () => {
+  it('with no account requested, the asset message is used only when every Meta ad account is asset tier', () => {
     expect(resolveProviderAccount(META_PROVIDER, [revokedAsset], undefined, NOW)).toEqual({ ok: false, kind: 'forbidden', message: META_ADS_ASSET_ACCESS_MESSAGE });
     const generic = { ok: false, kind: 'forbidden', message: 'No usable Meta ad account is connected. Connect or reconnect Meta.' };
-    // Reconnecting never fixes an asset-tier account, so two of them get no reconnect step.
-    expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, revokedAsset], undefined, NOW)).toEqual(generic);
+    // Reconnecting never fixes an asset-tier account, so several of them get the same message as one.
+    const otherAsset = metaAd('6', { ads_scope_revoked_at: NOW - 1, ads_scope_tier: 'asset' });
+    expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, otherAsset], undefined, NOW)).toEqual({ ok: false, kind: 'forbidden', message: META_ADS_ASSET_ACCESS_MESSAGE });
     const reconnect = { ...generic, connectionRecovery: { error: 'authorization_expired', platform: 'meta' } };
     expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, revokedApp], undefined, NOW)).toEqual(reconnect);
     expect(resolveProviderAccount(META_PROVIDER, [revokedApp], undefined, NOW)).toEqual(reconnect);
