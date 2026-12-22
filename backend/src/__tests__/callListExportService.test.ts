@@ -3,7 +3,7 @@
  * so the account boundaries are checked exactly: other accounts' enrollments and sent emails must never show up.
  */
 import { runCallListExport, listCallListExports, CallListError, parseCallListRequest } from '../services/callListExport/callListExportService';
-import type { CallListDeps, CallListHistoryEntry } from '../services/callListExport/callListSources';
+import type { CallListDeps, CallListHistoryEntry, ExpiryBooking } from '../services/callListExport/callListSources';
 import { MAX_PEOPLE } from '../services/callListExport/callListModel';
 
 jest.mock('../services/crmAccessControl', () => ({ CRM_EDITOR_REQUIRED_MESSAGE: 'Only the list owner, the org owner, or a listed CRM editor can do this.' }));
@@ -19,11 +19,15 @@ interface World {
   orgs: Record<string, string>;
   editors: Record<string, string[]>;      // listId -> userIds that may edit besides the owner
   stops?: Map<string, { at?: string; kind: string }> | Error;
+  /** The account-wide do-not-contact check, by lower-cased address (absent: not blocked). An Error makes the check fail. */
+  verdicts?: Map<string, { blocked: boolean; optedOut: boolean; unsure: boolean }> | Error;
 }
 
 function makeDeps(w: World, over: Partial<CallListDeps> = {}) {
   const uploads: Array<{ filename: string; folder: string; text: string }> = [];
   const history: CallListHistoryEntry[] = [];
+  const bookings: ExpiryBooking[] = [];
+  const verdictCalls: Array<{ userIds: string[]; emails: string[] }> = [];
   const page = <T>(items: T[], start: unknown, size = 2) => {
     const from = typeof start === 'number' ? start : 0;
     return { items: items.slice(from, from + size), next: from + size < items.length ? from + size : undefined };
@@ -40,6 +44,12 @@ function makeDeps(w: World, over: Partial<CallListDeps> = {}) {
     getUserOrgId: async (id) => w.orgs[id],
     pageSentMessages: async (partition, start) => page(w.ledger[partition] ?? [], start),
     activeStops: async () => { if (w.stops instanceof Error) throw w.stops; return w.stops ?? new Map(); },
+    addressVerdicts: async (userIds, emails) => {
+      verdictCalls.push({ userIds, emails });
+      if (w.verdicts instanceof Error) throw w.verdicts;
+      return new Map(emails.map((e) => [e, (w.verdicts as Map<string, any> | undefined)?.get(e) ?? { blocked: false, optedOut: false, unsure: false }]));
+    },
+    scheduleExpiry: async (b) => { bookings.push(b); },
     upload: async (content, filename, folder) => { uploads.push({ filename, folder, text: content.toString('utf-8') }); return `${folder}/${filename}`; },
     downloadLink: async (caller, key) => (key.startsWith(`users/${caller}/`) ? `https://signed.example/${key}` : null),
     saveHistory: async (e) => { history.push(e); },
@@ -48,7 +58,7 @@ function makeDeps(w: World, over: Partial<CallListDeps> = {}) {
     randomId: () => 'r4nd0m',
     ...over,
   };
-  return { deps, uploads, history };
+  return { deps, uploads, history, bookings, verdictCalls };
 }
 
 const lead = (listId: string, leadId: string, over: Record<string, any> = {}) => ({
@@ -135,7 +145,7 @@ describe('rows and statuses', () => {
     const call = rowsOf(uploads.find((u) => u.filename.includes('call_list'))!.text);
     const ana = call.find((r) => r.includes('Ana@acme.io'))!;
     expect(ana).toContain('"Fintech CFOs; Fintech CTOs"');
-    expect(ana).toContain(`"'+44 20 7946 0000"`); // the phone from the second copy, neutralised as text
+    expect(ana).toContain(`"+44 20 7946 0000"`); // the phone from the second copy, as written (a phone number cannot run a formula)
     expect(call.find((r) => r.includes('cy@acme.io'))).toContain('Bounced – do not email');
     const dnc = rowsOf(uploads.find((u) => u.filename.includes('do_not_contact'))!.text);
     expect(dnc).toHaveLength(1);
@@ -165,10 +175,10 @@ describe('rows and statuses', () => {
     expect(call).toHaveLength(3);
     expect(call.find((r) => r.includes('kept@acme.io'))).toContain('Waiting for first email – scheduled 2026-12-23');
     expect(call.find((r) => r.includes('deleted@acme.io'))).toContain('No longer in your CRM');
-    expect(call.find((r) => r.includes('deleted@acme.io'))).toContain('Emailed – last 2026-11-02, 1 email');
+    expect(call.find((r) => r.includes('deleted@acme.io'))).toContain('"Emailed – last 2026-11-02"');
     expect(call.find((r) => r.includes('orphan@acme.io'))).toBeDefined();
     expect(uploads[0].text).not.toContain('hidden@acme.io');
-    expect(res.source).toEqual({ type: 'sequence', sequenceId: 'S1', name: 'Q1 outbound' });
+    expect(res.source).toEqual({ type: 'sequences', sequenceIds: ['S1'], names: ['Q1 outbound'] });
   });
 
   it('an enrollment whose sequence was deleted is named "(deleted sequence)" and its sends count', async () => {
@@ -271,7 +281,7 @@ describe('storage and history', () => {
 
   it('history: own exports only, filtered by sequence or list, links only for keys in the caller\'s own folder', async () => {
     const entries: CallListHistoryEntry[] = [
-      { exportId: 'a', exportedAt: '2026-12-21T00:00:00.000Z', exportedBy: CALLER, source: { type: 'sequence', sequenceId: 'S1', name: 'Q1' }, callListCount: 1, doNotContactCount: 0, files: [{ kind: 'call_list', key: `users/${CALLER}/exports/call-lists/a/x.csv`, filename: 'x.csv', rows: 1 }] },
+      { exportId: 'a', exportedAt: '2026-12-21T00:00:00.000Z', exportedBy: CALLER, source: { type: 'sequences', sequenceIds: ['S0', 'S1'], names: ['Q0', 'Q1'] }, callListCount: 1, doNotContactCount: 0, files: [{ kind: 'call_list', key: `users/${CALLER}/exports/call-lists/a/x.csv`, filename: 'x.csv', rows: 1 }] },
       { exportId: 'b', exportedAt: '2026-12-20T00:00:00.000Z', exportedBy: CALLER, source: { type: 'lists', listIds: ['L1', 'L2'], names: [] }, callListCount: 2, doNotContactCount: 0, files: [{ kind: 'call_list', key: 'users/u-other/exports/call-lists/b/y.csv', filename: 'y.csv', rows: 2 }] },
       { exportId: 'c', exportedAt: '2026-12-19T00:00:00.000Z', exportedBy: 'u-other', source: { type: 'lists', listIds: ['L1'], names: [] }, callListCount: 9, doNotContactCount: 0, files: [] },
     ];
@@ -288,5 +298,129 @@ describe('storage and history', () => {
     const res = await runCallListExport(CALLER, { listIds: ['L1'] }, deps);
     expect(res.files[0].downloadUrl).toBeTruthy();
     expect(res.notes.join(' ')).toContain('will not appear under previous exports');
+  });
+});
+
+describe('several sequences in one export (the account owner exporting for the reps)', () => {
+  const seqWorld = () => world({
+    leads: { L1: [lead('L1', 'a'), lead('L1', 'b')], L2: [lead('L2', 'c')] },
+    sequences: [
+      { sequenceId: 'S1', userId: CALLER, name: 'Segment A', steps: [{ channel: 'email' }] },
+      { sequenceId: 'S2', userId: CALLER, name: 'Segment B', steps: [{ channel: 'email' }] },
+      { sequenceId: 'SX', userId: 'u-other', name: 'Theirs', steps: [] },
+    ],
+    enrollments: [
+      { enrollmentId: 'e1', userId: CALLER, sequenceId: 'S1', listId: 'L1', leadId: 'a', leadEmail: 'a@acme.io', status: 'active', currentStep: 0, nextSendAt: '2026-12-23T09:00:00.000Z' },
+      { enrollmentId: 'e2', userId: CALLER, sequenceId: 'S2', listId: 'L1', leadId: 'a', leadEmail: 'a@acme.io', status: 'active', currentStep: 0, nextSendAt: '2026-12-24T09:00:00.000Z' },
+      { enrollmentId: 'e3', userId: CALLER, sequenceId: 'S2', listId: 'L2', leadId: 'c', leadEmail: 'c@acme.io', status: 'active', currentStep: 0, nextSendAt: '2026-12-24T09:00:00.000Z' },
+    ],
+  });
+  it('one row per person across the sequences, every sequence named', async () => {
+    const { deps, uploads } = makeDeps(seqWorld());
+    const res = await runCallListExport(CALLER, { sequenceIds: ['S1', 'S2'] }, deps);
+    expect(res.callListCount).toBe(2);
+    expect(res.source).toEqual({ type: 'sequences', sequenceIds: ['S1', 'S2'], names: ['Segment A', 'Segment B'] });
+    const a = rowsOf(uploads[0].text).find((r) => r.includes('a@acme.io'))!;
+    expect(a).toContain('"Segment A; Segment B"');
+    expect(a).toContain('scheduled 2026-12-23');
+    expect(uploads[0].filename).toMatch(/^2_sequences_call_list_/);
+  });
+  it('one sequence of another account refuses the whole export, before anything is read', async () => {
+    const read = jest.fn();
+    const { deps, uploads } = makeDeps(seqWorld(), { pageSequenceEnrollments: read });
+    await expect(runCallListExport(CALLER, { sequenceIds: ['S1', 'SX'] }, deps)).rejects.toMatchObject({ status: 403 });
+    await expect(runCallListExport(CALLER, { sequenceIds: ['S1', 'nope'] }, deps)).rejects.toMatchObject({ status: 404 });
+    expect(read).not.toHaveBeenCalled();
+    expect(uploads).toHaveLength(0);
+  });
+  it('request shapes: sequenceIds (deduplicated, at most 25) or one sequenceId; never mixed with lists', () => {
+    expect(parseCallListRequest({ sequenceIds: ['S1', 'S1', 'S2'] })).toEqual({ type: 'sequences', sequenceIds: ['S1', 'S2'] });
+    expect(parseCallListRequest({ sequenceId: 'S1' })).toEqual({ type: 'sequences', sequenceIds: ['S1'] });
+    expect(() => parseCallListRequest({ sequenceIds: Array.from({ length: 26 }, (_, i) => `S${i}`) })).toThrow(/At most 25 sequences/);
+    expect(() => parseCallListRequest({ sequenceIds: ['S1'], listIds: ['L1'] })).toThrow(CallListError);
+    expect(() => parseCallListRequest({ sequenceIds: ['S1'], sequenceId: 'S2' })).toThrow(CallListError);
+    expect(() => parseCallListRequest({ sequenceIds: [] })).toThrow(CallListError);
+  });
+});
+
+describe('do-not-contact across the whole account (the check every send uses)', () => {
+  it('a person opted out in a list that was not exported lands in the do-not-contact file, not the call list', async () => {
+    const w = world({ leads: { L1: [lead('L1', 'p1'), lead('L1', 'p2')], L2: [] }, verdicts: new Map([['p1@acme.io', { blocked: true, optedOut: true, unsure: false }]]) });
+    const { deps, uploads } = makeDeps(w);
+    const res = await runCallListExport(CALLER, { listIds: ['L1'] }, deps);
+    expect(res).toMatchObject({ callListCount: 1, doNotContactCount: 1 });
+    expect(uploads[0].text).not.toContain('p1@acme.io');
+    expect(rowsOf(uploads[1].text)[0]).toContain('Opted out or marked do not contact in another list');
+  });
+  it('a bounce elsewhere keeps the person on the call list, marked bounced', async () => {
+    const w = world({ leads: { L1: [lead('L1', 'p1')], L2: [] }, verdicts: new Map([['p1@acme.io', { blocked: true, optedOut: false, unsure: false }]]) });
+    const { deps, uploads } = makeDeps(w);
+    await runCallListExport(CALLER, { listIds: ['L1'] }, deps);
+    expect(rowsOf(uploads[0].text)[0]).toContain('Bounced – do not email');
+  });
+  it('unsure, or no answer for an address: kept off the call list', async () => {
+    const w = world({ leads: { L1: [lead('L1', 'p1'), lead('L1', 'p2')], L2: [] }, verdicts: new Map([['p1@acme.io', { blocked: false, optedOut: false, unsure: true }]]) });
+    const { deps, uploads } = makeDeps(w, { addressVerdicts: async () => new Map([['p1@acme.io', { blocked: false, optedOut: false, unsure: true }]]) });
+    const res = await runCallListExport(CALLER, { listIds: ['L1'] }, deps);
+    expect(res).toMatchObject({ callListCount: 0, doNotContactCount: 2 });
+    expect(uploads[1].text).toContain('Could not be checked against your do-not-contact records');
+  });
+  it('the check is asked with the caller first (so the whole organisation counts), then the list owners, for every address', async () => {
+    const w = world({ lists: { T1: { listId: 'T1', userId: 'u-mate', name: 'Teammate list' } }, leads: { T1: [lead('T1', 'p1', { email: 'P1@Acme.io' })] }, editors: { T1: [CALLER] } });
+    const { deps, verdictCalls } = makeDeps(w);
+    await runCallListExport(CALLER, { listIds: ['T1'] }, deps);
+    expect(verdictCalls).toEqual([{ userIds: [CALLER, 'u-mate'], emails: ['p1@acme.io'] }]);
+  });
+  it('a check that fails stops the export (503) and writes nothing', async () => {
+    const w = world({ leads: { L1: [lead('L1', 'p1')], L2: [] }, verdicts: new Error('throttled') });
+    const { deps, uploads, bookings } = makeDeps(w);
+    await expect(runCallListExport(CALLER, { listIds: ['L1'] }, deps)).rejects.toMatchObject({ status: 503, code: 'status_unverified', message: expect.stringContaining('must not be contacted') });
+    expect(uploads).toHaveLength(0);
+    expect(bookings).toHaveLength(0);
+  });
+});
+
+describe('dates in the caller\'s time zone', () => {
+  const w = () => world({
+    leads: { L1: [lead('L1', 'p1')], L2: [] },
+    enrollments: [{ enrollmentId: 'e1', userId: CALLER, sequenceId: 'S1', listId: 'L1', leadId: 'p1', leadEmail: 'p1@acme.io', status: 'completed', emailSends: [{ messageId: 'm' }], lastEmailSentAt: '2026-12-10T03:30:00.000Z' }],
+  });
+  it('the browser zone is used for every date, and named in the notes', async () => {
+    const { deps, uploads } = makeDeps(w());
+    const res = await runCallListExport(CALLER, { listIds: ['L1'], timeZone: 'America/Los_Angeles' }, deps);
+    expect(rowsOf(uploads[0].text)[0]).toContain('Emailed – last 2026-12-09');
+    expect(res.notes).toContain('Dates are in the America/Los_Angeles time zone.');
+  });
+  it('no zone, or one that does not exist: UTC, and the notes say so', async () => {
+    const { deps, uploads } = makeDeps(w());
+    const res = await runCallListExport(CALLER, { listIds: ['L1'], timeZone: 'Nowhere/Land' }, deps);
+    expect(rowsOf(uploads[0].text)[0]).toContain('Emailed – last 2026-12-10');
+    expect(res.notes).toContain('Dates are in the UTC time zone.');
+  });
+});
+
+describe('retention: the files are deleted 90 days after the export', () => {
+  it('the deletion is booked, for the export\'s own folder, before any file is written', async () => {
+    const order: string[] = [];
+    const base = makeDeps(world({ leads: { L1: [lead('L1', 'p1')], L2: [] } }));
+    const { deps } = makeDeps(world({ leads: { L1: [lead('L1', 'p1')], L2: [] } }), {
+      scheduleExpiry: async (b) => { order.push(`book:${b.folder}`); base.bookings.push(b); },
+      upload: async (_c, filename, folder) => { order.push(`upload:${filename}`); return `${folder}/${filename}`; },
+    });
+    const res = await runCallListExport(CALLER, { listIds: ['L1'] }, deps);
+    const folder = `users/${CALLER}/exports/call-lists/${Date.parse('2026-12-21T10:00:00.000Z')}-r4nd0m`;
+    expect(order[0]).toBe(`book:${folder}`);
+    expect(base.bookings[0]).toMatchObject({ userId: CALLER, folder, exportedAt: '2026-12-21T10:00:00.000Z', expiresAt: '2027-03-21T10:00:00.000Z' });
+    expect(res.expiresAt).toBe('2027-03-21T10:00:00.000Z');
+  });
+  it('a booking that cannot be written: nothing is exported', async () => {
+    const { deps, uploads } = makeDeps(world({ leads: { L1: [lead('L1', 'p1')], L2: [] } }), { scheduleExpiry: async () => { throw new Error('throttled'); } });
+    await expect(runCallListExport(CALLER, { listIds: ['L1'] }, deps)).rejects.toMatchObject({ status: 503 });
+    expect(uploads).toHaveLength(0);
+  });
+  it('an export past its retention is no longer offered in the history', async () => {
+    const entry = (exportId: string, expiresAt: string): CallListHistoryEntry => ({ exportId, exportedAt: '2026-09-01T00:00:00.000Z', exportedBy: CALLER, expiresAt, source: { type: 'lists', listIds: ['L1'], names: [] }, callListCount: 1, doNotContactCount: 0, files: [] });
+    const { deps } = makeDeps(world(), { listHistory: async () => [entry('old', '2026-12-01T00:00:00.000Z'), entry('live', '2027-01-01T00:00:00.000Z')] });
+    expect((await listCallListExports(CALLER, {}, deps)).map((e) => e.exportId)).toEqual(['live']);
   });
 });

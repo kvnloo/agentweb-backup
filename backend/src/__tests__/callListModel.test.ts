@@ -4,7 +4,7 @@
  */
 import {
   PeopleBook, buildCsvFiles, combineValidation, countSends, csvCell, decideStatus, leadValidation, summarizeEnrollment, NOTE_NOT_IN_CRM,
-  DELETED_SEQUENCE_NAME, CALL_LIST_COLUMNS,
+  DELETED_SEQUENCE_NAME, CALL_LIST_COLUMNS, DO_NOT_CONTACT_COLUMNS, dayWriter, knownTimeZone,
 } from '../services/callListExport/callListModel';
 
 const lead = (over: Record<string, any> = {}) => ({
@@ -20,9 +20,14 @@ const personOf = (...leads: any[]) => {
 };
 
 describe('csvCell: formula injection is neutralised', () => {
-  it.each(['=HYPERLINK("http://x")', '+1 415 555 0100', '-2+3', '@SUM(A1)', '\t=1', '\r=1', '   =cmd'])('prefixes %j with an apostrophe', (v) => {
+  it.each(['=HYPERLINK("http://x")', '@SUM(A1)', '\t=1', '\r=1', '   =cmd', '+cmd|"/c calc"!A0', '-1+cmd', '+1 415 555 0100 =x', '\t+1 415 555 0100',
+    '+' + '1'.repeat(60), '-HYPERLINK("x")', '+1 ext=2'])('prefixes %j with an apostrophe', (v) => {
     expect(csvCell(v).startsWith(`"'`)).toBe(true);
   });
+  it.each(['+1 415 555 0100', '+44 (20) 7946-0000', '+1.415.555.0100 x 12', '+1 415 555 0100 ext. 7', '+91 98765 43210 extension 3', '-2+3', '(415) 555-0100', ' +1 415 555 0100 '])(
+    'passes the phone-shaped value %j through unchanged, so a dialer can import it', (v) => {
+      expect(csvCell(v)).toBe(`"${v}"`);
+    });
   it('leaves ordinary text, dates and numbers alone, and doubles quotes', () => {
     expect(csvCell('Acme "Labs"')).toBe('"Acme ""Labs"""');
     expect(csvCell('2026-12-10')).toBe('"2026-12-10"');
@@ -95,24 +100,38 @@ describe('outreach status', () => {
     expect(decideStatus(p).status).toBe('Waiting for first email – on hold');
   });
 
-  it('emailed: last date and count across the ledger, the enrollment and agent-logged sends, without double counting', () => {
+  it('emails we have a record of: enrollment sends plus sent-email records by provider id, each counted once; agent-logged engagements are not read', () => {
     const { p } = personOf(lead({ engagements: [
-      { eventType: 'custom.email_sent', createdAt: '2026-10-01T10:00:00.000Z' },            // an old send only an agent logged
-      { eventType: 'custom.email_sent', createdAt: '2026-12-10T10:03:00.000Z' },            // the same send as the ledger row below
+      { eventType: 'custom.email_sent', createdAt: '2026-10-01T10:00:00.000Z' },            // nothing writes these: not a source any more
       { eventType: 'status.changed', eventData: { to: 'contacted' }, createdAt: '2026-11-01T00:00:00.000Z' }, // a pipeline label, not an email
     ] }));
-    p.ledger.push({ at: Date.parse('2026-12-10T10:00:00.000Z'), id: 'm2' }, { at: Date.parse('2026-12-01T10:00:00.000Z'), id: 'm1' });
+    // m1 and m2 are the sequence's own sends (also in the record); m3 is a direct send; the id-less record cannot be told apart from a sequence send.
+    p.ledger.push({ at: Date.parse('2026-12-10T10:00:00.000Z'), id: 'm2' }, { at: Date.parse('2026-12-01T10:00:00.000Z'), id: 'm1' },
+      { at: Date.parse('2026-12-12T09:00:00.000Z'), id: 'm3' }, { at: Date.parse('2026-12-11T09:00:00.000Z') });
     p.enrollments.push(summarizeEnrollment({ sequenceId: 's1', status: 'completed', exitReason: 'completed', emailSends: [{ messageId: 'm1' }, { messageId: 'm2' }], lastEmailSentAt: '2026-12-10T10:00:01.000Z' }, { name: 'Q1', steps: [] }));
-    expect(countSends(p)).toEqual({ count: 3, last: Date.parse('2026-12-10T10:00:00.000Z') });
+    expect(countSends(p)).toEqual({ count: 3, last: Date.parse('2026-12-12T09:00:00.000Z') });
     const s = decideStatus(p);
-    expect(s.status).toBe('Emailed – last 2026-12-10, 3 emails');
+    expect(s.status).toBe('Emailed – last 2026-12-12, 3 emails');
     expect(s.emailsSent).toBe(3);
   });
 
-  it('emailed from an older send that only a sequence or only an engagement records', () => {
+  it('two sends minutes apart are two emails (no time window merges them)', () => {
+    const { p } = personOf(lead());
+    p.ledger.push({ at: Date.parse('2026-12-10T10:00:00.000Z'), id: 'a' }, { at: Date.parse('2026-12-10T10:02:00.000Z'), id: 'b' });
+    expect(countSends(p).count).toBe(2);
+  });
+
+  it('a sequence send older than the record of individual emails: emailed, with the date and no count (never "Not emailed")', () => {
     const { p } = personOf(lead());
     p.enrollments.push(summarizeEnrollment({ sequenceId: 's1', status: 'exited', exitReason: 'manual', lastEmailSentAt: '2026-09-02T08:00:00.000Z' }, null));
-    expect(decideStatus(p).status).toBe('Emailed – last 2026-09-02, 1 email');
+    const s = decideStatus(p);
+    expect(s.status).toBe('Emailed – last 2026-09-02');
+    expect(s.emailsSent).toBe(0);
+    expect(buildCsvFiles([p]).callList).toContain('"Emailed – last 2026-09-02","2026-09-02",""');
+  });
+
+  it('the column says the count is what we have a record of', () => {
+    expect(CALL_LIST_COLUMNS).toContain('Emails we have a record of');
   });
 
   it('replied, with the classification from the reply stop', () => {
@@ -121,13 +140,39 @@ describe('outreach status', () => {
     expect(decideStatus(p).status).toBe('Replied – 2026-12-12, Not interested');
   });
 
-  it('an engagement exit is a reply only when the sequence exits on replies alone', () => {
-    const replyOnly = personOf(lead()).p;
-    replyOnly.enrollments.push(summarizeEnrollment({ sequenceId: 's1', status: 'exited', exitReason: 'engagement', completedAt: '2026-12-05T00:00:00.000Z' }, { exitConditions: { onEmailEngagement: ['replied'] } }));
-    expect(decideStatus(replyOnly).category).toBe('replied');
-    const opens = personOf(lead()).p;
-    opens.enrollments.push(summarizeEnrollment({ sequenceId: 's1', status: 'exited', exitReason: 'engagement', completedAt: '2026-12-05T00:00:00.000Z' }, { exitConditions: { onEmailEngagement: ['opened', 'replied'] } }));
-    expect(decideStatus(opens).category).not.toBe('replied');
+  describe('engagement exits: reply or open/click', () => {
+    const mixed = { exitConditions: { onEmailEngagement: ['opened', 'replied'] } };
+    const replyOnlySeq = { exitConditions: { onEmailEngagement: ['replied'] } };
+    const exit = (over: Record<string, any> = {}) => ({ sequenceId: 's1', status: 'exited', exitReason: 'engagement', completedAt: '2026-12-05T00:00:00.000Z', ...over });
+
+    it('an exit that recorded a reply cause is a reply, even in a sequence that also stops on opens', () => {
+      const { p } = personOf(lead());
+      p.enrollments.push(summarizeEnrollment(exit({ exitCause: { cause: 'reply', at: '2026-12-04T18:00:00.000Z' } }), mixed));
+      expect(decideStatus(p)).toMatchObject({ category: 'replied', status: 'Replied – 2026-12-04, Replied', reply: 'Replied' });
+    });
+    it('an older exit with no cause is a reply when the sequence stops on replies alone', () => {
+      const { p } = personOf(lead());
+      p.enrollments.push(summarizeEnrollment(exit(), replyOnlySeq));
+      expect(decideStatus(p)).toMatchObject({ category: 'replied', status: 'Replied – 2026-12-05, Replied' });
+    });
+    it('otherwise it is "Replied or engaged", never hidden and never called a reply', () => {
+      const { p } = personOf(lead());
+      p.enrollments.push(summarizeEnrollment(exit(), mixed));
+      const s = decideStatus(p);
+      expect(s).toMatchObject({ category: 'replied', status: 'Replied or engaged – 2026-12-05', reply: 'Replied or engaged' });
+      expect(s.notes.join(' ')).toContain('a reply, an open or a click');
+    });
+    it('another cause on an engagement exit (not a reply) is still only "Replied or engaged" in a mixed sequence', () => {
+      const { p } = personOf(lead());
+      p.enrollments.push(summarizeEnrollment(exit({ exitCause: { cause: 'reply_check_unavailable', at: '2026-12-05T00:00:00.000Z' } }), mixed));
+      expect(decideStatus(p).reply).toBe('Replied or engaged');
+    });
+    it('a real reply elsewhere wins over "Replied or engaged"', () => {
+      const { p } = personOf(lead());
+      p.enrollments.push(summarizeEnrollment(exit({ completedAt: '2026-12-09T00:00:00.000Z' }), mixed));
+      p.stop = { at: Date.parse('2026-12-01T00:00:00.000Z'), kind: 'not_interested' };
+      expect(decideStatus(p).status).toBe('Replied – 2026-12-01, Not interested');
+    });
   });
 
   it('Lemlist interested label and Smartlead reply engagements count', () => {
@@ -239,5 +284,71 @@ describe('columns', () => {
   it('the call list header is the documented one', () => {
     const files = buildCsvFiles([]);
     expect(files.callList.slice(1).split('\r\n')[0]).toBe(CALL_LIST_COLUMNS.map((c) => `"${c}"`).join(','));
+  });
+});
+
+describe('account-wide do-not-contact (the check every send uses)', () => {
+  it('opted out in another list: do-not-contact file, with that reason', () => {
+    const { book, p } = personOf(lead());
+    p.verdict = { optedOut: true, bounced: false, unsure: false };
+    expect(decideStatus(p)).toMatchObject({ category: 'opted_out', optOutReason: 'Opted out or marked do not contact in another list' });
+    expect(buildCsvFiles(book.all())).toMatchObject({ callListRows: 0, doNotContactRows: 1 });
+  });
+  it('the reason of a copy read here wins over the account-wide one', () => {
+    const { p } = personOf(lead({ contactStatus: 'do-not-contact', contactStatusReason: 'complained', contactStatusUpdatedAt: '2026-12-01T00:00:00.000Z' }));
+    p.verdict = { optedOut: true, bounced: false, unsure: false };
+    expect(decideStatus(p).optOutReason).toBe('Spam complaint');
+  });
+  it('bounced in another list: stays on the call list as bounced (the phone may still work)', () => {
+    const { book, p } = personOf(lead());
+    p.verdict = { optedOut: false, bounced: true, unsure: false };
+    expect(decideStatus(p)).toMatchObject({ category: 'bounced', status: 'Bounced – do not email' });
+    expect(buildCsvFiles(book.all()).callListRows).toBe(1);
+  });
+  it('an undeliverable mark here is not turned into a bounce by the account-wide check', () => {
+    const { p } = personOf(lead({ contactStatus: 'do-not-contact', contactStatusReason: 'bounced', contactStatusNote: 'Email undeliverable' }));
+    p.verdict = { optedOut: false, bounced: true, unsure: false };
+    expect(decideStatus(p).status).toBe('Do not email – address undeliverable');
+  });
+  it('unsure (too many contacts share the address): do-not-contact file, with a note saying why', () => {
+    const { p } = personOf(lead());
+    p.verdict = { optedOut: false, bounced: false, unsure: true };
+    const s = decideStatus(p);
+    expect(s).toMatchObject({ category: 'opted_out', optOutReason: 'Could not be checked against your do-not-contact records' });
+    expect(s.optOutNote).toContain('kept off the call list to be safe');
+  });
+});
+
+describe('an email unsubscribe also keeps the person off the call list, and the file says so', () => {
+  it('the do-not-contact file has a Notes column explaining it is an email opt-out', () => {
+    const { book } = personOf(lead({ contactStatus: 'unsubscribed', contactStatusReason: 'opted-out' }));
+    const text = buildCsvFiles(book.all()).doNotContact;
+    expect(text.slice(1).split('\r\n')[0]).toBe(DO_NOT_CONTACT_COLUMNS.map((c) => `"${c}"`).join(','));
+    expect(text).toContain('Unsubscribed from email. That is not a phone opt-out');
+  });
+  it('other reasons get no such note', () => {
+    const { p } = personOf(lead({ contactStatus: 'do-not-contact', contactStatusReason: 'complained' }));
+    expect(decideStatus(p).optOutNote).toBe('');
+  });
+});
+
+describe('dates in the caller\'s time zone', () => {
+  const evening = '2026-12-10T03:30:00.000Z'; // 9 Dec, 19:30 in Los Angeles; 10 Dec, 09:00 in Kolkata
+  it('writes dates in the zone given', () => {
+    expect(dayWriter({ timeZone: 'America/Los_Angeles' })(Date.parse(evening))).toBe('2026-12-09');
+    expect(dayWriter({ timeZone: 'Asia/Kolkata' })(Date.parse(evening))).toBe('2026-12-10');
+    expect(dayWriter()(Date.parse(evening))).toBe('2026-12-10');
+  });
+  it('an unknown zone falls back to UTC', () => {
+    expect(knownTimeZone('Mars/Olympus')).toBeUndefined();
+    expect(knownTimeZone(42)).toBeUndefined();
+    expect(knownTimeZone('America/New_York')).toBe('America/New_York');
+    expect(dayWriter({ timeZone: 'Mars/Olympus' })(Date.parse(evening))).toBe('2026-12-10');
+  });
+  it('every date column of a row follows the zone', () => {
+    const { p } = personOf(lead());
+    p.enrollments.push(summarizeEnrollment({ sequenceId: 's1', status: 'active', currentStep: 1, nextSendAt: '2026-12-24T04:00:00.000Z', emailSends: [{ messageId: 'm' }], lastEmailSentAt: evening }, { steps: [{ channel: 'email' }, { channel: 'email' }] }));
+    const s = decideStatus(p, { timeZone: 'America/Los_Angeles' });
+    expect(s).toMatchObject({ status: 'Emailed – last 2026-12-09, 1 email', lastEmailed: '2026-12-09', nextScheduled: '2026-12-23' });
   });
 });
