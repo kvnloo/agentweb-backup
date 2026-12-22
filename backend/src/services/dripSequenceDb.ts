@@ -387,8 +387,12 @@ export interface ExcusedSend {
   at: string;
 }
 
+/**
+ * `reply`: the lead wrote back (a person's reply found in the sending mailbox, a Resend inbound reply, or a LinkedIn reply) and the sequence ended on it. Lets an
+ * `engagement` exit be told from an open or a click without guessing (the reply digest and the call list read it). Rows that ended before it existed carry no cause.
+ */
 export interface ExitCause {
-  cause: 'reply_rule' | 'reply_check_unavailable' | 'owner_ended_held' | 'legacy_unreadable';
+  cause: 'reply' | 'reply_rule' | 'reply_check_unavailable' | 'owner_ended_held' | 'legacy_unreadable';
   at: string;
   stopAt?: string;
   stopKind?: string;
