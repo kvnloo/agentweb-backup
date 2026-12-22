@@ -106,9 +106,9 @@ export interface ZomaReadiness {
    * `reason: 'meta_reconnect_for_changes'`: a connected Meta ad account lacks a recorded
    * ads_management grant, so reads work but the write gate refuses every change on it. `link` is
    * then a reconnect link (auth_type=rerequest) and setup is not "All set".
-   * `reason: 'meta_ad_account_not_shared'` (ENG-3516): not ready, because none of the connected ad accounts
-   * (`not_shared_account_ids`) was shared with this person. An admin fixes that in Meta Business Settings, so
-   * there is no `link`.
+   * `reason: 'meta_ad_account_not_shared'` (ENG-3516): none of the person's own connected ad accounts
+   * (`not_shared_account_ids`) was shared with them in Meta, and every login is still valid.
+   * An admin fixes that in Meta Business Settings, so there is no `link`.
    */
   meta: {
     ready: boolean; accounts: ZomaMetaAccountSummary[]; link?: string;
@@ -478,7 +478,8 @@ export async function getZomaReadiness(
   const allAccounts = await deps.listAccounts(userId);
   const accounts = usableAccounts(allAccounts, META_PROVIDER, deps.now());
   const meta: ZomaReadiness['meta'] = { ready: accounts.length > 0, accounts: accounts.map(summarize) };
-  const metaAccounts = allAccounts.filter(META_PROVIDER.isAdAccount);
+  // ENG-3521: a teammate's shared account says nothing about whether this person's own Meta login would work.
+  const metaAccounts = allAccounts.filter((a) => META_PROVIDER.isAdAccount(a) && [undefined, userId].includes((a as { userId?: string }).userId));
   if (metaAccounts.length > 0 && metaAccounts.every((a) => metaUnusableMessage(a, deps.now()))) {
     meta.reason = 'meta_ad_account_not_shared';
     meta.not_shared_account_ids = [...new Set(metaAccounts.map((a) => META_PROVIDER.accountIds(a)[0]).filter(Boolean))];

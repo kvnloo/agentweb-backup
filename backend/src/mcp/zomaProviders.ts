@@ -45,9 +45,11 @@ export function metaConnectionIsUsable(account: ConnectedAccount, now: number): 
 /**
  * ENG-3246: an asset-tier refusal (app grant present, ad account never shared
  * with this person) is not fixed by reconnecting; say who can fix it instead.
+ * ENG-3521: an expired login does need a reconnect, whatever else is wrong with it.
  */
-export function metaUnusableMessage(account: ConnectedAccount, _now: number): string | undefined {
+export function metaUnusableMessage(account: ConnectedAccount, now: number): string | undefined {
   const config: any = account.config;
+  if (typeof config?.token_expires_at === 'number' && config.token_expires_at < now) return undefined;
   if (config?.ads_scope_revoked_at && config?.ads_scope_tier === 'asset') return META_ADS_ASSET_ACCESS_MESSAGE;
   return undefined;
 }
