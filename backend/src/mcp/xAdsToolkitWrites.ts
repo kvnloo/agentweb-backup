@@ -433,8 +433,11 @@ const fundingUsable = (fi: any) => !fi?.deleted && fi?.entity_status === 'ACTIVE
 const NO_FUNDING =
   'has no usable payment method, so X would not deliver anything. Add a payment method at ads.x.com (Billing) first, then retry. Nothing was sent.';
 
-/** Outcome-unknown transport failures (the write may have applied). */
-const outcomeUnknown = (error: unknown) => error instanceof XAdsApiError && (error.status === 0 || error.status >= 500 || error.status === 408);
+/**
+ * Only a definite 4xx proves X did not apply a write. No response, a 5xx, a 408, or a 2xx whose body could not be
+ * read (not JSON, cut off) all leave it possibly applied, and a retry would duplicate it (ENG-3514).
+ */
+const outcomeUnknown = (error: unknown) => !(error instanceof XAdsApiError && error.status >= 400 && error.status < 500 && error.status !== 408);
 
 /** What the bytes actually are (magic numbers), so a renamed or mislabelled file is caught before X sees it. */
 export function sniffXMedia(b: Buffer): { mime: string; category: XMediaCategory } | null {
@@ -736,11 +739,7 @@ export async function executeXAdsWrite(
         + `(${(error as Error).message}), so the post was not sent and no post was created. Nothing can show or spend `
         + `(if X did make the card, it is unused and shows nowhere). Get a fresh PREVIEW to try again.`);
     }
-    // Once the post request was sent, only a definite 4xx proves no post exists: a 2xx whose body could not be read
-    // (not JSON, cut off) or any other failure leaves it possibly created, and a retry would duplicate it.
-    const postMayExist = v.op === 'AD_POST CREATE' && postAttempted
-      && !(error instanceof XAdsApiError && error.status >= 400 && error.status < 500 && error.status !== 408);
-    if (outcomeUnknown(error) || postMayExist) {
+    if (outcomeUnknown(error)) {
       return {
         success: false,
         verification: 'UNCONFIRMED' as WriteVerification,
@@ -760,6 +759,7 @@ export async function executeXAdsWrite(
 
   // Targeting for a new line item (one batch request); a failure leaves a PAUSED line item without it.
   let targetingError: string | undefined;
+  let targetingRejected = false;
   if (v.op === 'LINE_ITEM CREATE' && createdId && v.targeting.length) {
     try {
       await call({
@@ -769,6 +769,7 @@ export async function executeXAdsWrite(
       });
     } catch (error) {
       targetingError = (error as Error).message;
+      targetingRejected = !outcomeUnknown(error);
     }
   }
 
@@ -822,7 +823,7 @@ export async function executeXAdsWrite(
         verification = 'MISMATCH';
       }
       if (v.op === 'LINE_ITEM CREATE' && v.targeting.length && id) {
-        if (targetingError) {
+        if (targetingRejected) {
           verification = 'MISMATCH';
           result.targeting_error = `The line item was created PAUSED but its targeting was not set: ${targetingError}`;
         } else {
@@ -832,6 +833,7 @@ export async function executeXAdsWrite(
           if (missing.length) {
             verification = 'MISMATCH';
             result.missing_targeting = missing;
+            if (targetingError) result.targeting_error = `The line item was created PAUSED but X did not give a definite answer setting its targeting: ${targetingError}`;
           }
         }
       }
