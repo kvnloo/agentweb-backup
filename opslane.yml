@@ -51,6 +51,10 @@ verify_setup:
     drive a flow, and read its recorded calls to check what the app sent the model.
     Send requests from outside the app with the http tool: anything run inside the app container
     (container_exec) dies with it when the app is stopped or sent SIGTERM.
+    zoma_ads_report with campaign_ids: `campaign_ids_not_in_account` is only set from Meta's answer to
+    GET /v25.0/act_<id>/campaigns?fields=id&..., so when the app's answer has it, that read was made.
+    When that read fails, the answer has `campaign_ids_not_checked` instead. In run 3402 the answer had
+    `campaign_ids_not_in_account` while the twin's filtered request list was empty.
     MCP (POST /mcp, Streamable HTTP): send initialize first, then put the mcp-session-id response
     header on every later request of that session (without it the app answers 404). Authenticate with
     an aw_ API key, or Bearer MCP_ACCESS_TOKEN for internal loopback calls.
