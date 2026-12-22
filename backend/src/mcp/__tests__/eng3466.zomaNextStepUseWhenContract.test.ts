@@ -418,8 +418,8 @@ describe('ENG-3466 zomaNextStep: result states, in order', () => {
 });
 
 describe('ENG-3466 zomaNextStep: follow-up by tool', () => {
-  const EVERY_CHANGE = /Changes are available too; every change is previewed before it runs\.$/;
-  const DATABRICKS_CHANGES = /Changes are available too; every change is previewed before it runs, and a change that can raise spend also needs the user's approval at the preview's approval_url\.$/;
+  const EVERY_CHANGE = /Changes are available too; changes to campaigns, ad sets, ads, budgets and audiences are previewed before they run\.$/;
+  const DATABRICKS_CHANGES = /Changes are available too; changes to campaigns, ad sets, ads, budgets and audiences are previewed before they run, and a change that can raise spend also needs the user's approval at the preview's approval_url\.$/;
 
   const withChanges: Array<[string, RegExp]> = [
     ['zoma_ads_report', /^zoma_ads_report can be rerun/],

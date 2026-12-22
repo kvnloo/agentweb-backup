@@ -63,7 +63,7 @@ app.use('/api/meta-toolkit', metaToolkitRoutes);
 const DBX = 'Bearer oauth-dbx';
 const CLAUDE = 'Bearer oauth-claude';
 /** Anything that offers or describes making a change. */
-const CHANGE_OFFER = /or a change|ask for a change|every change is previewed|preview → confirm|pausing or changing ads/;
+const CHANGE_OFFER = /or a change|ask for a change|are previewed before they run|preview → confirm|pausing or changing ads/;
 
 const metaAccount = {
   platform: 'meta',
@@ -111,11 +111,11 @@ describe('Databricks stage 2: a Databricks connection is offered every change, w
     expect(dbx.body.result.isError).toBe(false);
     const dbxNext = texts(dbx)[1];
     expect(dbxNext).toMatch(/^Next step: \S/);
-    expect(dbxNext).toMatch(/every change is previewed/);
+    expect(dbxNext).toMatch(/are previewed before they run/);
     expect(dbxNext).toMatch(NAMES_APPROVAL);
 
     const claude = await rpc(CLAUDE, 'tools/call', { name: 'zoma_ads_report', arguments: {} }).expect(200);
-    expect(texts(claude)[1]).toMatch(/every change is previewed/);
+    expect(texts(claude)[1]).toMatch(/are previewed before they run/);
     expect(texts(claude)[1]).not.toMatch(NAMES_APPROVAL);
   });
 
@@ -194,9 +194,9 @@ describe('zomaNextStep databricks option', () => {
 
   it.each(reads)('%s: Databricks adds the approval step to the change offer; otherwise unchanged', (tool, result) => {
     const dbx = zomaNextStep(tool, {}, result, { databricks: true });
-    expect(dbx).toMatch(/every change is previewed/);
+    expect(dbx).toMatch(/are previewed before they run/);
     expect(dbx).toMatch(NAMES_APPROVAL);
-    expect(zomaNextStep(tool, {}, result)).toMatch(/every change is previewed/);
+    expect(zomaNextStep(tool, {}, result)).toMatch(/are previewed before they run/);
     expect(zomaNextStep(tool, {}, result)).not.toMatch(NAMES_APPROVAL);
   });
 });
