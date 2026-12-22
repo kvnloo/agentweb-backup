@@ -1092,6 +1092,6 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   return stripCredentials(result);
   });
   return chosenAccount && answer && typeof answer === 'object' && !Array.isArray(answer)
-    ? { ...answer, ad_account_used: chosenAccount }
+    ? { ...answer, ad_account_used: stripCredentials(chosenAccount) }
     : answer;
 }
