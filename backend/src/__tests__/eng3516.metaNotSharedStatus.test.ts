@@ -66,6 +66,13 @@ describe('ENG-3516 zoma_status when no Meta ad account was shared with the perso
     expect(r.meta).toEqual({ ready: false, accounts: [], reason: 'meta_ad_account_not_shared', not_shared_account_ids: ['1'] });
   });
 
+  it("a teammate's working account: ready, with nothing said about the person's own unshared one (ENG-3521)", async () => {
+    const r = await status([{ ...notShared('1'), userId: 'u1' }, { ...meta('2'), userId: 'teammate' }, CONNECTED.google], { googleEnabled: () => true });
+    expect(r.meta.ready).toBe(true);
+    expect(r.meta.reason).toBeUndefined();
+    expect(r.summary).not.toContain(META_ADS_ASSET_ACCESS_MESSAGE);
+  });
+
   it('one shared account among unshared ones: ready as before', async () => {
     const r = await status([notShared('1'), meta('2')]);
     expect(r.meta.ready).toBe(true);
