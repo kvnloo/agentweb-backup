@@ -2,4 +2,4 @@
 
 Zoma audience writes and COPY reported a timeout, 5xx or 408 from Meta as a definite failure, so a retry could
 leave two audiences or two copies. They now return `UNCONFIRMED` and say what to check first. Clear refusals are
-unchanged. `toolkitMetaGraphRequest` marks these errors `outcomeUnknown`, like the other Zoma Graph callers.
+unchanged. The rule for "no clear answer" is now one helper, `isMetaOutcomeUnknown`, instead of three copies.

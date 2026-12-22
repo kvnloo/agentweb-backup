@@ -22,6 +22,7 @@
 import { getJwtSecret } from '../config/jwt';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import type { LifecycleEntity, MetaCopyOptions, MetaGraphContext, MetaNodeState } from '../services/agentMode/metaToolkitLifecycleGraph';
+import { isMetaOutcomeUnknown } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { assertAdsManagementGranted } from './metaToolkitWrites';
 import { LIFECYCLE_WRITE_ACTIONS } from './metaToolkitWriteSurface';
@@ -267,8 +268,7 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
   } catch (error) {
     applyError = error instanceof Error ? error.message : String(error);
     // A 5xx or 408 is not a refusal: the copy may exist, and a retry would make a second one (ENG-3515).
-    const status = Number((error as any)?.response?.status);
-    metaRefused = status >= 400 && status < 500 && status !== 408;
+    metaRefused = !isMetaOutcomeUnknown(error);
   }
 
   const readId = action === 'COPY' ? copied.copiedId : id;

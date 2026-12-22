@@ -734,7 +734,7 @@ async function excludeCustomers(ctx: Ctx, args: any, params: any) {
         ? `Audience ${audienceId} is excluded from ${plans.length} ad set(s), confirmed by read-back.`
         : verification === 'MISMATCH'
           ? `Not every step matches what was approved; see steps. Check the listed ad sets before doing anything else.`
-          : `UNCONFIRMED: Meta accepted the changes, but at least one read-back could not confirm them; see steps.`,
+          : `UNCONFIRMED: at least one change could not be confirmed by read-back; see steps. Check the listed ad sets before retrying.`,
     };
   });
 }

@@ -153,6 +153,16 @@ describe('ENG-3515 audience members and exclusions', () => {
   });
 });
 
+it('EXCLUDE_CUSTOMERS: an unclear ad set change that cannot be read back is not called accepted', async () => {
+  const deps = audienceDeps();
+  let sent = false;
+  deps.dispatch = async () => { sent = true; return { result: { success: false, code: 503 } }; };
+  deps.graph = async (...a: any[]) => { if (sent) throw new Error('down'); return graph(...a); };
+  const r = await confirm(EXCLUDE, deps);
+  expect(r.verification).toBe('UNCONFIRMED');
+  expect(r.message).not.toMatch(/accepted/);
+});
+
 describe('ENG-3515 COPY', () => {
   async function copy(error: Error) {
     const source = { id: '900', name: 'Launch', status: 'ACTIVE', effective_status: 'ACTIVE' };
