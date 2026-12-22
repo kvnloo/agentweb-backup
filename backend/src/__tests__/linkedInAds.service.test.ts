@@ -1120,6 +1120,19 @@ describe('pagination — listAdAccounts', () => {
     expect(secondUrl).toContain('pageToken=tok-1');
   });
 
+  it('ENG-3550: marks the result unreadable when a page has no list', async () => {
+    mockAxiosFn
+      .mockResolvedValueOnce({
+        data: { elements: [{ id: 'acc-1' }], metadata: { nextPageToken: 'tok-1' } },
+        status: 200,
+      })
+      .mockResolvedValueOnce({ data: {}, status: 200 });
+
+    const result = await svc.listAdAccounts(ACCESS_TOKEN);
+
+    expect(result).toEqual({ success: true, data: { elements: [{ id: 'acc-1' }], unreadable: true } });
+  });
+
   it('stops fetching when nextPageToken is null', async () => {
     mockAxiosFn
       .mockResolvedValueOnce({
