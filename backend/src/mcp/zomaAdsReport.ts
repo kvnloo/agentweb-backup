@@ -253,7 +253,9 @@ async function campaignsMissingFromAccount(
     if (!res.ok || body?.error || !Array.isArray(body?.data)) return { campaign_ids_not_checked: ids };
     const found = new Set(body.data.map((c: any) => String(c?.id ?? '')));
     const missing = ids.filter((id) => !found.has(id));
-    return missing.length ? { campaign_ids_not_in_account: missing } : {};
+    if (missing.length === 0) return {};
+    // Meta can return fewer campaigns than it has and offer a next page, so absence is only proven on a last page.
+    return body.paging?.next ? { campaign_ids_not_checked: missing } : { campaign_ids_not_in_account: missing };
   } catch {
     return { campaign_ids_not_checked: ids };
   }

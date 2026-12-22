@@ -9,7 +9,7 @@ const row = (id: string) => ({ campaign_id: id, campaign_name: `C${id}`, spend: 
 const NO_DELIVERY = /No delivery in this range/;
 
 /** A fake ad account: `rows` are its insights, `campaigns` the ids it has. */
-function metaWith(rows: any[], campaigns: string[] | 'error' | 'throws' | 'malformed') {
+function metaWith(rows: any[], campaigns: string[] | 'error' | 'throws' | 'malformed', next?: string) {
   const lookups: URL[] = [];
   const deps: ZomaAdsReportDeps = {
     graphBaseUrl: 'https://graph.test/v25.0',
@@ -21,7 +21,7 @@ function metaWith(rows: any[], campaigns: string[] | 'error' | 'throws' | 'malfo
       if (campaigns === 'error') return { ok: false, status: 400, json: async () => ({ error: { message: 'nope', code: 17 } }) };
       if (campaigns === 'malformed') return { ok: true, status: 200, json: async () => ({ data: null }) };
       const asked: string[] = JSON.parse(url.searchParams.get('filtering')!)[0].value;
-      return { ok: true, status: 200, json: async () => ({ data: asked.filter((id) => campaigns.includes(id)).map((id) => ({ id })) }) };
+      return { ok: true, status: 200, json: async () => ({ data: asked.filter((id) => campaigns.includes(id)).map((id) => ({ id })), paging: { next } }) };
     },
   };
   return { deps, lookups };
@@ -72,6 +72,12 @@ describe('ENG-3531 zoma_ads_report on campaigns that are not in the ad account',
   it.each(['error', 'throws', 'malformed'] as const)('a failed check (%s) keeps the report and says which ids were not checked', async (failure) => {
     const r = await runZomaAdsReport(account, '123', { campaign_ids: ['1', '2'] }, metaWith([row('1')], failure).deps);
     expect(r.rows).toHaveLength(1);
+    expect(r.campaign_ids_not_checked).toEqual(['2']);
+    expect(r).not.toHaveProperty('campaign_ids_not_in_account');
+  });
+
+  it('does not call a campaign missing while Meta still has another page of campaigns', async () => {
+    const r = await runZomaAdsReport(account, '123', { campaign_ids: ['1', '2'] }, metaWith([], ['1'], 'https://graph.test/next').deps);
     expect(r.campaign_ids_not_checked).toEqual(['2']);
     expect(r).not.toHaveProperty('campaign_ids_not_in_account');
   });
