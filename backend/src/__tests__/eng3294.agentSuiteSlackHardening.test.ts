@@ -29,13 +29,6 @@ function fakeClient(overrides: Partial<Record<"create" | "invite" | "inviteShare
   };
 }
 
-/** What the real @slack/web-api client throws when Slack answers `ok: false`. */
-const slackApiError = (error: string) =>
-  Object.assign(new Error(`An API error occurred: ${error}`), {
-    code: "slack_webapi_platform_error",
-    data: { ok: false, error },
-  });
-
 const input = { userId: "u1", orgId: "org-1", companyName: "Acme", companyEmail: "founder@acme.com" };
 const provisionDeps = (client: ReturnType<typeof fakeClient>, alert = jest.fn(async () => true)) => ({
   enabled: true,
@@ -136,6 +129,13 @@ describe("hardenSlackConnectClient", () => {
     expect(create).toHaveBeenCalledTimes(1);
   });
 });
+
+/** What the real @slack/web-api client throws when Slack answers `ok: false`. */
+const slackApiError = (error: string) =>
+  Object.assign(new Error(`An API error occurred: ${error}`), {
+    code: "slack_webapi_platform_error",
+    data: { ok: false, error },
+  });
 
 describe("provisionAgentSuiteSlackConnect hardening", () => {
   it("provisions on a suffixed name when the base is taken, no alert", async () => {
