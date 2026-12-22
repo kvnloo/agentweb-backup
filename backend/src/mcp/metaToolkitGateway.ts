@@ -336,6 +336,23 @@ export async function resolveMetaToolkitAdAccount(
   requestedAccountId: unknown,
   deps: MetaToolkitGatewayDeps = defaultDeps,
 ): Promise<string> {
+  return (await selectMetaToolkitAdAccount(userId, requestedAccountId, deps)).accountId;
+}
+
+type NamedAdAccount = { account_id: string; name?: string };
+/** ENG-3529: set only when Zoma chose between several usable accounts, so the answer can say which one it is about. */
+type ChosenAdAccount = NamedAdAccount & { chosen_by: 'highest_spend_last_30_days'; other_accounts: NamedAdAccount[] };
+
+const nameAdAccount = (account: ConnectedAccount): NamedAdAccount => ({
+  account_id: META_PROVIDER.accountIds(account)[0],
+  ...(account.account_name ? { name: account.account_name } : {}),
+});
+
+async function selectMetaToolkitAdAccount(
+  userId: string,
+  requestedAccountId: unknown,
+  deps: MetaToolkitGatewayDeps,
+): Promise<{ accountId: string; chosen?: ChosenAdAccount }> {
   // ENG-3336: a supplied id must be a string/number of digits (act_ optional). String() would turn ['111'] into a
   // connected id, and an empty string would silently fall back to auto-selection.
   if (requestedAccountId !== undefined && requestedAccountId !== null) {
@@ -347,11 +364,18 @@ export async function resolveMetaToolkitAdAccount(
   const accounts = await deps.listAccounts(userId);
   const now = deps.now();
   const resolved = resolveProviderAccount(META_PROVIDER, accounts, requestedAccountId, now, userId);
-  if (resolved.ok) return resolved.accountId;
+  if (resolved.ok) return { accountId: resolved.accountId };
   if (resolved.kind === 'ambiguous') {
     const usable = accounts.filter((a) => META_PROVIDER.isAdAccount(a) && META_PROVIDER.isUsable(a, now));
     const picked = await pickActiveMetaAccount(userId, usable, deps);
-    if (picked) return picked;
+    if (picked) {
+      const named = usable.map(nameAdAccount);
+      const chosen = named.find((a) => a.account_id === picked) ?? { account_id: picked };
+      return {
+        accountId: picked,
+        chosen: { ...chosen, chosen_by: 'highest_spend_last_30_days', other_accounts: named.filter((a) => a.account_id !== picked) },
+      };
+    }
     throw new MetaToolkitRefusal(ambiguousAccountMessage(usable));
   }
   throw new MetaToolkitAuthError(resolved.message, 403, undefined, resolved.connectionRecovery);
@@ -905,8 +929,10 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       || isLifecycleWriteRequest(request.toolName, args) || isMetaCatalogWrite(request.toolName)
       || isMetaEventSourceWrite(request.toolName) || isMetaCatalogFeedWrite(request.toolName)
         || isMetaExperimentWrite(request.toolName) || isMetaBoostTool(request.toolName);
-  return withMetaToolkitBackoff(metaWrite, deps.sleep, async () => {
-  const accountId = await resolveMetaToolkitAdAccount(caller.userId, args.account_id, deps);
+  let chosenAccount: ChosenAdAccount | undefined;
+  const answer: any = await withMetaToolkitBackoff(metaWrite, deps.sleep, async () => {
+  const { accountId, chosen } = await selectMetaToolkitAdAccount(caller.userId, args.account_id, deps);
+  chosenAccount = chosen;
   if (audienceTool || toolAcceptsAccountId(toolName)) args.account_id = accountId;
 
   // ENG-3134: reporting on the resolved (owned, usable) account with that connection's own token.
@@ -1065,4 +1091,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   if (!guardedWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'meta', toolName });
   return stripCredentials(result);
   });
+  return chosenAccount && answer && typeof answer === 'object' && !Array.isArray(answer)
+    ? { ...answer, ad_account_used: chosenAccount }
+    : answer;
 }
