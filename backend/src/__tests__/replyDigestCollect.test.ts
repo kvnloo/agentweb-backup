@@ -154,16 +154,42 @@ describe('replyInWindow: only a reply received while the lead was enrolled is qu
 });
 
 describe('collectDigest', () => {
-  it('stops reading at its deadline, keeps what it read, and marks the digest incomplete', async () => {
+  it('past the deadline, rows already read are still shown (from what is at hand, no new reads); none is dropped', async () => {
     let t = 0;
     const clock = () => t;
     const getSequence = jest.fn(async () => { t += 10; return { name: 'Q', exitConditions: { onEmailEngagement: ['replied'] } }; });
-    const rows = Array.from({ length: 40 }, (_, i) => row({ enrollmentId: `e${i}`, leadId: `D${i}`, sequenceId: `s${i}`, exitCause: { cause: 'reply' } }));
-    const out = await collectDigest(account(['u1'], 'user'), SINCE, UNTIL, deps({ getSequence }, { u1: rows }), clock, () => true, 50);
+    const getLead = jest.fn(async (listId: string, leadId: string) => ({ listId, leadId, firstName: 'Jane' }));
+    const rows = Array.from({ length: 40 }, (_, i) => row({ enrollmentId: `e${i}`, leadId: `D${i}`, sequenceId: `s${i}`, leadEmail: `d${i}@acme.com`, exitCause: { cause: 'reply' } }));
+    rows.push(row({ enrollmentId: 'legacy', leadId: 'DL', sequenceId: 'sL', leadEmail: 'old@acme.com' })); // cause-less, sequence never read
+    const out = await collectDigest(account(['u1'], 'user'), SINCE, UNTIL, deps({ getSequence, getLead }, { u1: rows }), clock, () => true, 50);
+    expect(out.items).toHaveLength(41);
+    expect(getSequence.mock.calls.length).toBeLessThan(41); // no reads started after the deadline
+    const late = out.items.find((i) => i.leadId === 'D39')!;
+    expect(late).toMatchObject({ category: 'replied', leadEmail: 'd39@acme.com', leadName: '' });
+    expect(out.items.find((i) => i.leadId === 'DL')?.category).toBe('replied_or_engaged'); // unknown sequence: shown as needing attention, never hidden
+    expect(out.cutShort).toBeUndefined(); // every member was read
+  });
+
+  it('a member not read at all because the deadline passed: incomplete and cut short (the period is read again next time)', async () => {
+    let t = 0;
+    const queryExitedEnrollments = async (userId: string) => { t += 100; return { rows: [row({ userId, enrollmentId: `e-${userId}`, leadId: `L-${userId}` })], truncated: false }; };
+    const ids = Array.from({ length: 8 }, (_, i) => `m${i}`);
+    const out = await collectDigest(account(ids), SINCE, UNTIL, deps({ queryExitedEnrollments }), () => t, () => true, 150);
     expect(out.truncated).toBe(true);
+    expect(out.cutShort).toBe(true);
     expect(out.items.length).toBeGreaterThan(0);
-    expect(out.items.length).toBeLessThan(40);
-    expect(getSequence.mock.calls.length).toBeLessThan(40);
+    expect(out.items.length).toBeLessThan(8);
+  });
+
+  it('running out of time while reading reply text is not "incomplete": every item is there, only some text is missing', async () => {
+    let t = 0;
+    const enrollmentReplyText = jest.fn(async () => { t += 100; return 'Yes please.'; });
+    const rows = Array.from({ length: 5 }, (_, i) => row({ enrollmentId: `e${i}`, leadId: `D${i}`, exitCause: { cause: 'reply' } }));
+    const out = await collectDigest(account(['u1'], 'user'), SINCE, UNTIL, deps({ enrollmentReplyText }, { u1: rows }), () => t, () => true, 150);
+    expect(out.items).toHaveLength(5);
+    expect(enrollmentReplyText.mock.calls.length).toBeLessThan(5);
+    expect(out.truncated).toBe(false);
+    expect(out.cutShort).toBeUndefined();
   });
 
   it('reads members and rows a few at a time, never all at once', async () => {

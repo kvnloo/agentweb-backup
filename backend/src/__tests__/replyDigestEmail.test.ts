@@ -115,6 +115,15 @@ describe('buildDigestEmail', () => {
     expect(email.text).not.toContain(COPY.stop); // a test digest has no stop link
   });
 
+  it('says when the period will be read again, and when a test copy went to staff (without reply text)', () => {
+    const again = build([item()], { truncated: true, readAgain: true });
+    expect(again.text).toContain(COPY.incomplete);
+    expect(again.text).toContain(COPY.readAgain);
+    const staff = build([item({ snippet: undefined })], { test: true, staffCopy: true });
+    expect(staff.text).toContain(COPY.staffCopy);
+    expect(build([item()]).text).not.toContain(COPY.readAgain);
+  });
+
   it('carries the recipient\'s own stop link, escaped in the HTML', () => {
     const email = build([]);
     expect(email.text).toContain(`${COPY.stop}: ${STOP}`);
