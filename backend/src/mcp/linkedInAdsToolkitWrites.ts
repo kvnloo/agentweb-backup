@@ -743,8 +743,12 @@ export async function executeLinkedInAdsWrite(
             if (g.success && typeof g.data?.status === 'string') lines.push(`It delivers only while its campaign group "${t(g.data.name, 150)}" is ACTIVE (now ${t(g.data.status, 30)}).`);
           }
         } else if (v.kind === 'group') {
-          const listed = await before('list the campaigns of the campaign group', (tok) => api.listCampaigns(tok, acct, { campaign_group_id: v.target!.id }));
-          const campaigns: any[] = Array.isArray(listed.data?.elements) ? listed.data.elements : [];
+          const listed = await before('list the campaigns of the campaign group', async (tok) => {
+            const answer = await api.listCampaigns(tok, acct, { campaign_group_id: v.target!.id });
+            // ENG-3550: without a list the unlocked spend is unknown, not 0, so the spend limit cannot be checked.
+            return answer.success && (answer.data?.unreadable || !Array.isArray(answer.data?.elements)) ? { success: false } : answer;
+          });
+          const campaigns: any[] = listed.data.elements;
           const live = campaigns.filter((c) => c?.status === 'ACTIVE');
           state = { ...state, campaigns: campaigns.map((c) => ({ id: trailingId(c?.id), status: c?.status, daily: c?.dailyBudget?.amount === undefined ? undefined : String(c.dailyBudget.amount) })) };
           const unbounded = live.filter((c) => amountToMicros(c?.dailyBudget?.amount) === undefined);
