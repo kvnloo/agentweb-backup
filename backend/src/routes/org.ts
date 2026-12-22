@@ -1,5 +1,6 @@
 import { Router, Request, Response } from "express";
 import { describeMetaAdsConnectionStatus } from "../utils/metaAdsConnectionStatus";
+import { describeDeadLogin } from "../utils/deadLoginStatus";
 import { authenticateToken, AuthenticatedRequest } from "../middleware/auth";
 import { userDb, orgDb, Organization } from "../services/db";
 import { defaultShareSettings } from "../services/orgShareService";
@@ -324,10 +325,12 @@ function respondIfSeatLimitReached(error: unknown, res: Response): Response | nu
 /**
  * ENG-3245: the same Meta capability annotation, status and message the
  * personal connected-accounts list returns, so an org owner never sees a
- * teammate's refused ad account as "Active · Connected". Empty for every row
- * whose status the capability does not decide.
+ * teammate's refused ad account as "Active · Connected". ENG-3506: the same goes
+ * for a login the platform revoked. Empty for every row neither one decides.
  */
-function orgConnectedAccountCapabilityStatus(account: any): Record<string, unknown> {
+function orgConnectedAccountStatus(account: any): Record<string, unknown> {
+  const deadLogin = describeDeadLogin(account);
+  if (deadLogin) return deadLogin;
   const meta = describeMetaAdsConnectionStatus(account);
   if (!meta.override) return { ...meta.capability };
   return {
@@ -1355,7 +1358,7 @@ router.get("/:orgId/connected-accounts", async (req: Request, res: Response) => 
       for (const account of org.connected_accounts) {
         allAccounts.push({
           ...sanitizeConnectedAccountForOrgResponse(account),
-          ...orgConnectedAccountCapabilityStatus(account),
+          ...orgConnectedAccountStatus(account),
           addedBy: "organization",
           addedByName: org.name,
           isOrgLevel: true,
@@ -1374,7 +1377,7 @@ router.get("/:orgId/connected-accounts", async (req: Request, res: Response) => 
           if (!account.sharedWithOrg && !ownerCanManageOrgAccounts) continue;
           allAccounts.push({
             ...sanitizeConnectedAccountForOrgResponse(account),
-            ...orgConnectedAccountCapabilityStatus(account),
+            ...orgConnectedAccountStatus(account),
             addedBy: member.userId,
             addedByName: member.displayName || member.email,
             isOrgLevel: false,

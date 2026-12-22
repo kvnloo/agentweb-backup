@@ -83,6 +83,8 @@ export interface XAdsWriteDeps {
   inspectImage?: (url: string) => Promise<{ format: string; bytes: number; width: number }>;
   /** The Zoma plan paywall, for a write that can start spend (PROMOTED_TWEET CREATE on an ACTIVE line item). */
   assertPublishAllowed?: (userId: string) => Promise<void>;
+  /** After a 401 during MEDIA UPLOAD: is the X login itself gone? The gateway answers this. */
+  loginRevoked?: () => Promise<boolean>;
 }
 
 export interface XMediaStream {
@@ -431,8 +433,11 @@ const fundingUsable = (fi: any) => !fi?.deleted && fi?.entity_status === 'ACTIVE
 const NO_FUNDING =
   'has no usable payment method, so X would not deliver anything. Add a payment method at ads.x.com (Billing) first, then retry. Nothing was sent.';
 
-/** Outcome-unknown transport failures (the write may have applied). */
-const outcomeUnknown = (error: unknown) => error instanceof XAdsApiError && (error.status === 0 || error.status >= 500 || error.status === 408);
+/**
+ * Only a definite 4xx proves X did not apply a write. No response, a 5xx, a 408, or a 2xx whose body could not be
+ * read (not JSON, cut off) all leave it possibly applied, and a retry would duplicate it (ENG-3514).
+ */
+const outcomeUnknown = (error: unknown) => !(error instanceof XAdsApiError && error.status >= 400 && error.status < 500 && error.status !== 408);
 
 /** What the bytes actually are (magic numbers), so a renamed or mislabelled file is caught before X sees it. */
 export function sniffXMedia(b: Buffer): { mime: string; category: XMediaCategory } | null {
@@ -726,17 +731,15 @@ export async function executeXAdsWrite(
       await call({ method: 'PUT', path: `/accounts/${acct}/${PATH[v.target!.kind]}/${encodeURIComponent(v.target!.id)}`, query: v.fields });
     }
   } catch (error) {
+    // X did not accept the login, so nothing was changed: the gateway decides whether a reconnect is needed.
+    if (error instanceof XAdsApiError && error.status === 401 && !cardUri) throw error;
     if (v.op === 'AD_POST CREATE' && !postAttempted) {
       // The website card failed before the post was sent: no post exists, whatever X answered.
       throw new MetaToolkitRefusal(`${outcomeUnknown(error) ? 'X did not give a definite answer creating the website card' : 'X rejected the website card'} `
         + `(${(error as Error).message}), so the post was not sent and no post was created. Nothing can show or spend `
         + `(if X did make the card, it is unused and shows nowhere). Get a fresh PREVIEW to try again.`);
     }
-    // Once the post request was sent, only a definite 4xx proves no post exists: a 2xx whose body could not be read
-    // (not JSON, cut off) or any other failure leaves it possibly created, and a retry would duplicate it.
-    const postMayExist = v.op === 'AD_POST CREATE' && postAttempted
-      && !(error instanceof XAdsApiError && error.status >= 400 && error.status < 500 && error.status !== 408);
-    if (outcomeUnknown(error) || postMayExist) {
+    if (outcomeUnknown(error)) {
       return {
         success: false,
         verification: 'UNCONFIRMED' as WriteVerification,
@@ -756,6 +759,7 @@ export async function executeXAdsWrite(
 
   // Targeting for a new line item (one batch request); a failure leaves a PAUSED line item without it.
   let targetingError: string | undefined;
+  let targetingRejected = false;
   if (v.op === 'LINE_ITEM CREATE' && createdId && v.targeting.length) {
     try {
       await call({
@@ -765,6 +769,7 @@ export async function executeXAdsWrite(
       });
     } catch (error) {
       targetingError = (error as Error).message;
+      targetingRejected = !outcomeUnknown(error);
     }
   }
 
@@ -818,7 +823,7 @@ export async function executeXAdsWrite(
         verification = 'MISMATCH';
       }
       if (v.op === 'LINE_ITEM CREATE' && v.targeting.length && id) {
-        if (targetingError) {
+        if (targetingRejected) {
           verification = 'MISMATCH';
           result.targeting_error = `The line item was created PAUSED but its targeting was not set: ${targetingError}`;
         } else {
@@ -828,6 +833,7 @@ export async function executeXAdsWrite(
           if (missing.length) {
             verification = 'MISMATCH';
             result.missing_targeting = missing;
+            if (targetingError) result.targeting_error = `The line item was created PAUSED but X did not give a definite answer setting its targeting: ${targetingError}`;
           }
         }
       }
@@ -944,12 +950,17 @@ async function uploadXMedia(
     message: `${what} The file reached X as media_key ${key}, but ${where}.`,
     next_step: `Wait about a minute, then re-check: ${recheck(key)}. If the re-check says X no longer has it, upload the file again with media_url.`,
   });
+  /** A dead login cannot be re-checked or retried: hand the 401 to the gateway, which asks for a reconnect. */
+  const throwIfLoginRevoked = async (error: unknown) => {
+    if (error instanceof XAdsApiError && error.status === 401 && await deps.loginRevoked?.()) throw error;
+  };
   /** The library row, or a resumable result when X errors on the read (the file is on X either way). */
   const readMediaOrResume = async (key: string): Promise<{ row: any } | { resume: ReturnType<typeof resumable> }> => {
     try {
       return { row: await readMedia(key) };
     } catch (error) {
       if (!(error instanceof XAdsApiError)) throw error;
+      await throwIfLoginRevoked(error);
       return { resume: resumable(key, `X returned an error reading the media library (${error.message}).`, 'it is not yet known whether it is in the media library') };
     }
   };
@@ -981,8 +992,10 @@ async function uploadXMedia(
     try {
       upload = await (deps.pollMedia ?? pollXMediaStatus)(mediaKey.split('_')[1], { credentials: session.credentials, now: deps.now }, 1);
     } catch (error) {
+      await throwIfLoginRevoked(error);
       const status = error instanceof XAdsApiError ? error.status : 0;
-      if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+      // A 401 is about the login, so it does not show that X lost the file.
+      if (status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429) {
         throw new MetaToolkitRefusal(`X no longer has an upload for media_key ${mediaKey} (${(error as Error).message}). Upload the file again with media_url. Nothing was added to the media library.`);
       }
       return resumable(mediaKey, `X returned an error while checking this ${noun} (${(error as Error).message}).`);
@@ -1049,6 +1062,7 @@ async function uploadXMedia(
           mediaKey = done.mediaKey;
           upload = done;
         } catch (error) {
+          await throwIfLoginRevoked(error);
           if (error instanceof XMediaUploadError && error.mediaKey && (error.stage === 'status' || (error.stage === 'finalize' && outcomeUnknown(error)))) {
             return resumable(error.mediaKey, error.stage === 'status'
               ? `The upload finished, but X returned an error while processing the ${noun} (${error.message}).`
@@ -1085,6 +1099,7 @@ async function uploadXMedia(
     try {
       await call({ method: 'POST', path: `/accounts/${acct}/media_library`, query: { media_key: mediaKey, ...(media.name ? { name: media.name } : {}) } });
     } catch (error) {
+      await throwIfLoginRevoked(error);
       if (outcomeUnknown(error)) {
         return {
           success: false, op, id: mediaKey, media_key: mediaKey, verification: 'UNCONFIRMED' as WriteVerification,
@@ -1102,7 +1117,8 @@ async function uploadXMedia(
   try {
     row = await readMedia(mediaKey);
     verification = row && String(row.media_key) === mediaKey ? 'CONFIRMED' : 'MISMATCH';
-  } catch {
+  } catch (error) {
+    await throwIfLoginRevoked(error);
     verification = 'UNCONFIRMED';
   }
   return {

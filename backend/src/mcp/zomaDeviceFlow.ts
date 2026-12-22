@@ -238,7 +238,7 @@ export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlo
   const now = deps.now();
   const ref = validateRef(opts.ref);
   const chose = validateChoice(opts.chose);
-  // Optional `aim_code`: only a safe token is kept; anything else is dropped and setup starts anyway.
+  // Optional sign-up tracking code: only a safe token is kept; anything else is dropped and setup starts anyway.
   const trackingCode = safeTrackingCode(opts.trackingCode);
   for (let attempt = 0; attempt < 5; attempt++) {
     const deviceCode = crypto.randomBytes(32).toString('base64url');

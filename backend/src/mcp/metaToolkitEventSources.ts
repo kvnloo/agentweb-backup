@@ -19,7 +19,7 @@
  */
 import { createHash } from 'crypto';
 import { getJwtSecret } from '../config/jwt';
-import { MetaToolkitForbidden, MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitForbidden, MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
@@ -222,7 +222,7 @@ const defaultDeps: MetaEventSourceDeps = {
 
 const metaMessage = (error: any) => String(error?.metaError?.message || error?.message || 'Meta request failed');
 const numericId = (v: unknown) => /^\d+$/.test(String(v ?? ''));
-const list = (res: any): any[] => (Array.isArray(res?.data) ? res.data : []);
+const list = (res: any): any[] => requireMetaRows(res, 'Could not read from Meta: Meta request failed. Nothing was changed.');
 
 function assertOnlyKeys(args: any, allowed: string[]) {
   const extra = Object.keys(args).filter((k) => args[k] !== undefined && !allowed.includes(k));
@@ -500,7 +500,7 @@ export async function runMetaEventSourceTool(
         const { state } = await pixelState(own, now);
         if (state !== 'ACTIVE') recommendations.push({ type: `PIXEL_${state}`, severity: 'MUST_FIX', pixel_id: s.id, message: `Connected pixel ${s.id} is ${state.toLowerCase().replace(/_/g, ' ')}; catalog events cannot match products.` });
       }
-      for (const d of list(diagnostics)) {
+      for (const d of Array.isArray(diagnostics?.data) ? diagnostics.data : []) { // optional: malformed diagnostics are ignored
         if (!/EVENT/i.test(String(d?.type ?? ''))) continue;
         recommendations.push({ type: String(d.type), severity: String(d?.severity ?? 'UNKNOWN'), message: String(d?.title ?? '') });
       }

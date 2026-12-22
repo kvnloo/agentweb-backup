@@ -81,6 +81,9 @@ describe("EmmaMcpUsageTab", () => {
     expect(screen.getByText("Token users")).toBeInTheDocument();
     expect(screen.getAllByText("Tool calls")[0]).toBeInTheDocument();
     expect(screen.getByText("50%")).toBeInTheDocument();
+    // ENG-3510: the rate counts fewer users than the first-use card, so each caption says who it counts.
+    expect(screen.getByText("Users who connected in these dates and used a tool")).toBeInTheDocument();
+    expect(screen.getByText(/including users who connected before the start date/)).toBeInTheDocument();
     expect(screen.getAllByText("Claude Code")[0]).toBeInTheDocument();
     expect(screen.getByText("create_gtm_plan")).toBeInTheDocument();
     expect(screen.getAllByText("claude mcp add --scope user --transport http emma https://api.agentweb.pro/mcp")[0]).toBeInTheDocument();

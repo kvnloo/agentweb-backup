@@ -6,6 +6,8 @@
  * the URL the client connected to. MCP clients (Claude Code, Codex) reject metadata whose
  * resource does not match, so each resource gets its own document.
  */
+import { TRACKING_CODE_PARAM } from '../../services/signupTrackingCode';
+
 export const MCP_RESOURCE_PATH = '/mcp';
 export const META_TOOLKIT_MCP_RESOURCE_PATH = '/api/meta-toolkit/mcp';
 
@@ -17,9 +19,9 @@ export const META_TOOLKIT_MCP_RESOURCE_PATH = '/api/meta-toolkit/mcp';
 export function withRef(url: string, ref: string | undefined, trackingCode?: string): string {
   const query = [
     ...(ref ? [`ref=${encodeURIComponent(ref)}`] : []),
-    // ENG-3489: the sign-up tracking code (`aim_code`) rides the same way. Callers pass a value already
+    // ENG-3489: the sign-up tracking code rides the same way. Callers pass a value already
     // shape-checked by safeTrackingCode; it is still URI-encoded.
-    ...(trackingCode ? [`aim_code=${encodeURIComponent(trackingCode)}`] : []),
+    ...(trackingCode ? [`${TRACKING_CODE_PARAM}=${encodeURIComponent(trackingCode)}`] : []),
   ];
   return query.length ? `${url}?${query.join('&')}` : url;
 }

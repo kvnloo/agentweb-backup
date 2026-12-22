@@ -5,7 +5,7 @@
  *   POST /api/zoma/setup              (unauthenticated) start; RFC 8628 device authorization response
  *                                     optional `ref` (body or query, /^[a-z0-9_-]{1,64}$/) for attribution
  *                                     optional `chose` (user_named|searched|memory|in_project|unsure): how the assistant picked Zoma
- *                                     optional `aim_code` (body or query): signup tracking code, carried unchanged into sign-up
+ *                                     optional TRACKING_CODE_PARAM (body or query): signup tracking code, carried unchanged into sign-up
  *   POST /api/zoma/setup/poll         {device_code[, ads_experience]} -> RFC errors, then next_step + link, then the token once
  *   POST /api/zoma/ads-experience     ENG-3128 "How familiar are you with ads?" form submit
  *   GET  /api/zoma/activate           verification page; ?user_code= -> AgentWeb sign-in + consent
@@ -30,7 +30,7 @@
  * None of these read the browser's AgentWeb session: the setup's user always comes from the
  * device item (bound at approval), named by a signed state/link.
  */
-import { zomaMessageParts, zomaPageDocument } from '../services/zomaBrandKit';
+import { zomaMessageParts, zomaPageDocument, type ZomaResultIcon } from '../services/zomaBrandKit';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { rateLimiter } from '../middleware/rateLimiter';
 import { safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
@@ -114,7 +114,7 @@ export function linkifyHttps(text: string): string {
 // submit continues on to Stripe Checkout (or back to Meta), so that page allows those hops.
 const PICKER_FORM_ACTION = "'self' https://checkout.stripe.com https://www.facebook.com";
 
-function page(res: Response, status: number, title: string, body: string, formAction = "'self'") {
+function page(res: Response, status: number, title: string, body: string, formAction = "'self'", icon?: ZomaResultIcon) {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Security-Policy', `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}`);
   // Not no-referrer: under that policy browsers send `Origin: null` on the picker's form POST, and
@@ -124,7 +124,7 @@ function page(res: Response, status: number, title: string, body: string, formAc
   return res
     .status(status)
     .type('html')
-    .send(zomaPageDocument(title, body));
+    .send(zomaPageDocument(title, body, icon));
 }
 
 // Meta ad account status, labelled and coloured as Emma's portal picker does (MetaAdAccountModal):
@@ -227,7 +227,7 @@ export function createZomaRouter(
     try {
       res.setHeader('Cache-Control', 'no-store');
       // ENG-2906: optional attribution ref (body or ?ref=); invalid values are dropped, never rejected.
-      // `aim_code` (signupTrackingCode.ts) is shape-checked and dropped when malformed; it never rejects setup.
+      // The tracking code (signupTrackingCode.ts) is shape-checked and dropped when malformed; it never rejects setup.
       return res.json(await startSetup(deps, {
         ref: req.body?.ref ?? req.query.ref,
         chose: req.body?.chose ?? req.query.chose,
@@ -447,7 +447,8 @@ export function createZomaRouter(
         : `<section class="change"><p class="text">${escapeHtml(result.preview)}</p></section>`;
       return page(res, 200, result.unconfirmed ? 'Change not confirmed' : result.success ? 'Change made' : 'Change not made',
         `<p>${escapeHtml(result.message)}</p>` + change +
-        '<p class="fine">You can close this page. Your assistant can see the result.</p>');
+        '<p class="fine">You can close this page. Your assistant gets this result when it checks back.</p>',
+        undefined, result.unconfirmed ? 'other' : result.success ? 'good' : 'bad');
     }
     if (result.kind === 'rejected') {
       return page(res, 200, 'Change rejected', '<p>Rejected. Nothing was changed. You can close this page and tell your assistant you said no.</p>');

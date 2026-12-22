@@ -88,6 +88,13 @@ function journeyAfterCall(userId: string, event: 'first_read' | 'first_write', p
   void zomaMilestone(userId, event, { emit: 'if_advanced', props: { product: TOOLKIT_PRODUCT, ...props } });
 }
 
+/** Says on an executed write (or each write of a bulk result) that it is missing from usage. Reads and previews are left alone. */
+function markWriteNotRecorded(result: any): void {
+  for (const write of Array.isArray(result?.results) ? result.results : [result]) {
+    if (typeof write?.verification === 'string') write.metering = 'failed: this write executed but was not recorded in usage';
+  }
+}
+
 export class MetaToolkitAuthError extends Error {
   readonly status: 401 | 403 | 429 | 503;
   readonly retryAfterSeconds?: number;
@@ -337,6 +344,23 @@ export async function resolveMetaToolkitAdAccount(
   requestedAccountId: unknown,
   deps: MetaToolkitGatewayDeps = defaultDeps,
 ): Promise<string> {
+  return (await selectMetaToolkitAdAccount(userId, requestedAccountId, deps)).accountId;
+}
+
+type NamedAdAccount = { account_id: string; name?: string };
+/** ENG-3529: set only when Zoma chose between several usable accounts, so the answer can say which one it is about. */
+type ChosenAdAccount = NamedAdAccount & { chosen_by: 'highest_spend_last_30_days'; other_accounts: NamedAdAccount[] };
+
+const nameAdAccount = (account: ConnectedAccount): NamedAdAccount => ({
+  account_id: META_PROVIDER.accountIds(account)[0],
+  ...(account.account_name ? { name: account.account_name } : {}),
+});
+
+async function selectMetaToolkitAdAccount(
+  userId: string,
+  requestedAccountId: unknown,
+  deps: MetaToolkitGatewayDeps,
+): Promise<{ accountId: string; chosen?: ChosenAdAccount }> {
   // ENG-3336: a supplied id must be a string/number of digits (act_ optional). String() would turn ['111'] into a
   // connected id, and an empty string would silently fall back to auto-selection.
   if (requestedAccountId !== undefined && requestedAccountId !== null) {
@@ -347,12 +371,19 @@ export async function resolveMetaToolkitAdAccount(
   }
   const accounts = await deps.listAccounts(userId);
   const now = deps.now();
-  const resolved = resolveProviderAccount(META_PROVIDER, accounts, requestedAccountId, now);
-  if (resolved.ok) return resolved.accountId;
+  const resolved = resolveProviderAccount(META_PROVIDER, accounts, requestedAccountId, now, userId);
+  if (resolved.ok) return { accountId: resolved.accountId };
   if (resolved.kind === 'ambiguous') {
     const usable = accounts.filter((a) => META_PROVIDER.isAdAccount(a) && META_PROVIDER.isUsable(a, now));
     const picked = await pickActiveMetaAccount(userId, usable, deps);
-    if (picked) return picked;
+    if (picked) {
+      const named = usable.map(nameAdAccount);
+      const chosen = named.find((a) => a.account_id === picked) ?? { account_id: picked };
+      return {
+        accountId: picked,
+        chosen: { ...chosen, chosen_by: 'highest_spend_last_30_days', other_accounts: named.filter((a) => a.account_id !== picked) },
+      };
+    }
     throw new MetaToolkitRefusal(ambiguousAccountMessage(usable));
   }
   throw new MetaToolkitAuthError(resolved.message, 403, undefined, resolved.connectionRecovery);
@@ -639,6 +670,8 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   // that reports failure in-band (success:false, not a preview or a dispatched write) is not
   // metered either. Each metered call is one Stripe meter event (no-op while billing is off);
   // a billing failure is logged and never fails the call.
+  // ENG-3527: neither does a usage row that cannot be saved. The change is already applied by then,
+  // and an error would invite a retry and a duplicate.
   const meter = async (platform?: string, result?: unknown) => {
     if (result !== undefined && !isBillableResult(result)) {
       // Not metered and not counted as usage, but still audited: any call that failed in-band (read or write) leaves a row.
@@ -664,20 +697,26 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     void Promise.resolve()
       .then(() => (deps.reportBillableCall ?? reportZomaBillableCall)(caller.userId, `zoma-${crypto.randomUUID()}`))
       .catch((error) => console.error('[meta-toolkit] billing meter failed:', error instanceof Error ? error.message : error));
-    return deps.recordUsage({
-      product: TOOLKIT_PRODUCT,
-      userId: caller.userId,
-      toolName,
-      ...(platform ? { platform } : {}),
-      authMethod: caller.authMethod,
-      apiKeyId: caller.apiKeyId,
-      clientId: caller.clientId,
-      // ENG-2747: the gateway has no client name; tag Databricks-origin OAuth callers directly.
-      ...(caller.databricksOrigin ? { clientType: 'databricks' as const } : {}),
-      sessionId: request.sessionId,
-      userAgent: request.userAgent,
-      ref: request.ref,
-    });
+    try {
+      return await deps.recordUsage({
+        product: TOOLKIT_PRODUCT,
+        userId: caller.userId,
+        toolName,
+        ...(platform ? { platform } : {}),
+        authMethod: caller.authMethod,
+        apiKeyId: caller.apiKeyId,
+        clientId: caller.clientId,
+        // ENG-2747: the gateway has no client name; tag Databricks-origin OAuth callers directly.
+        ...(caller.databricksOrigin ? { clientType: 'databricks' as const } : {}),
+        sessionId: request.sessionId,
+        userAgent: request.userAgent,
+        ref: request.ref,
+      });
+    } catch (error) {
+      console.error('[meta-toolkit] usage metering failed:', error instanceof Error ? error.message : error);
+      markWriteNotRecorded(result);
+      return false;
+    }
   };
 
   // ENG-3131: the paywall sits in front of writes that make ads live (preview included, so the
@@ -723,7 +762,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       journeyAfterCall(caller.userId, 'first_write', { platform: 'meta', toolName });
     }).catch((error) => {
       console.error('[meta-toolkit] write metering failed:', error instanceof Error ? error.message : error);
-      result.metering = 'failed: this write executed but was not recorded in usage';
+      markWriteNotRecorded(result);
     });
   };
 
@@ -908,8 +947,10 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       || isLifecycleWriteRequest(request.toolName, args) || isMetaCatalogWrite(request.toolName)
       || isMetaEventSourceWrite(request.toolName) || isMetaCatalogFeedWrite(request.toolName)
         || isMetaExperimentWrite(request.toolName) || isMetaBoostTool(request.toolName);
-  return withMetaToolkitBackoff(metaWrite, deps.sleep, async () => {
-  const accountId = await resolveMetaToolkitAdAccount(caller.userId, args.account_id, deps);
+  let chosenAccount: ChosenAdAccount | undefined;
+  const answer: any = await withMetaToolkitBackoff(metaWrite, deps.sleep, async () => {
+  const { accountId, chosen } = await selectMetaToolkitAdAccount(caller.userId, args.account_id, deps);
+  chosenAccount = chosen;
   if (audienceTool || toolAcceptsAccountId(toolName)) args.account_id = accountId;
 
   // ENG-3134: reporting on the resolved (owned, usable) account with that connection's own token.
@@ -1005,7 +1046,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   if (isMetaBoostTool(request.toolName)) {
     const result: any = await (deps.runBoostTool ?? runMetaBoostTool)(request.toolName, caller.userId, accountId, args);
     await recordExecutedWrite('AD', 'CREATE', result);
-    await meter('meta');
+    if ((await meter('meta')) === false) markWriteNotRecorded(result);
     return stripCredentials(result);
   }
 
@@ -1070,4 +1111,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   if (!guardedWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'meta', toolName });
   return stripCredentials(result);
   });
+  return chosenAccount && answer && typeof answer === 'object' && !Array.isArray(answer)
+    ? { ...answer, ad_account_used: stripCredentials(chosenAccount) }
+    : answer;
 }

@@ -248,6 +248,7 @@ describe('Security Tests', () => {
         adminEmail: 'admin@example.com',
         isDelegated: true,
         isContractor: false,
+        viaStaffPortal: false,
       });
     });
 
@@ -285,6 +286,7 @@ describe('Security Tests', () => {
         adminEmail: 'admin@example.com',
         isDelegated: true,
         isContractor: false,
+        viaStaffPortal: false,
       });
     });
   });

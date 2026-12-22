@@ -898,8 +898,8 @@ const refuseNotFound = (what: string, rn: string): never => {
   throw new MetaToolkitRefusal(`${what} ${rn} was not found in this Google Ads account. Nothing was sent.`);
 };
 
-const failedResult = (result: any) => ({
-  status: 'FAILED', success: false,
+const failedResult = (step: string, result: any) => ({
+  status: 'FAILED', success: false, failed_step: step,
   message: String(result?.error || result?.message || 'Google Ads did not apply the change.'),
   ...(result?.blocked ? { blocked: true, reason: result.reason } : {}),
 });
@@ -935,7 +935,7 @@ async function executeAssetUpload(userId: string, cid: string, validated: Valida
       message: `UNCONFIRMED: the ASSET UPLOAD failed without a definite answer from Google Ads (${String(result?.error ?? 'unknown error')}), so the asset may or may not exist. An asset cannot spend on its own; check before uploading it again to avoid a duplicate.`,
     };
   }
-  if (!result?.success) return failedResult(result);
+  if (!result?.success) return failedResult('UPLOAD ASSET', result);
   const id: string | undefined = result.assetResourceName;
   const readBack: GoogleAssetState | null = id && isCustomerResource(cid, 'asset', id) ? await deps.read(userId, cid, 'asset', id).catch(() => null) : null;
   const expectedType = type === 'TEXT' ? 'TEXT' : type === 'VIDEO' ? 'YOUTUBE_VIDEO' : 'IMAGE';
@@ -1313,7 +1313,7 @@ export async function executeGoogleToolkitWrite(
           : `Do not retry blindly — list the ${PLURAL[entity] ?? `${entity.toLowerCase()}s`} first to check whether ${what}.`),
     };
   }
-  if (!result?.success || result?.blocked || result?.awaitingUserConfirmation) return failedResult(result);
+  if (!result?.success || result?.blocked || result?.awaitingUserConfirmation) return failedResult(`${action} ${entity}`, result);
 
   const warnings = {
     ...(result.trackingWarning ? { tracking_warning: result.trackingWarning } : {}),
@@ -1362,8 +1362,7 @@ export async function executeGoogleToolkitWrite(
   let locationNote = '';
   const wantedLocations = (validated.dispatchArgs.location_target_ids as number[] | undefined) ?? [];
   if (verification === 'CONFIRMED' && op === 'CAMPAIGN CREATE' && wantedLocations.length) {
-    // Locations are attached by a second request after the campaign exists; if it did not land,
-    // the campaign would serve in every country, so the approved locations are part of the proof.
+    // Without its locations the campaign would serve in every country, so the approved locations are part of the proof.
     const got: number[] | null = await deps.read(userId, cid, 'campaign_locations', id!).catch(() => null);
     const missing = Array.isArray(got) ? wantedLocations.filter((l) => !got.includes(l)) : wantedLocations;
     if (!Array.isArray(got)) verification = 'UNCONFIRMED';

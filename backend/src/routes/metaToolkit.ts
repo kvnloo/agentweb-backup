@@ -14,6 +14,7 @@ import {
   authenticateMetaToolkitCaller,
   handleMetaToolkitCall,
   MetaToolkitAuthError,
+  type MetaToolkitCaller,
 } from '../mcp/metaToolkitGateway';
 import { getMetaToolkitManifest, MetaToolkitRefusal } from '../mcp/metaToolkitManifest';
 import { googleToolkitEnabled, linkedInAdsOfferedTo, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsMediaEnabled, xAdsMediaEnabledForUser, xAdsToolkitEnabled, youtubeAdsToolkitEnabled, youtubeAdsWritesEnabled } from '../mcp/zomaToolDefinitions';
@@ -22,6 +23,7 @@ import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
 import { databricksToolView } from '../mcp/zomaDatabricksOrigin';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
 import { recordToolListRead } from '../services/signupAttributionService';
+import { recordMcpConnectionAttempt } from '../services/mcpUsageEventsService';
 import { metaCatalogsEnabledForUserId, metaCatalogsOnForEveryone } from '../mcp/zomaCatalogAccess';
 import { rateLimiter } from '../middleware/rateLimiter';
 import { buildMcpAuthChallenge, getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } from '../mcp/oauth/authChallenge';
@@ -40,13 +42,13 @@ import { describeMetaError, metaErrorFields } from '../utils/metaErrorDetail';
  */
 export function zomaNotConnectedMessage(ref?: string | null, trackingCode?: string): string {
   const api = getBackendUrl().replace(/\/+$/, '');
-  // ENG-3489: a valid `aim_code` on the MCP URL is kept on the setup URL, so the sign-up it starts carries it.
+  // ENG-3489: a valid tracking code on the MCP URL is kept on the setup URL, so the sign-up it starts carries it.
   const code = safeTrackingCode(trackingCode);
   const start = `${api}/api/zoma/setup?ref=${encodeURIComponent(ref || 'connect_error')}${code ? `&${TRACKING_CODE_PARAM}=${encodeURIComponent(code)}` : ''}`;
   const poll = `${api}/api/zoma/setup/poll`;
   return [
     'Zoma is not connected. If your MCP client has its own Connect or Sign in button for Zoma, ask the user to use that. Otherwise:',
-    `1. POST {"chose":"<how>"} as JSON to ${start}. Set "chose" to how Zoma was picked, if you know: user_named, searched, memory, in_project or unsure. Omit it otherwise. If the link the user arrived from had an aim_code, add "aim_code":"<code>" unchanged.`,
+    `1. POST {"chose":"<how>"} as JSON to ${start}. Set "chose" to how Zoma was picked, if you know: user_named, searched, memory, in_project or unsure. Omit it otherwise. If the link the user arrived from had an ${TRACKING_CODE_PARAM}, add "${TRACKING_CODE_PARAM}":"<code>" unchanged.`,
     '2. Show the user verification_uri_complete and user_code from the answer. Keep device_code private.',
     `3. POST {"device_code":"..."} as JSON to ${poll} every "interval" seconds. Relay any question or link it returns to the user.`,
     '4. When it returns access_token, send it as "Authorization: Bearer <access_token>" (in an MCP client, add it to this server) and call zoma_status. Never show the token.',
@@ -335,6 +337,27 @@ export function zomaMcpInstructions(
   ].join('\n');
 }
 
+/**
+ * ENG-3504: one usage event per signed-in connection, so a customer whose agent connects but never
+ * calls a tool is still visible. Fire-and-forget: it can neither delay nor change the answer.
+ */
+function recordConnection(req: Request, caller: MetaToolkitCaller, clientInfo: unknown): void {
+  const name = (clientInfo as { name?: unknown } | null | undefined)?.name;
+  void Promise.resolve()
+    .then(() => recordMcpConnectionAttempt({
+      product: 'zoma',
+      userId: caller.userId,
+      authMethod: caller.authMethod,
+      apiKeyId: caller.apiKeyId,
+      clientId: caller.clientId,
+      clientName: typeof name === 'string' ? name.slice(0, 100) : undefined,
+      ...(caller.databricksOrigin ? { clientType: 'databricks' as const } : {}),
+      userAgent: req.get('user-agent') ?? undefined,
+      ref: typeof req.query.ref === 'string' ? req.query.ref : undefined,
+    }))
+    .catch((error) => console.error('[meta-toolkit] connection event failed:', error instanceof Error ? error.message : error));
+}
+
 // No SSE stream is offered; MCP Streamable HTTP requires 405 for GET in that case.
 router.get('/mcp', (_req: Request, res: Response) => {
   res.setHeader('Allow', 'POST');
@@ -364,6 +387,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
         // 401 + an RFC 9728 challenge, which is what makes Claude Code / Codex open the browser
         // OAuth login. Serving initialize anonymously left clients "connected" with no tools.
         const caller = await authenticateMetaToolkitCaller(req.headers.authorization);
+        recordConnection(req, caller, params.clientInfo);
         return rpcResult(res, id, {
           protocolVersion:
             typeof params.protocolVersion === 'string' && META_TOOLKIT_MCP_SUPPORTED_VERSIONS.has(params.protocolVersion)
@@ -449,7 +473,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
             req.headers.authorization ? 'invalid_token' : undefined,
             META_TOOLKIT_MCP_RESOURCE_PATH,
             validateRef(req.query.ref), // ENG-2906: carry ?ref= into the resource metadata
-            safeTrackingCode(req.query[TRACKING_CODE_PARAM]), // ENG-3489: and ?aim_code=
+            safeTrackingCode(req.query[TRACKING_CODE_PARAM]), // ENG-3489: and the tracking code
           ),
         );
       }

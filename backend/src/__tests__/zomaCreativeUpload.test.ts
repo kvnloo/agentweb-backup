@@ -120,6 +120,16 @@ describe('zoma_prepare_upload', () => {
   });
 });
 
+describe('a media upload Meta rejects names the step (ENG-3501)', () => {
+  it.each([
+    ['UPLOAD_IMAGE', { image_url: 'https://cdn.higgsfield.ai/a.png' }, 'uploadImage', 'UPLOAD IMAGE'],
+    ['UPLOAD_VIDEO', { video_url: 'https://cdn.higgsfield.ai/a.mp4' }, 'uploadVideo', 'UPLOAD VIDEO'],
+  ])('%s', async (action, params, dep, failed_step) => {
+    const d = deps({ [dep]: jest.fn().mockResolvedValue({ success: false, error: 'Unsupported file' }) });
+    expect(await executeMetaToolkitCreative(USER, call(action, params), d)).toMatchObject({ success: false, status: 'FAILED', failed_step, message: 'Unsupported file' });
+  });
+});
+
 describe('UPLOAD_IMAGE', () => {
   it('uploads a public URL and returns the hash', async () => {
     const d = deps();
