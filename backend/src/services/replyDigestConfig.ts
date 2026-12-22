@@ -177,9 +177,18 @@ export async function writeConfig(scope: DigestScope, config: ReplyDigestConfig,
     if (error?.code === 'ConditionalCheckFailedException') return false;
     throw error;
   }
-  if (config.enabled) await settingsService.claimSetMember(ACCOUNTS_SETTING, scopeKey(scope));
-  else await settingsService.releaseSetMember(ACCOUNTS_SETTING, scopeKey(scope));
+  await syncAccountsSet(scope);
   return true;
+}
+
+/**
+ * Keeps the accounts set (what the cron reads) in step with the settings as they are stored NOW, read back consistently: two changes at once (one turning
+ * it off, one on) can otherwise leave an account that is on missing from the set. Also run on every settings read (GET), which heals any older drift.
+ */
+export async function syncAccountsSet(scope: DigestScope): Promise<void> {
+  const now = await readConfig(scope);
+  if (now.config?.enabled) await settingsService.claimSetMember(ACCOUNTS_SETTING, scopeKey(scope));
+  else await settingsService.releaseSetMember(ACCOUNTS_SETTING, scopeKey(scope));
 }
 
 export type RemoveOutcome = 'removed' | 'not_on_list' | 'conflict';

@@ -5,10 +5,10 @@
  * unsubscribed, the stop's kind and the exit's cause in exitCause. Replies to one-off emails, Smartlead and Lemlist campaigns are not included (the email
  * says so), and no count of emails sent is shown (the sent-message ledger is best effort and also holds non-outreach mail).
  *
- *   finding the exits   an exit leaves nextSendAt as it was, so a lead who replied between steps keeps a FUTURE next-step time: the query has a lower bound
- *                       only (nextSendAt >= since - 180 days) and filters on completedAt in the period
- *   reply or open       an exit on a person's reply records exitCause { cause: 'reply' } (dripEngagementExit.replyExitCause). An older `engagement` exit without
- *                       it is a reply when the sequence ends on replies only; otherwise it may have been an open or a click and is shown as "Replied or
+ *   finding the exits   an exit leaves nextSendAt as it was, so a lead who replied between steps keeps a FUTURE next-step time: the query puts no bound on
+ *                       nextSendAt and filters on completedAt in the period
+ *   reply or open       an exit on a person's reply records exitCause { cause: 'reply' } (dripEngagementExit.replyExitCause), one on an open or a click
+ *                       { cause: 'open' | 'click' } (shown as activity). An older `engagement` exit without a cause is a reply when the sequence ends on replies only; otherwise it may have been an open or a click and is shown as "Replied or
  *                       engaged", under needs your attention, never hidden
  *   reply text          read from the mailbox for display only: the newest message from the lead, in the conversation of the enrollment's last mailbox email,
  *                       that the existing classifier counts as a person's; quoted history removed, cut short, links defanged (replyDigestEmail.defangLinks).
@@ -21,11 +21,11 @@ import { classifyReply, NOT_A_REPLY, ownText } from './dripInboundReplyClassifie
 import { plainMailbox } from './strictAddress';
 import type { DigestAccount } from './replyDigestConfig';
 
-export type DigestCategory = 'replied' | 'not_interested' | 'replied_or_engaged' | 'asked_to_stop' | 'unsubscribed' | 'bounced';
+export type DigestCategory = 'replied' | 'not_interested' | 'replied_or_engaged' | 'asked_to_stop' | 'unsubscribed' | 'bounced' | 'engaged';
 /** Needs your attention: a person wrote back (or, on an older record, may have). The rest is activity, for information. */
 export const NEEDS_ATTENTION: ReadonlySet<DigestCategory> = new Set(['replied', 'not_interested', 'replied_or_engaged']);
 /** When one lead has several outcomes in a period, the one shown (strongest first). */
-const PRIORITY: DigestCategory[] = ['asked_to_stop', 'unsubscribed', 'bounced', 'not_interested', 'replied', 'replied_or_engaged'];
+const PRIORITY: DigestCategory[] = ['asked_to_stop', 'unsubscribed', 'bounced', 'not_interested', 'replied', 'replied_or_engaged', 'engaged'];
 /** The outcomes whose reply text is worth reading. */
 const WITH_REPLY_TEXT: ReadonlySet<DigestCategory> = new Set(['replied', 'not_interested', 'replied_or_engaged', 'asked_to_stop']);
 
@@ -62,7 +62,7 @@ export interface CollectedDigest {
 
 export interface EnrollmentRow {
   enrollmentId: string; sequenceId: string; userId: string; listId: string; leadId: string; leadEmail?: string;
-  status?: string; exitReason?: string; completedAt?: string; exitCause?: { stopKind?: string; cause?: string };
+  status?: string; exitReason?: string; completedAt?: string; exitCause?: { stopKind?: string; cause?: string; channel?: string };
   emailSends?: Array<{ provider: string; accountId?: string; messageId: string; threadId?: string; correlationId?: string; to: string }>;
   linkedInReplyAt?: string;
 }
@@ -76,7 +76,6 @@ export interface CollectDeps {
   enrollmentReplyText(row: EnrollmentRow): Promise<string | null>;
 }
 
-const DAY_MS = 86_400_000;
 export const SNIPPET_FETCHES_MAX = 25;
 export const SNIPPET_TIMEOUT_MS = 8_000;
 export const SNIPPET_BUDGET_MS = 60_000;
@@ -92,8 +91,11 @@ const leadName = (lead: Record<string, any> | null | undefined): string => [str(
  */
 export function defangLinks(text: string): string {
   return text
-    .replace(/\b(h)(t)(t)(p)(s?):\/\//gi, (_m, h, _t1, _t2, p, s) => `${h}xx${p}${s}://`)
-    .replace(/\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}\b/gi, (domain) => domain.replace(/\./g, '[.]'));
+    .replace(/(h)(t)(t)(p)(s?):\/\//gi, (_m, h, _t1, _t2, p, s) => `${h}xx${p}${s}://`)
+    // Anything shaped like a domain, in any script, with any of the dots a mail program accepts (. 。 ． ｡), even right after an underscore.
+    .replace(/(?<![\p{L}\p{N}-])(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?[.。．｡])+\p{L}[\p{L}\p{N}-]{1,62}(?![\p{L}\p{N}])/gu, (domain) => domain.replace(/[.。．｡]/g, '[.]'))
+    // A bare IPv4 address.
+    .replace(/(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])/g, (ip) => ip.replace(/\./g, '[.]'));
 }
 
 /**
@@ -111,8 +113,9 @@ export function categoryOfExit(row: EnrollmentRow, sequence: { exitConditions?: 
       if (stopCategory) return stopCategory;
       const cause = row.exitCause?.cause;
       if (cause === 'reply' || cause === 'reply_rule' || row.linkedInReplyAt) return 'replied';
-      // An exit recorded before the cause was: a reply when the sequence ends on replies only. One that also ends on an open or a click (or whose settings
-      // cannot be read) may have ended on either, and is shown as such, under needs your attention.
+      if (cause === 'open' || cause === 'click') return 'engaged';
+      // An exit recorded before causes were (every exit since records one): a reply when the sequence ends on replies only. One that also ends on an open or a
+      // click (or whose settings cannot be read) may have ended on either, and is shown as such, under needs your attention.
       if (!sequence) return 'replied_or_engaged';
       const onOpenOrClick = (sequence.exitConditions?.onEmailEngagement ?? []).some((e) => e === 'opened' || e === 'clicked');
       return onOpenOrClick ? 'replied_or_engaged' : 'replied';
@@ -143,7 +146,11 @@ async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T | null> {
  * SNIPPET_FETCHES_MAX fetches, SNIPPET_TIMEOUT_MS each and SNIPPET_BUDGET_MS in all. Reads that fail are logged and leave that part out (the digest says some may be
  * missing); they never stop the digest.
  */
-export async function collectDigest(account: DigestAccount, sinceMs: number, untilMs: number, deps: CollectDeps, now: () => number = Date.now): Promise<CollectedDigest> {
+export async function collectDigest(
+  account: DigestAccount, sinceMs: number, untilMs: number, deps: CollectDeps, now: () => number = Date.now,
+  /** Whose replies' text is worth reading: someone who will see it gets the digest (its owner, or an owner or admin). Default: everyone's. */
+  textWanted: (ownerUserId: string) => boolean = () => true,
+): Promise<CollectedDigest> {
   const since = new Date(sinceMs).toISOString();
   const until = new Date(untilMs).toISOString();
   let truncated = false;
@@ -179,12 +186,13 @@ export async function collectDigest(account: DigestAccount, sinceMs: number, unt
       if (!category) continue;
       const lead = await deps.getLead(row.listId, row.leadId).catch(() => null);
       const owner = (await list(row.listId))?.userId;
-      const channel = row.linkedInReplyAt && !(row.emailSends ?? []).length ? 'linkedin' : 'email';
+      const linkedInReply = !!row.linkedInReplyAt || row.exitCause?.channel === 'linkedin';
+      const channel = linkedInReply ? 'linkedin' : 'email';
       add({
         category, at: row.completedAt, ownerUserId: userId, listId: row.listId, leadId: row.leadId, listOwnerId: owner,
         leadName: leadName(lead), leadEmail: str(lead?.email) || (str(row.leadEmail).includes('@') ? str(row.leadEmail) : undefined), company: str(lead?.company) || undefined,
         sequences: sequence?.name ? [sequence.name] : [], mailbox: mailboxOf(row), channel, source: { kind: 'enrollment', enrollment: row },
-      }, `${row.listId}|${row.leadId}`);
+      }, `${userId}|${row.listId}|${row.leadId}`); // one item per lead per member: a teammate's bounce never hides a reply to someone else's sequence
     }
   }
 
@@ -196,6 +204,7 @@ export async function collectDigest(account: DigestAccount, sinceMs: number, unt
   const { shownReply } = await import('./smartleadReplyAlertEmail');
   for (const item of items) {
     if (!WITH_REPLY_TEXT.has(item.category) || item.channel !== 'email' || !item.mailbox) continue; // only a connected mailbox's conversation can be read
+    if (!textWanted(item.ownerUserId)) continue; // nobody who gets this digest may read it: the mailbox is not read
     if (fetches >= SNIPPET_FETCHES_MAX || now() - started > SNIPPET_BUDGET_MS) break;
     fetches++;
     try {
@@ -224,25 +233,24 @@ export async function visibleTo(item: DigestItem, recipientUserId: string, canRe
 
 const PREFIX = process.env.NODE_ENV === 'development' ? 'Dev-' : '';
 const ENROLLMENTS_TABLE = `${PREFIX}AW-SequenceEnrollments`;
-/**
- * How far before the period an exited enrollment's nextSendAt may be. An exit does not change nextSendAt, so it is the step that was due next when the lead
- * replied, bounced or unsubscribed: often in the future (no upper bound), and in the past only by as long as a step can wait.
- */
-const ENROLLMENT_LOOKBACK_MS = 180 * DAY_MS;
 const MAX_PAGES = 100;
 let dynamo: AWS.DynamoDB.DocumentClient | null = null;
 const client = () => (dynamo ??= new AWS.DynamoDB.DocumentClient({ region: process.env.AWS_REGION || 'us-west-2', maxRetries: 2, httpOptions: { connectTimeout: 2000, timeout: 10_000 } }));
 
-/** The query itself, exported for its test: userId and a lower bound on nextSendAt only (B1: a reply between steps keeps a future nextSendAt). */
+/**
+ * The query itself, exported for its test: the member's whole partition of the index, NO bound on nextSendAt, filtered on completedAt. An exit does not
+ * change nextSendAt, so it is the step that was due next when the lead replied, bounced or unsubscribed: often in the future, and in the past by however long
+ * the enrollment waited (a paused sequence ended later by the LinkedIn reply watch). Read cost grows with the member's enrollments; capped by MAX_PAGES (the
+ * digest then says it may be incomplete).
+ */
 export function exitedEnrollmentsQuery(userId: string, sinceIso: string, untilIso: string): AWS.DynamoDB.DocumentClient.QueryInput {
-  const lo = new Date(Date.parse(sinceIso) - ENROLLMENT_LOOKBACK_MS).toISOString();
   return {
     TableName: ENROLLMENTS_TABLE, IndexName: 'userId-nextSendAt-index',
-    KeyConditionExpression: 'userId = :u AND nextSendAt >= :lo',
+    KeyConditionExpression: 'userId = :u',
     FilterExpression: 'completedAt >= :s AND completedAt < :e AND exitReason IN (:r1, :r2, :r3, :r4)',
     ProjectionExpression: 'enrollmentId, sequenceId, userId, listId, leadId, leadEmail, #st, exitReason, completedAt, exitCause, emailSends, linkedInReplyAt',
     ExpressionAttributeNames: { '#st': 'status' },
-    ExpressionAttributeValues: { ':u': userId, ':lo': lo, ':s': sinceIso, ':e': untilIso, ':r1': 'replied', ':r2': 'engagement', ':r3': 'bounced', ':r4': 'unsubscribed' },
+    ExpressionAttributeValues: { ':u': userId, ':s': sinceIso, ':e': untilIso, ':r1': 'replied', ':r2': 'engagement', ':r3': 'bounced', ':r4': 'unsubscribed' },
   };
 }
 
