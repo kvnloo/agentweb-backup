@@ -206,6 +206,20 @@ describe('Client Health - assessClientHealth', () => {
     expect(result.health.status).toBe('needs-attention');
   });
 
+  it('ENG-3506: a revoked Google Ads login with no recorded expiry gives no date instead of 1970', async () => {
+    (userDb.getUserById as jest.Mock).mockResolvedValueOnce({ userId: 'admin-user', isAdmin: true });
+    (userDb.getUserByEmail as jest.Mock).mockResolvedValueOnce({ userId: 'client-user', email: 'client@example.com', adAccount: '' });
+    (getAccountsByUserId as jest.Mock).mockResolvedValueOnce([
+      { platform: 'google_ads', config: { account_type: 'google_ads', refresh_token: 'r', needs_reconnect: true } },
+    ]);
+
+    const result = await assessClientHealth('admin-user', 'client@example.com');
+
+    expect(result.health.ads_layer.connection_all_platforms).toBe('expired');
+    expect(result.health.ads_layer).not.toHaveProperty('all_platforms_expired_at');
+    expect(result.health.status_reasons).toContain('Every ad account connection has expired — reconnect needed');
+  });
+
   it('does not call a Google/LinkedIn Ads client onboarding or blocked when Meta is absent', async () => {
     (userDb.getUserById as jest.Mock).mockResolvedValueOnce({ userId: 'admin-user', isAdmin: true });
     (userDb.getUserByEmail as jest.Mock).mockResolvedValueOnce({ userId: 'client-user', email: 'client@example.com', adAccount: '' });
