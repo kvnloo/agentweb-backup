@@ -121,7 +121,8 @@
 #   0  PASS         a real run executed against this head and nothing failed
 #   1  FAIL         a check actually ran and returned a negative verdict.
 #                   NOT a cancellation outside the evidence set — that is an
-#                   absent verdict, not a negative one (ENG-1381)
+#                   absent verdict, not a negative one (ENG-1381).
+#                   Also when QA's newest verdict comment is Fail (ENG-3522)
 #   2  PENDING      still in flight, or GitHub is still computing mergeability
 #   3  NO_EVIDENCE  nothing has ever executed against this head — the ENG-757
 #                   class. Distinct from FAIL because the remedy differs:
@@ -347,6 +348,47 @@ case "${pr_mergeable}" in
   *)
     hard_fail "unrecognised mergeable state '${pr_mergeable}' for ${REPO}#${PR_NUMBER}. Refusing to guess whether this PR can schedule a run."
     ;;
+esac
+
+# ---------------------------------------------------------------------------
+# 1b. QA's own verdict (ENG-3522)
+# ---------------------------------------------------------------------------
+#
+# QA posts "QA: Pass|Fail|Block" as a PR comment. It cannot request changes:
+# GitHub refuses that from the PR author's account, which QA shares. #4680 was
+# merged five minutes after a "QA: Fail" on its exact head, because only
+# check-runs were read here.
+#
+# The newest verdict counts, whatever head it names: a push that only merges
+# main in does not fix what QA found, so only a newer QA verdict clears a Fail.
+# Block means QA could not test, not that it found a bug, so it is named but
+# does not stop the merge. Only comments from people with repo access count.
+comments_json="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments?per_page=100" --paginate 2>"${stderr_file}")"
+gh_exit=$?
+if [ "${gh_exit}" -ne 0 ]; then
+  hard_fail "GitHub API call failed (exit ${gh_exit}) reading the comments of ${REPO}#${PR_NUMBER}, so a QA Fail cannot be ruled out: $(tr '\n' ' ' <"${stderr_file}")"
+fi
+
+# --paginate prints one array per page, hence the slurp.
+if ! qa_latest="$(printf '%s' "${comments_json}" | jq -rs '
+    if length > 0 and all(.[]; type == "array") then add else error("not a comment list") end
+    | [ .[] | select(.author_association | IN("OWNER", "MEMBER", "COLLABORATOR"))
+        | . as $c
+        | ((.body // "") | capture("^[\\s*]*QA:[\\s*]*(?<v>pass|fail|block)\\b"; "i").v | ascii_downcase) as $v
+        | { at: $c.created_at, v: $v, url: $c.html_url } ]
+    | (max_by(.at) // {v: "none", url: ""}) | [.v, .url] | join("\u001f")' 2>/dev/null)" \
+  || [ -z "${qa_latest}" ]; then
+  surface 'PR comments response (raw)' "${comments_json}"
+  hard_fail "unparseable comments of ${REPO}#${PR_NUMBER}, so a QA Fail cannot be ruled out"
+fi
+IFS="${SEP}" read -r qa_verdict qa_url <<<"${qa_latest}"
+
+case "${qa_verdict}" in
+  fail)
+    verdict 'FAIL' "the newest QA verdict on ${REPO}#${PR_NUMBER} is Fail: ${qa_url} — fix what it found, then get a new QA verdict. A push alone does not clear it."
+    exit 1
+    ;;
+  block) log "NOT blocking: the newest QA verdict is Block (QA could not test it): ${qa_url}" ;;
 esac
 
 # ---------------------------------------------------------------------------
