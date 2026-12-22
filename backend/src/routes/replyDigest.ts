@@ -1,7 +1,7 @@
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import { authenticateToken, type AuthenticatedRequest } from '../middleware/auth';
-import { accountOfUser, canManage, defaultConfig, readConfig, removeRecipient, validateChange, writeConfig } from '../services/replyDigestConfig';
+import { accountOfUser, canManage, defaultConfig, readConfig, removeRecipient, syncAccountsSet, validateChange, writeConfig } from '../services/replyDigestConfig';
 import { digestView, realRunDeps, sendTestDigest } from '../services/replyDigestService';
 import { readStopToken } from '../services/replyDigestStopLink';
 import { renderConfirmPage } from '../services/subscriberSignup';
@@ -80,6 +80,8 @@ const isPerson = (req: AuthenticatedRequest) => req.isSelfCall !== true && req.i
 router.get('/', wrap(async (req, res) => {
   const tz = typeof req.query.tz === 'string' ? req.query.tz.slice(0, 64) : undefined;
   res.json(await digestView(req.user.userId, await realRunDeps(), tz));
+  // Heal the accounts set if a past race left it out of step with the settings (best effort, after answering).
+  void accountOfUser(req.user.userId).then((account) => syncAccountsSet(account.scope)).catch(() => undefined);
 }));
 
 router.put('/', changeLimiter, wrap(async (req, res) => {
