@@ -38,6 +38,7 @@ export interface AdConnectionAccount {
     account_type?: string;
     token_expires_at?: number;
     refresh_token?: string;
+    needs_reconnect?: boolean;
     has_meta_pages?: boolean;
     meta_page_count?: number;
     meta_page_health_error?: string;
@@ -51,9 +52,11 @@ function isMetaAdAccount(acc: AdConnectionAccount | null | undefined): acc is Ad
   return acc?.platform === 'meta' && acc.config?.account_type === 'ad_account';
 }
 
-/** An ad account whose token is unexpired, carries no expiry, or can refresh. The rule is not
+/** An ad account whose login still stands and whose token is unexpired, carries no expiry, or can refresh.
+ * Google leaves a revoked refresh token on our side, so `needs_reconnect` outranks it (ENG-3506). The rule is not
  * Meta-specific: accountHealthClassifier applies it to Google Ads and LinkedIn Ads too (ENG-2143). */
 export function hasUsableAdToken(acc: AdConnectionAccount, nowMs: number): boolean {
+  if (acc.config?.needs_reconnect) return false;
   const expiresAt = acc.config?.token_expires_at;
   return typeof expiresAt !== 'number' || expiresAt > nowMs || !!acc.config?.refresh_token;
 }
@@ -84,7 +87,6 @@ export function classifyMetaAdConnection(
     return { connection: otherAds ? 'other_platform' : 'never_connected' };
   }
   if (metaAdAccounts.some((acc) => hasUsableAdToken(acc, nowMs))) return { connection: 'connected' };
-  // Every account failed hasUsableAdToken, so each carries a numeric token_expires_at.
   const latestExpiry = Math.max(...metaAdAccounts.map((acc) => acc.config?.token_expires_at ?? 0));
   return { connection: 'expired', expiredAt: new Date(latestExpiry).toISOString() };
 }
@@ -136,7 +138,8 @@ export function classifyAdConnections(
       state: 'expired',
       meta: meta.connection,
       others,
-      expiredAt: new Date(Math.max(...expiries)).toISOString(),
+      // A revoked login can still carry an access token dated a little ahead.
+      expiredAt: new Date(Math.min(nowMs, Math.max(...expiries))).toISOString(),
     };
   }
   return { state: 'never_connected', meta: meta.connection, others };

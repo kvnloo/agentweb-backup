@@ -193,6 +193,19 @@ describe('Client Health - assessClientHealth', () => {
     expect(result.health.status).toBe('needs-attention');
   });
 
+  it('ENG-3506: a revoked Google Ads login needs a reconnect even though its refresh token is still stored', async () => {
+    (userDb.getUserById as jest.Mock).mockResolvedValueOnce({ userId: 'admin-user', isAdmin: true });
+    (userDb.getUserByEmail as jest.Mock).mockResolvedValueOnce({ userId: 'client-user', email: 'client@example.com', adAccount: '' });
+    (getAccountsByUserId as jest.Mock).mockResolvedValueOnce([
+      { platform: 'google_ads', config: { account_type: 'google_ads', refresh_token: 'r', needs_reconnect: true, token_expires_at: Date.parse('2026-09-01T00:00:00.000Z') } },
+    ]);
+
+    const result = await assessClientHealth('admin-user', 'client@example.com');
+
+    expect(result.health.ads_layer.connection_all_platforms).toBe('expired');
+    expect(result.health.status).toBe('needs-attention');
+  });
+
   it('does not call a Google/LinkedIn Ads client onboarding or blocked when Meta is absent', async () => {
     (userDb.getUserById as jest.Mock).mockResolvedValueOnce({ userId: 'admin-user', isAdmin: true });
     (userDb.getUserByEmail as jest.Mock).mockResolvedValueOnce({ userId: 'client-user', email: 'client@example.com', adAccount: '' });
