@@ -173,6 +173,23 @@ export type AccountResolution =
   | { ok: true; accountId: string; account: ConnectedAccount }
   | { ok: false; kind: 'forbidden' | 'ambiguous'; message: string; connectionRecovery?: ConnectionRecovery };
 
+/** What a tool says when the login behind a connected account is gone; "Reconnect <platform>" follows it. */
+export const connectionGoneMessage = ({ label, accountNoun }: ZomaProvider): string =>
+  `The ${label} connection for this ${accountNoun.replace(`${label} `, '')} was revoked or expired.`;
+
+/**
+ * ENG-3519: ids of the caller's own connected accounts whose login is gone and that a reconnect fixes: the ones
+ * resolveProviderAccount answers with authorization_expired. A teammate's shared account is left out, because
+ * only its owner can reconnect it.
+ */
+export function ownAccountsToReconnect(provider: ZomaProvider, accounts: ConnectedAccount[], userId: string, now: number): string[] {
+  const gone = accounts.filter((a) => {
+    const owner = (a as { userId?: string }).userId;
+    return provider.isAdAccount(a) && !provider.isUsable(a, now) && !provider.unusableMessage?.(a, now) && (!owner || owner === userId);
+  });
+  return [...new Set(gone.map((a) => provider.accountIds(a)[0]).filter(Boolean))];
+}
+
 /**
  * Resolve the account a call runs against, from the caller's own + org-shared connections.
  * A requested account must be one the caller can see and its connection must be usable;
@@ -195,7 +212,7 @@ export function resolveProviderAccount(
     if (!provider.isUsable(match, now)) {
       const specific = provider.unusableMessage?.(match, now);
       if (specific) return { ok: false, kind: 'forbidden', message: specific };
-      return { ok: false, kind: 'forbidden', ...recovery('authorization_expired'), message: `The ${label} connection for this ${provider.accountNoun.replace(`${label} `, '')} was revoked or expired. Reconnect ${label}.` };
+      return { ok: false, kind: 'forbidden', ...recovery('authorization_expired'), message: `${connectionGoneMessage(provider)} Reconnect ${label}.` };
     }
     return { ok: true, accountId: requested, account: match };
   }

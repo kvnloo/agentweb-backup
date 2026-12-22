@@ -29,7 +29,7 @@ import { getAccessiblePageIds, getMetaAdsNoPagesMessage, getMetaPagesAccessState
 import { META_BUSINESS_PAGES_SETTINGS_URL } from './metaPageAccessRefusal';
 import {
   GOOGLE_ADS_PROVIDER, googleToolkitEnabled, LINKEDIN_ADS_PROVIDER, LINKEDIN_READ_SCOPES_NEEDED, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled,
-  linkedInConnectionHolds, LINKEDIN_WRITE_SCOPE_NEEDED, META_PROVIDER, metaConnectionIsUsable, metaUnusableMessage, X_ADS_PROVIDER, xAdsToolkitEnabled, ZOMA_PROVIDERS, type ZomaPlatform, type ZomaProvider,
+  connectionGoneMessage, linkedInConnectionHolds, LINKEDIN_WRITE_SCOPE_NEEDED, META_PROVIDER, metaConnectionIsUsable, metaUnusableMessage, ownAccountsToReconnect, X_ADS_PROVIDER, xAdsToolkitEnabled, ZOMA_PROVIDERS, type ZomaPlatform, type ZomaProvider,
 } from './zomaProviders';
 
 import { linkedInAdsHiddenFrom, youtubeAdsToolkitEnabled, type ZomaToolName } from './zomaToolDefinitions';
@@ -94,6 +94,14 @@ export interface ZomaGoogleAdsAccountSummary {
   login_customer_id?: string;
 }
 
+/**
+ * ENG-3519: set only while the platform is ready: the caller's own accounts there whose login is gone while
+ * another one still works. `link` is then a connect link for them.
+ */
+interface ZomaGoneLogins {
+  needs_reconnect_account_ids?: string[];
+}
+
 export interface ZomaReadiness {
   email?: string;
   /**
@@ -114,7 +122,7 @@ export interface ZomaReadiness {
     ready: boolean; accounts: ZomaMetaAccountSummary[]; link?: string;
     reason?: 'meta_reconnect_for_changes' | 'meta_ad_account_not_shared';
     reconnect_account_ids?: string[]; not_shared_account_ids?: string[];
-  };
+  } & ZomaGoneLogins;
   /**
    * ENG-2823/ENG-2973: always present. While the Google Ads provider is disabled
    * (ZOMA_GOOGLE_ENABLED off) it is `{ available: false, ready: false, accounts: [],
@@ -128,7 +136,7 @@ export interface ZomaReadiness {
     link?: string;
     writes_enabled: boolean;
     reason?: 'google_ads_provider_disabled';
-  };
+  } & ZomaGoneLogins;
   /**
    * ENG-3142: present only while ZOMA_X_ADS_ENABLED is on (absent otherwise, so X is never
    * advertised before the flip).
@@ -139,7 +147,7 @@ export interface ZomaReadiness {
     accounts: Array<{ account_id: string; name?: string; currency?: string }>;
     link?: string;
     writes_enabled: boolean;
-  };
+  } & ZomaGoneLogins;
   /**
    * Present only while ZOMA_LINKEDIN_ADS_ENABLED is "read" or "true" (absent otherwise, so LinkedIn is
    * never advertised before the flip). Read mode: reading and reporting work, `writes_enabled` is false
@@ -155,7 +163,7 @@ export interface ZomaReadiness {
     link?: string;
     writes_enabled: boolean;
     reason?: 'linkedin_standard_tier_pending' | 'linkedin_reconnect_for_changes';
-  };
+  } & ZomaGoneLogins;
   /** Meta writes (unchanged meaning). Google writes are google_ads.writes_enabled. */
   writes_enabled: boolean;
   /**
@@ -476,8 +484,12 @@ export async function getZomaReadiness(
   }
 
   const allAccounts = await deps.listAccounts(userId);
+  const goneLogins = (provider: ZomaProvider, ready: boolean): ZomaGoneLogins => {
+    const ids = ready ? ownAccountsToReconnect(provider, allAccounts, userId, deps.now()) : [];
+    return ids.length > 0 ? { needs_reconnect_account_ids: ids } : {};
+  };
   const accounts = usableAccounts(allAccounts, META_PROVIDER, deps.now());
-  const meta: ZomaReadiness['meta'] = { ready: accounts.length > 0, accounts: accounts.map(summarize) };
+  const meta: ZomaReadiness['meta'] = { ready: accounts.length > 0, accounts: accounts.map(summarize), ...goneLogins(META_PROVIDER, accounts.length > 0) };
   const metaAccounts = allAccounts.filter(META_PROVIDER.isAdAccount);
   if (metaAccounts.length > 0 && metaAccounts.every((a) => metaUnusableMessage(a, deps.now()))) {
     meta.reason = 'meta_ad_account_not_shared';
@@ -500,12 +512,12 @@ export async function getZomaReadiness(
   if (meta.ready && lackingAdsPermission.length > 0) {
     meta.reason = 'meta_reconnect_for_changes';
     meta.reconnect_account_ids = lackingAdsPermission;
-    if (mintLinks) {
-      try {
-        meta.link = await deps.buildMetaConnectUrl(userId);
-      } catch (error) {
-        console.error('[zoma] meta reconnect link failed:', error instanceof Error ? error.message : error);
-      }
+  }
+  if (mintLinks && (meta.reason === 'meta_reconnect_for_changes' || meta.needs_reconnect_account_ids)) {
+    try {
+      meta.link = await deps.buildMetaConnectUrl(userId);
+    } catch (error) {
+      console.error('[zoma] meta reconnect link failed:', error instanceof Error ? error.message : error);
     }
   }
 
@@ -533,8 +545,9 @@ export async function getZomaReadiness(
       ready: google.length > 0,
       accounts: google.map(summarizeGoogle),
       writes_enabled: payment.ready && google.length > 0,
+      ...goneLogins(GOOGLE_ADS_PROVIDER, google.length > 0),
     };
-    if (!g.ready && mintLinks) {
+    if ((!g.ready || g.needs_reconnect_account_ids) && mintLinks) {
       try {
         g.link = await (deps.buildGoogleAdsConnectUrl ?? defaultGoogleAdsConnectUrl)(userId);
       } catch (error) {
@@ -551,8 +564,9 @@ export async function getZomaReadiness(
       ready: xAccounts.length > 0,
       accounts: xAccounts.map((a) => ({ account_id: String((a.config as any)?.ad_account_id ?? a.account_id), name: a.account_name, currency: (a.config as any)?.currency })),
       writes_enabled: payment.ready && xAccounts.length > 0,
+      ...goneLogins(X_ADS_PROVIDER, xAccounts.length > 0),
     };
-    if (!x.ready && mintLinks) {
+    if ((!x.ready || x.needs_reconnect_account_ids) && mintLinks) {
       try {
         x.link = await (deps.buildXAdsConnectUrl ?? defaultXAdsConnectUrl)(userId);
       } catch (error) {
@@ -577,8 +591,9 @@ export async function getZomaReadiness(
       accounts: liAccounts.map((a) => ({ account_id: a.account_id, name: a.account_name, currency: (a.config as any)?.currency })),
       writes_enabled: writesOn && payment.ready && canChange,
       ...(!writesOn ? { reason: 'linkedin_standard_tier_pending' as const } : readReady.length > 0 && !canChange ? { reason: 'linkedin_reconnect_for_changes' as const } : {}),
+      ...goneLogins(LINKEDIN_ADS_PROVIDER, readReady.length > 0),
     };
-    if (mintLinks && (!li.ready || li.reason === 'linkedin_reconnect_for_changes')) {
+    if (mintLinks && (!li.ready || li.reason === 'linkedin_reconnect_for_changes' || li.needs_reconnect_account_ids)) {
       try {
         li.link = await (deps.buildLinkedInAdsConnectUrl ?? defaultLinkedInAdsConnectUrl)(userId);
       } catch (error) {
@@ -627,6 +642,14 @@ export function metaReconnectForChangesText(link?: string, accountIds: string[] 
 /** ENG-3516: what the ads tools already say for an ad account that was never shared with this person. */
 const metaNotSharedText = (meta: ZomaReadiness['meta']): string =>
   `${META_ADS_ASSET_ACCESS_MESSAGE} Affected account: ${(meta.not_shared_account_ids ?? []).map((id) => `act_${id}`).join(', ')}.`;
+
+/** ENG-3519: the ads tools' own words for a login that is gone, plus the accounts and the link that fixes them. */
+function goneLoginLines(provider: ZomaProvider, state: ZomaGoneLogins & { link?: string }): string[] {
+  const ids = state.needs_reconnect_account_ids;
+  if (!ids) return [];
+  const affected = ids.map((id) => (provider.platform === 'meta' ? `act_${id}` : id)).join(', ');
+  return [`      ${connectionGoneMessage(provider)} Affected account: ${affected}. Reconnect ${provider.label}${state.link ? ` → ${state.link}` : '.'}`];
+}
 
 /** ENG-3134: Zoma's own guide (served by the API, no AgentWeb/Emma app). */
 export const zomaDocsUrl = (deps: Pick<ZomaOnboardingDeps, 'pagesUrl'> = defaultDeps) =>
@@ -737,6 +760,7 @@ export function formatZomaStatus(r: ZomaReadiness, audience: ZomaBillingAudience
     ...(r.meta.reason === 'meta_ad_account_not_shared' && (r.google_ads.ready || r.x_ads?.ready || r.linkedin_ads?.ready)
       ? [`      ${metaNotSharedText(r.meta)}`]
       : []),
+    ...goneLoginLines(META_PROVIDER, r.meta),
     ...(r.meta.reason === 'meta_reconnect_for_changes'
       ? [`  [ ] Meta permission to change ads${
         r.meta.reconnect_account_ids?.length && r.meta.reconnect_account_ids.length < r.meta.accounts.length
@@ -750,14 +774,14 @@ export function formatZomaStatus(r: ZomaReadiness, audience: ZomaBillingAudience
         r.google_ads.accounts.length
           ? ` (${r.google_ads.accounts.map((a) => `${a.customer_id}${a.currency ? `, ${a.currency}` : ''}`).join('; ')})`
           : r.google_ads.link ? ` → ${r.google_ads.link}` : ''
-      }`]
+      }`, ...goneLoginLines(GOOGLE_ADS_PROVIDER, r.google_ads)]
       : []),
     ...(r.x_ads
       ? [`  ${box(r.x_ads.ready)} X Ads account connected${
         r.x_ads.accounts.length
           ? ` (${r.x_ads.accounts.map((a) => `${a.account_id}${a.currency ? `, ${a.currency}` : ''}`).join('; ')})`
           : r.x_ads.link ? ` → ${r.x_ads.link}` : ''
-      }`]
+      }`, ...goneLoginLines(X_ADS_PROVIDER, r.x_ads)]
       : []),
     ...(r.linkedin_ads
       ? [
@@ -767,6 +791,7 @@ export function formatZomaStatus(r: ZomaReadiness, audience: ZomaBillingAudience
             : r.linkedin_ads.link ? ` → ${r.linkedin_ads.link}` : ''
         }`,
         ...(r.linkedin_ads.ready ? [`      ${linkedInAdsStatusNote(r.linkedin_ads)}`] : []),
+        ...goneLoginLines(LINKEDIN_ADS_PROVIDER, r.linkedin_ads),
       ]
       : []),
     ...(r.plan ? [formatZomaPlanLine(r.plan, getZomaBillingConfig(), audience)] : []),
@@ -846,6 +871,9 @@ function setupSignature(r: ZomaReadiness, planPart?: string): string {
     // A plan that could not be read is unknown, never a state of its own.
     planPart ?? (r.plan?.check_failed ? 'plan:?' : r.plan && !r.plan.publish_enabled ? `plan:${r.plan.status}` : 'plan:ok'),
   ];
+  // Added only when a login is gone, so every other setup_state stays the same as before.
+  const gone = [r.meta, r.google_ads, r.x_ads, r.linkedin_ads].map((p) => p?.needs_reconnect_account_ids?.slice().sort() ?? null);
+  if (gone.some(Boolean)) parts.push(gone);
   return JSON.stringify(parts);
 }
 
