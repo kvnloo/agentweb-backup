@@ -153,3 +153,29 @@ export async function xAccessToken(
   if (!form.oauth_token || !form.oauth_token_secret) throw new XAdsApiError('X OAuth: access_token response had no token.', 400);
   return { token: form.oauth_token, tokenSecret: form.oauth_token_secret, userId: form.user_id, screenName: form.screen_name };
 }
+
+/**
+ * After a 401 on some call: has the user's X login really been revoked? One 401 is not proof. It
+ * can also be a single badly signed request, or our own app keys being refused, and acting on it
+ * would then disconnect customers whose login is fine. True only when a plain read of the ad
+ * account is refused with 401 as well while X still accepts the app keys on their own.
+ */
+export async function confirmXLoginRevoked(
+  session: { accountId: string; credentials: OAuth1Credentials; fetchImpl?: XFetch },
+  callbackUrl: string,
+): Promise<boolean> {
+  const { accountId, credentials, fetchImpl } = session;
+  try {
+    await xAdsRequest({ path: `/accounts/${encodeURIComponent(accountId)}`, credentials, fetchImpl });
+    return false;
+  } catch (error) {
+    if (!(error instanceof XAdsApiError) || error.status !== 401) return false;
+  }
+  try {
+    // The same app-only first step as a connect. The token it returns is never used and expires on its own.
+    await xRequestToken({ consumerKey: credentials.consumerKey, consumerSecret: credentials.consumerSecret }, callbackUrl, fetchImpl);
+    return true;
+  } catch {
+    return false;
+  }
+}
