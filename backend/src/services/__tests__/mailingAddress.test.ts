@@ -150,6 +150,28 @@ describe('mailingAddressEditAllowance', () => {
       expect(await mailingAddressEditAllowance({ userId: 'owner', ...extra })).toMatchObject({ ok: false, status: 403 });
     }
   });
+  it('AgentWeb staff in the admin delegate session: the account decides as for its own person (solo: own row; org owner or admin: org row; member: refused)', async () => {
+    const staff = { isDelegated: true, delegateViaStaffPortal: true, delegateIsContractor: false };
+    expect(await mailingAddressEditAllowance({ userId: 'solo', ...staff })).toEqual({ ok: true, scope: { kind: 'user', id: 'solo' } });
+    expect(await mailingAddressEditAllowance({ userId: 'owner', ...staff })).toEqual({ ok: true, scope: { kind: 'org', id: 'org1' } });
+    expect(await mailingAddressEditAllowance({ userId: 'admin', ...staff })).toEqual({ ok: true, scope: { kind: 'org', id: 'org1' } });
+    expect(await mailingAddressEditAllowance({ userId: 'member', ...staff })).toMatchObject({ ok: false, status: 403 });
+  });
+  it('a delegate without the staff-portal marker (agent client_id, evaluation, old token), a contractor, or a staff delegate on a self-call, restricted or outside-agent request: refused before anything is read', async () => {
+    const staff = { isDelegated: true, delegateViaStaffPortal: true, delegateIsContractor: false };
+    for (const caller of [
+      { isDelegated: true },
+      { isDelegated: true, delegateViaStaffPortal: false },
+      { ...staff, delegateIsContractor: true },
+      { ...staff, isSelfCall: true },
+      { ...staff, restrictionProfile: 'share_link' },
+      { ...staff, isOutsideAgentCall: true },
+      { delegateViaStaffPortal: true, isSelfCall: true },
+    ]) {
+      flags.userReadFails = true; // proves nothing is read
+      expect(await mailingAddressEditAllowance({ userId: 'solo', ...caller })).toMatchObject({ ok: false, status: 403 });
+    }
+  });
   it('a solo user sets their own; an org owner or admin sets the org row; a member is refused', async () => {
     expect(await mailingAddressEditAllowance({ userId: 'solo' })).toEqual({ ok: true, scope: { kind: 'user', id: 'solo' } });
     expect(await mailingAddressEditAllowance({ userId: 'owner' })).toEqual({ ok: true, scope: { kind: 'org', id: 'org1' } });

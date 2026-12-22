@@ -3,8 +3,9 @@
  *
  * One per company: AW-Settings row `outreach_mailing_address:org:<orgId>` for a user in an org, `outreach_mailing_address:user:<userId>` for a user
  * with none (the scope the outreach pause uses: the user record's orgId). In an org only the org row counts. Value: JSON
- * `{"address", "updatedAt", "updatedBy"}`. Only a person in their own login session sets it: a solo user, or an org owner or admin
- * (mailingAddressEditAllowance); never an agent, a share-link visitor or a delegate session.
+ * `{"address", "updatedAt", "updatedBy"}`. Only a person sets it: a solo user, or an org owner or admin, in their own login session, or AgentWeb staff
+ * in the admin delegate-access session for such an account (mailingAddressEditAllowance); never an agent, a share-link visitor, a contractor or an
+ * agent's `client_id` delegate token.
  *
  * Added to every outreach email to a lead as a small footer line (utils/emailVariables injectUnsubscribeUrl, appendMailingAddressText). Activating an
  * email sequence and a group email need it (422 mailing_address_required); a sequence that is already active keeps sending without it and says so.
@@ -139,6 +140,9 @@ export interface MailingAddressCaller {
   userId: string;
   isSelfCall?: boolean;
   isDelegated?: boolean;
+  /** delegateInfo.viaStaffPortal: the staff browser delegate session, the delegator still an admin and not a contractor. */
+  delegateViaStaffPortal?: boolean;
+  delegateIsContractor?: boolean;
   restrictionProfile?: unknown;
   isOutsideAgentCall?: boolean;
 }
@@ -146,14 +150,18 @@ export interface MailingAddressCaller {
 export type MailingAddressEditAllowance = { ok: true; scope: MailingAddressScope } | { ok: false; status: 403; message: string };
 
 /**
- * Whether this caller may set or clear the company address (it is printed in every outreach email). Only a person in their own login session: never a
- * self-call token (MCP tools, Emma's own calls, API keys, share-link visitors), an outside agent, a share-link session or a delegate session (the server
- * cannot tell a staff delegate from the delegate tokens minted for agents' `client_id` calls; the same rule as resuming outreach). Then a solo user, or
- * an org owner or admin. A read that fails throws (the route answers 503).
+ * Whether this caller may set or clear the company address (it is printed in every outreach email). Only a person: never a self-call token (MCP
+ * tools, Emma's own calls, API keys, share-link visitors), an outside agent or a share-link session. A delegate session counts only when it is AgentWeb
+ * staff in the admin delegate-access browser flow (`delegateViaStaffPortal`: the token carries `via: 'staff_portal'`, which only
+ * mintStaffPortalDelegateToken sets, and the delegator is still an admin and not a contractor), saving the address the customer gave them. Agents'
+ * `client_id` delegate tokens, contractor tokens, evaluation tokens and older tokens have no marker and stay refused (resuming outreach keeps its own,
+ * stricter rule). Then the account itself decides, as for its own person: a solo user, or an org owner or admin (for staff, the customer they act as).
+ * A read that fails throws (the route answers 503).
  */
 export async function mailingAddressEditAllowance(caller: MailingAddressCaller): Promise<MailingAddressEditAllowance> {
   const no = (message: string): MailingAddressEditAllowance => ({ ok: false, status: 403, message });
-  if (caller.isSelfCall || caller.isDelegated || caller.restrictionProfile || caller.isOutsideAgentCall) {
+  const staffDelegate = caller.isDelegated === true && caller.delegateViaStaffPortal === true && caller.delegateIsContractor !== true;
+  if (caller.isSelfCall || (caller.isDelegated && !staffDelegate) || caller.restrictionProfile || caller.isOutsideAgentCall) {
     return no('Only the account owner (or an owner or admin of the organization), signed in to AgentWeb themselves, can change the company mailing address.');
   }
   const user = await userDb.getUserByIdConsistent(caller.userId);

@@ -5994,9 +5994,15 @@ const mailingAddressCaller = (req: AuthenticatedRequest) => ({
   userId: req.user!.userId,
   isSelfCall: req.isSelfCall === true,
   isDelegated: req.delegateInfo?.isDelegated === true,
+  delegateViaStaffPortal: req.delegateInfo?.viaStaffPortal === true,
+  delegateIsContractor: req.delegateInfo?.isContractor === true,
   restrictionProfile: req.restrictionProfile,
   isOutsideAgentCall: req.isOutsideAgentCall === true,
 });
+
+/** Who saved the address: the account's own user id, or the staff member's email when saved from the admin delegate session. */
+const mailingAddressUpdatedBy = (req: AuthenticatedRequest): string =>
+  req.delegateInfo?.isDelegated === true ? `staff:${req.delegateInfo.adminEmail} for ${req.user!.userId}` : req.user!.userId;
 
 /**
  * @route GET /api/crm/mailing-address
@@ -6040,12 +6046,12 @@ router.put('/mailing-address', mailingAddressChangeLimiter, async (req: Request,
     }
     const allowance = await mailingAddressEditAllowance(mailingAddressCaller(authReq));
     if (!allowance.ok) {
-      console.warn('[mailing-address] change refused', JSON.stringify({ account: authReq.user!.userId, selfCall: authReq.isSelfCall === true, delegated: authReq.delegateInfo?.isDelegated === true }));
+      console.warn('[mailing-address] change refused', JSON.stringify({ account: authReq.user!.userId, selfCall: authReq.isSelfCall === true, delegated: authReq.delegateInfo?.isDelegated === true, staffPortal: authReq.delegateInfo?.viaStaffPortal === true }));
       return res.status(allowance.status).json({ error: allowance.message, code: 'mailing_address_not_allowed' });
     }
     const checked = normalizeMailingAddress(req.body.address);
     if (!checked.ok) return res.status(400).json({ error: checked.error, code: 'invalid_mailing_address' });
-    await setMailingAddress(allowance.scope, checked.value, authReq.user!.userId);
+    await setMailingAddress(allowance.scope, checked.value, mailingAddressUpdatedBy(authReq));
     res.json({ address: checked.value, scope: allowance.scope.kind, canEdit: true });
   } catch (error) {
     console.error('[mailing-address] change failed:', (error as Error)?.name ?? 'Error');
