@@ -5,6 +5,7 @@
 const rows = new Map<string, { settingName: string; settingValue: string }>();
 const members = new Map<string, Set<string>>();
 let mockDuringRelease: (() => void) | null = null; // runs inside a set release, to interleave another writer
+let mockStaleNames: string[] | null = null; // what a stale scan returns instead of the current row names
 jest.mock('../services/settingsService', () => ({
   settingsService: {
     getSettingConsistent: async (name: string) => (name === 'reply_digest_accounts' ? { settingName: name, settingMembers: [...(members.get(name) ?? [])] } : rows.get(name) ?? null),
@@ -16,7 +17,7 @@ jest.mock('../services/settingsService', () => ({
     },
     claimSetMember: async (name: string, member: string) => { const s = members.get(name) ?? new Set(); s.add(member); members.set(name, s); return true; },
     releaseSetMember: async (name: string, member: string) => { members.get(name)?.delete(member); const hook = mockDuringRelease; mockDuringRelease = null; hook?.(); },
-    getAllSettings: async () => [...rows.values()],
+    listSettingNamesWithPrefix: async (prefix: string) => (mockStaleNames ?? [...rows.keys()]).filter((n) => n.startsWith(prefix)),
   },
 }));
 jest.mock('../services/db', () => ({ orgDb: {}, userDb: {}, crmDb: {} }));
@@ -47,7 +48,7 @@ const app = () => {
   return a;
 };
 
-beforeEach(() => { rows.clear(); members.clear(); mockAuthAs = null; mockDuringRelease = null; });
+beforeEach(() => { rows.clear(); members.clear(); mockAuthAs = null; mockDuringRelease = null; mockStaleNames = null; });
 
 describe('the stop token', () => {
   it('expires after 60 days (an old forwarded copy cannot take someone off again after they were added back)', () => {
@@ -169,7 +170,19 @@ describe('the accounts list the scheduler reads stays in step with the settings'
     rows.set('reply_digest:user:u9', { settingName: 'reply_digest:user:u9', settingValue: JSON.stringify(config({ enabled: false })) });
     rows.set('reply_digest_state:org:org1', { settingName: 'reply_digest_state:org:org1', settingValue: '{}' });
     members.set('reply_digest_accounts', new Set(['org:gone', 'user:u9']));
-    expect(await reconcileAccountsSet()).toEqual({ added: 1, removed: 2 });
+    expect(await reconcileAccountsSet()).toEqual({ checked: 3, on: 1 });
+    expect(listed()).toEqual(['org:org1']);
+  });
+
+  it('a stale scan never drops an account that was just turned on: each account is decided from its own row, read now', async () => {
+    store(config({ enabled: true })); // turned on (and listed) after the scan started
+    members.set('reply_digest_accounts', new Set(['org:org1']));
+    mockStaleNames = []; // the scan did not see the row yet
+    await reconcileAccountsSet();
+    expect(listed()).toEqual(['org:org1']);
+    mockStaleNames = ['reply_digest:org:org1']; // the scan saw it, but the list lost it (a crash between the two writes)
+    members.set('reply_digest_accounts', new Set());
+    await reconcileAccountsSet();
     expect(listed()).toEqual(['org:org1']);
   });
 });
