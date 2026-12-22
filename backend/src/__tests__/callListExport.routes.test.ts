@@ -43,7 +43,13 @@ describe('POST /api/crm/call-list/export', () => {
     const res = await request(app).post('/api/crm/call-list/export').send({ listIds: ['L1'], userId: 'victim' });
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ success: true, export: { exportId: 'x', files: [] } });
-    expect(mockRun).toHaveBeenCalledWith('u1', { sequenceId: undefined, listIds: ['L1'] }, { fake: true });
+    expect(mockRun).toHaveBeenCalledWith('u1', { sequenceId: undefined, sequenceIds: undefined, listIds: ['L1'], timeZone: undefined }, { fake: true });
+  });
+
+  it('passes several sequences and the browser time zone', async () => {
+    mockRun.mockResolvedValue({ exportId: 'x', files: [] });
+    await request(app).post('/api/crm/call-list/export').send({ sequenceIds: ['S1', 'S2'], timeZone: 'America/Chicago' });
+    expect(mockRun).toHaveBeenCalledWith('u1', { sequenceId: undefined, sequenceIds: ['S1', 'S2'], listIds: undefined, timeZone: 'America/Chicago' }, { fake: true });
   });
 
   it('refuses a share-link visitor\'s call without running anything', async () => {

@@ -9,8 +9,10 @@ jest.mock('../services/outreachStop', () => ({ activeStopsOf: jest.fn() }));
 jest.mock('../services/storageAccessPolicy', () => ({ decideStorageAccess: jest.fn() }));
 jest.mock('../utils/s3Utils', () => ({ uploadFileToS3WithPath: jest.fn(), generatePresignedUrl: jest.fn(() => 'https://signed') }));
 jest.mock('../services/smartleadPushRunDb', () => ({ SMARTLEAD_PUSH_RUNS_TABLE: 'AW-SmartleadPushRuns' }));
+jest.mock('../services/contactGuard', () => ({ leadAddressVerdicts: jest.fn() }));
 
-import { defaultCallListDeps, setCallListDbClient } from '../services/callListExport/callListSources';
+import { defaultCallListDeps, setCallListDbClient, sweepExpiredCallListExports, type ExpirySweepDeps } from '../services/callListExport/callListSources';
+import { leadAddressVerdicts } from '../services/contactGuard';
 import { decideStorageAccess } from '../services/storageAccessPolicy';
 import { generatePresignedUrl } from '../utils/s3Utils';
 
@@ -45,13 +47,13 @@ it('ledger: one partition, email rows only, few attributes', async () => {
 it('history row: the caller\'s own pk, a TTL, and none of the indexed attributes', async () => {
   put.mockResolvedValue({});
   await defaultCallListDeps().saveHistory({
-    exportId: 'x', exportedAt: '2026-12-21T00:00:00.000Z', exportedBy: 'u1', source: { type: 'lists', listIds: ['L1'], names: ['A'] },
+    exportId: 'x', exportedAt: '2026-12-21T00:00:00.000Z', exportedBy: 'u1', expiresAt: '2027-03-21T00:00:00.000Z', source: { type: 'lists', listIds: ['L1'], names: ['A'] },
     callListCount: 1, doNotContactCount: 0, files: [{ kind: 'call_list', key: 'users/u1/exports/call-lists/x/a.csv', filename: 'a.csv', rows: 1 }],
   });
   const item = put.mock.calls[0][0].Item;
   expect(item.pk).toBe('call-list-export#u1');
   expect(item.sk).toBe('2026-12-21T00:00:00.000Z#x');
-  expect(typeof item.ttl).toBe('number');
+  expect(item.ttl).toBe(Date.parse('2027-03-21T00:00:00.000Z') / 1000); // gone with its files, 90 days on
   for (const indexed of ['listId', 'ownerId', 'kind', 'createdAt', 'active', 'leaseUntil']) expect(item).not.toHaveProperty(indexed);
 });
 
@@ -72,4 +74,76 @@ it('download link: asks the storage policy first, signs as an attachment only wh
   (decideStorageAccess as jest.Mock).mockResolvedValueOnce({ allow: true });
   expect(await defaultCallListDeps().downloadLink('u1', 'users/u1/exports/call-lists/x/a.csv', 'Ünï "x".csv')).toBe('https://signed');
   expect(generatePresignedUrl).toHaveBeenCalledWith('users/u1/exports/call-lists/x/a.csv', undefined, 3600, 'attachment; filename="_n___x_.csv"');
+});
+
+it('the do-not-contact check is contactGuard.leadAddressVerdicts, as asked', async () => {
+  const answer = new Map([['a@x.io', { blocked: true, optedOut: true, unsure: false, trust: 'unvalidated' }]]);
+  (leadAddressVerdicts as jest.Mock).mockResolvedValueOnce(answer);
+  expect(await defaultCallListDeps().addressVerdicts(['u1', 'u2'], ['a@x.io'])).toBe(answer);
+  expect(leadAddressVerdicts).toHaveBeenCalledWith(['u1', 'u2'], ['a@x.io']);
+});
+
+it('expiry booking: under the day it is due, naming the folder and the history row, with none of the indexed attributes', async () => {
+  put.mockResolvedValue({});
+  await defaultCallListDeps().scheduleExpiry({ userId: 'u1', exportId: '17-ab', exportedAt: '2026-12-21T10:00:00.000Z', folder: 'users/u1/exports/call-lists/17-ab', expiresAt: '2027-03-21T10:00:00.000Z' });
+  const item = put.mock.calls[0][0].Item;
+  expect(item).toMatchObject({ pk: 'call-list-export-expiry#2027-03-21', sk: 'u1#17-ab', folder: 'users/u1/exports/call-lists/17-ab', historySk: '2026-12-21T10:00:00.000Z#17-ab' });
+  expect(item.ttl).toBeGreaterThan(Date.parse('2027-03-21T10:00:00.000Z') / 1000); // kept a while past its day, so a failed deletion is retried
+  for (const indexed of ['listId', 'ownerId', 'kind', 'createdAt', 'active', 'leaseUntil']) expect(item).not.toHaveProperty(indexed);
+});
+
+describe('expiry sweep', () => {
+  const NOW = Date.parse('2027-03-21T12:00:00.000Z');
+  const booking = (over: Record<string, any> = {}) => ({
+    pk: 'call-list-export-expiry#2027-03-21', sk: 'u1#17-ab', userId: 'u1', exportId: '17-ab', folder: 'users/u1/exports/call-lists/17-ab',
+    historySk: '2026-12-21T10:00:00.000Z#17-ab', expiresAt: '2027-03-21T10:00:00.000Z', ...over,
+  });
+  const sweepDeps = (bookings: Record<string, any[]>, over: Partial<ExpirySweepDeps> = {}) => {
+    const deleted: string[] = [];
+    const removed: Array<[string, string]> = [];
+    const listed: string[] = [];
+    const deps: ExpirySweepDeps = {
+      queryBookings: async (pk) => ({ items: bookings[pk] ?? [] }),
+      listKeys: async (prefix) => { listed.push(prefix); return [`${prefix}a_call_list.csv`, `${prefix}a_do_not_contact.csv`]; },
+      deleteKey: async (key) => { deleted.push(key); },
+      deleteItem: async (pk, sk) => { removed.push([pk, sk]); },
+      now: () => NOW,
+      ...over,
+    };
+    return { deps, deleted, removed, listed };
+  };
+
+  it('deletes every file of a due export, then its history row, then the booking', async () => {
+    const t = sweepDeps({ 'call-list-export-expiry#2027-03-21': [booking()] });
+    expect(await sweepExpiredCallListExports(t.deps)).toEqual({ exports: 1, files: 2, failed: 0 });
+    expect(t.listed).toEqual(['users/u1/exports/call-lists/17-ab/']);
+    expect(t.deleted).toEqual(['users/u1/exports/call-lists/17-ab/a_call_list.csv', 'users/u1/exports/call-lists/17-ab/a_do_not_contact.csv']);
+    expect(t.removed).toEqual([['call-list-export#u1', '2026-12-21T10:00:00.000Z#17-ab'], ['call-list-export-expiry#2027-03-21', 'u1#17-ab']]);
+  });
+  it('picks up bookings missed on earlier days (a failed pass is retried)', async () => {
+    const t = sweepDeps({ 'call-list-export-expiry#2027-03-02': [booking({ pk: 'call-list-export-expiry#2027-03-02', expiresAt: '2027-03-02T10:00:00.000Z' })] });
+    expect((await sweepExpiredCallListExports(t.deps)).exports).toBe(1);
+  });
+  it('leaves an export due later today alone', async () => {
+    const t = sweepDeps({ 'call-list-export-expiry#2027-03-21': [booking({ expiresAt: '2027-03-21T18:00:00.000Z' })] });
+    expect(await sweepExpiredCallListExports(t.deps)).toEqual({ exports: 0, files: 0, failed: 0 });
+    expect(t.deleted).toHaveLength(0);
+  });
+  it.each([
+    [{ folder: 'users/u1' }], [{ folder: 'users/u1/files' }], [{ folder: 'users/u2/exports/call-lists/17-ab' }], [{ folder: 'users/u1/exports/call-lists/../files' }], [{ folder: '' }],
+  ])('never empties a folder that is not the export\'s own call-list folder (%j)', async (over) => {
+    const t = sweepDeps({ 'call-list-export-expiry#2027-03-21': [booking(over)] });
+    expect((await sweepExpiredCallListExports(t.deps)).failed).toBe(1);
+    expect(t.listed).toHaveLength(0);
+    expect(t.deleted).toHaveLength(0);
+  });
+  it('a deletion that fails keeps the booking (retried on the next pass) and does not stop the others', async () => {
+    const other = booking({ sk: 'u1#18-cd', exportId: '18-cd', folder: 'users/u1/exports/call-lists/18-cd', historySk: 'h2' });
+    let first = true;
+    const t = sweepDeps({ 'call-list-export-expiry#2027-03-21': [booking(), other] }, {
+      deleteKey: async () => { if (first) { first = false; throw new Error('SlowDown'); } },
+    });
+    expect(await sweepExpiredCallListExports(t.deps)).toEqual({ exports: 1, files: 2, failed: 1 });
+    expect(t.removed.map((r) => r[1])).toEqual(['h2', 'u1#18-cd']);
+  });
 });
