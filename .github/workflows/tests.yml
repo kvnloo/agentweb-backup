@@ -106,6 +106,7 @@ jobs:
           src/__tests__/zomaDirectoryListing.test.ts
           src/__tests__/eng3467.unavailableToolsAnnotations.contract.test.ts
           src/mcp/server/__tests__/publicResponseSanitizer.test.ts
+          src/services/__tests__/signupAttribution.boundary.test.ts
       - name: Meta experiment contracts
         working-directory: backend
         run: node --max-old-space-size=4096 node_modules/.bin/jest --runInBand --forceExit --runTestsByPath src/__tests__/eng3392.contracts.test.ts

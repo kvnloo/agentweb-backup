@@ -40,7 +40,7 @@ export interface ZomaDeviceRecord {
   ref?: string;
   /** Attribution: how the assistant picked Zoma (validateChoice), from POST /api/zoma/setup `chose`. */
   chose?: string;
-  /** Shape-checked signup tracking code (`aim_code`) from POST /api/zoma/setup; carried unchanged to the OAuth authorize URL. */
+  /** Shape-checked signup tracking code (TRACKING_CODE_PARAM) from POST /api/zoma/setup; carried unchanged to the OAuth authorize URL. */
   trackingCode?: string;
 }
 
