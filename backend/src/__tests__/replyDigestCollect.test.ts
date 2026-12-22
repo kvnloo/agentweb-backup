@@ -1,4 +1,4 @@
-import { categoryOfExit, collectDigest, defangLinks, exitedEnrollmentsQuery, queryExitedEnrollments, SNIPPET_FETCHES_MAX, visibleTo, type CollectDeps, type EnrollmentRow } from '../services/replyDigestCollect';
+import { categoryOfExit, collectDigest, defangLinks, ENROLLMENT_LOOKBACK_MS, exitedEnrollmentsQuery, queryExitedEnrollments, replyInWindow, SNIPPET_FETCHES_MAX, visibleTo, type CollectDeps, type EnrollmentRow } from '../services/replyDigestCollect';
 import type { DigestAccount } from '../services/replyDigestConfig';
 
 /** What the digest reads from existing records: finding exits, reply vs open/click, de-duplication, snippets, visibility. */
@@ -25,11 +25,12 @@ function deps(over: Partial<CollectDeps> = {}, enrollments: Record<string, Enrol
 }
 
 describe('finding exits (the enrollment query)', () => {
-  it('puts no bound on nextSendAt: a reply between steps keeps a FUTURE next-step time, a long-paused one a far PAST one, and both must be found', () => {
+  it('reads NEWEST nextSendAt first, with no upper bound (a reply between steps keeps a FUTURE next-step time) and a lower bound 400 days back', () => {
     const q = exitedEnrollmentsQuery('u1', '2026-12-20T09:00:00.000Z', '2026-12-21T09:00:00.000Z');
     expect(q.IndexName).toBe('userId-nextSendAt-index');
-    expect(q.KeyConditionExpression).toBe('userId = :u');
-    expect(q.ExpressionAttributeValues).not.toHaveProperty(':lo');
+    expect(q.KeyConditionExpression).toBe('userId = :u AND nextSendAt >= :lo');
+    expect(q.ScanIndexForward).toBe(false);
+    expect(q.ExpressionAttributeValues![':lo']).toBe(new Date(Date.parse('2026-12-20T09:00:00.000Z') - ENROLLMENT_LOOKBACK_MS).toISOString());
     expect(q.FilterExpression).toContain('completedAt >= :s AND completedAt < :e');
     expect(q.ExpressionAttributeValues).toMatchObject({ ':u': 'u1', ':s': '2026-12-20T09:00:00.000Z', ':e': '2026-12-21T09:00:00.000Z' });
   });
@@ -39,19 +40,58 @@ describe('finding exits (the enrollment query)', () => {
     const table = [
       { ...row({ enrollmentId: 'future' }), nextSendAt: '2026-12-25T09:00:00.000Z', completedAt: '2026-12-20T12:00:00.000Z' }, // replied on day 2, step 2 due day 5
       { ...row({ enrollmentId: 'past' }), nextSendAt: '2026-12-19T09:00:00.000Z', completedAt: '2026-12-20T13:00:00.000Z' },
-      { ...row({ enrollmentId: 'paused-a-year' }), nextSendAt: '2025-11-01T09:00:00.000Z', completedAt: '2026-12-20T14:00:00.000Z' }, // ended by a late LinkedIn reply
+      { ...row({ enrollmentId: 'paused-months' }), nextSendAt: '2026-02-01T09:00:00.000Z', completedAt: '2026-12-20T14:00:00.000Z' }, // ended by a late LinkedIn reply
       { ...row({ enrollmentId: 'old-exit' }), nextSendAt: '2026-12-25T09:00:00.000Z', completedAt: '2026-12-10T12:00:00.000Z' }, // ended before the period
       { ...row({ enrollmentId: 'active' }), nextSendAt: '2026-12-26T09:00:00.000Z', completedAt: undefined, status: 'active', exitReason: undefined },
     ];
     const query = async (input: any) => {
       const v = input.ExpressionAttributeValues;
       const reasons = [v[':r1'], v[':r2'], v[':r3'], v[':r4']];
-      const items = table.filter((r) => r.userId === v[':u'] && !!r.completedAt && r.completedAt >= v[':s'] && r.completedAt < v[':e'] && reasons.includes(r.exitReason));
+      const items = table.filter((r) => r.userId === v[':u'] && r.nextSendAt >= v[':lo'] && !!r.completedAt && r.completedAt >= v[':s'] && r.completedAt < v[':e'] && reasons.includes(r.exitReason));
       return { Items: items } as any;
     };
     const out = await queryExitedEnrollments('u1', '2026-12-20T09:00:00.000Z', '2026-12-21T09:00:00.000Z', query);
-    expect(out.rows.map((r) => r.enrollmentId).sort()).toEqual(['future', 'past', 'paused-a-year']);
+    expect(out.rows.map((r) => r.enrollmentId).sort()).toEqual(['future', 'past', 'paused-months']);
     expect(out.truncated).toBe(false);
+  });
+
+  /** A paged in-memory GSI: sorted by nextSendAt in the asked direction, `pageSize` rows read per page BEFORE the filter (as DynamoDB does). */
+  const pagedIndex = (table: Array<EnrollmentRow & { nextSendAt: string }>, pageSize: number) => {
+    const reads: string[][] = [];
+    const query = async (input: any) => {
+      const v = input.ExpressionAttributeValues;
+      const keyed = table.filter((r) => r.userId === v[':u'] && r.nextSendAt >= v[':lo'])
+        .sort((a, b) => (input.ScanIndexForward === false ? b.nextSendAt.localeCompare(a.nextSendAt) : a.nextSendAt.localeCompare(b.nextSendAt)));
+      const from = input.ExclusiveStartKey ? keyed.findIndex((r) => r.enrollmentId === input.ExclusiveStartKey.enrollmentId) + 1 : 0;
+      const page = keyed.slice(from, from + pageSize);
+      reads.push(page.map((r) => r.nextSendAt));
+      const items = page.filter((r) => !!r.completedAt && r.completedAt >= v[':s'] && r.completedAt < v[':e']);
+      return { Items: items, LastEvaluatedKey: from + pageSize < keyed.length ? { enrollmentId: page[page.length - 1].enrollmentId } : undefined } as any;
+    };
+    return { query, reads };
+  };
+
+  it('a heavy member: thousands of old finished enrollments do not push today\'s exits past the page cap (newest read first)', async () => {
+    const old = Array.from({ length: 3000 }, (_, i) => ({ ...row({ enrollmentId: `old${i}`, completedAt: '2026-06-01T00:00:00Z' }), nextSendAt: new Date(Date.parse('2026-01-01T00:00:00Z') + i * 3_600_000).toISOString() }));
+    const today = [
+      { ...row({ enrollmentId: 'today-1' }), nextSendAt: '2026-12-20T10:00:00.000Z', completedAt: '2026-12-20T12:00:00.000Z' },
+      { ...row({ enrollmentId: 'today-2' }), nextSendAt: '2026-12-26T10:00:00.000Z', completedAt: '2026-12-20T15:00:00.000Z' }, // replied between steps
+    ];
+    const { query, reads } = pagedIndex([...old, ...today], 100);
+    const out = await queryExitedEnrollments('u1', '2026-12-20T09:00:00.000Z', '2026-12-21T09:00:00.000Z', query, Number.POSITIVE_INFINITY, Date.now, 3);
+    expect(out.rows.map((r) => r.enrollmentId).sort()).toEqual(['today-1', 'today-2']);
+    expect(out.truncated).toBe(true); // the cap was hit (the old rows were not all read), but nothing of this period was lost
+    expect(reads[0][0]).toBe('2026-12-26T10:00:00.000Z'); // newest first
+    for (const page of reads) expect([...page].sort().reverse()).toEqual(page);
+  });
+
+  it('stops paging at the deadline and says so', async () => {
+    const table = Array.from({ length: 50 }, (_, i) => ({ ...row({ enrollmentId: `r${i}` }), nextSendAt: new Date(Date.parse('2026-12-01T00:00:00Z') + i * 3_600_000).toISOString() }));
+    const { query, reads } = pagedIndex(table, 10);
+    let t = 0;
+    const out = await queryExitedEnrollments('u1', '2026-12-20T09:00:00.000Z', '2026-12-21T09:00:00.000Z', query, 1, () => t++);
+    expect(reads).toHaveLength(2);
+    expect(out.truncated).toBe(true);
   });
 });
 
@@ -100,7 +140,48 @@ describe('defangLinks', () => {
   });
 });
 
+describe('replyInWindow: only a reply received while the lead was enrolled is quoted', () => {
+  const r = { enrolledAt: '2026-12-10T00:00:00Z', completedAt: '2026-12-20T12:00:00Z' };
+  it('inside the enrollment, or a few minutes after the exit was written (clocks): yes', () => {
+    expect(replyInWindow('2026-12-20T11:00:00Z', r)).toBe(true);
+    expect(replyInWindow('2026-12-20T12:03:00Z', r)).toBe(true);
+  });
+  it('an older reply in the same thread (before enrolment), one after the exit, or one with no date: no', () => {
+    expect(replyInWindow('2026-11-01T00:00:00Z', r)).toBe(false);
+    expect(replyInWindow('2026-12-20T13:00:00Z', r)).toBe(false);
+    expect(replyInWindow(undefined, r)).toBe(false);
+  });
+});
+
 describe('collectDigest', () => {
+  it('stops reading at its deadline, keeps what it read, and marks the digest incomplete', async () => {
+    let t = 0;
+    const clock = () => t;
+    const getSequence = jest.fn(async () => { t += 10; return { name: 'Q', exitConditions: { onEmailEngagement: ['replied'] } }; });
+    const rows = Array.from({ length: 40 }, (_, i) => row({ enrollmentId: `e${i}`, leadId: `D${i}`, sequenceId: `s${i}`, exitCause: { cause: 'reply' } }));
+    const out = await collectDigest(account(['u1'], 'user'), SINCE, UNTIL, deps({ getSequence }, { u1: rows }), clock, () => true, 50);
+    expect(out.truncated).toBe(true);
+    expect(out.items.length).toBeGreaterThan(0);
+    expect(out.items.length).toBeLessThan(40);
+    expect(getSequence.mock.calls.length).toBeLessThan(40);
+  });
+
+  it('reads members and rows a few at a time, never all at once', async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const queryExitedEnrollments = async (userId: string) => {
+      inFlight++; peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+      return { rows: [row({ userId, enrollmentId: `e-${userId}` })], truncated: false };
+    };
+    const ids = Array.from({ length: 12 }, (_, i) => `m${i}`);
+    const out = await collectDigest(account(ids), SINCE, UNTIL, deps({ queryExitedEnrollments }));
+    expect(out.items).toHaveLength(12);
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(4);
+  });
+
   it('one item per lead PER MEMBER: a teammate\'s bounce for the same lead never hides a reply to someone else\'s sequence', async () => {
     const out = await collectDigest(account(), SINCE, UNTIL, deps({}, {
       u1: [row({ enrollmentId: 'a', exitReason: 'engagement', exitCause: { cause: 'reply' } })],
