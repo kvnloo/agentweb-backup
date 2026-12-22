@@ -11,6 +11,7 @@
  * or the caller's conversion_event) so rows are comparable and totals are a true sum.
  */
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
+import { normalizeMetaCampaignIds } from '../utils/metaCampaignIds';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 
 export const ZOMA_ADS_REPORT_TOOL = 'zoma_ads_report';
@@ -202,6 +203,8 @@ function metrics(spend: number, impressions: number, clicks: number, conversions
 
 const money = (v: number | null, currency?: string) => (v === null ? '—' : `${v.toFixed(2)}${currency ? ` ${currency}` : ''}`);
 
+const notInAccountSentence = (id: string) => `Campaign ${id} is not in the selected ad account.`;
+
 function summarize(r: Omit<ZomaAdsReport, 'summary'>, noneInAccount: boolean): string {
   const range = 'preset' in r.date_range ? r.date_range.preset : `${r.date_range.since} to ${r.date_range.until}`;
   const t = r.totals;
@@ -209,7 +212,7 @@ function summarize(r: Omit<ZomaAdsReport, 'summary'>, noneInAccount: boolean): s
     `${label}: spend ${money(m.spend, r.currency)}, ${m.impressions} impressions, ${m.clicks} clicks, CTR ${m.ctr === null ? '—' : `${m.ctr}%`}, ` +
     `CPC ${money(m.cpc, r.currency)}, ${m.conversions} conversions, ROAS ${m.roas === null ? '—' : m.roas}`;
   const head = `Meta ads report for act_${r.account_id}, ${range}${r.conversion_event ? ` (conversions = ${r.conversion_event})` : ' (no conversion actions recorded)'}:`;
-  const notInAccount = (r.campaign_ids_not_in_account ?? []).map((id) => `Campaign ${id} is not in the selected ad account.`);
+  const notInAccount = (r.campaign_ids_not_in_account ?? []).map(notInAccountSentence);
   if (r.rows.length === 0) {
     return [head, ...(noneInAccount ? [] : ['No delivery in this range (no spend or impressions).']), ...notInAccount].join('\n');
   }
@@ -259,6 +262,26 @@ async function campaignsMissingFromAccount(
   } catch {
     return { campaign_ids_not_checked: ids };
   }
+}
+
+/**
+ * ENG-3532: get_meta_ads_metrics also reports $0 for another account's campaign. Its handler is shared with Emma, so
+ * the check is made here, on the finished answer. `totalCampaigns` counts the requested campaigns Meta listed: when it
+ * covers all of them there is nothing to ask.
+ */
+export async function noteCampaignsNotInAccount(
+  result: any, args: any, loadAccount: () => Promise<ConnectedAccount | undefined>, accountId: string, deps: ZomaAdsReportDeps = defaultDeps(),
+): Promise<any> {
+  const listed = result?.success === true ? result.campaignSummary?.totalCampaigns : undefined;
+  const requested = normalizeMetaCampaignIds(args?.campaign_ids, args?.campaign_id);
+  if (typeof listed !== 'number' || listed >= requested.length) return result;
+  // Like a failed Meta call, a failed account read never costs the caller the metrics.
+  const token = ((await loadAccount().catch(() => undefined))?.config as any)?.access_token;
+  const missing = typeof token === 'string' && token
+    ? await campaignsMissingFromAccount(requested, accountId, token, deps)
+    : { campaign_ids_not_checked: requested };
+  const sentences = (missing.campaign_ids_not_in_account ?? []).map(notInAccountSentence);
+  return { ...result, ...missing, ...(sentences.length ? { message: [result.message, ...sentences].filter(Boolean).join(' ') } : {}) };
 }
 
 export async function runZomaAdsReport(

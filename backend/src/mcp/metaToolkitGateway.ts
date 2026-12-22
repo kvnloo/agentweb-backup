@@ -61,7 +61,7 @@ import { isCatalogGatedTool, zomaUnavailableToolMessage } from './zomaUnavailabl
 import { isMissingCatalogPermission, metaCatalogReconnectMessage, metaCatalogsEnabledForUserId } from './zomaCatalogAccess';
 import { noteProductUse, zomaMilestone } from '../services/journeyMilestones';
 import { zomaWriteKindFor } from '../services/zomaWriteKind';
-import { isZomaAdsReportTool, runZomaAdsReport } from './zomaAdsReport';
+import { isZomaAdsReportTool, noteCampaignsNotInAccount, runZomaAdsReport } from './zomaAdsReport';
 import { isZomaIndustryBenchmarkTool, runZomaIndustryBenchmark } from './zomaIndustryBenchmark';
 import { isZomaMeasurementReportTool, measurementReportsEnabledForUserId, runZomaMeasurementReport } from './zomaMeasurementReport';
 import {
@@ -1084,6 +1084,13 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   else if (lifecycle) result = await (deps.executeLifecycle ?? executeMetaToolkitLifecycle)(caller.userId, args);
   else if (guardedWrite) result = await (deps.executeWrite ?? executeMetaToolkitWrite)(caller.userId, args);
   else result = await deps.execute(request.toolName, args, { userId: caller.userId, sessionId: request.sessionId });
+  // ENG-3532: this tool reports $0 for a campaign of another ad account; say so when that is what happened.
+  if (request.toolName === 'get_meta_ads_metrics') {
+    const loadAccount = async () => (await deps.listAccounts(caller.userId)).find(
+      (a) => META_PROVIDER.isAdAccount(a) && META_PROVIDER.isUsable(a, deps.now()) && META_PROVIDER.accountIds(a).includes(accountId),
+    );
+    result = await noteCampaignsNotInAccount(result, args, loadAccount, accountId);
+  }
 
   // ENG-2915: a BULK_CREATE result carries one verdict per creative; each is its own write event.
   if (guardedWrite) {
