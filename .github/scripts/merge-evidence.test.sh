@@ -96,6 +96,9 @@ if [ "$sub" = "api" ]; then
       # Cases that mean to exercise the new rule set files.txt explicitly.
       emit_file files.txt files_exit 'partner-portal/src/App.tsx'
       ;;
+    *issues/*/comments*)
+      emit_file comments.json comments_exit '[]'
+      ;;
     *compare/*)
       # ENG-1003: what the base branch gained since this PR diverged. Emitted
       # as raw JSON, not a projected list, because the gate reads two things
@@ -2050,6 +2053,46 @@ workflowruns "${d}" "${RACE_WFRUNS}"
 changed_files "${d}" 'backend/src/index.ts'
 run_gate_repo "${d}" 'AgentWebPro/agentweb'
 check 'ENG-3493: two draft-time runs and no real one is NO_EVIDENCE' 3 'is a draft-time run'
+
+# ---------------------------------------------------------------------------
+# ENG-3522 — a QA Fail comment blocks the merge
+# ---------------------------------------------------------------------------
+
+# qa_comment <created_at> <author_association> <body>
+qa_comment() {
+  jq -nc --arg at "$1" --arg who "$2" --arg body "$3" \
+    '{created_at: $at, author_association: $who, body: $body, html_url: ("https://example.test/c/" + $at)}'
+}
+
+# qa_case <description> <expected exit> <expected output> <comments.json body>
+qa_case() {
+  d="$(new_fixture_dir)"
+  pr_view "${d}" 'MERGEABLE'
+  checkruns "${d}" "${HEALTHY_RUNS}"
+  printf '%s' "$4" >"${d}/comments.json"
+  run_gate "${d}"
+  check "ENG-3522: $1" "$2" "$3"
+}
+
+FAIL_1="$(qa_comment 2026-12-22T08:22:03Z MEMBER 'QA: Fail — two people get no link')"
+PASS_2="$(qa_comment 2026-12-22T09:00:00Z MEMBER 'QA: Pass — backend-only')"
+
+qa_case 'a green PR whose newest QA verdict is Fail is FAIL and links it' 1 'https://example.test/c/2026-12-22T08:22:03Z' "[${FAIL_1}]"
+qa_case 'a bold verdict is read too' 1 'VERDICT: FAIL' "[$(qa_comment 2026-12-22T08:22:03Z MEMBER '**QA: Fail** — broken')]"
+qa_case 'a later Pass clears the Fail' 0 'VERDICT: PASS' "[${FAIL_1},${PASS_2}]"
+qa_case 'a Fail on the second page is newer than a Pass on the first' 1 'VERDICT: FAIL' "[$(qa_comment 2026-12-22T07:00:00Z MEMBER 'QA: Pass')][${FAIL_1}]"
+qa_case '"QA: Running" after a Fail is not a verdict' 1 'VERDICT: FAIL' "[${FAIL_1},$(qa_comment 2026-12-22T09:00:00Z MEMBER 'QA: Running smoke test')]"
+qa_case 'a Fail from someone without repo access is ignored' 0 'VERDICT: PASS' "[$(qa_comment 2026-12-22T08:22:03Z NONE 'QA: Fail')]"
+qa_case 'text that only mentions a QA Fail is ignored' 0 'VERDICT: PASS' "[$(qa_comment 2026-12-22T08:22:03Z MEMBER 'Fixed the QA: Fail above')]"
+qa_case 'a Block is named and does not stop the merge' 0 'NOT blocking: the newest QA verdict is Block' "[$(qa_comment 2026-12-22T08:22:03Z MEMBER 'QA: Block — no preview')]"
+qa_case 'an unparseable comment list is ERROR, never PASS' 4 'VERDICT: ERROR' '{"message":"Bad credentials"}'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "${HEALTHY_RUNS}"
+echo 1 >"${d}/comments_exit"
+run_gate "${d}"
+check 'ENG-3522: unreadable comments are ERROR, never PASS' 4 'a QA Fail cannot be ruled out'
 
 printf '\n%s tests, %s failed\n' "${TESTS_RUN}" "${TESTS_FAILED}"
 [ "${TESTS_FAILED}" -eq 0 ]
