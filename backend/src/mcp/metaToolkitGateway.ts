@@ -913,13 +913,17 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     // the rate-limit one. That call failed and must not be charged.
     const outcome = await withMetaToolkitBackoff(false, deps.sleep, async () => {
       const now = deps.now();
-      const connected = (await deps.listAccounts(caller.userId))
-        .filter((a) => META_PROVIDER.isAdAccount(a) && META_PROVIDER.isUsable(a, now))
+      const own = (await deps.listAccounts(caller.userId)).filter((a) => META_PROVIDER.isAdAccount(a));
+      const connected = own
+        .filter((a) => META_PROVIDER.isUsable(a, now))
         .map((a) => ({ accountId: META_PROVIDER.accountIds(a)[0], name: (a as any).account_name, currency: (a.config as any)?.currency, accessToken: (a.config as any)?.access_token }))
         .filter((a) => !!a.accountId);
-      return stripCredentials(await (deps.runAdAccountsTool ?? runMetaAdAccountsTool)(caller.userId, connected, args));
+      // Same rule as resolveProviderAccount: a lone connection that reconnecting cannot fix says who can.
+      const unusableReason = own.length === 1 ? META_PROVIDER.unusableMessage?.(own[0], now) : undefined;
+      return stripCredentials(await (deps.runAdAccountsTool ?? runMetaAdAccountsTool)(caller.userId, connected, args, undefined, unusableReason));
     });
-    await meter('meta', outcome);
+    // An empty list read nothing from Meta, so it is not a metered call.
+    if ((outcome as any)?.count !== 0) await meter('meta', outcome);
     return outcome;
   }
   const metaWrite = audienceTool ? isAudienceWriteRequest(args)

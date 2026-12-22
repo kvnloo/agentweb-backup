@@ -6,7 +6,7 @@ import { zomaNextStep } from '../mcp/zomaNextStep';
  *  - Lists only accounts connected to this user or shared with their org (the gateway's own
  *    account list), usable connections only, with one read of each account's own node.
  *  - tools:read on aw_ keys (a key without it gets 403 before any read), no arguments,
- *    metered once per call, advertised read-only, matrix row covered.
+ *    metered once per call that read Meta (an empty list is free), advertised read-only, matrix row covered.
  *  - ads_get_field_context is NOT resolved here: it stays a gap owned by ENG-3040.
  */
 jest.mock('../services/agentModeService', () => ({
@@ -38,6 +38,7 @@ import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 import { isBillableResult } from '../mcp/zomaBilling';
 import { getMetaToolkitManifest, assertMetaToolkitV1Call } from '../mcp/metaToolkitManifest';
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
+import { META_ADS_ASSET_ACCESS_MESSAGE } from '../utils/metaAdsScope';
 import { toolkitMetaFetch } from '../utils/metaToolkitBackoff';
 import { READ_ONLY_TOOLKIT_TOOLS } from '../mcp/toolkitToolAnnotations';
 import { ZOMA_USE_WHEN } from '../mcp/zomaUseWhen';
@@ -296,6 +297,25 @@ describe('ENG-3040 ads_get_ad_accounts', () => {
       const out: any = await call(deps);
       expect(out.accounts.map((a: any) => a.account_id)).toEqual(['111']);
       expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('a lone account that never granted this person access says who can fix it, not to reconnect', async () => {
+      const deps = makeDeps({
+        listAccounts: jest.fn().mockResolvedValue([metaAccount('222', { ads_scope_revoked_at: 1, ads_scope_tier: 'asset' })]),
+      });
+      const out: any = await call(deps);
+      expect(out).toMatchObject({ accounts: [], count: 0, note: META_ADS_ASSET_ACCESS_MESSAGE });
+      expect(JSON.stringify(out)).not.toContain('connect link');
+      expect(zomaNextStep('ads_get_ad_accounts', {}, out)).toBeNull();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('an empty list read nothing from Meta, so it is not metered', async () => {
+      const deps = makeDeps({ listAccounts: jest.fn().mockResolvedValue([]) });
+      const out: any = await call(deps);
+      expect(out).toMatchObject({ accounts: [], count: 0 });
+      expect(out.note).toContain('zoma_status');
+      expect(deps.recordUsage).not.toHaveBeenCalled();
     });
 
     it('an aw_ key without tools:read gets 403 before any account list or Graph read, unmetered', async () => {

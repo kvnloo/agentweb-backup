@@ -78,6 +78,8 @@ export async function runMetaAdAccountsTool(
   connected: ConnectedAdAccount[],
   args: any,
   deps: MetaAdAccountsDeps = defaultDeps,
+  /** Why the caller's one connection is unusable, when connecting again would not fix it. */
+  unusableReason?: string,
 ) {
   const unknownArgs = Object.keys(args ?? {});
   if (unknownArgs.length) throw new MetaToolkitRefusal(`${AD_ACCOUNTS_TOOL_NAME} takes no arguments (got ${unknownArgs.join(', ')}).`);
@@ -85,6 +87,8 @@ export async function runMetaAdAccountsTool(
   const seen = new Set<string>();
   const unique = connected.filter((a) => /^\d+$/.test(a.accountId) && !seen.has(a.accountId) && !!seen.add(a.accountId));
   if (unique.length === 0) {
+    // The message carries its own next step; pointing to the connect link would contradict it.
+    if (unusableReason) return { accounts: [], count: 0, note: unusableReason, next_step: unusableReason };
     return { accounts: [], count: 0, note: 'No usable Meta ad account is connected. Call zoma_status for the connect link.',
       // Own next step so the shared generic follow-up (zoma_ads_report, which refuses with no
       // connected account) is not appended to this reply.
