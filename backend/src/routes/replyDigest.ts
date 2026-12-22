@@ -1,8 +1,8 @@
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import { authenticateToken, type AuthenticatedRequest } from '../middleware/auth';
-import { accountOfUser, canManage, defaultConfig, readConfig, removeRecipient, syncAccountsSet, validateChange, writeConfig } from '../services/replyDigestConfig';
-import { digestView, realRunDeps, sendTestDigest } from '../services/replyDigestService';
+import { accountOfUser, canManage, defaultConfig, readConfig, removeRecipient, validateChange, writeConfig } from '../services/replyDigestConfig';
+import { digestsSwitchedOff, digestView, realRunDeps, sendTestDigest } from '../services/replyDigestService';
 import { readStopToken } from '../services/replyDigestStopLink';
 import { renderConfirmPage } from '../services/subscriberSignup';
 
@@ -28,7 +28,7 @@ const sendStopPage = (res: express.Response, status: number, title: string, mess
     'Referrer-Policy': 'same-origin',
     'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
   }).type('html').send(renderConfirmPage({ title, message, ...(form ? { form: { action: '/api/reply-digest/stop', token: form.token, button: 'Stop sending me this digest' } } : {}) }));
-const INVALID_LINK = ['This link is not valid', 'This link could not be read. To stop getting the daily reply digest, ask an owner or admin of your account to take you off the list in Settings > Preferences.'] as const;
+const INVALID_LINK = ['This link is not valid', 'This link could not be read, or it has expired (links work for 60 days; each digest has a new one). To stop getting the daily reply digest, ask an owner or admin of your account to take you off the list in Settings > Preferences.'] as const;
 
 // Generous: mail scanners and link previews open every link in a message, often from one shared gateway address.
 const stopLimiter = rateLimit({
@@ -80,8 +80,6 @@ const isPerson = (req: AuthenticatedRequest) => req.isSelfCall !== true && req.i
 router.get('/', wrap(async (req, res) => {
   const tz = typeof req.query.tz === 'string' ? req.query.tz.slice(0, 64) : undefined;
   res.json(await digestView(req.user.userId, await realRunDeps(), tz));
-  // Heal the accounts set if a past race left it out of step with the settings (best effort, after answering).
-  void accountOfUser(req.user.userId).then((account) => syncAccountsSet(account.scope)).catch(() => undefined);
 }));
 
 router.put('/', changeLimiter, wrap(async (req, res) => {
@@ -106,7 +104,11 @@ router.put('/', changeLimiter, wrap(async (req, res) => {
 
 router.post('/test', testLimiter, wrap(async (req, res) => {
   if (!isPerson(req)) return void res.status(403).json({ error: 'Only a person signed in to AgentWeb can send a test digest.', code: 'person_required' });
-  const outcome = await sendTestDigest(req.user.userId, await realRunDeps());
+  // A staff member viewing a customer's account gets the test at their own address, never the customer's. Any other delegated session cannot send one.
+  const delegate = req.delegateInfo?.isDelegated ? req.delegateInfo : undefined;
+  if (delegate && !delegate.viaStaffPortal) return void res.status(403).json({ error: 'Only a person signed in to AgentWeb can send a test digest.', code: 'person_required' });
+  if (await digestsSwitchedOff()) return void res.status(503).json({ error: 'The daily reply digest is paused for everyone right now. Try again later.', code: 'switched_off' });
+  const outcome = await sendTestDigest(req.user.userId, await realRunDeps(), delegate ? { toEmail: delegate.adminEmail } : {});
   if (outcome.sent) return void res.json(outcome);
   const messages: Record<string, string> = {
     not_a_member: 'Could not find you in this account.',

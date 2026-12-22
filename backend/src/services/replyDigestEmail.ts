@@ -72,7 +72,7 @@ const companyOf = (item: DigestItem): string => defangLinks(oneLine(item.company
 
 function whereLine(item: DigestItem): string {
   const parts: string[] = [];
-  const sequences = item.sequences.map((s) => oneLine(s, 80)).filter(Boolean);
+  const sequences = item.sequences.map((s) => defangLinks(oneLine(s, 80))).filter(Boolean); // typed by members and agents: never a working link
   if (item.channel === 'linkedin') parts.push(sequences.length ? `LinkedIn, sequence: ${sequences.join(', ')}` : 'LinkedIn');
   else parts.push(sequences.length ? `Sequence: ${sequences.join(', ')}` : 'Sequence email');
   const mailbox = oneLine(item.mailbox, 120);

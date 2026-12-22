@@ -32,6 +32,7 @@ export interface ReplyDigestConfig extends DigestClock {
 }
 
 export const MAX_RECIPIENTS = 50;
+/** At most this many people recorded as having stopped it; the most recent are kept (everywhere the list is trimmed). */
 const MAX_OPTED_OUT = 200;
 export const ACCOUNTS_SETTING = 'reply_digest_accounts';
 export const settingNameFor = (scope: DigestScope): string => `reply_digest:${scope.kind}:${scope.id}`;
@@ -60,7 +61,7 @@ export function parseConfig(raw: unknown): ReplyDigestConfig | null {
   return {
     v: 1, enabled: value.enabled, weekdays: [...value.weekdays].sort(), time: value.time, timeZone: value.timeZone, recipientUserIds: [...new Set<string>(value.recipientUserIds)],
     skipWhenEmpty: value.skipWhenEmpty,
-    ...(Array.isArray(value.optedOutUserIds) && value.optedOutUserIds.every(isNonEmptyString) ? { optedOutUserIds: [...new Set<string>(value.optedOutUserIds)].slice(0, MAX_OPTED_OUT) } : {}),
+    ...(Array.isArray(value.optedOutUserIds) && value.optedOutUserIds.every(isNonEmptyString) ? { optedOutUserIds: [...new Set<string>(value.optedOutUserIds)].slice(-MAX_OPTED_OUT) } : {}),
     ...(isNonEmptyString(value.scheduleChangedAt) ? { scheduleChangedAt: value.scheduleChangedAt } : {}),
     ...(isNonEmptyString(value.updatedAt) ? { updatedAt: value.updatedAt } : {}),
     ...(isNonEmptyString(value.updatedBy) ? { updatedBy: value.updatedBy } : {}),
@@ -182,13 +183,39 @@ export async function writeConfig(scope: DigestScope, config: ReplyDigestConfig,
 }
 
 /**
- * Keeps the accounts set (what the cron reads) in step with the settings as they are stored NOW, read back consistently: two changes at once (one turning
- * it off, one on) can otherwise leave an account that is on missing from the set. Also run on every settings read (GET), which heals any older drift.
+ * Keeps the accounts set (what the cron reads) in step with the settings as they are stored NOW, read back consistently, until a re-read agrees with what
+ * was last applied: two changes at once (one turning it off, one on) can otherwise interleave so the last set write is the stale one (B reads off, A writes
+ * and claims on, B releases). Whoever writes last re-reads after its own set write, so the final state follows the final settings. Anything left over (a
+ * crash between the two writes) is healed by reconcileAccountsSet on the scheduler.
  */
 export async function syncAccountsSet(scope: DigestScope): Promise<void> {
-  const now = await readConfig(scope);
-  if (now.config?.enabled) await settingsService.claimSetMember(ACCOUNTS_SETTING, scopeKey(scope));
-  else await settingsService.releaseSetMember(ACCOUNTS_SETTING, scopeKey(scope));
+  let applied: boolean | null = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const enabled = !!(await readConfig(scope)).config?.enabled;
+    if (enabled === applied) return;
+    if (enabled) await settingsService.claimSetMember(ACCOUNTS_SETTING, scopeKey(scope));
+    else await settingsService.releaseSetMember(ACCOUNTS_SETTING, scopeKey(scope));
+    applied = enabled;
+  }
+}
+
+/**
+ * Re-derives the accounts set from the stored settings rows: adds every account that is on, drops every one that is not (or has no settings). The scheduler
+ * runs it now and then (replyDigestService.RECONCILE_EVERY_MS), so the set heals without anyone opening Settings. Reads the settings table once.
+ */
+export async function reconcileAccountsSet(): Promise<{ added: number; removed: number }> {
+  const all = await settingsService.getAllSettings();
+  const on = new Set<string>();
+  for (const row of all) {
+    const m = /^reply_digest:(org|user):([^\s:]{1,200})$/.exec(String(row?.settingName ?? ''));
+    if (m && parseConfig(String(row.settingValue ?? ''))?.enabled) on.add(`${m[1]}:${m[2]}`);
+  }
+  const listed = new Set((await enabledScopes()).map(scopeKey));
+  let added = 0;
+  let removed = 0;
+  for (const key of on) if (!listed.has(key)) { await settingsService.claimSetMember(ACCOUNTS_SETTING, key); added++; }
+  for (const key of listed) if (!on.has(key)) { await settingsService.releaseSetMember(ACCOUNTS_SETTING, key); removed++; }
+  return { added, removed };
 }
 
 export type RemoveOutcome = 'removed' | 'not_on_list' | 'conflict';
