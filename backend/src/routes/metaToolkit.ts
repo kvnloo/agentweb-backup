@@ -14,6 +14,7 @@ import {
   authenticateMetaToolkitCaller,
   handleMetaToolkitCall,
   MetaToolkitAuthError,
+  type MetaToolkitCaller,
 } from '../mcp/metaToolkitGateway';
 import { getMetaToolkitManifest, MetaToolkitRefusal } from '../mcp/metaToolkitManifest';
 import { googleToolkitEnabled, linkedInAdsOfferedTo, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsMediaEnabled, xAdsMediaEnabledForUser, xAdsToolkitEnabled, youtubeAdsToolkitEnabled, youtubeAdsWritesEnabled } from '../mcp/zomaToolDefinitions';
@@ -22,6 +23,7 @@ import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
 import { databricksToolView } from '../mcp/zomaDatabricksOrigin';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
 import { recordToolListRead } from '../services/signupAttributionService';
+import { recordMcpConnectionAttempt } from '../services/mcpUsageEventsService';
 import { metaCatalogsEnabledForUserId, metaCatalogsOnForEveryone } from '../mcp/zomaCatalogAccess';
 import { rateLimiter } from '../middleware/rateLimiter';
 import { buildMcpAuthChallenge, getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } from '../mcp/oauth/authChallenge';
@@ -335,6 +337,27 @@ export function zomaMcpInstructions(
   ].join('\n');
 }
 
+/**
+ * ENG-3504: one usage event per signed-in connection, so a customer whose agent connects but never
+ * calls a tool is still visible. Fire-and-forget: it can neither delay nor change the answer.
+ */
+function recordConnection(req: Request, caller: MetaToolkitCaller, clientInfo: unknown): void {
+  const name = (clientInfo as { name?: unknown } | null | undefined)?.name;
+  void Promise.resolve()
+    .then(() => recordMcpConnectionAttempt({
+      product: 'zoma',
+      userId: caller.userId,
+      authMethod: caller.authMethod,
+      apiKeyId: caller.apiKeyId,
+      clientId: caller.clientId,
+      clientName: typeof name === 'string' ? name.slice(0, 100) : undefined,
+      ...(caller.databricksOrigin ? { clientType: 'databricks' as const } : {}),
+      userAgent: req.get('user-agent') ?? undefined,
+      ref: typeof req.query.ref === 'string' ? req.query.ref : undefined,
+    }))
+    .catch((error) => console.error('[meta-toolkit] connection event failed:', error instanceof Error ? error.message : error));
+}
+
 // No SSE stream is offered; MCP Streamable HTTP requires 405 for GET in that case.
 router.get('/mcp', (_req: Request, res: Response) => {
   res.setHeader('Allow', 'POST');
@@ -364,6 +387,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
         // 401 + an RFC 9728 challenge, which is what makes Claude Code / Codex open the browser
         // OAuth login. Serving initialize anonymously left clients "connected" with no tools.
         const caller = await authenticateMetaToolkitCaller(req.headers.authorization);
+        recordConnection(req, caller, params.clientInfo);
         return rpcResult(res, id, {
           protocolVersion:
             typeof params.protocolVersion === 'string' && META_TOOLKIT_MCP_SUPPORTED_VERSIONS.has(params.protocolVersion)
