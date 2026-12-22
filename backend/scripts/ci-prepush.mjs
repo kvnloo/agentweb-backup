@@ -28,7 +28,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmdirSync,
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { checkNodeVersion, parsePushLine, isBackendPath, resolveBaseSha, classifyChangedFiles, selectJestSuites, evaluateListTestsResult, parseDiffRaw, mergeStatusByPathAcrossRefs, findForeignBackendRefs, basesForDeletedPaths, distinctBasesForDeletedPaths, pathsForBase } from './prepush/logic.mjs';
+import { checkNodeVersion, parsePushLine, isBackendPath, resolveBaseSha, classifyChangedFiles, selectJestSuites, evaluateListTestsResult, parseDiffRaw, mergeStatusByPathAcrossRefs, findForeignBackendRefs, basesForDeletedPaths, distinctBasesForDeletedPaths, pathsForBase, jestWorkerCount } from './prepush/logic.mjs';
 import { runCheck, takeMachineLock } from './prepush/process.mjs';
 
 const TSC_BUDGET_MS = Number(process.env.AGENTWEB_PREPUSH_TSC_BUDGET_MS || 4 * 60 * 1000);
@@ -390,7 +390,11 @@ if (capped) {
   log(`related set is ${relatedSuites.length} suites (> cap ${RELATED_CAP}) — a hub file changed; running ${testChanged.length} directly changed + ${namedMatched.length} name-matched suite(s). CI runs the full suite on ready-flip.`);
 }
 if (!suites.length) { log('no runnable test files selected; type-check was the gate.'); process.exit(0); }
-await run(`jest on ${suites.length} suite(s) --bail`, process.execPath,
-  ['--max-old-space-size=4096', bin('jest'), ...suites, '--bail', '--silent', '--forceExit', '--maxWorkers=50%'],
+const workers = jestWorkerCount({
+  cores: os.availableParallelism(), totalBytes: os.totalmem(),
+  availableBytes: process.platform === 'linux' ? process.availableMemory() : undefined,
+});
+await run(`jest on ${suites.length} suite(s) --bail, ${workers} worker(s)`, process.execPath,
+  ['--max-old-space-size=4096', bin('jest'), ...suites, '--bail', '--silent', '--forceExit', `--maxWorkers=${workers}`],
   { cwd: backend, budgetMs: JEST_BUDGET_MS });
 log('green — pushing.');
