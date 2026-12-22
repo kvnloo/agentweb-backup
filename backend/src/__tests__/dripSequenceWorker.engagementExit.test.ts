@@ -133,7 +133,7 @@ describe('drip engagement exit — the query must use a REAL partition key (ENG-
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'reply', at: expect.any(String) }); // a reply records why
   });
 
   // ENG-3401 AR: a reply the webhook classified as written by a machine does not exit, and is not logged again on every pass (it was logged once
@@ -146,7 +146,7 @@ describe('drip engagement exit — the query must use a REAL partition key (ENG-
 
       await processDueEnrollments();
 
-      expect(dripSequenceDb.exitEnrollment).not.toHaveBeenCalledWith('e1', 'engagement');
+      expect((dripSequenceDb.exitEnrollment as jest.Mock).mock.calls.filter((c) => c[1] === 'engagement')).toHaveLength(0);
       expect(warn.mock.calls.some((c) => String(c[0]).includes('suspected_machine_engagement'))).toBe(false);
     } finally {
       warn.mockRestore();
@@ -201,7 +201,7 @@ describe('drip engagement exit — the query must use a REAL partition key (ENG-
     await processDueEnrollments();
 
     expect(mockEvents.mock.calls.map((c: any[]) => c[0]).sort()).toEqual(['one.example', 'two.example']);
-    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'reply', at: expect.any(String) }); // a reply records why
   });
 
   it('does not query at all when the sequence has no engagement exit configured', async () => {
@@ -266,7 +266,7 @@ describe('drip engagement exit — must only count engagement AFTER enrollment',
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'reply', at: expect.any(String) }); // a reply records why
   });
 
   it('does not exit on an event with no timestamp (cannot prove it came after enrollment)', async () => {

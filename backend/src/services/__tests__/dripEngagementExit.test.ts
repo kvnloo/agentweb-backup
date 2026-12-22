@@ -152,3 +152,16 @@ describe('ENG-3401 AR: a Resend reply the classifier proved a machine wrote does
     expect(selectEngagementExitTrigger([auto, real], ENROLLED, ['replied'])).toEqual({ trigger: real, suppressed: [{ event: auto, reason: 'auto_reply' }] });
   });
 });
+
+describe('the cause an exit on a reply records (exitCause reply)', () => {
+  const { exitCauseOfTrigger, replyExitCause } = jest.requireActual('../dripEngagementExit') as typeof import('../dripEngagementExit');
+  it('an inbound reply (email.received) records { cause: "reply" }; an open or a click records none', () => {
+    expect(exitCauseOfTrigger({ eventType: 'email.received' })).toEqual({ cause: 'reply', at: expect.any(String) });
+    expect(exitCauseOfTrigger({ eventType: 'email.opened' })).toBeUndefined();
+    expect(exitCauseOfTrigger({ eventType: 'email.clicked' })).toBeUndefined();
+    expect(exitCauseOfTrigger(null)).toBeUndefined();
+  });
+  it('carries the stop the reply wrote, when there is one', () => {
+    expect(replyExitCause({ stopKind: 'not_interested', channel: 'gmail' })).toEqual({ cause: 'reply', at: expect.any(String), stopKind: 'not_interested', channel: 'gmail' });
+  });
+});
