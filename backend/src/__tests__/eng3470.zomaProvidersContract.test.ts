@@ -128,17 +128,23 @@ describe('ENG-3470 Meta asset-tier refusal', () => {
 
   it('a requested asset-tier account gets the asset message; an app-tier or expired one is told to reconnect', () => {
     expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, revokedApp], 'act_1', NOW)).toEqual({ ok: false, kind: 'forbidden', message: META_ADS_ASSET_ACCESS_MESSAGE });
-    const reconnect = { ok: false, kind: 'forbidden', message: 'The Meta connection for this ad account was revoked or expired. Reconnect Meta.' };
+    const reconnect = {
+      ok: false, kind: 'forbidden', connectionRecovery: { error: 'authorization_expired', platform: 'meta' },
+      message: 'The Meta connection for this ad account was revoked or expired. Reconnect Meta.',
+    };
     expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, revokedApp], '2', NOW)).toEqual(reconnect);
-    expect(resolveProviderAccount(META_PROVIDER, [metaAd('4', { token_expires_at: NOW - 1 })], 'act_4', NOW))
-      .toEqual({ ...reconnect, connectionRecovery: { error: 'authorization_expired', platform: 'meta' } });
+    expect(resolveProviderAccount(META_PROVIDER, [metaAd('4', { token_expires_at: NOW - 1 })], 'act_4', NOW)).toEqual(reconnect);
   });
 
-  it('with no account requested, the asset message is used only when it is the single Meta ad account', () => {
+  it('with no account requested, the asset message is used only when every Meta ad account is asset tier', () => {
     expect(resolveProviderAccount(META_PROVIDER, [revokedAsset], undefined, NOW)).toEqual({ ok: false, kind: 'forbidden', message: META_ADS_ASSET_ACCESS_MESSAGE });
     const generic = { ok: false, kind: 'forbidden', message: 'No usable Meta ad account is connected. Connect or reconnect Meta.' };
-    expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, revokedApp], undefined, NOW)).toEqual(generic);
-    expect(resolveProviderAccount(META_PROVIDER, [revokedApp], undefined, NOW)).toEqual(generic);
+    // Reconnecting never fixes an asset-tier account, so several of them get the same message as one.
+    const otherAsset = metaAd('6', { ads_scope_revoked_at: NOW - 1, ads_scope_tier: 'asset' });
+    expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, otherAsset], undefined, NOW)).toEqual({ ok: false, kind: 'forbidden', message: META_ADS_ASSET_ACCESS_MESSAGE });
+    const reconnect = { ...generic, connectionRecovery: { error: 'authorization_expired', platform: 'meta' } };
+    expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, revokedApp], undefined, NOW)).toEqual(reconnect);
+    expect(resolveProviderAccount(META_PROVIDER, [revokedApp], undefined, NOW)).toEqual(reconnect);
     // A usable second account wins over the unusable one.
     const good = metaAd('5');
     expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, good], undefined, NOW)).toEqual({ ok: true, accountId: '5', account: good });
@@ -190,7 +196,8 @@ describe('ENG-3470 resolveProviderAccount refusal texts and id matching', () => 
   it('an unusable requested account names its provider in the reconnect refusal and is never resolved', () => {
     const xStale = acct('x_ads', 'row', { ad_account_id: 'abc123', access_token: 't', access_token_secret: 's', needs_reconnect: true });
     expect(resolveProviderAccount(X_ADS_PROVIDER, [x1, xStale], 'abc123', NOW)).toEqual({
-      ok: false, kind: 'forbidden', message: 'The X Ads connection for this account was revoked or expired. Reconnect X Ads.',
+      ok: false, kind: 'forbidden', connectionRecovery: { error: 'authorization_expired', platform: 'x_ads' },
+      message: 'The X Ads connection for this account was revoked or expired. Reconnect X Ads.',
     });
     expect(resolveProviderAccount(LINKEDIN_ADS_PROVIDER, [li('7', { token_expires_at: NOW - 1 })], '7', NOW)).toEqual({
       ok: false, kind: 'forbidden', connectionRecovery: { error: 'authorization_expired', platform: 'linkedin_ads' },
@@ -203,13 +210,28 @@ describe('ENG-3470 resolveProviderAccount refusal texts and id matching', () => 
     });
   });
 
+  it.each<[string, typeof META_PROVIDER, ConnectedAccount, string]>([
+    ['Meta, ads permission removed', META_PROVIDER, metaAd('1', { ads_scope_revoked_at: '2026-12-01', ads_scope_tier: 'oauth' }), '1'],
+    ['Google, marked revoked', GOOGLE_ADS_PROVIDER, acct('google_ads', 'g', { customer_id: '1', refresh_token: 'r', needs_reconnect: true }), '1'],
+    ['X, marked revoked', X_ADS_PROVIDER, acct('x_ads', 'x', { ad_account_id: '1', access_token: 't', access_token_secret: 's', needs_reconnect: true }), '1'],
+    ['LinkedIn, token missing', LINKEDIN_ADS_PROVIDER, li('1', { access_token: '' }), '1'],
+  ])('ENG-3513 %s: the reconnect step does not depend on the stored expiry', (_n, provider, account, id) => {
+    const connectionRecovery = { error: 'authorization_expired', platform: provider.platform };
+    for (const token_expires_at of [undefined, 0, NOW - 1, NOW + 86_400_000]) {
+      const row = { ...account, config: { ...account.config, token_expires_at } } as ConnectedAccount;
+      expect(resolveProviderAccount(provider, [row], id, NOW)).toMatchObject({ ok: false, connectionRecovery });
+      expect(resolveProviderAccount(provider, [row], undefined, NOW)).toMatchObject({ ok: false, connectionRecovery });
+    }
+  });
+
   it('auto-selection skips unusable connections, and the caller-supplied list is not modified', () => {
     const xStale = acct('x_ads', 'row', { ad_account_id: 'abc123', access_token: 't', access_token_secret: 's', needs_reconnect: true });
     const accounts = [xStale, x1, metaAd('1')];
     const snapshot = JSON.stringify(accounts);
     expect(resolveProviderAccount(X_ADS_PROVIDER, accounts, undefined, NOW)).toEqual({ ok: true, accountId: '18ce54d4x5t', account: x1 });
     expect(resolveProviderAccount(X_ADS_PROVIDER, [xStale], undefined, NOW)).toEqual({
-      ok: false, kind: 'forbidden', message: 'No usable X Ads account is connected. Connect or reconnect X Ads.',
+      ok: false, kind: 'forbidden', connectionRecovery: { error: 'authorization_expired', platform: 'x_ads' },
+      message: 'No usable X Ads account is connected. Connect or reconnect X Ads.',
     });
     expect(JSON.stringify(accounts)).toBe(snapshot);
   });
