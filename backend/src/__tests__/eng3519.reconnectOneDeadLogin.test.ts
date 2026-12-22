@@ -70,13 +70,13 @@ describe.each(CASES)('ENG-3519 zoma_status with several $label logins', ({ field
     expect(r.summary).not.toContain('was revoked or expired');
   });
 
-  it('without a link it still names the account', async () => {
+  it('without a link it names the account and says how to get one', async () => {
     const fail = async () => { throw new Error('down'); };
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const r = await status([acc('11'), acc('22', dead)], {
       buildMetaConnectUrl: fail, buildGoogleAdsConnectUrl: fail, buildXAdsConnectUrl: fail, buildLinkedInAdsConnectUrl: fail,
     });
-    expect(r.summary).toContain(line(['22'], '.'));
+    expect(r.summary).toContain(line(['22'], `. Call zoma_status again for a fresh ${label} connect link (the link could not be created just now).`));
     jest.restoreAllMocks();
   });
 
@@ -99,4 +99,10 @@ it('ENG-3519 a Meta account that was never shared is not listed as one to reconn
   const r = await status([meta('11'), meta('22', { ads_scope_revoked_at: 'x', ads_scope_tier: 'asset' })]);
   expect(r.meta).not.toHaveProperty('needs_reconnect_account_ids');
   expect(r.meta.link).toBeUndefined();
+});
+
+it('a Meta account that was never shared is listed once its login has also expired (ENG-3521)', async () => {
+  const meta = CASES[3].account;
+  const r = await status([meta('11'), meta('22', { ads_scope_revoked_at: 'x', ads_scope_tier: 'asset', token_expires_at: NOW - 1 })]);
+  expect(r.meta).toMatchObject({ ready: true, link: link('meta'), needs_reconnect_account_ids: ['22'] });
 });

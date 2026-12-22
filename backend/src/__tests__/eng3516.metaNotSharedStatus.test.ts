@@ -52,11 +52,18 @@ describe('ENG-3516 zoma_status when no Meta ad account was shared with the perso
     ['one account a reconnect fixes', [notShared('1'), declined('2')]],
     ['an expired login', [notShared('1'), meta('2', { token_expires_at: NOW - 1 })]],
     ['nothing connected', []],
+    ['an unshared account whose login has expired (ENG-3521)', [{ ...notShared('1'), config: { ...notShared('1').config, token_expires_at: NOW - 1 } }]],
+    ["only a teammate's unshared account (ENG-3521)", [{ ...notShared('1'), userId: 'teammate' }]],
   ])('%s: still offers the Meta connect link', async (_name, accounts) => {
     const r = await status(accounts);
     expect(r.meta).toEqual({ ready: false, accounts: [], link: LINK });
     expect(r.next_step).toContain(RECONNECT);
     expect(r.summary).not.toContain('Meta Business Settings');
+  });
+
+  it("names only the person's own accounts when a teammate shared one too (ENG-3521)", async () => {
+    const r = await status([{ ...notShared('1'), userId: 'u1' }, { ...declined('2'), userId: 'teammate' }]);
+    expect(r.meta).toEqual({ ready: false, accounts: [], reason: 'meta_ad_account_not_shared', not_shared_account_ids: ['1'] });
   });
 
   it('one shared account among unshared ones: ready as before', async () => {
