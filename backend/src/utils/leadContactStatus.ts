@@ -22,6 +22,35 @@ export function isDoNotContact(lead: any): boolean {
   return false;
 }
 
+/** The note the email-validation auto-mark writes (enrichSoLeadValidation, crmEnrichSo): the address failed validation, nothing bounced. */
+const VALIDATION_NOTE = /^Email (undeliverable|risky|invalid|unknown)$/;
+
+/**
+ * A do-not-contact mark that is a bounce (the address is dead; the phone may still be called), as opposed to an opt-out. Only status `do-not-contact` with
+ * reason `bounced`, and only when a machine wrote it: every bounce writer stamps `contactStatusUpdatedBy: 'system'` (or, older rows, nothing), and the
+ * validation auto-mark stamps the user with the note `Email <status>`. A person re-marking the lead keeps an earlier reason when they give none, so
+ * `bounced` written by a person is read as an opt-out. Unclear means opt-out: the person stays off the call list.
+ *
+ * Read only by the call list export (and contactGuard's export-only `optedOut`). No send decision depends on it: isDoNotContact blocks every such lead.
+ */
+export function isBounceMark(lead: any): boolean {
+  if (lead?.contactStatus !== 'do-not-contact' || lead?.contactStatusReason !== 'bounced') return false;
+  const by = lead?.contactStatusUpdatedBy;
+  return by === undefined || by === null || by === '' || by === 'system' || VALIDATION_NOTE.test(String(lead?.contactStatusNote ?? ''));
+}
+
+/**
+ * The reason and note to write when a person sets do-not-contact or unsubscribed without giving a reason. An earlier `bounced` reason (and its note) is
+ * replaced, so the record no longer reads as a bounce: the person asked for this. Otherwise nothing (the stored reason stays, as before).
+ */
+export function staleBounceReasonUpdate(
+  existing: any, contactStatus: string, givenReason: unknown, givenNote: unknown,
+): { contactStatusReason?: ContactStatusReason; contactStatusNote?: null } {
+  if (givenReason || (contactStatus !== 'do-not-contact' && contactStatus !== 'unsubscribed')) return {};
+  if (existing?.contactStatusReason !== 'bounced') return {};
+  return { contactStatusReason: 'admin-flagged', ...(givenNote ? {} : { contactStatusNote: null }) };
+}
+
 /**
  * Returns a human-readable reason why a lead is flagged as do-not-contact.
  */

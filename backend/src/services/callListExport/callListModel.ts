@@ -5,7 +5,7 @@
  * Nothing here reads a database: callListExportService.ts gathers the records and hands them in, so every rule below is tested without mocks.
  * Where each signal comes from, and why, is in the design doc (call-list-export-design.md, section 2) and in the comments of each reader.
  */
-import { isDoNotContact } from '../../utils/leadContactStatus';
+import { isBounceMark, isDoNotContact } from '../../utils/leadContactStatus';
 import { isPushedToSmartlead } from '../smartleadMarkers';
 import { isPushedToLemlist } from '../lemlistMarkers';
 
@@ -131,8 +131,24 @@ export function recipientAddresses(value: unknown): string[] {
 
 /** A LinkedIn profile URL in one form: no scheme, no www or country subdomain, no query or fragment, no trailing slash, lower case. */
 export function linkedInKey(value: unknown): string {
-  const s = str(value).toLowerCase().replace(/^https?:\/\//, '').replace(/^(www|[a-z]{2})\.(?=linkedin\.)/, '').replace(/[?#].*$/, '').replace(/\/+$/, '');
-  return s.length >= 3 ? s : '';
+  // Only a personal profile identifies a person: /in/<slug>, /pub/<slug>/..., or a Sales Navigator lead. A placeholder (N/A, none), the bare site, /in/
+  // with no slug, or a company, school or showcase page is shared by many people and gives no key.
+  const s = str(value).toLowerCase().replace(/^https?:\/\//, '').replace(/[?#].*$/, '').replace(/\/+$/, '');
+  const decode = (v: string) => { try { return decodeURIComponent(v).trim(); } catch { return v.trim(); } };
+  const profile = s.match(/^(?:(?:www|[a-z]{2})\.)?linkedin\.com\/(in|pub)\/([^/\s]+)((?:\/[^/\s]+)*)$/);
+  if (profile) {
+    const slug = decode(profile[2]);
+    return slug ? `${profile[1]}/${slug}${profile[1] === 'pub' ? profile[3] : ''}` : '';
+  }
+  const lead = s.match(/^(?:www\.)?linkedin\.com\/sales\/(?:lead|people)\/([^/,\s]+)/);
+  return lead && lead[1].length >= 5 ? `sales/${lead[1]}` : '';
+}
+
+/** A person's name in one form for matching copies: letters and digits of first and last name, lower case. Empty when either is blank. */
+export function nameKey(first: unknown, last: unknown): string {
+  const norm = (v: unknown) => str(v).toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^\p{L}\p{N}]/gu, '');
+  const f = norm(first), l = norm(last);
+  return f && l ? `${f}|${l}` : '';
 }
 
 /** A phone number's last ten digits (country code and formatting ignored, an extension dropped); empty below seven digits. */
@@ -156,14 +172,8 @@ function optOutWords(lead: any): string {
   return 'Marked do not contact';
 }
 
-/**
- * A do-not-contact mark that is a bounce (the phone may still be called): status `do-not-contact` with reason `bounced`. Status `unsubscribed` is an opt-out
- * whatever its reason says: the status writers keep an earlier reason when a new status comes without one, so a person who bounced and later asked to be
- * removed can read `unsubscribed` + `bounced`.
- */
-export function isBounceMark(lead: any): boolean {
-  return lead?.contactStatus === 'do-not-contact' && lead?.contactStatusReason === 'bounced';
-}
+/** A bounce, not an opt-out (rule in utils/leadContactStatus: do-not-contact + bounced, written by a machine). */
+export { isBounceMark };
 
 /** What one lead item says. Reads the engagements once; keeps only the few signals the status needs. */
 export function leadSignals(lead: any): LeadSignals {
@@ -230,6 +240,12 @@ export class PeopleBook {
   private readonly people = new Map<string, Person>();
   /** `e:<address>`, `l:<linkedin>`, `p:<phone>`, `id:<list>:<lead>` -> the person (follow mergedInto). */
   private readonly aliases = new Map<string, Person>();
+  /**
+   * Phone lookups (a shared number, a switchboard, is never enough to merge people on its own), each one key, so a number shared by thousands costs
+   * nothing: `pa:<phone>|<name>` a person with an address, `pp:<phone>|<name>` a phone-only person, `po:<phone>` the first phone-only person, `pb:<phone>`
+   * the first phone-only person with no name. Entries may be stale after a merge: phoneOnly is checked when read.
+   */
+  private readonly phoneIndex = new Map<string, Person>();
   private seq = 0;
   get size(): number { return this.people.size; }
   all(): Person[] { return [...this.people.values()]; }
@@ -264,30 +280,57 @@ export class PeopleBook {
     return into;
   }
 
-  /** The person for a copy with these identities, merging the people it joins. */
-  private place(e: string, l: string, ph: string, fallback: string): Person {
+  private byPhone(key: string, phoneOnly: boolean): Person | undefined {
+    const q = this.phoneIndex.get(key);
+    const r = q ? this.resolve(q) : undefined;
+    return r && r.phoneOnly === phoneOnly ? r : undefined;
+  }
+
+  /**
+   * The person for a copy with these identities, merging the people it joins. Email and LinkedIn profile identify a person. A phone number alone does
+   * not (a switchboard is shared), so a copy with only a phone joins a person on that number only when the names agree: a person with an address whose
+   * first and last name are the same, or another phone-only copy whose name is the same or blank on either side. Otherwise it is its own row.
+   */
+  private place(e: string, l: string, ph: string, name: string, fallback: string): Person {
     const hits: Person[] = [];
-    const hit = (key: string, only?: (p: Person) => boolean) => { const p = this.get(key); if (p && (!only || only(p)) && !hits.includes(p)) hits.push(p); };
-    if (e) hit(`e:${e}`);
-    if (l) hit(`l:${l}`);
-    if (!e && !l) { if (ph) hit(`p:${ph}`); else hit(fallback); }
-    else if (ph) hit(`p:${ph}`, (p) => p.phoneOnly); // a phone-only copy read earlier joins this person
+    const add = (p: Person | undefined) => { if (p && !hits.includes(p)) hits.push(p); };
+    if (e) add(this.get(`e:${e}`));
+    if (l) add(this.get(`l:${l}`));
+    if (!e && !l) {
+      if (ph) {
+        add(name
+          ? this.byPhone(`pa:${ph}|${name}`, false) ?? this.byPhone(`pp:${ph}|${name}`, true)
+            ?? [this.byPhone(`pb:${ph}`, true)].find((q) => q && !nameKey(q.firstName, q.lastName))
+          : this.byPhone(`po:${ph}`, true));
+      } else add(this.get(fallback));
+    } else if (ph && name) {
+      add(this.byPhone(`pp:${ph}|${name}`, true)); // a phone-only copy of this person read earlier joins it
+    }
     hits.sort((a, b) => Number(a.key.slice(1)) - Number(b.key.slice(1)));
     let p = hits[0] ?? this.create();
     for (const other of hits.slice(1)) p = this.merge(p, other);
     if (e || l) p.phoneOnly = false;
     if (e) { this.aliases.set(`e:${e}`, p); if (!p.emails.includes(e)) p.emails.push(e); }
     if (l) this.aliases.set(`l:${l}`, p);
-    if (ph && !this.get(`p:${ph}`)) this.aliases.set(`p:${ph}`, p); // first come: a shared number never merges two people with addresses
     if (!e && !l && !ph) this.aliases.set(fallback, p);
     return p;
+  }
+
+  /** Files a person under a phone number, by the person's own name (after this copy's fields were filled in). */
+  private indexPhone(p: Person, ph: string): void {
+    if (!ph) return;
+    const name = nameKey(p.firstName, p.lastName);
+    const keep = (key: string) => { if (!this.byPhone(key, p.phoneOnly)) this.phoneIndex.set(key, p); };
+    if (!p.phoneOnly) { if (name) keep(`pa:${ph}|${name}`); return; }
+    if (name) keep(`pp:${ph}|${name}`); else keep(`pb:${ph}`);
+    keep(`po:${ph}`);
   }
 
   /** Adds one lead (a copy of a person in a list). Blank fields are filled from later copies; the first non-blank value stays. */
   addLead(lead: any, listName: string): Person {
     const listId = str(lead?.listId);
     const leadId = str(lead?.leadId);
-    const p = this.place(emailKey(lead?.email), linkedInKey(lead?.linkedin), phoneKey(lead?.phone), `id:${listId}:${leadId}`);
+    const p = this.place(emailKey(lead?.email), linkedInKey(lead?.linkedin), phoneKey(lead?.phone), nameKey(lead?.firstName, lead?.lastName), `id:${listId}:${leadId}`);
     const fill = (field: 'email' | 'firstName' | 'lastName' | 'title' | 'company' | 'phone' | 'linkedin' | 'location', value: unknown) => {
       if (!p[field]) p[field] = str(value);
     };
@@ -300,6 +343,7 @@ export class PeopleBook {
     fill('linkedin', lead?.linkedin);
     fill('location', typeof lead?.location === 'string' ? lead.location : lead?.customFields?.location);
     if (linkedToHubSpot(lead)) p.linkedToHubSpot = true;
+    this.indexPhone(p, phoneKey(lead?.phone));
     if (listName && !p.lists.includes(listName)) p.lists.push(listName);
     p.refs.push({ listId, leadId });
     p.signals.push(leadSignals(lead));
@@ -313,7 +357,7 @@ export class PeopleBook {
     const leadId = str(enrollment.leadId);
     const identity = str(enrollment.leadEmail);
     const e = emailKey(identity);
-    const p = this.place(e, e ? '' : linkedInKey(identity), '', `id:${listId}:${leadId}`);
+    const p = this.place(e, e ? '' : linkedInKey(identity), '', '', `id:${listId}:${leadId}`);
     if (e && !p.email) p.email = identity;
     if (!e && identity && !p.linkedin) p.linkedin = identity;
     if (listName && !p.lists.includes(listName)) p.lists.push(listName);
@@ -435,6 +479,7 @@ const REASON_UNSURE = 'Could not be checked against your do-not-contact records'
 const NOTE_EMAIL_ONLY = 'Unsubscribed from email. That is not a phone opt-out, but they are kept off the call list to be safe: check with your team before calling.';
 const NOTE_UNSURE = 'So many contacts share this address that not all of them could be checked, so this person is kept off the call list to be safe.';
 const NOTE_ENGAGED = 'The sequence stopped after a reply, an open or a click; the record does not say which.';
+const NOTE_SHARED_NUMBER = 'This phone number also belongs to someone who asked not to be contacted.';
 const NOTE_OPENED = 'The sequence stopped after they opened or clicked an email (not a reply).';
 
 /** The person's outreach status. Strongest first: opted out, bounced, replied, emailed, waiting for the first email, not emailed. */
@@ -537,9 +582,10 @@ export function decideStatus(p: Person, opts: DateOptions = {}): PersonStatus {
 // ─── CSV ──────────────────────────────────────────────────────────────────────
 
 /**
- * A phone number as people write it: an optional leading +, digits, spaces, ( ) . - and an extension after a digit (x 12, ext. 12), with at least five
- * digits. Such a value is not a formula a spreadsheet would compute (no second operator, no cell reference), and a dialer importing the file needs it
- * exactly as written, so it is never prefixed. Values like -2+3 or +1+x1 are not phone-shaped and get the guard.
+ * A phone number as people write it: an optional leading +, digits, spaces, ( ) . - with at least five digits. Such a value is not a formula a spreadsheet
+ * would compute (no second operator, no letters, so no cell reference), and a dialer importing the file needs it exactly as written, so it is never
+ * prefixed. Values like -2+3 or +1+x1 are not phone-shaped and get the guard, and so does a + number with an extension (`+1 415 555 0100 x 12`: a
+ * spreadsheet would read `x 12` as a cell reference). Only values starting with = + - @ are ever guarded, so a number without a + keeps its extension as is.
  */
 const MAX_PHONE_LENGTH = 40;
 const PHONE_SHAPED = /^ *(?:\+ ?)?(?=[0-9(])[0-9 ().-]*[0-9](?: *(?:x|ext\.?|extension) *[0-9]+)? *$/i;
@@ -547,6 +593,7 @@ const MIN_PHONE_DIGITS = 5;
 /** Phone-shaped: an optional leading +, then digits, spaces, ( ) . - only (no second + or any other operator), an extension only after a digit. */
 export function isPhoneShaped(s: string): boolean {
   if (s.length > MAX_PHONE_LENGTH || !PHONE_SHAPED.test(s)) return false;
+  if (/^ *\+/.test(s) && /[a-z]/i.test(s)) return false; // + then letters: a spreadsheet would read them as a cell reference
   const main = s.replace(/(?:x|ext\.?|extension) *[0-9]+ *$/i, '');
   return (main.match(/[0-9]/g) ?? []).length >= MIN_PHONE_DIGITS;
 }
@@ -583,7 +630,9 @@ export function callListCells(p: Person, s: PersonStatus): unknown[] {
 }
 
 export function doNotContactCells(p: Person, s: PersonStatus): unknown[] {
-  return [p.firstName, p.lastName, p.title, p.company, p.email, p.phone, p.linkedin, p.lists.join('; '), p.sequences.join('; '), s.optOutReason, s.optOutSince, s.optOutNote];
+  // Every address of the person: the opted-out one may not be the first, and a rep matches the file against their own records by address.
+  const emails = [p.email, ...p.emails.filter((e) => e !== emailKey(p.email))].filter(Boolean).join('; ');
+  return [p.firstName, p.lastName, p.title, p.company, emails, p.phone, p.linkedin, p.lists.join('; '), p.sequences.join('; '), s.optOutReason, s.optOutSince, s.optOutNote];
 }
 
 /** The two files' text: UTF-8 with a byte order mark (spreadsheets then read accents and other scripts right), CRLF line ends. */
@@ -591,11 +640,15 @@ export function buildCsvFiles(people: Person[], opts: DateOptions = {}): { callL
   const call: string[] = [csvRow([...CALL_LIST_COLUMNS])];
   const dnc: string[] = [csvRow([...DO_NOT_CONTACT_COLUMNS])];
   const byCategory: Record<Category, number> = { opted_out: 0, bounced: 0, replied: 0, emailed: 0, waiting: 0, not_emailed: 0 };
-  for (const p of people) {
-    const s = decideStatus(p, opts);
+  const decided = people.map((p) => ({ p, s: decideStatus(p, opts) }));
+  // A number someone on the do-not-contact file also has (a shared or switchboard line): the rep is told before dialing it.
+  const blockedNumbers = new Set(decided.filter((d) => d.s.category === 'opted_out').map((d) => phoneKey(d.p.phone)).filter(Boolean));
+  for (const { p, s } of decided) {
     byCategory[s.category]++;
-    if (s.category === 'opted_out') dnc.push(csvRow(doNotContactCells(p, s)));
-    else call.push(csvRow(callListCells(p, s)));
+    if (s.category === 'opted_out') { dnc.push(csvRow(doNotContactCells(p, s))); continue; }
+    const ph = phoneKey(p.phone);
+    if (ph && blockedNumbers.has(ph)) s.notes.push(NOTE_SHARED_NUMBER);
+    call.push(csvRow(callListCells(p, s)));
   }
   const BOM = '\uFEFF';
   return {
