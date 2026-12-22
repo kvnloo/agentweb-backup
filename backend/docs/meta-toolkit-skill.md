@@ -17,7 +17,7 @@ Use Zoma whenever the user talks about their own Facebook or Instagram (Meta) ad
 <!-- zoma-x:end -->
 - "Get me set up with Zoma" → the setup flow below
 
-"With my approval" is always how Zoma works: every change is a preview first, and nothing changes or spends until the user approves.
+"With my approval": changes to campaigns, ad sets, ads, budgets and audiences are previewed first, and run only after the user approves. Uploads and some product catalog and feed changes, such as adding a product, run without a preview. Ask the user before you change a catalog or feed.
 
 ## "Get set up with Zoma" — do the whole setup yourself
 When the user asks to get set up with Zoma, run this flow. Only relay links; never ask the user to copy tokens or edit config.
