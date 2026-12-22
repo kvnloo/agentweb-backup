@@ -188,10 +188,6 @@ export function resolveProviderAccount(
   const requested = provider.normalizeId(requestedAccountId);
   const label = provider.label;
   const recovery = (error: ConnectionRecovery['error']) => ({ connectionRecovery: { error, platform: provider.platform } });
-  const expired = (a: ConnectedAccount) => {
-    const cfg = a.config;
-    return cfg && typeof cfg.token_expires_at === 'number' && cfg.token_expires_at < now;
-  };
 
   if (requested) {
     const match = own.find((a) => provider.accountIds(a).includes(requested));
@@ -199,20 +195,21 @@ export function resolveProviderAccount(
     if (!provider.isUsable(match, now)) {
       const specific = provider.unusableMessage?.(match, now);
       if (specific) return { ok: false, kind: 'forbidden', message: specific };
-      return { ok: false, kind: 'forbidden', ...(expired(match) ? recovery('authorization_expired') : {}), message: `The ${label} connection for this ${provider.accountNoun.replace(`${label} `, '')} was revoked or expired. Reconnect ${label}.` };
+      return { ok: false, kind: 'forbidden', ...recovery('authorization_expired'), message: `The ${label} connection for this ${provider.accountNoun.replace(`${label} `, '')} was revoked or expired. Reconnect ${label}.` };
     }
     return { ok: true, accountId: requested, account: match };
   }
 
   const usable = own.filter((a) => provider.isUsable(a, now));
   if (usable.length === 0) {
-    const specific = own.length === 1 ? provider.unusableMessage?.(own[0], now) : undefined;
+    // ENG-3513: when no connection can be fixed by reconnecting, say what does fix them. Any other one is fixed by a reconnect.
+    const specific = own.length > 0 && own.every((a) => provider.unusableMessage?.(a, now)) ? provider.unusableMessage?.(own[0], now) : undefined;
     if (specific) return { ok: false, kind: 'forbidden', message: specific };
     const otherPlatform = Object.values(ZOMA_PROVIDERS).some((other) =>
       other !== provider && accounts.some((a) => other.isAdAccount(a) && other.isUsable(a, now)));
     const connectionRecovery = own.length === 0
       ? recovery(otherPlatform ? 'platform_not_connected' : 'not_connected')
-      : own.every(expired) ? recovery('authorization_expired') : {};
+      : recovery('authorization_expired');
     return { ok: false, kind: 'forbidden', ...connectionRecovery, message: `No usable ${provider.accountNoun} is connected. Connect or reconnect ${label}.` };
   }
   if (usable.length > 1) {
