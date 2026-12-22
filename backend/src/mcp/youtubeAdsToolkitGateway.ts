@@ -50,7 +50,7 @@ export async function handleYouTubeAdsToolkitCall(
   // Surface check first: nothing outside the curated list touches accounts or Google.
   assertYouTubeAdsToolkitCall(request.toolName, args);
 
-  const resolved = resolveProviderAccount(GOOGLE_ADS_PROVIDER, await deps.listAccounts(caller.userId), args.customer_id, deps.now());
+  const resolved = resolveProviderAccount(GOOGLE_ADS_PROVIDER, await deps.listAccounts(caller.userId), args.customer_id, deps.now(), caller.userId);
   if (!resolved.ok) {
     if (resolved.kind === 'ambiguous') throw new MetaToolkitRefusal(resolved.message);
     throw deps.accessError(resolved.message, resolved.connectionRecovery);

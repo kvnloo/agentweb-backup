@@ -53,7 +53,7 @@ describe.each(CASES)('ENG-3519 zoma_status with several $label logins', ({ field
   });
 
   it('starts with the words the ads tools use when called on that account', () => {
-    const refusal = resolveProviderAccount(ZOMA_PROVIDERS[field], [acc('11'), acc('22', dead)], '22', NOW);
+    const refusal = resolveProviderAccount(ZOMA_PROVIDERS[field], [acc('11'), acc('22', dead)], '22', NOW, 'u1');
     expect(refusal).toMatchObject({ ok: false, connectionRecovery: { error: 'authorization_expired', platform: field } });
     expect((refusal as any).message).toBe(line(['22'], '.').replace(/ Affected account: \S+/, ''));
   });

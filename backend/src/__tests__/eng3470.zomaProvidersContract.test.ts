@@ -127,29 +127,29 @@ describe('ENG-3470 Meta asset-tier refusal', () => {
   });
 
   it('a requested asset-tier account gets the asset message; an app-tier or expired one is told to reconnect', () => {
-    expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, revokedApp], 'act_1', NOW)).toEqual({ ok: false, kind: 'forbidden', message: META_ADS_ASSET_ACCESS_MESSAGE });
+    expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, revokedApp], 'act_1', NOW, 'u1')).toEqual({ ok: false, kind: 'forbidden', message: META_ADS_ASSET_ACCESS_MESSAGE });
     const reconnect = {
       ok: false, kind: 'forbidden', connectionRecovery: { error: 'authorization_expired', platform: 'meta' },
       message: 'The Meta connection for this ad account was revoked or expired. Reconnect Meta.',
     };
-    expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, revokedApp], '2', NOW)).toEqual(reconnect);
-    expect(resolveProviderAccount(META_PROVIDER, [metaAd('4', { token_expires_at: NOW - 1 })], 'act_4', NOW)).toEqual(reconnect);
+    expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, revokedApp], '2', NOW, 'u1')).toEqual(reconnect);
+    expect(resolveProviderAccount(META_PROVIDER, [metaAd('4', { token_expires_at: NOW - 1 })], 'act_4', NOW, 'u1')).toEqual(reconnect);
     // ENG-3521: not shared and expired needs the reconnect first.
-    expect(resolveProviderAccount(META_PROVIDER, [metaAd('1', { ads_scope_revoked_at: NOW - 1, ads_scope_tier: 'asset', token_expires_at: NOW - 1 })], '1', NOW)).toEqual(reconnect);
+    expect(resolveProviderAccount(META_PROVIDER, [metaAd('1', { ads_scope_revoked_at: NOW - 1, ads_scope_tier: 'asset', token_expires_at: NOW - 1 })], '1', NOW, 'u1')).toEqual(reconnect);
   });
 
   it('with no account requested, the asset message is used only when every Meta ad account is asset tier', () => {
-    expect(resolveProviderAccount(META_PROVIDER, [revokedAsset], undefined, NOW)).toEqual({ ok: false, kind: 'forbidden', message: META_ADS_ASSET_ACCESS_MESSAGE });
+    expect(resolveProviderAccount(META_PROVIDER, [revokedAsset], undefined, NOW, 'u1')).toEqual({ ok: false, kind: 'forbidden', message: META_ADS_ASSET_ACCESS_MESSAGE });
     const generic = { ok: false, kind: 'forbidden', message: 'No usable Meta ad account is connected. Connect or reconnect Meta.' };
     // Reconnecting never fixes an asset-tier account, so several of them get the same message as one.
     const otherAsset = metaAd('6', { ads_scope_revoked_at: NOW - 1, ads_scope_tier: 'asset' });
-    expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, otherAsset], undefined, NOW)).toEqual({ ok: false, kind: 'forbidden', message: META_ADS_ASSET_ACCESS_MESSAGE });
+    expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, otherAsset], undefined, NOW, 'u1')).toEqual({ ok: false, kind: 'forbidden', message: META_ADS_ASSET_ACCESS_MESSAGE });
     const reconnect = { ...generic, connectionRecovery: { error: 'authorization_expired', platform: 'meta' } };
-    expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, revokedApp], undefined, NOW)).toEqual(reconnect);
-    expect(resolveProviderAccount(META_PROVIDER, [revokedApp], undefined, NOW)).toEqual(reconnect);
+    expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, revokedApp], undefined, NOW, 'u1')).toEqual(reconnect);
+    expect(resolveProviderAccount(META_PROVIDER, [revokedApp], undefined, NOW, 'u1')).toEqual(reconnect);
     // A usable second account wins over the unusable one.
     const good = metaAd('5');
-    expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, good], undefined, NOW)).toEqual({ ok: true, accountId: '5', account: good });
+    expect(resolveProviderAccount(META_PROVIDER, [revokedAsset, good], undefined, NOW, 'u1')).toEqual({ ok: true, accountId: '5', account: good });
   });
 });
 
@@ -165,8 +165,8 @@ describe('ENG-3470 resolveProviderAccount refusal texts and id matching', () => 
     ['linkedin_ads', LINKEDIN_ADS_PROVIDER, 'That LinkedIn Ads account is not connected to this account.'],
   ])('%s: an unknown requested account is forbidden, even when other accounts of the same provider are usable', (_p, provider, message) => {
     const others = [metaAd('1'), acct('google_ads', 'g', { customer_id: '1', refresh_token: 'r' }), x1, li('7')];
-    expect(resolveProviderAccount(provider, others, 'nope-999', NOW)).toEqual({ ok: false, kind: 'forbidden', message });
-    expect(resolveProviderAccount(provider, [], 'nope-999', NOW)).toEqual({ ok: false, kind: 'forbidden', message });
+    expect(resolveProviderAccount(provider, others, 'nope-999', NOW, 'u1')).toEqual({ ok: false, kind: 'forbidden', message });
+    expect(resolveProviderAccount(provider, [], 'nope-999', NOW, 'u1')).toEqual({ ok: false, kind: 'forbidden', message });
   });
 
   it.each<[string, typeof META_PROVIDER, ConnectedAccount[], string]>([
@@ -175,38 +175,38 @@ describe('ENG-3470 resolveProviderAccount refusal texts and id matching', () => 
     ['meta', META_PROVIDER, [metaAd('1'), metaAd('2')], 'Multiple Meta ad accounts are connected; pass account_id.'],
     ['linkedin_ads', LINKEDIN_ADS_PROVIDER, [li('7'), li('8')], 'Multiple LinkedIn Ads accounts are connected; pass account_id.'],
   ])('%s: several usable accounts and no request is ambiguous and names the argument', (_p, provider, accounts, message) => {
-    expect(resolveProviderAccount(provider, accounts, undefined, NOW)).toEqual({ ok: false, kind: 'ambiguous', message });
+    expect(resolveProviderAccount(provider, accounts, undefined, NOW, 'u1')).toEqual({ ok: false, kind: 'ambiguous', message });
   });
 
   it('a blank or whitespace request is treated as no request', () => {
     for (const blank of ['', '   ', null, undefined]) {
-      expect(resolveProviderAccount(X_ADS_PROVIDER, [x1], blank, NOW)).toEqual({ ok: true, accountId: '18ce54d4x5t', account: x1 });
-      expect(resolveProviderAccount(X_ADS_PROVIDER, [x1, x2], blank, NOW)).toMatchObject({ ok: false, kind: 'ambiguous' });
+      expect(resolveProviderAccount(X_ADS_PROVIDER, [x1], blank, NOW, 'u1')).toEqual({ ok: true, accountId: '18ce54d4x5t', account: x1 });
+      expect(resolveProviderAccount(X_ADS_PROVIDER, [x1, x2], blank, NOW, 'u1')).toMatchObject({ ok: false, kind: 'ambiguous' });
     }
   });
 
   it('a requested id matches in any accepted spelling and resolves to the normalized id', () => {
-    expect(resolveProviderAccount(X_ADS_PROVIDER, [x1, x2], ' 18CE54D4X5T ', NOW)).toEqual({ ok: true, accountId: '18ce54d4x5t', account: x1 });
+    expect(resolveProviderAccount(X_ADS_PROVIDER, [x1, x2], ' 18CE54D4X5T ', NOW, 'u1')).toEqual({ ok: true, accountId: '18ce54d4x5t', account: x1 });
     const m = acct('meta', 'act_22', { account_type: 'ad_account', access_token: 't', ad_account_id: 'act_11' });
-    expect(resolveProviderAccount(META_PROVIDER, [m, metaAd('3')], 'act_22', NOW)).toEqual({ ok: true, accountId: '22', account: m });
-    expect(resolveProviderAccount(META_PROVIDER, [m, metaAd('3')], '11', NOW)).toEqual({ ok: true, accountId: '11', account: m });
-    expect(resolveProviderAccount(META_PROVIDER, [m], undefined, NOW)).toEqual({ ok: true, accountId: '11', account: m });
+    expect(resolveProviderAccount(META_PROVIDER, [m, metaAd('3')], 'act_22', NOW, 'u1')).toEqual({ ok: true, accountId: '22', account: m });
+    expect(resolveProviderAccount(META_PROVIDER, [m, metaAd('3')], '11', NOW, 'u1')).toEqual({ ok: true, accountId: '11', account: m });
+    expect(resolveProviderAccount(META_PROVIDER, [m], undefined, NOW, 'u1')).toEqual({ ok: true, accountId: '11', account: m });
     const l = li('urn:li:sponsoredAccount:42');
-    expect(resolveProviderAccount(LINKEDIN_ADS_PROVIDER, [l, li('8')], 42, NOW)).toEqual({ ok: true, accountId: '42', account: l });
+    expect(resolveProviderAccount(LINKEDIN_ADS_PROVIDER, [l, li('8')], 42, NOW, 'u1')).toEqual({ ok: true, accountId: '42', account: l });
   });
 
   it('an unusable requested account names its provider in the reconnect refusal and is never resolved', () => {
     const xStale = acct('x_ads', 'row', { ad_account_id: 'abc123', access_token: 't', access_token_secret: 's', needs_reconnect: true });
-    expect(resolveProviderAccount(X_ADS_PROVIDER, [x1, xStale], 'abc123', NOW)).toEqual({
+    expect(resolveProviderAccount(X_ADS_PROVIDER, [x1, xStale], 'abc123', NOW, 'u1')).toEqual({
       ok: false, kind: 'forbidden', connectionRecovery: { error: 'authorization_expired', platform: 'x_ads' },
       message: 'The X Ads connection for this account was revoked or expired. Reconnect X Ads.',
     });
-    expect(resolveProviderAccount(LINKEDIN_ADS_PROVIDER, [li('7', { token_expires_at: NOW - 1 })], '7', NOW)).toEqual({
+    expect(resolveProviderAccount(LINKEDIN_ADS_PROVIDER, [li('7', { token_expires_at: NOW - 1 })], '7', NOW, 'u1')).toEqual({
       ok: false, kind: 'forbidden', connectionRecovery: { error: 'authorization_expired', platform: 'linkedin_ads' },
       message: 'The LinkedIn Ads connection for this account was revoked or expired. Reconnect LinkedIn Ads.',
     });
     const gDead = acct('google_ads', 'g', { customer_id: '333', access_token: 'a', token_expires_at: NOW - 1 });
-    expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [gDead], '333', NOW)).toEqual({
+    expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [gDead], '333', NOW, 'u1')).toEqual({
       ok: false, kind: 'forbidden', connectionRecovery: { error: 'authorization_expired', platform: 'google_ads' },
       message: 'The Google Ads connection for this account was revoked or expired. Reconnect Google Ads.',
     });
@@ -221,8 +221,8 @@ describe('ENG-3470 resolveProviderAccount refusal texts and id matching', () => 
     const connectionRecovery = { error: 'authorization_expired', platform: provider.platform };
     for (const token_expires_at of [undefined, 0, NOW - 1, NOW + 86_400_000]) {
       const row = { ...account, config: { ...account.config, token_expires_at } } as ConnectedAccount;
-      expect(resolveProviderAccount(provider, [row], id, NOW)).toMatchObject({ ok: false, connectionRecovery });
-      expect(resolveProviderAccount(provider, [row], undefined, NOW)).toMatchObject({ ok: false, connectionRecovery });
+      expect(resolveProviderAccount(provider, [row], id, NOW, 'u1')).toMatchObject({ ok: false, connectionRecovery });
+      expect(resolveProviderAccount(provider, [row], undefined, NOW, 'u1')).toMatchObject({ ok: false, connectionRecovery });
     }
   });
 
@@ -230,8 +230,8 @@ describe('ENG-3470 resolveProviderAccount refusal texts and id matching', () => 
     const xStale = acct('x_ads', 'row', { ad_account_id: 'abc123', access_token: 't', access_token_secret: 's', needs_reconnect: true });
     const accounts = [xStale, x1, metaAd('1')];
     const snapshot = JSON.stringify(accounts);
-    expect(resolveProviderAccount(X_ADS_PROVIDER, accounts, undefined, NOW)).toEqual({ ok: true, accountId: '18ce54d4x5t', account: x1 });
-    expect(resolveProviderAccount(X_ADS_PROVIDER, [xStale], undefined, NOW)).toEqual({
+    expect(resolveProviderAccount(X_ADS_PROVIDER, accounts, undefined, NOW, 'u1')).toEqual({ ok: true, accountId: '18ce54d4x5t', account: x1 });
+    expect(resolveProviderAccount(X_ADS_PROVIDER, [xStale], undefined, NOW, 'u1')).toEqual({
       ok: false, kind: 'forbidden', connectionRecovery: { error: 'authorization_expired', platform: 'x_ads' },
       message: 'No usable X Ads account is connected. Connect or reconnect X Ads.',
     });
