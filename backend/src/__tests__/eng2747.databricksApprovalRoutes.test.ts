@@ -120,6 +120,8 @@ describe('Databricks approval routes', () => {
     expect(made.text).toContain('Done. Zoma made this change, and the ad platform confirmed it.');
     expect(made.text).toContain('Turn on campaign &lt;b&gt;Spring&lt;/b&gt;');
     expect(made.text).not.toMatch(/ZA-[0-9A-Z]{5}-[0-9A-Z]{5}/);
+    expect(made.text).toContain('class="result-icon result-good"');
+    expect(made.text).toContain('Your assistant gets this result when it checks back.');
   });
 
   it('a change the platform refused shows "Change not made" with the reason, escaped', async () => {
@@ -131,6 +133,7 @@ describe('Databricks approval routes', () => {
     const page = await request(app).post('/api/zoma/approve/decision').type('form').send({ d, s, decision: 'approve' }).expect(200);
     expect(page.text).toContain('Change not made');
     expect(page.text).toContain('Budget &lt;too&gt; low');
+    expect(page.text).toContain('class="result-icon result-bad"');
   });
 
   it('a change whose result is unknown shows "Change not confirmed"', async () => {
@@ -143,6 +146,19 @@ describe('Databricks approval routes', () => {
     const page = await request(app).post('/api/zoma/approve/decision').type('form').send({ d, s, decision: 'approve' }).expect(200);
     expect(page.text).toContain('Change not confirmed');
     expect(page.text).not.toContain('Change made');
+    expect(page.text).toContain('class="result-icon result-other"');
+  });
+
+  it('a read-back mismatch shows "Change not confirmed" in plain words, never "Change not made"', async () => {
+    const run = jest.fn().mockResolvedValue({ success: false, verification: 'MISMATCH', id: '1', message: 'Meta accepted the UPDATE, but the read-back does not match what was approved.' });
+    const { app, d } = setup('u1', { executes: true, run });
+    const { state, cookies } = await openAndSignIn(app, d);
+    const review = await request(app).get('/api/zoma/approve/callback').query({ code: 'c1', state }).set('Cookie', cookies).expect(200);
+    const s = /name="s" value="([^"]+)"/.exec(review.text)![1];
+    const page = await request(app).post('/api/zoma/approve/decision').type('form').send({ d, s, decision: 'approve' }).expect(200);
+    expect(page.text).toContain('Change not confirmed');
+    expect(page.text).toContain('class="result-icon result-other"');
+    expect(page.text).not.toMatch(/Change not made|read-back/);
   });
 
   it('shows the change as a title and labelled rows with its notes, escaped, and no agent-facing text', async () => {
