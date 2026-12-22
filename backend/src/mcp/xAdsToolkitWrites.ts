@@ -726,6 +726,8 @@ export async function executeXAdsWrite(
       await call({ method: 'PUT', path: `/accounts/${acct}/${PATH[v.target!.kind]}/${encodeURIComponent(v.target!.id)}`, query: v.fields });
     }
   } catch (error) {
+    // X did not accept the login, so nothing was changed: the gateway decides whether a reconnect is needed.
+    if (error instanceof XAdsApiError && error.status === 401 && !cardUri) throw error;
     if (v.op === 'AD_POST CREATE' && !postAttempted) {
       // The website card failed before the post was sent: no post exists, whatever X answered.
       throw new MetaToolkitRefusal(`${outcomeUnknown(error) ? 'X did not give a definite answer creating the website card' : 'X rejected the website card'} `
