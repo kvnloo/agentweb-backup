@@ -12,7 +12,11 @@ function killTree(pid) {
   try { process.kill(-pid, 'SIGKILL'); } catch (e) { if (e.code !== 'ESRCH' && e.code !== 'EPERM') throw e; }
 }
 
-/** Runs one check. Resolves to { status, timedOut, error } once nothing it started is still running. */
+/**
+ * Runs one check. Resolves to { status, timedOut, error } once nothing it started is still running.
+ * Windows has no process groups: a timeout stops everything there too, but a check that exits by itself
+ * can leave a child behind, as it could before.
+ */
 export function runCheck(cmd, args, { cwd, env, budgetMs, stdio = ['ignore', 'inherit', 'inherit'] }) {
   return new Promise((resolve) => {
     const child = spawn(cmd, args, { cwd, env, stdio, detached: !WINDOWS });

@@ -23,6 +23,7 @@ const wrapper = (pidFile, code) => ['-e', `
   const c = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
   require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(c.pid));
   ${code === undefined ? 'setInterval(() => {}, 1000)' : `process.exit(${code})`}`];
+const posixOnly = { skip: process.platform === 'win32' && 'needs process groups and signals' };
 const port = 47900 + (process.pid % 90);
 
 test('runCheck: past its budget, the check and the process below it are both stopped', async () => {
@@ -33,7 +34,7 @@ test('runCheck: past its budget, the check and the process below it are both sto
   assert.equal(await gone(Number(readFileSync(pidFile, 'utf8'))), true);
 });
 
-test('runCheck: a failed check reports its exit code and leaves nothing running', async () => {
+test('runCheck: a failed check reports its exit code and leaves nothing running', posixOnly, async () => {
   const pidFile = path.join(dir, 'failed.pid');
   const r = await runCheck(process.execPath, wrapper(pidFile, 3), { ...quiet, budgetMs: 20000 });
   assert.deepEqual({ status: r.status, timedOut: r.timedOut }, { status: 3, timedOut: false });
@@ -47,7 +48,7 @@ test('runCheck: a passing check is 0; a missing command is an error, never a pas
   assert.equal(missing.status, null);
 });
 
-test('runCheck: stopping the hook stops its check', async () => {
+test('runCheck: stopping the hook stops its check', posixOnly, async () => {
   const pidFile = path.join(dir, 'signal.pid');
   const module = JSON.stringify(fileURLToPath(new URL('./process.mjs', import.meta.url)));
   const hook = spawn(process.execPath, ['--input-type=module', '-e', `
