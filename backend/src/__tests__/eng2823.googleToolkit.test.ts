@@ -400,6 +400,11 @@ describe('ENG-2823 providers and setup status', () => {
     expect(formatZomaStatus(r)).toContain('Google Ads account connected');
   });
 
+  it('a Google login that was revoked (ENG-3506) is not ready and gets a connect link', async () => {
+    const r = await getZomaReadiness('u1', onboardingDeps([metaAccount(), googleAccount(CID, { needs_reconnect: true })], true));
+    expect(r.google_ads).toMatchObject({ ready: false, accounts: [], writes_enabled: false, link: 'https://accounts.google.example/connect' });
+  });
+
   it('write readiness is per platform', async () => {
     await expect(assertZomaWriteReady('u1', onboardingDeps([metaAccount()], true), 'google_ads')).rejects.toThrow('No usable Google Ads account is connected');
     await expect(assertZomaWriteReady('u1', onboardingDeps([googleAccount()], true), 'google_ads')).resolves.toBeUndefined();

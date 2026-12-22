@@ -377,6 +377,7 @@ export interface GoogleAdsConfig extends BaseOAuthConfig {
   account_type: 'google_ads';
   customer_id: string;
   currency: string;
+  needs_reconnect?: boolean; // set when Google refuses the refresh token (mcp/googleAdsLogin.ts); cleared on reconnect
   /**
    * ENG-1362. Google's `test_account` flag, captured at connect time.
    *
