@@ -123,11 +123,12 @@ const normalizeLinkedInAdsId = (id: unknown) => String(id ?? '').trim().replace(
  * A LinkedIn Ads connection (routes/linkedInAdsAuth.ts /connect, shared with Zoma's connect page)
  * is an ad-account row with an access token. An expired access token is refreshed with the refresh
  * token before every call (services/linkedInAdsCredentials.ts), so expiry alone does not make it
- * unusable; no refresh token and an expired access token does.
+ * unusable; no refresh token and an expired access token does. So does needs_reconnect: LinkedIn
+ * refused the saved login (linkedInAdsToolkitGateway.ts).
  */
 export function linkedInAdsConnectionIsUsable(account: ConnectedAccount, now: number): boolean {
   const cfg: any = account.config;
-  if (!cfg?.access_token) return false;
+  if (!cfg?.access_token || cfg.needs_reconnect) return false;
   if (cfg.refresh_token) return true;
   return !(typeof cfg.token_expires_at === 'number' && cfg.token_expires_at < now);
 }
