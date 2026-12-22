@@ -9,6 +9,9 @@
  */
 
 const mockResendSendEmail = jest.fn();
+jest.mock('../services/outreachStop', () => ({ stoppedRecipients: async () => [] })); // has its own tests
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/resendService', () => ({
   resendService: { sendEmail: (...args: any[]) => mockResendSendEmail(...args) },
 }));
@@ -240,4 +243,16 @@ describe('sendEmailToLead — atomic draft claim (ENG-2984)', () => {
     expect(row.emailDraft).toEqual(DRAFT);
     expect(row.claimToken).toBe('tok-replacement');
   });
+});
+
+it('ENG-3401: a paused account sends nothing and keeps the draft, unclaimed, for later', async () => {
+  const { outreachPauseRefusal } = jest.requireMock('../services/outreachPause');
+  row.emailDraft = { ...DRAFT }; row.claimedAt = null; row.claimToken = null;
+  mockResendSendEmail.mockClear();
+  outreachPauseRefusal.mockResolvedValueOnce({ status: 423, code: 'outreach_paused', message: 'Outreach is paused for this account.' });
+  const { sendEmailToLead } = await import('../emma/impl/leads');
+  expect(await sendEmailToLead('list-1', 'lead-1', OWNER)).toEqual(expect.objectContaining({ success: false, blocked: true, reason: 'outreach_paused', error: 'Outreach is paused for this account.' }));
+  expect(mockResendSendEmail).not.toHaveBeenCalled();
+  expect(row.emailDraft).toEqual(DRAFT);
+  expect(row.claimToken).toBeNull();
 });

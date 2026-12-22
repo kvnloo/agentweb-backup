@@ -25,15 +25,16 @@ export const BACKEND_PREFIXES = ['backend/', '.github/workflows/tests.yml', '.gi
 
 /**
  * Parse one line of the "<local-ref> <local-sha> <remote-ref> <remote-sha>" stdin
- * git feeds a pre-push hook. Returns null for a delete (localSha === ZERO), a
- * non-branch ref (tags etc.), or a malformed/blank line.
+ * git feeds a pre-push hook. Returns null for a delete (localSha === ZERO), a push to
+ * anything but a branch (tags etc.), or a malformed/blank line. The remote ref decides:
+ * git passes the local one as typed, so `git push origin HEAD` arrives as `HEAD` (ENG-3512).
  */
 export function parsePushLine(line) {
   const parts = (line || '').trim().split(/\s+/);
   if (parts.length !== 4) return null;
   const [localRef, localSha, remoteRef, remoteSha] = parts;
   if (!localRef || !localSha || localSha === ZERO) return null;
-  if (!localRef.startsWith('refs/heads/')) return null;
+  if (!remoteRef.startsWith('refs/heads/')) return null;
   return { localRef, localSha, remoteRef, remoteSha };
 }
 

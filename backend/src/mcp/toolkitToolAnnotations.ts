@@ -50,11 +50,11 @@ const CONSERVATIVE_DEFAULT: ToolkitToolAnnotations = {
 
 /**
  * Tools verified read-only on 2026-11-12 (origin/main 5436fc962): the handler only issues reads.
- * This set is also the Databricks read-only allowlist (zomaDatabricksReadOnly.ts): every tool in it
- * leaves the ad account unchanged. EXPLICIT_ANNOTATIONS can still refine a member's hints.
+ * Every tool in it leaves the ad account unchanged. EXPLICIT_ANNOTATIONS can still refine a member's hints.
+ * (It was also the Databricks read-only allowlist until Databricks stage 2 opened every tool.)
  * Judgment calls:
  *  - call_meta_ads_insights_api creates Meta's transient async report run to fetch rows; it
- *    changes no ad, budget or status, so Databricks may call it. Its hints say readOnlyHint false
+ *    changes no ad, budget or status. Its hints say readOnlyHint false
  *    (EXPLICIT_ANNOTATIONS) because it starts a job on Meta.
  *  - call_google_ads_reporting_api is documented read-only in googleToolkitManifest.ts.
  */

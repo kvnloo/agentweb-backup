@@ -206,6 +206,8 @@ export interface VerifyIdentityOptions {
   /** The LinkedIn profile URL the send is targeting. */
   profileUrl: string;
   accountId: string;
+  /** The profile at profileUrl, when the caller has just read it. */
+  profile?: any;
 }
 
 /**
@@ -244,10 +246,10 @@ export async function verifyLinkedInIdentityForSend(
   const hasSignal = !!(lead.company?.trim() || lead.firstName?.trim() || lead.lastName?.trim());
   if (!hasSignal) return { allowed: true, verified: false, verdict: 'unverifiable' };
 
-  let profile: any = null;
+  let profile: any = opts.profile ?? null; // ENG-3261: a caller that read the profile just now passes it; LinkedIn counts every read
   try {
     const { linkedInOutreachService } = await import('./linkedInOutreachService');
-    profile = await linkedInOutreachService.getLinkedInProfile(profileUrl, accountId);
+    if (!profile) profile = await linkedInOutreachService.getLinkedInProfile(profileUrl, accountId);
   } catch (err) {
     // Fail OPEN on infra errors — only positive mismatch evidence refuses.
     console.warn(`[linkedInIdentityCheck] profile fetch failed for ${profileUrl} — proceeding unverified:`, err);

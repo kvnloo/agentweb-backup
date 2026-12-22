@@ -4,11 +4,12 @@
  * Every field of the mail is written by a stranger, so each question is answered by a closed list and "not sure" is never "yes":
  *  - `senderOf` / `isSenderAuthenticated`: who wrote it, according to the receiving provider (Google), not according to the mail;
  *  - `isPersonalMail`: not Spam, Trash, an automatic reply, a bounce or list mail;
- *  - `readOptOut`: the person's own words are, as a whole, a request to stop.
+ *  - `readOptOut`: the person's own words are, as a whole, a request to stop;
+ *  - `readOutreachReply`: the same for an answer to our own outreach, where a bare "stop" and "not interested" have one meaning.
  * Whether it answers an email we sent to them is the caller's question (gmailOptOutSweep, dripNativeMailCheck).
  * Pure and linear-time; every input is capped before a pattern runs on it.
  */
-import { classifyInboundReply } from './dripInboundReplyClassifier';
+import { autoReplySubject, calendarReplySignals, classifyReply } from './dripInboundReplyClassifier';
 import type { ThreadMessage } from './emailProviderService';
 import { plainMailbox } from './strictAddress';
 
@@ -106,12 +107,29 @@ export function isSenderAuthenticated(authenticationResults: string | undefined,
 export function isPersonalMail(m: Pick<ThreadMessage, 'labelIds' | 'fromMailbox' | 'headers' | 'from' | 'subject'>): boolean {
   if (!m.labelIds || m.fromMailbox || m.labelIds.some((l) => l === 'SPAM' || l === 'TRASH' || l === 'SENT' || l === 'DRAFT')) return false;
   const value = (name: string) => [m.headers[name] ?? ''].flat().join(' ').trim();
-  if (['list-id', 'list-unsubscribe', 'list-post'].some(value)) return false;
-  if (/^\s*(?:(?:re|aw|fwd?)\s*:\s*)?(?:auto(?:matic|mated)?[ -]?(?:reply|response)|autoreply|out of (?:the )?office)\b/i.test(m.subject.slice(0, 300))) return false;
-  // X-Auto-Response-Suppress (unless `All`) is on ordinary Outlook mail. The subject is left out: it repeats ours, whose words may read like an absence notice.
-  const headers = Object.fromEntries(Object.entries(m.headers).filter(([k, v]) => !(k === 'x-auto-response-suppress' && !/\ball\b/i.test([v].flat().join(' ')))));
-  const { kind } = classifyInboundReply({ headers, from: m.from, subject: '', bodyText: '' });
-  return kind === 'unknown' || kind === 'human_reply';
+  if (['list-id', 'list-unsubscribe', 'list-post'].some(value) || /^list$/i.test(value('precedence'))) return false;
+  // The shared classifier on the headers only (X-Auto-Response-Suppress and Precedence: bulk are not evidence there: people's mail carries them). The subject
+  // is read below for an exact mail-program prefix only; isAbsenceNotice reads it again with our own words taken out.
+  const { cls } = classifyReply({ headers: m.headers, from: m.from, subject: '', bodyText: '' });
+  if (cls === 'bounce') return false;
+  // A calendar program's answer is a person's (owner decision D7): no automatic-reply rule below may drop it. Its subject is read only for this.
+  if (calendarReplySignals({ headers: m.headers, subject: m.subject }).length > 0) return true;
+  // An automatic reply known by its subject: only a mail program's exact prefix with its colon ("Automatic reply: ..."). A reply to outreach whose subject
+  // starts with such words ("Re: Out of office? Your phones are not", "RE: Auto-reply templates for sales") is a person's (AR, ENG-3401).
+  if (autoReplySubject(m.subject)) return false;
+  return cls === 'unknown' || cls === 'human';
+}
+
+/**
+ * The stop rule's own test for an automatic reply (AR, ENG-3401), on machine evidence only. The headers were already read by isPersonalMail (the shared
+ * classifier: Auto-Submitted, X-Autoreply, X-Autorespond, Precedence auto_reply/junk), which every stop path asks first; this adds the subject: a mail
+ * program's exact prefix with its colon ("Automatic reply: ...", "Abwesenheitsnotiz: ..."), read after our own subject's words are taken out. The body is
+ * never read: whatever a person types ("Auto-reply: I'm not interested.", "This is an automated email. Please stop.") is a reply. A calendar answer is
+ * never an automatic reply (owner decision D7). A notice with no header and no such subject therefore counts as a reply: the agreed safe failure.
+ */
+export function isAbsenceNotice(subject: string, ourSubject: string): boolean {
+  if (calendarReplySignals({ subject }).length > 0) return false;
+  return autoReplySubject(subject, ourSubject);
 }
 
 // ── What they wrote ────────────────────────────────────────────────────────
@@ -260,38 +278,78 @@ export type OptOutReading =
 
 const HINT = /unsub|opt[ -]?out|\b(?:remove|delete|take) (?:me|us|my)\b|\bstop\b|\b(?:do not|don't|dont) (?:email|contact|message|send)\b|\bno more emails?\b/;
 
-/** What the person's own words ask for. `from` is the From header as written (only to recognise their name under the message). */
-export function readOptOut(bodyText: string, from = ''): OptOutReading {
+interface Words {
+  /** 'unclear' when the text has opt-out words, else 'none': the answer for anything that is not understood. */
+  hinted: OptOutReading;
+  /** The clauses of the person's own words, without greeting, signature and quoted mail; null when they cannot be read as a short message of plain words. */
+  clauses: Array<{ text: string; question: boolean }> | null;
+  names: Set<string>;
+}
+
+function readWords(bodyText: string, from: string): Words {
+  const nothing: Words = { hinted: 'none', clauses: null, names: new Set() };
   const body = String(bodyText ?? '');
-  if (body.length > MAX_BODY) return 'none';
+  if (body.length > MAX_BODY) return nothing;
   const all = body.split(/\r\n|\r|\n/);
-  if (all.length > MAX_LINES) return 'none';
+  if (all.length > MAX_LINES) return nothing;
   const blank = (l: string) => l.replace(/[\u00A0\u202F]/g, ' ').replace(/[\u200B\u200E\u200F\uFEFF]/g, '').replace(/’|‘/g, "'").trim();
   const own = withoutQuotedMail(all.map((l) => (l.length > 2000 ? l : blank(l))));
-  if (own.length === 0) return 'none';
+  if (own.length === 0) return nothing;
   const hinted: OptOutReading = HINT.test(own.slice(0, 200).join(' ').slice(0, 5000).toLowerCase()) ? 'unclear' : 'none';
-  if (own.length > MAX_OWN_LINES || own.some((l) => l.length > 2000)) return hinted;
-
   const names = nameWords(from);
+  if (own.length > MAX_OWN_LINES || own.some((l) => l.length > 2000)) return { hinted, clauses: null, names };
+
   const lines = withoutSignature(own, names).filter((l) => l !== '');
   // A line that was wrapped by the mail program goes on in the next one; a short line ends where the person ended it.
   let text = lines.map((l) => (l.length >= 60 ? `${l} ` : `${l}\n`)).join('').trim().toLowerCase();
-  if (!text || text.length > MAX_WORDS_TEXT) return hinted;
+  if (!text || text.length > MAX_WORDS_TEXT) return { hinted, clauses: null, names };
   text = text.replace(/^(?:hi|hello|hey|dear|good morning|good afternoon|good evening)(?: [\p{L}.'-]{1,30}){0,3} ?[,!.\n]/u, '').trim();
 
-  let request = false;
+  const clauses: Array<{ text: string; question: boolean }> = [];
   for (const m of text.matchAll(/([^.,!?;\n–—]*)([.,!?;\n–—]+|$)/g)) {
     const clause = m[1].replace(/["“”*]/g, ' ').replace(/\bopt-out\b/g, 'opt out').replace(/\be-mail/g, 'email').replace(/ - /g, ' ').replace(/ +/g, ' ').trim();
     const question = m[2].includes('?');
-    if (!clause) { if (question) return hinted; continue; }
-    if (!/^[\p{L}\d' ]+$/u.test(clause)) return hinted; // a link, a symbol, anything this list was not written for
-    if (ASK_CLAUSE.test(clause)) { request = true; continue; }
+    if (!clause) { if (question) return { hinted, clauses: null, names }; continue; }
+    if (!/^[\p{L}\d' ]+$/u.test(clause)) return { hinted, clauses: null, names }; // a link, a symbol, anything this list was not written for
+    clauses.push({ text: clause, question });
+  }
+  return { hinted, clauses, names };
+}
+
+const isOwnName = (clause: string, names: Set<string>): boolean => clause.split(' ').length <= 4 && clause.split(' ').every((w) => names.has(w));
+
+/** What the person's own words ask for. `from` is the From header as written (only to recognise their name under the message). */
+export function readOptOut(bodyText: string, from = ''): OptOutReading {
+  const { hinted, clauses, names } = readWords(bodyText, from);
+  let request = false;
+  for (const { text, question } of clauses ?? []) {
+    if (ASK_CLAUSE.test(text)) { request = true; continue; }
     if (question) return hinted;
-    const kind = readClause(clause);
+    const kind = readClause(text);
     if (kind === 'request') request = true;
-    if (kind) continue;
-    if (clause.split(' ').length <= 4 && clause.split(' ').every((w) => names.has(w))) continue;
-    return hinted;
+    if (!kind && !isOwnName(text, names)) return hinted;
   }
   return request ? 'opt_out' : hinted;
+}
+
+// Only for a proven reply to our own outreach, where these can mean nothing else: in other mail "stop" may be about something in that conversation.
+const BARE_STOP = new RegExp(`^${PLEASE}stop(?: (?:it|this|all|emailing|mailing|messaging|contacting|writing|spamming|sending emails|the emails|all emails))?${END}$`);
+const NOT_INTERESTED = /^(?:sorry |thanks but |thank you but |but )?(?:no thanks|no thank you|(?:(?:i'm|im|i am|we're|we are) )?(?:really |just )?not interested(?: (?:at this time|at the moment|right now|at all|in this|in your (?:services|service|product|products|offer|emails)))?|(?:i'll|we'll|i will|we will) pass|not for (?:me|us))$/;
+
+/** What a person answers to our outreach: a request to stop, clearly not interested, or anything else. Every clause must be on a list; "not sure" is `other`. */
+export type OutreachReplyReading = 'stop' | 'not_interested' | 'other';
+
+export function readOutreachReply(bodyText: string, from = ''): OutreachReplyReading {
+  const { clauses, names } = readWords(bodyText, from);
+  let reading: OutreachReplyReading = 'other';
+  for (const { text, question } of clauses ?? []) {
+    if (ASK_CLAUSE.test(text)) { reading = 'stop'; continue; }
+    if (question) return 'other';
+    const known = BARE_STOP.test(text) || NOT_INTERESTED.test(text) || readClause(text) !== null || isOwnName(text, names);
+    for (const part of known ? [text] : text.split(' and ')) {
+      if (BARE_STOP.test(part) || readClause(part) === 'request') reading = 'stop';
+      else if (NOT_INTERESTED.test(part)) { if (reading === 'other') reading = 'not_interested'; } else if (readClause(part) === null && !isOwnName(part, names)) return 'other';
+    }
+  }
+  return reading;
 }

@@ -19,6 +19,7 @@ import {
   assertGoogleToolkitCall, executeGoogleToolkitRead, isGoogleGuardedWrite, isGoogleToolkitTool, isGoogleToolkitWrite,
 } from './googleToolkitManifest';
 import { executeGoogleToolkitWrite } from './googleToolkitWrites';
+import { assertGoogleLoginAlive } from './googleAdsLogin';
 import { GOOGLE_ADS_PROVIDER, resolveProviderAccount } from './zomaProviders';
 import { zomaWriteKindFor } from '../services/zomaWriteKind';
 
@@ -40,7 +41,7 @@ export interface GoogleToolkitGatewayDeps {
   executeRead?: typeof executeGoogleToolkitRead;
   executeWrite?: (userId: string, args: any, currency: string) => Promise<any>;
   /** A foreign/unusable account (403); the gateway passes its MetaToolkitAuthError so HTTP maps it the same way. */
-  accessError: (message: string) => Error;
+  accessError: (message: string, recovery?: import('./zomaProviders').ConnectionRecovery) => Error;
 }
 
 /** Entities whose UPDATE status=ENABLED is a go-live approval. Enabling a keyword is an edit. */
@@ -61,12 +62,13 @@ export async function handleGoogleToolkitCall(
   // Surface check first: nothing outside the curated list touches accounts or Google.
   assertGoogleToolkitCall(request.toolName, args);
 
-  const resolved = resolveProviderAccount(GOOGLE_ADS_PROVIDER, await deps.listAccounts(caller.userId), args.customer_id, deps.now());
+  const resolved = resolveProviderAccount(GOOGLE_ADS_PROVIDER, await deps.listAccounts(caller.userId), args.customer_id, deps.now(), caller.userId);
   if (!resolved.ok) {
     if (resolved.kind === 'ambiguous') throw new MetaToolkitRefusal(resolved.message);
-    throw deps.accessError(resolved.message);
+    throw deps.accessError(resolved.message, resolved.connectionRecovery);
   }
   args.customer_id = resolved.accountId;
+  await assertGoogleLoginAlive(caller.userId, resolved.account, deps);
   const currency = String((resolved.account.config as any)?.currency || 'USD');
 
   const write = isGoogleToolkitWrite(request.toolName, args);

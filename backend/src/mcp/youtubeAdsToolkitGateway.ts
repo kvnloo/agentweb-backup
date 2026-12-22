@@ -17,6 +17,7 @@ import {
   assertYouTubeAdsToolkitCall, executeYouTubeAdsToolkitRead, isYouTubeAdsToolkitTool, isYouTubeAdsToolkitWrite, refuseYouTubeWriteWhenNotOffered,
 } from './youtubeAdsToolkitManifest';
 import { executeYouTubeAdsWrite, youtubeWriteKind } from './youtubeAdsToolkitWrites';
+import { assertGoogleLoginAlive } from './googleAdsLogin';
 import { GOOGLE_ADS_PROVIDER, resolveProviderAccount } from './zomaProviders';
 
 export { isYouTubeAdsToolkitTool, isYouTubeAdsToolkitWrite, refuseYouTubeWriteWhenNotOffered };
@@ -37,7 +38,7 @@ export interface YouTubeAdsToolkitGatewayDeps {
   recordWrite?: typeof recordMcpWriteExecuted;
   executeWrite?: (userId: string, args: any, currency: unknown) => Promise<any>;
   /** A foreign/unusable account (403); the gateway passes its MetaToolkitAuthError so HTTP maps it the same way. */
-  accessError: (message: string) => Error;
+  accessError: (message: string, recovery?: import('./zomaProviders').ConnectionRecovery) => Error;
 }
 
 export async function handleYouTubeAdsToolkitCall(
@@ -49,12 +50,13 @@ export async function handleYouTubeAdsToolkitCall(
   // Surface check first: nothing outside the curated list touches accounts or Google.
   assertYouTubeAdsToolkitCall(request.toolName, args);
 
-  const resolved = resolveProviderAccount(GOOGLE_ADS_PROVIDER, await deps.listAccounts(caller.userId), args.customer_id, deps.now());
+  const resolved = resolveProviderAccount(GOOGLE_ADS_PROVIDER, await deps.listAccounts(caller.userId), args.customer_id, deps.now(), caller.userId);
   if (!resolved.ok) {
     if (resolved.kind === 'ambiguous') throw new MetaToolkitRefusal(resolved.message);
-    throw deps.accessError(resolved.message);
+    throw deps.accessError(resolved.message, resolved.connectionRecovery);
   }
   args.customer_id = resolved.accountId;
+  await assertGoogleLoginAlive(caller.userId, resolved.account, deps);
 
   if (isYouTubeAdsToolkitWrite(request.toolName)) {
     // The currency exactly as Zoma holds it: the per-currency limits refuse a missing or unlisted one.

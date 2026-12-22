@@ -55,6 +55,29 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     expect(res.body.result.serverInfo.name).toBe('agentweb-meta-toolkit');
   });
 
+  it('starts authenticated instructions with the decision rule', async () => {
+    mockAuthenticate.mockResolvedValue({ userId: 'u1' });
+    const res = await rpc({ jsonrpc: '2.0', id: 31, method: 'initialize' }, 'Bearer example').expect(200);
+    expect(res.body.result.instructions).toMatch(/^Use Zoma /);
+    expect(res.body.result.instructions).toContain('Call zoma_status first.');
+  });
+
+  it('serves a short skill with setup guidance and a live tool index', async () => {
+    const res = await request(app).get('/api/meta-toolkit/skill.md').expect(200);
+    expect(res.text).toMatch(/^---\nname: zoma-ads\n[\s\S]*?\n---\n\n## When to use Zoma/);
+    expect(res.text).toContain('meta_get_insights');
+    expect(res.text).toContain('POST https://api.agentweb.pro/api/zoma/setup');
+  });
+
+  it('returns a tool result for explicit authenticated account recovery, not an auth challenge', async () => {
+    const error = new MockAuthError('No usable Meta ad account is connected.', 403);
+    mockHandle.mockRejectedValueOnce(Object.assign(error, { connectionRecovery: { error: 'not_connected', platform: 'meta' } }));
+    const res = await rpc({ jsonrpc: '2.0', id: 32, method: 'tools/call', params: { name: 'list_meta_ads_campaigns' } }, 'Bearer example').expect(200);
+    expect(res.headers['www-authenticate']).toBeUndefined();
+    expect(res.body.result.isError).toBe(true);
+    expect(JSON.parse(res.body.result.content[0].text)).toMatchObject({ error: 'not_connected', next_tool: 'zoma_status' });
+  });
+
   it('notifications get 202 with no body', async () => {
     const res = await rpc({ jsonrpc: '2.0', method: 'notifications/initialized' }).expect(202);
     expect(res.text).toBe('');
@@ -219,15 +242,18 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     ]);
   });
 
-  it('tools/list shows a Databricks-origin caller only allowed tools, labelled (ENG-2747)', async () => {
+  it('tools/list shows a Databricks-origin caller every tool, labelled, with approval_code on confirming tools', async () => {
     mockAuthenticate.mockResolvedValue({ userId: 'u1', authMethod: 'oauth', databricksOrigin: true });
     mockManifest.mockReturnValueOnce([
       { name: 'list_meta_ads_campaigns', inputSchema: { type: 'object' } },
-      { name: 'zoma_custom_audiences', inputSchema: { type: 'object' } },
+      { name: 'meta_ads_write', inputSchema: { type: 'object', properties: { confirm: { type: 'boolean' } } } as { type: string } },
+      { name: 'meta_list_catalogs', inputSchema: { type: 'object' } },
     ]);
     const res = await rpc({ jsonrpc: '2.0', id: 9, method: 'tools/list' }, 'Bearer t').expect(200);
-    expect(res.body.result.tools.map((t: { name: string }) => t.name)).toEqual(['list_meta_ads_campaigns']);
+    // Every tool other clients get (minus ones no customer can use); confirming tools also take approval_code.
+    expect(res.body.result.tools.map((t: { name: string }) => t.name)).toEqual(['list_meta_ads_campaigns', 'meta_ads_write']);
     expect(res.body.result.tools[0].annotations.readOnlyHint).toBe(true);
+    expect(res.body.result.tools[1].inputSchema.properties.approval_code).toEqual(expect.objectContaining({ type: 'string' }));
   });
 
   it('tools/call routes through the gateway and wraps the result as text content', async () => {
@@ -245,7 +271,7 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
       args: { account_id: '1' },
       sessionId: 's-9',
       userAgent: 'claude-code/2',
-      // ENG-3225: the route learns whether the caller is read-only (Databricks) to shape the next step.
+      // ENG-3225: the route learns whether the caller is Databricks-origin to shape the next step.
       onCaller: expect.any(Function),
     });
     // ENG-3134: the result, then one actionable next step.
@@ -308,7 +334,8 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     expect(res.headers['content-type']).toMatch(/text\/markdown/);
     expect(res.text).toContain('zoma_status');
     expect(res.text).toContain('preview_token');
-    expect(res.text).toContain('always created PAUSED');
+    expect(res.text).toContain('Enabling delivery is a separate preview and approval.');
+    await request(app).get('/api/meta-toolkit/reference.md').expect(200);
     expect(mockAuthenticate).not.toHaveBeenCalled();
   });
 });

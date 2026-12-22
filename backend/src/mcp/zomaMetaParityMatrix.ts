@@ -10,6 +10,9 @@
  * `__tests__/__fixtures__/officialMetaAdsMcpTools.json`. The exact-set test
  * rejects missing names and abbreviated catalog aliases.
  *
+ * `covered` means the tool works where it is offered. The catalog tools and ads_get_pages_for_business
+ * are offered only where zomaCatalogAccess.ts allows (AgentWeb admins, until Meta App Review).
+ *
  * Pure data. No provider calls, no persistence, no change to tool behavior or scopes.
  */
 
@@ -58,6 +61,10 @@ const NO_PUBLIC_INSIGHTS_ENDPOINT =
 /** ENG-3056: what was checked before the six pixel rule write rows were marked not_applicable. */
 const NO_PUBLIC_PIXEL_RULE_WRITE =
   'No public Graph write: the Ads Pixel event_rules and extractors edge references each state that creating, updating and deleting cannot be performed on the endpoint, the Ad Pixel reference lists no other rule edge, and the rule nodes (CalibratorExistingRule, SignalsIWLExtractor) have no reference page, checked 2026-11-16.';
+
+/** ENG-3291: the tool exists, but it is hidden and refused for every caller (zomaUnavailableTools.ts). */
+const AD_LIBRARY_NOT_CALLABLE =
+  'No customer can use it: Meta refuses the Ad Library API unless the caller has a role on the Meta app (code 10, subcode 2332004), and it only returns political/issue ads and ads delivered to the UK/EU.';
 
 const EDITS = 'Campaign management';
 const AUDS = 'Audiences';
@@ -180,7 +187,7 @@ export const ZOMA_META_PARITY_MATRIX: readonly ParityRow[] = [
   same(PG, 'ENG-2920', 'ads_get_ig_accounts'),
   same(PG, 'ENG-2920', 'ads_get_ig_media'),
   same(PG, 'ENG-3033', 'ads_boost_ig_post'),
-  same(PG, 'ENG-2920', 'ads_library_search'),
+  notApplicable(PG, 'ENG-2920', 'ads_library_search', AD_LIBRARY_NOT_CALLABLE),
 
   // ENG-2921
   same(DIA, 'ENG-2921', 'ads_account_get_activity_logs'),

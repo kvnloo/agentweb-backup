@@ -10,7 +10,7 @@ import { authenticateToken } from "../middleware/auth";
 import { isAdmin } from "../middleware/admin";
 import { userDb, taskDb, subscriberDb, crmDb, orgDb, type User } from "../services/db";
 import { forgetSubscriberLookup } from "../services/subscriberLookup";
-import { mintDelegateToken, mintEvaluationDelegateToken } from "../services/delegateAccessToken";
+import { mintEvaluationDelegateToken, mintStaffPortalDelegateToken } from "../services/delegateAccessToken";
 import { linkedInOutreachService } from "../services/linkedInOutreachService";
 import { isValidUnipileAccountId } from "../utils/unipileIds";
 import { deleteAccountById, createAccount } from "../services/connectedAccountsDb";
@@ -2136,8 +2136,10 @@ router.post("/users/:userId/delegate-access", async (req, res) => {
     //
     // ENG-1596: minting extracted to delegateAccessToken.ts so the MCP tool layer
     // (apiTools.ts) can mint the same shape of token internally, per tool call.
+    // This route mints the staff-portal variant (delegateAccess.via = 'staff_portal'): a person on staff in the
+    // customer's portal, which the agents' per-call tokens never are (company mailing address).
     const evaluationTarget = isEvaluationUser(targetUser.userId);
-    const delegateToken = (evaluationTarget ? mintEvaluationDelegateToken : mintDelegateToken)(
+    const delegateToken = (evaluationTarget ? mintEvaluationDelegateToken : mintStaffPortalDelegateToken)(
       { userId: adminReq.user.userId, email: adminReq.user.email },
       targetUser,
       DELEGATE_TOKEN_TTL,
@@ -3851,6 +3853,13 @@ router.delete("/users/:userId", async (req, res) => {
     const deleteResult = await userDb.deleteUserById(userId);
 
     if (deleteResult.success) {
+      // ENG-3401: the account's own "replied to outreach" stop rows go with it (an organisation's stay with the organisation). Best effort: logged when it fails.
+      try {
+        const { deleteScopeStops } = await import("../services/outreachStopStore");
+        await deleteScopeStops(`user:${userId}`);
+      } catch (err) {
+        console.error(`[admin] could not delete the outreach stop rows of deleted user ${userId}:`, (err as Error)?.name);
+      }
       res.status(200).json({ message: `User ${userId} deleted successfully.` });
     } else {
       res

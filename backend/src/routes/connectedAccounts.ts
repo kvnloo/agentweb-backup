@@ -8,6 +8,7 @@ import { registerProcessor, updateJobPayload } from '../services/asyncJobQueue';
 import { CALENDLY_WEBHOOK_CLEANUP_SOURCE, CalendlyWebhookCleanupPayload, queueCalendlyWebhookCleanup, getOrphanedCalendlyWebhook, recordOrphanedCalendlyWebhook } from '../services/calendlyWebhookCleanupQueue';
 import { getTokenStatus, formatExpiryMessage } from '../utils/tokenUtils';
 import { describeMetaAdsConnectionStatus } from '../utils/metaAdsConnectionStatus';
+import { describeDeadLogin } from '../utils/deadLoginStatus';
 import { linkedInOutreachService } from '../services/linkedInOutreachService';
 import { findOwnUnipileAccount, planUnipileDisconnect } from '../services/unipileAccountOwnership';
 import { FathomApiService } from '../services/fathomApiService';
@@ -316,6 +317,7 @@ router.get('/connected-accounts', authenticateToken, async (req: any, res) => {
       // annotation the agent's list_connected_accounts tool reports, so the model
       // and the account owner can never be told two different things (ENG-1158).
       const metaStatus = describeMetaAdsConnectionStatus(acc as any);
+      const deadLogin = describeDeadLogin(acc);
       const adsCapability = metaStatus.capability;
 
       if (acc.platform === 'unipile') {
@@ -331,35 +333,12 @@ router.get('/connected-accounts', authenticateToken, async (req: any, res) => {
         const isDisconnected = liveStatus === false;
         status = isDisconnected ? 'disconnected' : 'active';
         expiryMessage = isDisconnected ? 'Disconnected — please reconnect' : 'Connected';
-      } else if (acc.platform === 'twitter' && (acc.config as any).needs_reconnect) {
-        // Refresh token was revoked or permanently expired on X's side — the user
-        // must re-authorise via OAuth. Treat as disconnected so the UI shows the
-        // reconnect prompt instead of a misleading "Connected" badge.
-        status = 'disconnected';
-        expiryMessage = 'Reconnect required — X revoked the token';
-      } else if (acc.platform === 'hubspot' && (acc.config as any).needs_reconnect) {
-        // Same as X above: HubSpot rejected the refresh token, so the stored grant is
-        // dead. Without this branch the row falls through to the generic
-        // `hasRefreshToken ? 'active'` case and reports "Connected" forever, because
-        // holding a refresh_token is all that case checks — it never learns the token
-        // stopped working. That is exactly how one portal read "Active · Connected"
-        // for 97 days while every CRM sync against it returned 401.
-        status = 'disconnected';
-        expiryMessage = 'Reconnect required — HubSpot revoked the token';
-      } else if (acc.platform === 'luma' && (acc.config as any).needs_reconnect) {
-        // Luma rejected the calendar API key (revoked, or the Plus plan lapsed) — see
-        // emma/lumaTools.ts, which sets this flag when a call comes back 401.
-        status = 'disconnected';
-        expiryMessage = 'Reconnect required — Luma rejected the API key';
-      } else if (acc.platform === 'smartlead' && (acc.config as any).needs_reconnect) {
-        // Smartlead rejected the API key (revoked, or the plan lapsed below Pro) — see
-        // services/smartleadConnection.ts, which sets this flag after a probe confirms it.
-        status = 'disconnected';
-        expiryMessage = 'Reconnect required — Smartlead rejected the API key';
-      } else if (acc.platform === 'lemlist' && (acc.config as any).needs_reconnect) {
-        // Lemlist rejected the API key (revoked or regenerated) — see services/lemlistConnection.ts.
-        status = 'disconnected';
-        expiryMessage = 'Reconnect required — Lemlist rejected the API key';
+      } else if (deadLogin) {
+        // The platform refused the stored login. Without this the row falls through to the
+        // `hasRefreshToken ? 'active'` case below and reads "Connected" forever: that is how one
+        // HubSpot portal read "Active · Connected" for 97 days while every sync returned 401.
+        status = deadLogin.status;
+        expiryMessage = deadLogin.expiry_message;
       } else if (metaStatus.override) {
         // ENG-1158 / ENG-2822 / ENG-3241 — shared with the org list (ENG-3245).
         status = metaStatus.override.status;
