@@ -1,6 +1,8 @@
 // Unit tests for CRM routes
 
 // Mock server and templates controller FIRST before any imports
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../server', () => ({
   io: {
     to: jest.fn().mockReturnValue({
@@ -55,6 +57,11 @@ jest.mock('../services/db', () => ({
     getLeadListsByUserId: jest.fn(),
     createLeadList: jest.fn(),
     getLeadListById: jest.fn(),
+    // ENG-3401: the email checks read list owners in one batch; answered from the getLeadListById mock each test sets.
+    getLeadListOwners: jest.fn(async (ids: string[]) => {
+      const { crmDb } = jest.requireMock('../services/db');
+      return new Map(await Promise.all(ids.map(async (id) => [id, ((await crmDb.getLeadListById(id)) as any)?.userId || undefined] as const)));
+    }),
     updateLeadList: jest.fn(),
     deleteLeadList: jest.fn(),
     getLeadsByListId: jest.fn(),
@@ -105,6 +112,14 @@ jest.mock('../utils/llmService', () => ({
   createLLMService: jest.fn(),
 }));
 
+// CAN-SPAM: the company mailing address (services/mailingAddress); none unless a test sets it.
+const mockMailingAddress: { value: string | null } = { value: null };
+jest.mock('../services/mailingAddress', () => ({
+  ...jest.requireActual('../services/mailingAddress'),
+  getMailingAddressOrNull: jest.fn(async () => mockMailingAddress.value),
+  getMailingAddress: jest.fn(async () => mockMailingAddress.value),
+}));
+
 jest.mock('../services/settingsService', () => {
   const getSetting = jest.fn();
   // ENG-3401: the same stored value as getSetting, read consistently (a mailbox send checks its limit on it).
@@ -147,6 +162,7 @@ describe('CRM Routes', () => {
   let mockNext: jest.Mock;
 
   beforeEach(() => {
+    mockMailingAddress.value = null;
     jest.clearAllMocks();
     
     mockRequest = {
@@ -1761,14 +1777,16 @@ describe('CRM Routes', () => {
         await handler.route.stack[0].handle(mockRequest as Request, mockResponse as Response, mockNext);
       }
       
-      expect(resendService.sendEmail).toHaveBeenCalledWith({
+      // CAN-SPAM: a send to a lead from the lead panel now carries that lead's signed unsubscribe link (the standard footer) and its one-click headers,
+      // as Emma's sends to a lead do (ENG-3401); this replaces ENG-2367's "no headers on one-off sends", from when they carried no link at all.
+      expect(resendService.sendEmail).toHaveBeenCalledWith(expect.objectContaining({
         from: 'Sender Name <sender@example.com>',
         to: 'lead@example.com',
         subject: 'Test Subject',
-        html: '<p>Test content</p>',
-      });
-      // ENG-2367: one-off sends never carry bulk-mail List-Unsubscribe headers.
-      expect((resendService.sendEmail as jest.Mock).mock.calls[0][0].headers).toBeUndefined();
+        html: expect.stringMatching(/^<p>Test content<\/p><div style=\"text-align:center;margin-top:40px;[^\"]*\"><a href=\"https:\/\/app\.agentweb\.pro\/crm-unsubscribe\?listId=list1&leadId=lead1&[^\"]+\" style=\"color:#999;\">Unsubscribe<\/a> from future emails<\/div>$/),
+        headers: { 'List-Unsubscribe': expect.stringContaining('/lists/list1/leads/lead1/'), 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' },
+      }));
+      expect(mockResponse.json).toHaveBeenCalledWith(expect.objectContaining({ mailingAddressMissing: true, note: expect.stringContaining('CAN-SPAM') }));
       expect(crmDb.updateLead).toHaveBeenCalledWith('list1', 'lead1', { emailDraft: null });
       expect(mockResponse.json).toHaveBeenCalled();
     });
@@ -1976,12 +1994,14 @@ describe('CRM Routes', () => {
         await handler.route.stack[0].handle(mockRequest as Request, mockResponse as Response, mockNext);
       }
       
-      expect(resendService.sendEmail).toHaveBeenCalledWith({
+      expect(resendService.sendEmail).toHaveBeenCalledWith(expect.objectContaining({
         from: 'Sender Name <sender@example.com>',
         to: 'lead@example.com',
         subject: 'Test Subject',
-        text: 'Plain text content without HTML',
-      });
+        text: expect.stringMatching(/^Plain text content without HTML\n\n--\nUnsubscribe: https:\/\/app\.agentweb\.pro\/crm-unsubscribe\?listId=list1&leadId=lead1&\S+\n$/),
+        headers: { 'List-Unsubscribe': expect.stringContaining('/lists/list1/leads/lead1/'), 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' },
+      }));
+      expect((resendService.sendEmail as jest.Mock).mock.calls[0][0].html).toBeUndefined();
       expect(crmDb.updateLead).toHaveBeenCalledWith('list1', 'lead1', { emailDraft: null });
       expect(mockResponse.json).toHaveBeenCalled();
     });
@@ -2020,13 +2040,50 @@ describe('CRM Routes', () => {
         await handler.route.stack[0].handle(mockRequest as Request, mockResponse as Response, mockNext);
       }
       
-      expect(resendService.sendEmail).toHaveBeenCalledWith({
+      expect(resendService.sendEmail).toHaveBeenCalledWith(expect.objectContaining({
         from: 'Sender Name <sender@example.com>',
         to: 'lead@example.com',
         subject: 'Test Subject',
-        html: '<p>HTML content</p>',
-        text: 'Plain text content',
-      });
+        html: expect.stringMatching(/^<p>HTML content<\/p><div style=\"text-align:center;margin-top:40px;[^\"]*\"><a href=\"https:\/\/app\.agentweb\.pro\/crm-unsubscribe\?listId=list1&leadId=lead1&[^\"]+\" style=\"color:#999;\">Unsubscribe<\/a> from future emails<\/div>$/),
+        text: expect.stringMatching(/^Plain text content\n\n--\nUnsubscribe: https:\/\/app\.agentweb\.pro\/crm-unsubscribe\?listId=list1&leadId=lead1&\S+\n$/),
+        headers: { 'List-Unsubscribe': expect.stringContaining('/lists/list1/leads/lead1/'), 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' },
+      }));
+    });
+
+    it('CAN-SPAM: when the unsubscribe link cannot be prepared, nothing is sent (503) and the draft is kept', async () => {
+      const failing = jest.spyOn(require('../services/directSendUnsubscribe'), 'outreachFooterForLead').mockRejectedValue(new Error('boom'));
+      try {
+        (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list1', name: 'Test List', userId: 'test-user-id' });
+        (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead1', listId: 'list1', email: 'lead@example.com' });
+        mockRequest.params = { listId: 'list1', leadId: 'lead1' };
+        mockRequest.body = { senderEmail: 'sender@example.com', senderName: 'Sender Name', subject: 'S', htmlContent: '<p>Hi</p>' };
+        const handler = router.stack.find((r: any) => r.route?.path === '/lists/:listId/leads/:leadId/send-email' && r.route?.methods?.post);
+        await handler!.route!.stack[0].handle(mockRequest as Request, mockResponse as Response, mockNext);
+        expect(mockResponse.status).toHaveBeenCalledWith(503);
+        expect(mockResponse.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'unsubscribe_unavailable' }));
+        expect(resendService.sendEmail).not.toHaveBeenCalled();
+        expect(crmDb.updateLead).not.toHaveBeenCalled();
+      } finally {
+        failing.mockRestore();
+      }
+    });
+
+    it('CAN-SPAM: with a company mailing address, both parts carry it next to the link and the answer has no missing-address note', async () => {
+      mockMailingAddress.value = 'Acme <Inc>\n1 Main St, Austin TX';
+      (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list1', name: 'Test List', userId: 'test-user-id' });
+      (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead1', listId: 'list1', email: 'lead@example.com' });
+      (resendService.sendEmail as jest.Mock).mockResolvedValue({ id: 'email-id-123' });
+      (crmDb.updateLead as jest.Mock).mockResolvedValue({});
+      mockRequest.params = { listId: 'list1', leadId: 'lead1' };
+      mockRequest.body = { senderEmail: 'sender@example.com', senderName: 'Sender Name', subject: 'S', htmlContent: '<p>Hi</p>', textContent: 'Hi' };
+      const handler = router.stack.find((r: any) => r.route?.path === '/lists/:listId/leads/:leadId/send-email' && r.route?.methods?.post);
+      await handler!.route!.stack[0].handle(mockRequest as Request, mockResponse as Response, mockNext);
+      const sent = (resendService.sendEmail as jest.Mock).mock.calls[0][0];
+      expect(sent.html).toContain('Acme &lt;Inc&gt;<br>1 Main St, Austin TX');
+      expect(sent.text).toMatch(/^Hi\n\n--\nAcme <Inc>\n1 Main St, Austin TX\nUnsubscribe: https:\/\/app\.agentweb\.pro\//);
+      const body = (mockResponse.json as jest.Mock).mock.calls[0][0];
+      expect(body.mailingAddressMissing).toBeUndefined();
+      expect(body.emailId).toBeDefined();
       expect(crmDb.updateLead).toHaveBeenCalledWith('list1', 'lead1', { emailDraft: null });
       expect(mockResponse.json).toHaveBeenCalled();
     });
@@ -3702,5 +3759,102 @@ describe('CRM Routes', () => {
       expect(payload.anonymizedSkipped).toBe(0);
       expect(payload.message).not.toContain('placeholder');
     });
+  });
+});
+
+describe('GET/PUT /api/crm/mailing-address (CAN-SPAM)', () => {
+  const layer = (method: 'get' | 'put') => {
+    const r: any = (router as any).stack.find((l: any) => l.route?.path === '/mailing-address' && l.route?.methods?.[method]);
+    return r.route.stack[r.route.stack.length - 1].handle; // after the rate limiter on PUT
+  };
+  const res = () => { const r: any = {}; r.status = jest.fn(() => r); r.json = jest.fn(() => r); return r; };
+  const users: Record<string, any> = {};
+  let realGetMailingAddress: any;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    Object.assign(users, { solo: { userId: 'solo' }, owner: { userId: 'owner', orgId: 'org1', orgRole: 'owner' }, member: { userId: 'member', orgId: 'org1', orgRole: 'member' } });
+    (userDb.getUserById as jest.Mock).mockImplementation(async (id: string) => users[id]);
+    (userDb as any).getUserByIdConsistent = jest.fn(async (id: string) => users[id]);
+    (orgDb.getOrgById as jest.Mock).mockResolvedValue({ orgId: 'org1', ownerUserId: 'owner' });
+    (settingsService as any).deleteSetting = jest.fn();
+    (settingsService.setSetting as jest.Mock).mockResolvedValue(undefined);
+    realGetMailingAddress = jest.requireActual('../services/mailingAddress').getMailingAddress;
+    const mocked = jest.requireMock('../services/mailingAddress');
+    (mocked.getMailingAddress as jest.Mock).mockImplementation(realGetMailingAddress);
+    (settingsService.getSetting as jest.Mock).mockImplementation(async (name: string) =>
+      name === 'outreach_mailing_address:org:org1' ? { settingValue: JSON.stringify({ address: 'Org HQ, Austin TX', updatedAt: 'x', updatedBy: 'owner' }) } : null);
+  });
+  afterEach(() => { (jest.requireMock('../services/mailingAddress').getMailingAddress as jest.Mock).mockImplementation(async () => mockMailingAddress.value); });
+
+  it('GET: the address of the org, its scope, and whether this caller may change it', async () => {
+    const r1 = res();
+    await layer('get')({ user: { userId: 'member' } } as any, r1);
+    expect(r1.json).toHaveBeenCalledWith({ address: 'Org HQ, Austin TX', scope: 'org', canEdit: false, readOnlyReason: expect.stringMatching(/Only an owner or admin/) });
+    const r2 = res();
+    await layer('get')({ user: { userId: 'owner' } } as any, r2);
+    expect(r2.json).toHaveBeenCalledWith({ address: 'Org HQ, Austin TX', scope: 'org', canEdit: true });
+  });
+
+  it('GET in a delegate session on a solo account: read-only, with the one-line reason', async () => {
+    const r = res();
+    await layer('get')({ user: { userId: 'solo' }, delegateInfo: { isDelegated: true } } as any, r);
+    expect(r.json).toHaveBeenCalledWith({ address: null, scope: 'user', canEdit: false, readOnlyReason: expect.stringMatching(/signed in to AgentWeb themselves/) });
+  });
+
+  it('GET in a shared session: 403 restricted; unreadable: 503', async () => {
+    const r1 = res();
+    await layer('get')({ user: { userId: 'owner' }, restrictionProfile: 'share_link' } as any, r1);
+    expect(r1.status).toHaveBeenCalledWith(403);
+    (settingsService.getSetting as jest.Mock).mockRejectedValue(new Error('down'));
+    const r2 = res();
+    await layer('get')({ user: { userId: 'owner' } } as any, r2);
+    expect(r2.status).toHaveBeenCalledWith(503);
+  });
+
+  it('PUT by a solo user: normalized, saved in their own row', async () => {
+    const r = res();
+    await layer('put')({ user: { userId: 'solo' }, body: { address: '  Solo  LLC \r\n\r\n 1 Main St ' } } as any, r);
+    expect(r.json).toHaveBeenCalledWith({ address: 'Solo LLC\n1 Main St', scope: 'user', canEdit: true });
+    expect(settingsService.setSetting).toHaveBeenCalledWith('outreach_mailing_address:user:solo', expect.stringContaining('"address":"Solo LLC\\n1 Main St"'), expect.any(String), 'solo');
+  });
+
+  it('PUT { address: null } by an org owner clears the org row', async () => {
+    const r = res();
+    await layer('put')({ user: { userId: 'owner' }, body: { address: null } } as any, r);
+    expect((settingsService as any).deleteSetting).toHaveBeenCalledWith('outreach_mailing_address:org:org1');
+    expect(r.json).toHaveBeenCalledWith({ address: null, scope: 'org', canEdit: true });
+  });
+
+  it.each([
+    ['an org member', { user: { userId: 'member' } }],
+    ['a delegate session', { user: { userId: 'owner' }, delegateInfo: { isDelegated: true } }],
+    ['an agent (self-call: MCP, API key, Emma)', { user: { userId: 'owner' }, isSelfCall: true }],
+    ['an outside agent', { user: { userId: 'owner' }, isOutsideAgentCall: true }],
+    ['a share-link visitor', { user: { userId: 'owner' }, restrictionProfile: 'share_link' }],
+  ])('PUT by %s: 403, nothing written', async (_n, req) => {
+    const r = res();
+    await layer('put')({ ...req, body: { address: '1 Main St' } } as any, r);
+    expect(r.status).toHaveBeenCalledWith(403);
+    expect(settingsService.setSetting).not.toHaveBeenCalled();
+  });
+
+  it('PUT with no address field or an invalid one: 400, nothing written; a failed write: 503', async () => {
+    const r1 = res();
+    await layer('put')({ user: { userId: 'solo' }, body: {} } as any, r1);
+    expect(r1.status).toHaveBeenCalledWith(400);
+    const r2 = res();
+    await layer('put')({ user: { userId: 'solo' }, body: { address: '   ' } } as any, r2);
+    expect(r2.status).toHaveBeenCalledWith(400);
+    expect(settingsService.setSetting).not.toHaveBeenCalled();
+    (settingsService.setSetting as jest.Mock).mockRejectedValue(new Error('down'));
+    const r3 = res();
+    await layer('put')({ user: { userId: 'solo' }, body: { address: '1 Main St' } } as any, r3);
+    expect(r3.status).toHaveBeenCalledWith(503);
+  });
+
+  it('PUT is rate limited (the limiter sits before the handler)', () => {
+    const r: any = (router as any).stack.find((l: any) => l.route?.path === '/mailing-address' && l.route?.methods?.put);
+    expect(r.route.stack.length).toBe(2);
   });
 });

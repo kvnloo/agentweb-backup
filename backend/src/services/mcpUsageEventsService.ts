@@ -4,7 +4,7 @@ import { LOOP_EVENTS_TABLE } from '../loops/core/sensors/eventTableEventSource';
 import type { DynamoAttributeMap, DynamoAttributeValue } from '../loops/core/ports';
 import { userDb } from './db';
 import { normalizeProduct, validateRef, type JourneyProduct } from './journeyAttribution';
-import { isDatabricksRedirectUri } from '../mcp/zomaDatabricksReadOnly';
+import { isDatabricksRedirectUri } from '../mcp/zomaDatabricksOrigin';
 
 export const EMMA_MCP_LOOP_ID = 'emma-mcp';
 export const EVT_MCP_OAUTH_STARTED = 'mcp_oauth_started';

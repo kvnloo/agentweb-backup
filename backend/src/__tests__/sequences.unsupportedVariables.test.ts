@@ -20,6 +20,14 @@ jest.mock('../services/settingsService', () => ({
   settingsService: { getSetting: jest.fn(), setSetting: jest.fn() },
 }));
 
+// The account has a company mailing address here: activation's address check is tested in sequences.mailingAddress.test.ts.
+jest.mock('../services/mailingAddress', () => ({
+  ...jest.requireActual('../services/mailingAddress'),
+  mailingAddressRefusal: jest.fn().mockResolvedValue(null),
+  isMailingAddressMissing: jest.fn().mockResolvedValue(false),
+  getMailingAddressOrNull: jest.fn().mockResolvedValue('Acme, 1 Main St, Austin TX'),
+}));
+
 jest.mock('../services/agentMode/linkedInDailyVolumeGate', () => ({
   resolveLinkedInAccountForWrite: jest.fn().mockResolvedValue({ ok: true }),
 }));

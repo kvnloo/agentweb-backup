@@ -15,6 +15,7 @@
  */
 
 import { outreachGateStarted, outreachGateDateText } from "./outreachGateConfig";
+import { effectiveSendWindow, sendWindowForTool } from "./dripSendWindowSetting";
 
 export interface SequenceSummaryInput {
   sequenceId?: string;
@@ -25,6 +26,7 @@ export interface SequenceSummaryInput {
   enrollmentTrigger?: { type?: string; listId?: string; lifecycleStage?: string };
   autoEnrollListIds?: unknown;
   allowUnvalidated?: boolean;
+  sendWindow?: unknown;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -39,6 +41,8 @@ export interface SequenceSummary {
   is_sending: boolean;
   allow_unvalidated: boolean;
   sending_note?: string;
+  /** When email steps may go out (null: any hour, unpaced). */
+  send_window: Record<string, unknown> | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -84,6 +88,7 @@ export function summarizeSequence(sequence: SequenceSummaryInput): SequenceSumma
     ...(sequence?.status === "active" && sequence?.allowUnvalidated !== true && outreachGateStarted()
       ? { sending_note: `Leads enrolled from ${outreachGateDateText()} on whose address has no passing email validation are held (nothing is sent to them) until validated, or until the sequence is set to allow unvalidated leads. Leads enrolled before that date, or that came in by a form or webhook, are not held and are still being emailed.` }
       : {}),
+    send_window: sendWindowForTool(effectiveSendWindow(sequence?.sendWindow).window),
     created_at: sequence?.createdAt,
     updated_at: sequence?.updatedAt,
   };

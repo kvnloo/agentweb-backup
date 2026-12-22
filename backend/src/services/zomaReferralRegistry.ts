@@ -75,9 +75,14 @@ export function getZomaReferralConfig(env: NodeJS.ProcessEnv = process.env): Zom
 
 export const MIN_CODE_LENGTH = 4;
 
-/** Words that mean something elsewhere in the `ref` namespace or the product. */
+/**
+ * Words that mean something elsewhere in the `ref` namespace or the product. `constructor` and
+ * `__proto__` are the two valid refs that name an Object.prototype member: refused here by name, so
+ * the rule does not depend on how the channel classifier treats them.
+ */
 const RESERVED_CODES: ReadonlySet<string> = new Set([
   'direct', 'other', 'unknown', 'none', 'null', 'undefined', 'test', 'admin', 'agentweb', 'emma', 'zoma', 'mcp', 'api',
+  'constructor', '__proto__',
 ]);
 
 export type CodeProblem = 'invalid' | 'too_short' | 'reserved';

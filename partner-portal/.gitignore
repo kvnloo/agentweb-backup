@@ -22,3 +22,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Deploy bundles are built in CI and stored in S3, never committed (ENG-3487)
+builds/

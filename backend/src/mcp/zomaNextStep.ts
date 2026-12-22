@@ -49,14 +49,10 @@ const META_VALIDATION = /Invalid parameter|Meta refused|PARAM_VALIDATION_ERROR|s
 const SETUP_FAILURE =
   /no usable|not connected|\breconnect|re-connect|connect (meta|google|x|linkedin)|expired|revoked|access token|invalid token|oauth|permission|ads_management|granted scope|not ready|finish setup|sign in|log in|zoma_status/i;
 
-const READ_ONLY_REFUSAL_NEXT = 'Use a read tool here (e.g. zoma_ads_report), or make this change from Claude, ChatGPT, Codex or Cursor.';
-/** After the Databricks gate refused a call (zomaDatabricksReadOnly.ts DATABRICKS_READ_ONLY_MESSAGE). */
-const DATABRICKS_REFUSAL_NEXT =
-  'Tell the user this change is not available from Databricks yet. Offer what is: a read (e.g. zoma_ads_report) or a change that cannot raise spend. Or they can make it from Claude, ChatGPT, Codex or Cursor.';
-/** META_FIX_NEXT for a Databricks caller (ENG-3225), where most calls are reads: retry the corrected call; a change is previewed again first. */
-const META_FIX_DATABRICKS_NEXT =
-  "Meta rejected a value in this request; the setup is not the problem. Read Meta's error_user_title / error_user_msg and the code / subcode in the error above, " +
-  'correct the field they name (ads_get_errors explains a code), then retry the corrected call (a change is previewed again first). Do not retry it unchanged.';
+/** A Databricks confirm of a spend-raising change without a valid approval code (zomaDatabricksApproval.ts). */
+const DATABRICKS_APPROVAL_NEXT =
+  'Call again without confirm to get a fresh preview with an approval_url, and follow its next_step: send the user that link; when they ' +
+  'click Approve, Zoma makes the change itself. Then repeat the call with confirm=true and the new preview_token to get the result.';
 
 /** ENG-3246: asset-tier Meta refusal (metaAdsScope.ts META_ADS_ASSET_ACCESS_MESSAGE). */
 const META_ASSET_ACCESS_REFUSAL = /ad account itself has not granted this person access/i;
@@ -115,9 +111,8 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
   if (isMetaCatalogReconnectRefusal(message)) {
     return 'Give the user the reconnect link from this message. Then call zoma_status with wait=true: it returns when they approve product catalog access on Meta\'s screen. Then retry once.';
   }
-  // A Databricks caller whose call the Databricks gate refused (zomaDatabricksReadOnly.ts). Since stage 1 its
-  // allowed writes preview and confirm normally, so only the gate's own refusal gets this step.
-  if (options.databricks && /Not available from Databricks/i.test(message)) return DATABRICKS_REFUSAL_NEXT;
+  // Databricks stage 2: a spend-raising change confirmed without the user's approval code (zomaDatabricksApproval.ts).
+  if (options.databricks && /needs the user's approval in their browser/i.test(message)) return DATABRICKS_APPROVAL_NEXT;
   if (/Multiple LinkedIn Ads accounts/i.test(message)) {
     return 'Ask the user which LinkedIn ad account to use, then retry with account_id set to it.';
   }
@@ -145,10 +140,9 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
   }
   if (META_NO_PAYMENT_METHOD.test(message)) return META_BILLING_NEXT;
   if (/payment method/i.test(message)) return 'Call zoma_status to see how to add a payment method, then retry.';
-  if (/read-only/i.test(message)) return READ_ONLY_REFUSAL_NEXT;
   if (META_TOKEN_ERROR.test(message)) return SETUP_NEXT;
   if (META_GRAPH_ERROR.test(message) || META_VALIDATION.test(message)) {
-    if (!META_PERMISSION_ERROR.test(message)) return options.databricks ? META_FIX_DATABRICKS_NEXT : META_FIX_NEXT;
+    if (!META_PERMISSION_ERROR.test(message)) return META_FIX_NEXT;
     return ADS_MANAGEMENT.test(message) ? SETUP_NEXT : META_PERMISSION_NEXT;
   }
   if (SETUP_FAILURE.test(message)) return SETUP_NEXT;
@@ -157,19 +151,14 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
 
 const isObject = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 
-/** What else is available after a read: every change, except on Databricks (DATABRICKS_NOTE). */
+/** What else is available after a read: every change (on Databricks, with its approval step: DATABRICKS_NOTE). */
 const CHANGE_NOTE = ' Changes are available too; every change is previewed before it runs.';
-/**
- * ENG-3225: a next step that mentions every change led the model on Databricks to offer activating,
- * re-budgeting and deleting campaigns it can never make there. Since stage 1 (zomaDatabricksReadOnly.ts)
- * it names what Databricks can change and what it cannot.
- */
+/** Databricks stage 2 (zomaDatabricksApproval.ts): the same changes, and spend-raising ones need the user's approval. */
 const DATABRICKS_NOTE =
-  ' Changes that cannot raise spend are available too (pausing, paused or draft creates, edits, audiences), each previewed first; ' +
-  'turning ads on, budget, bid or schedule changes and deletes are not available on this connection.';
+  " Changes are available too; every change is previewed before it runs, and a change that can raise spend also needs the user's approval at the preview's approval_url.";
 
 export interface ZomaNextStepOptions {
-  /** A Databricks-origin connection: reads and changes that cannot raise spend only (zomaDatabricksReadOnly.ts). */
+  /** A Databricks-origin connection: spend-raising changes need the user's approval (zomaDatabricksApproval.ts). */
   databricks?: boolean;
 }
 

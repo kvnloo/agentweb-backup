@@ -13,11 +13,12 @@
 
 import { recordSuccessfulSend } from './sentMessageShadow';
 import { resendService } from './resendService';
-import { getEmailProvider, bootstrapEmailProviders, type IEmailService, type SentEmailResult } from './emailProviderService';
+import { getEmailProvider, bootstrapEmailProviders, type IEmailService, type ReplyThread, type SentEmailResult } from './emailProviderService';
 import { CrmSender, SenderProvider, PROVIDER_TO_PLATFORM, isMailboxSender } from './crmSenderTypes';
 import { effectiveDailyLimit, SenderDailyLimitExceededError, SenderLimitUnverifiedError } from './senderUsageTracker';
 import { senderUsageTracker } from './senderUsageTrackerFactory';
 import { assertSenderAddressAllowed, formatFromLine } from './senderAddressPolicy';
+import { assertOutreachNotPaused } from './outreachPause';
 
 export { SenderDailyLimitExceededError };
 
@@ -39,6 +40,29 @@ export interface SendAsSenderParams {
   headers?: Record<string, string>;
   /** ENG-3401: see SendEmailParams.correlationId. Ignored by Resend and Gmail, which return real ids. */
   correlationId?: string;
+  /** ENG-3401: see SendEmailParams.outreach. Also: an outreach send is reported to the HubSpot activity sync (hubspotActivitySync) after it went out. */
+  outreach?: true | { leads: string[] };
+  /**
+   * HubSpot activity sync: what makes this send one event when it is repeated (the drip worker passes `drip:<enrollmentId>:<step>`, so a step sent twice
+   * after an ambiguous failure is logged once). Absent: the provider's message id.
+   */
+  activityKey?: string;
+  /**
+   * ENG-3401 (drip worker only): asked for a MAILBOX send after every refusal, the outreach pause and the daily-limit reservation passed, right before the
+   * provider is called. Resolving true stops the send (SendVetoedError, nothing dispatched; the reserved slot stays used, as for any send that was let
+   * through). Anything else, a rejection included, sends exactly as without it. Absent for every other caller.
+   */
+  vetoBeforeDispatch?: () => Promise<boolean>;
+  /** Mailbox senders only (see SendEmailParams.replyThread): send as a real reply in that thread. Ignored for Resend, which cannot cite our own Message-ID. */
+  replyThread?: ReplyThread;
+}
+
+/** ENG-3401: the caller's vetoBeforeDispatch stopped a mailbox send before the provider was called. Nothing was sent. */
+export class SendVetoedError extends Error {
+  constructor() {
+    super('The send was stopped by its caller before it was dispatched; nothing was sent.');
+    this.name = 'SendVetoedError';
+  }
 }
 
 export interface SendAsSenderResult {
@@ -119,6 +143,10 @@ export async function sendAsSender(
     mailboxProvider = getEmailProvider(platform);
   }
 
+  // ENG-3401: the account-level outreach pause, checked after every other refusal and before a slot is reserved, so a paused send uses no slot.
+  // Throws OutreachPausedError (a SenderDailyLimitExceededError), which every caller already treats as "stop here, nothing was sent".
+  await assertOutreachNotPaused([userId], sender.id);
+
   // ENG-265: daily-cap/warmup check. `limit === null` means the sender has no cap
   // configured — unchanged legacy behavior, no tracker call at all. reserveSend()
   // atomically checks the limit AND consumes the slot in one operation (not a
@@ -170,8 +198,12 @@ export async function sendAsSender(
       throw new SenderSendError(sender, 'Resend did not return a message id — the send may have failed.');
     }
     recordSuccessfulSend({ channel: 'email', userId, recipients: [params.to, params.cc, params.bcc].flat().filter((v): v is string => !!v), providerId: result.id, adapter: 'sendAsSender:resend' });
+    reportOutreachToHubSpot(userId, sender, params, result.id);
     return { provider: 'resend', messageId: result.id };
   }
+
+  // ENG-3401: the caller's last-moment veto (drip worker: a proven reply in Gmail Spam), after every check above; a rejection never stops the send.
+  if (params.vetoBeforeDispatch && (await Promise.resolve().then(params.vetoBeforeDispatch).catch(() => false)) === true) throw new SendVetoedError();
 
   await waitForMailboxSendWindow();
 
@@ -199,6 +231,8 @@ export async function sendAsSender(
         headers: params.headers,
         signal: controller.signal,
         ...(params.correlationId ? { correlationId: params.correlationId } : {}),
+        ...(params.outreach ? { outreach: params.outreach } : {}),
+        ...(params.replyThread ? { replyThread: params.replyThread } : {}),
       }),
       timeout,
     ]);
@@ -207,7 +241,29 @@ export async function sendAsSender(
   }
 
   recordSuccessfulSend({ channel: 'email', userId, recipients: [params.to, params.cc, params.bcc].flat().filter((v): v is string => !!v), providerId: result.messageId, adapter: `sendAsSender:${sender.senderProvider}` });
+  reportOutreachToHubSpot(userId, sender, params, result.messageId);
   return { provider: sender.senderProvider, messageId: result.messageId, threadId: result.threadId };
+}
+
+/**
+ * HubSpot activity sync: an outreach send that went out is reported, after the fact. Synchronous and fire-and-forget: notifyHubSpotActivity returns at
+ * once and never throws, so the send's result never waits on it. Only `outreach` sends, and only their lead recipients (never Cc or Bcc).
+ */
+function reportOutreachToHubSpot(userId: string, sender: CrmSender, params: SendAsSenderParams, messageId: string): void {
+  if (!params.outreach) return;
+  const outreach = params.outreach;
+  const at = new Date().toISOString();
+  // Loaded lazily: keeps the HubSpot client out of this module's import graph (and out of every suite that loads sendAsSender).
+  void import('./hubspotActivitySync').then(({ notifyHubSpotActivity }) => notifyHubSpotActivity({
+      kind: 'sent',
+      userId,
+      addresses: outreach === true ? params.to : outreach.leads,
+      dedupeKey: params.activityKey || `msg:${sender.senderProvider}:${messageId}`,
+      at,
+      subject: params.subject,
+      ...(params.html != null ? { html: params.html } : params.text != null ? { text: params.text } : {}),
+      ...(sender.email ? { mailbox: sender.email } : {}),
+    })).catch(() => undefined); // never reaches the send
 }
 
 function resolvePlatform(sender: CrmSender) {

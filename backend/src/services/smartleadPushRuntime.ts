@@ -1,4 +1,6 @@
+import { outreachPauseCode } from "./outreachPause";
 import { crmDb } from "./db";
+import { stoppedEmails } from "./outreachStop";
 import { canDestructiveCrmList } from "./crmAccessControl";
 import { resolveSmartlead, reportSmartleadFailure } from "./smartleadConnection";
 import { SmartleadPushRunDb } from "./smartleadPushRunDb";
@@ -44,6 +46,7 @@ export function getSmartleadPushService(): SmartleadPushService {
         return { items: page.items as Record<string, any>[], hasMore: page.hasMore };
       },
       readLeadConsistent: async (listId, leadId) => ((await crmDb.getLeadById(listId, leadId, { consistentRead: true })) as Record<string, any> | null) ?? null,
+      outreachStopped: stoppedEmails,
       writeMarker: async (listId, leadId, key, marker) => {
         await crmDb.setLeadFields(listId, leadId, { system: { [key]: marker } });
       },
@@ -63,6 +66,7 @@ export function getSmartleadPushService(): SmartleadPushService {
     registerEvents: (apiKey, accountId, campaignId) => ensureEventWebhook(realWebhookApi, { apiKey, accountId, campaignId, baseUrl: publicBaseUrl(), secret: webhookSecret() }),
     secret: getJwtSecret(),
     enabled: smartleadPushEnabled,
+    outreachPaused: outreachPauseCode,
     now: () => new Date(),
     sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
     track: (name, job) => cronJobRegistry.track(name, job),

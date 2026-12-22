@@ -43,13 +43,15 @@ export interface PreviewDeps {
   getCampaign(): Promise<SmartleadCampaignDetail | null>;
   getSequences(): Promise<unknown[]>;
   getCampaignMailboxes(): Promise<SmartleadEmailAccount[]>;
+  /** ENG-3401: of these addresses (lower-cased as given), the people kept out of automated outreach because they replied to it. Throws when it cannot be sure. */
+  outreachStopped?(emails: string[]): Promise<Set<string>>;
   now(): Date;
   /** The signing secret. */
   secret: string;
 }
 
 export class PreviewError extends Error {
-  constructor(public readonly code: "bad_request" | "campaign_not_found" | "campaign_not_pushable" | "list_too_large" | "sequence_unreadable", message: string) {
+  constructor(public readonly code: "bad_request" | "campaign_not_found" | "campaign_not_pushable" | "list_too_large" | "sequence_unreadable" | "replied_unverified", message: string) {
     super(message);
     this.name = "PreviewError";
   }
@@ -132,7 +134,13 @@ export async function buildPreview(deps: PreviewDeps, req: PreviewRequest): Prom
 
   const leads = await readWholeList(deps, req.listId);
   const now = deps.now();
-  const result = selectSmartleadLeads(leads, { campaignId: req.campaignId, tags: analysis.tags, mapping, includeUnverified: req.includeUnverified === true, runStartedAt: now.toISOString() });
+  let stoppedEmails: Set<string> | undefined;
+  try {
+    stoppedEmails = deps.outreachStopped ? await deps.outreachStopped(leads.map(l => (typeof l.email === "string" ? l.email : "")).filter(Boolean)) : undefined;
+  } catch {
+    throw new PreviewError("replied_unverified", "Could not check who has replied to your earlier outreach, so nothing was previewed. Try again in a minute.");
+  }
+  const result = selectSmartleadLeads(leads, { campaignId: req.campaignId, tags: analysis.tags, mapping, includeUnverified: req.includeUnverified === true, runStartedAt: now.toISOString(), stoppedEmails });
   const eligible = result.eligible.length;
   const alreadyPushed = result.counts.already_pushed;
   const skipped = Object.fromEntries(Object.entries(result.counts).filter(([, n]) => n > 0)) as Partial<Record<SkipReason, number>>;

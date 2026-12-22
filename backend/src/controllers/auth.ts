@@ -17,6 +17,7 @@ import crypto from "crypto";
 import { getTierConfig, DEFAULT_PAGES } from "../services/subscriptionService";
 import { syncNewUserToLeadList } from "../services/crmAutoSyncService";
 import { normalizeAttribution } from "../types/attribution";
+import { linkVisitorToAccount } from "../services/serverSignalEmitter";
 import { onUserRegistered } from "../services/contactCaptureHooks";
 import { isCompanyEmail } from "../utils/validation";
 import { isInitialPasswordExpired } from "../utils/secureRandom";
@@ -369,8 +370,16 @@ export const register = async (req: Request, res: Response) => {
     // must never affect the registration response the user is waiting on.
     const metaEventId = crypto.randomUUID();
     sendCompleteRegistrationCapiEvent(metaEventId, email).catch(() => {});
-    // ENG-2738: hireemma.ai signal plan — fire-and-forget, never affects the response.
-    void emitAppSignal({ userId, createdAt: new Date().toISOString() }, "registration_completed", { method: "password" });
+    // ENG-2687: stitch the browser's anonymous visitorId to the new account, then
+    // ENG-2738: the hireemma.ai registration signal. Both fire-and-forget and never affect the
+    // response. Serialized, as on login, so the registration write always lands last on the
+    // account row; concurrent writes let the link's props overwrite `method`.
+    const registrationVisitorId = req.body?.visitorId;
+    void (async () => {
+      await linkVisitorToAccount(newUser, "registration_completed", registrationVisitorId).catch(() => false);
+      // Same stored createdAt as the link above, so both writes key the same account row (Opslane P1).
+      await emitAppSignal({ userId, createdAt: newUser.createdAt || new Date().toISOString() }, "registration_completed", { method: "password" });
+    })().catch(() => undefined);
 
     res.status(201).json({
       token,
@@ -450,6 +459,7 @@ export const login = async (req: Request, res: Response) => {
       // Don't fail login if lastLoginTime update fails
     }
 
+
     const jwtPayload = {
       userId: user.userId,
       email: user.email,
@@ -463,7 +473,15 @@ export const login = async (req: Request, res: Response) => {
       { expiresIn: "90d" }
     );
 
-    void emitAppSignal(user as any, "login", { method: "password" });
+    // ENG-2687: an authenticated identify links this browser's visitorId to the account.
+    // Serialized before the login signal (both fire-and-forget) so the login write always lands
+    // last on the account row; concurrent writes let lead_identified overwrite login (Opslane P1).
+    const loginUser = user;
+    const loginVisitorId = req.body?.visitorId;
+    void (async () => {
+      await linkVisitorToAccount({ userId: loginUser.userId, createdAt: loginUser.createdAt }, "lead_identified", loginVisitorId).catch(() => false);
+      await emitAppSignal(loginUser as any, "login", { method: "password" });
+    })().catch(() => undefined);
 
     const { password: _, ...userWithoutPassword } = user;
     res.json({

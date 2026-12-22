@@ -343,6 +343,21 @@ export function isRealAdmin(req: Request): boolean {
   return true;
 }
 
+/**
+ * ENG-3401 (design v2.4, section 1.3): true only when a person made this request in the app, signed in as themselves: their own login token, not a self-call
+ * an MCP tool made for an agent, a schedule or a share-link visitor (`_svc`, with or without a restriction), not an outside agent's call, and not staff signed
+ * in as the customer (delegate access). REST actions that only the account's own person may take (continuing a held lead, and later resume and bring-back)
+ * check it.
+ */
+export function personRequest(req: Request): boolean {
+  const authReq = req as AuthenticatedRequest;
+  return !!authReq.user?.userId
+    && authReq.isSelfCall !== true
+    && !authReq.delegateInfo?.isDelegated
+    && !authReq.restrictionProfile
+    && authReq.isOutsideAgentCall !== true;
+}
+
 export function requireAdmin(req: Request, res: Response, next: NextFunction) {
   const authReq = req as AuthenticatedRequest;
 

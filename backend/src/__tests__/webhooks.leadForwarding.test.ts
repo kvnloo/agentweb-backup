@@ -11,6 +11,14 @@ import { externalCrmSyncService } from '../services/externalCrmSyncService';
 import { buildLemlistMarker } from '../services/lemlistMarkers';
 
 // Mock dependencies
+// ENG-3401: who replied to our outreach (outreachStop has its own tests): nobody unless a test says so.
+const mockStoppedAmong = jest.fn(async (..._a: any[]): Promise<Map<string, unknown>> => new Map());
+jest.mock('../services/outreachStop', () => ({
+  stoppedAmong: (...a: any[]) => mockStoppedAmong(...a),
+  isStoppedLead: (stops: Map<string, unknown>, lead: { email?: string }) => stops.has(String(lead?.email ?? '').toLowerCase()),
+}));
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/orgLeadNotificationService', () => ({
   dispatchLeadCreated: jest.fn().mockResolvedValue(undefined),
   dispatchLeadsCreated: jest.fn().mockResolvedValue(undefined),
@@ -18,6 +26,11 @@ jest.mock('../services/orgLeadNotificationService', () => ({
 jest.mock('../services/db', () => ({
   crmDb: {
     getLeadListById: jest.fn(),
+    // ENG-3401: the do-not-contact guard reads list owners in batches; answered from the getLeadListById mock each test sets.
+    getLeadListOwners: jest.fn(async (ids: string[]) => {
+      const { crmDb: db } = jest.requireMock('../services/db');
+      return new Map(await Promise.all(ids.map(async (id) => [id, ((await db.getLeadListById(id)) as any)?.userId || undefined] as const)));
+    }),
     getLeadByEmail: jest.fn(),
     createLead: jest.fn(),
     updateLead: jest.fn(),
@@ -99,6 +112,7 @@ const STORED = { forwardedAt: '2020-01-01T00:00:00.000Z', source: 'hero-form' };
 describe('Lead Forwarding API (List ID Authentication)', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockStoppedAmong.mockReset().mockResolvedValue(new Map());
     (crmDb.getLeadByEmail as jest.Mock).mockResolvedValue(null);
     (crmDb.updateLead as jest.Mock).mockResolvedValue(undefined);
     (resendService.sendSystemEmail as jest.Mock).mockResolvedValue({ id: 'email_123' });
@@ -1031,6 +1045,45 @@ describe('Lead Forwarding API (List ID Authentication)', () => {
         (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead_auto', email: 'lead@example.com' });
       });
 
+      it('ENG-3401: does not auto-send for a paused account, and keeps the draft', async () => {
+        const { outreachPauseRefusal } = jest.requireMock('../services/outreachPause');
+        outreachPauseRefusal.mockResolvedValueOnce({ status: 423, code: 'outreach_paused', message: 'Outreach is paused for this account.' });
+        (crmDb.getLeadListById as jest.Mock).mockResolvedValue(autoSendLeadList);
+        (crmDb.createLead as jest.Mock).mockResolvedValue({ leadId: 'lead_auto', listId: 'list_123', email: 'lead@example.com' });
+        await request(app).post('/api/webhooks/forward-lead').send({ listId: 'list_123', email: 'lead@example.com', firstName: 'Auto' });
+        await new Promise((r) => setTimeout(r, 200));
+        expect(agentModeService.updateEmailDraftForLead).toHaveBeenCalled();
+        expect(outreachPauseRefusal).toHaveBeenCalledWith(['user_123']);
+        expect(resendService.sendEmail).not.toHaveBeenCalled();
+        expect(crmDb.updateLead).not.toHaveBeenCalledWith('list_123', 'lead_auto', expect.objectContaining({ lastAutoSendAt: expect.any(String) }));
+      });
+
+      it.each([
+        ['could not be checked, then could', [{ status: 503, code: 'outreach_pause_unverified', message: 'x' }, null], 'sent', 1],
+        ['could not be checked twice', [{ status: 503, code: 'outreach_pause_unverified', message: 'x' }, { status: 503, code: 'outreach_pause_unverified', message: 'x' }], 'skipped_outreach_pause_unverified', 0],
+        ['is paused (no second look)', [{ status: 423, code: 'outreach_paused', message: 'x' }], 'skipped_outreach_paused', 0],
+      ] as const)('ENG-3401: an account whose pause %s', async (_name, answers, autoSendStatus, sends) => {
+        const pause = jest.requireMock('../services/outreachPause');
+        const recheck = pause.AUTO_SEND_PAUSE_RECHECK_MS;
+        pause.AUTO_SEND_PAUSE_RECHECK_MS = 5;
+        try {
+          for (const a of answers) pause.outreachPauseRefusal.mockResolvedValueOnce(a);
+          pause.outreachPauseRefusal.mockClear();
+          (crmDb.getLeadListById as jest.Mock).mockResolvedValue(autoSendLeadList);
+          (crmDb.createLead as jest.Mock).mockResolvedValue({ leadId: 'lead_auto', listId: 'list_123', email: 'lead@example.com' });
+          await request(app).post('/api/webhooks/forward-lead').send({ listId: 'list_123', email: 'lead@example.com', firstName: 'Auto' });
+          await new Promise((r) => setTimeout(r, 250));
+          expect(pause.outreachPauseRefusal).toHaveBeenCalledTimes(answers.length);
+          expect(resendService.sendEmail).toHaveBeenCalledTimes(sends);
+          expect(agentModeService.updateEmailDraftForLead).toHaveBeenCalled(); // the draft is kept either way
+          expect(leadListAlertService.notifyLeadListOwnerIfConfigured).toHaveBeenCalledWith(
+            expect.anything(), expect.anything(), 'api.lead_added', expect.objectContaining({ autoSendStatus }), expect.any(String),
+          );
+        } finally {
+          pause.AUTO_SEND_PAUSE_RECHECK_MS = recheck;
+        }
+      });
+
       it('should auto-send email after draft creation when autoSendEnabled is true', async () => {
         (crmDb.getLeadListById as jest.Mock).mockResolvedValue(autoSendLeadList);
         (crmDb.createLead as jest.Mock).mockResolvedValue({
@@ -1108,9 +1161,9 @@ describe('Lead Forwarding API (List ID Authentication)', () => {
         ['opted out on another lead of the account', async () => [{ leadId: 'x', listId: 'other', userId: 'user_123', contactStatus: 'unsubscribed' }], 'skipped_do_not_contact'],
         ['was found undeliverable by validation', async () => [{ leadId: 'x', listId: 'other', userId: 'user_123', customFields: { email_validation: { status: 'undeliverable' } } }], 'skipped_undeliverable'],
         ['cannot be looked up', async () => { throw new Error('throttled'); }, 'skipped_contact_check_failed'],
-        ['only opted out with another customer', async () => [{ leadId: 'x', listId: 'other', userId: 'someone-else', contactStatus: 'unsubscribed' }], 'sent'],
+        ['only opted out with another customer', async () => [{ leadId: 'x', listId: 'theirs', userId: 'someone-else', contactStatus: 'unsubscribed' }], 'sent'], // whose a row is comes from its list
       ])('ENG-3401: auto-send to an address that %s', async (_name, rows, autoSendStatus) => {
-        (crmDb.getLeadListById as jest.Mock).mockResolvedValue(autoSendLeadList);
+        (crmDb.getLeadListById as jest.Mock).mockImplementation(async (id: string) => (id === 'theirs' ? { listId: 'theirs', userId: 'someone-else' } : autoSendLeadList));
         (crmDb.createLead as jest.Mock).mockResolvedValue({ leadId: 'lead_auto', listId: 'list_123', email: 'lead@example.com' });
         (agentModeService.getCrmSenders as jest.Mock).mockResolvedValue(mockSenders);
         (crmDb.findAllLeadsByEmail as jest.Mock).mockImplementationOnce(rows);
@@ -1212,6 +1265,26 @@ describe('Lead Forwarding API (List ID Authentication)', () => {
             expect([what, alertStatus() === undefined]).toEqual([what, false]); // the auto-send step was reached
           }
         });
+      });
+
+      it('ENG-3401: skips auto-send for somebody who replied to earlier outreach, form post or not; and when that cannot be read', async () => {
+        (crmDb.getLeadListById as jest.Mock).mockResolvedValue(autoSendLeadList);
+        (crmDb.createLead as jest.Mock).mockResolvedValue({ leadId: 'lead_replied', listId: 'list_123', email: 'replied@example.com' });
+        (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead_replied', email: 'replied@example.com' });
+        const status = () => (leadListAlertService.notifyLeadListOwnerIfConfigured as jest.Mock).mock.calls.filter(c => c[1]?.leadId === 'lead_replied').at(-1)?.[3]?.autoSendStatus;
+
+        mockStoppedAmong.mockResolvedValue(new Map([['replied@example.com', { kind: 'replied' }]]));
+        await request(app).post('/api/webhooks/forward-lead').send({ listId: 'list_123', email: 'replied@example.com', firstName: 'R' });
+        await new Promise((r) => setTimeout(r, 200));
+        expect(resendService.sendEmail).not.toHaveBeenCalled();
+        expect(status()).toBe('skipped_replied');
+        expect(mockStoppedAmong).toHaveBeenCalledWith(['user_123'], ['replied@example.com']);
+
+        mockStoppedAmong.mockRejectedValue(new Error('down'));
+        await request(app).post('/api/webhooks/forward-lead').send({ listId: 'list_123', email: 'replied@example.com', firstName: 'R' });
+        await new Promise((r) => setTimeout(r, 200));
+        expect(resendService.sendEmail).not.toHaveBeenCalled();
+        expect(status()).toBe('skipped_replied_unverified');
       });
 
       it('skips auto-send for a lead that is do-not-contact (an unsubscribed lead resubmitting a form must not be emailed)', async () => {

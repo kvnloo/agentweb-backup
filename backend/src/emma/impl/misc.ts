@@ -960,6 +960,87 @@ export async function readFileContent(fileUrl: string, caller?: ReadFileCallerCo
 }
 
 /**
+ * ENG-3401: the recipients of an email from a configured sender that are CRM leads of this user: it is outreach to them (a reply by one of them stops automated
+ * outreach to them; a reply by anybody else does not). When that cannot be read every `to` address counts as a lead: recording more only lets a reply stop
+ * someone, never lets anything through.
+ */
+const OUTREACH_LEAD_LOOKUP_MS = 1500;
+/** Starts finding which of these recipients are CRM leads of this owner (what a Gmail send records as outreach). Never rejects: a failed lookup resolves to null. */
+function startLeadLookup(userId: string, to: string): Promise<string[] | null> {
+  return (async () => {
+    const { addressesOf, ourLeadRowsFor } = await import('../../services/contactGuard');
+    const leads: string[] = [];
+    for (const address of addressesOf(to)) if ((await ourLeadRowsFor([userId], address)).length > 0) leads.push(address);
+    return leads;
+  })().catch((err) => {
+    console.warn('[Emma] could not tell whether a sender email goes to a lead; recorded as outreach:', (err as Error)?.name);
+    return null;
+  });
+}
+
+/**
+ * What the send records, from a lookup started earlier: waits for it at most OUTREACH_LEAD_LOOKUP_MS counted from NOW (when the checks before the send are done,
+ * so slow checks never use up its time). Past that, or when it failed, every address is recorded as outreach (that only lets a reply stop someone).
+ */
+async function outreachLeadsOf(lookup: Promise<string[] | null>): Promise<{ outreach?: true | { leads: string[] } }> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const leads = await Promise.race([lookup, new Promise<'late'>((resolve) => { timer = setTimeout(() => resolve('late'), OUTREACH_LEAD_LOOKUP_MS); })]);
+    if (leads === 'late') {
+      console.warn('[Emma] could not tell whether a sender email goes to a lead; recorded as outreach:', 'TimeoutError');
+      return { outreach: true };
+    }
+    if (leads === null) return { outreach: true };
+    return leads.length > 0 ? { outreach: { leads } } : {};
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+const LEAD_FOOTER_UNVERIFIED_NOTE = 'Sent as written: AgentWeb could not check in time whether this address is a CRM lead, so if it is one, this email went without its unsubscribe link and company mailing address.';
+
+interface PreparedLeadFooter {
+  footer: { html?: string; text?: string; headers?: Record<string, string> };
+  mailingAddress: string | null;
+}
+
+/**
+ * CAN-SPAM: when `to` is a lead of ours, the email gets that lead's signed unsubscribe link (with List-Unsubscribe headers) and the company mailing
+ * address, on both parts (directSendUnsubscribe.outreachFooterForLead); anybody else gets the email exactly as written. Started with the lead lookup,
+ * before the checks. Never rejects: a failure resolves to null.
+ */
+function startLeadFooter(userId: string, to: string, html: string | undefined, text: string | undefined): Promise<PreparedLeadFooter | null> {
+  return (async () => {
+    const { outreachFooterForLead } = await import('../../services/directSendUnsubscribe');
+    const { getMailingAddressOrNull } = await import('../../services/mailingAddress');
+    const mailingAddress = await getMailingAddressOrNull(userId);
+    return { footer: await outreachFooterForLead({ userIds: [userId], to, html, text, mailingAddress, requireLead: true }), mailingAddress };
+  })().catch((err) => {
+    console.warn('[Emma] could not prepare the unsubscribe link for a sender email; sent as written:', (err as Error)?.name);
+    return null;
+  });
+}
+
+/**
+ * The prepared footer, waiting at most OUTREACH_LEAD_LOOKUP_MS from now, like the lead lookup (the send is never held up longer by it). Past that, or on a
+ * failure, the email goes as written (as before this footer existed), and that is logged.
+ */
+async function leadFooterOf(prep: Promise<PreparedLeadFooter | null>): Promise<PreparedLeadFooter | null> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const prepared = await Promise.race([prep, new Promise<'late'>((resolve) => { timer = setTimeout(() => resolve('late'), OUTREACH_LEAD_LOOKUP_MS); })]);
+    if (prepared === 'late') {
+      console.warn('[Emma] could not prepare the unsubscribe link for a sender email in time; sent as written:', 'TimeoutError');
+      return null;
+    }
+    return prepared;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+
+/**
  * Send a one-off / ad-hoc email using the user's configured CRM sender(s).
  *
  * This is the counterpart to sendEmailToLead for emails that are NOT tied to a
@@ -1106,6 +1187,11 @@ export async function sendEmailFromConfiguredSender(
       };
     }
     const label = providerLabel(senderProvider);
+    // ENG-3401: which recipients are our leads (what a Gmail send records as outreach) is looked up while the checks below run, so it adds no wait of its own.
+    // It never rejects; its time limit starts only when the send is reached (outreachLeadsOf); a send refused below simply drops it.
+    const leadLookup = senderProvider === 'gmail' ? startLeadLookup(userId, to) : null;
+    // CAN-SPAM: the lead's unsubscribe link and the company mailing address, prepared alongside the same checks (startLeadFooter).
+    const footerPrep = startLeadFooter(userId, to, htmlBody, textBody);
 
     // ENG-673: this send names an address, not a lead, so a contact marked do-not-contact is looked up and refused here.
     const { blockedRecipients, blockedMessage, contactCheckFailureMessage } = await import('../../services/contactGuard');
@@ -1124,7 +1210,7 @@ export async function sendEmailFromConfiguredSender(
     {
       const { outreachGateRefusal } = await import('../../services/outreachReadiness');
       const refusal = await outreachGateRefusal(
-        { userIds: [userId], recipients: [to], senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt },
+        { userIds: [userId], recipients: [to], senderEmail: (sender as any).email, warmupStartedAt: (sender as any).warmupStartedAt }, // ENG-3401: nobody who replied to our outreach (stop policy `never`)
         params.acknowledgeUnverified === true, { userId, unattended: params.unattended === true },
       );
       if (refusal) return refusal;
@@ -1134,6 +1220,7 @@ export async function sendEmailFromConfiguredSender(
     // to the same daily-cap/warmup enforcement as every other send path.
     const { resolveSenderForSend } = await import('../../services/crmSenderService');
     const { sendAsSender, SenderDailyLimitExceededError } = await import('../../services/sendAsSender');
+    const { OutreachPausedError } = await import('../../services/outreachPause');
     // Fail closed rather than falling back to a synthesized sender — see the matching
     // comment in sendEmailToLead for why a null here must not become an uncapped send.
     const crmSender = await resolveSenderForSend(userId, sender.id, sender.email);
@@ -1147,15 +1234,28 @@ export async function sendEmailFromConfiguredSender(
       };
     }
 
+    // Both waits start now and run together, so neither adds to the other's 1.5 s.
+    const [prepared, outreachPart] = await Promise.all([
+      leadFooterOf(footerPrep),
+      // Only a Gmail send is recorded as outreach (the reply reader reads Gmail only): no lead lookup for any other sender.
+      crmSender.senderProvider === 'gmail' ? outreachLeadsOf(leadLookup ?? startLeadLookup(userId, to)) : Promise.resolve({}),
+    ]);
+    const toLead = !!prepared?.footer.headers;
     try {
       const sendResult = await sendAsSender(userId, crmSender, {
         to,
         subject: params.subject,
-        html: htmlBody,
-        text: textBody,
+        html: toLead ? prepared!.footer.html : htmlBody,
+        text: toLead ? prepared!.footer.text : textBody,
+        ...(toLead ? { headers: prepared!.footer.headers } : {}),
+        ...outreachPart,
       });
       emailId = sendResult.messageId;
     } catch (error: any) {
+      if (error instanceof OutreachPausedError) {
+        // ENG-3401: the account-level outreach pause (checked inside sendAsSender). A refusal, not a failure of the tool.
+        return { success: false, blocked: true, reason: error.unverified ? 'outreach_pause_unverified' : 'outreach_paused', code: error.unverified ? 503 : 423, message: error.unverified ? 'Could not check the outreach pause' : 'Outreach is paused', error: error.message };
+      }
       if (error?.name === 'SenderLimitUnverifiedError') { // ENG-3401: the limit was not reached, it could not be read: same code as a direct send
         return { success: false, reason: 'mailbox_limit_unverified', code: 503, message: 'Could not check the daily sending limit, so nothing was sent', error: error.message };
       }
@@ -1207,6 +1307,9 @@ export async function sendEmailFromConfiguredSender(
       to,
       from: sender.email,
       subject: params.subject,
+      ...(toLead && !prepared!.mailingAddress ? { mailingAddressMissing: true, note: (await import('../../services/mailingAddress')).MAILING_ADDRESS_MISSING_NOTE } : {}),
+      // The lead check behind the footer failed or was late, so the email went as written: say so (it may have been a lead's email without its link).
+      ...(prepared === null ? { leadFooterUnverified: true, note: LEAD_FOOTER_UNVERIFIED_NOTE } : {}),
     };
   } catch (error) {
     console.error('AgentMode: Error sending email from configured sender:', error);
