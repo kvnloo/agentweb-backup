@@ -4,7 +4,8 @@
  */
 import {
   PeopleBook, buildCsvFiles, combineValidation, countSends, csvCell, decideStatus, leadValidation, summarizeEnrollment, NOTE_NOT_IN_CRM,
-  DELETED_SEQUENCE_NAME, CALL_LIST_COLUMNS, DO_NOT_CONTACT_COLUMNS, dayWriter, knownTimeZone,
+  DELETED_SEQUENCE_NAME, CALL_LIST_COLUMNS, DO_NOT_CONTACT_COLUMNS, dayWriter, knownTimeZone, isBounceMark, linkedInKey, phoneKey, emailKey, recipientAddresses,
+  TEAMMATE_SEQUENCE_NAME,
 } from '../services/callListExport/callListModel';
 
 const lead = (over: Record<string, any> = {}) => ({
@@ -21,10 +22,10 @@ const personOf = (...leads: any[]) => {
 
 describe('csvCell: formula injection is neutralised', () => {
   it.each(['=HYPERLINK("http://x")', '@SUM(A1)', '\t=1', '\r=1', '   =cmd', '+cmd|"/c calc"!A0', '-1+cmd', '+1 415 555 0100 =x', '\t+1 415 555 0100',
-    '+' + '1'.repeat(60), '-HYPERLINK("x")', '+1 ext=2'])('prefixes %j with an apostrophe', (v) => {
+    '+' + '1'.repeat(60), '-HYPERLINK("x")', '+1 ext=2', '+1+x1', '+1+EXT1', '-1+x1', '+(1)x1', '+0x1', '-2+3', '-415 555 0100', '+1 415+555'])('prefixes %j with an apostrophe', (v) => {
     expect(csvCell(v).startsWith(`"'`)).toBe(true);
   });
-  it.each(['+1 415 555 0100', '+44 (20) 7946-0000', '+1.415.555.0100 x 12', '+1 415 555 0100 ext. 7', '+91 98765 43210 extension 3', '-2+3', '(415) 555-0100', ' +1 415 555 0100 '])(
+  it.each(['+1 415 555 0100', '+44 (20) 7946-0000', '+1.415.555.0100 x 12', '+1 415 555 0100 ext. 7', '+91 98765 43210 extension 3', '(415) 555-0100', ' +1 415 555 0100 ', '+1-415-555-0100'])(
     'passes the phone-shaped value %j through unchanged, so a dialer can import it', (v) => {
       expect(csvCell(v)).toBe(`"${v}"`);
     });
@@ -62,11 +63,15 @@ describe('merging copies of a person (duplicates across lists)', () => {
     expect(p.firstName).toBe('Ana');
     expect(p.lists).toEqual(['List A', 'List B']);
   });
-  it('people with no address are never merged with each other', () => {
+  it('people with no address, LinkedIn or phone are never merged with each other; with the same phone (one number to call) they are', () => {
     const book = new PeopleBook();
-    book.addLead(lead({ email: '', linkedin: '', leadId: 'a' }), 'A');
-    book.addLead(lead({ email: '', linkedin: '', leadId: 'b' }), 'A');
+    book.addLead(lead({ email: '', linkedin: '', phone: '', leadId: 'a' }), 'A');
+    book.addLead(lead({ email: '', linkedin: '', phone: '', leadId: 'b' }), 'A');
     expect(book.size).toBe(2);
+    const same = new PeopleBook();
+    same.addLead(lead({ email: '', linkedin: '', leadId: 'a' }), 'A');
+    same.addLead(lead({ email: '', linkedin: '', leadId: 'b' }), 'A');
+    expect(same.size).toBe(1);
   });
   it('a do-not-contact mark on any copy makes the person do-not-contact', () => {
     const { p } = personOf(lead(), lead({ listId: 'L2', contactStatus: 'unsubscribed', contactStatusReason: 'opted-out' }));
@@ -106,8 +111,8 @@ describe('outreach status', () => {
       { eventType: 'status.changed', eventData: { to: 'contacted' }, createdAt: '2026-11-01T00:00:00.000Z' }, // a pipeline label, not an email
     ] }));
     // m1 and m2 are the sequence's own sends (also in the record); m3 is a direct send; the id-less record cannot be told apart from a sequence send.
-    p.ledger.push({ at: Date.parse('2026-12-10T10:00:00.000Z'), id: 'm2' }, { at: Date.parse('2026-12-01T10:00:00.000Z'), id: 'm1' },
-      { at: Date.parse('2026-12-12T09:00:00.000Z'), id: 'm3' }, { at: Date.parse('2026-12-11T09:00:00.000Z') });
+    p.ledger.push({ own: true, at: Date.parse('2026-12-10T10:00:00.000Z'), id: 'm2' }, { own: true, at: Date.parse('2026-12-01T10:00:00.000Z'), id: 'm1' },
+      { own: true, at: Date.parse('2026-12-12T09:00:00.000Z'), id: 'm3' }, { own: true, at: Date.parse('2026-12-11T09:00:00.000Z') });
     p.enrollments.push(summarizeEnrollment({ sequenceId: 's1', status: 'completed', exitReason: 'completed', emailSends: [{ messageId: 'm1' }, { messageId: 'm2' }], lastEmailSentAt: '2026-12-10T10:00:01.000Z' }, { name: 'Q1', steps: [] }));
     expect(countSends(p)).toEqual({ count: 3, last: Date.parse('2026-12-12T09:00:00.000Z') });
     const s = decideStatus(p);
@@ -117,7 +122,7 @@ describe('outreach status', () => {
 
   it('two sends minutes apart are two emails (no time window merges them)', () => {
     const { p } = personOf(lead());
-    p.ledger.push({ at: Date.parse('2026-12-10T10:00:00.000Z'), id: 'a' }, { at: Date.parse('2026-12-10T10:02:00.000Z'), id: 'b' });
+    p.ledger.push({ own: true, at: Date.parse('2026-12-10T10:00:00.000Z'), id: 'a' }, { own: true, at: Date.parse('2026-12-10T10:02:00.000Z'), id: 'b' });
     expect(countSends(p).count).toBe(2);
   });
 
@@ -350,5 +355,111 @@ describe('dates in the caller\'s time zone', () => {
     p.enrollments.push(summarizeEnrollment({ sequenceId: 's1', status: 'active', currentStep: 1, nextSendAt: '2026-12-24T04:00:00.000Z', emailSends: [{ messageId: 'm' }], lastEmailSentAt: evening }, { steps: [{ channel: 'email' }, { channel: 'email' }] }));
     const s = decideStatus(p, { timeZone: 'America/Los_Angeles' });
     expect(s).toMatchObject({ status: 'Emailed – last 2026-12-09, 1 email', lastEmailed: '2026-12-09', nextScheduled: '2026-12-23' });
+  });
+});
+
+describe('review round 1 (model)', () => {
+  it('B1: unsubscribed with a stale "bounced" reason is an opt-out; do-not-contact + bounced is a bounce', () => {
+    expect(decideStatus(personOf(lead({ contactStatus: 'unsubscribed', contactStatusReason: 'bounced' })).p)).toMatchObject({ category: 'opted_out', optOutReason: 'Unsubscribed' });
+    expect(decideStatus(personOf(lead({ contactStatus: 'do-not-contact', contactStatusReason: 'bounced' })).p).category).toBe('bounced');
+    expect(isBounceMark({ contactStatus: 'unsubscribed', contactStatusReason: 'bounced' })).toBe(false);
+  });
+
+  describe('S1: merging copies of a person', () => {
+    it('two copies with no email and the same LinkedIn profile (any URL form) are one person', () => {
+      const book = new PeopleBook();
+      book.addLead(lead({ email: '', linkedin: 'https://www.linkedin.com/in/ana-d/' }), 'A');
+      book.addLead(lead({ email: '', linkedin: 'http://uk.linkedin.com/in/Ana-D?trk=1' }), 'B');
+      expect(book.size).toBe(1);
+    });
+    it('an email copy and a LinkedIn-only copy merge, in either order, and the opt-out reaches the row', () => {
+      for (const order of [0, 1]) {
+        const book = new PeopleBook();
+        const optedOut = lead({ email: 'ana@acme.io', linkedin: 'linkedin.com/in/ana', contactStatus: 'unsubscribed' });
+        const noEmail = lead({ email: '', linkedin: 'https://linkedin.com/in/ana/', phone: '+1 212 555 0100' });
+        for (const l of order ? [noEmail, optedOut] : [optedOut, noEmail]) book.addLead(l, 'A');
+        expect(book.size).toBe(1);
+        expect(decideStatus(book.all()[0]).category).toBe('opted_out');
+        expect(book.get('e:ana@acme.io')).toBe(book.all()[0]);
+      }
+    });
+    it('two emails sharing a LinkedIn profile are one person with both addresses', () => {
+      const book = new PeopleBook();
+      book.addLead(lead({ email: 'ana@acme.io', linkedin: 'linkedin.com/in/ana' }), 'A');
+      book.addLead(lead({ email: 'ana@home.io', linkedin: 'linkedin.com/in/ana' }), 'B');
+      expect(book.all()[0].emails).toEqual(['ana@acme.io', 'ana@home.io']);
+    });
+    it('a phone-only copy joins the person with that number, in either order (formatting and country code ignored)', () => {
+      for (const order of [0, 1]) {
+        const book = new PeopleBook();
+        const withEmail = lead({ email: 'bo@acme.io', linkedin: '', phone: '+1 (415) 555-0199' });
+        const phoneOnly = lead({ email: '', linkedin: '', phone: '415.555.0199', contactStatus: 'unsubscribed' });
+        for (const l of order ? [phoneOnly, withEmail] : [withEmail, phoneOnly]) book.addLead(l, 'A');
+        expect(book.size).toBe(1);
+        expect(decideStatus(book.all()[0]).category).toBe('opted_out');
+      }
+    });
+    it('two people with different addresses sharing a phone (a switchboard) are never merged', () => {
+      const book = new PeopleBook();
+      book.addLead(lead({ email: 'a@acme.io', linkedin: '', phone: '+1 415 555 0100' }), 'A');
+      book.addLead(lead({ email: 'b@acme.io', linkedin: '', phone: '+1 415 555 0100' }), 'A');
+      expect(book.size).toBe(2);
+    });
+    it('copies with nothing to match on stay separate', () => {
+      const book = new PeopleBook();
+      book.addLead(lead({ email: '', linkedin: '', phone: '', leadId: 'x' }), 'A');
+      book.addLead(lead({ email: '', linkedin: '', phone: '', leadId: 'y' }), 'A');
+      expect(book.size).toBe(2);
+    });
+    it('keys: LinkedIn and phone normal forms, and the stop store\'s address form', () => {
+      expect(linkedInKey('https://www.linkedin.com/in/Ana/?x=1')).toBe('linkedin.com/in/ana');
+      expect(phoneKey('+1 (415) 555-0199 ext. 12')).toBe('4155550199');
+      expect(phoneKey('12345')).toBe('');
+      expect(emailKey(' <Ana@Acme.io> ')).toBe('ana@acme.io');
+      expect(emailKey('Ana <ana@acme.io>')).toBe('');
+      expect(recipientAddresses('"Doe, Jane" <J@x.io>, b@y.io; c@z.io')).toEqual(['j@x.io', 'b@y.io', 'c@z.io']);
+    });
+  });
+
+  describe('S2: exit causes', () => {
+    const mixed = { exitConditions: { onEmailEngagement: ['opened', 'replied'] } };
+    const opensOnly = { exitConditions: { onEmailEngagement: ['opened', 'clicked'] } };
+    const exit = (cause?: Record<string, any>) => ({ sequenceId: 's', status: 'exited', exitReason: 'engagement', completedAt: '2026-12-05T00:00:00.000Z', ...(cause ? { exitCause: cause } : {}) });
+    it('reply_rule (on main today) is a reply, labelled from stopKind', () => {
+      const { p } = personOf(lead());
+      p.enrollments.push(summarizeEnrollment(exit({ cause: 'reply_rule', at: '2026-12-04T00:00:00.000Z', stopKind: 'not_interested' }), mixed));
+      expect(decideStatus(p)).toMatchObject({ category: 'replied', status: 'Replied – 2026-12-04, Not interested' });
+    });
+    it('a reply cause with stopKind asked_to_stop is an opt-out', () => {
+      const { p } = personOf(lead());
+      p.enrollments.push(summarizeEnrollment(exit({ cause: 'reply', at: '2026-12-04T00:00:00.000Z', stopKind: 'asked_to_stop' }), mixed));
+      expect(decideStatus(p)).toMatchObject({ category: 'opted_out', optOutReason: 'Asked us to stop' });
+    });
+    it.each(['open', 'click'])('a recorded %s is not a reply (it stays emailed, with a note)', (cause) => {
+      const { p } = personOf(lead());
+      p.enrollments.push(summarizeEnrollment({ ...exit({ cause, at: '2026-12-05T00:00:00.000Z' }), emailSends: [{ messageId: 'm' }], lastEmailSentAt: '2026-12-04T00:00:00.000Z' }, mixed));
+      const s = decideStatus(p);
+      expect(s.category).toBe('emailed');
+      expect(s.notes.join(' ')).toContain('opened or clicked');
+    });
+    it('no cause, and the sequence does not stop on replies at all: not a reply', () => {
+      const { p } = personOf(lead());
+      p.enrollments.push(summarizeEnrollment(exit(), opensOnly));
+      expect(decideStatus(p).category).not.toBe('replied');
+    });
+    it('no cause, sequence unknown (deleted): "Replied or engaged"', () => {
+      const { p } = personOf(lead());
+      p.enrollments.push(summarizeEnrollment(exit(), null));
+      expect(decideStatus(p).reply).toBe('Replied or engaged');
+    });
+  });
+
+  it('S7: a teammate\'s sequence is not named and its sends are not counted, but it still dates the last email', () => {
+    const e = summarizeEnrollment({ sequenceId: 's', userId: 'u-mate', status: 'completed', emailSends: [{ messageId: 'm1' }], lastEmailSentAt: '2026-12-03T00:00:00.000Z' }, { name: 'Secret plan' }, 'u-me');
+    expect(e.sequenceName).toBe(TEAMMATE_SEQUENCE_NAME);
+    const { p } = personOf(lead());
+    p.enrollments.push(e);
+    expect(decideStatus(p)).toMatchObject({ status: 'Emailed – last 2026-12-03', emailsSent: 0 });
+    expect(summarizeEnrollment({ sequenceId: 's', userId: 'u-me' }, { name: 'Mine' }, 'u-me').sequenceName).toBe('Mine');
   });
 });

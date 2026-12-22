@@ -267,6 +267,19 @@ describe("blocking by address (agent email tools, the Emma API) (ENG-673)", () =
     expect(v.get("fine@x.com")).toMatchObject({ blocked: false, optedOut: false });
   });
 
+  it("an unsubscribe written over an earlier bounce (Emma or bulk status keep the old reason) is optedOut; blocked is the same as before", async () => {
+    db.getLeadListOwners.mockImplementation(async (ids: string[]) => new Map(ids.map((id) => [id, "u1"])));
+    db.findAllLeadsByEmail.mockImplementation(async (a: string) => ({
+      "jane@x.com": [{ listId: "L1", email: a, contactStatus: "unsubscribed", contactStatusReason: "bounced" }],
+      "bulk@x.com": [{ listId: "L1", email: a, contactStatus: "do-not-contact", contactStatusReason: "bounced", contactStatusUpdatedBy: "u1" }],
+    } as Record<string, any[]>)[a] ?? []);
+    const v = await leadAddressVerdicts(["u1"], ["jane@x.com", "bulk@x.com"]);
+    expect(v.get("jane@x.com")).toMatchObject({ blocked: true, optedOut: true });
+    expect(v.get("bulk@x.com")).toMatchObject({ blocked: true, optedOut: false }); // still a bounce mark: the phone may be called
+    // The send path reads only blocked/unsure, which are unchanged:
+    await expect(blockedRecipients(["u1"], "jane@x.com, bulk@x.com")).resolves.toEqual(["jane@x.com", "bulk@x.com"]);
+  });
+
   it("refuses (throws) when the lookup failed or hit its row cap, instead of sending unverified", async () => {
     db.findAllLeadsByEmail.mockRejectedValue(new Error("dynamo down"));
     await expect(blockedRecipients(["u1"], "a@x.com")).rejects.toThrow("dynamo down");

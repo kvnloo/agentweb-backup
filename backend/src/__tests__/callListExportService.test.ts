@@ -50,6 +50,8 @@ function makeDeps(w: World, over: Partial<CallListDeps> = {}) {
       return new Map(emails.map((e) => [e, (w.verdicts as Map<string, any> | undefined)?.get(e) ?? { blocked: false, optedOut: false, unsure: false }]));
     },
     scheduleExpiry: async (b) => { bookings.push(b); },
+    fileKey: (folder, filename) => `${folder}/${filename}`,
+    claimExport: async () => async () => undefined,
     upload: async (content, filename, folder) => { uploads.push({ filename, folder, text: content.toString('utf-8') }); return `${folder}/${filename}`; },
     downloadLink: async (caller, key) => (key.startsWith(`users/${caller}/`) ? `https://signed.example/${key}` : null),
     saveHistory: async (e) => { history.push(e); },
@@ -114,7 +116,9 @@ describe('permissions', () => {
     const { deps, uploads } = makeDeps(w);
     const res = await runCallListExport(CALLER, { listIds: ['T1'] }, deps);
     expect(res.callListCount).toBe(1);
-    expect(rowsOf(uploads[0].text)[0]).toContain('Mate seq');
+    // The teammate's sequence counts for the status, but its name is theirs: not shown.
+    expect(rowsOf(uploads[0].text)[0]).toContain("A teammate's sequence");
+    expect(rowsOf(uploads[0].text)[0]).not.toContain('Mate seq');
   });
   it('never reads another account\'s enrollments or sent emails, even for the same address', async () => {
     const w = world({
@@ -422,5 +426,117 @@ describe('retention: the files are deleted 90 days after the export', () => {
     const entry = (exportId: string, expiresAt: string): CallListHistoryEntry => ({ exportId, exportedAt: '2026-09-01T00:00:00.000Z', exportedBy: CALLER, expiresAt, source: { type: 'lists', listIds: ['L1'], names: [] }, callListCount: 1, doNotContactCount: 0, files: [] });
     const { deps } = makeDeps(world(), { listHistory: async () => [entry('old', '2026-12-01T00:00:00.000Z'), entry('live', '2027-01-01T00:00:00.000Z')] });
     expect((await listCallListExports(CALLER, {}, deps)).map((e) => e.exportId)).toEqual(['live']);
+  });
+});
+
+
+describe('review round 1', () => {
+  it('B1: a lead marked unsubscribed after it bounced (the old reason kept) is an opt-out, not a bounce', async () => {
+    const w = world({ leads: { L1: [lead('L1', 'jane', { contactStatus: 'unsubscribed', contactStatusReason: 'bounced' })], L2: [] } });
+    const { deps, uploads } = makeDeps(w);
+    const res = await runCallListExport(CALLER, { listIds: ['L1'] }, deps);
+    expect(res).toMatchObject({ callListCount: 0, doNotContactCount: 1 });
+    expect(uploads[1].text).toContain('jane@acme.io');
+  });
+
+  it('S1: an opted-out person cannot come back through a copy with no email that shares the LinkedIn profile or the phone', async () => {
+    const w = world({ leads: {
+      L1: [lead('L1', 'jane', { email: 'jane@acme.io', linkedin: 'https://www.linkedin.com/in/jane-doe/', contactStatus: 'unsubscribed', contactStatusReason: 'opted-out' }),
+        lead('L1', 'bob', { email: 'bob@acme.io', phone: '+1 (415) 555-0199', linkedin: '' })],
+      L2: [lead('L2', 'jane2', { email: '', linkedin: 'linkedin.com/in/Jane-Doe?trk=x', phone: '+1 415 555 0177' }),
+        lead('L2', 'bob2', { email: '', linkedin: '', phone: '415.555.0199' })],
+    } });
+    const { deps, uploads } = makeDeps(w);
+    const res = await runCallListExport(CALLER, { listIds: ['L1', 'L2'] }, deps);
+    expect(res).toMatchObject({ callListCount: 1, doNotContactCount: 1 });
+    expect(uploads[0].text).not.toContain('jane');
+    expect(rowsOf(uploads[0].text)[0]).toContain('"Fintech CFOs; Fintech CTOs"'); // bob's phone-only copy joined his row
+  });
+
+  it('S1: a merged person with two addresses is checked (stops and account-wide) on both', async () => {
+    const w = world({
+      leads: { L1: [lead('L1', 'a', { email: 'a@acme.io', linkedin: 'linkedin.com/in/ann' })], L2: [lead('L2', 'b', { email: 'ann@home.io', linkedin: 'https://linkedin.com/in/ann' })] },
+      verdicts: new Map([['ann@home.io', { blocked: true, optedOut: true, unsure: false }]]),
+    });
+    const { deps, verdictCalls } = makeDeps(w);
+    const res = await runCallListExport(CALLER, { listIds: ['L1', 'L2'] }, deps);
+    expect(res).toMatchObject({ callListCount: 0, doNotContactCount: 1 });
+    expect(verdictCalls[0].emails.sort()).toEqual(['a@acme.io', 'ann@home.io']);
+  });
+
+  it('S5: one export at a time per caller (429), released after the export, also after a failure', async () => {
+    let held = false;
+    const released: string[] = [];
+    const claimExport = async () => { if (held) return null; held = true; return async () => { held = false; released.push('x'); }; };
+    const { deps } = makeDeps(world({ leads: { L1: [lead('L1', 'p1')], L2: [] } }), { claimExport });
+    held = true;
+    await expect(runCallListExport(CALLER, { listIds: ['L1'] }, deps)).rejects.toMatchObject({ status: 429, code: 'export_in_progress', message: expect.stringContaining('already running') });
+    held = false;
+    await runCallListExport(CALLER, { listIds: ['L1'] }, deps);
+    await expect(runCallListExport(CALLER, { listIds: ['L404'] }, deps)).rejects.toMatchObject({ status: 404 });
+    expect(released).toHaveLength(2);
+    expect(held).toBe(false);
+  });
+
+  it('S5: a claim that cannot be read refuses with 503 and reads nothing', async () => {
+    const read = jest.fn();
+    const { deps } = makeDeps(world({ leads: { L1: [lead('L1', 'p1')], L2: [] } }), { claimExport: async () => { throw new Error('throttled'); }, pageListLeads: read });
+    await expect(runCallListExport(CALLER, { listIds: ['L1'] }, deps)).rejects.toMatchObject({ status: 503 });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('S5: at most a few exports run on one server at once', async () => {
+    let open = 0;
+    const gate: Array<() => void> = [];
+    const { deps } = makeDeps(world({ leads: { L1: [lead('L1', 'p1')], L2: [] } }), {
+      claimExport: async () => async () => undefined,
+      getLeadList: async (id) => { open++; await new Promise<void>((r) => gate.push(r)); return { listId: id, userId: CALLER, name: 'x' }; },
+    });
+    const running = [1, 2, 3].map(() => runCallListExport(CALLER, { listIds: ['L1'] }, deps).catch(() => undefined));
+    await new Promise((r) => setImmediate(r));
+    await expect(runCallListExport(CALLER, { listIds: ['L1'] }, deps)).rejects.toMatchObject({ status: 429 });
+    gate.forEach((r) => r());
+    await Promise.all(running);
+    expect(open).toBe(3);
+  });
+
+  it('S3: the booking holds the exact keys of the files, written before them', async () => {
+    const { deps, bookings, uploads } = makeDeps(world({ leads: { L1: [lead('L1', 'p1'), lead('L1', 'p2', { contactStatus: 'unsubscribed' })], L2: [] } }));
+    await runCallListExport(CALLER, { listIds: ['L1'] }, deps);
+    expect(bookings).toHaveLength(1);
+    expect(bookings[0].keys).toEqual(uploads.map((u) => `${u.folder}/${u.filename}`));
+  });
+
+  it('S3: a key written differently from the one booked is booked again', async () => {
+    const { deps, bookings } = makeDeps(world({ leads: { L1: [lead('L1', 'p1')], L2: [] } }), { upload: async (_c, filename, folder) => `${folder}/renamed-${filename}` });
+    await runCallListExport(CALLER, { listIds: ['L1'] }, deps);
+    expect(bookings).toHaveLength(2);
+    expect(bookings[1].keys.some((k) => k.includes('renamed-'))).toBe(true);
+  });
+
+  it('NIT1/NIT2: a lead stored as <a@b> finds its stop; a sent email to "Name <a@b>, c@d" counts for both', async () => {
+    const w = world({
+      leads: { L1: [lead('L1', 'p1', { email: '<P1@Acme.io>' }), lead('L1', 'p2')], L2: [] },
+      stops: new Map([['p1@acme.io', { at: '2026-12-11T00:00:00.000Z', kind: 'asked_to_stop' }]]),
+      orgs: { [CALLER]: 'org-1' },
+      ledger: { 'org-1': [{ channel: 'email', userId: CALLER, recipients: ['"Pat Two" <P2@acme.io>, other@x.io'], sentAt: '2026-12-15T00:00:00.000Z', providerId: 'm9' }] },
+    });
+    const { deps, uploads } = makeDeps(w);
+    const res = await runCallListExport(CALLER, { listIds: ['L1'] }, deps);
+    expect(res).toMatchObject({ callListCount: 1, doNotContactCount: 1 });
+    expect(rowsOf(uploads[0].text)[0]).toContain('Emailed – last 2026-12-15, 1 email');
+  });
+
+  it('S7: a teammate\'s sent emails date the last email but are not counted', async () => {
+    const w = world({
+      lists: { T1: { listId: 'T1', userId: 'u-mate', name: 'Teammate list' } }, leads: { T1: [lead('T1', 'p1')] }, editors: { T1: [CALLER] },
+      orgs: { [CALLER]: 'org-1', 'u-mate': 'org-1' },
+      ledger: { 'org-1': [{ channel: 'email', userId: 'u-mate', recipients: ['p1@acme.io'], sentAt: '2026-12-15T00:00:00.000Z', providerId: 'm1' }] },
+    });
+    const { deps, uploads } = makeDeps(w);
+    await runCallListExport(CALLER, { listIds: ['T1'] }, deps);
+    const row = rowsOf(uploads[0].text)[0];
+    expect(row).toContain('"Emailed – last 2026-12-15"');
+    expect(row).not.toContain('1 email');
   });
 });
