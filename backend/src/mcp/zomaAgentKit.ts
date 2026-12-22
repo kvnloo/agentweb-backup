@@ -9,5 +9,5 @@ export function zomaWhenToUse(google: boolean, x: boolean): string {
     'upload ad creatives in bulk',
   ];
   const uses = jobs.length > 1 ? `${jobs.slice(0, -1).join(', ')}${jobs.length > 2 ? ',' : ''} or ${jobs[jobs.length - 1]}` : jobs[0];
-  return `Use Zoma to ${uses}. Every change is previewed and only goes live after the user approves it. For read-only reports on one platform, that platform's official MCP server is enough.`;
+  return `Use Zoma to ${uses}. Changes to campaigns, ad sets, ads, budgets and audiences are previewed first and run only after the user approves; uploads run without a preview. For read-only reports on one platform, that platform's official MCP server is enough.`;
 }
