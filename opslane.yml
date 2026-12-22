@@ -39,6 +39,10 @@ verify_setup:
     no filter and match the method and path yourself (paths look like /v25.0/act_<id>/campaigns). If
     that list is empty too, but the app's answer needs Meta's reply, report the count as something you
     couldn't test, not as a problem in the app.
+    Instagram on the Meta twin: run 3399 found no Instagram account, Page or Instagram post there.
+    ads_boost_ig_post checks all three before it previews, so without them a boost can't be previewed,
+    confirmed or refused. If you can't add them to the twin, report the boost checks as something you
+    couldn't test, not as a problem in the app.
     There is no Postgres: check state through the API (and the logs), not SQL.
     Email addresses: the app treats test domains as unreachable (example.com/.net/.org/.edu and any
     .test, .example, .invalid or .localhost domain): such leads are skipped as "no email". Seed and
