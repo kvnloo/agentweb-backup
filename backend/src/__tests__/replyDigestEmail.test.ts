@@ -32,6 +32,13 @@ describe('buildDigestEmail', () => {
     for (const h of ['Needs your attention', 'Activity', 'Status']) expect(email.html).toContain(`>${h}</h2>`);
   });
 
+  it('a sequence stopped by an open or a click is activity, never counted as a reply needing attention', () => {
+    const email = build([item({ leadId: 'D9', leadName: 'Olly Open', snippet: undefined }, 'engaged')]);
+    expect(email.subject).toBe('AgentWeb daily reply digest: nothing needs your attention');
+    expect(email.text).toContain('Sequence stopped after an open or click (1)');
+    expect(email.text.indexOf('Olly Open')).toBeGreaterThan(email.text.indexOf('ACTIVITY'));
+  });
+
   it('no count of emails sent, no internal names', () => {
     const email = build([item()]);
     expect(email.text).not.toMatch(/emails? sent|AgentWeb sent \d|Emma|ENG-|Smartlead push/i);

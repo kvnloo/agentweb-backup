@@ -18,14 +18,17 @@ jest.mock('../services/settingsService', () => ({
   },
 }));
 jest.mock('../services/db', () => ({ orgDb: {}, userDb: {}, crmDb: {} }));
-jest.mock('../middleware/auth', () => ({ authenticateToken: (_req: any, res: any) => res.status(401).json({ error: 'auth' }) }));
+let mockAuthAs: Record<string, unknown> | null = null; // who the login middleware says is calling (null: not signed in)
+jest.mock('../middleware/auth', () => ({
+  authenticateToken: (req: any, res: any, next: any) => (mockAuthAs ? (Object.assign(req, mockAuthAs), next()) : res.status(401).json({ error: 'auth' })),
+}));
 
 import express from 'express';
 import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import router from '../routes/replyDigest';
 import { readStopToken, signStopToken, stopUrl } from '../services/replyDigestStopLink';
-import { removeRecipient, settingNameFor, type ReplyDigestConfig } from '../services/replyDigestConfig';
+import { removeRecipient, settingNameFor, syncAccountsSet, type ReplyDigestConfig } from '../services/replyDigestConfig';
 
 const ORG = { kind: 'org' as const, id: 'org1' };
 const config = (over: Partial<ReplyDigestConfig> = {}): ReplyDigestConfig => ({
@@ -41,7 +44,7 @@ const app = () => {
   return a;
 };
 
-beforeEach(() => { rows.clear(); members.clear(); });
+beforeEach(() => { rows.clear(); members.clear(); mockAuthAs = null; });
 
 describe('the stop token', () => {
   it('reads back the account and person it was signed for', () => {
@@ -105,5 +108,34 @@ describe('the stop routes (public)', () => {
     expect(stored().recipientUserIds).toEqual(['u1', 'u2', 'u3']);
     expect((await request(app()).get('/api/reply-digest')).status).toBe(401);
     expect((await request(app()).post('/api/reply-digest/test')).status).toBe(401);
+  });
+});
+
+describe('who may change the digest or send a test (the routes behind the login)', () => {
+  const body = { enabled: true, weekdays: [1], time: '09:00', timeZone: 'UTC', recipientUserIds: ['u1'] };
+  it.each([
+    ['an agent\'s own call (self-call)', { user: { userId: 'u1' }, isSelfCall: true }, 'person_required'],
+    ['an outside agent', { user: { userId: 'u1' }, isOutsideAgentCall: true }, 'person_required'],
+    ['a shared session (share link)', { user: { userId: 'u1' }, restrictionProfile: 'share_visitor' }, 'restricted'],
+  ])('refuses %s: no change saved, no test sent', async (_label, as, code) => {
+    mockAuthAs = as;
+    const put = await request(app()).put('/api/reply-digest').send(body);
+    expect(put.status).toBe(403);
+    expect(put.body.code).toBe(code);
+    const test = await request(app()).post('/api/reply-digest/test').send({});
+    expect(test.status).toBe(403);
+    expect(test.body.code).toBe(code);
+    expect(rows.size).toBe(0);
+  });
+});
+
+describe('the accounts list the scheduler reads stays in step with the settings', () => {
+  it('adds an account that is on and drops one that is off, from the settings as stored now (heals a past race)', async () => {
+    store(config({ enabled: true }));
+    await syncAccountsSet(ORG);
+    expect([...(members.get('reply_digest_accounts') ?? [])]).toEqual(['org:org1']);
+    store(config({ enabled: false }));
+    await syncAccountsSet(ORG);
+    expect([...(members.get('reply_digest_accounts') ?? [])]).toEqual([]);
   });
 });

@@ -157,8 +157,9 @@ describe('the cause an exit on a reply records (exitCause reply)', () => {
   const { exitCauseOfTrigger, replyExitCause } = jest.requireActual('../dripEngagementExit') as typeof import('../dripEngagementExit');
   it('an inbound reply (email.received) records { cause: "reply" }; an open or a click records none', () => {
     expect(exitCauseOfTrigger({ eventType: 'email.received' })).toEqual({ cause: 'reply', at: expect.any(String) });
-    expect(exitCauseOfTrigger({ eventType: 'email.opened' })).toBeUndefined();
-    expect(exitCauseOfTrigger({ eventType: 'email.clicked' })).toBeUndefined();
+    expect(exitCauseOfTrigger({ eventType: 'email.opened' })).toEqual({ cause: 'open', at: expect.any(String) });
+    expect(exitCauseOfTrigger({ eventType: 'email.clicked' })).toEqual({ cause: 'click', at: expect.any(String) });
+    expect(exitCauseOfTrigger({ eventType: 'email.delivered' })).toBeUndefined();
     expect(exitCauseOfTrigger(null)).toBeUndefined();
   });
   it('carries the stop the reply wrote, when there is one', () => {
