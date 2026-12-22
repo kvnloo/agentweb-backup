@@ -29,6 +29,13 @@ function fakeClient(overrides: Partial<Record<"create" | "invite" | "inviteShare
   };
 }
 
+/** What the real @slack/web-api client throws when Slack answers `ok: false`. */
+const slackApiError = (error: string) =>
+  Object.assign(new Error(`An API error occurred: ${error}`), {
+    code: "slack_webapi_platform_error",
+    data: { ok: false, error },
+  });
+
 const input = { userId: "u1", orgId: "org-1", companyName: "Acme", companyEmail: "founder@acme.com" };
 const provisionDeps = (client: ReturnType<typeof fakeClient>, alert = jest.fn(async () => true)) => ({
   enabled: true,
@@ -164,6 +171,46 @@ describe("provisionAgentSuiteSlackConnect hardening", () => {
     const deps = provisionDeps(thrown);
     expect(await provisionAgentSuiteSlackConnect(input, deps)).toMatchObject({ errorKind: "auth" });
     expect(deps.alert).toHaveBeenCalledWith(expect.objectContaining({ step: "create_channel", kind: "auth" }));
+  });
+
+  // ENG-3523: the real client throws name_taken, it never returns it.
+  it("tries the next name when the client throws name_taken", async () => {
+    const create = jest
+      .fn()
+      .mockRejectedValueOnce(slackApiError("name_taken"))
+      .mockResolvedValueOnce({ ok: true, channel: { id: "C2" } });
+    const deps = provisionDeps(fakeClient({ create }));
+    expect(await provisionAgentSuiteSlackConnect(input, deps)).toMatchObject({
+      ok: true,
+      result: { status: "created", channelId: "C2" },
+    });
+    expect(create.mock.calls.map((c: any[]) => c[0].name)).toEqual(["acme-agentweb", "acme-agentweb-2"]);
+    expect(deps.alert).not.toHaveBeenCalled();
+  });
+
+  it("stops after maxNameAttempts thrown name_taken errors and reports name_taken", async () => {
+    const create = jest.fn().mockRejectedValue(slackApiError("name_taken"));
+    const deps = provisionDeps(fakeClient({ create }));
+    expect(await provisionAgentSuiteSlackConnect(input, deps)).toMatchObject({
+      result: { status: "failed", reason: "create failed: name_taken" },
+      errorKind: "name_taken",
+    });
+    expect(create).toHaveBeenCalledTimes(3);
+    expect(deps.alert).toHaveBeenCalledWith(expect.objectContaining({ step: "create_channel", kind: "name_taken" }));
+  });
+
+  it("stops at once on any other thrown error, including after a taken name", async () => {
+    const create = jest
+      .fn()
+      .mockRejectedValueOnce(slackApiError("name_taken"))
+      .mockRejectedValue(slackApiError("restricted_action"));
+    const deps = provisionDeps(fakeClient({ create }));
+    expect(await provisionAgentSuiteSlackConnect(input, deps)).toMatchObject({ errorKind: "restricted" });
+    expect(create).toHaveBeenCalledTimes(2);
+
+    const first = jest.fn().mockRejectedValue(slackApiError("restricted_action"));
+    await provisionAgentSuiteSlackConnect(input, provisionDeps(fakeClient({ create: first })));
+    expect(first).toHaveBeenCalledTimes(1);
   });
 
   it("a failing alert sink never breaks provisioning", async () => {
