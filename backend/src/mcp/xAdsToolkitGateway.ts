@@ -126,7 +126,7 @@ export async function handleXAdsToolkitCall(
   assertXAdsToolkitCall(request.toolName, args, xAdsMediaEnabledForUser(caller.userId));
 
   const accounts = await deps.listAccounts(caller.userId);
-  const resolved = resolveProviderAccount(X_ADS_PROVIDER, accounts, args.account_id, deps.now());
+  const resolved = resolveProviderAccount(X_ADS_PROVIDER, accounts, args.account_id, deps.now(), caller.userId);
   if (!resolved.ok) {
     if (resolved.kind === 'ambiguous') throw new MetaToolkitRefusal(resolved.message);
     // A wrong account_id is an argument mistake the model can fix, so it is a tool error naming the
