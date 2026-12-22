@@ -66,6 +66,8 @@ it(`exports ${MAX_PEOPLE.toLocaleString('en-US')} people with the account-wide d
       return out;
     },
     scheduleExpiry: async () => undefined,
+    fileKey: (folder, filename) => `${folder}/${filename}`,
+    claimExport: async () => async () => undefined,
     upload: async (content, filename, folder) => {
       if (filename.includes('do_not_contact')) dnc = content.toString('utf-8'); else callList = content.toString('utf-8');
       return `${folder}/${filename}`;
