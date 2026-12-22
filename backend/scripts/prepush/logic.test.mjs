@@ -547,8 +547,8 @@ test('jestWorkerCount: memory limits the workers on Atem (16 cores, 9.7 GB)', ()
   assert.equal(jestWorkerCount({ cores: 16, totalBytes: 9.7 * GB, availableBytes: 6 * GB }), 3);
 });
 
-test('jestWorkerCount: fewer when other work is using the memory', () => {
-  assert.equal(jestWorkerCount({ cores: 16, totalBytes: 9.7 * GB, availableBytes: 2.6 * GB }), 2);
+test('jestWorkerCount: fewer under a memory limit, as in a 4 GB background command on Atem', () => {
+  assert.equal(jestWorkerCount({ cores: 16, totalBytes: 9.7 * GB, availableBytes: 3.98 * GB }), 2);
 });
 
 test('jestWorkerCount: with plenty of memory it is half the cores', () => {

@@ -283,17 +283,17 @@ export function evaluateListTestsResult({ error, status, stdout }) {
   return { ok: true, suites };
 }
 
-/** A jest worker on this backend grows to about 1.25 GB (measured on Atem, ENG-3547). */
-const JEST_WORKER_BYTES = 1.25 * 1024 ** 3;
+/** A jest worker on this backend can grow to about 1.55 GB (measured on Atem, ENG-3547). */
+const JEST_WORKER_BYTES = 1.6 * 1024 ** 3;
 
 /**
- * How many jest workers fit on this machine: half the cores, as before, but never more than fit in
- * half of its memory or in what is free now. Atem has 16 cores and 9.7 GB, so half the cores alone
- * started 8 workers and the kernel killed some of them, which failed the push although no test had
- * failed. With other work running, even 4 were too many (ENG-3547).
+ * How many jest workers fit here: half the cores, as before, but never more than fit in half of the
+ * machine's memory or in the memory this process may still use. Atem has 16 cores and 9.7 GB, and its
+ * agents' background commands may use only 4 GB. Half the cores started 8 workers there; the kernel
+ * killed some of them, which failed the push although no test had failed (ENG-3547).
  *
- * `availableBytes` is optional: only Linux counts memory it can reclaim as available, so on other
- * systems the number is far too low to use.
+ * `availableBytes` is optional: on macOS the figure leaves out memory the system can reclaim, so it is
+ * far too low to use.
  */
 export function jestWorkerCount({ cores, totalBytes, availableBytes = Infinity }) {
   const byCores = Math.floor(cores / 2);
