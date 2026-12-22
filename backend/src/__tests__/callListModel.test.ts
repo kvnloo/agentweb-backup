@@ -528,3 +528,36 @@ describe('review round 2 (model)', () => {
     });
   });
 });
+
+describe('review round 3 (model)', () => {
+  it.each(['linkedin.com/in/undefined', 'https://www.linkedin.com/in/undefined/', 'linkedin.com/in/null', 'linkedin.com/in/None', 'linkedin.com/in/n-a',
+    'linkedin.com/in/na', 'linkedin.com/in/unknown', 'linkedin.com/in/-', 'linkedin.com/in/_', 'linkedin.com/in/%E2%80%8B', 'linkedin.com/in/---', 'linkedin.com/in/%25'])(
+    'S2: placeholder slug %j is no LinkedIn identity', (v) => { expect(linkedInKey(v)).toBe(''); });
+  it('S2: Alice and Bob with /in/undefined stay two people', () => {
+    const book = new PeopleBook();
+    book.addLead(lead({ email: 'alice@acme.com', firstName: 'Alice', linkedin: 'https://www.linkedin.com/in/undefined/', contactStatus: 'unsubscribed' }), 'A');
+    book.addLead(lead({ email: 'bob@acme.com', firstName: 'Bob', linkedin: 'https://www.linkedin.com/in/undefined/' }), 'A');
+    expect(book.size).toBe(2);
+    expect(decideStatus(book.get('e:bob@acme.com')!).category).not.toBe('opted_out');
+  });
+  it('S2: a real slug that contains a placeholder word is still a profile', () => {
+    expect(linkedInKey('linkedin.com/in/none-smith')).toBe('in/none-smith');
+    expect(linkedInKey('linkedin.com/in/12345')).toBe('in/12345');
+  });
+  it('S1: a bounce an import copied onto a new copy (the importing user stamped, note "Inherited on import: ...") is still a bounce', () => {
+    const mark = { contactStatus: 'do-not-contact', contactStatusReason: 'bounced', contactStatusUpdatedBy: 'u1',
+      contactStatusNote: 'Inherited on import: this email is already marked do-not-contact on another of your leads' };
+    expect(isBounceMark(mark)).toBe(true);
+    expect(decideStatus(personOf(lead(mark)).p).category).toBe('bounced');
+    expect(isBounceMark({ ...mark, contactStatusReason: 'opted-out' })).toBe(false);
+  });
+  it('N2: the shared-number note checks every phone of an opted-out person', () => {
+    const book = new PeopleBook();
+    book.addLead(lead({ email: 'z@x.io', firstName: 'Zed', linkedin: '', phone: '555 111 0000', contactStatus: 'unsubscribed' }), 'A');
+    book.addLead(lead({ email: 'z@x.io', firstName: 'Zed', linkedin: '', phone: '555 222 0000' }), 'B');
+    book.addLead(lead({ email: 'w@x.io', firstName: 'Wes', linkedin: '', phone: '(555) 222-0000' }), 'A');
+    const files = buildCsvFiles(book.all());
+    expect(files.callListRows).toBe(1);
+    expect(files.callList).toContain('also belongs to someone who asked not to be contacted');
+  });
+});

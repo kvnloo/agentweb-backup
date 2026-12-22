@@ -53,6 +53,8 @@ export interface Person {
   email: string;             // as written on the first copy that had one
   /** Every address of the person (matched form), in the order seen: the account-wide check, stops, sequences and sent emails are matched on all of them. */
   emails: string[];
+  /** Every phone (last ten digits) of the person's copies: the first is in the row, all are checked for a number shared with an opted-out person. */
+  phones: string[];
   firstName: string; lastName: string; title: string; company: string; phone: string; linkedin: string; location: string;
   linkedToHubSpot: boolean;
   lists: string[];
@@ -129,6 +131,9 @@ export function recipientAddresses(value: unknown): string[] {
   return [...new Set(found.map(emailKey).filter(Boolean))];
 }
 
+/** Profile slugs that are filler, not a person (a missing identifier is stored as /in/undefined/). */
+const PLACEHOLDER_SLUGS = new Set(['undefined', 'null', 'none', 'na', 'n-a', 'n/a', 'unknown', 'nil', '-', '_']);
+
 /** A LinkedIn profile URL in one form: no scheme, no www or country subdomain, no query or fragment, no trailing slash, lower case. */
 export function linkedInKey(value: unknown): string {
   // Only a personal profile identifies a person: /in/<slug>, /pub/<slug>/..., or a Sales Navigator lead. A placeholder (N/A, none), the bare site, /in/
@@ -138,7 +143,9 @@ export function linkedInKey(value: unknown): string {
   const profile = s.match(/^(?:(?:www|[a-z]{2})\.)?linkedin\.com\/(in|pub)\/([^/\s]+)((?:\/[^/\s]+)*)$/);
   if (profile) {
     const slug = decode(profile[2]);
-    return slug ? `${profile[1]}/${slug}${profile[1] === 'pub' ? profile[3] : ''}` : '';
+    // A placeholder slug (a missing identifier written as /in/undefined/, or a filler value) is shared by many people: no key.
+    if (!/[\p{L}\p{N}]/u.test(slug) || PLACEHOLDER_SLUGS.has(slug)) return '';
+    return `${profile[1]}/${slug}${profile[1] === 'pub' ? profile[3] : ''}`;
   }
   const lead = s.match(/^(?:www\.)?linkedin\.com\/sales\/(?:lead|people)\/([^/,\s]+)/);
   return lead && lead[1].length >= 5 ? `sales/${lead[1]}` : '';
@@ -256,7 +263,7 @@ export class PeopleBook {
 
   private create(): Person {
     const key = `p${++this.seq}`;
-    const p: Person = { key, email: '', emails: [], firstName: '', lastName: '', title: '', company: '', phone: '', linkedin: '', location: '', linkedToHubSpot: false,
+    const p: Person = { key, email: '', emails: [], phones: [], firstName: '', lastName: '', title: '', company: '', phone: '', linkedin: '', location: '', linkedToHubSpot: false,
       lists: [], sequences: [], refs: [], signals: [], validations: [], enrollments: [], ledger: [], notes: [], phoneOnly: true };
     this.people.set(key, p);
     return p;
@@ -267,6 +274,7 @@ export class PeopleBook {
     if (into === other) return into;
     for (const f of ['email', 'firstName', 'lastName', 'title', 'company', 'phone', 'linkedin', 'location'] as const) if (!into[f]) into[f] = other[f];
     for (const e of other.emails) if (!into.emails.includes(e)) into.emails.push(e);
+    for (const ph of other.phones) if (!into.phones.includes(ph)) into.phones.push(ph);
     for (const l of other.lists) if (!into.lists.includes(l)) into.lists.push(l);
     for (const q of other.sequences) if (!into.sequences.includes(q)) into.sequences.push(q);
     for (const n of other.notes) if (!into.notes.includes(n)) into.notes.push(n);
@@ -319,6 +327,7 @@ export class PeopleBook {
   /** Files a person under a phone number, by the person's own name (after this copy's fields were filled in). */
   private indexPhone(p: Person, ph: string): void {
     if (!ph) return;
+    if (!p.phones.includes(ph)) p.phones.push(ph);
     const name = nameKey(p.firstName, p.lastName);
     const keep = (key: string) => { if (!this.byPhone(key, p.phoneOnly)) this.phoneIndex.set(key, p); };
     if (!p.phoneOnly) { if (name) keep(`pa:${ph}|${name}`); return; }
@@ -642,7 +651,8 @@ export function buildCsvFiles(people: Person[], opts: DateOptions = {}): { callL
   const byCategory: Record<Category, number> = { opted_out: 0, bounced: 0, replied: 0, emailed: 0, waiting: 0, not_emailed: 0 };
   const decided = people.map((p) => ({ p, s: decideStatus(p, opts) }));
   // A number someone on the do-not-contact file also has (a shared or switchboard line): the rep is told before dialing it.
-  const blockedNumbers = new Set(decided.filter((d) => d.s.category === 'opted_out').map((d) => phoneKey(d.p.phone)).filter(Boolean));
+  // Every number any copy of an opted-out person had (a merged person keeps only the first phone in its row).
+  const blockedNumbers = new Set(decided.filter((d) => d.s.category === 'opted_out').flatMap((d) => d.p.phones).filter(Boolean));
   for (const { p, s } of decided) {
     byCategory[s.category]++;
     if (s.category === 'opted_out') { dnc.push(csvRow(doNotContactCells(p, s))); continue; }
