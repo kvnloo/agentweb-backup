@@ -86,7 +86,7 @@ describe("isAgentSuiteProvisionAllowed", () => {
     expect(isAgentSuiteProvisionAllowed(input, ["@acme.com"])).toBe(true);
     expect(isAgentSuiteProvisionAllowed(input, ["acme.com", "@evil.acme.com"])).toBe(false);
     expect(isAgentSuiteProvisionAllowed(input, [])).toBe(false);
-    expect(isAgentSuiteProvisionAllowed({ companyEmail: "" }, ["", " "])).toBe(false);
+    expect(isAgentSuiteProvisionAllowed({ orgId: "", companyEmail: "" }, ["", " "])).toBe(false);
   });
 });
 

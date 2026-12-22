@@ -346,7 +346,7 @@ export async function resolveMetaToolkitAdAccount(
   }
   const accounts = await deps.listAccounts(userId);
   const now = deps.now();
-  const resolved = resolveProviderAccount(META_PROVIDER, accounts, requestedAccountId, now);
+  const resolved = resolveProviderAccount(META_PROVIDER, accounts, requestedAccountId, now, userId);
   if (resolved.ok) return resolved.accountId;
   if (resolved.kind === 'ambiguous') {
     const usable = accounts.filter((a) => META_PROVIDER.isAdAccount(a) && META_PROVIDER.isUsable(a, now));

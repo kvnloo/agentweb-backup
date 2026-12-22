@@ -179,16 +179,18 @@ export type AccountResolution =
 export const connectionGoneMessage = ({ label, accountNoun }: ZomaProvider): string =>
   `The ${label} connection for this ${accountNoun.replace(`${label} `, '')} was revoked or expired.`;
 
+/** False only for an account a teammate shared with the org: only its owner can reconnect it or get it shared in Meta. */
+export const isOwnAccount = (account: ConnectedAccount, userId: string): boolean =>
+  [undefined, null, '', userId].includes((account as { userId?: string | null }).userId);
+
 /**
  * ENG-3519: ids of the caller's own connected accounts whose login is gone and that a reconnect fixes: the ones
  * resolveProviderAccount answers with authorization_expired. A teammate's shared account is left out, because
  * only its owner can reconnect it.
  */
 export function ownAccountsToReconnect(provider: ZomaProvider, accounts: ConnectedAccount[], userId: string, now: number): string[] {
-  const gone = accounts.filter((a) => {
-    const owner = (a as { userId?: string }).userId;
-    return provider.isAdAccount(a) && !provider.isUsable(a, now) && !provider.unusableMessage?.(a, now) && (!owner || owner === userId);
-  });
+  const gone = accounts.filter((a) =>
+    provider.isAdAccount(a) && !provider.isUsable(a, now) && !provider.unusableMessage?.(a, now) && isOwnAccount(a, userId));
   return [...new Set(gone.map((a) => provider.accountIds(a)[0]).filter(Boolean))];
 }
 
@@ -196,20 +198,22 @@ export function ownAccountsToReconnect(provider: ZomaProvider, accounts: Connect
  * Resolve the account a call runs against, from the caller's own + org-shared connections.
  * A requested account must be one the caller can see and its connection must be usable;
  * without a request, exactly one usable connection must exist.
+ * ENG-3524: when none is usable, `userId` keeps teammates' accounts out of the reason given, as in zoma_status.
  */
 export function resolveProviderAccount(
   provider: ZomaProvider,
   accounts: ConnectedAccount[],
   requestedAccountId: unknown,
   now: number,
+  userId: string,
 ): AccountResolution {
-  const own = accounts.filter(provider.isAdAccount);
+  const visible = accounts.filter(provider.isAdAccount);
   const requested = provider.normalizeId(requestedAccountId);
   const label = provider.label;
   const recovery = (error: ConnectionRecovery['error']) => ({ connectionRecovery: { error, platform: provider.platform } });
 
   if (requested) {
-    const match = own.find((a) => provider.accountIds(a).includes(requested));
+    const match = visible.find((a) => provider.accountIds(a).includes(requested));
     if (!match) return { ok: false, kind: 'forbidden', message: `That ${provider.accountNoun} is not connected to this account.` };
     if (!provider.isUsable(match, now)) {
       const specific = provider.unusableMessage?.(match, now);
@@ -219,8 +223,9 @@ export function resolveProviderAccount(
     return { ok: true, accountId: requested, account: match };
   }
 
-  const usable = own.filter((a) => provider.isUsable(a, now));
+  const usable = visible.filter((a) => provider.isUsable(a, now));
   if (usable.length === 0) {
+    const own = visible.filter((a) => isOwnAccount(a, userId));
     // ENG-3513: when no connection can be fixed by reconnecting, say what does fix them. Any other one is fixed by a reconnect.
     const specific = own.length > 0 && own.every((a) => provider.unusableMessage?.(a, now)) ? provider.unusableMessage?.(own[0], now) : undefined;
     if (specific) return { ok: false, kind: 'forbidden', message: specific };

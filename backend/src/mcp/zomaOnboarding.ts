@@ -29,7 +29,7 @@ import { getAccessiblePageIds, getMetaAdsNoPagesMessage, getMetaPagesAccessState
 import { META_BUSINESS_PAGES_SETTINGS_URL } from './metaPageAccessRefusal';
 import {
   GOOGLE_ADS_PROVIDER, googleToolkitEnabled, LINKEDIN_ADS_PROVIDER, LINKEDIN_READ_SCOPES_NEEDED, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled,
-  connectionGoneMessage, linkedInConnectionHolds, LINKEDIN_WRITE_SCOPE_NEEDED, META_PROVIDER, metaConnectionIsUsable, metaUnusableMessage, ownAccountsToReconnect, X_ADS_PROVIDER, xAdsToolkitEnabled, ZOMA_PROVIDERS, type ZomaPlatform, type ZomaProvider,
+  connectionGoneMessage, isOwnAccount, linkedInConnectionHolds, LINKEDIN_WRITE_SCOPE_NEEDED, META_PROVIDER, metaConnectionIsUsable, metaUnusableMessage, ownAccountsToReconnect, X_ADS_PROVIDER, xAdsToolkitEnabled, ZOMA_PROVIDERS, type ZomaPlatform, type ZomaProvider,
 } from './zomaProviders';
 
 import { linkedInAdsHiddenFrom, youtubeAdsToolkitEnabled, type ZomaToolName } from './zomaToolDefinitions';
@@ -491,7 +491,7 @@ export async function getZomaReadiness(
   const accounts = usableAccounts(allAccounts, META_PROVIDER, deps.now());
   const meta: ZomaReadiness['meta'] = { ready: accounts.length > 0, accounts: accounts.map(summarize), ...goneLogins(META_PROVIDER, accounts.length > 0) };
   // ENG-3521: a teammate's shared account says nothing about whether this person's own Meta login would work.
-  const metaAccounts = allAccounts.filter((a) => META_PROVIDER.isAdAccount(a) && [undefined, userId].includes((a as { userId?: string }).userId));
+  const metaAccounts = allAccounts.filter((a) => META_PROVIDER.isAdAccount(a) && isOwnAccount(a, userId));
   if (!meta.ready && metaAccounts.length > 0 && metaAccounts.every((a) => metaUnusableMessage(a, deps.now()))) {
     meta.reason = 'meta_ad_account_not_shared';
     meta.not_shared_account_ids = [...new Set(metaAccounts.map((a) => META_PROVIDER.accountIds(a)[0]).filter(Boolean))];
