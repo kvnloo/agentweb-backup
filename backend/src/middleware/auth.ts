@@ -16,6 +16,12 @@ export interface AuthenticatedRequest extends Request {
     adminEmail: string;
     isDelegated: boolean;
     isContractor?: boolean;
+    /**
+     * True only when the verified delegate token carries `delegateAccess.via = 'staff_portal'` (minted by the admin route's browser flow,
+     * mintStaffPortalDelegateToken) AND the delegator is still an admin and not a contractor (read on this request). Agents' `client_id`
+     * tokens, contractor tokens, evaluation tokens and older tokens never have it.
+     */
+    viaStaffPortal?: boolean;
   };
   /**
    * ENG-2962: true when the login token is a self-call token (`_svc`), which only mcpFetch mints: the request was made by an MCP
@@ -63,6 +69,8 @@ export interface UserPayload {
   // Delegation fields
   delegateAccess?: {
     scope?: 'evaluation';
+    /** Set only by mintStaffPortalDelegateToken (admin route, staff browser flow). */
+    via?: 'staff_portal';
     adminUserId: string;
     adminEmail: string;
     targetUserId: string;
@@ -83,7 +91,7 @@ export interface UserPayload {
 export async function getUserFromToken(req: Request, { rethrowErrors = false }: { rethrowErrors?: boolean } = {}): Promise<{
   user: { userId: string; email: string; isAdmin: boolean; roles?: ('partner' | 'customer' | 'free')[] } | null;
   decoded?: UserPayload;
-  adminUser?: { userId: string; email: string; isContractor?: boolean };
+  adminUser?: { userId: string; email: string; isContractor?: boolean; isAdmin?: boolean };
 }> {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
@@ -176,6 +184,7 @@ export async function getUserFromToken(req: Request, { rethrowErrors = false }: 
           userId: adminUser.userId,
           email: adminUser.email,
           isContractor: !!isContractor && !isAdmin,
+          isAdmin: isAdmin === true,
         }
       };
     } else if (decoded._svc) {
@@ -323,6 +332,7 @@ export async function authenticateToken(req: Request, res: Response, next: NextF
       adminEmail: result.adminUser.email,
       isDelegated: true,
       isContractor: result.adminUser.isContractor,
+      viaStaffPortal: result.decoded.delegateAccess.via === 'staff_portal' && result.adminUser.isAdmin === true && result.adminUser.isContractor !== true,
     };
   }
 
