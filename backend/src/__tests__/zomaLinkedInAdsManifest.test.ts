@@ -73,8 +73,10 @@ describe('manifest: limits, annotations, surface', () => {
 
   it('annotations are deny-by-default: the read tool is read-only, the write tool is the destructive default', () => {
     const [read, write] = annotateToolkitTools(tools) as any[];
-    expect(read.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true });
-    expect(write.annotations).toEqual({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true });
+    // The read acts only on the user's own connected LinkedIn ad accounts (CLOSED_WORLD_TOOLKIT_TOOLS). The write can make ads live,
+    // so it stays open-world like meta_ads_write and x_ads_write (OpenAI's review guide; see CLOSED_WORLD_TOOLKIT_TOOLS).
+    expect(read.annotations).toEqual({ title: 'Read LinkedIn Ads', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+    expect(write.annotations).toEqual({ title: 'Change LinkedIn Ads', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true });
   });
 
   it('the advertised write schema has no status argument and the advertised actions match the call-time table', () => {
@@ -219,6 +221,18 @@ describe('reads', () => {
     expect(error.message).not.toContain('RT-SECRET');
   });
 
+  it('LIST_CAMPAIGN_GROUPS never sends COMPLETED (LinkedIn rejects the whole group search for it; prod 2026-12-16)', async () => {
+    const api = fakeApi();
+    expect(await read({ action: 'LIST_CAMPAIGN_GROUPS', status: ['DRAFT', 'COMPLETED', 'ARCHIVED'] }, api)).toMatchObject({ success: true, count: 1 });
+    expect(api.listCampaignGroups).toHaveBeenCalledWith(TOKEN, '5001', { status: 'DRAFT,ARCHIVED' });
+    const onlyCompleted = await read({ action: 'LIST_CAMPAIGN_GROUPS', status: ['COMPLETED'] }, api);
+    expect(onlyCompleted).toMatchObject({ success: true, account_id: '5001', count: 0, data: [] });
+    expect(api.listCampaignGroups).toHaveBeenCalledTimes(1);
+    // Campaigns do have a COMPLETED status: it still goes through there.
+    await read({ action: 'LIST_CAMPAIGNS', status: ['COMPLETED'] }, api);
+    expect(api.listCampaigns).toHaveBeenCalledWith(TOKEN, '5001', { status: 'COMPLETED' });
+  });
+
   it('a successful result never carries the access token', async () => {
     const result = await read({ action: 'LIST_CAMPAIGN_GROUPS' }, fakeApi());
     expect(JSON.stringify(result)).not.toContain(TOKEN);
@@ -241,5 +255,16 @@ describe('what the agent is told next', () => {
     expect(zomaNextStep('linkedin_ads_read', {}, linkedInRateLimitedResult('x', false))).toMatch(/Do not retry in a loop/);
     expect(zomaNextStep('linkedin_ads_read', {}, linkedInNotEnabledReadResult('campaigns'))).toMatch(/offer reporting/);
     expect(zomaErrorNextStep('Multiple LinkedIn Ads accounts are connected; pass account_id.')).toBe('Ask the user which LinkedIn ad account to use, then retry with account_id set to it.');
+  });
+
+  it('after a LinkedIn read or confirmed write, points at LinkedIn and DRAFT, never the Meta-only report or PAUSED ad sets', () => {
+    const afterRead = zomaNextStep('linkedin_ads_read', { action: 'LIST_CAMPAIGNS' }, { success: true, count: 0, data: [] })!;
+    expect(afterRead).toMatch(/linkedin_ads_read/);
+    expect(afterRead).not.toMatch(/zoma_ads_report/);
+    const afterWrite = zomaNextStep('linkedin_ads_write', { action: 'CREATE' }, { success: true, op: 'CAMPAIGN CREATE', id: '9', status: 'DRAFT', verification: 'CONFIRMED' })!;
+    expect(afterWrite).toMatch(/DRAFT/);
+    expect(afterWrite).not.toMatch(/ad sets|PAUSED/);
+    // A LinkedIn write that was not confirmed keeps the shared re-read guidance.
+    expect(zomaNextStep('linkedin_ads_write', {}, { verification: 'UNCONFIRMED' })).toMatch(/Re-read the object/);
   });
 });

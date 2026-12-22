@@ -53,6 +53,12 @@ export function resolveRange(args: any, now = Date.now()): { startMs: number; en
   };
 }
 
+/** A malformed answer is an error: counting it as an empty account would report zero leads nobody measured. */
+function requireArray(value: unknown, what: string): any[] {
+  if (!Array.isArray(value)) throw new Error(`get_conversion_summary: ${what} could not be read. Try again.`);
+  return value;
+}
+
 const urlKey = (raw: unknown): string => {
   if (typeof raw !== 'string' || !raw.trim()) return '';
   try {
@@ -103,11 +109,11 @@ mcpToolRegistry.register({
 
     const listsRaw = await mcpFetch({ method: 'GET', path: '/api/crm/lists', context: scoped });
     const listId = (l: any): string => String(l?.listId ?? l?.id ?? '');
-    const lists = (Array.isArray(listsRaw) ? listsRaw : [])
+    const lists = requireArray(listsRaw, 'the lead lists')
       .filter((l: any) => l && listId(l) && !l.fromOrgMember && !isSessionList(l) && (!l.userId || l.userId === ownerId));
 
     const pagesRaw = await mcpFetch({ method: 'GET', path: '/api/landing-pages/v0/generated', context: scoped });
-    const pages = (Array.isArray(pagesRaw?.pages) ? pagesRaw.pages : [])
+    const pages = requireArray(pagesRaw?.pages, 'the landing pages')
       .filter((p: any) => p && p.id && p.userId === ownerId);
     const pageIdLower = new Map<string, string>(pages.map((p: any) => [String(p.id).toLowerCase(), String(p.id)]));
     const pageByUrl = new Map<string, string>();
@@ -130,8 +136,11 @@ mcpToolRegistry.register({
       let count = 0;
       let page = 1;
       let failed = false;
+      // Held until the whole list is read, so a list that fails part-way adds nothing to the page counts either.
+      const pageHits: Array<{ pageId: string; email: string }> = [];
       while (!truncated) {
         let res: any;
+        let leads: any[];
         try {
           res = await mcpFetch({
             method: 'GET',
@@ -139,11 +148,11 @@ mcpToolRegistry.register({
             context: scoped,
             queryParams: { page: String(page), limit: String(PAGE_SIZE), engagedOnly: 'false' },
           });
+          leads = requireArray(res?.leads, 'the leads');
         } catch {
           failed = true;
           break;
         }
-        const leads: any[] = Array.isArray(res?.leads) ? res.leads : [];
         for (const lead of leads) {
           if (scanned >= MAX_LEADS_SCANNED) { truncated = true; break; }
           scanned++;
@@ -155,11 +164,7 @@ mcpToolRegistry.register({
             ? pageIdLower.get(idHit.toLowerCase())
             : pageByUrl.get(urlKey(leadField(lead, 'landingUrl', 'landingPageUrl', 'pageUrl')));
           if (!pageId) continue;
-          const s = lpStats.get(pageId) ?? { conversions: 0, emails: new Set<string>(), anon: 0 };
-          s.conversions++;
-          if (typeof lead?.email === 'string' && lead.email.trim()) s.emails.add(lead.email.trim().toLowerCase());
-          else s.anon++;
-          lpStats.set(pageId, s);
+          pageHits.push({ pageId, email: typeof lead?.email === 'string' ? lead.email.trim().toLowerCase() : '' });
         }
         if (!res?.hasMore || leads.length === 0) break;
         page++;
@@ -167,6 +172,13 @@ mcpToolRegistry.register({
       if (failed) {
         skippedLists.push({ list_id: id, name: list.name ?? null });
         continue;
+      }
+      for (const { pageId, email } of pageHits) {
+        const s = lpStats.get(pageId) ?? { conversions: 0, emails: new Set<string>(), anon: 0 };
+        s.conversions++;
+        if (email) s.emails.add(email);
+        else s.anon++;
+        lpStats.set(pageId, s);
       }
       totalLeads += count;
       listRows.push({ list_id: id, name: list.name ?? null, list_type: list.listType ?? null, leads: count });

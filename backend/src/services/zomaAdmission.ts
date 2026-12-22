@@ -133,8 +133,9 @@ const defaultSignupDeps: ZomaSignupDeps = {
 
 /**
  * Signups that are not a new free Zoma seat: our own team domains, a Databricks-origin client
- * (ENG-2781: those arrive through the Databricks Marketplace listing, and tokens issued to such a
- * client get the read-only tool view), a teammate joining an org that invited them, and an
+ * (ENG-2781: those arrive through the Databricks Marketplace listing; since Databricks stage 2 such
+ * tokens get every tool, but making ads live still needs a plan, assertZomaPublishAllowed, and
+ * spend-raising changes the user's browser approval), a teammate joining an org that invited them, and an
  * applicant a human already invited before the gate was enabled. They are admitted without
  * consuming a seat (and never waitlisted). A failed org lookup is not an exemption: the gate still
  * applies. A Databricks origin does not override an admin Reject: that is a decision about the
@@ -232,6 +233,17 @@ export async function rejectZoma(emailInput: string, actor: string): Promise<str
  * is on. Returns null when the legacy status update may proceed, or the HTTP refusal to send.
  * Invite reserves the seat (capacity-checked, atomic) BEFORE any invitation is sent.
  */
+/**
+ * ENG-3234: whether a waitlist row is a Zoma applicant (gets the Zoma invitation) rather than a
+ * waitlist-form applicant (gets the AgentWeb one). Zoma rows are created only by this module's
+ * signup gate, with a decision and no form fields; the waitlist form (waitlistDb.add) always
+ * writes `requestReport`. A form row that an admin decision later marked keeps `requestReport`,
+ * so it stays an AgentWeb applicant.
+ */
+export function isZomaWaitlistApplicant(entry: { zomaStatus?: string; requestReport?: unknown } | undefined | null): boolean {
+  return !!entry?.zomaStatus && typeof entry.requestReport !== 'boolean';
+}
+
 export async function applyZomaWaitlistDecision(
   entry: { zomaStatus?: string } | undefined, email: string, status: string, actor: string | undefined,
 ): Promise<{ statusCode: number; body: Record<string, unknown> } | null> {

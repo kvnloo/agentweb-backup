@@ -32,15 +32,18 @@ import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../mcp/metaT
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 import { ZomaNotReadyError } from '../mcp/zomaErrors';
 import { isZomaPublishWrite } from '../mcp/zomaBilling';
-import { formatZomaStatus, getZomaReadiness } from '../mcp/zomaOnboarding';
+import { formatZomaStatus, getZomaReadiness, runZomaTool } from '../mcp/zomaOnboarding';
 import { getMetaToolkitManifest } from '../mcp/metaToolkitManifest';
 import { getGoogleToolkitManifest } from '../mcp/googleToolkitManifest';
 import { getXAdsToolkitManifest } from '../mcp/xAdsToolkitManifest';
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
-import { databricksToolView } from '../mcp/zomaDatabricksReadOnly';
+import { databricksToolView } from '../mcp/zomaDatabricksOrigin';
+import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
 import { adsExperienceQuestionText, zomaAdsExperienceOptions, zomaNewToAdsSteps } from '../mcp/zomaAdsExperience';
 import { zomaErrorNextStep } from '../mcp/zomaNextStep';
-import { linkedInAdsMode, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, zomaToolDefinitions } from '../mcp/zomaToolDefinitions';
+import {
+  LINKEDIN_HIDDEN_DIRECTORY_CLIENTS, linkedInAdsMode, linkedInAdsOfferedTo, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, zomaToolDefinitions,
+} from '../mcp/zomaToolDefinitions';
 import { LINKEDIN_WRITES_NOT_AVAILABLE } from '../mcp/linkedInAdsCall';
 import * as linkedInAdsService from '../services/linkedInAdsService';
 import { formatZomaUsage } from '../mcp/zomaOnboarding';
@@ -144,7 +147,8 @@ describe('flag OFF: the product is exactly what Meta, Google and X alone produce
 
   it('the advertised tool list equals the Meta + Google + X list, and names LinkedIn nowhere', () => {
     const advertised = toolkitManifest(false);
-    const expected = annotateToolkitTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest(), ...getXAdsToolkitManifest()]);
+    // ENG-3226: every list leaves out the tools no customer can use today.
+    const expected = annotateToolkitTools(withoutUnavailableTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest(), ...getXAdsToolkitManifest()]));
     expect(JSON.stringify(advertised)).toBe(JSON.stringify(expected));
     expect(JSON.stringify(advertised)).not.toMatch(LINKEDIN);
     expect(advertised.map((t: any) => t.name)).not.toEqual(expect.arrayContaining(['linkedin_ads_read']));
@@ -193,12 +197,19 @@ describe('flag OFF: the product is exactly what Meta, Google and X alone produce
     expect(start).toBeGreaterThan(0);
     expect(end).toBeGreaterThan(start);
     // X Ads section is flag-gated (off unless ZOMA_X_ADS_ENABLED is exactly 'true'): its markers are not served.
-    const withoutBlock = [...lines.slice(0, start), ...lines.slice(end + 1)].join('\n').replace(/<!-- zoma-x:(start|end) -->\n?/g, '');
+    // Its MEDIA UPLOAD / AD_POST block (ENG-3231) has its own flag, unset here, so it is not served at all.
+    const withoutBlock = [...lines.slice(0, start), ...lines.slice(end + 1)].join('\n')
+      .replace(/<!-- zoma-x-media:start -->[\s\S]*?<!-- zoma-x-media:end -->\n?/g, '')
+      .replace(/<!-- zoma-x:(start|end) -->\n?/g, '')
+      // YouTube Ads section is flag-gated too (off unless ZOMA_YOUTUBE_ADS_ENABLED is read or true).
+      .replace(/<!-- zoma-youtube:start -->[\s\S]*?<!-- zoma-youtube:end -->\n?/g, '');
     const stripGoogle = (text: string) => text.replace(/<!-- zoma-google:start -->[\s\S]*?<!-- zoma-google:end -->\n?/g, '');
     const keepGoogle = (text: string) => text.replace(/<!-- zoma-google:(start|end) -->\n?/g, '');
-    expect(zomaSkillDoc(doc, false, false, false)).toBe(stripGoogle(withoutBlock));
-    expect(zomaSkillDoc(doc, true, false, false)).toBe(keepGoogle(withoutBlock));
-    expect(Buffer.byteLength(zomaSkillDoc(doc, false, false, false))).toBe(Buffer.byteLength(stripGoogle(withoutBlock)));
+    // The title and intro (first 3 lines) name the enabled platforms (zomaSkillDocTitle); compare the body.
+    const body = (text: string) => text.split('\n').slice(3).join('\n');
+    expect(body(zomaSkillDoc(doc, false, false, false))).toBe(body(stripGoogle(withoutBlock)));
+    expect(body(zomaSkillDoc(doc, true, false, false))).toBe(body(keepGoogle(withoutBlock)));
+    expect(Buffer.byteLength(body(zomaSkillDoc(doc, false, false, false)))).toBe(Buffer.byteLength(body(stripGoogle(withoutBlock))));
     // with the X Ads section served (flag on here), exactly one blank line precedes "## Usage"
     expect(zomaSkillDoc(doc, false, false, false)).toMatch(/[^\n]\n\n## Usage\n/);
     expect(zomaSkillDoc(doc, true, false, false)).toMatch(/[^\n]\n\n## Usage\n/);
@@ -320,7 +331,8 @@ describe('flag "true": both tools', () => {
     const tools: any[] = toolkitManifest(false);
     expect(tools.map((t) => t.name)).toEqual(expect.arrayContaining(['linkedin_ads_read', 'linkedin_ads_write']));
     expect(tools.find((t) => t.name === 'linkedin_ads_write').annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
-    expect(databricksToolView(tools).map((t) => t.name)).not.toContain('linkedin_ads_write');
+    // Databricks lists the write tool; its spend-raising confirms need the user's approval (zomaDatabricksApproval.ts).
+    expect(databricksToolView(tools).map((t) => t.name)).toContain('linkedin_ads_write');
   });
 
   it('the write tool is routed to the LinkedIn gateway (its own surface check answers, not the Meta path)', async () => {
@@ -384,6 +396,107 @@ describe('flag "true": both tools', () => {
     expect(served).toMatch(/safety limit \(USD accounts only for now\).*daily budget is at most \$50.*at most 2x.*lowering a budget is always allowed.*at most \$1,500/);
     expect(served).toContain('support@agentweb.pro');
     expect(served).not.toContain('zoma-linkedin');
-    expect(zomaMcpInstructions()).toContain('Meta (and LinkedIn)');
+    expect(zomaMcpInstructions()).toContain('Meta (Facebook and Instagram) and LinkedIn ads');
+  });
+});
+
+/**
+ * While the Claude and ChatGPT directories are still reviewing Zoma, a caller connected from one of them is not
+ * offered LinkedIn even with the flag on, so each store's reviewers see the tool list they scanned. Every other
+ * client (Claude Code, Cursor, Codex, Databricks, API keys, Zoma tokens) gets LinkedIn.
+ */
+describe('flag "true" while a directory still reviews Zoma: ChatGPT and claude.ai callers get no LinkedIn', () => {
+  beforeEach(() => {
+    process.env.ZOMA_LINKEDIN_ADS_ENABLED = 'true';
+    process.env.ZOMA_GOOGLE_ENABLED = 'true';
+    process.env.ZOMA_X_ADS_ENABLED = 'true';
+    delete process.env.ZOMA_REQUIRE_PAYMENT_METHOD;
+  });
+
+  const REDIRECTS: Record<string, string[]> = {
+    chatgpt: ['https://chatgpt.com/connector/oauth/AymfhyoHiI15'],
+    claude: ['https://claude.ai/api/mcp/auth_callback'],
+    claude_code: ['http://localhost:33418/callback'],
+  };
+  const oauthDeps = (client: keyof typeof REDIRECTS, accounts: any[]) => gatewayDeps(accounts, {
+    validateApiKey: jest.fn().mockResolvedValue(null),
+    validateOAuthToken: jest.fn().mockResolvedValue({ userId: 'u-flag', clientId: `client-${client}` }),
+    getOAuthClientRedirectUris: jest.fn().mockResolvedValue(REDIRECTS[client]),
+    execute: jest.fn().mockRejectedValue(new MetaToolkitRefusal('not part of the toolkit')) as any,
+  });
+  const statusDeps = (accounts: any[]) => ({
+    ...onboardingDeps(accounts),
+    buildGoogleAdsConnectUrl: jest.fn().mockResolvedValue('https://accounts.google.com/o/oauth2/auth?state=g'),
+    buildXAdsConnectUrl: jest.fn().mockResolvedValue('https://x.com/i/oauth2/authorize?state=x'),
+  });
+  const oauthCall = (deps: MetaToolkitGatewayDeps, toolName: string, args: any) =>
+    handleMetaToolkitCall({ authorization: 'Bearer oauth-access-token', toolName, args }, deps);
+
+  it('the held-back set is exactly the two directories in review; the flag still decides for everyone else', () => {
+    expect([...LINKEDIN_HIDDEN_DIRECTORY_CLIENTS].sort()).toEqual(['chatgpt', 'claude']);
+    expect(linkedInAdsOfferedTo({ directoryClient: 'chatgpt' })).toBe(false);
+    expect(linkedInAdsOfferedTo({ directoryClient: 'claude' })).toBe(false);
+    expect(linkedInAdsOfferedTo({})).toBe(true);
+    expect(linkedInAdsOfferedTo(undefined)).toBe(true);
+    delete process.env.ZOMA_LINKEDIN_ADS_ENABLED;
+    expect(linkedInAdsOfferedTo({})).toBe(false);
+  });
+
+  it('a held-back caller is listed exactly the flag-off tool list; others are listed both LinkedIn tools', () => {
+    const held: any[] = toolkitManifest(false, undefined, undefined, linkedInAdsOfferedTo({ directoryClient: 'chatgpt' }));
+    const expected = annotateToolkitTools(withoutUnavailableTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest(), ...getXAdsToolkitManifest()]));
+    expect(JSON.stringify(held)).toBe(JSON.stringify(expected));
+    expect(JSON.stringify(held)).not.toMatch(LINKEDIN);
+    const open: any[] = toolkitManifest(false, undefined, undefined, linkedInAdsOfferedTo({}));
+    expect(open.map((t) => t.name)).toEqual(expect.arrayContaining(['linkedin_ads_read', 'linkedin_ads_write']));
+    expect(zomaMcpInstructions(true, linkedInAdsOfferedTo({ directoryClient: 'claude' }))).not.toMatch(LINKEDIN);
+  });
+
+  it('a LinkedIn call from ChatGPT or claude.ai is not routed to LinkedIn; from Claude Code it is', async () => {
+    for (const client of ['chatgpt', 'claude'] as const) {
+      const deps = oauthDeps(client, [metaAccount(), liAccount()]);
+      for (const tool of ['linkedin_ads_read', 'linkedin_ads_write']) {
+        const error: any = await oauthCall(deps, tool, { entity_type: 'CAMPAIGN', action: 'DELETE' }).catch((e) => e);
+        expect(error).toBeInstanceOf(MetaToolkitRefusal);
+        expect(error.message).not.toContain('LinkedIn Ads toolkit surface');
+      }
+      expect(deps.recordUsage).not.toHaveBeenCalled();
+    }
+    expectLinkedInNeverCalled();
+    const claudeCode = oauthDeps('claude_code', [liAccount()]);
+    await expect(oauthCall(claudeCode, 'linkedin_ads_write', { entity_type: 'CAMPAIGN', action: 'DELETE' }))
+      .rejects.toThrow('CAMPAIGN DELETE is not part of the LinkedIn Ads toolkit surface.');
+  });
+
+  it('zoma_status for a held-back caller has no LinkedIn block, link, answer option or setup step', async () => {
+    for (const directoryClient of ['chatgpt', 'claude'] as const) {
+      const deps = statusDeps([liAccount()]);
+      const r: any = await getZomaReadiness('u1', deps, { directoryClient });
+      expect(r).not.toHaveProperty('linkedin_ads');
+      expect(deps.buildLinkedInAdsConnectUrl).not.toHaveBeenCalled();
+      expect(formatZomaStatus(r, { directoryClient })).not.toMatch(LINKEDIN);
+      const fresh = statusDeps([]);
+      fresh.getUser.mockResolvedValue({ userId: 'u1', email: 'a@b.co' });
+      const question: any = await runZomaTool('zoma_status', {}, { userId: 'u1', directoryClient }, fresh);
+      expect(question.summary).not.toMatch(LINKEDIN);
+      fresh.getUser.mockResolvedValue({ userId: 'u1', email: 'a@b.co', zomaAdsExperience: 'new_to_ads' });
+      const guide: any = await runZomaTool('zoma_status', {}, { userId: 'u1', directoryClient }, fresh);
+      expect(guide.summary).not.toMatch(LINKEDIN);
+    }
+    // everyone else still gets it
+    const open: any = await getZomaReadiness('u1', statusDeps([liAccount()]));
+    expect(open.linkedin_ads).toMatchObject({ ready: true });
+    const fresh = statusDeps([]);
+    fresh.getUser.mockResolvedValue({ userId: 'u1', email: 'a@b.co' });
+    expect(((await runZomaTool('zoma_status', {}, { userId: 'u1' }, fresh)) as any).summary).toMatch(LINKEDIN);
+  });
+
+  it('a held-back caller\'s zoma_status wait compares like with like: an unchanged setup is "no change", not a false change', async () => {
+    const deps = { ...statusDeps([liAccount(), metaAccount()]), sleep: jest.fn().mockResolvedValue(undefined) };
+    const context = { userId: 'u1', directoryClient: 'chatgpt' as const };
+    const first: any = await runZomaTool('zoma_status', {}, context, deps);
+    const waited: any = await runZomaTool('zoma_status', { wait: true, since: first.setup_state }, context, deps);
+    expect(waited.waited).toMatchObject({ changed: false });
+    expect(waited.summary).toMatch(/^No change yet/);
   });
 });

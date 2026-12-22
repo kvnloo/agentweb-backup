@@ -86,6 +86,16 @@ export function classifyMetaReadFailure(error: any): MetaReadFailure {
   return { kind: 'handler', errorClass: 'upstream_rejected' };
 }
 
+/**
+ * ENG-3459: Graph echoes the token it was sent in some error messages ("Malformed access token
+ * EAAB..."). Failure results carry Meta's message to the caller, so the token is cut out first.
+ */
+export function redactMetaToken(message: string): string {
+  return message
+    .replace(/(malformed access token)\s+\S+/gi, '$1 [redacted]')
+    .replace(/\bEAA[A-Za-z0-9_-]{16,}/g, '[redacted]');
+}
+
 export const META_RECONNECT_MESSAGE =
   'The Meta access token is expired or invalid. Ask the user to reconnect Meta in Connected Accounts, then retry.';
 

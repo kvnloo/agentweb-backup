@@ -139,8 +139,10 @@
 #                               and the normal CI gate decides.
 #   PR_NUMBER                   pull request number
 #   GH_TOKEN                    token for `gh`
-#   MERGE_EVIDENCE_DRAFT_JOB    discriminator job name
-#                               (default "Detect changed projects")
+#   MERGE_EVIDENCE_DRAFT_JOB    discriminator job name. Default is per REPO
+#                               (ENG-3481): "static-checks" for
+#                               AgentWebPro/agentweb-customer-portal,
+#                               "Detect changed projects" for everything else
 #   MERGE_EVIDENCE_BACKEND_JOBS newline-separated build jobs that must carry a
 #                               `success` when the diff touches backend paths
 #   MERGE_EVIDENCE_RETIRED_CHECKS newline-separated check-run names ignored
@@ -151,7 +153,22 @@ set -uo pipefail
 
 REPO="${REPO:?REPO must be set}"
 PR_NUMBER="${PR_NUMBER:?PR_NUMBER must be set}"
-DRAFT_JOB="${MERGE_EVIDENCE_DRAFT_JOB:-Detect changed projects}"
+# ENG-3481: the discriminator default is per repository. It is matched by exact
+# name and fails closed on absence, so one global default made every PR in a
+# repo without that job NO_EVIDENCE — which is what happened to the portal,
+# whose tests.yml has no `Detect changed projects`. Its `static-checks` job has
+# the required shape: `if: github.event.pull_request.draft == false`, no
+# `needs`, no path filter (read from the portal's origin/main tests.yml on
+# 2026-12-19). Add a repo here only after checking that property in ITS
+# workflow; an unknown repo keeps the agentweb default and so still fails
+# closed. GitHub repo names are case-insensitive, hence the lowercase compare.
+default_draft_job() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    agentwebpro/agentweb-customer-portal) printf '%s' 'static-checks' ;;
+    *) printf '%s' 'Detect changed projects' ;;
+  esac
+}
+DRAFT_JOB="${MERGE_EVIDENCE_DRAFT_JOB:-$(default_draft_job "${REPO}")}"
 
 # Mirrors the `backend` filter in .github/workflows/tests.yml, including the two
 # CI-path entries that filter counts as backend changes (ENG-743). A prefix here
@@ -577,7 +594,9 @@ fi
 # commit (a daily limit, the plan, or a setup change). ... This check doesn't
 # block the merge.") — no run happened at all, a fourth wording (ENG-3102). The
 # rerequest endpoint 404s for it, so nothing but a push could clear it.
-OPSLANE_NOOP_TITLES='["Nothing Opslane can verify here","Nothing to verify in this PR","Opslane couldn'"'"'t test this commit","Opslane didn'"'"'t verify this commit"]'
+# #4343/#4141/#4344 got "Opslane couldn't verify this commit" ("This check
+# doesn't block the merge.") — a fifth wording (ENG-3251).
+OPSLANE_NOOP_TITLES='["Nothing Opslane can verify here","Nothing to verify in this PR","Opslane couldn'"'"'t test this commit","Opslane didn'"'"'t verify this commit","Opslane couldn'"'"'t verify this commit"]'
 # shellcheck disable=SC2016 # $t is a jq variable, not a shell expansion
 opslane_filter='select((.app.slug // "") == "opslane" and .name == "Opslane"
   and .conclusion == "neutral" and ((.output.title // "") as $x | $t | index($x) != null))'
@@ -820,9 +839,15 @@ IFS="${SEP}" read -r n_pending n_bad n_success n_unknown n_cancelled \
 # incidental array order to break that tie is the same mistake that produced
 # this bug in the first place. Ties (no suite id, as in the older fixtures)
 # resolve to the last element, matching the previous behaviour exactly.
+#
+# ENG-3493: a run that was not skipped outranks one that was, whatever their
+# suite ids. A push to a draft and the ready flip can start two runs in the same
+# second, and #4650's draft-time run got the higher id and hid a green one. This
+# job is gated on draft state alone, so any other conclusion proves a real run at
+# this immutable head. Failures in that run still block in section 6.
 discriminator="$(printf '%s' "${runs_json}" | jq -r --arg job "${DRAFT_JOB}" '
     [ .check_runs[] | select(.name == $job) ]
-    | max_by(.check_suite.id // 0)
+    | max_by([(.conclusion // "") != "skipped", (.check_suite.id // 0)])
     | if . == null then "ABSENT" else (.conclusion // "pending") end' 2>/dev/null)"
 jq_exit=$?
 

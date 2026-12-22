@@ -782,6 +782,26 @@ describe('ClickUp Auth Routes', () => {
     const generateValidState = () =>
       jwt.sign({ userId: 'test-user-id', nonce: 'abc123' }, 'test-jwt-secret-for-testing', { expiresIn: '15m' });
 
+    it('does not log the client secret, which ClickUp takes in the address, when the exchange fails', async () => {
+      // no `response`: a timeout or dropped connection, where the route logs the error itself
+      mockAxiosPost.mockImplementationOnce((url: string) => Promise.reject(Object.assign(new Error('socket hang up'), {
+        isAxiosError: true,
+        config: { method: 'post', url },
+        request: { _header: url },
+      })));
+      const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+      const response = await request(app)
+        .post('/api/oauth/clickup/finalize')
+        .send({ code: 'auth-code', state: generateValidState() });
+
+      expect(response.status).toBeGreaterThanOrEqual(400);
+      const written = log.mock.calls.map((c) => c.map((v) => require('util').inspect(v, { depth: 10 })).join(' ')).join('\n');
+      log.mockRestore();
+      expect(written).toContain('socket hang up');
+      expect(written).not.toContain('test-client-secret');
+    });
+
     it('should return 400 if code is missing', async () => {
       const state = generateValidState();
       const response = await request(app)

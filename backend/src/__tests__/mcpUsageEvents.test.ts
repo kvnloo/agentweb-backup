@@ -310,6 +310,66 @@ describe('mcpUsageEventsService', () => {
     ]);
   });
 
+  describe('ENG-3507: Zoma first use in the report', () => {
+    const at = (minute: number) => new Date(Date.UTC(2026, 6, 9, 20, minute));
+    const connect = (store: any, userId: string, product: 'zoma' | 'emma_mcp', minute: number) =>
+      recordMcpConnectionAttempt({ userId, product, authMethod: 'oauth', clientName: 'Claude Code', now: at(minute) } as any, store);
+    const use = (store: any, userId: string, product: 'zoma' | 'emma_mcp', toolName: string, minute: number, clientName = 'Claude Code') =>
+      recordMcpToolUse({ userId, product, authMethod: 'oauth', clientName, toolName, now: at(minute) } as any, store);
+    const firstUse = (store: any, userId: string, toolName: string, minute: number) =>
+      recordMcpFirstToolUse({ userId, product: 'emma_mcp', authMethod: 'oauth', clientName: 'Claude Code', toolName, now: at(minute) } as any, store);
+    const build = (store: any) => buildMcpUsageReport({ start: '2026-07-09', end: '2026-07-09' }, store, async () => new Map());
+
+    it('one Emma and one Zoma user who both called a tool give a rate of 1', async () => {
+      const store = fakeStore();
+      await connect(store, 'emma', 'emma_mcp', 0);
+      await use(store, 'emma', 'emma_mcp', 'create_gtm_plan', 1);
+      await firstUse(store, 'emma', 'create_gtm_plan', 1);
+      await connect(store, 'zoma', 'zoma', 2);
+      await use(store, 'zoma', 'zoma', 'zoma_status', 3);
+      await use(store, 'zoma', 'zoma', 'zoma_ads_report', 4);
+
+      const report = await build(store);
+      expect(report.summary).toMatchObject({ connectedUsers: 2, firstUseUsers: 2, firstUseRate: 1 });
+      expect(report.clients).toEqual([expect.objectContaining({ clientType: 'claude_code', connectedUsers: 2, firstUseUsers: 2 })]);
+      expect(report.users.find((u) => u.userId === 'zoma')).toMatchObject({ firstUsedAt: at(3).toISOString(), firstToolName: 'zoma_status' });
+    });
+
+    it('a Zoma user who never called a tool is connected only', async () => {
+      const store = fakeStore();
+      await connect(store, 'zoma', 'zoma', 0);
+      expect((await build(store)).summary).toMatchObject({ connectedUsers: 1, firstUseUsers: 0, firstUseRate: 0 });
+    });
+
+    it('Zoma use with no recorded Zoma connection cannot push the rate above 1', async () => {
+      const store = fakeStore();
+      await connect(store, 'emma', 'emma_mcp', 0);
+      await firstUse(store, 'emma', 'create_gtm_plan', 1);
+      await use(store, 'zoma-before-eng-3504', 'zoma', 'zoma_status', 2);
+      expect((await build(store)).summary).toMatchObject({ connectedUsers: 1, firstUseUsers: 1, firstUseRate: 1 });
+    });
+
+    it('an Emma user whose first use was before the range still does not count', async () => {
+      const store = fakeStore();
+      await connect(store, 'emma', 'emma_mcp', 0);
+      await use(store, 'emma', 'emma_mcp', 'create_gtm_plan', 1);
+      expect((await build(store)).summary).toMatchObject({ connectedUsers: 1, toolCalls: 1, firstUseUsers: 0 });
+    });
+
+    it('a user of both products counts once, keeps the earliest use, and Emma keeps its client count', async () => {
+      const store = fakeStore();
+      await connect(store, 'both', 'zoma', 0);
+      await use(store, 'both', 'zoma', 'zoma_status', 1, 'OpenAI Codex');
+      await connect(store, 'both', 'emma_mcp', 2);
+      await firstUse(store, 'both', 'create_gtm_plan', 3);
+
+      const report = await build(store);
+      expect(report.summary).toMatchObject({ connectedUsers: 1, firstUseUsers: 1, firstUseRate: 1 });
+      expect(report.users[0]).toMatchObject({ firstUsedAt: at(1).toISOString(), firstToolName: 'zoma_status' });
+      expect(Object.fromEntries(report.clients.map((c) => [c.clientType, c.firstUseUsers]))).toEqual({ claude_code: 1, codex: 1 });
+    });
+  });
+
   it('returns an empty report when there are no events in the requested range', async () => {
     const store = fakeStore();
 

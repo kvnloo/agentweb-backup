@@ -78,6 +78,7 @@ const mockCallLLM = jest.fn().mockResolvedValue({
   choices: [{ message: { content: '{"narrative":"Tool completed successfully.","artifacts":[]}' } }],
 });
 jest.mock('../services/agentModeService', () => ({
+  ADMIN_SKILL_TOOL_NAMES: ['list_all_clients'],
   agentModeService: {
     getFilteredTools: mockGetFilteredTools,
     getAvailableTools: mockGetAvailableTools,
@@ -1364,6 +1365,20 @@ describe('ENG-763 live-voice path does NOT inject a cross-message anti-loop dire
 // for Gemini Live tool calls (e.g. manage_scheduled_chat), mirroring
 // drainActiveSessionGenerations' own tests in gracefulShutdown.test.ts.
 // ---------------------------------------------------------------------------
+describe('admin tools over voice', () => {
+  it('are refused to a caller who is not an admin, without running', async () => {
+    const callbacks = makeCallbacks();
+    mockExecuteTool.mockClear();
+    await startLiveSession('session-voice-admin', 'socket-1', jest.fn(), 'test-user-id');
+
+    callbacks['onmessage']?.({ toolCall: { functionCalls: [{ id: 'fc-admin', name: 'list_all_clients', args: {} }] } });
+    for (let i = 0; i < 10 && !mockSessionSendToolResponse.mock.calls.length; i++) await new Promise((resolve) => setImmediate(resolve));
+
+    expect(mockExecuteTool).not.toHaveBeenCalled();
+    expect(JSON.stringify(mockSessionSendToolResponse.mock.calls)).toContain('requires admin access');
+  });
+});
+
 describe('drainLiveVoiceToolExecutions', () => {
   it('resolves immediately when no live-voice tool call is in flight', async () => {
     const start = Date.now();

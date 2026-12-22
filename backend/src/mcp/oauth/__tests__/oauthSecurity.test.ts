@@ -1,6 +1,9 @@
 import { OAuthDynamoFixture } from './fixtures/dynamo';
 const mockDb = new OAuthDynamoFixture();
-jest.mock('aws-sdk', () => ({ __esModule: true, default: { DynamoDB: { DocumentClient: jest.fn(() => mockDb) } } }));
+// config/aws and services/db run at load (oauthRoutes reaches them through zomaBilling): they call
+// AWS.config.update and construct an S3 client, so the mock has to carry both.
+jest.mock('aws-sdk', () => ({ __esModule: true, S3: jest.fn(() => ({})),
+  default: { config: { update: jest.fn() }, DynamoDB: { DocumentClient: jest.fn(() => mockDb) } } }));
 jest.mock('../../../middleware/auth', () => ({ authenticateToken: jest.fn(), getUserFromToken: jest.fn() }));
 jest.mock('../../../services/mcpUsageEventsService', () => ({
   classifyMcpClient: () => 'hermes', recordMcpOAuthStarted: async () => true,

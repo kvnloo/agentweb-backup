@@ -1,7 +1,7 @@
 import axios from 'axios';
 import { getGoogleAdsCredentials } from '../utils/secretsManager';
 import { resolvePinnedPublicAddress } from '../utils/ssrfGuard';
-import { updateAccountTokens } from './connectedAccountsDb'; // sibling in services/
+import { updateAccountTokens, type ConnectedAccountWithUser } from './connectedAccountsDb'; // sibling in services/
 import { buildUtmSpec, mergeUtmIntoQueryString, mergeUtmIntoUrl, readUtmKeys, utmKeysInQueryString, utmQueryString } from '../utils/adUtm';
 import {
   BidAdjustmentDevice,
@@ -25,6 +25,7 @@ import {
 } from '../utils/googleAdsOfflineConversions';
 import { googleAdsErrorCodes } from './googleAdsOAuthErrors';
 import { assertBidTargetIsAddressable } from './googleAdsBidTargets';
+import { rethrowWithoutRequest, scrubRequestSecrets } from '../utils/scrubHttpError';
 
 const GOOGLE_ADS_API_BASE = 'https://googleads.googleapis.com/v24';
 
@@ -366,6 +367,8 @@ export class GoogleAdsService {
       }
       return response.data;
     } catch (err: any) {
+      // Callers log and pass this error on, so the request (bearer and developer tokens) comes off it first.
+      scrubRequestSecrets(err);
       // Log ONLY the response body — never the error object at large, which carries the
       // full request config including its headers. The body is the part with diagnostic
       // value; the rest is noise at best.
@@ -461,9 +464,10 @@ export class GoogleAdsService {
       this.callApi('POST', `/customers/${customerId}/${resource}:mutate`, accessToken, { operations }, loginCustomerId));
   }
 
-  async batchMutate(customerId: string, accessToken: string, mutateOperations: any[], loginCustomerId?: string): Promise<any> {
+  /** `validateOnly` makes Google check the whole request (all-or-nothing) without applying any of it. */
+  async batchMutate(customerId: string, accessToken: string, mutateOperations: any[], loginCustomerId?: string, opts?: { validateOnly?: boolean }): Promise<any> {
     return this.withConcurrentModificationRetry(() =>
-      this.callApi('POST', `/customers/${customerId}/googleAds:mutate`, accessToken, { mutateOperations }, loginCustomerId));
+      this.callApi('POST', `/customers/${customerId}/googleAds:mutate`, accessToken, { mutateOperations, ...(opts?.validateOnly === true ? { validateOnly: true } : {}) }, loginCustomerId));
   }
 
   /** Jittered backoff between CONCURRENT_MODIFICATION retries (overridable in tests). */
@@ -512,7 +516,7 @@ export class GoogleAdsService {
       }).toString(), {
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         timeout: GOOGLE_ADS_HTTP_TIMEOUT_MS,
-      });
+      }).catch(rethrowWithoutRequest);
       const { access_token, expires_in } = response.data as { access_token: string; expires_in: number };
       await updateAccountTokens(userId, 'google_ads', {
         access_token,
@@ -530,12 +534,13 @@ export class GoogleAdsService {
 
   // ── Account credentials + ownership validation ───────────────────────────
 
-  async getAccountCredentials(userId: string, customerId: string): Promise<GoogleAdsAccountCredentials> {
+  async getAccountCredentials(userId: string, customerId: string, validatedAccount?: ConnectedAccountWithUser): Promise<GoogleAdsAccountCredentials> {
     // Source accounts from the org-shared set so a teammate's Google Ads account
     // shared with the org (sharedWithOrg=true) is usable, not just visible. Each
     // account carries its owner userId so a token refresh updates the owner's record.
     const { getAccountsWithOwnerIncludingOrgShared } = await import('./connectedAccountsDb');
-    const accounts = await getAccountsWithOwnerIncludingOrgShared(userId);
+    const accounts = validatedAccount ? [validatedAccount] : await getAccountsWithOwnerIncludingOrgShared(userId);
+    if (validatedAccount && validatedAccount.userId !== userId) throw this.makeAuthError('Account owner mismatch');
 
     const account = accounts.find(
       (a: any) => a.platform === 'google_ads' && a.config?.customer_id === customerId
@@ -581,7 +586,7 @@ export class GoogleAdsService {
         Authorization: `Bearer ${accessToken}`,
         'developer-token': secrets.developerToken,
       },
-    });
+    }).catch(rethrowWithoutRequest);
 
     const resourceNames: string[] = (response.data as { resourceNames?: string[] }).resourceNames || [];
     if (resourceNames.length === 0) return [];
@@ -678,12 +683,12 @@ export class GoogleAdsService {
     }
   }
 
-  // Enumerate every enabled non-manager leaf under a manager (descendants at any depth,
-  // flattened). login-customer-id must be the manager id for these queries and for all
+  // Enumerate every connectable non-manager leaf under a manager (descendants at any depth,
+  // flattened): ENABLED accounts, plus test accounts, which Google always reports as CLOSED. login-customer-id must be the manager id for these queries and for all
   // later API calls against these leaves.
   private async listManagerLeaves(managerId: string, accessToken: string): Promise<GoogleAdLeaf[]> {
     const results = await this.search(managerId, accessToken,
-      "SELECT customer_client.id, customer_client.descriptive_name, customer_client.currency_code, customer_client.manager, customer_client.status, customer_client.test_account FROM customer_client WHERE customer_client.manager = false AND customer_client.status = 'ENABLED'",
+      "SELECT customer_client.id, customer_client.descriptive_name, customer_client.currency_code, customer_client.manager, customer_client.status, customer_client.test_account FROM customer_client WHERE customer_client.manager = false AND customer_client.status IN ('ENABLED', 'CLOSED')",
       managerId,
     );
     const leaves: GoogleAdLeaf[] = [];
@@ -691,6 +696,8 @@ export class GoogleAdsService {
     for (const r of results) {
       const cc = r.customerClient;
       if (!cc || cc.manager === true) continue;
+      // A closed billable account stays hidden; only an affirmative test flag lets CLOSED through.
+      if (cc.status === 'CLOSED' && cc.testAccount !== true) continue;
       const id = String(cc.id);
       if (id === managerId || seen.has(id)) continue;
       seen.add(id);
@@ -1778,6 +1785,7 @@ export class GoogleAdsService {
         },
       });
     } catch (err: any) {
+      scrubRequestSecrets(err);
       console.error('[GoogleAds] searchLocations error:', JSON.stringify(err?.response?.data ?? err?.message));
       throw err;
     }

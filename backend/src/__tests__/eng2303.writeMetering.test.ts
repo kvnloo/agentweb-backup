@@ -70,7 +70,7 @@ describe('ENG-2303 write metering', () => {
     });
     const res: any = await runZomaTool('zoma_usage', {}, { userId: 'u1' }, { getUsage, now: () => Date.parse('2026-10-12T12:00:00Z') } as any);
     expect(getUsage).toHaveBeenCalledWith('u1', { start: '2026-10-01T00:00:00.000Z', end: '2026-11-01T00:00:00.000Z' });
-    expect(res.summary).toContain('Writes sent to Meta: 2 (confirmed 2');
+    expect(res.summary).toContain('Writes sent to ad platforms: 2 (confirmed 2');
     expect(res.summary).toContain('CREATE CAMPAIGN 999 → CONFIRMED');
     expect(res.summary).toContain('Billing is not enabled yet');
   });

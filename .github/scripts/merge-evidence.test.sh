@@ -1091,6 +1091,34 @@ checkruns "${d}" '[
 run_gate "${d}"
 check 'ENG-3102: a near-miss did-not-verify title still blocks' 1 'Opslane (neutral)'
 
+# ENG-3251 — a fifth abstention wording, seen on #4343/#4141/#4344.
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" '[
+  {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+  '"$(opslane_run neutral "Opslane couldn't verify this commit")"'
+]'
+run_gate "${d}"
+check 'ENG-3251: Opslane could-not-verify abstention does not block' 0 'VERDICT: PASS'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" '[
+  {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+  '"$(opslane_run failure "Opslane couldn't verify this commit")"'
+]'
+run_gate "${d}"
+check 'ENG-3251: an Opslane failure with the could-not-verify title still blocks' 1 'Opslane (failure)'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" '[
+  {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+  '"$(opslane_run neutral "Opslane couldn't verify")"'
+]'
+run_gate "${d}"
+check 'ENG-3251: a near-miss could-not-verify title still blocks' 1 'Opslane (neutral)'
+
 cr_run() { # $1 conclusion, $2 title
   printf '{"name":"CodeRabbit","app":{"slug":"coderabbitai"},"status":"completed","conclusion":"%s","output":{"title":"%s"}}' "$1" "$2"
 }
@@ -1854,6 +1882,163 @@ checkruns "${d}" '[
 MERGE_EVIDENCE_NOW="$(date -u -d 2026-11-11T10:00:00Z +%s)" run_gate "${d}"
 check 'ENG-2944: a hung Opslane run is still dropped (pass 5 unchanged)' 0 'VERDICT: PASS'
 check_absent 'ENG-2944: a hung Opslane run gets no carry-forward line' 'OPSLANE_CARRY_FORWARD'
+
+# ---------------------------------------------------------------------------
+# ENG-3481 — the draft discriminator default is per repository
+# ---------------------------------------------------------------------------
+#
+# The portal's tests.yml has no `Detect changed projects` job, so the single
+# global default returned NO_EVIDENCE for every portal PR. Its draft-only job is
+# `static-checks` (`if: github.event.pull_request.draft == false`, no `needs`,
+# no path filter). The fixture is the job set of
+# agentweb-customer-portal#1364 at b13376c1a, trimmed.
+
+PORTAL_REPO='AgentWebPro/agentweb-customer-portal'
+
+PORTAL_HEALTHY_RUNS='[
+  {"name":"static-checks","status":"completed","conclusion":"success"},
+  {"name":"test-shards (1)","status":"completed","conclusion":"success"},
+  {"name":"test-shards (2)","status":"completed","conclusion":"success"},
+  {"name":"test-build","status":"completed","conclusion":"success"},
+  {"name":"CI script tests","status":"completed","conclusion":"success"},
+  {"name":"Suite ran against this head","status":"completed","conclusion":"success"},
+  {"name":"CodeRabbit","status":"completed","conclusion":"success"}
+]'
+
+PORTAL_DRAFT_RUN_RUNS='[
+  {"name":"static-checks","status":"completed","conclusion":"skipped"},
+  {"name":"test-shards","status":"completed","conclusion":"skipped"},
+  {"name":"test-build","status":"completed","conclusion":"skipped"},
+  {"name":"CI script tests","status":"completed","conclusion":"skipped"}
+]'
+
+# run_gate_repo <dir> <repo> [NAME=value ...] — the gate with no discriminator
+# override unless one is passed, so the default under test is what decides.
+run_gate_repo() {
+  local dir="$1" repo="$2"
+  shift 2
+  LAST_OUTPUT="$(env -u MERGE_EVIDENCE_DRAFT_JOB "$@" \
+    MERGE_EVIDENCE_MOCK_DIR="${dir}" REPO="${repo}" PR_NUMBER='1364' GH_TOKEN='mock' \
+    bash "${GATE_SCRIPT}" 2>&1)"
+  LAST_EXIT=$?
+}
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "${PORTAL_HEALTHY_RUNS}"
+changed_files "${d}" 'src/pages/Settings.tsx'
+run_gate_repo "${d}" "${PORTAL_REPO}"
+check 'ENG-3481: a ready portal PR with a full green run passes with no override' 0 'VERDICT: PASS'
+
+# GitHub repo names are case-insensitive; a lowercased REPO is the same repo.
+run_gate_repo "${d}" 'agentwebpro/agentweb-customer-portal'
+check 'ENG-3481: the portal default does not depend on the case of REPO' 0 'VERDICT: PASS'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE' true
+checkruns "${d}" "${PORTAL_DRAFT_RUN_RUNS}"
+changed_files "${d}" 'src/pages/Settings.tsx'
+run_gate_repo "${d}" "${PORTAL_REPO}"
+check 'ENG-3481: a draft portal PR is NO_EVIDENCE and names the portal discriminator' 3 "'static-checks'"
+
+# Ready-flipped, but the only run at the head is the draft-time one.
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "${PORTAL_DRAFT_RUN_RUNS}"
+changed_files "${d}" 'src/pages/Settings.tsx'
+run_gate_repo "${d}" "${PORTAL_REPO}"
+check 'ENG-3481: a portal head whose draft-gated jobs all skipped is NO_EVIDENCE' 3 "'static-checks' is skipped"
+
+# The #1184 shape: a handful of check-runs, none of them the discriminator.
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" '[
+  {"name":"CodeRabbit","status":"completed","conclusion":"success"},
+  {"name":"Vercel","status":"completed","conclusion":"success"}
+]'
+changed_files "${d}" 'src/pages/Settings.tsx'
+run_gate_repo "${d}" "${PORTAL_REPO}"
+check 'ENG-3481: a portal head with no discriminator run is NO_EVIDENCE' 3 "'static-checks' is not present"
+
+# A portal-shaped run does not become evidence for agentweb: that default is
+# unchanged and still fails closed on its own job being absent.
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "${PORTAL_HEALTHY_RUNS}"
+changed_files "${d}" 'partner-portal/src/App.tsx'
+run_gate_repo "${d}" 'AgentWebPro/agentweb'
+check 'ENG-3481: agentweb still requires Detect changed projects' 3 "'Detect changed projects' is not present"
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "${HEALTHY_RUNS}"
+changed_files "${d}" 'partner-portal/src/App.tsx'
+run_gate_repo "${d}" 'AgentWebPro/agentweb'
+check 'ENG-3481: the agentweb default still passes a healthy agentweb run' 0 'VERDICT: PASS'
+
+# An explicit override outranks the per-repo default, in both directions.
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "${PORTAL_HEALTHY_RUNS}"
+changed_files "${d}" 'src/pages/Settings.tsx'
+run_gate_repo "${d}" "${PORTAL_REPO}" MERGE_EVIDENCE_DRAFT_JOB='Renamed job'
+check 'ENG-3481: MERGE_EVIDENCE_DRAFT_JOB overrides the portal default and fails closed' 3 "'Renamed job' is not present"
+
+# ---------------------------------------------------------------------------
+# ENG-3493 — a draft-time run can have the higher check-suite id
+# ---------------------------------------------------------------------------
+#
+# agentweb#4650 at b7d8dbcf9, trimmed: a push to the draft and the ready flip
+# started two Build runs in the same second. Both completed, so neither is
+# superseded, and the draft-time run (all skipped) got the higher suite id.
+
+# race_runs <discriminator conclusion> <backend build conclusion> of the ready run
+race_runs() {
+  printf '[
+    {"id":157186829022,"app":{"id":15368},"check_suite":{"id":137576182381},"name":"Backend build","status":"completed","conclusion":"skipped"},
+    {"id":157186827775,"app":{"id":15368},"check_suite":{"id":137576182381},"name":"Detect changed projects","status":"completed","conclusion":"skipped"},
+    {"id":157186979641,"app":{"id":15368},"check_suite":{"id":137576179751},"name":"Backend build","status":"completed","conclusion":"%s"},
+    {"id":157186819799,"app":{"id":15368},"check_suite":{"id":137576179751},"name":"Detect changed projects","status":"completed","conclusion":"%s"},
+    {"id":157186822423,"app":{"id":15368},"check_suite":{"id":137576182184},"name":"dev.md fragment guard","status":"completed","conclusion":"success"}
+  ]' "$2" "$1"
+}
+
+RACE_WFRUNS='[
+  {"id":50920214342,"workflow_id":191827888,"run_number":9001,"run_attempt":1,"status":"completed","conclusion":"success","check_suite_id":137576179751},
+  {"id":50920215386,"workflow_id":191827888,"run_number":9002,"run_attempt":1,"status":"completed","conclusion":"skipped","check_suite_id":137576182381}
+]'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "$(race_runs success success)"
+workflowruns "${d}" "${RACE_WFRUNS}"
+changed_files "${d}" 'backend/src/__tests__/eng3372.zomaErrorPageBoundary.test.ts'
+run_gate_repo "${d}" 'AgentWebPro/agentweb'
+check 'ENG-3493: a newer draft-time run does not hide a green ready run' 0 'VERDICT: PASS'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "$(race_runs success failure)"
+workflowruns "${d}" "${RACE_WFRUNS}"
+changed_files "${d}" 'backend/src/index.ts'
+run_gate_repo "${d}" 'AgentWebPro/agentweb'
+check 'ENG-3493: a failed ready run behind a newer draft-time run is FAIL' 1 'Backend build (failure)'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "$(race_runs cancelled skipped)"
+workflowruns "${d}" "${RACE_WFRUNS}"
+changed_files "${d}" 'backend/src/index.ts'
+run_gate_repo "${d}" 'AgentWebPro/agentweb'
+check 'ENG-3493: a cancelled ready discriminator is still NO_EVIDENCE' 3 'was CANCELLED'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "$(race_runs skipped skipped)"
+workflowruns "${d}" "${RACE_WFRUNS}"
+changed_files "${d}" 'backend/src/index.ts'
+run_gate_repo "${d}" 'AgentWebPro/agentweb'
+check 'ENG-3493: two draft-time runs and no real one is NO_EVIDENCE' 3 'is a draft-time run'
 
 printf '\n%s tests, %s failed\n' "${TESTS_RUN}" "${TESTS_FAILED}"
 [ "${TESTS_FAILED}" -eq 0 ]

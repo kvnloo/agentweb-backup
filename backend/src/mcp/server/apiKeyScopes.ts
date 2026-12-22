@@ -31,6 +31,11 @@ export const API_KEY_SCOPE_EMAIL_READ = 'email:read';
 export const API_KEY_SCOPE_SMARTLEAD_READ = 'smartlead:read';
 export const API_KEY_SCOPE_SMARTLEAD_CONTROL = 'smartlead:control';
 /**
+ * Lemlist over MCP. Opt-in like the Smartlead scopes, and for `aw_` keys only. `lemlist:read` reads the user's own Lemlist campaigns,
+ * sequences, mailboxes, numbers and reply settings, and previews a push. Adding contacts and changing a campaign are never offered over MCP.
+ */
+export const API_KEY_SCOPE_LEMLIST_READ = 'lemlist:read';
+/**
  * Org memory writes over MCP (ENG-2840 wave 2, W2-2). Opt-in like the others, and for `aw_` keys only: what an org memory says is put into
  * EVERY member's Emma prompt, so the person who owns the account decides which keys may call `save_org_memory` and `delete_org_memory` by
  * minting a scoped key. A signed-in OAuth client does not get it. Reading org memory (`list_memories`, scope org) and the user's own
@@ -53,10 +58,64 @@ export const API_KEY_SCOPE_MEMORY_ORG = 'memory:org';
  * those agent-run tools out of an outside agent's allowlist is the control for that.
  */
 export const API_KEY_SCOPE_GTM_EMAIL = 'gtm:email';
+/**
+ * Publishing directly over MCP (ENG-2840): a live social post or blog article, or a change to a customer's live landing page, including
+ * rolling a publish back. Opt-in like the others, and for `aw_` keys only: it acts in public, so the person who owns the account decides
+ * which keys may do it by
+ * minting a scoped key. A signed-in OAuth client does not get it, and a delegated (admin-as-customer) session cannot grant it. It is asked
+ * for per CALL, not per tool: a preview (`publish` not true) needs no scope. Enforced, with limits and an audit line, in
+ * externalPublishGate.ts for every call its `liveAction` names.
+ *
+ * It controls the publishing TOOLS, not every way an outside agent can cause a post: a key that may start an Emma agent run, or create a
+ * schedule that requires a publish tool, publishes through Emma or the schedule with no scope and no cap (see agentExecutionTools.ts).
+ */
+export const API_KEY_SCOPE_CONTENT_PUBLISH = 'content:publish';
+/**
+ * Knowledge-base writes over MCP for outside agents (ENG-3250), for `aw_` keys only. These are an extra, narrow way in: the three KB
+ * write tools stay callable by `tools:execute` keys and OAuth clients exactly as before. A key that holds `knowledge:write` (create and
+ * update: `create_knowledge_base_file`, `update_knowledge_base_file_content`) or `knowledge:delete` (`delete_knowledge_base_file`, never
+ * implied by `knowledge:write`) but not `tools:execute` may call the matching tools, and `list_knowledge_bases` to find a kb_id (registry
+ * `narrowScope`).
+ *
+ * A new key that holds either one is refused `tools:execute` and every other scope when it is minted (knowledgeScopeConflict, enforced in
+ * agentApiKeyService.generateKey): it may hold `tools:read` and nothing else, so it can never start an Emma run (which reaches Emma's own
+ * KB tools ungated). A narrow knowledge key must name a `request_ref`, its stored key and org are re-checked, and every call to the three
+ * tools, by anyone, writes an audit line (mcp/server/kbWriteGate.ts).
+ */
+export const API_KEY_SCOPE_KNOWLEDGE_WRITE = 'knowledge:write';
+export const API_KEY_SCOPE_KNOWLEDGE_DELETE = 'knowledge:delete';
+export const KNOWLEDGE_API_KEY_SCOPES: readonly string[] = [API_KEY_SCOPE_KNOWLEDGE_WRITE, API_KEY_SCOPE_KNOWLEDGE_DELETE];
+/** The only scopes a knowledge key may hold besides the knowledge scopes themselves. */
+const KNOWLEDGE_KEY_COMPANION_SCOPES: readonly string[] = [API_KEY_SCOPE_READ];
+
+/**
+ * The scope a key that asks for `scopes` may not hold together with a knowledge scope, or null when the set is allowed. A set with no
+ * knowledge scope is always allowed here. An empty or missing set means the defaults, which hold no knowledge scope.
+ */
+export function knowledgeScopeConflict(scopes: readonly string[] | undefined): string | null {
+  if (scopes === undefined || !scopes.some((s) => KNOWLEDGE_API_KEY_SCOPES.includes(s))) return null;
+  // Compared with undefined, not truthiness: an empty-string scope is a conflict too.
+  const conflict = scopes.find((s) => !KNOWLEDGE_API_KEY_SCOPES.includes(s) && !KNOWLEDGE_KEY_COMPANION_SCOPES.includes(s));
+  return conflict === undefined ? null : conflict;
+}
+/** Thrown when a key is asked for with scopes that may not be held together (agentApiKeyService.generateKey). Nothing is stored. */
+export class ApiKeyScopeConflictError extends Error {
+  constructor(readonly scope: string) {
+    super(`A key that holds ${KNOWLEDGE_API_KEY_SCOPES.join(' or ')} may hold only ${KNOWLEDGE_KEY_COMPANION_SCOPES.join(', ')} besides; '${scope}' is not allowed with them.`);
+    this.name = 'ApiKeyScopeConflictError';
+  }
+}
+
 export const DEFAULT_API_KEY_SCOPES = [API_KEY_SCOPE_READ, API_KEY_SCOPE_EXECUTE];
 
+/**
+ * The scopes a key record grants. Only a record with no `scopes` attribute at all (undefined: a key from before scopes existed) gets the
+ * defaults. A stored value that is present but not a list (null, a string, an object, a set) is a malformed grant and grants nothing
+ * (ENG-3441): reading it as the defaults would hand read+execute to a key nobody granted them to.
+ */
 export function effectiveApiKeyScopes(scopes: unknown): string[] {
-  return Array.isArray(scopes) ? scopes.filter((s): s is string => typeof s === 'string') : [...DEFAULT_API_KEY_SCOPES];
+  if (scopes === undefined) return [...DEFAULT_API_KEY_SCOPES];
+  return Array.isArray(scopes) ? scopes.filter((s): s is string => typeof s === 'string') : [];
 }
 
 export interface ScopeDenial {
@@ -73,7 +132,7 @@ function toolNameOf(message: unknown): string {
   return typeof name === 'string' ? name : '';
 }
 
-type ToolLookup = (name: string) => { readOnly?: boolean; requiredScope?: string; apiKeyOnly?: boolean } | undefined;
+type ToolLookup = (name: string) => { readOnly?: boolean; requiredScope?: string; apiKeyOnly?: boolean; narrowScope?: string | readonly string[] } | undefined;
 
 export function requiredScopeForTool(name: string, lookup: ToolLookup): string {
   const tool = lookup(name);
@@ -131,7 +190,12 @@ export function findScopeDenial(body: unknown, granted: string[], lookup: ToolLo
     if ((message as any)?.method !== 'tools/call') continue;
     const tool = toolNameOf(message);
     const requiredScope = requiredScopeForTool(tool, lookup);
-    if (!scopeSatisfies(granted, requiredScope)) return { tool, requiredScope };
+    if (scopeSatisfies(granted, requiredScope)) continue;
+    // ENG-3250: a tool with a narrow scope also admits a key that holds just that scope (or one of them).
+    const narrowScope = lookup(tool)?.narrowScope;
+    const narrowScopes = narrowScope === undefined ? [] : typeof narrowScope === 'string' ? [narrowScope] : narrowScope;
+    if (narrowScopes.some((s) => granted.includes(s))) continue;
+    return { tool, requiredScope };
   }
   return null;
 }

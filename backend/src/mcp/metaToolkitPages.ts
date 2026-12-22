@@ -3,7 +3,7 @@
  *
  *   ads_get_ad_account_pages     Pages the ad account can promote
  *   ads_get_pages_for_business   Pages owned by / shared with the ad account's Meta business
- *   ads_get_user_pages           Pages the connected Meta user manages (no page tokens returned)
+ *   ads_get_user_pages           Pages the connected Meta user manages, else its Business Manager-granted Pages (ENG-3244; no page tokens returned)
  *   ads_get_ig_accounts          Instagram accounts usable by the ad account
  *   ads_get_ig_media             Recent media of one of those Instagram accounts
  *   ads_library_search           Public Meta Ad Library search
@@ -46,7 +46,7 @@ export const META_PAGES_TOOL_DEFINITIONS = [
   },
   {
     name: 'ads_get_user_pages',
-    description: 'Read-only list of Facebook Pages the connected Meta user manages, with their tasks. Page access tokens are never returned.',
+    description: 'Read-only list of Facebook Pages the connected Meta user manages, with their tasks. If none are listed, falls back to Pages granted through Business Manager (result has source: "granular_scopes" and may be incomplete). Page access tokens are never returned.',
     inputSchema: { type: 'object', properties: { ...ACCOUNT_PROP, ...LIMIT_PROP }, additionalProperties: false },
   },
   {
@@ -95,6 +95,8 @@ export const PAGES_PATH_RE = /^(act_\d+(\/(promote_pages|instagram_accounts))?|\
 export interface MetaPagesDeps {
   /** Read-only Graph GET of an allow-listed path (PAGES_PATH_RE) with the account's own token. */
   readGraph: (userId: string, accountId: string, path: string, params: Record<string, string>) => Promise<any>;
+  /** Business Manager-granted Pages (debug_token granular pages_show_list), at most `limit` read. Throws on lookup failure. */
+  readGrantedPages: (userId: string, accountId: string, limit: number) => Promise<{ pages: any[]; total: number; incomplete: boolean }>;
 }
 
 /** Unverified: third-party guides say the Ad Library API needs the Facebook user to have confirmed their identity (facebook.com/ID). */
@@ -106,7 +108,16 @@ const defaultDeps: MetaPagesDeps = {
     const { agentModeService } = await import('../services/agentModeService');
     return agentModeService.readToolkitMetaPagesGraph(userId, accountId, path, params);
   },
+  readGrantedPages: async (userId, accountId, limit) => {
+    const { agentModeService } = await import('../services/agentModeService');
+    return agentModeService.readToolkitMetaGrantedPages(userId, accountId, limit);
+  },
 };
+
+const PROMOTE_PAGES_EMPTY_NOTE =
+  'Meta returned no promotable Pages for this ad account. promote_pages can omit Pages granted through Business Manager; try ads_get_user_pages to list the Pages the connected user was granted.';
+const GRANTED_PAGES_NOTE =
+  'me/accounts returned no Pages, so these are the Pages granted to this connection through Business Manager (Meta granular pages_show_list). Page tasks are not available for them.';
 
 function parseLimit(raw: unknown): string {
   if (raw === undefined) return '25';
@@ -149,7 +160,8 @@ export async function runMetaPagesTool(name: MetaPagesToolName, userId: string, 
   switch (name) {
     case 'ads_get_ad_account_pages': {
       const res = await read(`${acct}/promote_pages`, { fields: PAGE_FIELDS, limit });
-      return { account_id: accountId, pages: rows(res), ...truncation(res, limit) };
+      const pages = rows(res);
+      return { account_id: accountId, pages, ...truncation(res, limit), ...(pages.length ? {} : { note: PROMOTE_PAGES_EMPTY_NOTE }) };
     }
     case 'ads_get_pages_for_business': {
       const account = await read(acct, { fields: 'business{id,name}' });
@@ -171,7 +183,26 @@ export async function runMetaPagesTool(name: MetaPagesToolName, userId: string, 
       const res = await read('me/accounts', { fields: USER_PAGE_FIELDS, limit });
       // Defence in depth: me/accounts can carry page access tokens; never return them.
       const pages = rows(res).map(({ access_token: _t, ...p }: any) => p);
-      return { account_id: accountId, pages, ...truncation(res, limit) };
+      if (pages.length || res?.paging?.next) return { account_id: accountId, pages, ...truncation(res, limit) };
+      // ENG-3244: Business Manager-granted Pages are missing from me/accounts; use the same
+      // granular-scope lookup as the Meta connect check. A failed lookup is reported, never a confirmed zero.
+      let granted: { pages: any[]; total: number; incomplete: boolean };
+      try {
+        granted = await deps.readGrantedPages(userId, accountId, Number(limit));
+      } catch (error: any) {
+        const detail = String(error?.message || 'Meta request failed').slice(0, 300);
+        return { account_id: accountId, pages: [], source: 'granular_scopes', incomplete: true, note: `me/accounts returned no Pages and the Business Manager Page lookup failed (${detail}), so Page access is unknown.` };
+      }
+      const fallbackPages = (Array.isArray(granted?.pages) ? granted.pages : []).map(({ access_token: _t, ...p }: any) => p);
+      const truncated = Number(granted?.total) > Number(limit);
+      return {
+        account_id: accountId,
+        pages: fallbackPages,
+        source: 'granular_scopes',
+        ...(granted?.incomplete ? { incomplete: true } : {}),
+        ...(truncated ? { truncated: true } : {}),
+        note: `${GRANTED_PAGES_NOTE}${granted?.incomplete ? ' Some granted Pages could not be read, so the list is incomplete.' : ''}${truncated ? ` Only the first ${limit} of ${granted.total} granted Pages were read.` : ''}`,
+      };
     }
     case 'ads_get_ig_accounts': {
       const res = await read(`${acct}/instagram_accounts`, { fields: IG_ACCOUNT_FIELDS, limit });

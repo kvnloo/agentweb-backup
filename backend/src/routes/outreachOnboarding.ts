@@ -102,8 +102,9 @@ async function resolveInviteCharLimit(userId: string): Promise<number> {
     const { linkedInOutreachService } = await import(
       "../services/linkedInOutreachService"
     );
-    const accountIds =
-      await linkedInOutreachService.listUserOwnedUnipileAccountIds(userId);
+    const accountIds = await linkedInOutreachService.listUserOwnedUnipileAccountIds(userId, {
+      oneNamePerAccount: true,
+    });
     // 0 owned → free default; >1 → ambiguous sender, stay safe at free.
     if (accountIds.length !== 1) return DEFAULT_INVITE_CHAR_LIMIT;
     return await linkedInOutreachService.getInviteCharLimitForAccount(

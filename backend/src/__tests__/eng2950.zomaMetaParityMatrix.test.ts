@@ -28,6 +28,7 @@ import officialInventory from './__fixtures__/officialMetaAdsMcpTools.json';
 import { getMetaToolkitManifest } from '../mcp/metaToolkitManifest';
 import { GOOGLE_TOOLKIT_TOOL_NAMES } from '../mcp/googleToolkitManifest';
 import { ZOMA_META_PARITY_MATRIX, formatParitySummary } from '../mcp/zomaMetaParityMatrix';
+import { zomaUnavailableToolMessage } from '../mcp/zomaUnavailableTools';
 
 describe('ENG-2950 Zoma ↔ Meta Ads MCP parity matrix', () => {
   const manifest = getMetaToolkitManifest();
@@ -51,6 +52,14 @@ describe('ENG-2950 Zoma ↔ Meta Ads MCP parity matrix', () => {
       }
     }
     expect(problems).toEqual([]);
+  });
+
+  // getMetaToolkitManifest() is the unfiltered list; a tool hidden from every caller is not coverage (ENG-3291).
+  it('no covered row points at a tool that is refused for every customer, even with catalogs on', () => {
+    const refused = ZOMA_META_PARITY_MATRIX
+      .filter((row) => row.status === 'covered' && zomaUnavailableToolMessage(row.zoma!.tool, true) !== null)
+      .map((row) => row.metaTool);
+    expect(refused).toEqual([]);
   });
 
   it('covers exactly the 88 tool names published across the seven official categories', () => {

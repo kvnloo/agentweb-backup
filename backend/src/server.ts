@@ -1,4 +1,5 @@
 import { requireActiveEvaluation } from './services/evaluationPolicy';
+import { startLemlistSettingsRefresh } from './services/lemlistSettings';
 import { evaluationSocketDecision } from './utils/socketEvaluationAuth';
 import { installSandboxMetaInterceptorAtBoot } from './services/sandbox/bootstrap';
 import app from './app';
@@ -8,12 +9,13 @@ import { DRAIN_CEILING_MS } from './utils/shutdownConstants';
 import { agentModeService } from './services/agentModeService';
 import { generateMarketingResponseWorkerService } from './services/generateMarketingResponseWorkerService';
 import dotenv from 'dotenv';
-import { getJwtSecret, assertJwtSecretAtBoot } from './config/jwt';
+import { assertJwtSecretAtBoot } from './config/jwt';
 import { logServiceSecretResolutionAtBoot } from './middleware/serviceAuth';
 import bcrypt from 'bcryptjs';
 import http from 'http';
 import { Server, Socket } from 'socket.io';
-import jwt from 'jsonwebtoken';
+import { verifyLoginToken } from './utils/loginToken';
+import { delegateTokenStillStands } from './middleware/auth';
 import { chatbotDb } from './services/chatbotService';
 import { userDb } from './services/db';
 import { registerIo } from './services/sessionSockets';
@@ -22,7 +24,7 @@ import {
   sendAudioChunk,
   sendAudioStreamEnd,
   sendTextTurn,
-  closeLiveSession,
+  closeLiveSessionsOfSocket,
   hasLiveSession,
   drainLiveVoiceToolExecutions,
 } from './services/liveVoiceService';
@@ -32,6 +34,7 @@ import {
   registerLiveStartHandler,
   authenticateConversableSocket,
 } from './services/liveVoiceSocket';
+import { confirmDelegateVoiceEvent, watchDelegateSocket } from './services/delegateSocketGuard';
 import {
   ONBOARDING_TELEMETRY_EVENTS,
   recordOnboardingEvent,
@@ -123,7 +126,7 @@ io.use(async (socket, next) => {
 
   if (token) {
     try {
-      const decoded = jwt.verify(token, getJwtSecret()) as {
+      const decoded = verifyLoginToken<{
         userId?: string;
         email?: string;
         sv?: number;
@@ -131,7 +134,7 @@ io.use(async (socket, next) => {
         delegateAccess?: unknown;
         _svc?: boolean;
         isAdmin?: boolean;
-      };
+      }>(token);
 
       // Sandbox principals stream Emma over this socket like any customer, on the
       // same policy check as the HTTP layer; the primary record is read by email
@@ -139,14 +142,20 @@ io.use(async (socket, next) => {
       const evaluationDecision = await evaluationSocketDecision(decoded, requireActiveEvaluation,
         async claims => (typeof claims.email === 'string' ? userDb.getUserByEmailConsistent(claims.email) : null));
       if (evaluationDecision === 'deny') return next(new Error('Authentication error'));
+
+      // A delegate token gets the same account checks as over HTTP, a sandbox one included: the policy above does not read its delegator.
+      if (decoded.delegateAccess && !(await delegateTokenStillStands(token))) {
+        return next(new Error('Authentication error'));
+      }
+
       if (evaluationDecision === 'allow') {
         socket.data.user = decoded;
         return next();
       }
 
       // Enforce session versioning for normal user tokens so a password change
-      // disconnects other devices' sockets too. Delegate/service tokens are
-      // exempt (same policy as the HTTP auth middleware).
+      // disconnects other devices' sockets too. Delegate tokens are checked
+      // above; service tokens are exempt (same policy as the HTTP auth middleware).
       //
       // Use `<` (token behind server), NOT `!==`: getUserById reads an
       // eventually-consistent GSI, so a freshly-issued token (higher `sv`) must
@@ -180,11 +189,14 @@ io.use(async (socket, next) => {
 io.on('connection', (socket: Socket) => {
   console.log('Client connected:', socket.id);
 
+  // ENG-2840: a delegate socket is re-checked for as long as it stays open.
+  watchDelegateSocket(socket);
+
   // Auto-join user-specific room for targeted broadcasts
   try {
     const token = socket.handshake.auth.token;
     if (token) {
-      const decoded = jwt.verify(token, getJwtSecret()) as { userId: string };
+      const decoded = verifyLoginToken(token);
       if (decoded.userId) {
         socket.join(`user:${decoded.userId}`);
       }
@@ -200,11 +212,7 @@ io.on('connection', (socket: Socket) => {
   socket.on('disconnect', (reason: string) => {
     console.log('Client disconnected:', socket.id, 'Reason:', reason);
     // Clean up any live voice sessions owned by this socket
-    socket.data.liveSessions?.forEach((sessionId: string) => {
-      if (hasLiveSession(sessionId)) {
-        closeLiveSession(sessionId, socket.id);
-      }
-    });
+    closeLiveSessionsOfSocket(socket.id);
   });
 
   // ---------------------------------------------------------------------------
@@ -235,6 +243,7 @@ io.on('connection', (socket: Socket) => {
   socket.on('live:text', async ({ sessionId, text }: { sessionId: string; text: string }) => {
     try {
       console.log(`[liveVoice] live:text received for session ${sessionId}, hasSession=${hasLiveSession(sessionId)}`);
+      if (!(await confirmDelegateVoiceEvent(socket, sessionId))) return;
       await sendTextTurn(sessionId, text, socket.id);
     } catch (err: any) {
       console.error(`[liveVoice] live:text error for session ${sessionId}:`, err?.message);
@@ -488,6 +497,9 @@ const runDrain = async (reason: string): Promise<void> => {
   // 6.5. Flush OTel spans (ENG-141) — best-effort, never rejects, no-op when
   //      tracing is off. Deploy-killed runs are exactly the traces we need.
   await (await import('./observability/tracing')).flushTelemetry();
+
+  // 6.6. A sign-up attribution record still being queued or sent (ENG-3386).
+  await (await import('./services/signupAttributionService')).settleSignupAttribution();
 };
 
 // Graceful shutdown handler
@@ -611,6 +623,8 @@ createTestAccount().then(async () => {
 
   server.listen(port, async () => {
     console.log(`Server is running on port ${port}`);
+    // Lemlist's switches and marker secret may come from Secrets Manager; loading never throws and never blocks startup.
+    const lemlistSettings = startLemlistSettingsRefresh();
     console.log(`WebSocket server is ready`);
     console.log(`Test account email: ${process.env.TEST_EMAIL}`);
 
@@ -857,6 +871,83 @@ createTestAccount().then(async () => {
         console.error('[SmartleadPush] Failed to initialize the resumer:', error);
       }
 
+      // Lemlist: the hourly event poll behind the Lemlist webhooks (replies, bounces, unsubscribes; a real reply also stops the lead in the
+      // customer's other Lemlist campaigns). A no-op unless LEMLIST_INTEGRATION_ENABLED=true; NOT behind the push kill switch.
+      try {
+        const { pollLemlistEvents } = await import('./services/lemlistRuntime');
+        const { lemlistMarkerSecretWarning } = await import('./services/lemlistMarkers');
+        await lemlistSettings;
+        const markerWarning = lemlistMarkerSecretWarning();
+        if (markerWarning) console.error(markerWarning);
+        setTimeout(() => {
+          let polling = false; // never overlap two passes
+          const poll = () => {
+            if (!isCronEnabled() || polling) return;
+            polling = true;
+            cronJobRegistry.track('LemlistEventPoll', pollLemlistEvents())
+              .catch(e => console.error('[LemlistPoll] Poll error:', e))
+              .finally(() => { polling = false; });
+          };
+          poll();
+          setInterval(poll, 60 * 60 * 1000);
+        }, 25 * 60 * 1000);
+        console.log('[LemlistPoll] Event poll initialized — hourly, first pass in 25 minutes (active only when LEMLIST_INTEGRATION_ENABLED=true)');
+      } catch (error) {
+        console.error('[LemlistPoll] Failed to initialize:', error);
+      }
+
+      // ENG-3386: sign-up attribution records still waiting for the measurement service (a deploy or an outage kept them from going out).
+      // Every 10 minutes; a no-op until the service is set up. The first pass waits 90 seconds so a restart is not busy with it.
+      try {
+        const { recoverSignupAttribution } = await import('./services/signupAttributionService');
+        setTimeout(() => {
+          const pass = () => {
+            if (!isCronEnabled()) return;
+            cronJobRegistry.track('SignupAttributionRecovery', recoverSignupAttribution()).catch(e => console.error('[signup-attribution] recovery pass error:', e));
+          };
+          pass();
+          setInterval(pass, 10 * 60 * 1000).unref();
+        }, 90 * 1000).unref();
+      } catch (error) {
+        console.error('[signup-attribution] Failed to start the recovery:', error);
+      }
+
+      // HubSpot activity sync (hubspotActivitySync.ts): events not processed when they were queued, retries, and anything an instance left when it stopped.
+      // Every minute; nothing happens for an account that has not been switched on, or while the operator kill switch is on.
+      try {
+        const { runHubSpotActivitySweep } = await import('./services/hubspotActivitySync');
+        setTimeout(() => {
+          const pass = () => {
+            if (!isCronEnabled()) return;
+            cronJobRegistry.track('HubSpotActivitySweep', runHubSpotActivitySweep()).catch(e => console.error('[hubspotActivity] sweep error:', e?.name));
+          };
+          pass();
+          setInterval(pass, 60 * 1000).unref();
+        }, 120 * 1000).unref();
+      } catch (error) {
+        console.error('[hubspotActivity] Failed to start the sweep:', (error as Error)?.name);
+      }
+
+      // Zoma daily key usage: the preceding UTC day is reported once, from 00:05 UTC. A check every 15 minutes (not a timer for exactly 00:05) so that a deploy, a restart or a failed read
+      // around 00:05 is retried for up to six hours; it does something only for the one instance that wins the day's conditional claim.
+      try {
+        const { recordPreviousDayKeyUsage } = await import('./services/signupAttributionService');
+        let usageBusy = false;
+        setInterval(async () => {
+          if (!isCronEnabled() || usageBusy) return;
+          usageBusy = true;
+          try {
+            await cronJobRegistry.track('ZomaDailyKeyUsage', recordPreviousDayKeyUsage());
+          } catch (error) {
+            console.warn('[zoma-daily-usage] job failed:', error instanceof Error ? error.name : 'UnknownError');
+          } finally {
+            usageBusy = false;
+          }
+        }, 15 * 60 * 1000).unref();
+      } catch (error) {
+        console.warn('[zoma-daily-usage] setup failed:', error instanceof Error ? error.name : 'UnknownError');
+      }
+
       // ENG-3131: day-3 "your Zoma trial ends soon" email, once per trial. Hourly; a no-op until
       // ZOMA_BILLING_ENABLED=true. The marker lives on the Stripe subscription (no new table).
       setTimeout(() => {
@@ -1077,6 +1168,20 @@ createTestAccount().then(async () => {
         console.log(`[scheduledRunReconciler] Initialized — sweeping every ${Math.round(RECONCILE_INTERVAL_MS / 60000)} min`);
       } catch (error) {
         console.error('[scheduledRunReconciler] Failed to initialize:', error);
+      }
+
+      // ENG-3394: same backstop for portal timeout-resume rounds. The boot sweep adopts rounds the
+      // draining instance released (at once) or a dead one left behind (stale heartbeat); the
+      // interval catches the rest. Rounds it starts are tracked by the drain like any other.
+      try {
+        const { reconcileTimeoutResumeRounds, RECONCILE_INTERVAL_MS } = await import('./controllers/agentModeController');
+        cronJobRegistry.track('timeoutResumeReconciler', reconcileTimeoutResumeRounds());
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('timeoutResumeReconciler', reconcileTimeoutResumeRounds());
+        }, RECONCILE_INTERVAL_MS);
+      } catch (error) {
+        console.error('[timeoutResumeReconciler] Failed to initialize:', error);
       }
 
       // Durable Landing-Page Poller — redeploy backstop for in-flight builds.
@@ -1440,6 +1545,26 @@ createTestAccount().then(async () => {
         console.error('[scheduleCostJumpCron] Failed to initialize:', error);
       }
 
+      // Vendor credit probe (ENG-3401) — every 6 hours, with a first run two minutes after start so the vendor clients are ready. A vendor that
+      // refuses us for credits is paged by the answer watcher (services/vendorCreditMonitor.ts); this makes sure somebody asks.
+      try {
+        const { runVendorProbe } = await import('./cron/vendorProbeCron');
+        const VENDOR_PROBE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+        setTimeout(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('vendorProbeCron', runVendorProbe())
+            .catch(e => console.error('[vendorProbeCron] Error on first run:', e));
+        }, 2 * 60 * 1000).unref();
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('vendorProbeCron', runVendorProbe())
+            .catch(e => console.error('[vendorProbeCron] Error:', e));
+        }, VENDOR_PROBE_INTERVAL_MS);
+        console.log('[vendorProbeCron] Initialized — running every 6 hours');
+      } catch (error) {
+        console.error('[vendorProbeCron] Failed to initialize:', error);
+      }
+
       // Outlook Bounce/Complaint Monitor (ENG-266 Part 3, option B+) — runs every 15
       // minutes. Resend's webhook-based bounce/complaint auto-DNC cannot fire for a
       // mailbox send (Graph produces no Resend webhooks), so this polls each connected
@@ -1458,6 +1583,39 @@ createTestAccount().then(async () => {
         console.log('[outlookBounceMonitorCron] Initialized — running every 15 minutes');
       } catch (error) {
         console.error('[outlookBounceMonitorCron] Failed to initialize:', error);
+      }
+
+      // Gmail Bounce Monitor (ENG-3401 / ENG-2981) — every 15 minutes. A bounce of an email sent directly from a connected Gmail mailbox (Emma's own sends)
+      // lands in the inbox and nothing marked the address do-not-contact; this reads the delivery-failure notices and applies the same suppression for a bounce
+      // that provably names a missing recipient of an email that mailbox sent. Read-only on the mailbox, nothing stored.
+      try {
+        const { runGmailBounceMonitor } = await import('./cron/gmailBounceMonitorCron');
+        const GMAIL_BOUNCE_MONITOR_INTERVAL_MS = 15 * 60 * 1000;
+        cronJobRegistry.track('gmailBounceMonitorCron', runGmailBounceMonitor())
+          .catch(e => console.error('[gmailBounceMonitorCron] Error on first run:', e));
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('gmailBounceMonitorCron', runGmailBounceMonitor())
+            .catch(e => console.error('[gmailBounceMonitorCron] Error:', e));
+        }, GMAIL_BOUNCE_MONITOR_INTERVAL_MS);
+        console.log('[gmailBounceMonitorCron] Initialized — running every 15 minutes');
+      } catch (error) {
+        console.error('[gmailBounceMonitorCron] Failed to initialize:', error);
+      }
+
+      // LinkedIn reply watch (ENG-3261) — every 15 minutes: a LinkedIn reply to a sequence with a connection-request step ends it for that lead and is told to the
+      // owner. Read-only on LinkedIn. Off switch: setting linkedin_reply_watch_mode = off.
+      try {
+        const { runLinkedInReplyWatch } = await import('./cron/linkedInReplyWatchCron');
+        const LINKEDIN_REPLY_WATCH_INTERVAL_MS = 15 * 60 * 1000;
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('linkedInReplyWatchCron', runLinkedInReplyWatch())
+            .catch(e => console.error('[linkedInReplyWatchCron] Error:', e));
+        }, LINKEDIN_REPLY_WATCH_INTERVAL_MS);
+        console.log('[linkedInReplyWatchCron] Initialized — running every 15 minutes');
+      } catch (error) {
+        console.error('[linkedInReplyWatchCron] Failed to initialize:', error);
       }
 
       // Onboarding stuck-user detector — DISABLED 2026-05-07. Was posting one

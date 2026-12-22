@@ -20,6 +20,7 @@ import { settingsService } from '../services/settingsService';
 import { dripSequenceDb } from '../services/dripSequenceDb';
 import { requiredChannels, leadIsReachable, enrollmentIdentity, enrollmentIdentityCandidates } from '../utils/leadReachability';
 import { crmDb } from '../services/db';
+import { resolveListLinkedInAccountId } from '../services/unipileAccountOwnership';
 import { leadListAlertService } from '../services/leadListAlertService';
 import {
   upsertConnections,
@@ -541,6 +542,11 @@ export async function notifyNewConnections(newConnections: UnipileConnection[]):
           const listSenderAccountId: string | null = (list as any).linkedInAccountId ?? null;
           if (!listSenderAccountId || listSenderAccountId !== conn.accountId) {
             console.log(`${TAG} Skipping notification for lead ${lead.leadId} — list ${lead.listId} has no matching assigned LinkedIn sender (list sender=${listSenderAccountId ?? 'none'}, connection account=${conn.accountId})`);
+            continue;
+          }
+          // ENG-2840: a list that changed hands can still name the former owner's account.
+          if (!(await resolveListLinkedInAccountId(list as any))) {
+            console.log(`${TAG} Skipping notification for lead ${lead.leadId} — the LinkedIn sender assigned to list ${lead.listId} is no longer available to it`);
             continue;
           }
           // Mark as notified before sending — prevents duplicate sends if this throws.

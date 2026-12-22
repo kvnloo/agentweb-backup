@@ -42,6 +42,13 @@ interface McpFetchOptions {
      */
     restrictionProfile?: string;
     /**
+     * ENG-2840: set by the outside publish gate (externalPublishGate.ts). Signed into the self-call token as the `_opk` claim, so the route
+     * that makes the live change can read that API key again at its own last moment.
+     */
+    outsidePublishKeyId?: string;
+    /** ENG-2840: true for an outside agent's call. Signed into the self-call token as the `_ext` claim. */
+    externalMcp?: boolean;
+    /**
      * A pre-minted JWT to use as the Bearer token instead of self-call token
      * generation (ENG-1596). Set by adminClientScope.ts's
      * `resolveClientScopedContext` when an admin tool call is scoped to a
@@ -87,11 +94,11 @@ async function lookupUser(userId: string): Promise<UserRecord> {
 
 const SELF_CALL_TOKEN_TTL = 600; // seconds — must outlast slow operations like v0 generation
 
-export function generateSelfCallToken(user: UserRecord, restrictionProfile?: RestrictionProfileId): string {
+export function generateSelfCallToken(user: UserRecord, restrictionProfile?: RestrictionProfileId, outsidePublishKeyId?: string, forOutsideAgent?: boolean): string {
   const secret = getJwtSecret();
   return jwt.sign(
-    // `_rp` only when there is a restriction: an unrestricted caller's token is byte-for-byte what it always was.
-    { userId: user.userId, email: user.email, isAdmin: user.isAdmin, _svc: true, ...(restrictionProfile ? { _rp: restrictionProfile } : {}) },
+    // `_rp`, `_opk` and `_ext` only when they apply: an in-product caller's token is byte-for-byte what it always was.
+    { userId: user.userId, email: user.email, isAdmin: user.isAdmin, _svc: true, ...(restrictionProfile ? { _rp: restrictionProfile } : {}), ...(outsidePublishKeyId ? { _opk: outsidePublishKeyId } : {}), ...(forOutsideAgent ? { _ext: true } : {}) },
     secret,
     { expiresIn: SELF_CALL_TOKEN_TTL }
   );
@@ -180,6 +187,7 @@ export function assertSafeSelfCallPath(path: string): void {
     !pathname.startsWith('/api/') ||
     /[\\#\u0000-\u001f\u007f]/.test(String(path)) ||
     /%2e/i.test(pathname) ||
+    String(path).endsWith(' ') || // the URL parser drops a space at the end, which can leave a dot segment behind
     segments.some((segment, i) => segment === '.' || segment === '..' || (segment === '' && i < segments.length - 1));
   if (unsafe) {
     throw new Error('Invalid request: an id in this call contains characters that are not allowed. Nothing was sent.');
@@ -211,6 +219,10 @@ export async function mcpFetch(options: McpFetchOptions): Promise<any> {
     if (restrictionProfile && isScheduleWriteCall(method, path)) {
       throw new Error('Not allowed: a restricted caller cannot change schedules on another account\'s behalf. Nothing was changed.');
     }
+    // ENG-2840: for the same reason a delegate token cannot name the outside publishing key the route has to read again.
+    if (context.outsidePublishKeyId) {
+      throw new Error('Not allowed: an outside publish cannot be made on another account\'s behalf. Nothing was sent.');
+    }
     token = context.overrideToken;
   } else {
     const userId = context.userId || context.agentUserId;
@@ -222,7 +234,7 @@ export async function mcpFetch(options: McpFetchOptions): Promise<any> {
     // When called via admin delegated access, mint the token with isAdmin:true so
     // admin REST routes (requireAdmin middleware) accept the self-call.
     const tokenUser = context.isDelegatedAccess ? { ...user, isAdmin: true } : user;
-    token = generateSelfCallToken(tokenUser, restrictionProfile);
+    token = generateSelfCallToken(tokenUser, restrictionProfile, context.outsidePublishKeyId, context.externalMcp === true);
   }
 
   // Build URL with query params

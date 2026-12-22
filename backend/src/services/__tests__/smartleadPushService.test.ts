@@ -86,6 +86,7 @@ for (const [storeName, makeStore, enabled] of stores) (enabled ? describe : desc
       },
       secret: "svc-secret",
       enabled: () => flags.enabled,
+      outreachPaused: async () => null,
       now: () => new Date(clock),
       sleep: async () => {},
       track: (_n, job) => { jobs.push(job); return job; },
@@ -102,6 +103,68 @@ for (const [storeName, makeStore, enabled] of stores) (enabled ? describe : desc
     return p.preview;
   }
   const go = (token: string, over: Record<string, any> = {}) => ({ token, acknowledgements: { lawfulBasis: true }, ...over });
+
+  describe("the account-level outreach pause (ENG-3401)", () => {
+    it.each([["outreach_paused", 423], ["outreach_pause_unverified", 503]] as const)("%s: nothing starts and Smartlead gets no lead", async (code, status) => {
+      const e = env();
+      const p = await approve(e);
+      e.deps.outreachPaused = async () => code;
+      expect(await e.svc.start("owner", go(p.token!))).toMatchObject({ ok: false, status, code });
+      await drain(e);
+      expect(e.leads.some(l => l.system)).toBe(false);
+    });
+
+    it("a pause after the start stops the run before its next batch, it cannot be resumed while paused, and it finishes once outreach is resumed", async () => {
+      const e = env();
+      const p = await approve(e);
+      let code: "outreach_paused" | null = null;
+      const asked: string[][] = [];
+      e.deps.outreachPaused = async ids => { asked.push(ids); return code; };
+      const started = await e.svc.start("owner", go(p.token!));
+      if (!started.ok) throw new Error(started.code);
+      code = "outreach_paused"; // the worker has not reached its first batch yet
+      await drain(e);
+      expect(await db.getRun(started.run.runId)).toMatchObject({ status: "paused", pauseReason: "outreach_paused" });
+      expect(e.leads.some(l => l.system)).toBe(false);
+      expect(asked.at(-1)).toEqual(["owner", "owner", "owner"]); // the pusher, the connection's owner, the list's owner
+      expect(await e.svc.resume("owner", started.run.runId)).toMatchObject({ ok: false, status: 423, code: "outreach_paused" });
+      code = null;
+      expect((await e.svc.resume("owner", started.run.runId)).ok).toBe(true);
+      await drain(e);
+      expect(await db.getRun(started.run.runId)).toMatchObject({ status: "completed" });
+      expect(e.leads.every(l => l.system)).toBe(true);
+    });
+
+    it("a pause that could not be checked part-way is not a pause: the batch is tried again and the run finishes with no resume", async () => {
+      const e = env();
+      const p = await approve(e);
+      const answers: Array<"outreach_pause_unverified" | null> = [null, "outreach_pause_unverified"]; // start check, then the first batch check
+      e.deps.outreachPaused = async () => (answers.length ? answers.shift()! : null);
+      const started = await e.svc.start("owner", go(p.token!));
+      if (!started.ok) throw new Error(started.code);
+      await drain(e);
+      expect(await db.getRun(started.run.runId)).toMatchObject({ status: "completed" });
+      expect(e.leads.every(l => l.system)).toBe(true);
+    });
+
+    it("a pause that keeps failing to be checked ends the run as partial (resumable by the pusher), never as paused by the owner", async () => {
+      const e = env();
+      const p = await approve(e);
+      let code: "outreach_pause_unverified" | null = null;
+      e.deps.outreachPaused = async () => code;
+      const started = await e.svc.start("owner", go(p.token!));
+      if (!started.ok) throw new Error(started.code);
+      code = "outreach_pause_unverified";
+      await drain(e);
+      const run = await db.getRun(started.run.runId);
+      expect(run).toMatchObject({ status: "partial", pauseReason: "batch_failed" });
+      expect(e.leads.some(l => l.system)).toBe(false);
+      code = null;
+      expect((await e.svc.resume("owner", started.run.runId)).ok).toBe(true);
+      await drain(e);
+      expect(await db.getRun(started.run.runId)).toMatchObject({ status: "completed" });
+    });
+  });
 
   describe("preview", () => {
     it("works for the owner and returns a token", async () => {
@@ -138,6 +201,22 @@ for (const [storeName, makeStore, enabled] of stores) (enabled ? describe : desc
       expect(await e.svc.preview("owner", { listId: e.listId, campaignId: CAMPAIGN })).toMatchObject({ ok: false, status: 409, code: "campaign_not_pushable" });
       e.sl.status = "DRAFTED"; e.sl.campaignMissing = true;
       expect(await e.svc.preview("owner", { listId: e.listId, campaignId: CAMPAIGN })).toMatchObject({ ok: false, status: 404, code: "campaign_not_found" });
+    });
+
+    it("ENG-3401: a teammate's preview reads stops in their own scopes and the list owner's (as the run and group email do)", async () => {
+      const e = env();
+      e.editors.add("mate");
+      const asked: string[][] = [];
+      (e.deps.crm as any).outreachStopped = async (userIds: string[]) => { asked.push(userIds); return new Set<string>(); };
+      await e.svc.preview("mate", { listId: e.listId, campaignId: CAMPAIGN });
+      expect(asked.length).toBeGreaterThan(0);
+      for (const ids of asked) expect(ids).toEqual(["mate", "owner"]);
+    });
+
+    it("ENG-3401: who replied to earlier outreach cannot be read: 503 replied_unverified, not a 500", async () => {
+      const e = env();
+      (e.deps.crm as any).outreachStopped = async () => { throw new Error("down"); };
+      expect(await e.svc.preview("owner", { listId: e.listId, campaignId: CAMPAIGN })).toMatchObject({ ok: false, status: 503, code: "replied_unverified" });
     });
   });
 

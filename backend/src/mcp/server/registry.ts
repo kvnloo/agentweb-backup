@@ -2,6 +2,7 @@ import { enforceEvaluationTool } from '../../services/evaluationPolicy';
 import { currentRunFunding, resolveRunFunding, withRunFunding } from '../../services/funding/runFunding';
 import { isAnonymousUserId, buildAnonymousToolRefusal } from '../anonymousToolAccess';
 import { refuseUnauthorizedScheduledPublish, attachPublishRevalidation } from '../../utils/scheduledPublishConsentGuard';
+import { admitOutsidePublish, liveAction } from './externalPublishGate';
 
 export interface McpToolHandler {
   name: string;
@@ -83,6 +84,12 @@ export interface McpToolHandler {
    * third-party account (Smartlead), where the customer decides which agent may do so by minting a scoped key.
    */
   apiKeyOnly?: boolean;
+  /**
+   * ENG-3250: an opt-in scope that is an extra, narrower way in. The tool stays callable exactly as without it (`tools:execute`, OAuth,
+   * in process); an `aw_` key that holds this scope (or, for a list, any one of them) but not `tools:execute` may call it too. Unlike
+   * `requiredScope`, it takes nothing away.
+   */
+  narrowScope?: string | readonly string[];
 }
 
 export { isAnonymousUserId } from '../anonymousToolAccess';
@@ -114,6 +121,8 @@ export class McpToolRegistry {
   private tools: Map<string, McpToolHandler> = new Map();
 
   register(handler: McpToolHandler) {
+    if (!handler.name?.trim() || typeof handler.execute !== 'function') throw new Error('Malformed tool registration');
+    if (this.tools.has(handler.name)) throw new Error(`Duplicate tool registration: ${handler.name}`);
     this.tools.set(handler.name, handler);
   }
 
@@ -192,23 +201,40 @@ export class McpToolRegistry {
       return buildAnonymousToolRefusal(name);
     }
 
-    // ENG-827: an unattended scheduled run may only publish while its owner's
-    // consent is live. The runner re-checks between verification attempts, but a
-    // single turn is one worker invocation that can run for minutes over many
-    // internal tool calls — so a revocation arriving mid-turn would not be seen
-    // until after the publish. Checked here, immediately before execution, there
-    // is no window left. Same placement rationale as the two refusals above.
-    const publishRefusal = await refuseUnauthorizedScheduledPublish(name, context, undefined, args);
-    if (publishRefusal) {
-      console.warn(`ENG-827: refused ${name} in session ${context?.sessionId} — publish consent not live.`);
-      return publishRefusal;
+    // ENG-2840: an outside agent publishing directly, or rolling a publish back, has its own gate (key scope, limits, audit line). It is not a
+    // scheduled run, and the id on its context names the MCP connection, not a chat session the check below could read. Throws when the call
+    // may not run.
+    const outside = context?.externalMcp === true && liveAction(name, args)
+      ? admitOutsidePublish(name, args, context, handler.definition?.inputSchema?.properties ?? {})
+      : null;
+
+    let publishContext: any;
+    if (outside) {
+      publishContext = outside.context;
+    } else {
+      // ENG-827: an unattended scheduled run may only publish while its owner's
+      // consent is live. The runner re-checks between verification attempts, but a
+      // single turn is one worker invocation that can run for minutes over many
+      // internal tool calls — so a revocation arriving mid-turn would not be seen
+      // until after the publish. Checked here, immediately before execution, there
+      // is no window left. Same placement rationale as the two refusals above.
+      const publishRefusal = await refuseUnauthorizedScheduledPublish(name, context, undefined, args);
+      if (publishRefusal) {
+        console.warn(`ENG-827: refused ${name} in session ${context?.sessionId} — publish consent not live.`);
+        return publishRefusal;
+      }
+
+      // A publishing handler may do minutes of work (media download, video upload)
+      // between being admitted here and actually committing the post, so admission
+      // alone is not enough — hand it a re-validation to run at its last moment.
+      publishContext = attachPublishRevalidation(name, context, args);
     }
 
-    // A publishing handler may do minutes of work (media download, video upload)
-    // between being admitted here and actually committing the post, so admission
-    // alone is not enough — hand it a re-validation to run at its last moment.
-    const publishContext = attachPublishRevalidation(name, context, args);
+    const run = () => this.runFunded(handler, args, context, publishContext);
+    return outside ? outside.run(run) : run();
+  }
 
+  private async runFunded(handler: McpToolHandler, args: any, context: any, publishContext: any) {
     // ENG-1816 F1: resolve funding ONLY when no ambient RunFunding is already active.
     // This method is the single dispatch point for BOTH Emma's own in-process tool
     // calls (agentModeService.ts, already inside the worker's withRunFunding scope)

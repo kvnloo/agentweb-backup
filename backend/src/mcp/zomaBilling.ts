@@ -16,6 +16,7 @@
  * Overage is billed by Stripe: every successful call is one meter event, and the overage
  * price is a graduated metered price whose first tier (0–5,000 units) is $0.
  */
+import { ZOMA_EMAIL_STYLE, zomaEmail } from '../services/zomaBrandKit';
 import crypto from 'crypto';
 import type Stripe from 'stripe';
 import { getJwtSecret } from '../config/jwt';
@@ -32,6 +33,7 @@ import { getBackendUrl } from './oauth/authChallenge';
 import { ZomaNotReadyError } from './zomaErrors';
 import { zomaOpenTesterWindowActive } from '../services/zomaOpenWindow';
 import { formatEarlySignupFreeUntil, userHasEarlySignupFree } from './zomaEarlySignup';
+import type { ZomaDirectoryClient } from './zomaDirectoryClients';
 
 export const ZOMA_PLAN_PRODUCT_TAG = 'zoma_plan';
 /** Stripe ends a trial that has no payment method a little after trial_end, not at the same second. */
@@ -144,9 +146,10 @@ export function isZomaPublishWrite(platform: 'meta' | 'google_ads' | 'x_ads' | '
   if (platform === 'google_ads') return args?.status === 'ENABLED';
   // ENG-3142: creates are always PAUSED. The X write validator coerces `action` with String(), so the paywall
   // must classify the same coerced value: a non-string action (e.g. ["ACTIVATE"]) must not skip it.
-  if (platform === 'x_ads') return String(args?.action ?? '') === 'ACTIVATE';
+  // ENG-3463: safeText, not String(), so an action like {"toString":1} is "not a publish write" instead of a TypeError.
+  if (platform === 'x_ads') return safeText(args?.action ?? '') === 'ACTIVATE';
   if (platform === 'linkedin_ads') return safeText(args?.action) === 'ACTIVATE'; // creates are always DRAFT; coerced like the validator, but never throws
-  return String(args?.action ?? '').toUpperCase() === 'UPDATE' && args?.params?.status === 'ACTIVE';
+  return safeText(args?.action ?? '').toUpperCase() === 'UPDATE' && args?.params?.status === 'ACTIVE';
 }
 
 export type ZomaPlanStatus = 'none' | Stripe.Subscription.Status;
@@ -185,6 +188,43 @@ export const PAYMENT_PENDING_MESSAGE =
 
 export const paymentFailedMessage = (cfg: Pick<ZomaBillingConfig, 'billingPortalUrl'>) =>
   `The last Zoma payment did not go through, so nothing went live. Update your card on the existing plan${cfg.billingPortalUrl ? ` → ${cfg.billingPortalUrl}` : ' (see the payment-failed email from Stripe)'}, then ask again. Do not start a second plan.`;
+
+// ---------------------------------------------------------------------------------------------
+// Directory wording: callers from the ChatGPT apps directory
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Who billing text is for. `directoryClient` is set for an OAuth client registered from the Claude
+ * connectors directory or the ChatGPT apps directory (zomaDirectoryClients.ts). Only OpenAI's app rules
+ * (§5.1) forbid selling in the chat: no prices, no subscription offers, no checkout link. So a ChatGPT
+ * caller gets billing text that names no price, offers no trial, carries no checkout or Stripe link and
+ * points at the pricing page instead, and no checkout session is created. Claude's directory rules say
+ * nothing about prices or checkout links in tool results, so a Claude caller, like every other caller,
+ * gets today's text and links.
+ */
+export interface ZomaBillingAudience {
+  directoryClient?: ZomaDirectoryClient;
+}
+
+/** True for a caller whose app forbids selling in the chat (today: ChatGPT only). */
+export const restrictsInChatSelling = (audience?: ZomaBillingAudience) => audience?.directoryClient === 'chatgpt';
+
+/** Zoma's website. */
+export const ZOMA_SITE_URL = 'https://zomamcp.com';
+
+/**
+ * The plan page a ChatGPT caller is pointed at. It describes the plan only and has no buy button:
+ * OpenAI allows linking "an informational page describing available plans", never a checkout page.
+ */
+export const ZOMA_PRICING_URL = `${ZOMA_SITE_URL}/pricing`;
+
+/** Directory callers: a write that makes ads live, refused for want of a plan. */
+export const DIRECTORY_PLAN_NEEDED_MESSAGE =
+  `This change needs an active Zoma plan. Nothing was changed. You can see Zoma's plans at ${ZOMA_PRICING_URL}.`;
+
+/** Directory callers: the plan's last payment failed. Same facts as paymentFailedMessage, no link. */
+export const DIRECTORY_PAYMENT_FAILED_MESSAGE =
+  'The last payment for your Zoma plan did not go through, so nothing was changed. The card on that plan is updated outside this chat (the payment-failed email from Stripe has the link). Do not start a second plan.';
 
 const isoFromEpoch = (s: unknown) => (typeof s === 'number' && s > 0 ? new Date(s * 1000).toISOString() : undefined);
 
@@ -330,7 +370,7 @@ export const defaultZomaBillingDeps: ZomaBillingDeps = {
   },
   async sendEmail(to, subject, text, html) {
     const { emailService } = await import('../services/emailService');
-    return emailService.sendEmail(to, subject, text, html);
+    return emailService.sendZomaEmail(to, subject, text, html);
   },
   getUsage: (userId, range) => getMcpUserUsage(userId, range),
   async getAdsSummary(userId, range) {
@@ -369,7 +409,7 @@ export async function createZomaTrialCheckoutLink(userId: string, deps: ZomaBill
   const missing = missingZomaBillingConfig(cfg);
   if (missing.length) throw new Error(`Zoma billing is enabled but not configured: ${missing.join(', ')}`);
   const user = await deps.getUser(userId);
-  if (!user) throw new ZomaNotReadyError('No AgentWeb account was found for this login.');
+  if (!user) throw new ZomaNotReadyError('No Zoma account was found for this login.');
   const customerId = (await deps.findCustomerId(userId)) ?? (await deps.createCustomer(userId));
   // A second open session would let one user buy two plans (two $1 charges, two metered subscriptions).
   const reusable = await deps.findOpenCheckoutSession(customerId, 60 * 60 * 1000);
@@ -466,7 +506,7 @@ export class ZomaPaywallError extends ZomaNotReadyError {
  */
 export async function assertZomaPublishAllowed(
   userId: string,
-  context: { platform: string; toolName?: string },
+  context: { platform: string; toolName?: string } & ZomaBillingAudience,
   deps: ZomaBillingDeps = defaultZomaBillingDeps,
 ): Promise<void> {
   const cfg = deps.config();
@@ -484,7 +524,17 @@ export async function assertZomaPublishAllowed(
   }
   if (planAllowsPublish(state)) return;
   if (planPaymentPending(state)) throw new ZomaPaywallError(PAYMENT_PENDING_MESSAGE);
-  if (planPaymentFailed(state)) throw new ZomaPaywallError(paymentFailedMessage(cfg));
+  if (planPaymentFailed(state)) throw new ZomaPaywallError(restrictsInChatSelling(context) ? DIRECTORY_PAYMENT_FAILED_MESSAGE : paymentFailedMessage(cfg));
+  if (restrictsInChatSelling(context)) {
+    // No checkout session is created and no price or link is shown (see ZomaBillingAudience).
+    void deps.recordFunnel({
+      userId,
+      step: 'paywall_shown',
+      dedupeKey: `write_guard#${new Date(deps.now()).toISOString().slice(0, 13)}`,
+      dimensions: { surface: 'write_guard', platform: context.platform, toolName: context.toolName, planStatus: state.status, directoryClient: context.directoryClient },
+    }).catch((e) => console.error('[zoma-billing] funnel record failed:', e));
+    throw new ZomaPaywallError(DIRECTORY_PLAN_NEEDED_MESSAGE);
+  }
   let link: string | undefined;
   try {
     link = await createZomaTrialCheckoutLink(userId, deps);
@@ -518,10 +568,16 @@ export interface ZomaPlanSummary {
   /** Early-signup free period: publishing is allowed without a plan until this date (display string). */
   free_until?: string;
   error?: string;
+  /** The plan could not be read (Stripe error): status is a placeholder, not the user's real state. */
+  check_failed?: true;
 }
 
 /** zoma_status plan section. Mints a pay link only when there is no plan that allows publishing. */
-export async function getZomaPlanSummary(userId: string, deps: ZomaBillingDeps = defaultZomaBillingDeps): Promise<ZomaPlanSummary | undefined> {
+export async function getZomaPlanSummary(
+  userId: string,
+  deps: ZomaBillingDeps = defaultZomaBillingDeps,
+  opts: { mintLink?: boolean } & ZomaBillingAudience = {},
+): Promise<ZomaPlanSummary | undefined> {
   const cfg = deps.config();
   if (!cfg.enabled) return undefined;
   // ENG-2781 option (a): nothing is billed during the flagged open window, so no trial checkout either.
@@ -552,8 +608,11 @@ export async function getZomaPlanSummary(userId: string, deps: ZomaBillingDeps =
     } else if (planPaymentPending(state)) {
       summary.error = PAYMENT_PENDING_MESSAGE;
     } else if (planPaymentFailed(state)) {
-      summary.error = paymentFailedMessage(cfg);
-    } else if (!summary.publish_enabled) {
+      summary.error = restrictsInChatSelling(opts) ? DIRECTORY_PAYMENT_FAILED_MESSAGE : paymentFailedMessage(cfg);
+    } else if (!summary.publish_enabled && restrictsInChatSelling(opts)) {
+      // No checkout link for a directory caller; formatZomaPlanLine words the line without one.
+    } else if (!summary.publish_enabled && opts.mintLink !== false) {
+      // mintLink false (zoma_status wait polling) reads plan state only: no Checkout session, no funnel event.
       summary.link = await createZomaTrialCheckoutLink(userId, deps);
       void deps.recordFunnel({ userId, step: 'paywall_shown', dedupeKey: `zoma_status#${new Date(deps.now()).toISOString().slice(0, 13)}`, dimensions: { surface: 'zoma_status', planStatus: state.status } })
         .catch((e) => console.error('[zoma-billing] funnel record failed:', e));
@@ -561,14 +620,15 @@ export async function getZomaPlanSummary(userId: string, deps: ZomaBillingDeps =
     return summary;
   } catch (error) {
     console.error('[zoma-billing] plan summary failed:', error instanceof Error ? error.message : error);
-    return { status: 'none', publish_enabled: false, error: 'Could not check the Zoma plan right now. Try zoma_status again shortly.' };
+    return { status: 'none', publish_enabled: false, error: 'Could not check the Zoma plan right now. Try zoma_status again shortly.', check_failed: true };
   }
 }
 
-export function formatZomaPlanLine(plan: ZomaPlanSummary, cfg: ZomaBillingConfig): string {
+export function formatZomaPlanLine(plan: ZomaPlanSummary, cfg: ZomaBillingConfig, audience: ZomaBillingAudience = {}): string {
   const box = plan.publish_enabled ? '[x]' : '[ ]';
   if (plan.error) return `  ${box} Zoma plan (needed to make ads live): ${plan.error}`;
   if (plan.free_until) return `  [x] Zoma plan: free until ${plan.free_until}, no card needed`;
+  if (restrictsInChatSelling(audience)) return directoryPlanLine(plan);
   if (plan.status === 'trialing') {
     const until = plan.trial_ends_at ? ` until ${plan.trial_ends_at.slice(0, 10)}` : '';
     return plan.cancels_at_period_end
@@ -583,6 +643,22 @@ export function formatZomaPlanLine(plan: ZomaPlanSummary, cfg: ZomaBillingConfig
   return plan.returning
     ? `  ${box} Zoma plan (needed to make ads live): ${dollars(cfg.planCents)}/month → ${plan.link}`
     : `  ${box} Zoma plan (only needed to make ads live; reads and drafts are free until you start it): ${dollars(cfg.trialFeeCents)} ${cfg.trialDays}-day trial → ${plan.link}`;
+}
+
+/** formatZomaPlanLine for a directory caller: the plan's state only, no price, trial offer or link. */
+function directoryPlanLine(plan: ZomaPlanSummary): string {
+  const cancelled = plan.cancels_at_period_end ? ', cancelled, it will not renew' : '';
+  if (plan.status === 'trialing') {
+    return `  [x] Zoma plan: trial${plan.trial_ends_at ? ` until ${plan.trial_ends_at.slice(0, 10)}` : ''}${cancelled}`;
+  }
+  if (plan.status === 'active') {
+    return plan.cancels_at_period_end
+      ? `  [x] Zoma plan: active until ${plan.period?.end.slice(0, 10) ?? 'the end of the period'}${cancelled}`
+      : '  [x] Zoma plan: active';
+  }
+  // The open tester window allows publishing with no plan.
+  if (plan.publish_enabled) return '  [x] Zoma plan: not needed to make ads live right now';
+  return `  [ ] Zoma plan (needed only to make ads live): not active. You can see Zoma's plans at ${ZOMA_PRICING_URL}.`;
 }
 
 export interface ZomaBillingUsage {
@@ -619,7 +695,24 @@ export async function getZomaBillingUsage(userId: string, deps: ZomaBillingDeps 
   };
 }
 
-export function formatZomaBillingUsage(b: ZomaBillingUsage): string[] {
+/** The zoma_usage billing block a directory caller sees: no price fields. */
+export type ZomaDirectoryBillingUsage = Omit<ZomaBillingUsage, 'overage_cents' | 'overage_cents_per_call' | 'plan_price_cents'>;
+
+/** zoma_usage billing block for this audience: price fields dropped for a directory caller. */
+export function zomaBillingUsageFor(b: ZomaBillingUsage, audience: ZomaBillingAudience = {}): ZomaBillingUsage | ZomaDirectoryBillingUsage {
+  if (!restrictsInChatSelling(audience)) return b;
+  return { plan: b.plan, period: b.period, included: b.included, used: b.used, overage: b.overage };
+}
+
+export function formatZomaBillingUsage(b: ZomaBillingUsage, audience: ZomaBillingAudience = {}): string[] {
+  if (restrictsInChatSelling(audience)) {
+    return [
+      `Zoma plan: ${b.plan === 'none' ? 'not active' : b.plan}`,
+      `  Billing period: ${b.period.start.slice(0, 10)} → ${b.period.end.slice(0, 10)}`,
+      `  Successful calls: ${b.used.toLocaleString('en-US')} of ${b.included.toLocaleString('en-US')} included`,
+      `  Calls over the included amount: ${b.overage.toLocaleString('en-US')}`,
+    ];
+  }
   return [
     `Zoma plan: ${b.plan === 'none' ? 'not started (reads and drafts are free)' : b.plan}`,
     `  Billing period: ${b.period.start.slice(0, 10)} → ${b.period.end.slice(0, 10)}`,
@@ -668,6 +761,76 @@ export async function reportZomaBillableCall(
 // ---------------------------------------------------------------------------------------------
 // Webhook
 // ---------------------------------------------------------------------------------------------
+
+type StripeAttributionDeps = Pick<import('../services/signupAttribution').SignupAttributionSink, 'paid' | 'refunded'> & {
+  /** False when nothing would be recorded (no connection key): the Stripe lookups are then skipped too. */
+  ready?: () => Promise<boolean>;
+  retrievePayment: (id: string) => Promise<Pick<Stripe.PaymentIntent, 'id' | 'customer'>>;
+  retrieveCustomer: (id: string) => Promise<Pick<Stripe.Customer, 'id' | 'metadata' | 'deleted'> | Stripe.DeletedCustomer>;
+};
+
+/** The events the measurement looks at. `payment_intent.succeeded` is observed only: it already had its own handling (the CRM mirror of a one-time payment) and keeps it unchanged. */
+export const ZOMA_MEASUREMENT_EVENT_TYPES: ReadonlySet<string> = new Set(['payment_intent.succeeded', 'refund.created', 'refund.updated', 'charge.refund.updated']);
+
+/** The refund events are new to this backend: nothing else handles them, so they are acknowledged after attribution and do not reach the CRM mirror (which can only log "no email" for them: a refund carries no customer) or the signal emitter. */
+export const ZOMA_REFUND_ONLY_EVENT_TYPES: ReadonlySet<string> = new Set(['refund.created', 'refund.updated', 'charge.refund.updated']);
+
+const stripeObjectId = (ref: unknown, prefix: string | readonly string[]): string | undefined => {
+  const id = typeof ref === 'object' && ref !== null && 'id' in ref ? ref.id : ref;
+  const prefixes = typeof prefix === 'string' ? [prefix] : prefix;
+  return typeof id === 'string' && prefixes.some((p) => id.startsWith(p) && id.length > p.length) && SAFE_ID.test(id) ? id : undefined;
+};
+const positiveCents = (amount: unknown): amount is number => typeof amount === 'number' && Number.isSafeInteger(amount) && amount > 0;
+
+/** Call only with a verified Stripe event. Stripe object IDs, not delivery IDs, identify sink records. */
+export async function recordZomaStripeAttribution(
+  event: { type: string; livemode?: unknown; created?: unknown; data: { object: any } },
+  deps: StripeAttributionDeps,
+): Promise<void> {
+  if (['false', '0', 'off'].includes(String(process.env.SIGNUP_ATTRIBUTION_ENABLED ?? '').trim().toLowerCase())) return;
+  if (!ZOMA_MEASUREMENT_EVENT_TYPES.has(event.type)) return;
+  if (deps.ready && !(await deps.ready())) return; // no connection key: nothing would be recorded, so no Stripe lookups either
+  const obj = event.data.object;
+  const checkDelivery = (result: import('../services/signupAttribution').SignupPaymentResult) => {
+    if (result && result.ok === false) {
+      const error = new Error('Attribution sink refused payment event');
+      error.name = 'SignupPaymentAttributionRefused';
+      throw error;
+    }
+  };
+  const accountFor = async (payment: Pick<Stripe.PaymentIntent, 'customer'>) => {
+    const customerId = stripeObjectId(payment.customer, 'cus_');
+    if (!customerId) return;
+    const customer = await deps.retrieveCustomer(customerId);
+    if (!customer.deleted && customer.id === customerId && customer.metadata?.product === ZOMA_PLAN_PRODUCT_TAG) return customer.metadata.zomaBillingUserId || undefined;
+  };
+  if (event.type === 'payment_intent.succeeded' && deps.paid) {
+    const paymentId = stripeObjectId(obj?.id, 'pi_');
+    const currency = typeof obj?.currency === 'string' ? obj.currency.toLowerCase() : '';
+    if (!paymentId || obj.object !== 'payment_intent' || obj.status !== 'succeeded' || !positiveCents(obj.amount_received) || !/^[a-z]{3}$/.test(currency)) return;
+    const accountId = await accountFor(obj);
+    // The envelope's `created` is when Stripe reported the payment succeeded (the PaymentIntent's own `created` is when it was opened: a renewal recovered by dunning days later would be dated days early), and it is the same on every redelivery.
+    const paidAt = typeof event.created === 'number' && Number.isSafeInteger(event.created) && event.created > 0 ? event.created * 1000 : undefined;
+    if (accountId) checkDelivery(await deps.paid({ accountId, paymentId, amount: obj.amount_received, currency, livemode: event.livemode === true, ...(paidAt ? { paidAt } : {}) }));
+  } else if (['refund.created', 'refund.updated', 'charge.refund.updated'].includes(event.type) && deps.refunded) {
+    // The kit's refunded() carries no live/test flag, so only a live-mode refund is reported (a test refund would otherwise count as real money).
+    if (event.livemode !== true) return;
+    const refundId = stripeObjectId(obj?.id, ['re_', 'pyr_']); // pyr_: the refund of a non-card (py_) payment
+    const paymentId = stripeObjectId(obj?.payment_intent, 'pi_');
+    if (!refundId || !paymentId || obj.object !== 'refund' || obj.status !== 'succeeded' || !positiveCents(obj.amount)) return;
+    const payment = await deps.retrievePayment(paymentId);
+    if (payment.id !== paymentId) return;
+    const accountId = await accountFor(payment);
+    if (accountId) checkDelivery(await deps.refunded({ accountId, paymentId, refundId, amount: obj.amount }));
+  }
+}
+
+/** Short and without retries: these lookups run for measurement only, so a slow Stripe must cost seconds, never minutes. */
+const ATTRIBUTION_LOOKUP = { timeout: 5000, maxNetworkRetries: 0 } as const;
+export const zomaStripeAttributionLookups = {
+  retrievePayment: (id: string) => stripe().paymentIntents.retrieve(id, {}, ATTRIBUTION_LOOKUP),
+  retrieveCustomer: (id: string) => stripe().customers.retrieve(id, {}, ATTRIBUTION_LOOKUP),
+};
 
 function subscriptionMetadataOfInvoice(invoice: any): Record<string, string> | undefined {
   return invoice?.parent?.subscription_details?.metadata ?? invoice?.subscription_details?.metadata ?? undefined;
@@ -798,7 +961,11 @@ export function trialReminderEmail(input: { usage: McpUserUsage; adsSummary?: st
       : 'To keep going, do nothing. To cancel before you are charged, reply to this email.',
   ].join('\n');
   const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
-  const html = text.split('\n\n').map((p) => `<p>${esc(p).replace(/\n/g, '<br>')}</p>`).join('');
+  const linked = (s: string) => esc(s).replace(/https:\/\/[^\s<]+/g, (url) => `<a href="${url}" style="${ZOMA_EMAIL_STYLE.longLink}">${url}</a>`);
+  const html = zomaEmail(
+    `<h2 style="${ZOMA_EMAIL_STYLE.heading}">${esc(subject)}</h2>` +
+      text.split('\n\n').map((p) => `<p style="${ZOMA_EMAIL_STYLE.paragraph}">${linked(p).replace(/\n/g, '<br>')}</p>`).join(''),
+  );
   return { subject, text, html };
 }
 

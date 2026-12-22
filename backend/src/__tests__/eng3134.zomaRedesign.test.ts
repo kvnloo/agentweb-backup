@@ -110,11 +110,14 @@ beforeEach(() => {
 const graphJson = (body: unknown, ok = true, status = 200) => ({ ok, status, json: async () => body });
 
 describe('ENG-3134 first connect: welcome -> one question -> Meta connect -> docs + next prompt', () => {
-  it('initialize tells the agent to open with the welcome and the one question', async () => {
+  // The welcome and the one question now come from zoma_status (below), not a scripted greeting in the
+  // server instructions (Claude / ChatGPT directory review). The display name carries no "MCP" (OpenAI §1.3).
+  it('initialize points the agent at zoma_status for setup, without a scripted greeting', async () => {
     const res = await rpc('initialize', { protocolVersion: '2025-06-18' }).expect(200);
-    expect(res.body.result.instructions.startsWith(WELCOME)).toBe(true);
-    expect(res.body.result.instructions).toContain('How familiar are you with ads?');
-    expect(res.body.result.serverInfo.title).toBe('ZomaMCP by AgentWeb');
+    expect(res.body.result.instructions).not.toContain(WELCOME);
+    expect(res.body.result.instructions).toContain('zoma_status shows the connection and setup state');
+    expect(res.body.result.instructions).toContain('how familiar the user is with ads');
+    expect(res.body.result.serverInfo).toEqual({ name: 'agentweb-meta-toolkit', title: 'Zoma', version: '1.0.0' });
   });
 
   it('runs the whole journey on Zoma surfaces, never the Emma app', async () => {
@@ -248,8 +251,11 @@ describe('ENG-3134 every tool response has an actionable next step', () => {
     expect(texts(refused)[1]).toMatch(/^Next step: \S/);
 
     accounts = [];
-    const missing = await call('zoma_ads_report').expect(403);
-    expect(missing.body.error.message).toMatch(/No usable Meta ad account.*Next step: .*zoma_status/);
+    // A missing connection is a tool result the agent can act on, not an auth challenge.
+    const missing = await call('zoma_ads_report').expect(200);
+    expect(missing.body.result.isError).toBe(true);
+    expect(missing.body.result.structuredContent).toMatchObject({ error: 'not_connected', platform: 'meta', next_tool: 'zoma_status' });
+    expect(missing.body.result.structuredContent.message).toMatch(/No usable Meta ad account.*zoma_status/);
   });
 
   it('shared Meta refusals never point at the Emma settings screen', async () => {
