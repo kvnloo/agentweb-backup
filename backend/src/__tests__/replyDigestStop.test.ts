@@ -4,9 +4,10 @@
  */
 const rows = new Map<string, { settingName: string; settingValue: string }>();
 const members = new Map<string, Set<string>>();
+let mockDuringRelease: (() => void) | null = null; // runs inside a set release, to interleave another writer
 jest.mock('../services/settingsService', () => ({
   settingsService: {
-    getSettingConsistent: async (name: string) => rows.get(name) ?? null,
+    getSettingConsistent: async (name: string) => (name === 'reply_digest_accounts' ? { settingName: name, settingMembers: [...(members.get(name) ?? [])] } : rows.get(name) ?? null),
     getSetting: async (name: string) => rows.get(name) ?? null,
     setSettingIfAbsent: async (name: string, value: string) => { if (rows.has(name)) return false; rows.set(name, { settingName: name, settingValue: value }); return true; },
     setSettingIfValueMatches: async (name: string, value: string, expected: string) => {
@@ -14,7 +15,8 @@ jest.mock('../services/settingsService', () => ({
       rows.set(name, { settingName: name, settingValue: value });
     },
     claimSetMember: async (name: string, member: string) => { const s = members.get(name) ?? new Set(); s.add(member); members.set(name, s); return true; },
-    releaseSetMember: async (name: string, member: string) => { members.get(name)?.delete(member); },
+    releaseSetMember: async (name: string, member: string) => { members.get(name)?.delete(member); const hook = mockDuringRelease; mockDuringRelease = null; hook?.(); },
+    getAllSettings: async () => [...rows.values()],
   },
 }));
 jest.mock('../services/db', () => ({ orgDb: {}, userDb: {}, crmDb: {} }));
@@ -28,7 +30,8 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import router from '../routes/replyDigest';
 import { readStopToken, signStopToken, stopUrl } from '../services/replyDigestStopLink';
-import { removeRecipient, settingNameFor, syncAccountsSet, type ReplyDigestConfig } from '../services/replyDigestConfig';
+import * as digestConfig from '../services/replyDigestConfig';
+import { reconcileAccountsSet, removeRecipient, settingNameFor, syncAccountsSet, type ReplyDigestConfig } from '../services/replyDigestConfig';
 
 const ORG = { kind: 'org' as const, id: 'org1' };
 const config = (over: Partial<ReplyDigestConfig> = {}): ReplyDigestConfig => ({
@@ -44,9 +47,23 @@ const app = () => {
   return a;
 };
 
-beforeEach(() => { rows.clear(); members.clear(); mockAuthAs = null; });
+beforeEach(() => { rows.clear(); members.clear(); mockAuthAs = null; mockDuringRelease = null; });
 
 describe('the stop token', () => {
+  it('expires after 60 days (an old forwarded copy cannot take someone off again after they were added back)', () => {
+    const token = signStopToken(ORG, 'u2');
+    const t0 = Date.now();
+    const spy = jest.spyOn(Date, 'now');
+    try {
+      spy.mockReturnValue(t0 + 59 * 86_400_000);
+      expect(readStopToken(token)).toEqual({ scope: ORG, userId: 'u2' });
+      spy.mockReturnValue(t0 + 61 * 86_400_000);
+      expect(readStopToken(token)).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('reads back the account and person it was signed for', () => {
     expect(readStopToken(signStopToken(ORG, 'u2'))).toEqual({ scope: ORG, userId: 'u2' });
     expect(stopUrl(ORG, 'u2', 'https://api.example/')).toMatch(/^https:\/\/api\.example\/api\/reply-digest\/stop\?token=[\w.-]+$/);
@@ -130,12 +147,61 @@ describe('who may change the digest or send a test (the routes behind the login)
 });
 
 describe('the accounts list the scheduler reads stays in step with the settings', () => {
-  it('adds an account that is on and drops one that is off, from the settings as stored now (heals a past race)', async () => {
+  const listed = () => [...(members.get('reply_digest_accounts') ?? [])].sort();
+  it('adds an account that is on and drops one that is off, from the settings as stored now', async () => {
     store(config({ enabled: true }));
     await syncAccountsSet(ORG);
-    expect([...(members.get('reply_digest_accounts') ?? [])]).toEqual(['org:org1']);
+    expect(listed()).toEqual(['org:org1']);
     store(config({ enabled: false }));
     await syncAccountsSet(ORG);
-    expect([...(members.get('reply_digest_accounts') ?? [])]).toEqual([]);
+    expect(listed()).toEqual([]);
+  });
+
+  it('two changes at once: B read "off", A turns it on while B releases; B re-reads and puts it back (the list follows the final settings)', async () => {
+    store(config({ enabled: false }));
+    mockDuringRelease = () => store(config({ enabled: true }));
+    await syncAccountsSet(ORG);
+    expect(listed()).toEqual(['org:org1']);
+  });
+
+  it('the scheduler\'s re-derive adds every account that is on and drops what is off or has no settings', async () => {
+    store(config({ enabled: true }));
+    rows.set('reply_digest:user:u9', { settingName: 'reply_digest:user:u9', settingValue: JSON.stringify(config({ enabled: false })) });
+    rows.set('reply_digest_state:org:org1', { settingName: 'reply_digest_state:org:org1', settingValue: '{}' });
+    members.set('reply_digest_accounts', new Set(['org:gone', 'user:u9']));
+    expect(await reconcileAccountsSet()).toEqual({ added: 1, removed: 2 });
+    expect(listed()).toEqual(['org:org1']);
+  });
+});
+
+describe('a plain org member, other delegated sessions, and the kill switch', () => {
+  const account = {
+    scope: ORG, org: { orgId: 'org1', ownerUserId: 'u1' },
+    members: new Map([['u1', { userId: 'u1', email: 'owner@co.com', orgRole: 'owner' }], ['u2', { userId: 'u2', email: 'm@co.com', orgRole: 'member' }]]),
+  } as any;
+  afterEach(() => jest.restoreAllMocks());
+
+  it('a plain member of an org cannot change the digest (403 not_allowed through the route); nothing is saved', async () => {
+    jest.spyOn(digestConfig, 'accountOfUser').mockResolvedValue(account);
+    mockAuthAs = { user: { userId: 'u2' } };
+    const res = await request(app()).put('/api/reply-digest').send({ enabled: true, weekdays: [1], time: '09:00', timeZone: 'UTC', recipientUserIds: ['u2'] });
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('not_allowed');
+    expect(rows.size).toBe(0);
+  });
+
+  it('a delegated session that is not a staff member\'s cannot send a test digest', async () => {
+    mockAuthAs = { user: { userId: 'u2' }, delegateInfo: { isDelegated: true, adminUserId: 'x', adminEmail: 'x@else.com' } };
+    const res = await request(app()).post('/api/reply-digest/test').send({});
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('person_required');
+  });
+
+  it('the kill switch also stops test digests', async () => {
+    rows.set('reply_digest_mode', { settingName: 'reply_digest_mode', settingValue: 'off' });
+    mockAuthAs = { user: { userId: 'u2' } };
+    const res = await request(app()).post('/api/reply-digest/test').send({});
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe('switched_off');
   });
 });

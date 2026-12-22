@@ -1,7 +1,7 @@
 jest.mock('../services/db', () => ({ orgDb: {}, userDb: {}, crmDb: {} }));
 jest.mock('../services/settingsService', () => ({ settingsService: {} }));
 
-import { runScheduledDigest, runReplyDigestTick, sendTestDigest, digestView, digestsSwitchedOff, ACCOUNT_CONCURRENCY, INGEST_LAG_MS, type RunDeps } from '../services/replyDigestService';
+import { runScheduledDigest, runReplyDigestTick, sendTestDigest, digestView, digestsSwitchedOff, digestEmailSender, ACCOUNT_CONCURRENCY, COLLECT_BUDGET_MS, INGEST_LAG_MS, RECONCILE_EVERY_MS, TEST_COLLECT_BUDGET_MS, type RunDeps } from '../services/replyDigestService';
 import { canManage, parseConfig, validateChange, type DigestAccount, type DigestScope, type DigestState, type ReplyDigestConfig } from '../services/replyDigestConfig';
 import type { CollectedDigest, DigestItem } from '../services/replyDigestCollect';
 
@@ -34,6 +34,7 @@ class World {
   collected: CollectedDigest = { items: [item()], truncated: false };
   collectCalls: Array<[number, number]> = [];
   textWanted: Array<((owner: string) => boolean) | undefined> = [];
+  deadlines: Array<number | undefined> = [];
   readable = true;
 
   deps(): RunDeps & { accountOfUser(userId: string): Promise<DigestAccount> } {
@@ -52,7 +53,7 @@ class World {
         return true;
       },
       markSlot: async (scope, slotIso, value) => { this.claims.set(`${scope.kind}:${scope.id}:${slotIso}`, value); },
-      collect: async (_a, since, until, textWanted) => { this.collectCalls.push([since, until]); this.textWanted.push(textWanted); return this.collected; },
+      collect: async (_a, since, until, textWanted, deadlineMs) => { this.collectCalls.push([since, until]); this.textWanted.push(textWanted); this.deadlines.push(deadlineMs); return this.collected; },
       sendEmail: async (to, subject, text, html, headers) => {
         if (this.failFor.has(to)) return 'failed';
         this.sent.push({ to, subject, html, text, headers });
@@ -209,6 +210,18 @@ describe('runScheduledDigest', () => {
     expect(w.collectCalls[0][1]).toBe(w.now - INGEST_LAG_MS);
   });
 
+  it('reading has a deadline (a scheduled digest sends what it read by then, marked incomplete)', async () => {
+    const w = new World();
+    await runScheduledDigest(ORG, w.deps());
+    expect(w.deadlines[0]).toBe(w.now + COLLECT_BUDGET_MS);
+  });
+
+  it('the one-click unsubscribe headers reach the email service as its headers argument (6th, after cc), never as cc', async () => {
+    const sendEmail = jest.fn(async () => undefined);
+    await digestEmailSender({ sendEmail } as any)('a@co.com', 'S', 't', '<p>h</p>', { 'List-Unsubscribe': '<https://x/stop>', 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' });
+    expect(sendEmail).toHaveBeenCalledWith('a@co.com', 'S', 't', '<p>h</p>', undefined, { 'List-Unsubscribe': '<https://x/stop>', 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' });
+  });
+
   it('reads a member\'s mailbox only when someone getting the digest may see that text (an owner or admin, or that member)', async () => {
     const w = new World();
     w.cfg = config({ recipientUserIds: ['u2'] }); // only a member gets it
@@ -246,6 +259,15 @@ describe('sendTestDigest', () => {
     expect(w.state.size).toBe(0);
     expect(w.textWanted[0]!('u2')).toBe(true); // a member's test reads only their own mailbox
     expect(w.textWanted[0]!('u1')).toBe(false);
+    expect(w.deadlines[0]).toBe(w.now + TEST_COLLECT_BUDGET_MS);
+  });
+
+  it('a staff member viewing the account gets the test at their own address, with that user\'s view (even if the user\'s address bounced)', async () => {
+    const w = new World();
+    w.members.set('u2', { userId: 'u2', email: 'member@co.com', orgRole: 'member', emailUndeliverable: true } as any);
+    expect(await sendTestDigest('u2', w.deps(), { toEmail: 'staff@agentweb.pro' })).toEqual({ sent: true, items: 1 });
+    expect(w.sent.map((s) => s.to)).toEqual(['staff@agentweb.pro']);
+    expect(w.textWanted[0]!('u1')).toBe(false); // still only what u2 may read
   });
   it('refuses a caller whose address bounced', async () => {
     const w = new World();
@@ -327,6 +349,32 @@ describe('runReplyDigestTick', () => {
     expect(counts).toEqual({ off: 10 });
     expect(seen.sort()).toEqual(scopes.map((s) => s.split(':')[1]).sort());
     expect(peak).toBe(svc.ACCOUNT_CONCURRENCY);
+    jest.dontMock('../services/settingsService');
+  });
+
+  it('a kill switch that cannot be read counts as off (fails safe); "off" is off; no row is on', async () => {
+    expect(await digestsSwitchedOff({} as any, async () => { throw new Error('throttled'); })).toBe(true);
+    expect(await digestsSwitchedOff({} as any, async () => ({ settingValue: ' OFF ' }))).toBe(true);
+    expect(await digestsSwitchedOff({} as any, async () => null)).toBe(false);
+    const w = new World();
+    const readConfig = jest.fn();
+    expect(await runReplyDigestTick({ ...w.deps(), readConfig }, async () => true)).toEqual({});
+    expect(readConfig).not.toHaveBeenCalled();
+  });
+
+  it('re-derives the accounts list from the stored settings on its first tick, then once a day (no Settings visit needed)', async () => {
+    jest.resetModules();
+    jest.doMock('../services/settingsService', () => ({ settingsService: { getSetting: async () => null, getSettingConsistent: async () => null } }));
+    const svc = require('../services/replyDigestService') as typeof import('../services/replyDigestService');
+    const w = new World();
+    const reconcile = jest.fn(async () => undefined);
+    await svc.runReplyDigestTick({ ...w.deps(), reconcile }, async () => false);
+    w.now += 5 * 60_000;
+    await svc.runReplyDigestTick({ ...w.deps(), reconcile }, async () => false);
+    expect(reconcile).toHaveBeenCalledTimes(1);
+    w.now += RECONCILE_EVERY_MS;
+    await svc.runReplyDigestTick({ ...w.deps(), reconcile }, async () => false);
+    expect(reconcile).toHaveBeenCalledTimes(2);
     jest.dontMock('../services/settingsService');
   });
 

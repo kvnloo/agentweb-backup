@@ -75,6 +75,12 @@ describe('buildDigestEmail', () => {
     expect(email.html).not.toContain('https://pay.evil');
   });
 
+  it('a sequence name that looks like a link is defanged too (members and agents type them)', () => {
+    const email = build([item({ sequences: ['Promo at evil.example/login'] })]);
+    expect(email.text).toContain('Sequence: Promo at evil[.]example/login');
+    expect(email.html).not.toContain('evil.example');
+  });
+
   it('a name cannot add lines or reorder text (control, bidi and zero-width characters removed)', () => {
     const email = build([item({ leadName: 'Jane\r\nBcc: x@y.com\u202Egnp.exe\u200B' })]);
     expect(email.text).not.toMatch(/\r|\u202E|\u200B/);
