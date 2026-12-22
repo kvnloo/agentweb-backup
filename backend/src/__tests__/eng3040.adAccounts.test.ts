@@ -40,6 +40,7 @@ import { getMetaToolkitManifest, assertMetaToolkitV1Call } from '../mcp/metaTool
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
 import { toolkitMetaFetch } from '../utils/metaToolkitBackoff';
 import { READ_ONLY_TOOLKIT_TOOLS } from '../mcp/toolkitToolAnnotations';
+import { ZOMA_USE_WHEN } from '../mcp/zomaUseWhen';
 import { ZOMA_META_PARITY_MATRIX, summarizeParity } from '../mcp/zomaMetaParityMatrix';
 
 const NOW = Date.parse('2026-11-15T00:00:00Z');
@@ -331,7 +332,7 @@ describe('ENG-3040 ads_get_ad_accounts', () => {
       const defs = getMetaToolkitManifest().filter((d: any) => d.name === 'ads_get_ad_accounts');
       expect(defs).toHaveLength(1);
       expect(defs[0].inputSchema).toEqual({ type: 'object', properties: {}, additionalProperties: false });
-      expect(defs[0].description).toBe(AD_ACCOUNTS_TOOL_DEFINITION.description);
+      expect(defs[0].description).toBe(`Use when the user ${ZOMA_USE_WHEN.ads_get_ad_accounts}. ${AD_ACCOUNTS_TOOL_DEFINITION.description}`);
       expect(() => assertMetaToolkitV1Call('ads_get_ad_accounts', {})).not.toThrow();
     });
 
