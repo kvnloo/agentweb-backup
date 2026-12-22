@@ -161,6 +161,15 @@ describe('GET /connected-accounts — HubSpot revoked refresh token', () => {
     expect((await listAccounts()).status).toBe('active');
   });
 
+  // ENG-3506: Google Ads keeps its refresh token after a revoke too.
+  it.each([[true, 'disconnected', 'Disconnected — please reconnect'], [false, 'active', 'Connected']])('Google Ads with needs_reconnect=%s reads %s', async (flag, status, message) => {
+    (connectedAccountsDb.getAccountsWithOwnerIncludingOrgShared as jest.Mock).mockResolvedValue([
+      { ...hubspotAccount({ needs_reconnect: flag, test_account: false }), platform: 'google_ads' },
+    ]);
+
+    expect(await listAccounts()).toMatchObject({ status, expiry_message: message });
+  });
+
   /*
    * Scope guard: the flag is read per-platform, so the new branch must not fire for a
    * provider that merely carries the same key.
