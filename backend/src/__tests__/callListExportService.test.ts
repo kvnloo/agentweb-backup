@@ -442,9 +442,9 @@ describe('review round 1', () => {
   it('S1: an opted-out person cannot come back through a copy with no email that shares the LinkedIn profile or the phone', async () => {
     const w = world({ leads: {
       L1: [lead('L1', 'jane', { email: 'jane@acme.io', linkedin: 'https://www.linkedin.com/in/jane-doe/', contactStatus: 'unsubscribed', contactStatusReason: 'opted-out' }),
-        lead('L1', 'bob', { email: 'bob@acme.io', phone: '+1 (415) 555-0199', linkedin: '' })],
+        lead('L1', 'bob', { email: 'bob@acme.io', phone: '+1 (415) 555-0199', linkedin: '', firstName: 'Bob' })],
       L2: [lead('L2', 'jane2', { email: '', linkedin: 'linkedin.com/in/Jane-Doe?trk=x', phone: '+1 415 555 0177' }),
-        lead('L2', 'bob2', { email: '', linkedin: '', phone: '415.555.0199' })],
+        lead('L2', 'bob2', { email: '', linkedin: '', phone: '415.555.0199', firstName: 'Bob' })],
     } });
     const { deps, uploads } = makeDeps(w);
     const res = await runCallListExport(CALLER, { listIds: ['L1', 'L2'] }, deps);
@@ -538,5 +538,50 @@ describe('review round 1', () => {
     const row = rowsOf(uploads[0].text)[0];
     expect(row).toContain('"Emailed – last 2026-12-15"');
     expect(row).not.toContain('1 email');
+  });
+});
+
+
+describe('review round 2', () => {
+  it('B1: people who share a placeholder or company-page LinkedIn value stay separate rows', async () => {
+    for (const shared of ['N/A', 'none', 'https://www.linkedin.com/', 'linkedin.com/in/', 'https://www.linkedin.com/company/acme']) {
+      const w = world({ leads: { L1: [
+        lead('L1', 'alice', { linkedin: shared, phone: '+1 555 111 2222', contactStatus: 'unsubscribed' }),
+        lead('L1', 'bob', { linkedin: shared, phone: '+1 555 222 3333' }),
+      ], L2: [] } });
+      const { deps, uploads } = makeDeps(w);
+      const res = await runCallListExport(CALLER, { listIds: ['L1'] }, deps);
+      expect([shared, res.callListCount, res.doNotContactCount]).toEqual([shared, 1, 1]);
+      expect(uploads[0].text).toContain('bob@acme.io');
+      expect(uploads[0].text).toContain('+1 555 222 3333');
+    }
+  });
+
+  it('S1: Carol (email), Dan (phone only, asked to be removed), Erin (email) on one switchboard: Dan gets his own do-not-contact row; Carol and Erin stay, with a note on the shared number', async () => {
+    const w = world({ leads: { L1: [
+      lead('L1', 'carol', { firstName: 'Carol', lastName: 'C', phone: '+1 800 555 0000', linkedin: '' }),
+      lead('L1', 'dan', { firstName: 'Dan', lastName: 'D', email: '', linkedin: '', phone: '1-800-555-0000', contactStatus: 'do-not-contact', contactStatusReason: 'requested-removal' }),
+      lead('L1', 'erin', { firstName: 'Erin', lastName: 'E', phone: '+1 800 555 0000', linkedin: '' }),
+    ], L2: [] } });
+    const { deps, uploads } = makeDeps(w);
+    const res = await runCallListExport(CALLER, { listIds: ['L1'] }, deps);
+    expect(res).toMatchObject({ callListCount: 2, doNotContactCount: 1 });
+    const dnc = rowsOf(uploads[1].text);
+    expect(dnc).toHaveLength(1);
+    expect(dnc[0]).toMatch(/^"Dan","D"/);
+    expect(dnc[0]).toContain('Asked to be removed');
+    const call = rowsOf(uploads[0].text);
+    expect(call.map((r) => r.slice(0, 7))).toEqual(['"Carol"', '"Erin",']);
+    for (const r of call) expect(r).toContain('also belongs to someone who asked not to be contacted');
+  });
+
+  it('N2: the do-not-contact file lists every address of a merged person', async () => {
+    const w = world({ leads: {
+      L1: [lead('L1', 'a', { email: 'ann@acme.io', linkedin: 'linkedin.com/in/ann' })],
+      L2: [lead('L2', 'b', { email: 'ann@home.io', linkedin: 'https://linkedin.com/in/ann', contactStatus: 'unsubscribed' })],
+    } });
+    const { deps, uploads } = makeDeps(w);
+    await runCallListExport(CALLER, { listIds: ['L1', 'L2'] }, deps);
+    expect(rowsOf(uploads[1].text)[0]).toContain('"ann@acme.io; ann@home.io"');
   });
 });

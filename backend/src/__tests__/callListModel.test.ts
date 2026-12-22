@@ -22,10 +22,10 @@ const personOf = (...leads: any[]) => {
 
 describe('csvCell: formula injection is neutralised', () => {
   it.each(['=HYPERLINK("http://x")', '@SUM(A1)', '\t=1', '\r=1', '   =cmd', '+cmd|"/c calc"!A0', '-1+cmd', '+1 415 555 0100 =x', '\t+1 415 555 0100',
-    '+' + '1'.repeat(60), '-HYPERLINK("x")', '+1 ext=2', '+1+x1', '+1+EXT1', '-1+x1', '+(1)x1', '+0x1', '-2+3', '-415 555 0100', '+1 415+555'])('prefixes %j with an apostrophe', (v) => {
+    '+' + '1'.repeat(60), '-HYPERLINK("x")', '+1 ext=2', '+1+x1', '+1+EXT1', '-1+x1', '+(1)x1', '+0x1', '-2+3', '-415 555 0100', '+1 415+555', '+12345 x1', '+12345 ext1', '+1.415.555.0100 x 12', '+1 415 555 0100 ext. 7'])('prefixes %j with an apostrophe', (v) => {
     expect(csvCell(v).startsWith(`"'`)).toBe(true);
   });
-  it.each(['+1 415 555 0100', '+44 (20) 7946-0000', '+1.415.555.0100 x 12', '+1 415 555 0100 ext. 7', '+91 98765 43210 extension 3', '(415) 555-0100', ' +1 415 555 0100 ', '+1-415-555-0100'])(
+  it.each(['+1 415 555 0100', '+44 (20) 7946-0000', '(415) 555-0100', ' +1 415 555 0100 ', '+1-415-555-0100', '(415) 555-0100 x 12', '415 555 0100 ext. 7'])(
     'passes the phone-shaped value %j through unchanged, so a dialer can import it', (v) => {
       expect(csvCell(v)).toBe(`"${v}"`);
     });
@@ -412,7 +412,7 @@ describe('review round 1 (model)', () => {
       expect(book.size).toBe(2);
     });
     it('keys: LinkedIn and phone normal forms, and the stop store\'s address form', () => {
-      expect(linkedInKey('https://www.linkedin.com/in/Ana/?x=1')).toBe('linkedin.com/in/ana');
+      expect(linkedInKey('https://www.linkedin.com/in/Ana/?x=1')).toBe('in/ana');
       expect(phoneKey('+1 (415) 555-0199 ext. 12')).toBe('4155550199');
       expect(phoneKey('12345')).toBe('');
       expect(emailKey(' <Ana@Acme.io> ')).toBe('ana@acme.io');
@@ -461,5 +461,70 @@ describe('review round 1 (model)', () => {
     p.enrollments.push(e);
     expect(decideStatus(p)).toMatchObject({ status: 'Emailed – last 2026-12-03', emailsSent: 0 });
     expect(summarizeEnrollment({ sequenceId: 's', userId: 'u-me' }, { name: 'Mine' }, 'u-me').sequenceName).toBe('Mine');
+  });
+});
+
+describe('review round 2 (model)', () => {
+  it.each(['N/A', 'none', 'https://www.linkedin.com/', 'linkedin.com', 'linkedin.com/in/', 'https://www.linkedin.com/company/acme', 'linkedin.com/school/mit',
+    'https://www.linkedin.com/showcase/x', 'https://www.linkedin.com/feed/', 'jane-doe', 'https://example.com/in/jane', '-'])('B1: %j is no LinkedIn identity', (v) => {
+    expect(linkedInKey(v)).toBe('');
+  });
+  it.each([
+    ['https://www.linkedin.com/in/Jane-Doe/', 'in/jane-doe'], ['http://uk.linkedin.com/in/jane-doe?trk=x', 'in/jane-doe'], ['linkedin.com/in/jos%C3%A9', 'in/josé'],
+    ['https://www.linkedin.com/pub/jane-doe/12/345/678', 'pub/jane-doe/12/345/678'], ['https://www.linkedin.com/sales/lead/ACwAAA123,NAME_SEARCH,abc', 'sales/acwaaa123'],
+  ])('B1: %j is the profile %j', (v, key) => { expect(linkedInKey(v)).toBe(key); });
+  it('B1: two people with different emails and a company-page LinkedIn are two rows', () => {
+    const book = new PeopleBook();
+    book.addLead(lead({ email: 'a@acme.io', firstName: 'Alice', linkedin: 'https://www.linkedin.com/company/acme' }), 'A');
+    book.addLead(lead({ email: 'b@acme.io', firstName: 'Bob', linkedin: 'https://www.linkedin.com/company/acme' }), 'A');
+    expect(book.size).toBe(2);
+  });
+
+  it.each([
+    [{ contactStatus: 'do-not-contact', contactStatusReason: 'bounced', contactStatusUpdatedBy: 'system' }, true],
+    [{ contactStatus: 'do-not-contact', contactStatusReason: 'bounced' }, true],
+    [{ contactStatus: 'do-not-contact', contactStatusReason: 'bounced', contactStatusUpdatedBy: 'u1', contactStatusNote: 'Email undeliverable' }, true],
+    [{ contactStatus: 'do-not-contact', contactStatusReason: 'bounced', contactStatusUpdatedBy: 'u1' }, false],
+    [{ contactStatus: 'do-not-contact', contactStatusReason: 'bounced', contactStatusUpdatedBy: 'u1', contactStatusNote: 'Hard bounce: mailbox full' }, false],
+    [{ contactStatus: 'unsubscribed', contactStatusReason: 'bounced', contactStatusUpdatedBy: 'system' }, false],
+  ])('B2: %j is a bounce: %s', (mark, bounce) => {
+    expect(isBounceMark(mark)).toBe(bounce);
+    expect(decideStatus(personOf(lead(mark)).p).category).toBe(bounce ? 'bounced' : 'opted_out');
+  });
+
+  describe('S1: phone-only copies', () => {
+    it('join a person with an address only when first and last name match', () => {
+      const book = new PeopleBook();
+      book.addLead(lead({ email: 'carol@x.io', firstName: 'Carol', lastName: 'C', linkedin: '', phone: '+1 800 555 0000' }), 'A');
+      book.addLead(lead({ email: '', firstName: 'Dan', lastName: 'D', linkedin: '', phone: '1-800-555-0000' }), 'A');
+      book.addLead(lead({ email: '', firstName: 'carol', lastName: 'c', linkedin: '', phone: '800.555.0000' }), 'A');
+      expect(book.size).toBe(2);
+      expect(book.all().map((p) => p.firstName)).toEqual(['Carol', 'Dan']);
+    });
+    it('an email copy read later picks up an earlier phone-only copy of the same name, not of another name', () => {
+      const book = new PeopleBook();
+      book.addLead(lead({ email: '', firstName: 'Dan', lastName: 'D', linkedin: '', phone: '1-800-555-0000', contactStatus: 'unsubscribed' }), 'A');
+      book.addLead(lead({ email: 'erin@x.io', firstName: 'Erin', lastName: 'E', linkedin: '', phone: '+1 800 555 0000' }), 'A');
+      book.addLead(lead({ email: 'dan@x.io', firstName: 'Dan', lastName: 'D', linkedin: '', phone: '+1 800 555 0000' }), 'A');
+      expect(book.size).toBe(2);
+      const dan = book.get('e:dan@x.io')!;
+      expect(decideStatus(dan).category).toBe('opted_out');
+      expect(decideStatus(book.get('e:erin@x.io')!).category).not.toBe('opted_out');
+    });
+    it('two phone-only copies merge when a name is blank or the same, not when the names differ', () => {
+      const book = new PeopleBook();
+      book.addLead(lead({ email: '', firstName: 'Dan', lastName: 'D', linkedin: '', phone: '1-800-555-0000' }), 'A');
+      book.addLead(lead({ email: '', firstName: '', lastName: '', linkedin: '', phone: '1-800-555-0000' }), 'A');
+      book.addLead(lead({ email: '', firstName: 'Fay', lastName: 'F', linkedin: '', phone: '1-800-555-0000' }), 'A');
+      expect(book.size).toBe(2);
+    });
+    it('a number shared by many people stays fast (one lookup per copy)', () => {
+      const book = new PeopleBook();
+      const t = Date.now();
+      for (let i = 0; i < 20000; i++) book.addLead(lead({ email: `p${i}@x.io`, firstName: `P${i}`, linkedin: '', phone: '+1 415 555 0100' }), 'A');
+      for (let i = 0; i < 2000; i++) book.addLead(lead({ email: '', firstName: `Q${i}`, linkedin: '', phone: '+1 415 555 0100' }), 'A');
+      expect(book.size).toBe(22000);
+      expect(Date.now() - t).toBeLessThan(5000);
+    });
   });
 });
