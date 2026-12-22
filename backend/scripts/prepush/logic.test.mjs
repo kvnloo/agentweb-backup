@@ -39,6 +39,29 @@ test('parsePushLine: non-branch ref (tag) is skipped', () => {
   assert.equal(parsePushLine(line), null);
 });
 
+// Git passes the source as typed, so these are the exact lines it sends (ENG-3512).
+test('parsePushLine: pushing HEAD to a branch is checked', () => {
+  const line = `HEAD abc123 refs/heads/swarm/eng-1 ${ZERO}`;
+  assert.deepEqual(parsePushLine(line), {
+    localRef: 'HEAD',
+    localSha: 'abc123',
+    remoteRef: 'refs/heads/swarm/eng-1',
+    remoteSha: ZERO,
+  });
+});
+
+test('parsePushLine: pushing a commit SHA to a branch is checked', () => {
+  assert.equal(parsePushLine('abc123 abc123 refs/heads/swarm/eng-1 def456')?.localSha, 'abc123');
+});
+
+test('parsePushLine: deleting a branch is skipped as git reports it', () => {
+  assert.equal(parsePushLine(`(delete) ${ZERO} refs/heads/old-branch abc123`), null);
+});
+
+test('parsePushLine: HEAD pushed to a tag is skipped', () => {
+  assert.equal(parsePushLine(`HEAD abc123 refs/tags/v1.0.0 ${ZERO}`), null);
+});
+
 test('parsePushLine: blank/malformed line is skipped', () => {
   assert.equal(parsePushLine(''), null);
   assert.equal(parsePushLine('   '), null);
