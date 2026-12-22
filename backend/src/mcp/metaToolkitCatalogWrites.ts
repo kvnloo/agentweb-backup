@@ -26,7 +26,7 @@
  * No storage: tokens are single-use per process, like the other Zoma writes.
  */
 import { getJwtSecret } from '../config/jwt';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
 import { targetingApplied } from './metaToolkitWrites';
 import {
@@ -513,7 +513,7 @@ export async function runMetaCatalogWriteTool(
         const adsets = await readOrRefuse(`act_${String(accountId).replace(/^act_/, '')}/adsets`, {
           fields: 'id,name,status,effective_status,promoted_object', limit: IN_USE_SCAN_LIMIT,
         });
-        inUse = (Array.isArray(adsets?.data) ? adsets.data : [])
+        inUse = requireMetaRows(adsets, 'Could not read catalogs from Meta: Meta request failed. Nothing was changed.')
           .filter((a: any) => (a?.status === 'ACTIVE' || a?.effective_status === 'ACTIVE') && String(a?.promoted_object?.product_set_id ?? '') === id)
           .map((a: any) => ({ id: String(a.id), name: String(a?.name ?? '') }));
         // Not every ad set was read, so "not in use" cannot be proven: fail closed.

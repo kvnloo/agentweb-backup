@@ -234,7 +234,9 @@ async function listPaged(ctx: Ctx, path: string, fields: string) {
   let after: string | undefined;
   for (let page = 0; page < MAX_LIST_PAGES; page++) {
     const res = await ctx.deps.graph(ctx.userId, ctx.accountId, 'GET', path, { fields, limit: 200, ...(after ? { after } : {}) });
-    items.push(...(Array.isArray(res?.data) ? res.data : []));
+    // ENG-3543: no list is a failed read, not "no ad set uses this audience". Each caller words the refusal.
+    if (!Array.isArray(res?.data)) throw new Error('Meta request failed');
+    items.push(...res.data);
     after = res?.paging?.next ? res?.paging?.cursors?.after : undefined;
     if (!after) return { items, truncated: false };
   }

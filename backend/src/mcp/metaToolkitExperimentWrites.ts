@@ -261,7 +261,9 @@ export async function runMetaExperimentWriteTool(
     const nowS = Math.floor(deps.now() / 1000);
     const busy = new Map<string, string>();
     const studies = await get(`${account}/ad_studies`, { fields: 'id,end_time,cells{campaigns}', limit: '100' });
-    for (const s of list(studies)) {
+    // ENG-3543: no list is a failed read, not "no campaign is in a study".
+    if (!Array.isArray(studies?.data)) throw graphRefusal(new Error('Meta request failed'), 'read from Meta');
+    for (const s of studies.data) {
       const end = Date.parse(String(s?.end_time ?? '')) / 1000;
       if (Number.isFinite(end) && end <= nowS) continue;
       for (const cell of list(s?.cells)) for (const camp of list(cell?.campaigns)) busy.set(String(camp?.id ?? camp), String(s.id));
