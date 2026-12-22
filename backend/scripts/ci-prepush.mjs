@@ -21,6 +21,7 @@
 //
 // The branching logic (ref parsing, base-SHA resolution, suite selection) lives in
 // ./prepush/logic.mjs and is unit-tested there (`node --test backend/scripts/prepush/logic.test.mjs`).
+// Starting, stopping and queueing the checks lives in ./prepush/process.mjs, with its own tests next to it.
 // This file is intentionally thin: it wires that logic to real git/tsc/jest processes.
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -28,6 +29,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { checkNodeVersion, parsePushLine, isBackendPath, resolveBaseSha, classifyChangedFiles, selectJestSuites, evaluateListTestsResult, parseDiffRaw, mergeStatusByPathAcrossRefs, findForeignBackendRefs, basesForDeletedPaths, distinctBasesForDeletedPaths, pathsForBase, jestWorkerCount } from './prepush/logic.mjs';
+import { runCheck, takeMachineLock } from './prepush/process.mjs';
 
 const TSC_BUDGET_MS = Number(process.env.AGENTWEB_PREPUSH_TSC_BUDGET_MS || 4 * 60 * 1000);
 const JEST_BUDGET_MS = Number(process.env.AGENTWEB_PREPUSH_JEST_BUDGET_MS || 6 * 60 * 1000);
@@ -254,16 +256,13 @@ function discoverRelatedSuites(jestBin, cwd, targets) {
   return evaluated.suites.map((a) => path.relative(cwd, a));
 }
 
-function run(label, cmd, args, { cwd, budgetMs }) {
+async function run(label, cmd, args, { cwd, budgetMs }) {
   const t0 = Date.now();
   log(`${label} …`);
-  const r = spawnSync(cmd, args, {
-    cwd, stdio: ['ignore', 'inherit', 'inherit'], timeout: budgetMs, killSignal: 'SIGKILL',
-    env: { ...process.env, CI: '1', FORCE_COLOR: '0' },
-  });
+  const r = await runCheck(cmd, args, { cwd, budgetMs, env: { ...process.env, CI: '1', FORCE_COLOR: '0' } });
   const secs = ((Date.now() - t0) / 1000).toFixed(0);
-  if (r.error && r.error.code === 'ETIMEDOUT') fail(`${label} exceeded its ${budgetMs / 1000}s budget (this is a slow-machine signal, not a green).`);
-  if (r.status !== 0) fail(`${label} FAILED after ${secs}s — fix before pushing.`);
+  if (r.timedOut) fail(`${label} exceeded its ${budgetMs / 1000}s budget (this is a slow-machine signal, not a green).`);
+  if (r.status !== 0) fail(`${label} FAILED after ${secs}s${r.error ? ` (${r.error.message})` : ''} — fix before pushing.`);
   log(`${label} ok (${secs}s)`);
 }
 
@@ -313,9 +312,13 @@ if (!existsSync(bin('tsc')) || !existsSync(bin('jest'))) {
 // use (ENG-3539). `--types '*'` restores the 5.7 default of loading every @types package. The build stays on 5.7. TypeScript 7 runs
 // through npx because it cannot be installed next to 5.7: both packages provide a `tsc` command.
 process.env.GOGC ??= '60'; // TypeScript 7 is a Go program; collecting earlier keeps the peak down
-run(`typecheck with TypeScript ${TS_VERSION} (backend)`, 'npx',
+// One typecheck per machine at a time: Atem does not have the memory for two (ENG-3544).
+const releaseLock = await takeMachineLock({ onWait: () => log('another push on this machine is running its typecheck; waiting for it (up to 10 minutes) …') });
+if (!releaseLock) log('could not get the typecheck lock; running the typecheck without it.');
+await run(`typecheck with TypeScript ${TS_VERSION} (backend)`, 'npx',
   ['--yes', '--prefer-offline', `--package=typescript@${TS_VERSION}`, '--', 'tsc', '--noEmit', '-p', path.join(backend, 'tsconfig.json'), '--singleThreaded', '--types', '*'],
   { cwd: backend, budgetMs: TSC_BUDGET_MS });
+await releaseLock?.();
 
 // (b) targeted jest
 const rel = (f) => path.relative(backend, path.join(root, f));
@@ -391,7 +394,7 @@ const workers = jestWorkerCount({
   cores: os.availableParallelism(), totalBytes: os.totalmem(),
   availableBytes: process.platform === 'linux' ? process.availableMemory() : undefined,
 });
-run(`jest on ${suites.length} suite(s) --bail, ${workers} worker(s)`, process.execPath,
+await run(`jest on ${suites.length} suite(s) --bail, ${workers} worker(s)`, process.execPath,
   ['--max-old-space-size=4096', bin('jest'), ...suites, '--bail', '--silent', '--forceExit', `--maxWorkers=${workers}`],
   { cwd: backend, budgetMs: JEST_BUDGET_MS });
 log('green — pushing.');
