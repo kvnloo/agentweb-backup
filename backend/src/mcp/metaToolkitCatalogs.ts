@@ -114,7 +114,7 @@ function parseLimit(raw: unknown): string {
   return String(n);
 }
 
-/** ENG-3367: a response with no row list is a failed read, not a catalog with nothing wrong. Rows that are not objects are dropped. */
+/** ENG-3367, ENG-3558: a response with no row list is a failed read, not an empty catalog or one with nothing wrong. Rows that are not objects are dropped. */
 function catalogRows(res: any): any[] {
   if (!Array.isArray(res?.data)) throw new MetaToolkitRefusal('Could not read catalogs from Meta: Meta request failed.');
   return res.data.filter((row: any) => row && typeof row === 'object');
@@ -173,7 +173,7 @@ export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: stri
     for (const c of catalogs.values()) {
       if (!(Number(c.product_count) > 0)) { ineligible.push({ ...c, reason: 'Catalog has no products.' }); continue; }
       const sets = await read(`${c.catalog_id}/product_sets`, { fields: 'id', limit: '1' });
-      if (Array.isArray(sets?.data) && sets.data.length > 0) eligible.push(c);
+      if (catalogRows(sets).length > 0) eligible.push(c);
       else ineligible.push({ ...c, reason: 'Catalog has no product set; Advantage+ catalog ads target a product set.' });
     }
     return { account_id: accountId, business_id: businessId, eligible, ineligible };
@@ -195,8 +195,8 @@ export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: stri
     ]);
     return {
       account_id: accountId, catalog_id: catalogId,
-      product_feeds: Array.isArray(feeds?.data) ? feeds.data : [],
-      event_sources: Array.isArray(events?.data) ? events.data : [],
+      product_feeds: catalogRows(feeds),
+      event_sources: catalogRows(events),
     };
   }
 
@@ -230,6 +230,5 @@ export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: stri
   const edge = name === 'meta_list_products' ? 'products' : name === 'meta_list_product_sets' ? 'product_sets' : 'product_feeds';
   const fields = edge === 'products' ? PRODUCT_FIELDS : edge === 'product_sets' ? PRODUCT_SET_FIELDS : FEED_FIELDS;
   const res = await read(`${catalogId}/${edge}`, { fields, limit });
-  const data = Array.isArray(res?.data) ? res.data : [];
-  return { account_id: accountId, catalog_id: catalogId, [edge]: data, ...(res?.paging?.next ? { truncated: true, note: `Only the first ${limit} rows were read.` } : {}) };
+  return { account_id: accountId, catalog_id: catalogId, [edge]: catalogRows(res), ...(res?.paging?.next ? { truncated: true, note: `Only the first ${limit} rows were read.` } : {}) };
 }

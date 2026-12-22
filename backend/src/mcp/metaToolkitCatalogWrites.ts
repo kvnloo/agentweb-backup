@@ -26,7 +26,7 @@
  * No storage: tokens are single-use per process, like the other Zoma writes.
  */
 import { getJwtSecret } from '../config/jwt';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
 import { targetingApplied } from './metaToolkitWrites';
 import {
@@ -421,7 +421,7 @@ export async function runMetaCatalogWriteTool(
       } catch (error: any) {
         throw new MetaToolkitRefusal(`Meta could not evaluate this filter: ${metaMessage(error)}.`);
       }
-      const matches = Array.isArray(res?.data) ? res.data : [];
+      const matches = requireMetaRows(res, 'Meta could not evaluate this filter: Meta request failed.');
       return {
         account_id: accountId, catalog_id: catalogId, filter, sample_matches: matches,
         ...(res?.paging?.next ? { more_matches: true } : {}),
