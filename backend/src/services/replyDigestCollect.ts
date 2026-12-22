@@ -58,6 +58,11 @@ export interface CollectedDigest {
   items: DigestItem[];
   /** A read hit a cap or failed: some activity may be missing (the email says so). */
   truncated: boolean;
+  /**
+   * The reading deadline passed before every member's exits were read (a member not read at all, or one whose pages were cut off). Every row that WAS read
+   * is still in `items`. The scheduler then does not move the period on, so the next digest reads this period again and nothing is lost for good.
+   */
+  cutShort?: boolean;
 }
 
 export interface EnrollmentRow {
@@ -171,8 +176,18 @@ export async function collectDigest(
   const byLead = new Map<string, DigestItem>();
   const sequenceCache = new Map<string, Promise<Awaited<ReturnType<CollectDeps['getSequence']>>>>();
   const listCache = new Map<string, Promise<Awaited<ReturnType<CollectDeps['getList']>>>>();
-  const seq = (id: string) => { if (!sequenceCache.has(id)) sequenceCache.set(id, deps.getSequence(id).catch(() => null)); return sequenceCache.get(id)!; };
-  const list = (id: string) => { if (!listCache.has(id)) listCache.set(id, deps.getList(id).catch(() => null)); return listCache.get(id)!; };
+  // What has already arrived, for rows handled after the deadline (no new reads then).
+  const sequenceRead = new Map<string, Awaited<ReturnType<CollectDeps['getSequence']>>>();
+  const listRead = new Map<string, Awaited<ReturnType<CollectDeps['getList']>>>();
+  const seq = (id: string) => {
+    if (!sequenceCache.has(id)) sequenceCache.set(id, deps.getSequence(id).catch(() => null).then((v) => { sequenceRead.set(id, v); return v; }));
+    return sequenceCache.get(id)!;
+  };
+  const list = (id: string) => {
+    if (!listCache.has(id)) listCache.set(id, deps.getList(id).catch(() => null).then((v) => { listRead.set(id, v); return v; }));
+    return listCache.get(id)!;
+  };
+  let cutShort = false;
 
   const add = (item: DigestItem, key: string) => {
     const was = byLead.get(key);
@@ -186,12 +201,13 @@ export async function collectDigest(
 
   let failedReads = 0;
   await eachLimited([...account.members.keys()], READ_CONCURRENCY, async (userId) => {
-    if (pastDeadline()) { truncated = true; return; }
+    if (pastDeadline()) { truncated = true; cutShort = true; return; } // this member is not read at all: the period is read again next time
     let rows: EnrollmentRow[] = [];
     try {
       const res = await deps.queryExitedEnrollments(userId, since, until, deadlineMs);
       rows = res.rows;
       truncated ||= res.truncated;
+      if (res.truncated && pastDeadline()) cutShort = true; // pages cut off by the deadline (not the page cap): read again next time
     } catch (err) {
       truncated = true;
       console.warn('[replyDigest] could not read finished enrollments:', (err as Error)?.name);
@@ -199,12 +215,14 @@ export async function collectDigest(
     }
     const inPeriod = rows.filter((row) => !!row?.completedAt && row.completedAt >= since && row.completedAt < until && row.userId === userId);
     await eachLimited(inPeriod, READ_CONCURRENCY, async (row) => {
-      if (pastDeadline()) { truncated = true; return; }
-      const sequence = await seq(row.sequenceId);
+      // Past the deadline a row already read is still shown, from what is at hand: no sequence, lead or list read is started (an unknown sequence makes an
+      // older cause-less exit "replied or engaged", never hidden; the name falls back to the address; without the list only its owner sees it).
+      const late = pastDeadline();
+      const sequence = late ? sequenceRead.get(row.sequenceId) ?? null : await seq(row.sequenceId);
       const category = categoryOfExit(row, sequence);
       if (!category) return;
-      const lead = await deps.getLead(row.listId, row.leadId).catch(() => null);
-      const owner = (await list(row.listId))?.userId;
+      const lead = late ? null : await deps.getLead(row.listId, row.leadId).catch(() => null);
+      const owner = (late ? listRead.get(row.listId) : await list(row.listId))?.userId;
       const linkedInReply = !!row.linkedInReplyAt || row.exitCause?.channel === 'linkedin';
       const channel = linkedInReply ? 'linkedin' : 'email';
       add({
@@ -224,8 +242,8 @@ export async function collectDigest(
   for (const item of items) {
     if (!WITH_REPLY_TEXT.has(item.category) || item.channel !== 'email' || !item.mailbox) continue; // only a connected mailbox's conversation can be read
     if (!textWanted(item.ownerUserId)) continue; // nobody who gets this digest may read it: the mailbox is not read
-    if (fetches >= SNIPPET_FETCHES_MAX || now() - started > SNIPPET_BUDGET_MS) break;
-    if (pastDeadline()) { truncated = true; break; }
+    // Out of time for reply text: every item is still there, only some text is missing (not "incomplete").
+    if (fetches >= SNIPPET_FETCHES_MAX || now() - started > SNIPPET_BUDGET_MS || pastDeadline()) break;
     fetches++;
     try {
       const raw = await withTimeout(deps.enrollmentReplyText(item.source.enrollment), SNIPPET_TIMEOUT_MS);
@@ -240,7 +258,7 @@ export async function collectDigest(
     }
   }
   if (failedReads) console.warn(`[replyDigest] could not read ${failedReads} reply text(s); those items are shown without it`);
-  return { items, truncated };
+  return { items, truncated, ...(cutShort ? { cutShort } : {}) };
 }
 
 /** Whether this recipient may see the item: their own outreach, or a lead on a list they may read. */

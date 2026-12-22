@@ -188,34 +188,37 @@ export async function writeConfig(scope: DigestScope, config: ReplyDigestConfig,
  * and claims on, B releases). Whoever writes last re-reads after its own set write, so the final state follows the final settings. Anything left over (a
  * crash between the two writes) is healed by reconcileAccountsSet on the scheduler.
  */
-export async function syncAccountsSet(scope: DigestScope): Promise<void> {
+export async function syncAccountsSet(scope: DigestScope): Promise<boolean> {
   let applied: boolean | null = null;
   for (let attempt = 0; attempt < 4; attempt++) {
     const enabled = !!(await readConfig(scope)).config?.enabled;
-    if (enabled === applied) return;
+    if (enabled === applied) return enabled;
     if (enabled) await settingsService.claimSetMember(ACCOUNTS_SETTING, scopeKey(scope));
     else await settingsService.releaseSetMember(ACCOUNTS_SETTING, scopeKey(scope));
     applied = enabled;
   }
+  return !!applied;
 }
 
 /**
- * Re-derives the accounts set from the stored settings rows: adds every account that is on, drops every one that is not (or has no settings). The scheduler
- * runs it now and then (replyDigestService.RECONCILE_EVERY_MS), so the set heals without anyone opening Settings. Reads the settings table once.
+ * Re-derives the accounts set from the stored settings: every account that has digest settings, or is in the set, is put in step by syncAccountsSet, which
+ * reads that account's row consistently NOW. The scan only finds names (filtered to the digest's own rows, projecting the name only), so a stale scan can
+ * never drop an account that was just turned on. The scheduler runs it now and then (replyDigestService.RECONCILE_EVERY_MS), so the set heals without
+ * anyone opening Settings.
  */
-export async function reconcileAccountsSet(): Promise<{ added: number; removed: number }> {
-  const all = await settingsService.getAllSettings();
-  const on = new Set<string>();
-  for (const row of all) {
-    const m = /^reply_digest:(org|user):([^\s:]{1,200})$/.exec(String(row?.settingName ?? ''));
-    if (m && parseConfig(String(row.settingValue ?? ''))?.enabled) on.add(`${m[1]}:${m[2]}`);
+export async function reconcileAccountsSet(): Promise<{ checked: number; on: number }> {
+  const keys = new Set<string>();
+  for (const name of await settingsService.listSettingNamesWithPrefix('reply_digest:')) {
+    const m = /^reply_digest:(org|user):([^\s:]{1,200})$/.exec(name);
+    if (m) keys.add(`${m[1]}:${m[2]}`);
   }
-  const listed = new Set((await enabledScopes()).map(scopeKey));
-  let added = 0;
-  let removed = 0;
-  for (const key of on) if (!listed.has(key)) { await settingsService.claimSetMember(ACCOUNTS_SETTING, key); added++; }
-  for (const key of listed) if (!on.has(key)) { await settingsService.releaseSetMember(ACCOUNTS_SETTING, key); removed++; }
-  return { added, removed };
+  for (const scope of await enabledScopes()) keys.add(scopeKey(scope));
+  let on = 0;
+  for (const key of keys) {
+    const scope = scopeFromKey(key);
+    if (scope && (await syncAccountsSet(scope))) on++;
+  }
+  return { checked: keys.size, on };
 }
 
 export type RemoveOutcome = 'removed' | 'not_on_list' | 'conflict';
@@ -256,6 +259,9 @@ export interface DigestState {
   sent?: number;
   /** Recipients whose copy could not be sent (logged; not retried). */
   failed?: number;
+  /** The last digest's reading was incomplete (a cap, a failed read, or the deadline); `cutShort`: by the deadline, so its period is read again. */
+  truncated?: boolean;
+  cutShort?: boolean;
   skipped?: Array<{ userId: string; why: string }>;
 }
 

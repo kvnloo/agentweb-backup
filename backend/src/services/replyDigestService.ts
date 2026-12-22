@@ -149,13 +149,23 @@ export async function runScheduledDigest(scope: DigestScope, deps: RunDeps): Pro
     const end = now - INGEST_LAG_MS;
     const start = periodStartFor(slot, end, config, state);
     const { recipients, skipped } = resolveRecipients(config, account);
+    let reading: { truncated: boolean; cutShort: boolean } = { truncated: false, cutShort: false };
     const done = async (status: string, sent: number, failed = 0) => {
-      // When every copy failed, nobody got this period: the next digest starts where the last one that went out ended (still at most MAX_PERIOD_MS back).
-      // (A first digest that failed leaves none, so the next one covers the usual period.)
-      const periodEnd = sent === 0 && failed > 0 ? state.lastPeriodEnd : new Date(end).toISOString();
-      const next: DigestState = { lastSlot: slotIso, ...(periodEnd ? { lastPeriodEnd: periodEnd } : {}), lastStatus: status, lastSentAt: new Date(now).toISOString(), sent, ...(failed ? { failed } : {}), skipped };
+      // The period end stays where the last complete digest ended (still at most MAX_PERIOD_MS back), so nothing is lost for good, when:
+      // - every copy failed: nobody got this period;
+      // - the reading deadline cut the reading short (some members, or some of their pages, were not read): the next digest reads this period again. Its
+      //   items then appear again too; showing a reply twice is preferred over never showing it.
+      // (A first digest leaves none, so the next one covers the usual period.) A page cap or a failed read is not retried this way: it would hit again.
+      const keepPeriod = (sent === 0 && failed > 0) || reading.cutShort;
+      const periodEnd = keepPeriod ? state.lastPeriodEnd : new Date(end).toISOString();
+      const next: DigestState = {
+        lastSlot: slotIso, ...(periodEnd ? { lastPeriodEnd: periodEnd } : {}), lastStatus: status, lastSentAt: new Date(now).toISOString(), sent,
+        ...(failed ? { failed } : {}), ...(reading.truncated ? { truncated: true } : {}), ...(reading.cutShort ? { cutShort: true } : {}), skipped,
+      };
       await deps.writeState(scope, next);
-      await deps.markSlot(scope, slotIso, { status, sent, failed, periodStart: new Date(start).toISOString(), periodEnd: next.lastPeriodEnd }).catch(() => undefined);
+      await deps.markSlot(scope, slotIso, {
+        status, sent, failed, periodStart: new Date(start).toISOString(), periodEnd: next.lastPeriodEnd, truncated: reading.truncated, cutShort: reading.cutShort,
+      }).catch(() => undefined);
     };
     if (recipients.length === 0) {
       console.warn(`${tag} no one can get the digest (${skipped.map((s) => s.why).join(', ') || 'no recipients'})`);
@@ -164,6 +174,8 @@ export async function runScheduledDigest(scope: DigestScope, deps: RunDeps): Pro
     }
     const textForAll = recipients.some((r) => canManage(account, r.userId));
     const collected = await deps.collect(account, start, end, (owner) => textForAll || recipients.some((r) => r.userId === owner), deps.now() + COLLECT_BUDGET_MS);
+    reading = { truncated: collected.truncated, cutShort: !!collected.cutShort };
+    if (collected.truncated) console.warn(`[replyDigest] incomplete ${scopeKey(scope)} slot ${slotIso}`, JSON.stringify({ cutShort: reading.cutShort, items: collected.items.length }));
     const lateFor = now - slot >= LATE_AFTER_MS ? slot : undefined;
     let sent = 0;
     let failed = 0;
@@ -174,7 +186,7 @@ export async function runScheduledDigest(scope: DigestScope, deps: RunDeps): Pro
         const items = await itemsFor(collected, r.userId, account, deps);
         if (config.skipWhenEmpty && items.length === 0) { skipped.push({ userId: r.userId, why: 'nothing_new' }); continue; }
         const stop = deps.stopUrl(scope, r.userId);
-        const email = buildDigestEmail({ items, periodStart: start, periodEnd: end, timeZone: config.timeZone, lateFor, truncated: collected.truncated, portalUrl: deps.portalUrl, stopUrl: stop });
+        const email = buildDigestEmail({ items, periodStart: start, periodEnd: end, timeZone: config.timeZone, lateFor, truncated: collected.truncated, readAgain: !!collected.cutShort, portalUrl: deps.portalUrl, stopUrl: stop });
         ok = await sendTo(r, email, deps, tag, stop);
       } catch (error) {
         console.warn(`${tag} the digest for member ${r.userId} could not be built:`, (error as Error)?.message);
@@ -198,7 +210,10 @@ export type TestOutcome = { sent: true; items: number } | { sent: false; code: '
 /** "Send a test digest to me now": the caller's own digest (since the last digest sent, within 8 days, else the last 24 hours), to the caller only. Claims no slot, moves no state. */
 export async function sendTestDigest(
   userId: string, deps: RunDeps & { accountOfUser(userId: string): Promise<DigestAccount> },
-  /** `toEmail`: a staff member viewing the account gets the test at their own address (the content is still what this user may see). */
+  /**
+   * `toEmail`: a staff member viewing the account gets the test at their own address, with what this user may see but WITHOUT any reply text (names, tags
+   * and links only): a copy outside AgentWeb should not carry the account's conversations. No mailbox is read for it.
+   */
   opts: { toEmail?: string } = {},
 ): Promise<TestOutcome> {
   const account = await deps.accountOfUser(userId);
@@ -213,9 +228,12 @@ export async function sendTestDigest(
   const last = Date.parse(state.lastPeriodEnd ?? '');
   const start = Number.isFinite(last) && last < now && now - last <= MAX_PERIOD_MS ? last : now - DAY_MS;
   const admin = canManage(account, userId);
-  const collected = await deps.collect(account, start, now, (owner) => admin || owner === userId, now + TEST_COLLECT_BUDGET_MS); // a member's test reads only their own mailbox
-  const items = await itemsFor(collected, userId, account, deps);
-  const built = buildDigestEmail({ items, periodStart: start, periodEnd: now, timeZone, truncated: collected.truncated, portalUrl: deps.portalUrl, test: true });
+  const staffCopy = opts.toEmail !== undefined;
+  const textWanted = (owner: string) => !staffCopy && (admin || owner === userId); // a member's test reads only their own mailbox; a staff copy none
+  const collected = await deps.collect(account, start, now, textWanted, now + TEST_COLLECT_BUDGET_MS);
+  const visible = await itemsFor(collected, userId, account, deps);
+  const items = staffCopy ? visible.map((item) => ({ ...item, snippet: undefined, snippetHidden: undefined })) : visible;
+  const built = buildDigestEmail({ items, periodStart: start, periodEnd: now, timeZone, truncated: collected.truncated, readAgain: !!collected.cutShort, portalUrl: deps.portalUrl, test: true, staffCopy });
   const ok = await sendTo({ userId, email }, built, deps, `[replyDigest] test ${scopeKey(account.scope)}`);
   return ok ? { sent: true, items: items.length } : { sent: false, code: 'send_failed' };
 }
@@ -277,7 +295,7 @@ export async function realRunDeps(): Promise<RunDeps & { accountOfUser(userId: s
     claimSlot: (scope, slotIso, value) => settingsService.setSettingIfAbsent(slotName(scope, slotIso), JSON.stringify(value), 'Claim of one scheduled reply digest (sent at most once).', 'system', ttl()),
     markSlot: async (scope, slotIso, value) => { await settingsService.setSetting(slotName(scope, slotIso), JSON.stringify(value), 'Claim of one scheduled reply digest (sent at most once).', 'system', ttl()); },
     collect: (account, since, until, textWanted, deadlineMs) => collectDigest(account, since, until, collectDeps, Date.now, textWanted, deadlineMs),
-    reconcile: async () => { const r = await reconcileAccountsSet(); if (r.added || r.removed) console.log('[replyDigest] accounts list healed', JSON.stringify(r)); },
+    reconcile: async () => { console.log('[replyDigest] accounts list re-derived', JSON.stringify(await reconcileAccountsSet())); },
     sendEmail: digestEmailSender(emailService),
     canReadList: (userId, listOwnerId) => canAccessCrmList(userId, { userId: listOwnerId }),
     stopUrl: (scope, userId) => stopUrl(scope, userId),
@@ -292,7 +310,7 @@ export async function realRunDeps(): Promise<RunDeps & { accountOfUser(userId: s
  */
 export async function digestsSwitchedOff(
   env: NodeJS.ProcessEnv = process.env,
-  readMode: () => Promise<{ settingValue?: unknown } | null> = async () => (await import('./settingsService')).settingsService.getSetting('reply_digest_mode'),
+  readMode: () => Promise<{ settingValue?: unknown } | null> = async () => (await import('./settingsService')).settingsService.getSettingConsistent('reply_digest_mode'),
 ): Promise<boolean> {
   if (/^(1|true|yes|on)$/i.test(String(env.REPLY_DIGEST_DISABLED ?? '').trim())) return true;
   try {
@@ -320,12 +338,14 @@ export async function runReplyDigestTick(depsIn?: RunDeps & { reconcile?: () => 
     if (await switchedOff()) return counts;
     const deps = depsIn ?? (await realRunDeps());
     if (deps.reconcile && deps.now() - lastReconcile >= RECONCILE_EVERY_MS) {
-      lastReconcile = deps.now();
-      await deps.reconcile().catch((error) => console.warn('[replyDigest] could not re-derive the accounts list:', (error as Error)?.message));
+      const at = deps.now();
+      // Recorded only after a run that worked: a failed one is tried again on the next tick, not a day later.
+      await deps.reconcile().then(() => { lastReconcile = at; }, (error) => console.warn('[replyDigest] could not re-derive the accounts list:', (error as Error)?.message));
     }
     const queue = await enabledScopes();
-    // Each account's work is bounded by its own reading deadline (COLLECT_BUDGET_MS), so a worker is only freed when the account is really done: never more
-    // than ACCOUNT_CONCURRENCY at once.
+    // A worker is only freed when its account is really done: never more than ACCOUNT_CONCURRENCY at once. Only the reading has a deadline
+    // (COLLECT_BUDGET_MS); the visibility checks and the sends are bounded by their own client timeouts, so a slow email service can hold a worker (and this
+    // instance's next ticks) until it answers. Other instances carry on, and the slot claim means nothing is sent twice.
     const one = async (scope: DigestScope) => {
       try {
         const outcome = await runScheduledDigest(scope, deps);

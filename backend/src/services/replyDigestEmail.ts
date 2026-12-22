@@ -24,6 +24,10 @@ export interface DigestEmailInput {
   /** Set when the digest goes out late (after downtime): the slot it was due at. */
   lateFor?: number;
   truncated?: boolean;
+  /** The period will be read again by the next digest (the reading ran out of time). */
+  readAgain?: boolean;
+  /** A test copy sent to AgentWeb staff viewing the account: no reply text, and a line saying so. */
+  staffCopy?: boolean;
   /** The customer portal's base URL. */
   portalUrl: string;
   /** This recipient's signed "stop sending me this digest" link (absent on a test digest). */
@@ -52,6 +56,8 @@ export const COPY = {
   snippetHidden: 'Their reply came into a teammate\'s mailbox. Only the mailbox owner and account owners and admins see reply text here.',
   coverage: 'This digest covers your sequences only. Replies to one-off emails, and to Smartlead and Lemlist campaigns, are not included.',
   incomplete: 'Some activity could not be read this time, so this digest may be incomplete. The CRM in AgentWeb has everything.',
+  staffCopy: 'This test copy was sent to AgentWeb staff viewing the account, so reply text is left out.',
+  readAgain: 'The next digest will cover this period again, so anything missing here will be in it.',
   test: 'This is a test digest. Only you received it.',
   footer: 'You get this because the daily reply digest is on for your account. An owner or admin can change the schedule or who gets it in Settings > Preferences in AgentWeb.',
   stop: 'Stop sending me this digest',
@@ -91,9 +97,11 @@ export function buildDigestEmail(input: DigestEmailInput): DigestEmail {
   const subject = `${input.test ? '[Test] ' : ''}${PRODUCT_NAME}: ${attention.length ? heading : 'nothing needs your attention'}`;
   const status: string[] = [];
   if (input.test) status.push(COPY.test);
+  if (input.staffCopy) status.push(COPY.staffCopy);
   status.push(`Period: ${formatLocal(input.periodStart, zone)} to ${formatLocal(input.periodEnd, zone)} (${zone}).`);
   if (input.lateFor !== undefined) status.push(`This digest was due at ${formatLocal(input.lateFor, zone)} (${zone}). AgentWeb could not send it on time.`);
   if (input.truncated) status.push(COPY.incomplete);
+  if (input.readAgain) status.push(COPY.readAgain);
   status.push(COPY.coverage);
 
   // ── Text ──
