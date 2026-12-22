@@ -131,7 +131,7 @@ describe('ENG-3517 a dead LinkedIn login', () => {
   it('a marked row is not usable, and is refused without asking LinkedIn', async () => {
     const marked = unexpired({ needs_reconnect: true });
     expect(LINKEDIN_ADS_PROVIDER.isUsable(marked, Date.now())).toBe(false);
-    expect(await failure(read([marked]))).toMatchObject({ status: 403 });
+    expect(await failure(read([marked]))).toMatchObject({ status: 403, connectionRecovery: RECOVERY });
     expect(http).not.toHaveBeenCalled();
     expect(refresh).not.toHaveBeenCalled();
   });
