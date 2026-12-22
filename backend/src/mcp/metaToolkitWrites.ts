@@ -682,7 +682,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     }
     if (!result?.success || result?.blocked || result?.throttled) {
       return {
-        status: 'FAILED', success: false, message: errorText(result),
+        status: 'FAILED', success: false, failed_step: `${action} ${entity}`, message: errorText(result),
         ...(result?.retryAfterMs ? { retry_after_ms: result.retryAfterMs } : {}),
       };
     }

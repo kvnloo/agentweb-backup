@@ -499,7 +499,7 @@ export async function executeMetaToolkitCreative(userId: string, rawArgs: any, d
     const { fetchUrl } = await resolveAssetUrl(userId, params.image_url, 'image', deps);
     const result = await deps.uploadImage(userId, fetchUrl, accountId);
     if (!result?.success || !result.image_hash) {
-      return { success: false, status: 'FAILED', message: String(result?.message || result?.error || 'Meta did not accept the image.'), meta_error: result?.meta_error };
+      return { success: false, status: 'FAILED', failed_step: 'UPLOAD IMAGE', message: String(result?.message || result?.error || 'Meta did not accept the image.'), meta_error: result?.meta_error };
     }
     return {
       success: true,
@@ -520,7 +520,7 @@ export async function executeMetaToolkitCreative(userId: string, rawArgs: any, d
     const result = await deps.uploadVideo(userId, fetchUrl, accountId);
     const videoId = result?.video?.id ? String(result.video.id) : '';
     if (!result?.success || !videoId) {
-      return { success: false, status: 'FAILED', message: String(result?.message || result?.error || 'Meta did not accept the video.') };
+      return { success: false, status: 'FAILED', failed_step: 'UPLOAD VIDEO', message: String(result?.message || result?.error || 'Meta did not accept the video.') };
     }
     return videoResult(videoId, await waitForVideo(userId, accountId, videoId, deps, true));
   }
@@ -690,7 +690,7 @@ async function createCreative(userId: string, accountId: string, input: any, dep
     };
   }
   if (!result?.success || result?.blocked || result?.throttled) {
-    return { success: false, status: 'FAILED', message: String(result?.error || result?.message || 'Meta did not create the creative.') };
+    return { success: false, status: 'FAILED', failed_step: 'CREATE AD_CREATIVE', message: String(result?.error || result?.message || 'Meta did not create the creative.') };
   }
   if (!createdId) {
     return {
