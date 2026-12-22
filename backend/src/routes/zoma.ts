@@ -30,7 +30,7 @@
  * None of these read the browser's AgentWeb session: the setup's user always comes from the
  * device item (bound at approval), named by a signed state/link.
  */
-import { zomaMessageParts, zomaPageDocument } from '../services/zomaBrandKit';
+import { zomaMessageParts, zomaPageDocument, type ZomaResultIcon } from '../services/zomaBrandKit';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { rateLimiter } from '../middleware/rateLimiter';
 import { safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
@@ -114,7 +114,7 @@ export function linkifyHttps(text: string): string {
 // submit continues on to Stripe Checkout (or back to Meta), so that page allows those hops.
 const PICKER_FORM_ACTION = "'self' https://checkout.stripe.com https://www.facebook.com";
 
-function page(res: Response, status: number, title: string, body: string, formAction = "'self'") {
+function page(res: Response, status: number, title: string, body: string, formAction = "'self'", icon?: ZomaResultIcon) {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Security-Policy', `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}`);
   // Not no-referrer: under that policy browsers send `Origin: null` on the picker's form POST, and
@@ -124,7 +124,7 @@ function page(res: Response, status: number, title: string, body: string, formAc
   return res
     .status(status)
     .type('html')
-    .send(zomaPageDocument(title, body));
+    .send(zomaPageDocument(title, body, icon));
 }
 
 // Meta ad account status, labelled and coloured as Emma's portal picker does (MetaAdAccountModal):
@@ -447,7 +447,8 @@ export function createZomaRouter(
         : `<section class="change"><p class="text">${escapeHtml(result.preview)}</p></section>`;
       return page(res, 200, result.unconfirmed ? 'Change not confirmed' : result.success ? 'Change made' : 'Change not made',
         `<p>${escapeHtml(result.message)}</p>` + change +
-        '<p class="fine">You can close this page. Your assistant can see the result.</p>');
+        '<p class="fine">You can close this page. Your assistant gets this result when it checks back.</p>',
+        undefined, result.unconfirmed ? 'other' : result.success ? 'good' : 'bad');
     }
     if (result.kind === 'rejected') {
       return page(res, 200, 'Change rejected', '<p>Rejected. Nothing was changed. You can close this page and tell your assistant you said no.</p>');
