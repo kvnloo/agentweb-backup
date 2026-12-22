@@ -1,3 +1,21 @@
+## ENG-3541: The pre-push hook no longer tests all of main when an old branch merges main in (2026-12-22)
+
+When a push takes in newer `main`, the hook now compares with `main` instead of the branch's old commit on GitHub. It tests everything the branch changes and skips the files only `main` changed. PR #4313 changes 3 files and had 1,337 suites selected.
+
+Other pushes are checked as before. The full typecheck still runs on every push that has backend changes.
+
+## ENG-3540: Opslane is told how to count Meta requests (2026-12-22)
+
+Opslane failed #4695 and #4078 because `GET /__twin/requests?contains=...` on its Meta stand-in returned 0, while the app's answer in the same recording showed the read had happened. Why the search misses them is not known; it is Opslane's code.
+
+`opslane.yml` now tells the tester to read the unfiltered list and match the path itself, and to report the count as not testable if that list is empty too. The merge gate is unchanged.
+
+## ENG-3367: Zoma catalog checks no longer call an unreadable Meta answer healthy (2026-12-22)
+
+`meta_get_catalog_diagnostics` and `meta_get_dynamic_ads_health` treated a Meta answer with no list in it as an empty list, so the agent was told the catalog had no problems. Both now give the error they already give when a read fails. A real empty list is unchanged.
+
+The other catalog list tools still return an empty list in that case; `eng3364` pins that for product feeds.
+
 ## ENG-3539: the pre-push typecheck now fits in swarm memory (2026-12-22)
 
 The hook typechecked the backend with TypeScript 5.7, which needs about 6.7 GB. Swarm jobs on Atem get 4.5 GB, so every backend push from them was killed.

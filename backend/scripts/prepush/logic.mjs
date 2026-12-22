@@ -207,7 +207,9 @@ export function findForeignBackendRefs(refs, perRefMaps, currentHeadSha, prefixe
 
 /**
  * Decide the base SHA to diff a ref against.
- *   - A known remote SHA (already on the remote, commitExists(remoteSha) true) diffs from itself.
+ *   - A known remote SHA (already on the remote, commitExists(remoteSha) true) diffs from itself,
+ *     unless the push takes in newer main. Then the base is the merge-base with origin/main, so the
+ *     files main changed do not count and all of the branch's own changes are tested again (ENG-3541).
  *   - A new branch (remoteSha === ZERO) or an unknown/unreachable remote SHA (force-pushed history,
  *     a shallow clone that never fetched it) falls back to the merge-base with origin/main.
  *   - If even that fails (e.g. no shared history — degenerate/test repo), diffs against the parent
@@ -215,8 +217,11 @@ export function findForeignBackendRefs(refs, perRefMaps, currentHeadSha, prefixe
  * `commitExists` / `mergeBase` / `parentOf` are injected so this is testable without real git.
  */
 export function resolveBaseSha({ remoteSha, localSha }, { commitExists, mergeBase, parentOf }) {
-  if (remoteSha && remoteSha !== ZERO && commitExists(remoteSha)) return remoteSha;
   const mb = mergeBase('origin/main', localSha);
+  if (remoteSha && remoteSha !== ZERO && commitExists(remoteSha)) {
+    const takesInMain = mb && mergeBase(mb, remoteSha) !== mb;
+    return takesInMain ? mb : remoteSha;
+  }
   if (mb) return mb;
   return parentOf(localSha);
 }
