@@ -79,7 +79,7 @@ const atStage = async <T>(stage: XMediaUploadStage, mediaId: string | undefined,
 };
 
 /** Re-cut a stream into segment-sized buffers; holds at most one segment plus one incoming chunk. */
-async function* segments(source: XMediaSource, size: number): AsyncGenerator<Buffer> {
+async function* segments(source: XMediaSource, size: number): AsyncGenerator<Buffer<ArrayBuffer>> {
   let parts: Buffer[] = [];
   let held = 0;
   let seen = 0;
