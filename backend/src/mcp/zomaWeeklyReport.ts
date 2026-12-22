@@ -928,6 +928,13 @@ export function linkedInDailyRows(elements: any[]): DailyInputRow[] {
 
 const LINKEDIN_WEEK_FIELDS = ['impressions', 'clicks', 'costInLocalCurrency', 'externalWebsiteConversions', 'oneClickLeads', 'dateRange', 'pivotValues'];
 
+/** ENG-3552: a success without a list is a failed read, not a week without delivery. */
+function linkedInElements(data: any): any[] {
+  const elements = Array.isArray(data) ? data : data?.elements;
+  if (!Array.isArray(elements)) throw new Error('LinkedIn Ads analytics failed: the answer has no list');
+  return elements;
+}
+
 async function linkedInWeek(ownerUserId: string, account: any, accountId: string, win: AdsWindows): Promise<PlatformWeek> {
   const [{ getFreshLinkedInAdsToken }, { getAdAnalytics }] = await Promise.all([
     import('../services/linkedInAdsCredentials'), import('../services/linkedInAdsService'),
@@ -938,7 +945,7 @@ async function linkedInWeek(ownerUserId: string, account: any, accountId: string
     // The service's own text can carry LinkedIn's; only the status decides permanence (401/403: reconnect or not enabled).
     throw new Error(`LinkedIn Ads analytics failed: HTTP ${r.status ?? 0}`);
   }
-  const elements: any[] = r.data?.elements ?? (Array.isArray(r.data) ? r.data : []);
+  const elements = linkedInElements(r.data);
   const cfg: any = account?.config;
   const currency = typeof cfg?.currency === 'string' && cfg.currency.trim() ? cfg.currency.trim().toUpperCase() : undefined;
   const week = weekFromDaily(linkedInDailyRows(elements), win, { currency, conversionEvent: null, topCampaigns: [] });
@@ -948,7 +955,7 @@ async function linkedInWeek(ownerUserId: string, account: any, accountId: string
     const { listCampaigns } = await import('../services/linkedInAdsService');
     const camp = await getAdAnalytics(accessToken, accountId, 'CAMPAIGN', 'ALL', { start: liDate(win.since), end: liDate(win.until) }, LINKEDIN_CAMPAIGN_FIELDS);
     if (!camp.success) throw new Error(`HTTP ${camp.status ?? 0}`);
-    const campElements: any[] = camp.data?.elements ?? (Array.isArray(camp.data) ? camp.data : []);
+    const campElements = linkedInElements(camp.data);
     let names: any[] = [];
     if (campElements.length) {
       const list = await listCampaigns(accessToken, accountId);
