@@ -24,11 +24,17 @@ export function isDoNotContact(lead: any): boolean {
 
 /** The note the email-validation auto-mark writes (enrichSoLeadValidation, crmEnrichSo): the address failed validation, nothing bounced. */
 const VALIDATION_NOTE = /^Email (undeliverable|risky|invalid|unknown)$/;
+/**
+ * The note an import writes when it copies an existing do-not-contact mark onto a new copy of the address (leadImportFollowups): it carries the source's
+ * reason but stamps the importing user. The source copy is still in the account, so a stale opt-out there still counts on its own.
+ */
+const INHERITED_NOTE = /^Inherited on import:/;
 
 /**
  * A do-not-contact mark that is a bounce (the address is dead; the phone may still be called), as opposed to an opt-out. Only status `do-not-contact` with
  * reason `bounced`, and only when a machine wrote it: every bounce writer stamps `contactStatusUpdatedBy: 'system'` (or, older rows, nothing), and the
- * validation auto-mark stamps the user with the note `Email <status>`. A person re-marking the lead keeps an earlier reason when they give none, so
+ * validation auto-mark stamps the user with the note `Email <status>`, and an import that copies a bounce onto a new copy stamps the user with the note
+ * `Inherited on import: ...`. A person re-marking the lead keeps an earlier reason when they give none, so
  * `bounced` written by a person is read as an opt-out. Unclear means opt-out: the person stays off the call list.
  *
  * Read only by the call list export (and contactGuard's export-only `optedOut`). No send decision depends on it: isDoNotContact blocks every such lead.
@@ -36,7 +42,8 @@ const VALIDATION_NOTE = /^Email (undeliverable|risky|invalid|unknown)$/;
 export function isBounceMark(lead: any): boolean {
   if (lead?.contactStatus !== 'do-not-contact' || lead?.contactStatusReason !== 'bounced') return false;
   const by = lead?.contactStatusUpdatedBy;
-  return by === undefined || by === null || by === '' || by === 'system' || VALIDATION_NOTE.test(String(lead?.contactStatusNote ?? ''));
+  const note = String(lead?.contactStatusNote ?? '');
+  return by === undefined || by === null || by === '' || by === 'system' || VALIDATION_NOTE.test(note) || INHERITED_NOTE.test(note);
 }
 
 /**
