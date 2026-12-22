@@ -1,3 +1,40 @@
+## ENG-3522: merge-evidence.sh returns FAIL when QA's newest verdict is Fail (2026-12-22)
+
+- PR #4680 was merged five minutes after QA commented `QA: Fail` on its exact head. `merge-evidence.sh` read only check runs, so it said PASS.
+- It now reads the PR's comments. If the newest `QA: Pass|Fail|Block` from someone with repo access is a Fail, the result is FAIL with a link. Only a newer QA verdict clears it; a push does not. A Block is named but does not stop the merge.
+
+## ENG-3521: zoma_status gives the Meta connect link again for an expired login or a teammate's ad account (2026-12-22)
+
+- Since ENG-3516, `zoma_status` told two people to ask an admin and gave no Meta connect link, although a Meta login was needed: someone whose unshared ad account also has an expired login, and someone with no Meta account of their own whose teammate shared an unusable one.
+- `metaUnusableMessage` (`backend/src/mcp/zomaProviders.ts`) now returns nothing once the login has expired, so the ads tools ask for a reconnect too. `getZomaReadiness` looks only at the person's own Meta ad accounts for the "not shared" answer.
+
+## ENG-3519: zoma_status gives a reconnect link for one dead ad login (2026-12-22)
+
+When one Meta, Google, X or LinkedIn login is gone and another on the same platform still works, `getZomaReadiness`
+sets `needs_reconnect_account_ids` on that platform and creates its connect link. The platform stays ready. The status
+line is the ads tools' own message (`connectionGoneMessage`) with the affected accounts and the link. A teammate's shared
+account is left out, because only its owner can reconnect it (`ownAccountsToReconnect` in `zomaProviders.ts`).
+If that link cannot be created, the line says to call `zoma_status` again for one.
+
+## ENG-3516: zoma_status names the admin fix when no Meta ad account was shared (2026-12-22)
+
+When every connected Meta ad account is asset tier (`ads_scope_tier: 'asset'`), `getZomaReadiness` sets
+`meta.reason = 'meta_ad_account_not_shared'` with `not_shared_account_ids` and creates no Meta connect link. The status
+text is the ads tools' own message (`META_ADS_ASSET_ACCESS_MESSAGE`): an admin has to add the person in Meta Business
+Settings. One account that a reconnect can fix keeps the old answer.
+
+## ENG-3515: a Meta timeout or 5xx on an audience write or a copy is unconfirmed, not failed (2026-12-22)
+
+Zoma audience writes and COPY reported a timeout, 5xx or 408 from Meta as a definite failure, so a retry could
+leave two audiences or two copies. They now return `UNCONFIRMED` and say what to check first. Clear refusals are
+unchanged. The rule for "no clear answer" is now one helper, `isMetaOutcomeUnknown`, instead of three copies.
+
+## ENG-2747: Approval result page status icon, and unconfirmed results no longer shown as "not made" (2026-12-22)
+
+- The Databricks approval result page (`routes/zoma.ts`, `kind: 'made'`) now shows a status icon above the title via `zomaPageDocument(title, body, icon)`: `good` (green tick), `bad` (red cross), `other` (amber mark). The closing line reads "Your assistant gets this result when it checks back." Mockups approved by Manan on 2026-12-22.
+- Bug fixed in `outcomeOf` (`mcp/zomaApprovalExecution.ts`): the write tools (`metaToolkitWrites.ts` and the others) return `verification: 'UNCONFIRMED'` and `'MISMATCH'` with `success: false`. `outcomeOf` checked `success === false` first, so a timeout, a failed read-back or a read-back mismatch showed "Change not made" with the agent-facing `UNCONFIRMED: ...` text, and the agent's later confirm got the note "it was not made". Verification is now checked first; both show "Change not confirmed" in plain words, and the agent gets "could not confirm the result".
+- Lesson: the earlier tests used `{ success: true, verification: 'UNCONFIRMED' }`, a shape no write tool returns. Outcome tests now use the tools' real result shapes.
+
 ## ENG-3517: a revoked LinkedIn Ads login asks for a reconnect and stops showing as connected (2026-12-22)
 
 When LinkedIn refused a saved login, Zoma asked for a reconnect but recorded nothing, so `zoma_status` kept showing
