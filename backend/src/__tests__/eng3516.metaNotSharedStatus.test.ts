@@ -41,7 +41,7 @@ describe('ENG-3516 zoma_status when no Meta ad account was shared with the perso
   it.each([[['1']], [['1', '2', '3']]])('%j: names the admin fix; the link is only for a different ad account', async (ids) => {
     const r = await status(ids.map(notShared));
     expect(r.meta).toMatchObject({ ready: false, reason: 'meta_ad_account_not_shared', not_shared_account_ids: ids });
-    expect(r.next_step).toContain(`no access to ad account ${ids.map((id) => `act_${id}`).join(', ')}. Reconnecting will not fix this.`);
+    expect(r.next_step).toContain(`no access to ${ids.map((id) => `act_${id}`).join(', ')}. Reconnecting will not fix this.`);
     expect(r.next_step).toContain('Meta Business Settings');
     expect(r.summary).not.toContain(RECONNECT);
     const linkLines = r.summary.split('\n').filter((l: string) => l.includes(LINK));
@@ -76,7 +76,7 @@ describe('ENG-3516 zoma_status when no Meta ad account was shared with the perso
     expect(r[field].ready).toBe(true);
     expect(r.next_step).toBeNull();
     expect(r.summary).toContain('All set. Your ad account is connected to Zoma.');
-    expect(r.summary).toContain('Ask whoever manages it in Meta Business Settings');
+    expect(r.summary).toContain('Ask whoever manages the ad account in Meta Business Settings');
     expect(r.summary).not.toContain(`Meta ad account connected → ${LINK}`);
   });
 });

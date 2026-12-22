@@ -628,8 +628,8 @@ export function metaReconnectForChangesText(link?: string, accountIds: string[] 
 function metaNotSharedText(meta: ZomaReadiness['meta']): string {
   const ids = (meta.not_shared_account_ids ?? []).map((id) => `act_${id}`).join(', ');
   return [
-    `Meta is connected, but this Facebook login has no access to ad account ${ids}. Reconnecting will not fix this.`,
-    'Ask whoever manages it in Meta Business Settings to add this person with Ads permissions. Zoma re-checks access twice a day.',
+    `Meta is connected, but this Facebook login has no access to ${ids}. Reconnecting will not fix this.`,
+    'Ask whoever manages the ad account in Meta Business Settings to add this person with Ads permissions. Zoma re-checks access twice a day.',
     ...(meta.link ? [`To use a different ad account instead, connect one this login (or another Facebook login) can already manage → ${meta.link}`] : []),
   ].join('\n');
 }
