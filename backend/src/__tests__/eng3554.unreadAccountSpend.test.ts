@@ -16,7 +16,7 @@ const deps = { listAccounts: async () => [account(BIG, 'Big'), account(SMALL, 'S
 const answer = (status: number, body: unknown) => () =>
   Promise.resolve(new Response(typeof body === 'string' ? body : JSON.stringify(body), { status }));
 const spent = (spend: string) => answer(200, { data: [{ spend }] });
-const refused = (status: number, code: number) => answer(status, { error: { message: 'no', type: 'OAuthException', code } });
+const refused = (status: number, code: number, error_subcode?: number) => answer(status, { error: { message: 'no', type: 'OAuthException', code, error_subcode } });
 
 const realFetch = global.fetch;
 let big: () => Promise<Response>;
@@ -39,6 +39,11 @@ describe('ENG-3554 an account whose spend could not be read', () => {
     ['HTTP 429', answer(429, '')],
     ['a rate limit sent as HTTP 400', refused(400, 80004)],
     ['a rate limit sent as HTTP 403', refused(403, 4)],
+    ['HTTP 429 with code 100', refused(429, 100)],
+    ['HTTP 429 with a permission code', refused(429, 200)],
+    ['HTTP 400 with code 100 and no reason', refused(400, 100)],
+    ['a code Zoma does not know', refused(400, 2635)],
+    ['HTTP 400 without a code', answer(400, '')],
     ['a server error with a JSON body', refused(500, 2)],
     ['a server error page', answer(502, '<html></html>')],
     ['a server error with a permission code', refused(503, 200)],
@@ -67,6 +72,7 @@ describe('ENG-3554 what stays the same', () => {
   it.each<[string, () => Promise<Response>]>([
     ['no permission', refused(403, 200)],
     ['a bad token', refused(400, 190)],
+    ['an account that does not exist or is not shared (100/33)', refused(400, 100, 33)],
     ['HTTP 403 without a code', answer(403, '')],
     ['a real empty answer', answer(200, { data: [] })],
   ])('%s still counts as $0, so the other account is picked', async (_label, response) => {
@@ -84,5 +90,20 @@ describe('ENG-3554 what stays the same', () => {
   it('a named account is used without asking for spend', async () => {
     await expect(resolveMetaToolkitAdAccount('u1', SMALL, deps)).resolves.toBe(SMALL);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('ENG-3554 an account with two connection rows', () => {
+  const legacy = { ...account(BIG, 'Big'), platform: 'facebook' };
+  const twoRows = { ...deps, listAccounts: async () => [account(BIG, 'Big'), account(SMALL, 'Small'), legacy] } as any;
+
+  it('is named once when Zoma asks', async () => {
+    big = answer(500, '');
+    await expect(resolveMetaToolkitAdAccount('u1', undefined, twoRows)).rejects.toThrow('Connected: Big (111), Small (222).');
+  });
+
+  it('does not tie with itself', async () => {
+    big = spent('900');
+    await expect(resolveMetaToolkitAdAccount('u1', undefined, twoRows)).resolves.toBe(BIG);
   });
 });

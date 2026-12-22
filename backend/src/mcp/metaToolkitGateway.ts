@@ -421,10 +421,12 @@ async function defaultAccountSpend(account: ConnectedAccount, accountId: string)
     throw new AccountSpendUnknown();
   }
   if (!res.ok) {
-    // A lasting refusal (no permission, bad token) stays $0, or one broken account would end the automatic choice.
-    // Meta's own code decides when there is one: it also sends rate limits as HTTP 400 or 403.
+    // Only a known lasting refusal (no permission, bad token, no such account) counts as $0, or one broken account
+    // would end the automatic choice. Meta's own code decides when there is one (it also sends rate limits as HTTP
+    // 400 or 403), except that HTTP 429 and 5xx are never lasting, whatever the code.
     const failure = classifyMetaReadFailure(body?.error?.code === undefined ? { status: res.status } : { error: body.error });
-    if (res.status >= 500 || failure.kind === 'transient') throw new AccountSpendUnknown();
+    const noSuchAccount = Number(body?.error?.code) === 100 && Number(body?.error?.error_subcode) === 33;
+    if (res.status === 429 || res.status >= 500 || (failure.kind !== 'credential' && !noSuchAccount)) throw new AccountSpendUnknown();
     return 0;
   }
   if (!Array.isArray(body?.data)) throw new AccountSpendUnknown();
@@ -457,14 +459,18 @@ async function pickActiveMetaAccount(
   if (!spends.every((s): s is { id: string; spend: number } => s.spend !== null)) return null;
   spends.sort((x, y) => y.spend - x.spend);
   const top = spends[0];
-  const accountId = top && top.spend > 0 && (spends.length < 2 || top.spend > spends[1].spend) ? top.id : null;
+  // An account can have two connection rows (an old `facebook` one); it does not tie with itself.
+  const next = spends.find((s) => s.id !== top?.id);
+  const accountId = top && top.spend > 0 && (!next || top.spend > next.spend) ? top.id : null;
   activeAccountCache.set(userId, { key, accountId, at: now });
   return accountId;
 }
 
 function ambiguousAccountMessage(usable: ConnectedAccount[]): string {
+  const idOf = (a: ConnectedAccount) => META_PROVIDER.accountIds(a)[0];
   const list = usable
-    .map((a) => `${(a as any).account_name || 'Meta ad account'} (${META_PROVIDER.accountIds(a)[0]})`)
+    .filter((a, i) => usable.findIndex((b) => idOf(b) === idOf(a)) === i)
+    .map((a) => `${(a as any).account_name || 'Meta ad account'} (${idOf(a)})`)
     .join(', ');
   return `Multiple Meta ad accounts are connected and none is clearly the active one; pass account_id. Connected: ${list}.`;
 }

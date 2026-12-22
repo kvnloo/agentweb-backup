@@ -3,4 +3,5 @@
 With several Meta ad accounts and no `account_id`, Zoma runs on the biggest spender. A timeout, rate limit, server
 error or unreadable answer from Meta counted as $0, so Zoma could pick a smaller account and keep it for 10 minutes.
 Now it asks for `account_id`, as it already does when no account stands out, and asks Meta again on the next call.
-An account Meta refuses for a lasting reason (no permission, bad token) still counts as $0.
+An account Meta refuses for a known lasting reason (no permission, bad token, no such account) still counts as $0;
+any other refusal does not. An account with two connection rows is named once and no longer ties with itself.
