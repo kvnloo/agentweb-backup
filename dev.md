@@ -1,3 +1,31 @@
+## ENG-3550: Zoma refuses to activate a LinkedIn campaign group when its campaigns can't be read (2026-12-22)
+
+- An answer from LinkedIn without a campaign list was read as an empty list, so the spend limit was checked against 0.
+- `fetchAllPages` in `linkedInAdsService.ts` now marks such a result `unreadable`, and the group ACTIVATE is refused with the existing "could not list" error. Other callers get the same elements as before.
+
+## ENG-3548: Zoma no longer confirms an event source disconnect it could not check (2026-12-22)
+
+After `meta_event_source_disconnect`, Zoma reads the catalog's event sources to check that the pixel is gone. A Meta answer with no list in it was read as an empty list, so the disconnect was reported as confirmed. It is now reported as UNCONFIRMED. The same answer before a connect or disconnect stops the tool before it writes, and `meta_event_source_get` gives an error instead of an empty list.
+
+A real empty list is unchanged. Unreadable catalog diagnostics are still ignored in `meta_event_source_get_recommendations`.
+
+## ENG-3547: The pre-push hook starts only as many jest workers as fit in memory (2026-12-22)
+
+- It used half the cores: 8 workers on Atem, up to 1.55 GB each, on a 9.7 GB machine whose agents' background commands may use only 4 GB. The kernel killed some, and the push failed although no test had failed.
+- It now also counts what fits in half of the machine's memory and, on Linux, in the memory the push may still use, including such a limit: at most 3 on Atem, 2 in a 4 GB background command. A machine with enough memory still gets half its cores.
+- The hook prints the number it chose. The suites it picks and the pass/fail rule have not changed.
+
+## ENG-3546: Opslane tester notes for Zoma go in on main (2026-12-22)
+
+- Opslane's setup PR (#3294) says it reads `opslane.yml` from the base branch, so a tester note that is only in a PR may not reach the tester. Merge the note to `main` first, then take `main` into the PR.
+- Added the notes from #4713 (check what the Meta stand-in returns before testing an answer without a list) and #4695 (which `zoma_ads_report` field shows that the campaign read was made).
+
+## ENG-3544: the pre-push hook stops everything it started when a check times out (2026-12-22)
+
+After the 240 s budget the hook stopped only `npx`; the TypeScript process below it kept running with up to 3 GB, so the
+next push ran out of memory too. Each check now runs in its own process group and the whole group is stopped. Pushes on
+one machine also take turns for the typecheck, and waiting does not use up the budget.
+
 ## ENG-3541: The pre-push hook no longer tests all of main when an old branch merges main in (2026-12-22)
 
 When a push takes in newer `main`, the hook now compares with `main` instead of the branch's old commit on GitHub. It tests everything the branch changes and skips the files only `main` changed. PR #4313 changes 3 files and had 1,337 suites selected.
