@@ -317,7 +317,7 @@ async function sendUsers(ctx: Ctx, audienceId: string, ids: HashedIdentifiers, r
       const r = await ctx.deps.users(ctx.userId, ctx.accountId, audienceId, schema, chunk, remove);
       if (!r?.success) {
         if (isTermsNotAccepted(String(r?.message ?? ''))) return { terms: true as const, sent, received };
-        return { failed: String(r?.message || 'Meta did not accept the identifiers.'), unknown: isOutcomeUnknownFailure(r), sent, received };
+        return { failed: String(r?.message || 'Meta did not accept the identifiers.'), unknown: isOutcomeUnknownFailure(r), sent, received, invalid };
       }
       if (r.received === undefined || !Number.isFinite(r.received)) countsKnown = false;
       else received += r.received;
@@ -537,7 +537,7 @@ async function changeUsers(ctx: Ctx, args: any, params: any, remove: boolean) {
     if ('failed' in sent) {
       if (sent.unknown) {
         return unconfirmedResult(remove ? 'member removal' : 'member upload', String(sent.failed),
-          `Meta confirmed ${sent.received} of ${sent.sent} identifier(s) before that. Read audience ${audience.id} with GET first.`, String(audience.id));
+          `Meta received ${sent.received} of ${sent.sent} identifier(s) before that${sent.invalid ? ` and rejected ${sent.invalid} of them as invalid` : ''}. Read audience ${audience.id} with GET first.`, String(audience.id));
       }
       return sent.received > 0
         ? { success: false, verification: 'MISMATCH' as const, id: String(audience.id), message: `Meta received ${sent.received} of ${sent.sent} identifier(s), then failed: ${sent.failed}` }

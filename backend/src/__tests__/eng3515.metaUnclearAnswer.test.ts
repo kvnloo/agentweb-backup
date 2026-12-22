@@ -124,6 +124,14 @@ describe('ENG-3515 audience members and exclusions', () => {
     expect(await confirm(args, audienceDeps({ users: async () => no }))).toMatchObject({ status: 'FAILED', message: 'Invalid parameter' });
   });
 
+  it('counts what Meta received and rejected before the answer was lost', async () => {
+    const users: any = async (_u: string, _a: string, _i: string, schema: string) =>
+      (schema === 'EMAIL' ? { success: true, received: 1, invalid: 1 } : { success: false, message: 'aborted' });
+    const r = await confirm({ action: 'ADD_USERS', audience_id: '501', params: { ...emails, phones: ['14155550123'] } }, audienceDeps({ users }));
+    expectUnconfirmed(r);
+    expect(r.message).toContain('Meta received 1 of 2 identifier(s) before that and rejected 1 of them as invalid');
+  });
+
   it('CREATE with members: does not say they were not added unless Meta refused them', async () => {
     const args = { ...CREATE, params: { name: 'Buyers', ...emails } };
     const unclear = await confirm(args, audienceDeps({ users: async () => lost }));
