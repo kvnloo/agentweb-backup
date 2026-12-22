@@ -37,8 +37,15 @@ describe('ENG-2288 Meta Toolkit HTTP routes', () => {
   it('GET /tools returns 401 without a valid bearer and does not expose the manifest', async () => {
     mockAuthenticate.mockRejectedValue(new MockAuthError('Missing access token.', 401));
     const res = await request(app).get('/api/meta-toolkit/tools').expect(401);
-    expect(res.body).toEqual({ error: 'Missing access token.' });
+    expect(res.body.error).toBe('Missing access token.');
+    expect(res.body.next_step).toContain('Zoma is not connected');
     expect(mockManifest).not.toHaveBeenCalled();
+  });
+
+  it('a presented but rejected token gets no connect steps', async () => {
+    mockAuthenticate.mockRejectedValue(new MockAuthError('Invalid or revoked Zoma token.', 401));
+    const res = await request(app).get('/api/meta-toolkit/tools').set('Authorization', 'Bearer zoma_x').expect(401);
+    expect(res.body).toEqual({ error: 'Invalid or revoked Zoma token.' });
   });
 
   it('GET /tools returns the manifest for an authenticated caller', async () => {
@@ -46,14 +53,15 @@ describe('ENG-2288 Meta Toolkit HTTP routes', () => {
     const res = await request(app).get('/api/meta-toolkit/tools').set('Authorization', 'Bearer aw_x').expect(200);
     expect(mockAuthenticate).toHaveBeenCalledWith('Bearer aw_x');
     // ENG-2747: an unclassified tool is advertised with the conservative (destructive) annotations.
-    expect(res.body.tools).toEqual([{ name: 'meta_get_insights', annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } }]);
+    // A tool with no table title gets one derived from its name (the table test catches the gap).
+    expect(res.body.tools).toEqual([{ name: 'meta_get_insights', title: 'Meta Get Insights', annotations: { title: 'Meta Get Insights', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true } }]);
   });
 
-  it('GET /tools shows a Databricks-origin caller only the tools it may call (ENG-2747)', async () => {
+  it('GET /tools shows a Databricks-origin caller every tool other clients get (stage 2 parity)', async () => {
     mockAuthenticate.mockResolvedValue({ userId: 'u1', authMethod: 'oauth', databricksOrigin: true });
-    mockManifest.mockReturnValueOnce([{ name: 'list_meta_ads_campaigns' }, { name: 'zoma_custom_audiences' }] as unknown as [{ name: string }]);
+    mockManifest.mockReturnValueOnce([{ name: 'list_meta_ads_campaigns' }, { name: 'meta_ads_write' }, { name: 'meta_list_catalogs' }] as unknown as [{ name: string }]);
     const res = await request(app).get('/api/meta-toolkit/tools').set('Authorization', 'Bearer t').expect(200);
-    expect(res.body.tools.map((t: { name: string }) => t.name)).toEqual(['list_meta_ads_campaigns']);
+    expect(res.body.tools.map((t: { name: string }) => t.name)).toEqual(['list_meta_ads_campaigns', 'meta_ads_write']);
   });
 
   it('POST call maps auth errors to their status (401/403)', async () => {
@@ -93,7 +101,7 @@ describe('ENG-2288 Meta Toolkit HTTP routes', () => {
       args: { account_id: '123', toolName: 'evil' },
       sessionId: 's-1',
       userAgent: 'claude-agent/1.0',
-      onCaller: expect.any(Function), // ENG-3225: read-only (Databricks) callers get a read-only next step
+      onCaller: expect.any(Function), // ENG-3225: Databricks callers get the next step with the approval step
     });
   });
 

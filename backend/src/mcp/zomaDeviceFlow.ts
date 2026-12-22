@@ -60,15 +60,23 @@ import {
   ZOMA_MCP_SETUP,
   ZOMA_DONE_PATH,
   ZOMA_META_SELECT_PATH,
+  zomaChainIat,
+  zomaMayReissue,
+  zomaMcpStateClaims,
+  zomaStateIsFor,
   type ZomaLinkClaims,
   type ZomaLinkCodec,
+  type ZomaStateClaims,
 } from './zomaSetupLinks';
 import { isEvaluationUser, requireActiveEvaluation } from '../services/evaluationPolicy';
 import { getJwtSecret } from '../config/jwt';
 import type { MetaFinalizeResult, MetaAdAccountSelection } from '../services/metaOAuthFinalize';
-import { MCP_CONSENT_SIGNUP_SOURCE, validateRef, ZOMA_DEVICE_OAUTH_CLIENT_ID } from '../services/journeyAttribution';
+import { MCP_CONSENT_SIGNUP_SOURCE, validateRef, validateChoice, ZOMA_DEVICE_OAUTH_CLIENT_ID } from '../services/journeyAttribution';
 import { aliasJourney, anonymousSetupId, trackJourney } from '../services/journeyTracking';
+import { safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import { noteProductUse, noteSignup, zomaMilestone } from '../services/journeyMilestones';
+import { ZOMA_AGENT_CONTINUES } from './zomaPageText';
+import { clearZomaConnectFailure, defaultZomaConnectFailureStore, isSpentAuthorizationCode, noteZomaConnectFailure, type ZomaConnectFailureStore } from './zomaConnectFailure';
 
 export const ZOMA_DEVICE_CLIENT_ID = ZOMA_DEVICE_OAUTH_CLIENT_ID;
 export const ZOMA_DEVICE_CLIENT_NAME = 'Zoma (agent setup)';
@@ -89,15 +97,18 @@ export const ZOMA_ADS_EXPERIENCE_PATH = '/api/zoma/ads-experience';
 
 /**
  * ENG-3134: the Meta connect link zoma_status hands an MCP-connected user. Its callback finishes
- * on Zoma's own pages (completeMetaConnect), not the AgentWeb portal.
+ * on Zoma's own pages (completeMetaConnect), not the AgentWeb portal. `chainIat` (ENG-2840) is
+ * passed only when one of those pages re-issues the link.
  */
-export async function buildZomaMcpMetaConnectUrl(userId: string): Promise<string> {
+export async function buildZomaMcpMetaConnectUrl(userId: string, chainIat?: number): Promise<string> {
   const { buildMetaConnectUrl } = await import('../services/metaConnectUrl');
-  return buildMetaConnectUrl(userId, 'marketing', { zoma: ZOMA_MCP_SETUP });
+  return buildMetaConnectUrl(userId, 'marketing', zomaMcpStateClaims('meta', chainIat));
 }
 
 /** ENG-3134: what to say to the agent once a browser step is finished. */
-export const ZOMA_BACK_TO_AGENT = 'Go back to your agent and say: "Check my Zoma setup".';
+export const ZOMA_BACK_TO_AGENT = 'You can now go back to your agent and say: "Check my Zoma setup".';
+/** A finished step: the agent that sent the link is waiting on it (zoma_status wait=true) and carries on. */
+export { ZOMA_AGENT_CONTINUES };
 
 export interface ZomaDeviceFlowDeps {
   store: ZomaDeviceStore;
@@ -108,7 +119,7 @@ export interface ZomaDeviceFlowDeps {
   /** Meta connect URL whose signed state carries `zoma: deviceId` (routes the callback to Zoma). */
   mintMetaLink: (userId: string, deviceId: string) => Promise<string>;
   /** ENG-3134: Meta connect URL for an MCP-connected user (state `zoma: ZOMA_MCP_SETUP`); defaults to buildZomaMcpMetaConnectUrl. */
-  mintMcpMetaLink?: (userId: string) => Promise<string>;
+  mintMcpMetaLink?: (userId: string, chainIat?: number) => Promise<string>;
   mintPaymentLink: (userId: string, urls: { successUrl: string; cancelUrl: string }) => Promise<string>;
   ensureClient: (redirectUri: string) => Promise<void>;
   consumeAuthCode: (code: string, redirectUri: string, verifier: string) => Promise<{ userId: string } | null>;
@@ -116,12 +127,14 @@ export interface ZomaDeviceFlowDeps {
   principalAllowed: (userId: string) => Promise<boolean>;
   links: ZomaLinkCodec;
   /** Verifies a Meta OAuth state exactly as the portal callback does; null when invalid/expired. */
-  verifyMetaState: (state: unknown) => { userId?: unknown; zoma?: unknown } | null;
+  verifyMetaState: (state: unknown) => ZomaStateClaims | null;
   finalizeMeta: (userId: string, code: string) => Promise<MetaFinalizeResult>;
   connectAdAccounts: (userId: string, accounts: MetaAdAccountSelection[], tokenSessionId: string) => Promise<void>;
   getCheckoutSession: (sessionId: string) => Promise<{ status?: string | null; userId?: string } | null>;
   /** ENG-3128: persist the "How familiar are you with ads?" answer on the user row. */
   saveAdsExperience: (userId: string, answer: ZomaAdsExperience) => Promise<void>;
+  /** Where a failed Meta connect from zoma_status is recorded for the waiting agent. Absent: not recorded. */
+  connectFailures?: ZomaConnectFailureStore;
 }
 
 let defaultStore: ZomaDeviceStore | undefined;
@@ -136,7 +149,8 @@ export const defaultZomaDeviceFlowDeps: ZomaDeviceFlowDeps = {
     const { buildMetaConnectUrl } = await import('../services/metaConnectUrl');
     return buildMetaConnectUrl(userId, 'marketing', { zoma: deviceId });
   },
-  mintMcpMetaLink: (userId) => buildZomaMcpMetaConnectUrl(userId),
+  mintMcpMetaLink: (userId, chainIat) => buildZomaMcpMetaConnectUrl(userId, chainIat),
+  connectFailures: defaultZomaConnectFailureStore,
   mintPaymentLink: (userId, urls) => createZomaPaymentSetupLink(userId, urls),
   ensureClient: (redirectUri) => mcpOAuthService.ensureFirstPartyClient(ZOMA_DEVICE_CLIENT_ID, ZOMA_DEVICE_CLIENT_NAME, redirectUri),
   consumeAuthCode: (code, redirectUri, verifier) =>
@@ -155,7 +169,7 @@ export const defaultZomaDeviceFlowDeps: ZomaDeviceFlowDeps = {
     if (typeof state !== 'string' || !state) return null;
     try {
       const claims = jwt.verify(state, getJwtSecret());
-      return typeof claims === 'object' && claims ? (claims as { userId?: unknown; zoma?: unknown }) : null;
+      return typeof claims === 'object' && claims ? (claims as ZomaStateClaims) : null;
     } catch {
       return null;
     }
@@ -220,9 +234,12 @@ const mcpUrl = (deps: ZomaDeviceFlowDeps) => `${deps.backendUrl().replace(/\/+$/
 
 // ─── 1. Start ─────────────────────────────────────────────────────────────────
 
-export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlowDeps, opts: { ref?: unknown } = {}) {
+export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlowDeps, opts: { ref?: unknown; chose?: unknown; trackingCode?: unknown } = {}) {
   const now = deps.now();
   const ref = validateRef(opts.ref);
+  const chose = validateChoice(opts.chose);
+  // Optional sign-up tracking code: only a safe token is kept; anything else is dropped and setup starts anyway.
+  const trackingCode = safeTrackingCode(opts.trackingCode);
   for (let attempt = 0; attempt < 5; attempt++) {
     const deviceCode = crypto.randomBytes(32).toString('base64url');
     const userCode = newUserCode();
@@ -237,6 +254,8 @@ export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlo
       createdAt: new Date(now).toISOString(),
       events: [],
       ...(ref ? { ref } : {}),
+      ...(chose ? { chose } : {}),
+      ...(trackingCode ? { trackingCode } : {}),
     });
     if (!created) continue; // user_code collision
     await track(deps, deviceId, undefined, 'setup_started', 'ok');
@@ -293,6 +312,9 @@ export async function beginVerification(rawUserCode: unknown, deps: ZomaDeviceFl
   // ENG-2906: RFC 8707 resource names the product; ref rides to the auth code / signup.
   authorize.searchParams.set('resource', mcpUrl(deps));
   if (device.ref) authorize.searchParams.set('ref', device.ref);
+  // The authorize route forwards it to the consent page, which hands it to registration (signup attribution).
+  const trackingCode = safeTrackingCode(device.trackingCode);
+  if (trackingCode) authorize.searchParams.set(TRACKING_CODE_PARAM, trackingCode);
   return { ok: true, redirect: authorize.toString() };
 }
 
@@ -341,7 +363,7 @@ async function journeyOnApproval(userId: string, device: ZomaDeviceRecord): Prom
   await aliasJourney(userId, anonymousSetupId(device.deviceId));
   await noteSignup(
     userId,
-    { product: 'zoma', path: 'zoma_device', client: 'zoma_device', ref: validateRef(device.ref), confidence: 'explicit' },
+    { product: 'zoma', path: 'zoma_device', client: 'zoma_device', ref: validateRef(device.ref), choice: validateChoice(device.chose), confidence: 'explicit' },
     { requireSignupSource: MCP_CONSENT_SIGNUP_SOURCE },
   );
   await noteProductUse(userId, 'zoma');
@@ -354,6 +376,8 @@ export interface ZomaPickerAccount {
   account_id: string;
   name: string;
   currency: string;
+  /** Meta's numeric ad account status (1 = active). Only the Meta picker carries it; absent = not shown. */
+  account_status?: number;
 }
 
 export type BrowserStep =
@@ -363,7 +387,19 @@ export type BrowserStep =
       /** ENG-3128: ordered instructions (the new-to-ads setup guide) and a label for the retry link. */
       steps?: readonly string[]; retryLabel?: string;
     }
-  | { kind: 'pick_account'; action: string; token: string; accounts: ZomaPickerAccount[]; message?: string; /** Button text; the shared page says "Continue" when absent. */ submitLabel?: string }
+  | {
+      kind: 'pick_account'; action: string; token: string; accounts: ZomaPickerAccount[];
+      /** The line above the list; `alert` marks it as something to fix. */
+      message?: string; alert?: boolean;
+      /** Page heading; the shared page says "Choose your ad account" when absent. */
+      title?: string;
+      /** Set when the page must name the Zoma account, with a warning, before anything is connected. */
+      confirm?: { zomaAccount: string; warning: string };
+      /** Small print under the button. */
+      note?: string;
+      /** Button text; the shared page says "Continue" when absent. */
+      submitLabel?: string;
+    }
   | {
       kind: 'ask_ads_experience'; action: string; token: string; question: string;
       options: ReadonlyArray<{ value: ZomaAdsExperience; label: string }>; message?: string;
@@ -377,11 +413,18 @@ const EXPIRED_PAGE: PageStep = {
   title: 'Zoma setup',
   message: 'This setup link has expired or is no longer valid. Ask your agent to start Zoma setup again.',
 };
+
+/** A Meta callback state Zoma will not take. */
+function refusedMetaState(reason: string, userId?: string): PageStep {
+  logZomaSetup({ userId, step: 'meta_callback', outcome: 'rejected', reason });
+  return { ...EXPIRED_PAGE, message: 'This Meta connection link is invalid or has expired. Ask your agent for a new link.' };
+}
+
 const DONE_PAGE: PageStep = {
   kind: 'page',
   status: 200,
   title: "You're set",
-  message: 'Zoma is connected. Return to your agent — it will finish setup on its own.',
+  message: 'Thank you. Zoma is connected.\n\nYou can now go back to your agent. It will finish setup on its own.',
   done: true,
 };
 
@@ -543,7 +586,12 @@ export async function resumeInBrowser(token: unknown, deps: ZomaDeviceFlowDeps =
 }
 
 const toPickerAccounts = (accounts: MetaAdAccountSelection[]): ZomaPickerAccount[] =>
-  accounts.map((a) => ({ account_id: a.account_id, name: a.name, currency: a.currency }));
+  accounts.map((a) => ({
+    account_id: a.account_id,
+    name: a.name,
+    currency: a.currency,
+    ...(typeof a.account_status === 'number' ? { account_status: a.account_status } : {}),
+  }));
 
 /**
  * Zoma's Meta callback. The signed OAuth state names the user AND the setup (`zoma` = deviceId);
@@ -556,12 +604,12 @@ export async function completeMetaConnect(
 ): Promise<BrowserStep> {
   const claims = deps.verifyMetaState(params.state);
   if (claims?.zoma === ZOMA_MCP_SETUP && typeof claims.userId === 'string' && claims.userId) {
-    return completeMcpMetaConnect(claims.userId, params, deps);
+    if (!zomaStateIsFor('meta', claims)) return refusedMetaState('other_platform_state', claims.userId);
+    return completeMcpMetaConnect(claims.userId, zomaChainIat(claims), params, deps);
   }
   const deviceId = typeof claims?.zoma === 'string' && /^[0-9a-f]{64}$/.test(claims.zoma) ? claims.zoma : null;
   if (!claims || !deviceId || typeof claims.userId !== 'string' || !claims.userId) {
-    logZomaSetup({ step: 'meta_callback', outcome: 'rejected', reason: claims ? 'not_a_zoma_state' : 'invalid_state' });
-    return { ...EXPIRED_PAGE, message: 'This Meta connection link is invalid or has expired. Ask your agent for a new link.' };
+    return refusedMetaState(claims ? 'not_a_zoma_state' : 'invalid_state');
   }
   const raw = await deps.store.getDevice(deviceId);
   const device = journeyDevice(raw, deps.now());
@@ -621,8 +669,26 @@ function noAdAccountPage(reason: 'no_ad_accounts' | 'ad_accounts_unavailable', r
   };
 }
 
+/**
+ * The new Meta link one of an MCP user's browser pages offers. Undefined once the chain is past the
+ * re-issue window (ENG-2840) or when minting fails: the page then sends the user back to their agent.
+ */
+async function reissueMcpMetaLink(userId: string, chainIat: number | undefined, deps: ZomaDeviceFlowDeps): Promise<string | undefined> {
+  if (!zomaMayReissue(chainIat, deps.now())) {
+    logZomaSetup({ userId, step: 'meta_link', outcome: 'rejected', reason: 'reissue_window_over' });
+    return undefined;
+  }
+  try {
+    return await (deps.mintMcpMetaLink ?? buildZomaMcpMetaConnectUrl)(userId, chainIat);
+  } catch (error) {
+    logZomaSetup({ userId, step: 'meta_link', outcome: 'error', reason: error });
+    return undefined;
+  }
+}
+
 /** ENG-3134: the end of an MCP user's Meta connect — the Page blocker if any, else back to the agent. */
-async function mcpMetaConnectedPage(userId: string, deps: ZomaDeviceFlowDeps): Promise<PageStep> {
+async function mcpMetaConnectedPage(userId: string, chainIat: number | undefined, deps: ZomaDeviceFlowDeps): Promise<PageStep> {
+  await clearZomaConnectFailure(deps.connectFailures, userId);
   let blocker: ZomaMetaPageBlocker | null = null;
   try {
     blocker = (await deps.readiness(userId)).blocker;
@@ -630,12 +696,7 @@ async function mcpMetaConnectedPage(userId: string, deps: ZomaDeviceFlowDeps): P
     logZomaSetup({ userId, step: 'meta_connect', outcome: 'error', reason: error });
   }
   if (blocker) {
-    let link: string | undefined;
-    try {
-      link = await (deps.mintMcpMetaLink ?? buildZomaMcpMetaConnectUrl)(userId);
-    } catch (error) {
-      logZomaSetup({ userId, step: 'meta_link', outcome: 'error', reason: error });
-    }
+    const link = await reissueMcpMetaLink(userId, chainIat, deps);
     logZomaSetup({ userId, step: 'meta_page_blocked', outcome: blocker.reason });
     return {
       kind: 'page',
@@ -649,26 +710,21 @@ async function mcpMetaConnectedPage(userId: string, deps: ZomaDeviceFlowDeps): P
       ...(link ? { retryUrl: link, retryLabel: 'Reconnect Meta' } : {}),
     };
   }
-  return { kind: 'page', status: 200, title: 'Meta connected', message: `Your Meta ad account is connected to Zoma. ${ZOMA_BACK_TO_AGENT}`, done: true };
+  return { kind: 'page', status: 200, title: 'Meta connected', message: `Thank you. Your Meta ad account is connected to Zoma.\n\n${ZOMA_AGENT_CONTINUES}`, done: true };
 }
 
 /** ENG-3134: Meta callback for an MCP-connected user — finalized server-side for the signed state's user. */
 async function completeMcpMetaConnect(
   userId: string,
+  chainIat: number | undefined,
   params: { code?: unknown; error?: unknown; error_reason?: unknown },
   deps: ZomaDeviceFlowDeps,
 ): Promise<BrowserStep> {
-  const retry = async (): Promise<string | undefined> => {
-    try {
-      return await (deps.mintMcpMetaLink ?? buildZomaMcpMetaConnectUrl)(userId);
-    } catch (error) {
-      logZomaSetup({ userId, step: 'meta_link', outcome: 'error', reason: error });
-      return undefined;
-    }
-  };
-  const failed = async (status: number, title: string, message: string): Promise<PageStep> => {
+  const retry = () => reissueMcpMetaLink(userId, chainIat, deps);
+  const failed = async (status: number, title: string, message: string, record = true): Promise<PageStep> => {
+    if (record) await noteZomaConnectFailure(deps.connectFailures, userId, 'meta', { title, message }, deps.now());
     const retryUrl = await retry();
-    return { kind: 'page', status, title, message: retryUrl ? message : `${message} ${ZOMA_BACK_TO_AGENT}`, ...(retryUrl ? { retryUrl, retryLabel: 'Connect Meta again' } : {}) };
+    return { kind: 'page', status, title, message: retryUrl ? message : `${message}\n\n${ZOMA_BACK_TO_AGENT}`, ...(retryUrl ? { retryUrl, retryLabel: 'Connect Meta again' } : {}) };
   };
   if (params.error !== undefined || typeof params.code !== 'string' || !params.code) {
     const reason = typeof params.error_reason === 'string' ? params.error_reason : typeof params.error === 'string' ? params.error : 'no_code';
@@ -679,7 +735,10 @@ async function completeMcpMetaConnect(
   try {
     result = await deps.finalizeMeta(userId, params.code);
   } catch (error) {
-    logZomaSetup({ userId, step: 'meta_callback', outcome: 'failed', reason: error });
+    const spent = isSpentAuthorizationCode(error);
+    logZomaSetup({ userId, step: 'meta_callback', outcome: 'failed', reason: spent ? 'authorization_code_already_used' : error });
+    // Only a spent code (a reloaded page, which may follow a connect that succeeded) goes unreported.
+    if (spent) return failed(502, 'Meta not connected', 'We could not finish connecting Meta. Please try again. (If this page was reloaded after it said "Meta connected", you are already done.)', false);
     return failed(502, 'Meta not connected', 'We could not finish connecting Meta. Please try again.');
   }
   const accounts = result.flow === 'marketing' ? result.adAccounts ?? [] : [];
@@ -688,13 +747,14 @@ async function completeMcpMetaConnect(
     logZomaSetup({ userId, step: 'meta_callback', outcome: 'failed', reason });
     const retryUrl = await retry();
     const page = noAdAccountPage(reason, retryUrl ?? '');
-    return retryUrl ? page : { ...page, retryUrl: undefined, message: `${page.message} ${ZOMA_BACK_TO_AGENT}` };
+    await noteZomaConnectFailure(deps.connectFailures, userId, 'meta', page, deps.now());
+    return retryUrl ? page : { ...page, retryUrl: undefined, message: `${page.message}\n\n${ZOMA_BACK_TO_AGENT}` };
   }
   logZomaSetup({ userId, step: 'meta_callback', outcome: 'ok', reason: `${accounts.length}_ad_accounts` });
-  if (accounts.length === 1) return connectMcpAccounts(userId, accounts, result.tokenSessionId, deps);
+  if (accounts.length === 1) return connectMcpAccounts(userId, accounts, result.tokenSessionId, chainIat, deps);
   const selection = accounts.map((a) => ({ account_id: a.account_id, name: a.name, currency: a.currency, account_status: a.account_status }));
   const token = deps.links.sign(
-    { purpose: 'pick_meta_account', zoma: ZOMA_MCP_SETUP, uid: userId, tokenSessionId: result.tokenSessionId, accounts: selection },
+    { purpose: 'pick_meta_account', zoma: ZOMA_MCP_SETUP, uid: userId, chainIat, tokenSessionId: result.tokenSessionId, accounts: selection },
     600,
   );
   return { kind: 'pick_account', action: ZOMA_META_SELECT_PATH, token, accounts: toPickerAccounts(selection) };
@@ -704,16 +764,18 @@ async function connectMcpAccounts(
   userId: string,
   accounts: MetaAdAccountSelection[],
   tokenSessionId: string,
+  chainIat: number | undefined,
   deps: ZomaDeviceFlowDeps,
 ): Promise<BrowserStep> {
   try {
     await deps.connectAdAccounts(userId, accounts, tokenSessionId);
   } catch (error) {
     logZomaSetup({ userId, step: 'meta_connect', outcome: 'failed', reason: error });
-    return { kind: 'page', status: 502, title: 'Meta not connected', message: `We could not save your ad account. ${ZOMA_BACK_TO_AGENT}` };
+    await noteZomaConnectFailure(deps.connectFailures, userId, 'meta', { title: 'Meta not connected', message: 'We could not save your ad account.' }, deps.now());
+    return { kind: 'page', status: 502, title: 'Meta not connected', message: `We could not save your ad account.\n\n${ZOMA_BACK_TO_AGENT}` };
   }
   logZomaSetup({ userId, step: 'meta_connect', outcome: 'ok', reason: `${accounts.length}_ad_accounts` });
-  return mcpMetaConnectedPage(userId, deps);
+  return mcpMetaConnectedPage(userId, chainIat, deps);
 }
 
 async function connectAndContinue(
@@ -753,12 +815,12 @@ export async function selectMetaAccounts(
   if (claims?.zoma === ZOMA_MCP_SETUP && claims.uid) {
     const chosenMcp = pickedAccounts(claims, params.account_id);
     if (!claims.tokenSessionId || !Array.isArray(claims.accounts)) {
-      return { ...EXPIRED_PAGE, message: `This page has expired. ${ZOMA_BACK_TO_AGENT}` };
+      return { ...EXPIRED_PAGE, message: `This page has expired.\n\n${ZOMA_BACK_TO_AGENT}` };
     }
     if (chosenMcp.length === 0) {
-      return { kind: 'pick_account', action: ZOMA_META_SELECT_PATH, token: params.t as string, accounts: toPickerAccounts(claims.accounts), message: 'Choose at least one ad account.' };
+      return { kind: 'pick_account', action: ZOMA_META_SELECT_PATH, token: params.t as string, accounts: toPickerAccounts(claims.accounts), message: 'Choose at least one ad account.', alert: true };
     }
-    return connectMcpAccounts(claims.uid, chosenMcp, claims.tokenSessionId, deps);
+    return connectMcpAccounts(claims.uid, chosenMcp, claims.tokenSessionId, zomaChainIat(claims), deps);
   }
   const device = claims ? journeyDevice(await deps.store.getDevice(claims.zoma), deps.now()) : null;
   if (!claims || !device || !claims.tokenSessionId || !Array.isArray(claims.accounts)) {
@@ -773,6 +835,7 @@ export async function selectMetaAccounts(
       token: params.t as string,
       accounts: toPickerAccounts(claims.accounts),
       message: 'Choose at least one ad account.',
+      alert: true,
     };
   }
   return connectAndContinue(deps, device, chosen, claims.tokenSessionId);
@@ -787,8 +850,8 @@ export async function finishPayment(
   // zoma_status re-derives payment state live, so nothing here is trusted or written.
   if (params.t === undefined && params.mcp !== undefined) {
     return params.canceled !== undefined
-      ? { kind: 'page', status: 200, title: 'Payment method not added', message: `Nothing was saved or charged. ${ZOMA_BACK_TO_AGENT}` }
-      : { kind: 'page', status: 200, title: 'Payment method added', message: `Nothing was charged. ${ZOMA_BACK_TO_AGENT}`, done: true };
+      ? { kind: 'page', status: 200, title: 'Payment method not added', message: `Nothing was saved or charged.\n\n${ZOMA_BACK_TO_AGENT}` }
+      : { kind: 'page', status: 200, title: 'Payment method added', message: `Nothing was charged.\n\n${ZOMA_AGENT_CONTINUES}`, done: true };
   }
   const claims = deps.links.verify(params.t, 'continue');
   const raw = claims ? await deps.store.getDevice(claims.zoma) : null;

@@ -263,6 +263,31 @@ describe('AgentModeController - automatic work-plan continuation (ENG-1684/ENG-1
     expect(activeSessionGenerations.has(mockSessionId)).toBe(false);
   });
 
+  it.each([
+    ['a support request', { isDelegated: true, adminUserId: 'admin-user', adminEmail: 'a@example.com' }, true],
+    ["the customer's own request, in a chat support opened", undefined, false],
+  ])('the automatic follow-up of %s has the same support access as that request', async (_who, requestDelegate, expected) => {
+    const supportOpened = { ...baseSession(stalledWorkPlan), delegateInfo: { isDelegated: true, adminUserId: 'admin-user' } };
+    mockChatbotDb.getChatSession.mockResolvedValue(supportOpened as any);
+    (mockChatbotDb as any).getChatSessionRecord.mockResolvedValue(supportOpened as any);
+    mockWorkerService.runInWorker
+      .mockResolvedValueOnce(workerResponse('Interrupted.', [failedToolCall()]))
+      .mockImplementationOnce(async () => {
+        mockChatbotDb.getChatSession.mockResolvedValue(baseSession(completedWorkPlan) as any);
+        (mockChatbotDb as any).getChatSessionRecord.mockResolvedValue(baseSession(completedWorkPlan) as any);
+        return workerResponse('Report generated.', []);
+      });
+
+    const req = Object.assign(makeReq(), requestDelegate ? { delegateInfo: requestDelegate } : {});
+    await agentModeController.generateResponse(req, makeRes());
+    await flush();
+
+    expect(mockWorkerService.runInWorker).toHaveBeenCalledTimes(2);
+    for (const [args] of mockWorkerService.runInWorker.mock.calls as any[]) {
+      expect(args.isDelegatedAccess).toBe(expected);
+    }
+  });
+
   it('ENG-1495: the live-delivered continuation message carries the real persisted messageIndex, not just the content', async () => {
     // The default beforeEach mocks addMessagesToSession to resolve undefined (most tests
     // here don't care about the return value) -- override it for this test with a

@@ -139,6 +139,8 @@ describe('ENG-2926 gateway: scope + metering', () => {
       recordWrite: jest.fn().mockResolvedValue(undefined),
       now: () => NOW,
       rateLimiter: { check: () => ({ allowed: true, remaining: 1, resetInMs: 0 }) },
+      // ENG-3226 hides these tools until Meta grants business_management; this suite covers their gating for when it does.
+      unavailableToolMessage: () => null,
       runCatalogFeedTool: jest.fn().mockResolvedValue({ success: true, verification: 'CONFIRMED', id: '71' }),
     };
     return { raw, deps: raw as unknown as MetaToolkitGatewayDeps };

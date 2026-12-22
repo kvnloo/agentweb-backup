@@ -409,3 +409,122 @@ describe('POST /api/landing-pages/v0/site/gtm', () => {
     expect(mockUpdateLandingPageGtm).not.toHaveBeenCalled();
   });
 });
+
+// ENG-2840: a save writes only what differs, refuses what cannot be a reCAPTCHA key, and keeps credentials out of the log.
+describe('PUT /api/landing-pages/v0/site/integrations — what a save writes', () => {
+  const site = { id: 'p1', userId: 'u1', vercelProjectId: 'vp1', status: 'deployed', githubRepoUrl: 'https://github.com/o/r' };
+  const entry = (value: string, type = 'plain', ids = ['env_1']) => ({ ids, id: ids[0], value, type });
+  const stored = {
+    NEXT_PUBLIC_RECAPTCHA_SITE_KEY: entry('stored-site-key', 'plain', ['env_site']),
+    PLAIN: entry('as-listed'),
+    SECRET: entry('listed-for-a-secret', 'encrypted', ['env_2']),
+    SENSITIVE: entry('', 'sensitive', ['env_3']),
+  };
+  const listed = [
+    { key: 'PLAIN', value: 'as-listed', secret: false, id: 'env_1' },
+    { key: 'SECRET', value: 'listed-for-a-secret', secret: true, id: 'env_2' },
+    { key: 'SENSITIVE', value: '', secret: false, id: 'env_3' },
+  ];
+  const save = (body: any) => request(app).put('/api/landing-pages/v0/site/integrations').send(body);
+  const expectNothingWritten = () => {
+    expect(mockUpsertEnvVar).not.toHaveBeenCalled();
+    expect(mockDeleteEnvVar).not.toHaveBeenCalled();
+    expect(mockTriggerDeploy).not.toHaveBeenCalled();
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockResolveSiteForCaller.mockResolvedValue(site);
+    mockGetProjectEnvVars.mockResolvedValue(stored);
+    mockUpsertEnvVar.mockResolvedValue('env_new');
+    mockDeleteEnvVar.mockResolvedValue(undefined);
+    mockTriggerDeploy.mockResolvedValue(undefined);
+  });
+
+  it('writes nothing when every value comes back as listed, and still redeploys so a failed one can be retried', async () => {
+    const res = await save({ recaptcha: { siteKey: 'stored-site-key' }, custom: listed });
+
+    expect(res.status).toBe(200);
+    expect(mockUpsertEnvVar).not.toHaveBeenCalled();
+    expect(mockDeleteEnvVar).not.toHaveBeenCalled();
+    expect(mockTriggerDeploy).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not redeploy for a save that names nothing', async () => {
+    await save({ custom: [] });
+
+    expectNothingWritten();
+  });
+
+  it('writes only the variable that changed', async () => {
+    const res = await save({ custom: [{ ...listed[0], value: 'changed' }, listed[1], listed[2], { key: 'NEW', value: 'n' }] });
+
+    expect(res.status).toBe(200);
+    expect(mockUpsertEnvVar.mock.calls.map((c) => [c[1], c[2], c[5]])).toEqual([['PLAIN', 'changed', 'plain'], ['NEW', 'n', 'plain']]);
+    expect(mockTriggerDeploy).toHaveBeenCalledTimes(1);
+  });
+
+  it('rewrites a variable whose value is the same but is no longer secret', async () => {
+    await save({ custom: [{ ...listed[1], secret: false }] });
+
+    expect(mockUpsertEnvVar).toHaveBeenCalledWith('vp1', 'SECRET', 'listed-for-a-secret', expect.any(Array), ['env_2'], 'plain');
+  });
+
+  it('removes one it is asked to remove', async () => {
+    await save({ custom: [{ ...listed[0], _delete: true }] });
+
+    expect(mockDeleteEnvVar).toHaveBeenCalledWith('vp1', 'env_1');
+    expect(mockTriggerDeploy).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['an email address as the site key', { siteKey: 'someone@example.com' }],
+    ['a value with spaces as the secret key', { secretKey: 'correct horse battery' }],
+    ['blank space', { siteKey: '   ' }],
+    ['a value that is not text', { secretKey: 12345 }],
+    ['a good site key beside a bad secret', { siteKey: 'a-new-key', secretKey: 'p@ss' }],
+  ])('refuses %s and writes nothing', async (_label, recaptcha) => {
+    const res = await save({ recaptcha, custom: [{ key: 'NEW', value: 'n' }] });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain('reCAPTCHA keys use only letters');
+    expectNothingWritten();
+  });
+
+  it('does not block a save over a stored value that is already wrong and comes back unchanged', async () => {
+    mockGetProjectEnvVars.mockResolvedValue({ NEXT_PUBLIC_RECAPTCHA_SITE_KEY: entry('someone@example.com', 'plain', ['env_site']) });
+
+    const res = await save({ recaptcha: { siteKey: 'someone@example.com' }, custom: [{ key: 'NEW', value: 'n' }] });
+
+    expect(res.status).toBe(200);
+    expect(mockUpsertEnvVar.mock.calls.map((c) => c[1])).toEqual(['NEW']);
+    expect(mockDeleteEnvVar).not.toHaveBeenCalled();
+  });
+
+  it('stores a typed key without the spaces around it, and "" still removes', async () => {
+    await save({ recaptcha: { siteKey: '', secretKey: '  6LeSecret_key-1  ' } });
+
+    expect(mockDeleteEnvVar).toHaveBeenCalledWith('vp1', 'env_site');
+    expect(mockUpsertEnvVar).toHaveBeenCalledWith('vp1', 'RECAPTCHA_SECRET_KEY', '6LeSecret_key-1', expect.any(Array), undefined, 'encrypted');
+  });
+
+  it('logs neither the token nor the value when Vercel refuses a write', async () => {
+    const failure = Object.assign(new Error('Request failed with status code 400'), {
+      config: { headers: { Authorization: 'Bearer team-token-marker' }, data: '{"value":"value-marker"}' },
+      response: { status: 400, data: { error: { code: 'ENV_CONFLICT', message: 'that name is already taken' } } },
+    });
+    mockUpsertEnvVar.mockRejectedValue(failure);
+    const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+    const res = await save({ custom: [{ key: 'NEW', value: 'value-marker' }] });
+
+    expect(res.status).toBe(500);
+    const written = log.mock.calls.map((c) => require('util').format(...c)).join('\n');
+    log.mockRestore();
+    expect(written).toContain('status code 400');
+    expect(written).toContain('(ENV_CONFLICT)');
+    expect(written).toContain('that name is already taken');
+    expect(written).not.toContain('team-token-marker');
+    expect(written).not.toContain('value-marker');
+  });
+});

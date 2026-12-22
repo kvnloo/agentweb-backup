@@ -301,6 +301,29 @@ describe('AgentFailureRuleSet — "<X> not connected" precondition wording (ENG-
   });
 });
 
+// ENG-3235: slackMessageTools returns this only when a non-admin has zero allowed channels, i.e. an admin never set one up.
+describe('AgentFailureRuleSet — admin never configured a Slack channel (ENG-3235)', () => {
+  const rs = new AgentFailureRuleSet();
+  const SLACK = 'No Slack channel is configured for your account. Ask your admin to set one up.';
+  const fail = (n: number, errorMessage: string) =>
+    Array.from({ length: n }, () => evt(EVT_TOOL_FAILED, 'slack_list_channels', { errorClass: 'Error', failureType: 'config', errorMessage }));
+
+  it('classifies it as not_connected and files nothing', async () => {
+    expect(isNeverConnectedMessage(SLACK)).toBe(true);
+    const out = await rs.evaluate([...invoked('slack_list_channels', 4), ...fail(3, SLACK)], WINDOW);
+    expect(out).toHaveLength(0);
+  });
+
+  it.each([
+    'You have multiple Slack channels configured. Specify which channel to use via channel_id or channel_name.',
+    'Slack is not available for this call: no user account is attached to it.',
+    'not_in_channel',
+    'No Slack channel is configured',
+  ])('keeps "%s" out of the exclusion', (msg) => {
+    expect(isNeverConnectedMessage(msg)).toBe(false);
+  });
+});
+
 // ENG-3152/3154: post-merge verification probes run as a dedicated account and, by design, trip every new guard.
 // Their runs must not count toward (or against) a customer-facing cluster.
 describe('AgentFailureRuleSet: synthetic (verifier) traffic', () => {

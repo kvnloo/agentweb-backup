@@ -12,6 +12,7 @@ import {
   isAnonymousDiscoveryEnabled,
   isAnonymouslyPermitted,
   newAnonymousUserId,
+  anonymousUserIdForSession,
 } from '../mcp/server/anonymousTransport';
 import { isAnonymousUserId } from '../mcp/anonymousToolAccess';
 
@@ -133,8 +134,22 @@ import request from 'supertest';
 
 jest.mock('../services/agentApiKeyService', () => ({ agentApiKeyService: { validateKey: jest.fn() } }));
 jest.mock('../mcp/oauth/oauthService', () => ({ mcpOAuthService: { validateAccessToken: jest.fn(), getClient: jest.fn() } }));
+// This suite exercises auth middleware only. Do not boot tool handlers or
+// periodic authenticated-quota cleanup as a side effect of importing it.
+jest.mock('../mcp/server/mcpServerCore', () => ({ createMcpServer: jest.fn() }));
+jest.mock('../middleware/rateLimiter', () => ({
+  RateLimiter: jest.fn().mockImplementation(() => ({
+    check: jest.fn(() => { throw new Error('Anonymous/invalid credentials must not reach authenticated quotas'); }),
+  })),
+}));
+jest.mock('../services/mcpUsageEventsService', () => ({
+  classifyMcpClient: jest.fn().mockReturnValue('unknown'),
+  recordMcpConnectionAttempt: jest.fn(),
+}));
 
 import { validateMcpAccessToken } from '../mcp/server/mcpServer';
+import { agentApiKeyService } from '../services/agentApiKeyService';
+import { mcpOAuthService } from '../mcp/oauth/oauthService';
 
 function appWithMiddleware() {
   const app = express();
@@ -189,4 +204,68 @@ describe('ENG-984: the route itself, not just the predicate', () => {
     const res = await request(appWithMiddleware()).post('/mcp').send({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
     expect(res.status).toBe(401);
   });
+});
+
+describe('ENG-3369: anonymous session and credential boundaries', () => {
+  const original = process.env[MCP_ANONYMOUS_FLAG];
+  beforeEach(() => {
+    process.env[MCP_ANONYMOUS_FLAG] = 'true';
+    (agentApiKeyService.validateKey as jest.Mock).mockReset().mockResolvedValue(null);
+    (mcpOAuthService.validateAccessToken as jest.Mock).mockReset().mockResolvedValue(null);
+  });
+  afterEach(() => {
+    if (original === undefined) delete process.env[MCP_ANONYMOUS_FLAG];
+    else process.env[MCP_ANONYMOUS_FLAG] = original;
+  });
+
+  it.each([undefined, null, '', 42, ['session-a'], { id: 'session-a' }])(
+    'does not coerce a malformed session header %j into a reusable principal', sessionId => {
+      const first = anonymousUserIdForSession(sessionId);
+      expect(isAnonymousUserId(first)).toBe(true);
+      expect(first).toMatch(/^anon_[0-9a-f-]{36}$/);
+      expect(anonymousUserIdForSession(sessionId)).not.toBe(first);
+    },
+  );
+
+  it('keeps distinct session headers isolated and never treats them as real account IDs', () => {
+    expect(anonymousUserIdForSession('session-a')).toBe('anon_session-a');
+    expect(anonymousUserIdForSession('session-b')).toBe('anon_session-b');
+    expect(anonymousUserIdForSession('real-account-id')).not.toBe('real-account-id');
+  });
+
+  it.each([
+    { method: 'tools/call', params: null },
+    { method: 'tools/call', params: { name: ['emma_review_site'] } },
+    [{ method: 'tools/list' }, null],
+    [{ method: 'tools/list' }, [{ method: 'ping' }]],
+    [{ method: 'tools/list' }, { method: 'tools/call', params: { name: 'send_email' } }],
+  ])('refuses malformed or mixed request %j with a safe authentication response', async body => {
+    const res = await request(appWithMiddleware()).post('/mcp').send(body);
+    expect(res.status).toBe(401);
+    expect(res.headers['www-authenticate']).toMatch(/^Bearer /);
+    expect(res.body).toEqual({
+      error: 'Unauthorized: Missing access token',
+      hint: expect.any(String), setup: expect.any(String),
+    });
+    expect(agentApiKeyService.validateKey).not.toHaveBeenCalled();
+    expect(mcpOAuthService.validateAccessToken).not.toHaveBeenCalled();
+  });
+
+  it.each(['Bearer aw_invalid-contract-key', 'Bearer invalid-contract-oauth'])(
+    'never downgrades an invalid Authorization header to anonymous: %s', async authorization => {
+      const res = await request(appWithMiddleware()).post('/mcp')
+        .set('Authorization', authorization).set('mcp-session-id', 'session-a')
+        .send({ method: 'tools/list' });
+      expect(res.status).toBe(401);
+      expect(res.headers['www-authenticate']).toContain('invalid_token');
+      expect(res.body.error).toMatch(/^Unauthorized: Invalid/);
+      expect(res.body.principal).toBeUndefined();
+      expect(res.body.auth).toBeUndefined();
+      if (authorization.includes('aw_')) {
+        expect(agentApiKeyService.validateKey).toHaveBeenCalledWith('aw_invalid-contract-key');
+      } else {
+        expect(mcpOAuthService.validateAccessToken).toHaveBeenCalledWith('invalid-contract-oauth');
+      }
+    },
+  );
 });

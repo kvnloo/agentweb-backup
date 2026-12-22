@@ -455,6 +455,24 @@ describe('ENG-1816 F1: attribution leaks fixed via the ambient RunFunding store'
     });
   });
 
+  // The blog-article route runs outside any run scope (the scope does not cross its HTTP call), so the user it
+  // passes in is the only name the spend can carry; without it the article text booked to "system".
+  it.each([
+    ['restyleContent', () => restyleContent('original research', 'a topic', 'professional', 'default', false, MEMBER)],
+    ['generateBlogContent', () => generateBlogContent('a title', 'a draft', 'short', '', '', 'default', MEMBER)],
+  ])('%s carries the user it was given when there is no run scope', async (_label, call) => {
+    callLLM.mockResolvedValue(llmReply(JSON.stringify({
+      title: 'A Title',
+      description: 'A description',
+      content: 'Some content',
+      imagePrompt: 'A prompt',
+    })));
+
+    await call();
+
+    expect(usageContextOf(callLLM)).toEqual({ feature: 'content_gen', userId: MEMBER });
+  });
+
   it('generateBlogContent (blog.ts) carries the run owner when called inside a RunFunding scope, and never forwards billingUserId', async () => {
     // Reaches meterWithResolvedBilling via a non-obvious path: generateJSONContent
     // -> invoke -> invokeGateway -> agentModeService.callLLM. A round-3 review

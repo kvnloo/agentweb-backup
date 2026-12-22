@@ -15,6 +15,7 @@ import {
 } from "../services/customDomainService";
 import { updateSubdomainMiddleware, canUserEditLandingPage } from "../services/v0Service";
 import { userDb, orgDb } from "../services/db";
+import { errorForLog } from "../utils/errorForLog";
 
 const dynamodb = new AWS.DynamoDB.DocumentClient({
   region: process.env.AWS_REGION || "us-west-2",
@@ -276,7 +277,7 @@ router.post("/subdomain", async (req, res: Response) => {
 
     res.status(201).json(result);
   } catch (error: any) {
-    console.error("[DOMAINS] Error adding subdomain:", error);
+    console.error("[DOMAINS] Error adding subdomain:", errorForLog(error));
     const status = error.message?.includes("Invalid") ? 400 : 500;
     res.status(status).json({ error: error.message || "Failed to add subdomain" });
   }
@@ -306,7 +307,7 @@ router.post("/custom", async (req, res: Response) => {
     const result = await addCustomDomain(userId, vercelProjectId, domain);
     res.status(201).json(result);
   } catch (error: any) {
-    console.error("[DOMAINS] Error adding custom domain:", error);
+    console.error("[DOMAINS] Error adding custom domain:", errorForLog(error));
     const status = error.message?.includes("Invalid") ? 400 : 500;
     res.status(status).json({ error: error.message || "Failed to add custom domain" });
   }
@@ -324,7 +325,7 @@ router.delete("/:id", async (req, res: Response) => {
     await removeDomain(req.params.id, userId);
     res.json({ message: "Domain removed successfully" });
   } catch (error: any) {
-    console.error("[DOMAINS] Error removing domain:", error);
+    console.error("[DOMAINS] Error removing domain:", errorForLog(error));
     const status = error.message?.includes("not found") ? 404 : 500;
     res.status(status).json({ error: error.message || "Failed to remove domain" });
   }
@@ -342,7 +343,7 @@ router.post("/:id/verify", async (req, res: Response) => {
     const result = await verifyDomain(req.params.id, userId);
     res.json(result);
   } catch (error: any) {
-    console.error("[DOMAINS] Error verifying domain:", error);
+    console.error("[DOMAINS] Error verifying domain:", errorForLog(error));
     const status = error.message?.includes("not found") ? 404 : 500;
     res.status(status).json({ error: error.message || "Failed to verify domain" });
   }
@@ -453,7 +454,7 @@ router.post("/page-subdomain", async (req, res: Response) => {
 
     res.status(201).json({ fullDomain, customDomainUrl });
   } catch (error: any) {
-    console.error("[DOMAINS] Error setting page subdomain:", error);
+    console.error("[DOMAINS] Error setting page subdomain:", errorForLog(error));
     const status = error.message?.includes("Invalid") ? 400 : 500;
     res.status(status).json({ error: error.message || "Failed to set page subdomain" });
   }
@@ -483,11 +484,19 @@ router.delete("/page-subdomain/:landingPageId", async (req, res: Response) => {
     if (!page || page.userId !== userId) {
       return res.status(404).json({ error: "Landing page not found" });
     }
-    if (!page.subdomainPrefix) {
+    if (!page.subdomainPrefix || !page.vercelProjectId) {
       return res.status(400).json({ error: "No subdomain prefix set for this page" });
     }
 
-    const fullDomain = `${page.subdomainPrefix}.${mainDomain}`;
+    // mainDomain is the caller's text, and it goes into a Vercel URL signed with the team token and into the repo's middleware: as when
+    // the prefix was set, only a domain attached to this page's project is used.
+    const normalizedMain = mainDomain.toLowerCase().trim();
+    const ownedDomains = await listDomains(userId, page.vercelProjectId);
+    if (!ownedDomains.some((d) => d.domain?.toLowerCase() === normalizedMain)) {
+      return res.status(403).json({ error: "mainDomain is not attached to this project. Check that it is the domain this subdomain was set under; if it is, attach it to this page's project, then remove the subdomain." });
+    }
+
+    const fullDomain = `${String(page.subdomainPrefix).toLowerCase().trim()}.${normalizedMain}`;
 
     // Remove from Vercel
     await removePageSubdomainFromVercel(page.vercelProjectId, fullDomain);
@@ -508,7 +517,7 @@ router.delete("/page-subdomain/:landingPageId", async (req, res: Response) => {
 
     const domainMap: Record<string, string> = {};
     for (const p of remainingPages) {
-      domainMap[`${p.subdomainPrefix}.${mainDomain}`] = p.slug ? `/${p.slug}` : "/";
+      domainMap[`${p.subdomainPrefix}.${normalizedMain}`] = p.slug ? `/${p.slug}` : "/";
     }
 
     // Update GitHub middleware
@@ -533,7 +542,7 @@ router.delete("/page-subdomain/:landingPageId", async (req, res: Response) => {
 
     res.json({ message: "Subdomain removed" });
   } catch (error: any) {
-    console.error("[DOMAINS] Error removing page subdomain:", error);
+    console.error("[DOMAINS] Error removing page subdomain:", errorForLog(error));
     const status = error.message?.includes("not found") ? 404 : 500;
     res.status(status).json({ error: error.message || "Failed to remove page subdomain" });
   }

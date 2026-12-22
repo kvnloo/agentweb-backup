@@ -2,6 +2,8 @@ import { UnipileClient } from 'unipile-node-sdk';
 import { getUnipileCredentials } from '../utils/secretsManager';
 import { recordSuccessfulSend } from './sentMessageShadow';
 import { userDb } from './db';
+import { guardUnipileRequestPaths } from '../utils/unipileIds';
+import { probeIdForAccount, unipileIdsForAccount } from '../utils/scheduledRunAccountGate';
 
 // NOTE: Unipile actively maintains: Emails, WhatsApp, LinkedIn, Telegram, Instagram (as of March 2026).
 // Twitter/X support is suspended — see dev.md for details.
@@ -49,6 +51,11 @@ export interface ResolveAccountOptions {
    * against an unproven account.
    */
   verifiedOnly?: boolean;
+  /**
+   * Only the user's own accounts, never one from the site-wide shared pool; null when every one of
+   * them is proven dead. For anything written in the user's name, or read as their conversation.
+   */
+  ownOnly?: boolean;
 }
 
 export class LinkedInOutreachService {
@@ -320,12 +327,13 @@ export class LinkedInOutreachService {
 
   /**
    * Get an initialized UnipileClient instance, reusing the cached client
-   * to avoid repeated Secrets Manager calls.
+   * to avoid repeated Secrets Manager calls. This is the only place the client is
+   * built: every request it sends has its path checked (ENG-2840).
    */
   async getClient(): Promise<UnipileClient> {
     if (this.client) return this.client;
     const { dsn, apiKey } = await this.getCredentials();
-    this.client = new UnipileClient(dsn, apiKey);
+    this.client = guardUnipileRequestPaths(new UnipileClient(dsn, apiKey));
     return this.client;
   }
 
@@ -357,6 +365,30 @@ export class LinkedInOutreachService {
       return await client.account.getOne(accountId);
     } catch (error: any) {
       return this.handleError(error, 'getAccount');
+    }
+  }
+
+  /**
+   * The LinkedIn member an account signs in as. It stays the same when the member connects again under a new account id. Null when it cannot be read.
+   * Kept on the account (`connection_params.im.id`); when it is not there, the account's own profile is looked up by its public identifier (the same
+   * self-lookup the session probe makes), and its LinkedIn id used.
+   */
+  async getAccountMemberId(accountId: string): Promise<string | null> {
+    try {
+      const timeoutMs = LinkedInOutreachService.CONNECTIVITY_CHECK_TIMEOUT_MS;
+      const account: any = await LinkedInOutreachService.withTimeout(this.getAccount(accountId), timeoutMs, `LinkedIn account lookup for ${accountId}`);
+      const im = account?.connection_params?.im;
+      if (typeof im?.id === 'string' && im.id) return im.id;
+      if (typeof im?.publicIdentifier !== 'string' || !im.publicIdentifier) return null;
+      const client = await this.getClient();
+      const own: any = await LinkedInOutreachService.withTimeout(
+        client.request.send({ method: 'GET', path: ['users', im.publicIdentifier], parameters: { account_id: accountId } }) as Promise<any>,
+        timeoutMs,
+        `LinkedIn own profile lookup for ${accountId}`,
+      );
+      return typeof own?.provider_id === 'string' && own.provider_id ? own.provider_id : null;
+    } catch {
+      return null;
     }
   }
 
@@ -659,16 +691,15 @@ export class LinkedInOutreachService {
    * Get LinkedIn profile by URL/identifier.
    */
   async getLinkedInProfile(profileUrl: string, account_id: string): Promise<any> {
-    // Extract identifier from URL (expected format: .../in/identifier/)
-    let identifier = profileUrl.trim();
-    if (identifier.endsWith('/')) {
-      identifier = identifier.substring(0, identifier.length - 1);
-    }
-    const parts = identifier.split('/in/');
-    if (parts.length < 2) {
+    // Extract identifier from URL (expected format: .../in/identifier/). It is the segment
+    // after the first /in/, which is what the profile cache keys on; a sub-path, query or
+    // fragment after it is not part of the id.
+    const url = profileUrl.trim();
+    const marker = url.indexOf('/in/');
+    const identifier = marker < 0 ? '' : url.slice(marker + '/in/'.length).split(/[/?#]/)[0];
+    if (!identifier) {
       throw new Error('Invalid LinkedIn profile URL. Must contain /in/{identifier}');
     }
-    identifier = parts[parts.length - 1];
 
     try {
       this.log(`Fetching LinkedIn profile: ${identifier}`, { account_id });
@@ -702,9 +733,9 @@ export class LinkedInOutreachService {
     try {
       const { getAccountsByUserIdIncludingOrgShared } = await import('./connectedAccountsDb');
       const accounts = await getAccountsByUserIdIncludingOrgShared(userId);
-      const account = (accounts as any[]).find(
-        (a) => a.platform === 'unipile' && a.account_id === accountId
-      );
+      const rows = (accounts as any[]).filter((a) => a.platform === 'unipile');
+      const account = rows.find((a) => a.account_id === accountId)
+        ?? rows.find((a) => unipileIdsForAccount(a).includes(accountId));
       if (account?.config?.is_premium === true) {
         return LinkedInOutreachService.INVITE_MESSAGE_MAX_CHARS;
       }
@@ -756,7 +787,7 @@ export class LinkedInOutreachService {
     isUrl: boolean,
     message?: string,
     maxChars: number = LinkedInOutreachService.INVITE_MESSAGE_MAX_CHARS,
-    opts?: { onNoteQuota?: 'send_without_note' | 'skip' }
+    opts?: { onNoteQuota?: 'send_without_note' | 'skip'; /** ENG-3261: the caller read this profile just now and passes its provider_id: no second read. */ targetChecked?: boolean }
   ): Promise<any> {
     // Policy for when LinkedIn rejects the personalized note because the account's
     // monthly note quota is spent (ENG-213). The service is a pure mechanism — the
@@ -804,7 +835,7 @@ export class LinkedInOutreachService {
       // "Invalid parameters" (ENG-213). The connection-check profile fetch accepts
       // either form and reveals the canonical provider_id, so use that for the send
       // rather than whatever identifier the caller happened to pass.
-      const provider_id = await this.checkIsNotAlreadyConnected(account_id, resolvedTarget);
+      const provider_id = opts?.targetChecked && !isUrl ? resolvedTarget : await this.checkIsNotAlreadyConnected(account_id, resolvedTarget);
       this.log(`Sending invitation`, { account_id, provider_id });
       const client = await this.getClient();
       const res = await this.sendInvitationRequest(client, account_id, provider_id, outgoingMessage, onNoteQuota);
@@ -1592,6 +1623,25 @@ export class LinkedInOutreachService {
   }
 
   /**
+   * ENG-3261: the one-to-one conversations of an account that moved since `sinceMs`, newest first. At most five pages: a busier account is read again a
+   * quarter of an hour later. The list is cut by the time of each conversation, not by the API's `after`, whose meaning for chats is not documented.
+   */
+  async listRecentChats(account_id: string, sinceMs: number): Promise<Array<{ id: string; attendee_provider_id: string; timestamp: string; type?: number }>> {
+    const client = await this.getClient();
+    const chats: Array<{ id: string; attendee_provider_id: string; timestamp: string; type?: number }> = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 5; page++) {
+      const result: any = await client.messaging.getAllChats({ account_id, limit: 100, ...(cursor ? { cursor } : {}) });
+      const items: any[] = result?.items ?? [];
+      const recent = items.filter((c) => Date.parse(c?.timestamp ?? '') >= sinceMs);
+      chats.push(...recent.filter((c) => c.id && c.attendee_provider_id && (c.type == null || c.type === 0)));
+      cursor = result?.cursor || undefined;
+      if (!cursor || recent.length === 0) break;
+    }
+    return chats;
+  }
+
+  /**
    * Fetch all messages exchanged with a specific LinkedIn contact.
    * Uses getAllChatsFromAttendee (which accepts account_id) to find the chat, then
    * getAllMessagesFromChat to retrieve messages — this is the only path where Unipile
@@ -1601,8 +1651,12 @@ export class LinkedInOutreachService {
   async getMessagesWithContact(
     attendeeId: string,
     account_id: string,
-    opts?: { after?: string }
-  ): Promise<Array<{ id: string; provider_id: string; text: string | null; is_sender: 0 | 1; is_event: 0 | 1; sender_id: string; timestamp: string }>> {
+    /**
+   * `oneToOne` (ENG-3261): look at up to 10 conversations with this person and read every one that has only them in it, merged newest first, each message
+   * once; with none marked so, the first whose type is not given. A group is never read.
+   */
+    opts?: { after?: string; oneToOne?: boolean }
+  ): Promise<Array<{ id: string; provider_id: string; text: string | null; is_sender: 0 | 1; is_event: 0 | 1; sender_id: string; timestamp: string; chat_type?: number }>> {
     const client = await this.getClient();
 
     // Step 1: find the chat between our account and this attendee.
@@ -1616,7 +1670,7 @@ export class LinkedInOutreachService {
       chatsResult = await client.messaging.getAllChatsFromAttendee({
         attendee_id: attendeeId,
         account_id,
-        limit: 1,
+        limit: opts?.oneToOne ? 10 : 1,
       });
     } catch (error: any) {
       try {
@@ -1635,7 +1689,33 @@ export class LinkedInOutreachService {
       return [];
     }
 
-    const chatId = chatsResult.items[0]?.id;
+    const items: any[] = chatsResult.items;
+    if (opts?.oneToOne) {
+      // Every conversation with only this person (LinkedIn can keep more than one), merged: newest first, each message once.
+      const oneToOne = items.filter((c) => c?.type === 0 && c.id);
+      if (oneToOne.length > 0) {
+        const seen = new Set<string>();
+        const merged: any[] = [];
+        for (const c of oneToOne) {
+          for (const m of await this.getMessagesInChat(c.id, 0, opts)) {
+            const key = m.id ?? m.provider_id;
+            if (key && seen.has(key)) continue;
+            if (key) seen.add(key);
+            merged.push(m);
+          }
+        }
+        return merged.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+      }
+    }
+    // A conversation with no type given: only when it names this person, if it names anybody (a list without the field is read as today).
+    const chat = opts?.oneToOne
+      ? items.find((c) => c?.type == null && (c.attendee_provider_id == null || c.attendee_provider_id === attendeeId))
+      : items[0];
+    if (!chat) {
+      this.log('getMessagesWithContact: only group conversations with this attendee', { attendeeId, account_id });
+      return [];
+    }
+    const chatId = chat?.id;
     // Defense-in-depth: never call getAllMessagesFromChat without a concrete chat_id.
     // An empty/undefined chat_id makes Unipile return account-wide messages, which would
     // dump unrelated conversations onto a single lead.
@@ -1644,8 +1724,19 @@ export class LinkedInOutreachService {
       return [];
     }
     this.log('getMessagesWithContact: found chat', { chatId, attendeeId });
+    return this.getMessagesInChat(chatId, typeof chat?.type === 'number' ? chat.type : undefined, opts);
+  }
 
-    // Step 2: fetch messages from the chat — is_sender is correctly set by Unipile
+  /** ENG-3261: the messages of a known conversation (events left out), each marked with the conversation's type: 0 is one with only this person. */
+  async getMessagesInChat(
+    chatId: string,
+    chatType?: number,
+    opts?: { after?: string },
+  ): Promise<Array<{ id: string; provider_id: string; text: string | null; is_sender: 0 | 1; is_event: 0 | 1; sender_id: string; timestamp: string; chat_type?: number }>> {
+    if (!chatId) return []; // never an empty chat_id: Unipile would answer with the whole account's messages
+    const client = await this.getClient();
+
+    // Fetch messages from the chat — is_sender is correctly set by Unipile
     const MAX_PAGES = 10;
     const messages: any[] = [];
     let cursor: string | undefined;
@@ -1661,7 +1752,7 @@ export class LinkedInOutreachService {
       if (result?.items) {
         for (const msg of result.items) {
           if (msg.is_event === 1) continue;
-          messages.push(msg);
+          messages.push({ ...msg, chat_type: chatType }); // ENG-3261: 0 is a conversation with only this person, 1 and 2 are groups
         }
       }
 
@@ -1743,28 +1834,71 @@ export class LinkedInOutreachService {
    * @param isUrl          - true if profileUrlOrId is a profile URL, false if it is already a provider_id.
    * @param messageText    - The message to send.
    */
-  async sendMessage(accountId: string, profileUrlOrId: string, isUrl: boolean, messageText: string): Promise<any> {
+  async sendMessage(
+    accountId: string,
+    profileUrlOrId: string,
+    isUrl: boolean,
+    messageText: string,
+    /**
+     * ENG-3261: skip the profile read that checks the person is a connection (a profile view LinkedIn counts). For a LinkedIn id only (ignored for an
+     * address): the caller has decided to send without it, and LinkedIn's own answer (`no_connection_with_recipient`) says when they are not connected.
+     */
+    opts?: {
+      targetChecked?: boolean;
+      /**
+       * ENG-3261: give up waiting for the send itself (startNewChat) after this long. The error it throws then, like any error once the send was called,
+       * carries `sendAttempted: true`: the message may have gone out. An error without it was raised before anything was sent.
+       */
+      sendTimeoutMs?: number;
+    },
+  ): Promise<any> {
+    let sendAttempted = false;
     try {
       const providerId = await this.resolveProviderId(profileUrlOrId, isUrl, accountId);
-      await this.checkIsMessageable(accountId, providerId);
+      if (!(opts?.targetChecked && !isUrl)) await this.checkIsMessageable(accountId, providerId);
       this.log(`Sending message`, { accountId, providerId, messageLength: messageText.length });
       const client = await this.getClient();
-      const res = await client.messaging.startNewChat({
+      sendAttempted = true;
+      const sending = client.messaging.startNewChat({
         account_id: accountId,
         attendees_ids: [providerId],
         text: messageText
       });
-      recordSuccessfulSend({ channel: 'linkedin', accountId, recipients: [providerId], providerId: res?.message_id ?? undefined, adapter: 'linkedin:message' });
+      const recordSent = (sent: any): void => {
+        recordSuccessfulSend({ channel: 'linkedin', accountId, recipients: [providerId], providerId: sent?.message_id ?? undefined, adapter: 'linkedin:message' });
+      };
+      let timer: NodeJS.Timeout | undefined;
+      const res = opts?.sendTimeoutMs
+        ? await Promise.race([
+          sending,
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+              // Given up on, not stopped: a send that still succeeds later is recorded then.
+              void Promise.resolve(sending).then((late) => {
+                recordSent(late);
+                this.log(`Message sent after the timeout`, { accountId, providerId });
+              }, () => {});
+              reject(Object.assign(new Error(`LinkedIn did not answer within ${Math.round(opts.sendTimeoutMs! / 1000)} seconds`), { isTimeout: true, code: 'ETIMEDOUT' }));
+            }, opts.sendTimeoutMs);
+          }),
+        ]).finally(() => clearTimeout(timer))
+        : await sending;
+      recordSent(res);
       this.log(`Message sent successfully`, { accountId, providerId });
       return res;
     } catch (error: any) {
-      if (error.body?.type === 'errors/no_connection_with_recipient') {
-        throw new Error(
-          `Cannot send message: target is not a 1st-degree connection. ` +
-          `Use the send-invite action first to connect.`
-        );
+      try {
+        if (error.body?.type === 'errors/no_connection_with_recipient') {
+          throw new Error(
+            `Cannot send message: target is not a 1st-degree connection. ` +
+            `Use the send-invite action first to connect.`
+          );
+        }
+        return await this.handleError(error, 'sendMessage');
+      } catch (thrown: any) {
+        if (sendAttempted && thrown && typeof thrown === 'object') thrown.sendAttempted = true;
+        throw thrown;
       }
-      return this.handleError(error, 'sendMessage');
     }
   }
 
@@ -1824,6 +1958,8 @@ export class LinkedInOutreachService {
         this.log(`User account ${account.account_id} is ${state} — trying next own account`);
       }
     } catch { /* ignore */ }
+
+    if (opts?.ownOnly) return { accountId: opts.verifiedOnly ? null : ownUnknown, usedSharedAccount: false };
 
     // 2. Site-wide accounts — verify each one is still connected before returning
     let sharedUnknown: string | null = null;
@@ -1897,18 +2033,20 @@ export class LinkedInOutreachService {
   }
 
   /**
-   * List ALL of the user's own connected Unipile account_ids (no site-wide
-   * shared pool). Where `resolveUserOwnedAccountId` returns just the first,
-   * callers that must reason about ambiguity — e.g. "which account will
-   * actually send?" — need the full set. Returns [] on any failure.
+   * Every id the user's own connected Unipile accounts go by (no site-wide
+   * shared pool). A legacy row goes by two, and the one Unipile knows comes
+   * first. Callers that count accounts — e.g. "which account will actually
+   * send?" — pass `oneNamePerAccount` to get only that one. Returns [] on any
+   * failure.
    */
-  async listUserOwnedUnipileAccountIds(userId: string): Promise<string[]> {
+  async listUserOwnedUnipileAccountIds(userId: string, opts: { oneNamePerAccount?: boolean } = {}): Promise<string[]> {
     try {
       const { getAccountsByUserId } = await import('./connectedAccountsDb');
       const accounts = await getAccountsByUserId(userId);
-      return (accounts as any[])
+      const ids = (accounts as any[])
         .filter((a) => a.platform === 'unipile' && a.account_id)
-        .map((a) => a.account_id as string);
+        .flatMap((a) => (opts.oneNamePerAccount ? [probeIdForAccount(a)] : [probeIdForAccount(a), a.account_id as string]));
+      return Array.from(new Set(ids));
     } catch { /* ignore */ }
     return [];
   }

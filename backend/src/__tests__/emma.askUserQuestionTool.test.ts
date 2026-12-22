@@ -62,12 +62,24 @@ describe('ask_user_question tool handler', () => {
     'smartlead_push_approval:push:abc:n1',
     'smartlead_push_approval:release:abc:n1',
     'smartlead_push_approval:',
+    'lemlist_approval:push:abc:n1',
+    'lemlist_approval:settings:abc:n1',
+    'lemlist_approval:',
   ])('REJECTS the reserved approval card kind %s, so a model cannot author an approval card', async (kind) => {
     const result = await emmaToolRegistry.execute('ask_user_question', { ...validArgs(), kind }, { sessionId: 's-1' });
     expect(result.success).toBe(false);
     expect(result.message).toMatch(/reserved/);
     expect(result.questionDeckPayload).toBeUndefined();
     expect(result.awaitingUserConfirmation).toBeUndefined();
+  });
+
+  it('a Lemlist approval kind is refused whatever the surrounding text, and a kind that only resembles it is accepted', async () => {
+    for (const kind of ['lemlist_approval:push:0123456789abcdef:deadbeef', 'lemlist_approval:settings:x:y']) {
+      expect((await emmaToolRegistry.execute('ask_user_question', { ...validArgs(), kind }, { sessionId: 's-1' })).success).toBe(false);
+    }
+    for (const kind of ['lemlist_approval', 'lemlist', 'my_lemlist_approval:push', 'LEMLIST_APPROVAL:push']) {
+      expect((await emmaToolRegistry.execute('ask_user_question', { ...validArgs(), kind }, { sessionId: 's-1' })).success).toBe(true);
+    }
   });
 
   it('still accepts a kind that merely resembles the reserved one', async () => {

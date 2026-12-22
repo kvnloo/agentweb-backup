@@ -147,8 +147,10 @@ const NEVER_CONNECTED_RE = /\bno\s+[\w .\-/]{1,40}?\s+accounts?\s+(?:is\s+|are\s
  * access_token), bare "ClickUp/Foreplay not connected" (returned when a stored
  * token fails to decrypt), and any message naming one specific account.
  */
+// ENG-3235: slackMessageTools' NO_SLACK_CHANNEL_ERROR fires only when a non-admin has zero allowed
+// channels (an admin never set one up) — exact wording, so the other Slack refusals stay `config`.
 const NOT_CONNECTED_PRECONDITION_RE =
-  /\bGoogle Drive not connected\. Connect Google Drive in Settings\b|\b(?:Gmail|Outlook|HubSpot|Attio) account not connected\. Please connect\b/i;
+  /\bGoogle Drive not connected\. Connect Google Drive in Settings\b|\b(?:Gmail|Outlook|HubSpot|Attio) account not connected\. Please connect\b|\bNo Slack channel is configured for your account\. Ask your admin to set one up\b/i;
 
 export function isNeverConnectedMessage(message: string): boolean {
   return NEVER_CONNECTED_RE.test(message) || NOT_CONNECTED_PRECONDITION_RE.test(message);

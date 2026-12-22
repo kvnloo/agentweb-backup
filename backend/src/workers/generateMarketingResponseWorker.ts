@@ -4,9 +4,11 @@
  */
 
 import { agentModeService } from '../services/agentModeService';
+import { startLemlistSettingsRefresh } from '../services/lemlistSettings';
 import { installWorkerShutdownGuards } from './workerShutdownGuards';
 import { installSandboxMetaInterceptorAtBoot } from '../services/sandbox/bootstrap';
 import { shouldBootstrapBackgroundJobs } from '../utils/instanceState';
+import { runInTimeoutResumeScope } from '../services/agentMode/timeoutResumeGuard';
 import { withRunFunding, noteRunFundingUnset, resolveRunFunding, type RunFunding } from '../services/funding/runFunding';
 
 // Survive the OS process-group/cgroup SIGTERM on deploy so an in-flight scheduled run
@@ -51,6 +53,9 @@ async function ensureInitialized() {
   // Start initialization
   console.log('[Worker-DEBUG] Starting AgentModeService initialization...');
   initializationPromise = (async () => {
+    // Lemlist's switches may come from Secrets Manager (see lemlistSettings.ts); the server's copy is not shared with this process. Never throws.
+    await startLemlistSettingsRefresh();
+
     // ENG-1912: this worker is a SEPARATE forked process (child_process.fork in
     // generateMarketingResponseWorkerService.ts) with its own V8 isolate and its own
     // globalThis — server.ts's installSandboxMetaInterceptorAtBoot() call in the main
@@ -161,6 +166,7 @@ process.on('message', async (message: any) => {
         isUnattendedRun,
         runFunding,
         modelRouting,
+        timeoutResume,
       } = message.params;
 
       // ENG-1816 F1: enter the ambient store BEFORE calling into agentModeService, so
@@ -195,7 +201,8 @@ process.on('message', async (message: any) => {
 
       const isCancelled = () => cancelledRequestIds.has(requestId);
 
-      const result = await withRunFunding(effectiveRunFunding, () =>
+      // ENG-3394: absent for every caller but an opted-in portal /generate turn — then a no-op.
+      const result = await withRunFunding(effectiveRunFunding, () => runInTimeoutResumeScope(timeoutResume, () =>
         agentModeService.generateMarketingResponse(
           messageContent,
           sessionHistory,
@@ -229,7 +236,7 @@ process.on('message', async (message: any) => {
           // ENG-669 PR-C: must stay LAST, matching generateMarketingResponse's own final parameter.
           modelRouting,
         ),
-      );
+      ));
 
       // Clean up cancelled flag
       cancelledRequestIds.delete(requestId);

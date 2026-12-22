@@ -1,3 +1,5 @@
+import { recordSignupAttribution } from '../services/signupAttributionService';
+import { TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import { Request, Response } from "express";
 import { hasValidZomaSignupIntent, isDatabricksSignupIntent, parseGoogleOAuthState } from '../services/zomaSignupIntent';
 import { admitZomaSignup, zomaAdmissionEnabled, waitlistedResponse } from '../services/zomaAdmission';
@@ -10,10 +12,12 @@ import { Profile } from "passport-google-oauth20";
 import { waitlistDb } from "../services/waitlistDb";
 import { v4 as uuidv4 } from "uuid";
 import { emailService } from "../services/emailService";
+import { buildPasswordResetEmail } from "../services/passwordResetEmail";
 import crypto from "crypto";
 import { getTierConfig, DEFAULT_PAGES } from "../services/subscriptionService";
 import { syncNewUserToLeadList } from "../services/crmAutoSyncService";
 import { normalizeAttribution } from "../types/attribution";
+import { linkVisitorToAccount } from "../services/serverSignalEmitter";
 import { onUserRegistered } from "../services/contactCaptureHooks";
 import { isCompanyEmail } from "../utils/validation";
 import { isInitialPasswordExpired } from "../utils/secureRandom";
@@ -282,6 +286,8 @@ export const register = async (req: Request, res: Response) => {
       });
     }
 
+    if (zomaSignup) void recordSignupAttribution({ accountId: newUser.userId, zoma: true, isNew: true, code: req.body?.[TRACKING_CODE_PARAM], cookies: req.headers?.cookie, path: req.body?.signupSource === MCP_CONSENT_SIGNUP_SOURCE ? 'mcp' : 'web' });
+
     // Set Free tier defaults for new registrations (subscription upgrades happen via Stripe checkout)
     const freeTierConfig = await getTierConfig("Free");
     await userDb.updateUser(userId, {
@@ -345,7 +351,8 @@ export const register = async (req: Request, res: Response) => {
       createdAt: new Date().toISOString(),
     }).catch(() => {});
 
-    if (process.env.NODE_ENV !== "development") {
+    // ENG-3233: the introduction email is Emma's. A Zoma signup gets none.
+    if (process.env.NODE_ENV !== "development" && !zomaSignup) {
       emailService.sendTeamIntroductionEmail(email, finalDisplayName)
         .then(() => userDb.updateUser(userId, { introductionEmailSent: new Date().toISOString() }))
         .catch((err) => console.error("Failed to send team introduction email:", err));
@@ -363,8 +370,16 @@ export const register = async (req: Request, res: Response) => {
     // must never affect the registration response the user is waiting on.
     const metaEventId = crypto.randomUUID();
     sendCompleteRegistrationCapiEvent(metaEventId, email).catch(() => {});
-    // ENG-2738: hireemma.ai signal plan — fire-and-forget, never affects the response.
-    void emitAppSignal({ userId, createdAt: new Date().toISOString() }, "registration_completed", { method: "password" });
+    // ENG-2687: stitch the browser's anonymous visitorId to the new account, then
+    // ENG-2738: the hireemma.ai registration signal. Both fire-and-forget and never affect the
+    // response. Serialized, as on login, so the registration write always lands last on the
+    // account row; concurrent writes let the link's props overwrite `method`.
+    const registrationVisitorId = req.body?.visitorId;
+    void (async () => {
+      await linkVisitorToAccount(newUser, "registration_completed", registrationVisitorId).catch(() => false);
+      // Same stored createdAt as the link above, so both writes key the same account row (Opslane P1).
+      await emitAppSignal({ userId, createdAt: newUser.createdAt || new Date().toISOString() }, "registration_completed", { method: "password" });
+    })().catch(() => undefined);
 
     res.status(201).json({
       token,
@@ -444,6 +459,7 @@ export const login = async (req: Request, res: Response) => {
       // Don't fail login if lastLoginTime update fails
     }
 
+
     const jwtPayload = {
       userId: user.userId,
       email: user.email,
@@ -457,7 +473,15 @@ export const login = async (req: Request, res: Response) => {
       { expiresIn: "90d" }
     );
 
-    void emitAppSignal(user as any, "login", { method: "password" });
+    // ENG-2687: an authenticated identify links this browser's visitorId to the account.
+    // Serialized before the login signal (both fire-and-forget) so the login write always lands
+    // last on the account row; concurrent writes let lead_identified overwrite login (Opslane P1).
+    const loginUser = user;
+    const loginVisitorId = req.body?.visitorId;
+    void (async () => {
+      await linkVisitorToAccount({ userId: loginUser.userId, createdAt: loginUser.createdAt }, "lead_identified", loginVisitorId).catch(() => false);
+      await emitAppSignal(loginUser as any, "login", { method: "password" });
+    })().catch(() => undefined);
 
     const { password: _, ...userWithoutPassword } = user;
     res.json({
@@ -635,6 +659,9 @@ export const googleCallback = async (
           );
         }
 
+        // Same rule as the signupSource stamped on this account just below: a Zoma sign-up here came through an MCP client's connect page.
+        if (zomaSignup) void recordSignupAttribution({ accountId: user.userId, zoma: true, isNew: true, code: parseGoogleOAuthState(req.query.state).trackingCode, path: 'mcp' });
+
         // Set Free tier defaults for OAuth registrations. A Zoma signup is stamped like an
         // MCP-consent email signup so the consent decision attributes it to Zoma (ENG-2906).
         const freeTierConfigOAuth = await getTierConfig("Free");
@@ -657,7 +684,8 @@ export const googleCallback = async (
           subscriptionType: "Free",
         }).catch(() => {});
 
-        if (process.env.NODE_ENV !== "development") {
+        // ENG-3233: the introduction email is Emma's. A Zoma signup gets none.
+        if (process.env.NODE_ENV !== "development" && !zomaSignup) {
           emailService.sendTeamIntroductionEmail(email, finalDisplayName)
             .then(() => userDb.updateUser(user!.userId, { introductionEmailSent: new Date().toISOString() }))
             .catch((err) => console.error("Failed to send team introduction email:", err));
@@ -827,69 +855,19 @@ export const forgotPassword = async (req: Request, res: Response) => {
       resetPasswordExpires: resetTokenExpiry.toISOString()
     });
 
-    // Send reset email
-    const resetUrl = `${process.env.CUSTOMER_FRONTEND_URL || 'http://localhost:5174'}/reset-password?token=${resetToken}`;
-    
-    const emailHtml = `
-      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
-        <div style="text-align: center; margin-bottom: 30px;">
-          <h1 style="color: #1B2549; margin: 0;">AgentWeb</h1>
-          <p style="color: #666; margin: 5px 0;">Customer Portal</p>
-        </div>
-        
-        <div style="background: #f8f9fa; padding: 30px; border-radius: 8px; margin-bottom: 20px;">
-          <h2 style="color: #1B2549; margin-top: 0;">Password Reset Request</h2>
-          <p style="color: #333; line-height: 1.6;">
-            You requested a password reset for your AgentWeb account. Click the button below to reset your password:
-          </p>
-          
-          <div style="text-align: center; margin: 30px 0;">
-            <a href="${resetUrl}" 
-               style="background: linear-gradient(90deg, #643B7E 0%, #6F3DFD 100%); 
-                      color: white; 
-                      padding: 12px 30px; 
-                      text-decoration: none; 
-                      border-radius: 6px; 
-                      display: inline-block;
-                      font-weight: bold;">
-              Reset Password
-            </a>
-          </div>
-          
-          <p style="color: #666; font-size: 14px; margin-top: 20px;">
-            If the button doesn't work, copy and paste this link into your browser:<br>
-            <a href="${resetUrl}" style="color: #643B7E; word-break: break-all;">${resetUrl}</a>
-          </p>
-        </div>
-        
-        <div style="text-align: center; color: #666; font-size: 12px;">
-          <p>This link will expire in 1 hour for security reasons.</p>
-          <p>If you didn't request this password reset, please ignore this email.</p>
-        </div>
-      </div>
-    `;
+    // Send reset email. ENG-3234: a Zoma account gets a Zoma-branded email and reset page.
+    const zoma = (user as { signupProduct?: unknown }).signupProduct === 'zoma';
+    const resetEmail = buildPasswordResetEmail({
+      frontendUrl: process.env.CUSTOMER_FRONTEND_URL || 'http://localhost:5174',
+      resetToken,
+      brand: zoma ? 'zoma' : 'agentweb',
+    });
 
-    const emailText = `
-AgentWeb Customer Portal - Password Reset Request
-
-You requested a password reset for your AgentWeb account.
-
-To reset your password, visit: ${resetUrl}
-
-This link will expire in 1 hour for security reasons.
-
-If you didn't request this password reset, please ignore this email.
-
-Best regards,
-The AgentWeb Team
-    `;
-
-    await emailService.sendEmail(
-      email,
-      'Reset Your AgentWeb Password',
-      emailText,
-      emailHtml
-    );
+    if (zoma) {
+      await emailService.sendZomaEmail(email, resetEmail.subject, resetEmail.text, resetEmail.html);
+    } else {
+      await emailService.sendEmail(email, resetEmail.subject, resetEmail.text, resetEmail.html);
+    }
 
     res.json({ 
       message: "If an account with that email exists, we've sent a password reset link." 

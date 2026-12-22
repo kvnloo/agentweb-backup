@@ -21,6 +21,7 @@ import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
   rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
 } from './zomaWriteGuard';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 
 export const META_EXPERIMENT_WRITE_TOOL_NAMES = [
   'ads_experiment_check_eligibility', 'ads_experiment_abtest_create_test',
@@ -114,6 +115,39 @@ export interface MetaExperimentWriteDeps {
   now: () => number;
   consumedTokens: ConsumedTokens;
   tokenOutcomes: Map<string, { exp: number; outcome: any }>;
+  /** ENG-3266: shadow-only risk telemetry on PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
+}
+
+/**
+ * ENG-3266 (child of ENG-1970): map a Meta experiment write to risk-policy changes. A study splits
+ * or holds out delivery of every campaign in its cells, so each campaign is a `targeting` change;
+ * a schedule move is `targeting`, a rename / description edit is `creative_copy_edit`.
+ * Shadow/telemetry only.
+ */
+export function metaExperimentWriteToCampaignChanges(
+  userId: string, accountNum: string, studyId: string | undefined, spec: Record<string, any>,
+): CampaignChange[] {
+  const base = { orgId: userId, provider: 'meta_ads' };
+  if (Array.isArray(spec.cells)) {
+    const ids = [...new Set((spec.cells as Array<{ campaign_ids: string[] }>).flatMap((c) => c.campaign_ids))];
+    return ids.map((id) => ({ ...base, objectId: `${accountNum}:campaign:${id}`, kind: 'targeting', field: 'ad_study_cells', value: spec.type ?? null, reversible: true }));
+  }
+  const at = { ...base, objectId: `${accountNum}:ad_study:${studyId}` };
+  const out: CampaignChange[] = [];
+  if (spec.start_time !== undefined || spec.end_time !== undefined) {
+    out.push({ ...at, kind: 'targeting', field: 'schedule', value: { start_time: spec.start_time, end_time: spec.end_time }, reversible: true });
+  }
+  const copy = ['description', 'name'].filter((k) => spec[k] !== undefined);
+  if (copy.length) out.push({ ...at, kind: 'creative_copy_edit', field: copy.join(','), value: null, reversible: true });
+  return out;
+}
+
+function defaultMetaExperimentShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
 }
 
 const defaultDeps: MetaExperimentWriteDeps = {
@@ -322,7 +356,23 @@ export async function runMetaExperimentWriteTool(
   ].join('\n');
   const freshPreview = () => ({ ...previewResponse({ secret, userId, now: nowMs, fingerprint, preview: previewText }), study_spec: spec });
 
-  if (confirm !== true) return freshPreview();
+  if (confirm !== true) {
+    // Shadow mode (ENG-3266): no standing authorization is passed; classification is telemetry only.
+    try {
+      for (const change of metaExperimentWriteToCampaignChanges(userId, accountNum, studyId, spec)) {
+        // Per-change isolation: one failing classification must not suppress telemetry for the rest.
+        try {
+          const pending = (deps.shadowClassify ?? defaultMetaExperimentShadowClassify)(change, classifyCampaignChange(change, null));
+          if (pending) pending.catch(() => undefined);
+        } catch {
+          /* telemetry must never break a preview */
+        }
+      }
+    } catch {
+      /* telemetry must never break a preview */
+    }
+    return freshPreview();
+  }
   if (!previewTokenMatches(previewToken, secret, userId, fingerprint, nowMs)) {
     return {
       ...freshPreview(),

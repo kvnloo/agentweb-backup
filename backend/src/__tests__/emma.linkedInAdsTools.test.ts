@@ -61,6 +61,32 @@ describe('LinkedIn Ads Emma Tools', () => {
         });
     });
 
+    describe('call_linkedin_marketing_api changes written beside params', () => {
+        const run = (args: Record<string, unknown>) =>
+            emmaToolRegistry.getTool('call_linkedin_marketing_api')!.execute(args, { userId: 'user-123' });
+
+        it('refuses an UPDATE with a change outside params, which would otherwise be dropped', async () => {
+            const result: any = await run({
+                entity_type: 'CAMPAIGN', action: 'UPDATE', account_id: '123',
+                dailyBudget: { amount: '25' }, params: { campaign_id: '9', status: 'PAUSED' },
+            });
+            expect(result).toMatchObject({ success: false, refusedBeforeWrite: true, errorType: 'invalid_update', fields: ['dailyBudget'] });
+            expect(result.blocked).toBeUndefined();
+            expect(adsApisImpl.callLinkedInMarketingApi).not.toHaveBeenCalled();
+        });
+
+        it('lets through an id repeated beside params, and refuses a different one', async () => {
+            const update = { entity_type: 'CAMPAIGN', action: 'UPDATE', account_id: '123', params: { campaign_id: '9', status: 'PAUSED' } };
+            await run({ ...update, campaign_id: '9' });
+            expect(adsApisImpl.callLinkedInMarketingApi).toHaveBeenCalledTimes(1);
+            await run({ ...update, campaign_id: '9', params: { campaign_id: 'urn:li:sponsoredCampaign:9', status: 'PAUSED' } });
+            expect(adsApisImpl.callLinkedInMarketingApi).toHaveBeenCalledTimes(2);
+            const result: any = await run({ ...update, campaign_id: '8' });
+            expect(result).toMatchObject({ success: false, fields: ['campaign_id'] });
+            expect(adsApisImpl.callLinkedInMarketingApi).toHaveBeenCalledTimes(2);
+        });
+    });
+
     describe('call_linkedin_ads_insights_api', () => {
         const toolName = 'call_linkedin_ads_insights_api';
 

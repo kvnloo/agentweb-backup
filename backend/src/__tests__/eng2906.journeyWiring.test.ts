@@ -200,6 +200,21 @@ describe('ENG-2906 Zoma device setup ref + journey', () => {
     expect(url.searchParams.get('ref')).toBe('hn_launch');
   });
 
+  it('stores a valid chose answer and passes it to signup attribution on approval; drops an invalid one', async () => {
+    const deps = flowDeps();
+    await startSetup(deps, { ref: 'agent_guide', chose: 'in_project' });
+    const device = [...deps.devices.values()][0];
+    expect(device.chose).toBe('in_project');
+    await completeVerification({ code: 'c', state: device.deviceId }, deps);
+    await flush();
+    expect(mockAttr.recordSignupAttribution).toHaveBeenCalledWith(
+      'u7', expect.objectContaining({ ref: 'agent_guide', choice: 'in_project' }), { requireSignupSource: 'mcp' },
+    );
+    const deps2 = flowDeps();
+    await startSetup(deps2, { chose: 'whatever' });
+    expect([...deps2.devices.values()][0].chose).toBeUndefined();
+  });
+
   it('drops an invalid ref silently (setup still starts)', async () => {
     const deps = flowDeps();
     await startSetup(deps, { ref: 'NOT OK' });

@@ -27,6 +27,8 @@ export interface SiteLinkScanResult {
   robotsSkipped: string[];
   truncated: boolean;
   deadlineExceeded: boolean;
+  /** Concrete reason robots.txt could not be read (DNS failure, HTTP 429/5xx, fetch error). */
+  robotsError?: string;
 }
 
 const UA = 'AgentWebLinkChecker';
@@ -139,30 +141,59 @@ function isBrokenStatus(status: number): boolean { return status === 404 || stat
 function isUnverifiableStatus(status: number): boolean { return status < 200 || status >= 300; }
 function isTerminalDns(error: unknown): boolean { return /(?:ENOTFOUND|ENODATA|NXDOMAIN|Hostname did not resolve)/i.test(error instanceof Error ? error.message : String(error)); }
 
+/** Most outbound links checked at once, and the most at once on any one host (only when the caller asks for concurrency). */
+const OUTBOUND_CONCURRENCY = 8;
+const OUTBOUND_PER_HOST = 2;
+/** Pages listed under each broken link as "found on". */
+const MAX_SOURCES = 5;
+
 export async function crawlWebsiteLinks(
   startUrl: string,
-  options: { maxPages?: number; maxLinks?: number; requestDelayMs?: number; deadlineMs?: number } = {},
+  options: { maxPages?: number; maxLinks?: number; requestDelayMs?: number; deadlineMs?: number; concurrency?: number } = {},
   deps: SiteLinkCrawlerDeps = {}
 ): Promise<SiteLinkScanResult> {
   const start = normalizeUrl(startUrl).toString();
   const canonicalHost = siteHost(new URL(start).hostname);
-  const maxPages = bounded(options.maxPages, 100, 500);
-  const maxLinks = bounded(options.maxLinks, 500, 2_000);
+  const maxPages = bounded(options.maxPages, 100, 1_000);
+  const maxLinks = bounded(options.maxLinks, 500, 3_000);
+  // Same-site pages fetched at once. Default 1 keeps every caller that does not ask for more exactly as before.
+  const concurrency = bounded(options.concurrency, 1, 6);
   const delayMs = options.requestDelayMs === 0 ? 0 : bounded(options.requestDelayMs, 100, 1_000);
+  // One address lookup per host for the whole scan (a few minutes at most), shared by every request in flight. Each request still
+  // connects to the address that lookup validated, so the SSRF pin is unchanged; a failed lookup is not remembered. This keeps the
+  // threadpool that DNS shares with files and crypto from filling up when several requests run at once.
+  const baseResolve = deps.resolvePinned ?? resolvePinnedPublicAddress;
+  const resolvedHosts = new Map<string, Promise<Pinned>>();
+  const scanDeps: SiteLinkCrawlerDeps = {
+    ...deps,
+    resolvePinned: (url) => {
+      const host = new URL(url).hostname;
+      let lookup = resolvedHosts.get(host);
+      if (!lookup) {
+        const fresh = baseResolve(url);
+        lookup = fresh;
+        resolvedHosts.set(host, fresh);
+        fresh.catch(() => { if (resolvedHosts.get(host) === fresh) resolvedHosts.delete(host); });
+      }
+      return lookup;
+    },
+  };
   const now = deps.now ?? Date.now;
   const deadlineAt = now() + bounded(options.deadlineMs, 60_000, 300_000);
   const robotsByOrigin = new Map<string, ReturnType<typeof robotsParser> | null>();
   let robotsUnavailable = false;
+  let robotsError: string | undefined;
 
   async function robotsAllows(url: URL): Promise<boolean> {
     if (robotsByOrigin.has(url.origin)) return robotsByOrigin.get(url.origin)?.isAllowed(url.toString(), UA) === true;
     try {
       const robotsUrl = `${url.origin}/robots.txt`;
-      const reply = await requestFollowingRedirects(robotsUrl, 'GET', deps, deadlineAt, delayMs, async (hop) => {
+      const reply = await requestFollowingRedirects(robotsUrl, 'GET', scanDeps, deadlineAt, delayMs, async (hop) => {
         if (!isSameSite(new URL(hop), canonicalHost)) throw new Error('Off-site robots redirect blocked');
       });
       if (reply.status === 429 || reply.status >= 500) {
         robotsUnavailable = true;
+        robotsError ??= `robots.txt for ${url.origin} returned HTTP ${reply.status}`;
         robotsByOrigin.set(url.origin, null);
         return false;
       }
@@ -170,9 +201,15 @@ export async function crawlWebsiteLinks(
       robotsByOrigin.set(url.origin, rules);
       return rules.isAllowed(url.toString(), UA) !== false;
     } catch (error) {
-      if (error instanceof SsrfBlockedError && !isTerminalDns(error)) throw error;
+      // ENG-3197: any DNS failure (incl. transient EAI_AGAIN) must surface as the robots reason,
+      // not escape as a bare SSRF error that hides why the scan could not run.
+      const dnsFailure = isTerminalDns(error) || /^DNS lookup failed/i.test(error instanceof Error ? error.message : String(error));
+      if (error instanceof SsrfBlockedError && !dnsFailure) throw error;
       if (error instanceof ScanDeadlineError) throw error;
       robotsUnavailable = true;
+      robotsError ??= dnsFailure
+        ? `robots.txt for ${url.origin} was unavailable because the host ${url.hostname} could not be resolved (DNS lookup failed)`
+        : `robots.txt for ${url.origin} could not be fetched (${(error instanceof Error ? error.message : String(error)).slice(0, 160)})`;
       robotsByOrigin.set(url.origin, null);
       return false;
     }
@@ -188,13 +225,21 @@ export async function crawlWebsiteLinks(
   const brokenLinks: SiteLinkScanResult['brokenLinks'] = [];
   const unverifiableLinks: SiteLinkScanResult['unverifiableLinks'] = [];
   const robotsSkipped: string[] = [];
+  const unsafeHrefs = new Set<string>();
   let pagesScanned = 0;
   let truncated = false;
   let deadlineExceeded = false;
 
   const rememberSource = (target: string, foundOn: string) => {
     const set = sources.get(target) ?? new Set<string>();
-    if (set.size < 5) set.add(foundOn);
+    if (!set.has(foundOn)) {
+      if (set.size < MAX_SOURCES) set.add(foundOn);
+      else {
+        // Keep the 5 smallest, so which pages a broken link is listed on does not depend on which worker finished first.
+        const largest = [...set].sort().pop()!;
+        if (foundOn < largest) { set.delete(largest); set.add(foundOn); }
+      }
+    }
     sources.set(target, set);
   };
   const addBroken = (url: string, kind: 'internal' | 'outbound', status?: number, error?: string) => {
@@ -204,96 +249,164 @@ export async function crawlWebsiteLinks(
     unverifiableLinks.push({ url, ...(status ? { status } : {}), ...(error ? { error: error.slice(0, 200) } : {}) });
   };
 
-  while (queue.length && pagesScanned < maxPages) {
-    const requestedUrl = queue.shift()!;
-    if (seenPages.has(requestedUrl)) continue;
-    seenPages.add(requestedUrl);
-    let reply: HttpReply & { finalUrl: string };
+  // Same-site pages are fetched by up to `pageConcurrency` workers at once. Shared state is only changed between awaits, so two
+  // workers never interleave inside one update. A 429 or 503 from the site drops the rest of the scan to one request at a time.
+  let pageConcurrency = concurrency;
+  let stopPages = false;
+  let fatal: unknown;
+
+  async function crawlPage(requestedUrl: string): Promise<void> {
     try {
-      reply = await requestFollowingRedirects(requestedUrl, 'GET', deps, deadlineAt, delayMs, async (hop) => {
-        const destination = new URL(hop);
-        if (!isSameSite(destination, canonicalHost)) throw new Error('Off-site page redirect blocked');
-        if (!(await robotsAllows(destination))) throw new RobotsDeniedError(hop);
-      });
-    } catch (error) {
-      if (error instanceof ScanDeadlineError) { deadlineExceeded = truncated = true; break; }
-      if (error instanceof RobotsDeniedError) { robotsSkipped.push(error.url); continue; }
-      if (pagesScanned === 0 && error instanceof SsrfBlockedError && !isTerminalDns(error)) throw error;
-      if (requestedUrl !== start) checked.add(requestedUrl);
-      const message = error instanceof Error ? error.message : 'Request failed';
-      if (/maximum size/i.test(message)) truncated = true;
-      if (isTerminalDns(error)) addBroken(requestedUrl, 'internal', undefined, message);
-      else addUnverifiable(requestedUrl, undefined, message);
-      continue;
-    }
-    pagesScanned++;
-    if (requestedUrl !== start) checked.add(requestedUrl);
-    const finalUrl = normalizeUrl(reply.finalUrl).toString();
-    const final = new URL(finalUrl);
-    seenPages.add(finalUrl);
-    if (pagesScanned === 1) crawlOrigin = final.origin;
-    if (isBrokenStatus(reply.status)) addBroken(requestedUrl, 'internal', reply.status);
-    else if (isUnverifiableStatus(reply.status)) addUnverifiable(requestedUrl, reply.status);
-    if (reply.status < 200 || reply.status >= 300 || !isSameSite(final, canonicalHost)) continue;
-    const contentType = header(reply.headers, 'content-type');
-    const body = String(reply.data ?? '');
-    if (contentType ? !/text\/html|application\/xhtml/i.test(contentType) : !/<(?:html|a)\b/i.test(body)) continue;
-    const $ = cheerio.load(body);
-    for (const element of $('a[href]').toArray()) {
-      const href = $(element).attr('href');
-      if (!href || href.startsWith('#')) continue;
-      let target: URL;
-      try { target = normalizeUrl(href, finalUrl); } catch (error) {
-        if (/credentials|port|maximum length/i.test(error instanceof Error ? error.message : '')) addUnverifiable(String(href).slice(0, MAX_URL_LENGTH), undefined, error instanceof Error ? error.message : 'Unsafe URL');
-        continue;
-      }
-      const targetUrl = target.toString();
-      if (targetUrl === finalUrl || targetUrl === requestedUrl) continue;
-      if (!sources.has(targetUrl) && sources.size >= maxLinks) {
-        truncated = true;
-        break;
-      }
-      rememberSource(targetUrl, finalUrl);
-      if (seenPages.has(targetUrl)) continue;
-      if (isSameSite(target, canonicalHost)) {
-        if (!queued.has(targetUrl)) {
-          queue.push(targetUrl);
-          queued.add(targetUrl);
+      let reply: HttpReply & { finalUrl: string };
+      try {
+        reply = await requestFollowingRedirects(requestedUrl, 'GET', scanDeps, deadlineAt, delayMs, async (hop) => {
+          const destination = new URL(hop);
+          if (!isSameSite(destination, canonicalHost)) throw new Error('Off-site page redirect blocked');
+          if (!(await robotsAllows(destination))) throw new RobotsDeniedError(hop);
+        });
+      } catch (error) {
+        if (error instanceof ScanDeadlineError) { deadlineExceeded = truncated = true; stopPages = true; return; }
+        if (error instanceof RobotsDeniedError) { robotsSkipped.push(error.url); return; }
+        const seedDnsFailure = pagesScanned === 0 && requestedUrl === start
+          && (isTerminalDns(error) || /^DNS lookup failed/i.test(error instanceof Error ? error.message : String(error)));
+        if (pagesScanned === 0 && error instanceof SsrfBlockedError && !isTerminalDns(error) && !seedDnsFailure) throw error;
+        if (seedDnsFailure) {
+          // ENG-3197: the seed host never resolved, so robots.txt and every page were unreachable.
+          // Report that as a failed scan with a concrete reason instead of a "successful" empty scan
+          // (ENOTFOUND) or a bare SSRF throw (EAI_AGAIN) — either way the model never learned why.
+          const seed = new URL(start);
+          robotsUnavailable = true;
+          robotsError ??= `robots.txt for ${seed.origin} was unavailable because the host ${seed.hostname} could not be resolved (DNS lookup failed)`;
         }
-      } else {
-        outbound.add(targetUrl);
+        if (requestedUrl !== start) checked.add(requestedUrl);
+        const message = error instanceof Error ? error.message : 'Request failed';
+        if (/maximum size/i.test(message)) truncated = true;
+        if (isTerminalDns(error)) addBroken(requestedUrl, 'internal', undefined, message);
+        else addUnverifiable(requestedUrl, undefined, message);
+        return;
       }
+      pagesScanned++;
+      if (reply.status === 429 || reply.status === 503) pageConcurrency = 1;
+      if (requestedUrl !== start) checked.add(requestedUrl);
+      const finalUrl = normalizeUrl(reply.finalUrl).toString();
+      const final = new URL(finalUrl);
+      seenPages.add(finalUrl);
+      if (pagesScanned === 1) crawlOrigin = final.origin;
+      if (isBrokenStatus(reply.status)) addBroken(requestedUrl, 'internal', reply.status);
+      else if (isUnverifiableStatus(reply.status)) addUnverifiable(requestedUrl, reply.status);
+      if (reply.status < 200 || reply.status >= 300 || !isSameSite(final, canonicalHost)) return;
+      const contentType = header(reply.headers, 'content-type');
+      const body = String(reply.data ?? '');
+      if (contentType ? !/text\/html|application\/xhtml/i.test(contentType) : !/<(?:html|a)\b/i.test(body)) return;
+      const $ = cheerio.load(body);
+      for (const element of $('a[href]').toArray()) {
+        const href = $(element).attr('href');
+        if (!href || href.startsWith('#')) continue;
+        let target: URL;
+        try { target = normalizeUrl(href, finalUrl); } catch (error) {
+          if (/credentials|port|maximum length/i.test(error instanceof Error ? error.message : '')) {
+            // Each distinct unsafe link is listed once and counts toward max_links, so a page full of them cannot grow the report without bound.
+            const unsafe = String(href).slice(0, MAX_URL_LENGTH);
+            if (unsafeHrefs.has(unsafe)) continue;
+            if (sources.size + unsafeHrefs.size >= maxLinks) { truncated = true; break; }
+            unsafeHrefs.add(unsafe);
+            addUnverifiable(unsafe, undefined, error instanceof Error ? error.message : 'Unsafe URL');
+          }
+          continue;
+        }
+        const targetUrl = target.toString();
+        if (targetUrl === finalUrl || targetUrl === requestedUrl) continue;
+        if (!sources.has(targetUrl) && sources.size >= maxLinks) {
+          truncated = true;
+          break;
+        }
+        rememberSource(targetUrl, finalUrl);
+        if (seenPages.has(targetUrl)) continue;
+        if (isSameSite(target, canonicalHost)) {
+          if (!queued.has(targetUrl)) {
+            queue.push(targetUrl);
+            queued.add(targetUrl);
+          }
+        } else {
+          outbound.add(targetUrl);
+        }
+      }
+    } catch (error) {
+      fatal ??= error;
+      stopPages = true;
     }
   }
+
+  const pagesInFlight = new Set<Promise<void>>();
+  for (;;) {
+    while (!stopPages && queue.length && pagesInFlight.size < pageConcurrency && pagesScanned + pagesInFlight.size < maxPages) {
+      const requestedUrl = queue.shift()!;
+      if (seenPages.has(requestedUrl)) continue;
+      seenPages.add(requestedUrl);
+      const task: Promise<void> = crawlPage(requestedUrl).finally(() => { pagesInFlight.delete(task); });
+      pagesInFlight.add(task);
+    }
+    if (pagesInFlight.size === 0) break;
+    await Promise.race(pagesInFlight);
+  }
+  if (fatal) throw fatal;
   if (queue.length) truncated = true;
 
-  for (const url of outbound) {
-    if (deadlineExceeded) break;
+  async function checkOutbound(url: string): Promise<void> {
     let reply: (HttpReply & { finalUrl: string }) | undefined;
     let usedGet = false;
     try {
       try {
-        reply = await requestFollowingRedirects(url, 'HEAD', deps, deadlineAt, delayMs);
+        reply = await requestFollowingRedirects(url, 'HEAD', scanDeps, deadlineAt, delayMs);
       } catch (error) {
         if (error instanceof SsrfBlockedError || error instanceof ScanDeadlineError || isTerminalDns(error)) throw error;
         usedGet = true;
-        reply = await requestFollowingRedirects(url, 'GET', deps, deadlineAt, delayMs);
+        reply = await requestFollowingRedirects(url, 'GET', scanDeps, deadlineAt, delayMs);
       }
       if (!usedGet && (reply.status < 200 || reply.status >= 300)) {
-        reply = await requestFollowingRedirects(url, 'GET', deps, deadlineAt, delayMs);
+        reply = await requestFollowingRedirects(url, 'GET', scanDeps, deadlineAt, delayMs);
       }
       checked.add(url);
       if (isBrokenStatus(reply.status)) addBroken(url, 'outbound', reply.status);
       else if (isUnverifiableStatus(reply.status)) addUnverifiable(url, reply.status);
     } catch (error) {
-      if (error instanceof ScanDeadlineError) { deadlineExceeded = truncated = true; break; }
+      if (error instanceof ScanDeadlineError) { deadlineExceeded = truncated = true; return; }
       checked.add(url);
       const message = error instanceof Error ? error.message : 'Request failed';
       if (isTerminalDns(error)) addBroken(url, 'outbound', undefined, message);
       else addUnverifiable(url, undefined, message);
     }
   }
-  for (const link of brokenLinks) link.foundOn = [...(sources.get(link.url) ?? [])];
+
+  // Outbound links are checked by up to OUTBOUND_CONCURRENCY workers, never more than OUTBOUND_PER_HOST on one host, so a page that
+  // links the same site many times is not hammered. With concurrency 1 this is the old one-at-a-time loop.
+  const outboundQueue = [...outbound];
+  const outboundWorkers = concurrency > 1 ? OUTBOUND_CONCURRENCY : 1;
+  const perHostLimit = concurrency > 1 ? OUTBOUND_PER_HOST : 1;
+  const hostBusy = new Map<string, number>();
+  const outboundInFlight = new Set<Promise<void>>();
+  for (;;) {
+    while (!deadlineExceeded && outboundQueue.length && outboundInFlight.size < outboundWorkers) {
+      const index = outboundQueue.findIndex((candidate) => (hostBusy.get(new URL(candidate).hostname) ?? 0) < perHostLimit);
+      if (index === -1) break;
+      const [url] = outboundQueue.splice(index, 1);
+      const host = new URL(url).hostname;
+      hostBusy.set(host, (hostBusy.get(host) ?? 0) + 1);
+      const task: Promise<void> = checkOutbound(url).finally(() => {
+        hostBusy.set(host, (hostBusy.get(host) ?? 1) - 1);
+        outboundInFlight.delete(task);
+      });
+      outboundInFlight.add(task);
+    }
+    if (outboundInFlight.size === 0) break;
+    await Promise.race(outboundInFlight);
+  }
+  // Workers finish in any order, so sort: the same site gives the same report every run.
+  const byUrl = (x: { url: string }, y: { url: string }) => (x.url < y.url ? -1 : x.url > y.url ? 1 : 0);
+  brokenLinks.sort(byUrl);
+  unverifiableLinks.sort(byUrl);
+  robotsSkipped.sort();
+  for (const link of brokenLinks) link.foundOn = [...(sources.get(link.url) ?? [])].sort();
 
   return {
     success: !robotsUnavailable && !deadlineExceeded,
@@ -308,5 +421,6 @@ export async function crawlWebsiteLinks(
     robotsSkipped,
     truncated,
     deadlineExceeded,
+    ...(robotsError ? { robotsError } : {}),
   };
 }

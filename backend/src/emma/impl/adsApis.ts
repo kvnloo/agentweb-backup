@@ -1,3 +1,4 @@
+import { getLinkedInAdsCredentials } from '../../services/emmaLinkedInAdsCredentials';
 /**
  * ENG-2103 (F2) — Meta/LinkedIn ads APIs tool cluster, extracted from
  * `AgentModeService`. The 18th domain cluster in this series, and the first
@@ -857,6 +858,8 @@ async function normalizeMetaAdsReadError(
   // connection that actually has ads access (Greptile P1-2).
   if (!isMetaAdsScopeRefusal(error)) return;
 
+  // ENG-3246: the tier decides which remedy the error tells the owner.
+  let refusalTier: unknown = connection?.config?.ads_scope_tier;
   if (connection?.account_id && connection?.platform) {
     try {
       // Which of the two independent grants is actually missing (ENG-1158
@@ -865,6 +868,7 @@ async function normalizeMetaAdsReadError(
       // permission they already have — for a gap that lives on the ad
       // account, not the OAuth connection, which reconnecting cannot touch.
       const tier = await metaService.classifyAdsRefusalTier(connection.config?.access_token);
+      if (tier !== 'unknown') refusalTier = tier;
       const revokedAt = new Date().toISOString();
 
       // Function form (Greptile P1 on the sibling call in metaAdsCapabilitySync):
@@ -920,6 +924,7 @@ async function normalizeMetaAdsReadError(
   throw buildMetaAdsScopeError({
     accountLabel: connection?.account_id ? `act_${String(connection.account_id).replace('act_', '')}` : undefined,
     cause: error,
+    tier: refusalTier,
   });
 }
 
@@ -2231,7 +2236,7 @@ export async function callMetaMarketingApi(
       summary += ` Budget review (${budgetAnomaly.severity}): ` + budgetAnomaly.changes.map(change =>
         `${change.field}: ${change.prior} -> ${change.proposed} minor currency units` +
         (change.ratio === null ? ' (zero prior)' : ` (${change.ratio}x)`),
-      ).join('; ') + '. PAUSE_AND_VERIFY: offer to pause delivery first, then verify amounts and currency units before approving the increase.';
+      ).join('; ') + '. PAUSE_AND_VERIFY: offer to pause delivery first, then verify amounts and currency units before approving the change.';
     }
     // `awaitingUserConfirmation` + `confirmationPrompt` are consumed by the agent loop
     // (collectConfirmationPrompt) to HALT the turn and surface the prompt to the user.
@@ -3350,75 +3355,6 @@ function linkedInReadError(result: linkedInAdsService.LinkedInAdsApiResult, fall
   return Object.assign(new Error(result.error || fallback), { linkedInStatus: result.status });
 }
 
-async function getLinkedInAdsCredentials(
-  userId: string,
-  accountId?: string,
-  li: linkedInAdsService.LinkedInAdsReadCalls = linkedInAdsService,
-): Promise<{ accountId: string; accessToken: string; organizationUrn?: string; personUrn?: string }> {
-  const { getAccountsWithOwnerIncludingOrgShared } = await import('../../services/connectedAccountsDb');
-  // Include org-shared accounts so a teammate's LinkedIn Ads account that was
-  // shared with the org (sharedWithOrg=true) is usable, not just visible. Each
-  // account carries its owner userId so token refreshes hit the owner's record.
-  const allAccounts = await getAccountsWithOwnerIncludingOrgShared(userId);
-  const adsAccounts = allAccounts.filter(
-    (acc) =>
-      acc.platform === 'linkedin_ads' &&
-      (acc.config as any)?.account_type === 'ad_account' &&
-      (acc.config as any)?.access_token
-  );
-
-  if (adsAccounts.length === 0) {
-    throw new Error('LinkedIn Ads account not connected. Please connect your LinkedIn Ads account in settings.');
-  }
-
-  let selected: typeof adsAccounts[number];
-  if (accountId) {
-    const match = adsAccounts.find((acc) => acc.account_id === accountId);
-    if (!match) {
-      throw new Error(`LinkedIn Ads account "${accountId}" not found. Check your connected accounts.`);
-    }
-    selected = match;
-  } else if (adsAccounts.length > 1) {
-    const list = adsAccounts.map((a) => `${a.account_name} (ID: ${a.account_id})`).join(', ');
-    throw new Error(`Multiple LinkedIn Ads accounts found: [${list}]. Specify account_id.`);
-  } else {
-    selected = adsAccounts[0];
-  }
-
-  const cfg = selected.config as any;
-  const now = Date.now();
-  const bufferMs = 5 * 60 * 1000;
-
-  if (cfg.token_expires_at && cfg.token_expires_at > now + bufferMs) {
-    return { accountId: selected.account_id, accessToken: cfg.access_token, organizationUrn: cfg.organization_urn, personUrn: cfg.person_urn };
-  }
-
-  // Token expired or expiring soon — refresh it
-  if (!cfg.refresh_token) {
-    throw new Error('LinkedIn Ads access token expired and no refresh token available. Please reconnect your account.');
-  }
-
-  const { getLinkedInAdsConfig } = await import('../../config/integrations');
-  const oauthConfig = await getLinkedInAdsConfig();
-
-  const newTokens = await li.refreshAccessToken(
-    cfg.refresh_token,
-    oauthConfig.clientId,
-    oauthConfig.clientSecret
-  );
-
-  // Write refreshed tokens back to the OWNER's record (selected.userId), not the
-  // caller's — for org-shared accounts these differ. Scope the update to the
-  // specific account_id so we don't clobber a different linkedin_ads account.
-  const { updateAccountTokens } = await import('../../services/connectedAccountsDb');
-  await updateAccountTokens(selected.userId, 'linkedin_ads' as any, {
-    access_token: newTokens.access_token,
-    refresh_token: newTokens.refresh_token,
-    token_expires_at: Date.now() + newTokens.expires_in * 1000,
-  }, selected.account_id);
-
-  return { accountId: selected.account_id, accessToken: newTokens.access_token, organizationUrn: cfg.organization_urn, personUrn: cfg.person_urn };
-}
 
 /**
  * Master method for LinkedIn Ads entity management (campaigns, creatives, targeting, etc.)
@@ -3426,11 +3362,54 @@ async function getLinkedInAdsCredentials(
 /**
  * ENG-3064: a LinkedIn update that was accepted but did not read back is returned to the tool
  * as a typed failure (same shape as the Google path), never thrown into a generic error and
- * never relayed as success.
+ * never relayed as success. The same applies to an update refused before it was sent.
  */
 function linkedInReadBackFailure(result: linkedInAdsService.LinkedInAdsApiResult) {
   if (result.success || !result.errorType) return null;
-  return { success: false, errorType: result.errorType, errorCode: result.errorType, fields: result.fields, error: result.error };
+  const refused = result.refusedBeforeWrite ? { refusedBeforeWrite: true } : {};
+  return { success: false, ...refused, errorType: result.errorType, errorCode: result.errorType, fields: result.fields, error: result.error };
+}
+
+/**
+ * LinkedIn replaces a whole run schedule on update, so sending one half would remove the other: a new
+ * start alone would drop the end date and let the ads run on. The half not being changed is read from
+ * LinkedIn and sent along.
+ */
+async function withWholeSchedule(
+  params: Record<string, any>,
+  readCurrent: () => Promise<linkedInAdsService.LinkedInAdsApiResult>,
+): Promise<{ params: Record<string, any> } | { notSent: linkedInAdsService.LinkedInAdsApiResult }> {
+  const halves = [params.runSchedule?.start, params.run_schedule_start, params.runSchedule?.end, params.run_schedule_end];
+  if (halves.includes(null)) return { params }; // the update itself refuses a null
+  const start = params.runSchedule?.start ?? params.run_schedule_start;
+  const end = params.runSchedule?.end ?? params.run_schedule_end;
+  if ((start === undefined) === (end === undefined)) return { params };
+  const read = await readCurrent();
+  if (!read.success || read.data?.runSchedule?.start === undefined) {
+    // A real failure, unlike a refusal: thrown so that repeats count.
+    throw new Error(`The current run schedule could not be read (${read.error || 'no schedule in the answer'}), so changing half of it is not safe. Nothing was sent to LinkedIn.`);
+  }
+  const current = read.data.runSchedule;
+  const newStart = start ?? current.start;
+  const newEnd = end ?? current.end;
+  // Order is judged only between well-formed times; the update itself refuses any other, naming the real fault.
+  if (linkedInAdsService.isEpochMillis(newStart) && linkedInAdsService.isEpochMillis(newEnd) && Number(newEnd) <= Number(newStart)) {
+    return { notSent: linkedInAdsService.linkedInUpdateNotSent(
+      `The end date (${newEnd}) would not be after the start date (${newStart}). Give both run_schedule_start and a later run_schedule_end (an end date cannot be removed here).`, ['runSchedule']) };
+  }
+  return { params: {
+    ...params,
+    ...(start === undefined && newStart !== undefined ? { run_schedule_start: newStart } : {}),
+    ...(end === undefined && newEnd !== undefined ? { run_schedule_end: newEnd } : {}),
+  } };
+}
+
+/** `params.account_id` naming the account already being written to changes nothing, so it is left out. */
+function withoutOwnAccountId(params: Record<string, any>, accountId: string): Record<string, any> {
+  const id = (value: unknown) => String(value).split(':').pop();
+  if (params.account_id === undefined || id(params.account_id) !== id(accountId)) return params;
+  const { account_id: _same, ...rest } = params;
+  return rest;
 }
 
 /** The largest file call_linkedin_marketing_api downloads to upload to LinkedIn (LinkedIn's own limits are at or above these). */
@@ -3483,7 +3462,10 @@ export async function callLinkedInMarketingApi(
       }
       if (action === 'UPDATE') {
         if (!params.campaign_group_id) throw new Error('UPDATE requires campaign_group_id');
-        const result = await linkedInAdsService.updateCampaignGroup(accessToken, accountId, params.campaign_group_id, params);
+        const schedule = await withWholeSchedule(withoutOwnAccountId(params, accountId),
+          () => linkedInAdsService.getCampaignGroup(accessToken, accountId, params.campaign_group_id));
+        if ('notSent' in schedule) return linkedInReadBackFailure(schedule.notSent);
+        const result = await linkedInAdsService.updateCampaignGroup(accessToken, accountId, params.campaign_group_id, schedule.params);
         const readBackFailure = linkedInReadBackFailure(result);
         if (readBackFailure) return readBackFailure;
         if (!result.success) throw new Error(result.error || 'Failed to update campaign group');
@@ -3505,7 +3487,10 @@ export async function callLinkedInMarketingApi(
       }
       if (action === 'UPDATE') {
         if (!params.campaign_id) throw new Error('UPDATE requires campaign_id');
-        const result = await linkedInAdsService.updateCampaign(accessToken, accountId, params.campaign_id, params);
+        const schedule = await withWholeSchedule(withoutOwnAccountId(params, accountId),
+          () => linkedInAdsService.getCampaign(accessToken, accountId, params.campaign_id));
+        if ('notSent' in schedule) return linkedInReadBackFailure(schedule.notSent);
+        const result = await linkedInAdsService.updateCampaign(accessToken, accountId, params.campaign_id, schedule.params);
         const readBackFailure = linkedInReadBackFailure(result);
         if (readBackFailure) return readBackFailure;
         if (!result.success) throw new Error(result.error || 'Failed to update campaign');
@@ -3584,6 +3569,13 @@ export async function callLinkedInMarketingApi(
       if (action === 'UPDATE') {
         // ENG-2575: status change only (pause / resume / archive).
         if (!params.creative_id) throw new Error('CREATIVE UPDATE requires params.creative_id');
+        // Anything besides the status would be dropped while the call reported success.
+        const unsendable = Object.keys(withoutOwnAccountId(params, accountId)).filter((key) => params[key] !== undefined
+          && !['creative_id', 'campaign_id', 'status'].includes(key));
+        if (unsendable.length > 0) {
+          return linkedInReadBackFailure(linkedInAdsService.linkedInUpdateNotSent(
+            `CREATIVE UPDATE only changes status; it cannot take: ${unsendable.join(', ')}.`, unsendable));
+        }
         const allowed = linkedInAdsService.CREATIVE_INTENDED_STATUSES as readonly string[];
         const status = typeof params.status === 'string' ? params.status.trim().toUpperCase() : '';
         if (!allowed.includes(status)) {

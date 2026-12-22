@@ -35,7 +35,7 @@ import { CREATIVE_UPLOAD_ACTIONS, META_TOOLKIT_V1_ACTIONS } from '../mcp/metaToo
 import { GUARDED_WRITE_ACTIONS, LIFECYCLE_WRITE_ACTIONS } from '../mcp/metaToolkitWriteSurface';
 import { GOOGLE_DIRECT_WRITES, GOOGLE_GUARDED_WRITES, GOOGLE_READ_ACTIONS } from '../mcp/googleToolkitManifest';
 import { READ_ONLY_TOOLKIT_TOOLS } from '../mcp/toolkitToolAnnotations';
-import { isDatabricksAllowedCall } from '../mcp/zomaDatabricksReadOnly';
+import { needsDatabricksApproval } from '../mcp/zomaDatabricksApproval';
 import { resolveSplitAdsToolCall, ZOMA_SPLIT_ADS_TOOLS } from '../mcp/zomaSplitAdsTools';
 import { toolkitManifest } from '../routes/metaToolkit';
 
@@ -132,13 +132,16 @@ describe('ENG-3193 AC4: legacy names are not listed', () => {
     expect(names).not.toContain('call_google_ads_api');
   });
 
-  it('only the read halves are classified read-only (annotations and the Databricks gate)', () => {
+  it('only the read halves are classified read-only; a Databricks write that can raise spend needs approval', () => {
     expect(READ_ONLY_TOOLKIT_TOOLS.has('meta_ads_read')).toBe(true);
     expect(READ_ONLY_TOOLKIT_TOOLS.has('google_ads_read')).toBe(true);
     for (const n of ['meta_ads_write', 'meta_ads_delete', 'google_ads_write', 'google_ads_remove']) {
       expect(READ_ONLY_TOOLKIT_TOOLS.has(n)).toBe(false);
-      expect(isDatabricksAllowedCall(n, { action: 'LIST' })).toBe(false);
     }
+    expect(needsDatabricksApproval('meta_ads_write', { action: 'UPDATE', params: { status: 'ACTIVE' } })).toBe(true);
+    expect(needsDatabricksApproval('google_ads_write', { action: 'UPDATE', status: 'ENABLED' })).toBe(true);
+    expect(needsDatabricksApproval('meta_ads_delete', { action: 'DELETE' })).toBe(false);
+    expect(needsDatabricksApproval('google_ads_remove', { action: 'REMOVE' })).toBe(false);
   });
 });
 

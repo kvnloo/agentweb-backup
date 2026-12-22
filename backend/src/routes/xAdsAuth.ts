@@ -8,20 +8,18 @@
  */
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { rateLimiter } from '../middleware/rateLimiter';
+import { zomaMessageParts, zomaPageDocument } from '../services/zomaBrandKit';
 import { completeXAdsConnect, defaultZomaXAdsConnectDeps, startXAdsConnect, type XConnectStep, type ZomaXAdsConnectDeps } from '../mcp/zomaXAdsConnect';
 
 export const X_ADS_AUTH_MAX_PER_MINUTE = 20;
 
-const escapeHtml = (s: string) =>
-  s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
-
 function send(res: Response, step: XConnectStep) {
   if (step.kind === 'redirect') return res.redirect(302, step.url);
+  const { body, next } = zomaMessageParts(step.body);
   return res
     .status(step.status)
     .type('html')
-    .send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(step.title)}</title></head>` +
-      `<body style="font-family:system-ui,sans-serif;max-width:560px;margin:48px auto;padding:0 16px"><h1>${escapeHtml(step.title)}</h1><p>${escapeHtml(step.body)}</p></body></html>`);
+    .send(zomaPageDocument(step.title, `${body}${next}`));
 }
 
 export function createXAdsAuthRouter(deps: () => ZomaXAdsConnectDeps = defaultZomaXAdsConnectDeps) {
@@ -40,7 +38,7 @@ export function createXAdsAuthRouter(deps: () => ZomaXAdsConnectDeps = defaultZo
       return send(res, await run(req));
     } catch (error) {
       console.error('[x-ads-auth] connect failed:', error instanceof Error ? error.message : error);
-      return send(res, { kind: 'page', status: 502, title: 'X Ads connect failed', body: 'X did not complete the connection. Go back to your agent and ask it for a fresh connect link.' });
+      return send(res, { kind: 'page', status: 502, title: 'X Ads connect failed', body: 'X did not complete the connection.\n\nPlease go back to your agent and ask it for a fresh connect link.' });
     }
   };
 

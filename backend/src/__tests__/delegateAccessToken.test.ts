@@ -8,7 +8,7 @@
  */
 
 import jwt from 'jsonwebtoken';
-import { mintDelegateToken } from '../services/delegateAccessToken';
+import { mintDelegateToken, mintEvaluationDelegateToken, mintStaffPortalDelegateToken } from '../services/delegateAccessToken';
 
 describe('mintDelegateToken', () => {
   beforeEach(() => {
@@ -31,6 +31,21 @@ describe('mintDelegateToken', () => {
   it('ENG-1870 never mints delegated credentials to or from an evaluation identity', () => {
     expect(() => mintDelegateToken(adminUser, { ...targetUser, userId: 'eval_test' }, 300)).toThrow();
     expect(() => mintDelegateToken({ ...adminUser, userId: 'eval_test' }, targetUser, 300)).toThrow();
+  });
+
+  it('only the staff browser flow\'s minter marks the token via staff_portal; the generic (agent client_id) and evaluation minters never do', () => {
+    const staff = jwt.verify(mintStaffPortalDelegateToken(adminUser, targetUser, 300), 'test-secret') as any;
+    expect(staff.delegateAccess).toEqual({ via: 'staff_portal', adminUserId: 'admin-1', adminEmail: 'admin@example.com', targetUserId: 'target-1', targetEmail: 'customer@example.com' });
+    expect(staff.userId).toBe('target-1');
+    expect(staff.isAdmin).toBe(false);
+    expect(staff.dte).toBe(2);
+    expect(staff.sv).toBe(5);
+    const generic = jwt.verify(mintDelegateToken(adminUser, targetUser, 300), 'test-secret') as any;
+    expect(generic.delegateAccess).not.toHaveProperty('via');
+    const evaluation = jwt.verify(mintEvaluationDelegateToken(adminUser, { ...targetUser, userId: 'eval_test' }, 300), 'test-secret') as any;
+    expect(evaluation.delegateAccess).not.toHaveProperty('via');
+    expect(() => mintStaffPortalDelegateToken(adminUser, { ...targetUser, userId: 'eval_test' }, 300)).toThrow();
+    expect(() => mintStaffPortalDelegateToken({ ...adminUser, userId: 'eval_test' }, targetUser, 300)).toThrow();
   });
 
   it('mints a token whose active identity is the TARGET, not the admin', () => {

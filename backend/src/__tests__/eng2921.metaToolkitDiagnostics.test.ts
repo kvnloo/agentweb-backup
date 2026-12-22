@@ -58,9 +58,9 @@ describe('ENG-2921 account diagnostics', () => {
 
   it('reads the selected account activities edge with fields, window and paging', async () => {
     const get = jest.fn().mockResolvedValue({ data: { data: [] } });
-    await executeActivityLogRead({ since: '2026-11-01', until: '1762800000', limit: 10, after: 'c1' }, credentials, { get } as any);
+    await executeActivityLogRead({ since: '2026-11-01', until: '1794336000', limit: 10, after: 'c1' }, credentials, { get } as any);
     expect(get).toHaveBeenCalledWith(expect.stringMatching(/\/act_123\/activities$/), expect.objectContaining({
-      params: { fields: ACTIVITY_FIELDS, limit: 10, since: '2026-11-01', until: '1762800000', after: 'c1', access_token: 'secret' },
+      params: { fields: ACTIVITY_FIELDS, limit: 10, since: '2026-11-01', until: '1794336000', after: 'c1', access_token: 'secret' },
     }));
   });
 

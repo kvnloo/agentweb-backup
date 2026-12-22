@@ -369,6 +369,18 @@ describe('Lead List Alert Service - API Events', () => {
       expect(textContent).toContain('no sender email configured');
     });
 
+    it.each([
+      ['skipped_sender_not_allowed', 'the sender email of this lead list is not on a sending domain registered to your account'],
+      ['skipped_sender_check_failed', 'we could not check the sender email of this lead list just now. The draft is saved, so you can review and send it yourself.'],
+      ['skipped_outreach_paused', 'outreach is paused for this account. The draft is saved; nothing was sent.'],
+      ['skipped_outreach_pause_unverified', 'we could not check whether outreach is paused for this account. The draft is saved, so you can review and send it yourself.'],
+    ])('ENG-3401: %s has its own warning', async (autoSendStatus, text) => {
+      (userDb.getUserById as jest.Mock).mockResolvedValue(mockUser);
+      await leadListAlertService.notifyLeadListOwnerIfConfigured(mockList, mockLead, 'api.lead_added', { source: 'api', forwardedAt: '2026-02-17T10:00:00.000Z', autoDraftStatus: 'created', autoSendStatus }, '2026-02-17T10:00:00.000Z');
+      const textContent = (emailService.sendEmail as jest.Mock).mock.calls[0][2];
+      expect(textContent).toContain(text);
+    });
+
     it('should show warning when auto send is not enabled (draft only)', async () => {
       (userDb.getUserById as jest.Mock).mockResolvedValue(mockUser);
 

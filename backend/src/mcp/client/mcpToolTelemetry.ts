@@ -42,6 +42,7 @@ export interface McpToolTelemetryInput {
   maxAttempts: number;
   /** Lifecycle phase this telemetry line represents. */
   phase: McpToolTelemetryPhase;
+  durationMs?: number;
   /** Raw error — only meaningful on 'retry' / 'final_failure'. */
   error?: unknown;
 }
@@ -56,6 +57,7 @@ export interface McpToolTelemetryPayload {
   retryCount: number;
   maxAttempts: number;
   phase: McpToolTelemetryPhase;
+  durationMs?: number;
   errorClass?: string;
   errorMessage?: string;
 }
@@ -126,6 +128,7 @@ export function buildMcpToolTelemetry(input: McpToolTelemetryInput): McpToolTele
     retryCount: Math.max(0, input.attempt - 1),
     maxAttempts: input.maxAttempts,
     phase: input.phase,
+    durationMs: input.durationMs,
   };
 
   if (input.phase === 'retry' || input.phase === 'final_failure') {

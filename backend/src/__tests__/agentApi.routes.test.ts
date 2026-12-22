@@ -20,6 +20,11 @@ jest.mock('../services/db', () => ({
   },
 }));
 
+const mockRecordSignupLiveKey = jest.fn();
+jest.mock('../services/signupAttributionService', () => ({
+  recordSignupLiveKey: (...args: unknown[]) => mockRecordSignupLiveKey(...args),
+}));
+
 // Mock agentApiKeyService
 const mockGenerateKey = jest.fn();
 const mockGetKeysByUserId = jest.fn();
@@ -66,6 +71,8 @@ describe('Agent API Routes', () => {
       expect(res.status).toBe(201);
       expect(res.body.rawKey).toBe('aw_testapikey123');
       expect(res.body.key.keyId).toBe('key-uuid');
+      expect(mockRecordSignupLiveKey).toHaveBeenCalledTimes(1);
+      expect(mockRecordSignupLiveKey).toHaveBeenCalledWith({ accountId: 'test-user-id', keyId: 'key-uuid' });
       expect(mockGenerateKey).toHaveBeenCalledWith(
         'test-user-id',
         'My Key',
@@ -73,6 +80,16 @@ describe('Agent API Routes', () => {
         undefined,
         undefined
       );
+    });
+
+    it('does not report a failed key mint', async () => {
+      const err = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        mockGenerateKey.mockRejectedValueOnce(new Error('DB unavailable'));
+        const res = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'K' });
+        expect(res.status).toBe(500);
+        expect(mockRecordSignupLiveKey).not.toHaveBeenCalled();
+      } finally { err.mockRestore(); }
     });
 
     it('should return 400 when keyName is missing', async () => {
@@ -175,6 +192,41 @@ describe('Agent API Routes', () => {
     });
   });
 
+  describe('POST /api/v1/agent/api-keys lemlist:read scope', () => {
+    beforeEach(() => {
+      mockGenerateKey.mockResolvedValue({ rawKey: 'aw_key', keyRecord: { keyId: 'k', keyName: 'K', status: 'active' } });
+    });
+
+    it('grants lemlist:read on a regular session (the account owner), next to the other scopes', async () => {
+      const res = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'Hermes', scopes: ['tools:read', 'lemlist:read'] });
+      expect(res.status).toBe(201);
+      expect(mockGenerateKey).toHaveBeenCalledWith('test-user-id', 'Hermes', ['tools:read', 'lemlist:read'], undefined, undefined);
+    });
+
+    it('refuses lemlist:read from a delegated (admin-as-customer) session with 403, naming the scope, and mints nothing', async () => {
+      const delegated = express();
+      delegated.use(express.json());
+      delegated.use((req: any, _res, next) => {
+        req.delegateInfo = { adminUserId: 'admin-1', adminEmail: 'a@x.com', isDelegated: true };
+        next();
+      });
+      delegated.use('/api/v1/agent', agentApiRoutes);
+      const res = await request(delegated).post('/api/v1/agent/api-keys').send({ keyName: 'K', scopes: ['tools:read', 'lemlist:read'] });
+      expect(res.status).toBe(403);
+      expect(res.body.error).toContain('lemlist:read');
+      expect(mockGenerateKey).not.toHaveBeenCalled();
+    });
+
+    it('a delegated session is refused for lemlist:read among other scopes it may have, and may still mint a key without it', async () => {
+      const delegated = express();
+      delegated.use(express.json());
+      delegated.use((req: any, _res, next) => { req.delegateInfo = { adminUserId: 'admin-1', adminEmail: 'a@x.com', isDelegated: true }; next(); });
+      delegated.use('/api/v1/agent', agentApiRoutes);
+      expect((await request(delegated).post('/api/v1/agent/api-keys').send({ keyName: 'K', scopes: ['tools:read', 'memory:org', 'lemlist:read'] })).status).toBe(403);
+      expect((await request(delegated).post('/api/v1/agent/api-keys').send({ keyName: 'K', scopes: ['tools:read'] })).status).toBe(201);
+    });
+  });
+
   describe('POST /api/v1/agent/api-keys memory:org scope (ENG-2840 W2-2)', () => {
     beforeEach(() => {
       mockGenerateKey.mockResolvedValue({ rawKey: 'aw_key', keyRecord: { keyId: 'k', keyName: 'K', status: 'active' } });
@@ -250,6 +302,34 @@ describe('Agent API Routes', () => {
       const bad = await request(app).post('/api/v1/agent/api-keys').send({ keyName: 'K', scopes: ['tools:read', 'gtm:everything'] });
       expect(bad.status).toBe(400);
       expect(bad.body.error).toContain('gtm:email');
+    });
+  });
+
+  describe('POST /api/v1/agent/api-keys content:publish scope (ENG-2840, publishing directly over MCP)', () => {
+    beforeEach(() => {
+      mockGenerateKey.mockResolvedValue({ rawKey: 'aw_key', keyRecord: { keyId: 'k', keyName: 'K', status: 'active' } });
+    });
+
+    it('grants content:publish on a regular session, next to the default scopes', async () => {
+      const res = await request(app)
+        .post('/api/v1/agent/api-keys')
+        .send({ keyName: 'Publisher', scopes: ['tools:read', 'tools:execute', 'content:publish'] });
+      expect(res.status).toBe(201);
+      expect(mockGenerateKey).toHaveBeenCalledWith('test-user-id', 'Publisher', ['tools:read', 'tools:execute', 'content:publish'], undefined, undefined);
+    });
+
+    it('refuses content:publish from a delegated (admin-as-customer) session with 403 and creates no key', async () => {
+      const delegated = express();
+      delegated.use(express.json());
+      delegated.use((req: any, _res, next) => {
+        req.delegateInfo = { adminUserId: 'admin-1', adminEmail: 'a@x.com', isDelegated: true };
+        next();
+      });
+      delegated.use('/api/v1/agent', agentApiRoutes);
+      const res = await request(delegated).post('/api/v1/agent/api-keys').send({ keyName: 'K', scopes: ['tools:read', 'content:publish'] });
+      expect(res.status).toBe(403);
+      expect(res.body.error).toBe("The 'content:publish' scope cannot be granted from a delegated session.");
+      expect(mockGenerateKey).not.toHaveBeenCalled();
     });
   });
 

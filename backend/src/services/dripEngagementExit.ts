@@ -3,23 +3,45 @@
  * drip enrollment — gating opens/clicks on dripEngagementClassifier so link
  * scanners and image proxies no longer exit a lead.
  *
- * Pure: takes the already-fetched emailEvents rows, no I/O. Replies are never
- * classified (an inbound email is a human act). When the send time is unknown
+ * Pure: takes the already-fetched emailEvents rows, no I/O. A reply (email.received) counts unless
+ * the Resend webhook stored a class saying a machine wrote it (`replyClass` auto_reply or receipt, from
+ * dripInboundReplyClassifier, ENG-3401 AR); a reply with no class (not yet read, or the read failed)
+ * counts, because a person's reply is never to be lost. A delivery report (`replyClass` bounce) is not a
+ * reply, but a dead-address or unreadable report about this lead ends the enrollment as BOUNCED, whatever
+ * the sequence asks for, like a hard bounce in the connected mailbox (Opslane run 3279 P2): nothing more
+ * goes to that address. A temporary or policy report, or one that names only other recipients, does not. When the send time is unknown
  * the classifier cannot judge the event, so we fall back to the pre-ENG-2548
  * behaviour (the event exits) rather than silently keeping a live lead enrolled.
  */
 import { classifyEngagementEvent, ClassifyReason, EngagementEvent } from './dripEngagementClassifier';
+import { NOT_A_REPLY, type ReplyClass } from './dripInboundReplyClassifier';
 
 export type EngagementExitCondition = 'opened' | 'clicked' | 'replied';
 
 export interface SuppressedEngagement {
   event: any;
-  reason: ClassifyReason;
+  /** Why an open or click was a machine's, or (for a reply) the class a machine's reply was given. */
+  reason: ClassifyReason | ReplyClass;
 }
 
 export interface EngagementExitDecision {
   trigger: any | null;
   suppressed: SuppressedEngagement[];
+  /** Set with `trigger` when the event that ends the enrollment is a delivery report about this lead: the exit is 'bounced', not 'engagement'. */
+  bounced?: true;
+}
+
+/**
+ * A stored delivery report ends the enrollment (as bounced) when it is about this lead and says the address is dead or cannot be read. `leadEmail`: the
+ * address the events were read for. A report written before its detail was stored reads as unknown, and ends it (the safe side: nothing more is sent).
+ */
+function bounceEndsEnrollment(e: any, leadEmail: string): boolean {
+  const detail = e?.replyBounce;
+  const kind = typeof detail?.kind === 'string' ? detail.kind : 'unknown';
+  const recipients: string[] = Array.isArray(detail?.recipients) ? detail.recipients.filter((r: unknown): r is string => typeof r === 'string') : [];
+  const lead = String(leadEmail ?? '').trim().toLowerCase();
+  if (recipients.length > 0 && lead && !recipients.some((r) => r.trim().toLowerCase() === lead)) return false; // about someone else
+  return kind === 'hard' || kind === 'unknown';
 }
 
 function parseSentAt(e: any): number {
@@ -48,7 +70,7 @@ export function selectEngagementExitTrigger(
   events: any[],
   enrolledAtMs: number,
   wanted: readonly EngagementExitCondition[],
-  opts: { emailEverSent?: boolean } = {},
+  opts: { emailEverSent?: boolean; leadEmail?: string } = {},
 ): EngagementExitDecision {
   const suppressed: SuppressedEngagement[] = [];
   const inWindow = events.filter((e) => {
@@ -59,7 +81,15 @@ export function selectEngagementExitTrigger(
 
   for (let i = 0; i < inWindow.length; i++) {
     const e = inWindow[i];
-    if (wanted.includes('replied') && e.eventType === 'email.received') return { trigger: e, suppressed };
+    if (e.eventType === 'email.received' && e?.replyClass === 'bounce') {
+      if (bounceEndsEnrollment(e, opts.leadEmail ?? e?.leadEmail)) return { trigger: e, suppressed, bounced: true };
+      suppressed.push({ event: e, reason: 'bounce' });
+      continue;
+    }
+    if (wanted.includes('replied') && e.eventType === 'email.received') {
+      if (NOT_A_REPLY.has(e?.replyClass)) { suppressed.push({ event: e, reason: e.replyClass }); continue; }
+      return { trigger: e, suppressed };
+    }
     const isOpen = wanted.includes('opened') && e.eventType === 'email.opened';
     const isClick = wanted.includes('clicked') && e.eventType === 'email.clicked';
     if (!isOpen && !isClick) continue;

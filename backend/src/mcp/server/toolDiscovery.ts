@@ -56,14 +56,40 @@ const SCOPE_LISTED_TOOL_NAMES: Record<string, string[]> = {
   'smartlead:read': ['list_smartlead_campaigns', 'get_smartlead_campaign_stats', 'preview_smartlead_push', 'get_smartlead_push_status'],
   // A runId comes from get_smartlead_push_status, which needs smartlead:read: agents get both scopes.
   'smartlead:control': ['pause_smartlead_push', 'cancel_smartlead_push'],
+  'lemlist:read': ['list_lemlist_campaigns', 'get_lemlist_campaign_sequence', 'list_lemlist_senders', 'get_lemlist_campaign_stats', 'get_lemlist_campaign_reply_settings', 'preview_lemlist_push'],
   'memory:org': ['save_org_memory', 'delete_org_memory'],
   // plan ids come from list_gtm_plans / manage_gtm_plan, which a key that can run tools can call (found with emma_search_tools, not in the default list)
   'gtm:email': ['send_gtm_status_report'],
+  // ENG-3250: a knowledge key holds tools:read at most besides. It is offered the write tools its scope gates, plus (below)
+  // list_knowledge_bases to find a kb_id, and read_knowledge_base_files when it also holds tools:read.
+  'knowledge:write': ['create_knowledge_base_file', 'update_knowledge_base_file_content'],
+  'knowledge:delete': ['delete_knowledge_base_file'],
 };
 
+/**
+ * ENG-2491: tools offered only to a caller whose org has the connection they read from (they ship dark). Such a tool
+ * is never in tools/list or emma_search_tools results unless `connectedToolNamesFor` says the caller has it. Not
+ * authorization either: the handler resolves the caller's own connection on every call.
+ */
+export const CONNECTION_GATED_TOOL_NAMES: readonly string[] = ['call_stackadapt_reporting_api'];
+
+/** Which connection-gated tools this caller may be offered. Any failure offers none. */
+export async function connectedToolNamesFor(userId: unknown): Promise<Set<string>> {
+  const names = new Set<string>();
+  if (typeof userId !== 'string' || !userId) return names;
+  try {
+    const { hasStackAdaptConnection } = await import('../../services/stackadapt/stackadaptConnection');
+    if (await hasStackAdaptConnection(userId)) names.add('call_stackadapt_reporting_api');
+  } catch (err) {
+    console.warn('[MCP] connection check failed; connection-gated tools stay hidden:', (err as Error)?.message);
+  }
+  return names;
+}
+
 /** What an external client sees in `tools/list`. `grantedScopes` is set only for api_key sessions. */
-export function getListedToolDefinitions(grantedScopes?: string[]): any[] {
+export function getListedToolDefinitions(grantedScopes?: string[], connectedTools?: ReadonlySet<string>): any[] {
   const listed = new Set(listedToolNames());
+  for (const name of CONNECTION_GATED_TOOL_NAMES) if (connectedTools?.has(name)) listed.add(name);
   for (const scope of grantedScopes ?? []) {
     for (const name of SCOPE_LISTED_TOOL_NAMES[scope] ?? []) listed.add(name);
   }
@@ -72,9 +98,22 @@ export function getListedToolDefinitions(grantedScopes?: string[]): any[] {
   if ((grantedScopes ?? []).includes('memory:org') && (grantedScopes ?? []).some(s => s === 'tools:read' || s === 'tools:execute')) {
     listed.add('list_memories');
   }
-  // A Smartlead agent needs a listId for a preview: list_lead_lists (a read) is listed with smartlead:read only when the key can call it.
-  if ((grantedScopes ?? []).includes('smartlead:read') && (grantedScopes ?? []).some(s => s === 'tools:read' || s === 'tools:execute')) {
+  // content:publish: the landing page publisher, and what it takes to find a page and stage a change on it (the two draft publishers are
+  // listed for everyone, since previews need no scope). None of these is registered read-only, so only a key with tools:execute can call them.
+  if ((grantedScopes ?? []).includes('content:publish') && (grantedScopes ?? []).includes('tools:execute')) {
+    for (const name of ['publish_landing_page_changes', 'list_landing_pages', 'list_landing_page_files', 'read_landing_page_file', 'update_landing_page_files']) {
+      listed.add(name);
+    }
+  }
+  // A Smartlead or Lemlist agent needs a listId for a preview: list_lead_lists (a read) is listed with smartlead:read only when the key can call it.
+  if (((grantedScopes ?? []).includes('smartlead:read') || (grantedScopes ?? []).includes('lemlist:read')) && (grantedScopes ?? []).some(s => s === 'tools:read' || s === 'tools:execute')) {
     listed.add('list_lead_lists');
+  }
+  // ENG-3250: a knowledge key needs a kb_id: list_knowledge_bases admits it through its knowledge scope (narrowScope). Reading a file is a
+  // plain read, listed only when the key can call it (tools:read or tools:execute).
+  if ((grantedScopes ?? []).some(s => s === 'knowledge:write' || s === 'knowledge:delete')) {
+    listed.add('list_knowledge_bases');
+    if ((grantedScopes ?? []).some(s => s === 'tools:read' || s === 'tools:execute')) listed.add('read_knowledge_base_files');
   }
   return mcpToolRegistry.getToolDefinitions().filter((d: any) => listed.has(d.name));
 }
@@ -87,13 +126,14 @@ function tokens(s: string): string[] {
  * Rank externally visible, unlisted tools against a free-text query.
  * Name-token hits weigh more than description hits; ties keep registry order.
  */
-export function searchTools(query: string, limit = 8, caller?: { externalMcp?: boolean; authMethod?: string; apiKeyScopes?: string[] }): any[] {
+export function searchTools(query: string, limit = 8, caller?: { externalMcp?: boolean; authMethod?: string; apiKeyScopes?: string[]; connectedTools?: ReadonlySet<string> }): any[] {
   const q = tokens(query);
   if (q.length === 0) return [];
   const listed = new Set(listedToolNames());
   // An `apiKeyOnly` tool (Smartlead) is shown only to an in-process caller or to an aw_ key holding its scope: a search must not
   // advertise tools the caller is going to be refused.
   const callable = (name: string) => {
+    if (CONNECTION_GATED_TOOL_NAMES.includes(name) && !caller?.connectedTools?.has(name)) return false;
     const h = mcpToolRegistry.getTool(name);
     if (!h?.apiKeyOnly || caller?.externalMcp !== true) return true;
     return caller.authMethod === 'api_key' && !!h.requiredScope && (caller.apiKeyScopes ?? []).includes(h.requiredScope);
@@ -136,7 +176,8 @@ mcpToolRegistry.register({
     },
   },
   execute: async (args: any, context?: any) => {
-    const tools = searchTools(String(args?.query ?? ''), Number(args?.limit) || 8, context);
+    const connectedTools = await connectedToolNamesFor(context?.userId);
+    const tools = searchTools(String(args?.query ?? ''), Number(args?.limit) || 8, { ...context, connectedTools });
     return jsonResult({
       query: args?.query,
       count: tools.length,
