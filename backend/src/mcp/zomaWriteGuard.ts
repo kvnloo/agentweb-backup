@@ -105,7 +105,7 @@ export function isOutcomeUnknownFailure(result: any): boolean {
   const code = Number(result.code ?? result.status_code);
   if (Number.isFinite(code) && code > 0) return code >= 500 || code === 408;
   const text = `${result.error ?? ''} ${result.message ?? ''}`;
-  return /no response was received|timed? ?out|ETIMEDOUT|ECONNRESET|ECONNABORTED|socket hang up|network error|EPIPE|EAI_AGAIN/i.test(text)
+  return /no response was received|timed? ?out|ETIMEDOUT|ECONNRESET|ECONNABORTED|socket hang up|\baborted\b|network error|EPIPE|EAI_AGAIN/i.test(text)
     || UNREADABLE_ANSWER.test(text);
 }
 
