@@ -347,6 +347,7 @@ export interface LinkedInAdsAdAccountConfig extends BaseOAuthConfig {
   currency: string;
   status: string;
   scopes?: string[];
+  needs_reconnect?: boolean; // set when LinkedIn refuses the saved login (mcp/linkedInAdsToolkitGateway.ts); cleared on reconnect
 }
 
 export interface HubSpotConfig extends BaseOAuthConfig {
