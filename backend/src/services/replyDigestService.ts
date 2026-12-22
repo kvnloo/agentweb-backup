@@ -151,13 +151,13 @@ export async function runScheduledDigest(scope: DigestScope, deps: RunDeps): Pro
     const { recipients, skipped } = resolveRecipients(config, account);
     let reading: { truncated: boolean; cutShort: boolean } = { truncated: false, cutShort: false };
     const done = async (status: string, sent: number, failed = 0) => {
-      // The period end stays where the last complete digest ended (still at most MAX_PERIOD_MS back), so nothing is lost for good, when:
-      // - every copy failed: nobody got this period;
-      // - the reading deadline cut the reading short (some members, or some of their pages, were not read): the next digest reads this period again. Its
-      //   items then appear again too; showing a reply twice is preferred over never showing it.
-      // (A first digest leaves none, so the next one covers the usual period.) A page cap or a failed read is not retried this way: it would hit again.
-      const keepPeriod = (sent === 0 && failed > 0) || reading.cutShort;
-      const periodEnd = keepPeriod ? state.lastPeriodEnd : new Date(end).toISOString();
+      // Where the next digest starts:
+      // - the reading deadline cut the reading short (some members, or some of their pages, were not read): THIS run's start, so the next digest reads this
+      //   period again. That also holds for a first digest (no previous end) and past the 8-day cap (start is then the fallback, not the stale end). Its
+      //   items then appear again too; showing a reply twice is preferred over never showing it;
+      // - every copy failed: where the last digest that went out ended (a first digest leaves none, so the next covers the usual period);
+      // - otherwise this run's end. A page cap or a failed read is not retried this way: it would hit again.
+      const periodEnd = reading.cutShort ? new Date(start).toISOString() : sent === 0 && failed > 0 ? state.lastPeriodEnd : new Date(end).toISOString();
       const next: DigestState = {
         lastSlot: slotIso, ...(periodEnd ? { lastPeriodEnd: periodEnd } : {}), lastStatus: status, lastSentAt: new Date(now).toISOString(), sent,
         ...(failed ? { failed } : {}), ...(reading.truncated ? { truncated: true } : {}), ...(reading.cutShort ? { cutShort: true } : {}), skipped,
