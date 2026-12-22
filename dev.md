@@ -1,3 +1,50 @@
+## ENG-3507: the MCP usage report counts Zoma first use (2026-12-21)
+
+Zoma records connections (ENG-3504) but no `mcp_first_tool_used` row, so each Zoma user lowered the admin
+report's first-use rate. `buildMcpUsageReport` now takes a Zoma user's earliest `mcp_tool_used` row in the
+date range as first use, only when that user also has a Zoma connection in the range. No new event, table or
+backfill. For Zoma, "first use" therefore means first in the selected range; Emma's is still first ever.
+
+## ENG-3505: an unreadable Meta error is UNCONFIRMED, not FAILED (2026-12-21)
+
+When Meta answers a write with a non-JSON body (HTML or plain-text 5xx), its SDK throws a JSON parse
+error and drops the HTTP status. `isOutcomeUnknownFailure` (`zomaWriteGuard.ts`) then saw no status
+and no transport wording, so the write was reported FAILED even when Meta had applied it, and a retry
+could create a duplicate. It now treats a JSON parse message with no status as outcome unknown. This
+covers campaign, ad set, ad and creative writes and post boosts.
+
+## ENG-3504: Zoma MCP connections are recorded (2026-12-21)
+
+A signed-in `initialize` on `/api/meta-toolkit/mcp` now writes the existing `mcp_connection_attempted`
+usage event with `product: zoma`, as the Emma MCP server already did. Before this, a customer whose
+agent connected but never called a tool left no trace. Zoma connection counts start at this deploy;
+earlier connections were never stored. Fire-and-forget: a failed write is logged and the client still
+connects. Tool-call metering and billing are unchanged.
+
+## ENG-3503: X Ads media upload asks for a reconnect when the login is revoked (2026-12-21)
+
+`uploadXMedia` answers X errors itself, so a 401 there never reached the ENG-3502 check in
+`xAdsToolkitGateway.ts`, and a revoked login was told to "wait and re-check" forever. Every X step of
+MEDIA UPLOAD now asks the gateway's `loginRevoked` on a 401 and, when the login is gone, passes the
+401 up so the caller gets the reconnect message and the connection is marked. The gateway asks X
+once per call.
+
+On a healthy login, a 401 from the upload status check now returns NEEDS_RECHECK with the
+`media_key` instead of "upload the file again". Other statuses are unchanged. The media tools stay
+behind `ZOMA_X_ADS_MEDIA_ENABLED`.
+
+## ENG-3502: a revoked X Ads login now asks for a reconnect (2026-12-21)
+
+`needs_reconnect` on an `x_ads` row was read by `xAdsConnectionIsUsable` but nothing ever set it, so
+a 401 from X surfaced as "internal error (XAdsApiError) before Meta answered".
+
+`xAdsToolkitGateway.ts` now handles a 401: `confirmXLoginRevoked` (`xAdsClient.ts`) lists the
+login's ad accounts and checks that X still accepts our app keys. Only when the login alone is refused does it
+set `needs_reconnect`, on every row of that owner holding the same token. If our app keys are what
+X refuses, no customer is marked.
+
+Other 4xx answers from X reach the caller as X's own text. 5xx and no-response errors are unchanged.
+
 ## ENG-2359: staging override script waits long enough and names what it left on (2026-12-22)
 
 - `.github/scripts/staging-env-override.sh` waited 15 minutes for Ready, but a staging update has taken 22. The default is now 40 minutes.
