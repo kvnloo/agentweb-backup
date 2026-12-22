@@ -25,7 +25,7 @@ import { getBackendUrl } from './oauth/authChallenge';
 import { zomaMcpStateClaims } from './zomaSetupLinks';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import { getMcpUserUsage, type McpUserUsage } from '../services/mcpUsageEventsService';
-import { getAccessiblePageIds, getMetaAdsNoPagesMessage, getMetaPagesAccessState } from '../utils/metaAdsScope';
+import { getAccessiblePageIds, getMetaAdsNoPagesMessage, getMetaPagesAccessState, META_ADS_ASSET_ACCESS_MESSAGE } from '../utils/metaAdsScope';
 import { META_BUSINESS_PAGES_SETTINGS_URL } from './metaPageAccessRefusal';
 import {
   GOOGLE_ADS_PROVIDER, googleToolkitEnabled, LINKEDIN_ADS_PROVIDER, LINKEDIN_READ_SCOPES_NEEDED, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled,
@@ -107,8 +107,8 @@ export interface ZomaReadiness {
    * ads_management grant, so reads work but the write gate refuses every change on it. `link` is
    * then a reconnect link (auth_type=rerequest) and setup is not "All set".
    * `reason: 'meta_ad_account_not_shared'` (ENG-3516): not ready, because none of the connected ad accounts
-   * (`not_shared_account_ids`) was shared with this person. An admin fixes that in Meta Business Settings;
-   * `link` is then only for connecting a different ad account.
+   * (`not_shared_account_ids`) was shared with this person. An admin fixes that in Meta Business Settings, so
+   * there is no `link`.
    */
   meta: {
     ready: boolean; accounts: ZomaMetaAccountSummary[]; link?: string;
@@ -483,7 +483,7 @@ export async function getZomaReadiness(
     meta.reason = 'meta_ad_account_not_shared';
     meta.not_shared_account_ids = [...new Set(metaAccounts.map((a) => META_PROVIDER.accountIds(a)[0]).filter(Boolean))];
   }
-  if (!meta.ready && mintLinks) {
+  if (!meta.ready && !meta.reason && mintLinks) {
     try {
       meta.link = await deps.buildMetaConnectUrl(userId);
     } catch (error) {
@@ -624,15 +624,9 @@ export function metaReconnectForChangesText(link?: string, accountIds: string[] 
   ].join('\n');
 }
 
-/** ENG-3516: every connected Meta ad account was never shared with this person, so a reconnect cannot help. */
-function metaNotSharedText(meta: ZomaReadiness['meta']): string {
-  const ids = (meta.not_shared_account_ids ?? []).map((id) => `act_${id}`).join(', ');
-  return [
-    `Meta is connected, but this Facebook login has no access to ${ids}. Reconnecting will not fix this.`,
-    'Ask whoever manages the ad account in Meta Business Settings to add this person with Ads permissions. Zoma re-checks access twice a day.',
-    ...(meta.link ? [`To use a different ad account instead, connect one this login (or another Facebook login) can already manage → ${meta.link}`] : []),
-  ].join('\n');
-}
+/** ENG-3516: what the ads tools already say for an ad account that was never shared with this person. */
+const metaNotSharedText = (meta: ZomaReadiness['meta']): string =>
+  `${META_ADS_ASSET_ACCESS_MESSAGE} Affected account: ${(meta.not_shared_account_ids ?? []).map((id) => `act_${id}`).join(', ')}.`;
 
 /** ENG-3134: Zoma's own guide (served by the API, no AgentWeb/Emma app). */
 export const zomaDocsUrl = (deps: Pick<ZomaOnboardingDeps, 'pagesUrl'> = defaultDeps) =>
@@ -694,7 +688,8 @@ function nextStep(
           : 'Or call zoma_status again for a fresh LinkedIn Ads connect link (the link could not be created just now).']
         : []),
       'Tell me when it is connected and I will re-check.',
-      ...(adsExperience === 'new_to_ads' ? ['', newToAdsGuideText(linkedin)] : [ZOMA_META_LOGIN_NOTE]),
+      // Both notes are about making a Meta connection, which this person already has when a reason is set.
+      ...(meta.reason ? [] : adsExperience === 'new_to_ads' ? ['', newToAdsGuideText(linkedin)] : [ZOMA_META_LOGIN_NOTE]),
     ].join('\n');
   }
   if (!payment.ready) {
@@ -737,10 +732,10 @@ export function formatZomaStatus(r: ZomaReadiness, audience: ZomaBillingAudience
     ...(r.payment.required === false ? [] : [`  ${box(r.payment.ready)} Payment method on file`]),
     `  ${box(r.meta.ready)} Meta ad account connected${
       r.meta.accounts.length ? ` (${r.meta.accounts.map((a) => `${a.account_id}${a.currency ? `, ${a.currency}` : ''}`).join('; ')})` : ''
-    }${!r.meta.ready && r.meta.reason !== 'meta_ad_account_not_shared' && r.google_ads.available && r.google_ads.ready && r.meta.link ? ` → ${r.meta.link}` : ''}`,
+    }${!r.meta.ready && r.google_ads.available && r.google_ads.ready && r.meta.link ? ` → ${r.meta.link}` : ''}`,
     // With no other platform connected, next_step already says this.
     ...(r.meta.reason === 'meta_ad_account_not_shared' && (r.google_ads.ready || r.x_ads?.ready || r.linkedin_ads?.ready)
-      ? [metaNotSharedText(r.meta).replace(/^/gm, '      ')]
+      ? [`      ${metaNotSharedText(r.meta)}`]
       : []),
     ...(r.meta.reason === 'meta_reconnect_for_changes'
       ? [`  [ ] Meta permission to change ads${

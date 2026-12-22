@@ -1,6 +1,6 @@
 /**
  * ENG-3516: when every connected Meta ad account was never shared with the person (asset tier), zoma_status
- * names the admin fix in Meta Business Settings instead of offering a Meta connect link as the fix.
+ * names the admin fix in Meta Business Settings instead of offering a Meta connect link.
  */
 jest.mock('../services/db', () => ({ userDb: { getUserById: jest.fn() } }));
 jest.mock('../services/stripeService', () => ({ stripeService: {} }));
@@ -8,6 +8,7 @@ jest.mock('../services/metaConnectUrl', () => ({ buildMetaConnectUrl: jest.fn() 
 jest.mock('../services/connectedAccountsDb', () => ({ getAccountsByUserIdIncludingOrgShared: jest.fn() }));
 
 import { runZomaTool } from '../mcp/zomaOnboarding';
+import { META_ADS_ASSET_ACCESS_MESSAGE } from '../utils/metaAdsScope';
 
 const NOW = 1_800_000_000_000;
 const LINK = 'https://facebook.example/connect';
@@ -38,15 +39,13 @@ const status = (accounts: any[], over: any = {}): Promise<any> => runZomaTool('z
 const RECONNECT = `Connect Meta (Facebook login) and pick your ad account → ${LINK}`;
 
 describe('ENG-3516 zoma_status when no Meta ad account was shared with the person', () => {
-  it.each([[['1']], [['1', '2', '3']]])('%j: names the admin fix; the link is only for a different ad account', async (ids) => {
-    const r = await status(ids.map(notShared));
-    expect(r.meta).toMatchObject({ ready: false, reason: 'meta_ad_account_not_shared', not_shared_account_ids: ids });
-    expect(r.next_step).toContain(`no access to ${ids.map((id) => `act_${id}`).join(', ')}. Reconnecting will not fix this.`);
-    expect(r.next_step).toContain('Meta Business Settings');
-    expect(r.summary).not.toContain(RECONNECT);
-    const linkLines = r.summary.split('\n').filter((l: string) => l.includes(LINK));
-    expect(linkLines).toHaveLength(1);
-    expect(linkLines[0]).toMatch(/^To use a different ad account instead/);
+  it.each(['runs_ads', 'new_to_ads'])('%s: gives the message the ads tools give, and no Meta link', async (zomaAdsExperience) => {
+    const buildMetaConnectUrl = jest.fn(async () => LINK);
+    const r = await status([notShared('1'), notShared('2')], { buildMetaConnectUrl, getUser: async () => ({ userId: 'u1', zomaAdsExperience, email: 'a@b.co' }) });
+    expect(r.meta).toEqual({ ready: false, accounts: [], reason: 'meta_ad_account_not_shared', not_shared_account_ids: ['1', '2'] });
+    expect(r.next_step).toBe(`${META_ADS_ASSET_ACCESS_MESSAGE} Affected account: act_1, act_2.\nTell me when it is connected and I will re-check.`);
+    expect(r.summary).not.toContain(LINK);
+    expect(buildMetaConnectUrl).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -76,7 +75,7 @@ describe('ENG-3516 zoma_status when no Meta ad account was shared with the perso
     expect(r[field].ready).toBe(true);
     expect(r.next_step).toBeNull();
     expect(r.summary).toContain('All set. Your ad account is connected to Zoma.');
-    expect(r.summary).toContain('Ask whoever manages the ad account in Meta Business Settings');
-    expect(r.summary).not.toContain(`Meta ad account connected → ${LINK}`);
+    expect(r.summary).toContain(`${META_ADS_ASSET_ACCESS_MESSAGE} Affected account: act_1.`);
+    expect(r.summary).not.toContain(LINK);
   });
 });
