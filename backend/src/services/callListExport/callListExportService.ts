@@ -1,6 +1,6 @@
 /**
  * Call list export: builds one export from one or more sequences (all their enrollments) or from several lead lists, writes the call list and the
- * do-not-contact file to the caller's private storage, records the export in the caller's own history, and returns short-lived download links. The files
+ * do-not-contact file to the caller's private storage, records the export in the caller's own history, and returns signed download links (1 hour; see callListSources on plain URLs). The files
  * are deleted EXPORT_RETENTION_DAYS after the export (callListSources.sweepExpiredCallListExports).
  *
  * Who it is for: the account owner exports for their sales reps (several sequences at once: an account may run one per segment); a list editor may export
@@ -10,7 +10,7 @@
  * check every send uses (contactGuard.leadAddressVerdicts), so a person who opted out in a list that was not exported is still left off the call list.
  */
 import {
-  EXPORT_RETENTION_DAYS, HISTORY_LIMIT, MAX_PEOPLE, PeopleBook, buildCsvFiles, emailKey, knownTimeZone, personKey, summarizeEnrollment, type Person,
+  EXPORT_RETENTION_DAYS, HISTORY_LIMIT, MAX_PEOPLE, PeopleBook, buildCsvFiles, emailKey, knownTimeZone, recipientAddresses, summarizeEnrollment, type Person,
 } from './callListModel';
 import type { CallListDeps, CallListHistoryEntry } from './callListSources';
 import { CRM_EDITOR_REQUIRED_MESSAGE } from '../crmAccessControl';
@@ -96,19 +96,53 @@ export function parseCallListRequest(body: CallListExportRequest | null | undefi
 
 const safeBase = (name: string) => (name || 'contacts').replace(/[^A-Za-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 50) || 'contacts';
 
+/** Exports running on this server at once (all callers): a heavy export reads the same email index the send-path do-not-contact checks use. */
+export const MAX_EXPORTS_PER_SERVER = 3;
+let runningHere = 0;
+
+const busy = (message: string) => new CallListError(429, 'export_in_progress', message);
+
+/**
+ * One export. A caller runs one at a time (a claim with a lease, shared by every server); a server runs at most MAX_EXPORTS_PER_SERVER. A request over
+ * either limit is refused with 429 before anything is read.
+ */
 export async function runCallListExport(callerId: string, body: CallListExportRequest, deps: CallListDeps): Promise<CallListExportResult> {
   const request = parseCallListRequest(body);
+  if (runningHere >= MAX_EXPORTS_PER_SERVER) throw busy('Several call lists are being exported right now. Try again in a minute.');
+  runningHere++;
+  try {
+    let release: (() => Promise<void>) | null;
+    try {
+      release = await deps.claimExport(callerId);
+    } catch (err) {
+      console.warn('[callListExport] export claim unreadable:', (err as Error)?.name ?? 'error');
+      throw new CallListError(503, 'storage_failed', 'Nothing was exported: the export could not be started. Try again in a minute.');
+    }
+    if (!release) {
+      throw busy('A call list export of yours is already running. When it finishes it appears under previous exports; then you can start another.');
+    }
+    try {
+      return await exportFor(callerId, request, body, deps);
+    } finally {
+      await release().catch((err) => console.warn('[callListExport] claim not released (it lapses on its own):', (err as Error)?.name ?? 'error'));
+    }
+  } finally {
+    runningHere--;
+  }
+}
+
+async function exportFor(callerId: string, request: ParsedRequest, body: CallListExportRequest, deps: CallListDeps): Promise<CallListExportResult> {
   const book = new PeopleBook();
   const owners = new Set<string>([callerId]);
-  const byRef = new Map<string, Person>(); // `${listId}|${leadId}` -> person
+  const byRef = new Map<string, Person>(); // `${listId}|${leadId}` -> person (follow book.resolve: copies may merge later)
   const skipped = { noAccess: 0 };
   const notes: string[] = [];
   let source: CallListHistoryEntry['source'];
   let baseName: string;
 
   const addLead = (lead: any, listName: string) => {
-    if (book.wouldOverflow(personKey(lead?.email, lead?.linkedin, String(lead?.listId ?? ''), String(lead?.leadId ?? '')))) throw tooMany();
     const p = book.addLead(lead, listName);
+    if (book.size > MAX_PEOPLE) throw tooMany();
     byRef.set(`${lead?.listId}|${lead?.leadId}`, p);
   };
 
@@ -160,9 +194,9 @@ export async function runCallListExport(callerId: string, body: CallListExportRe
         const lead = found.get(r.leadId);
         if (lead) { addLead(lead, listName); continue; }
         // The lead (or its whole list) was deleted after it was enrolled: the address the enrollment holds is all that is left.
-        const key = personKey(emailKey(r.leadEmail) ? r.leadEmail : '', emailKey(r.leadEmail) ? '' : r.leadEmail, listId, r.leadId);
-        if (book.wouldOverflow(key)) throw tooMany();
-        byRef.set(`${listId}|${r.leadId}`, book.addMissingLead({ listId, leadId: r.leadId, leadEmail: r.leadEmail }, listName));
+        const p = book.addMissingLead({ listId, leadId: r.leadId, leadEmail: r.leadEmail }, listName);
+        if (book.size > MAX_PEOPLE) throw tooMany();
+        byRef.set(`${listId}|${r.leadId}`, p);
       }
     }
   } else {
@@ -198,10 +232,12 @@ export async function runCallListExport(callerId: string, body: CallListExportRe
         const id = String(row?.enrollmentId ?? '');
         if (!id || seenEnrollments.has(id) || row?.userId !== owner) continue;
         const e = emailKey(row?.leadEmail);
-        const p = (e ? book.get(`e:${e}`) : undefined) ?? byRef.get(`${row?.listId}|${row?.leadId}`);
+        const ref = byRef.get(`${row?.listId}|${row?.leadId}`);
+        const p = (e ? book.get(`e:${e}`) : undefined) ?? (ref ? book.resolve(ref) : undefined);
         if (!p) continue;
         seenEnrollments.add(id);
-        const summary = summarizeEnrollment(row, sequences.get(String(row?.sequenceId ?? '')));
+        // A teammate's sequence (a list owner's) keeps its effect on the status but is not named, and its sends are not counted: sequences are their owner's.
+        const summary = summarizeEnrollment(row, sequences.get(String(row?.sequenceId ?? '')), callerId);
         p.enrollments.push(summary);
         if (!p.sequences.includes(summary.sequenceName)) p.sequences.push(summary.sequenceName);
       }
@@ -225,10 +261,12 @@ export async function runCallListExport(callerId: string, body: CallListExportRe
           if (!Number.isFinite(at)) continue;
           const id = typeof row?.providerId === 'string' && row.providerId ? row.providerId : undefined;
           const recipients: unknown[] = Array.isArray(row?.recipients) ? row.recipients : [];
+          const own = String(row?.userId ?? '') === callerId;
           const hit = new Set<Person>();
-          for (const r of recipients) {
-            const p = book.get(`e:${emailKey(r)}`);
-            if (p && !hit.has(p)) { hit.add(p); p.ledger.push({ at, ...(id ? { id } : {}) }); }
+          // A stored recipient may be "Name <a@x.com>" or "a@x.com, b@y.com": every address in it counts.
+          for (const address of recipients.flatMap(recipientAddresses)) {
+            const p = book.get(`e:${address}`);
+            if (p && !hit.has(p)) { hit.add(p); p.ledger.push({ at, own, ...(id ? { id } : {}) }); }
           }
         }
       }, 'the sent-email record');
@@ -240,7 +278,8 @@ export async function runCallListExport(callerId: string, body: CallListExportRe
   }
 
   // Reply stops: a person who asked us to stop must never land on the call list because a read failed, so a failure stops the export.
-  const emails = book.all().map((p) => emailKey(p.email)).filter(Boolean);
+  // Every address of every person (a person merged from copies may have several), in the matched form the stop store and the check use.
+  const emails = [...new Set(book.all().flatMap((p) => p.emails))];
   let stops: Map<string, { at?: string; kind: string }>;
   try {
     stops = await deps.activeStops(ownerIds, emails);
@@ -249,8 +288,11 @@ export async function runCallListExport(callerId: string, body: CallListExportRe
     throw unverified();
   }
   for (const p of book.all()) {
-    const stop = stops.get(emailKey(p.email));
-    if (stop) {
+    // Several addresses: the strongest stop holds (asked to stop over not interested over replied).
+    const rank: Record<string, number> = { asked_to_stop: 3, not_interested: 2, replied: 1 };
+    for (const address of p.emails) {
+      const stop = stops.get(address);
+      if (!stop || (p.stop && (rank[p.stop.kind] ?? 0) >= (rank[stop.kind] ?? 0))) continue;
       const at = Date.parse(String(stop.at ?? ''));
       p.stop = { at: Number.isFinite(at) ? at : undefined, kind: stop.kind };
     }
@@ -267,12 +309,17 @@ export async function runCallListExport(callerId: string, body: CallListExportRe
     throw new CallListError(503, 'status_unverified', 'Nothing was exported: we could not check who must not be contacted. Try again in a minute.');
   }
   for (const p of book.all()) {
-    const e = emailKey(p.email);
-    if (!e) continue;
-    const v = verdicts.get(e);
-    // An address the check did not answer for is not assumed safe.
-    if (!v) { p.verdict = { optedOut: false, bounced: false, unsure: true }; continue; }
-    p.verdict = { optedOut: v.optedOut, bounced: v.blocked && !v.optedOut, unsure: v.unsure };
+    if (p.emails.length === 0) continue; // checked by address only: a person with none is judged on the copies exported
+    const verdict = { optedOut: false, bounced: false, unsure: false };
+    for (const address of p.emails) {
+      const v = verdicts.get(address);
+      // An address the check did not answer for is not assumed safe.
+      if (!v) { verdict.unsure = true; continue; }
+      verdict.optedOut ||= v.optedOut;
+      verdict.bounced ||= v.blocked && !v.optedOut;
+      verdict.unsure ||= v.unsure;
+    }
+    p.verdict = verdict;
   }
 
   if (skipped.noAccess > 0) {
@@ -289,24 +336,37 @@ export async function runCallListExport(callerId: string, body: CallListExportRe
   const base = safeBase(baseName);
   const expiresAt = new Date(now + EXPORT_RETENTION_DAYS * 86_400_000).toISOString();
 
-  // The deletion is booked before any file is written, so no file can outlive its retention because a later write failed.
+  const callName = `${base}_call_list_${stamp}.csv`;
+  const dncName = files.doNotContactRows > 0 ? `${base}_do_not_contact_${stamp}.csv` : undefined;
+  const planned = [deps.fileKey(folder, callName), ...(dncName ? [deps.fileKey(folder, dncName)] : [])];
+
+  // The deletion is booked, with the exact keys of the files, before any file is written: no file can outlive its retention because a later write failed,
+  // and deleting needs no listing of the bucket.
+  const booking = { userId: callerId, exportId, exportedAt, folder, expiresAt, keys: planned };
   try {
-    await deps.scheduleExpiry({ userId: callerId, exportId, exportedAt, folder, expiresAt });
+    await deps.scheduleExpiry(booking);
   } catch (err) {
     console.warn('[callListExport] expiry not booked:', (err as Error)?.name ?? 'error');
     throw new CallListError(503, 'storage_failed', 'Nothing was exported: the files could not be set up. Try again in a minute.');
   }
 
   const written: CallListHistoryEntry['files'] = [];
-  const callName = `${base}_call_list_${stamp}.csv`;
   const callKey = await deps.upload(Buffer.from(files.callList, 'utf-8'), callName, folder);
   if (!callKey) throw new CallListError(500, 'storage_failed', 'Failed to save the call list file. Try again.');
   written.push({ kind: 'call_list', key: callKey, filename: callName, rows: files.callListRows });
-  if (files.doNotContactRows > 0) {
-    const dncName = `${base}_do_not_contact_${stamp}.csv`;
+  if (dncName) {
     const dncKey = await deps.upload(Buffer.from(files.doNotContact, 'utf-8'), dncName, folder);
     if (!dncKey) throw new CallListError(500, 'storage_failed', 'Failed to save the do-not-contact file. Try again.');
     written.push({ kind: 'do_not_contact', key: dncKey, filename: dncName, rows: files.doNotContactRows });
+  }
+  // A key the storage wrote differently from the one booked (it should never happen): book the real keys, or say so loudly.
+  const actual = written.map((f) => f.key);
+  if (actual.some((k) => !planned.includes(k))) {
+    try {
+      await deps.scheduleExpiry({ ...booking, keys: [...new Set([...planned, ...actual])] });
+    } catch (err) {
+      console.error('[callListExport][EXPIRY_KEYS_UNBOOKED] files written under keys the deletion booking does not hold:', exportId, (err as Error)?.name ?? 'error');
+    }
   }
 
   const entry: CallListHistoryEntry = {
