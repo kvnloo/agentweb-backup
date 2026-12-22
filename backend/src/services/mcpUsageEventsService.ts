@@ -671,18 +671,19 @@ export async function buildMcpUsageReport(
     if (row.eventType === EVT_MCP_FIRST_TOOL_USED && !acc.firstUsedAt) {
       acc.firstUsedAt = row.tsIso;
       acc.firstToolName = cleanString(row.dimensions.toolName);
-      acc.firstUseClientType = clientType;
+      clientAcc.firstUseUserIds.add(row.subjectId);
     }
   }
 
-  // Only users with a Zoma connection in range: connections were not recorded before ENG-3504.
+  // Only users with a Zoma connection in range: connections were not recorded before ENG-3504, and counting
+  // use without the connection would push the first-use rate above 100%.
   for (const [userId, { row, clientType }] of zomaFirstUse) {
     if (!zomaConnectedUserIds.has(userId)) continue;
+    getClientAccumulator(byClient, clientType).firstUseUserIds.add(userId);
     const acc = getAccumulator(byUser, userId);
     if (acc.firstUsedAt && acc.firstUsedAt <= row.tsIso) continue;
     acc.firstUsedAt = row.tsIso;
     acc.firstToolName = cleanString(row.dimensions.toolName);
-    acc.firstUseClientType = clientType;
   }
 
   const userDetails = await resolveUsers([...byUser.keys()]);
@@ -722,7 +723,7 @@ export async function buildMcpUsageReport(
       connectionAttempts: acc.connectionAttempts,
       connectedUsers: acc.connectedUserIds.size,
       toolCalls: acc.toolCalls,
-      firstUseUsers: [...byUser.values()].filter((u) => u.firstUseClientType === acc.clientType).length,
+      firstUseUsers: acc.firstUseUserIds.size,
       clientNames: [...acc.clientNames].sort(),
     }))
     .filter((client) => client.oauthStarts > 0 || client.authorizedUsers > 0 || client.tokenIssuedUsers > 0 || client.connectionAttempts > 0 || client.toolCalls > 0 || client.firstUseUsers > 0)
@@ -858,8 +859,6 @@ interface UserAccumulator {
   lastToolName?: string;
   firstUsedAt?: string;
   firstToolName?: string;
-  /** The client on the row that set firstUsedAt; the one client credited with this user's first use. */
-  firstUseClientType?: McpClientType;
   authMethods: Set<string>;
   apiKeyIds: Set<string>;
   clientIds: Set<string>;
@@ -893,6 +892,7 @@ interface ClientAccumulator {
   authorizedUserIds: Set<string>;
   tokenIssuedUserIds: Set<string>;
   connectedUserIds: Set<string>;
+  firstUseUserIds: Set<string>;
   clientNames: Set<string>;
 }
 
@@ -907,6 +907,7 @@ function getClientAccumulator(map: Map<McpClientType, ClientAccumulator>, client
       authorizedUserIds: new Set(),
       tokenIssuedUserIds: new Set(),
       connectedUserIds: new Set(),
+      firstUseUserIds: new Set(),
       clientNames: new Set(),
     };
     map.set(clientType, acc);

@@ -356,7 +356,7 @@ describe('mcpUsageEventsService', () => {
       expect((await build(store)).summary).toMatchObject({ connectedUsers: 1, toolCalls: 1, firstUseUsers: 0 });
     });
 
-    it('a user of both products counts once, under the client of the earliest use', async () => {
+    it('a user of both products counts once, keeps the earliest use, and Emma keeps its client count', async () => {
       const store = fakeStore();
       await connect(store, 'both', 'zoma', 0);
       await use(store, 'both', 'zoma', 'zoma_status', 1, 'OpenAI Codex');
@@ -366,18 +366,7 @@ describe('mcpUsageEventsService', () => {
       const report = await build(store);
       expect(report.summary).toMatchObject({ connectedUsers: 1, firstUseUsers: 1, firstUseRate: 1 });
       expect(report.users[0]).toMatchObject({ firstUsedAt: at(1).toISOString(), firstToolName: 'zoma_status' });
-      expect(Object.fromEntries(report.clients.map((c) => [c.clientType, c.firstUseUsers]))).toEqual({ claude_code: 0, codex: 1 });
-    });
-
-    it('ENG-3510: a Zoma use after the Emma first use is not credited to a second client', async () => {
-      const store = fakeStore();
-      await connect(store, 'both', 'zoma', 0);
-      await firstUse(store, 'both', 'create_gtm_plan', 1);
-      await use(store, 'both', 'zoma', 'zoma_status', 2, 'OpenAI Codex');
-
-      const report = await build(store);
-      expect(report.summary.firstUseUsers).toBe(1);
-      expect(Object.fromEntries(report.clients.map((c) => [c.clientType, c.firstUseUsers]))).toEqual({ claude_code: 1, codex: 0 });
+      expect(Object.fromEntries(report.clients.map((c) => [c.clientType, c.firstUseUsers]))).toEqual({ claude_code: 1, codex: 1 });
     });
 
     it('ENG-3510: a first use by someone who connected before the range is not in the rate', async () => {
