@@ -17,6 +17,7 @@ import {
   pathsForBase,
   checkNodeVersion,
   REQUIRED_NODE_MAJOR,
+  jestWorkerCount,
 } from './logic.mjs';
 
 test('parsePushLine: normal branch push', () => {
@@ -538,4 +539,24 @@ test('checkNodeVersion: an unreadable version fails closed, and the required maj
     assert.match(r.message, /unknown version/);
   }
   assert.equal(checkNodeVersion('20.0.0', 20).ok, true);
+});
+
+const GB = 1024 ** 3;
+
+test('jestWorkerCount: memory limits the workers on Atem (16 cores, 9.7 GB)', () => {
+  assert.equal(jestWorkerCount({ cores: 16, totalBytes: 9.7 * GB, availableBytes: 6 * GB }), 3);
+});
+
+test('jestWorkerCount: fewer when other work is using the memory', () => {
+  assert.equal(jestWorkerCount({ cores: 16, totalBytes: 9.7 * GB, availableBytes: 2.6 * GB }), 2);
+});
+
+test('jestWorkerCount: with plenty of memory it is half the cores', () => {
+  assert.equal(jestWorkerCount({ cores: 16, totalBytes: 64 * GB, availableBytes: 40 * GB }), 8);
+  assert.equal(jestWorkerCount({ cores: 10, totalBytes: 16 * GB }), 5); // a Mac: no available figure
+});
+
+test('jestWorkerCount: never below one worker', () => {
+  assert.equal(jestWorkerCount({ cores: 1, totalBytes: 64 * GB }), 1);
+  assert.equal(jestWorkerCount({ cores: 16, totalBytes: 9.7 * GB, availableBytes: 0.5 * GB }), 1);
 });
