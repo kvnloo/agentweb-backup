@@ -5,13 +5,13 @@
  * unsubscribed, the stop's kind and the exit's cause in exitCause. Replies to one-off emails, Smartlead and Lemlist campaigns are not included (the email
  * says so), and no count of emails sent is shown (the sent-message ledger is best effort and also holds non-outreach mail).
  *
- *   finding the exits   an exit leaves nextSendAt as it was, so a lead who replied between steps keeps a FUTURE next-step time: the query puts no bound on
- *                       nextSendAt and filters on completedAt in the period
+ *   finding the exits   an exit leaves nextSendAt as it was, so a lead who replied between steps keeps a FUTURE next-step time: the query reads newest
+ *                       nextSendAt first, back to 400 days before the period, and filters on completedAt in the period
  *   reply or open       an exit on a person's reply records exitCause { cause: 'reply' } (dripEngagementExit.replyExitCause), one on an open or a click
  *                       { cause: 'open' | 'click' } (shown as activity). An older `engagement` exit without a cause is a reply when the sequence ends on replies only; otherwise it may have been an open or a click and is shown as "Replied or
  *                       engaged", under needs your attention, never hidden
  *   reply text          read from the mailbox for display only: the newest message from the lead, in the conversation of the enrollment's last mailbox email,
- *                       that the existing classifier counts as a person's; quoted history removed, cut short, links defanged (replyDigestEmail.defangLinks).
+ *                       that the existing classifier counts as a person's, received while the lead was enrolled (not an older reply in the same thread); quoted history removed, cut short, links defanged (replyDigestEmail.defangLinks).
  *                       Shown only to the mailbox's owner and to org owners and admins (replyDigestService)
  *
  * Everything outside is injected (CollectDeps), so the rules here run in tests without AWS or a mailbox.
@@ -62,13 +62,14 @@ export interface CollectedDigest {
 
 export interface EnrollmentRow {
   enrollmentId: string; sequenceId: string; userId: string; listId: string; leadId: string; leadEmail?: string;
-  status?: string; exitReason?: string; completedAt?: string; exitCause?: { stopKind?: string; cause?: string; channel?: string };
+  status?: string; exitReason?: string; enrolledAt?: string; completedAt?: string; exitCause?: { stopKind?: string; cause?: string; channel?: string };
   emailSends?: Array<{ provider: string; accountId?: string; messageId: string; threadId?: string; correlationId?: string; to: string }>;
   linkedInReplyAt?: string;
 }
 
 export interface CollectDeps {
-  queryExitedEnrollments(userId: string, sinceIso: string, untilIso: string): Promise<{ rows: EnrollmentRow[]; truncated: boolean }>;
+  /** Stops paging at `deadlineMs` (and says truncated). */
+  queryExitedEnrollments(userId: string, sinceIso: string, untilIso: string, deadlineMs?: number): Promise<{ rows: EnrollmentRow[]; truncated: boolean }>;
   getSequence(sequenceId: string): Promise<{ name?: string; exitConditions?: { onEmailEngagement?: string[] } } | null>;
   getLead(listId: string, leadId: string): Promise<Record<string, any> | null>;
   getList(listId: string): Promise<{ userId?: string; listId?: string } | null>;
@@ -81,6 +82,16 @@ export const SNIPPET_TIMEOUT_MS = 8_000;
 export const SNIPPET_BUDGET_MS = 60_000;
 export const SNIPPET_CHARS = 280;
 export const SNIPPET_LINES = 4;
+/** How many members' enrollments, and how many rows' sequence, lead and list, are read at once. */
+export const READ_CONCURRENCY = 4;
+
+/** Runs `work` on every item, at most `limit` at a time, in order of the list. */
+async function eachLimited<T>(items: readonly T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) await work(items[next++]);
+  }));
+}
 
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 const leadName = (lead: Record<string, any> | null | undefined): string => [str(lead?.firstName), str(lead?.lastName)].filter(Boolean).join(' ');
@@ -150,7 +161,10 @@ export async function collectDigest(
   account: DigestAccount, sinceMs: number, untilMs: number, deps: CollectDeps, now: () => number = Date.now,
   /** Whose replies' text is worth reading: someone who will see it gets the digest (its owner, or an owner or admin). Default: everyone's. */
   textWanted: (ownerUserId: string) => boolean = () => true,
+  /** When to stop reading (epoch ms): what was read by then is shown, and the digest says it may be incomplete. Default: no deadline. */
+  deadlineMs: number = Number.POSITIVE_INFINITY,
 ): Promise<CollectedDigest> {
+  const pastDeadline = () => now() >= deadlineMs;
   const since = new Date(sinceMs).toISOString();
   const until = new Date(untilMs).toISOString();
   let truncated = false;
@@ -164,37 +178,42 @@ export async function collectDigest(
     const was = byLead.get(key);
     if (!was) { byLead.set(key, item); return; }
     const sequences = [...new Set([...was.sequences, ...item.sequences])];
-    const keep = PRIORITY.indexOf(item.category) < PRIORITY.indexOf(was.category) ? item : was;
+    // Strongest outcome; between two equal ones the later (reads run in parallel, so arrival order is not meaningful).
+    const pi = PRIORITY.indexOf(item.category), pw = PRIORITY.indexOf(was.category);
+    const keep = pi < pw || (pi === pw && item.at > was.at) ? item : was;
     byLead.set(key, { ...keep, sequences, at: was.at > item.at ? was.at : item.at });
   };
 
-  for (const userId of account.members.keys()) {
+  let failedReads = 0;
+  await eachLimited([...account.members.keys()], READ_CONCURRENCY, async (userId) => {
+    if (pastDeadline()) { truncated = true; return; }
     let rows: EnrollmentRow[] = [];
     try {
-      const res = await deps.queryExitedEnrollments(userId, since, until);
+      const res = await deps.queryExitedEnrollments(userId, since, until, deadlineMs);
       rows = res.rows;
       truncated ||= res.truncated;
     } catch (err) {
       truncated = true;
       console.warn('[replyDigest] could not read finished enrollments:', (err as Error)?.name);
-      continue;
+      return;
     }
-    for (const row of rows) {
-      if (!row?.completedAt || row.completedAt < since || row.completedAt >= until || row.userId !== userId) continue;
+    const inPeriod = rows.filter((row) => !!row?.completedAt && row.completedAt >= since && row.completedAt < until && row.userId === userId);
+    await eachLimited(inPeriod, READ_CONCURRENCY, async (row) => {
+      if (pastDeadline()) { truncated = true; return; }
       const sequence = await seq(row.sequenceId);
       const category = categoryOfExit(row, sequence);
-      if (!category) continue;
+      if (!category) return;
       const lead = await deps.getLead(row.listId, row.leadId).catch(() => null);
       const owner = (await list(row.listId))?.userId;
       const linkedInReply = !!row.linkedInReplyAt || row.exitCause?.channel === 'linkedin';
       const channel = linkedInReply ? 'linkedin' : 'email';
       add({
-        category, at: row.completedAt, ownerUserId: userId, listId: row.listId, leadId: row.leadId, listOwnerId: owner,
+        category, at: row.completedAt as string, ownerUserId: userId, listId: row.listId, leadId: row.leadId, listOwnerId: owner,
         leadName: leadName(lead), leadEmail: str(lead?.email) || (str(row.leadEmail).includes('@') ? str(row.leadEmail) : undefined), company: str(lead?.company) || undefined,
         sequences: sequence?.name ? [sequence.name] : [], mailbox: mailboxOf(row), channel, source: { kind: 'enrollment', enrollment: row },
       }, `${userId}|${row.listId}|${row.leadId}`); // one item per lead per member: a teammate's bounce never hides a reply to someone else's sequence
-    }
-  }
+    });
+  });
 
   const items = [...byLead.values()].sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
 
@@ -206,6 +225,7 @@ export async function collectDigest(
     if (!WITH_REPLY_TEXT.has(item.category) || item.channel !== 'email' || !item.mailbox) continue; // only a connected mailbox's conversation can be read
     if (!textWanted(item.ownerUserId)) continue; // nobody who gets this digest may read it: the mailbox is not read
     if (fetches >= SNIPPET_FETCHES_MAX || now() - started > SNIPPET_BUDGET_MS) break;
+    if (pastDeadline()) { truncated = true; break; }
     fetches++;
     try {
       const raw = await withTimeout(deps.enrollmentReplyText(item.source.enrollment), SNIPPET_TIMEOUT_MS);
@@ -215,10 +235,11 @@ export async function collectDigest(
         // A person's reply is in the conversation: an older exit that could have been an open or a click was this reply.
         if (item.category === 'replied_or_engaged') item.category = 'replied';
       }
-    } catch (err) {
-      console.warn('[replyDigest] could not read a reply text:', (err as Error)?.name);
+    } catch {
+      failedReads++;
     }
   }
+  if (failedReads) console.warn(`[replyDigest] could not read ${failedReads} reply text(s); those items are shown without it`);
   return { items, truncated };
 }
 
@@ -238,23 +259,35 @@ let dynamo: AWS.DynamoDB.DocumentClient | null = null;
 const client = () => (dynamo ??= new AWS.DynamoDB.DocumentClient({ region: process.env.AWS_REGION || 'us-west-2', maxRetries: 2, httpOptions: { connectTimeout: 2000, timeout: 10_000 } }));
 
 /**
- * The query itself, exported for its test: the member's whole partition of the index, NO bound on nextSendAt, filtered on completedAt. An exit does not
- * change nextSendAt, so it is the step that was due next when the lead replied, bounced or unsubscribed: often in the future, and in the past by however long
- * the enrollment waited (a paused sequence ended later by the LinkedIn reply watch). Read cost grows with the member's enrollments; capped by MAX_PAGES (the
- * digest then says it may be incomplete).
+ * How far before the period an exited enrollment's nextSendAt may be. An exit does not change nextSendAt, so it is the step that was due next when the lead
+ * replied, bounced or unsubscribed: often in the future (no upper bound), and in the past by however long the enrollment waited (a paused sequence ended
+ * later by the LinkedIn reply watch). Older than this is very rare; past it the row is not read.
+ */
+export const ENROLLMENT_LOOKBACK_MS = 400 * 86_400_000;
+
+/**
+ * The query itself, exported for its test: the member's partition of the index, NEWEST nextSendAt first, back to ENROLLMENT_LOOKBACK_MS before the
+ * period, filtered on completedAt. Newest first matters: the read stops at MAX_PAGES (or the deadline), and the exits of this period have recent or future
+ * nextSendAt values, while a heavy member's old finished enrollments are what would fill the pages first in ascending order.
  */
 export function exitedEnrollmentsQuery(userId: string, sinceIso: string, untilIso: string): AWS.DynamoDB.DocumentClient.QueryInput {
+  const lo = new Date(Date.parse(sinceIso) - ENROLLMENT_LOOKBACK_MS).toISOString();
   return {
     TableName: ENROLLMENTS_TABLE, IndexName: 'userId-nextSendAt-index',
-    KeyConditionExpression: 'userId = :u',
+    KeyConditionExpression: 'userId = :u AND nextSendAt >= :lo',
+    ScanIndexForward: false,
     FilterExpression: 'completedAt >= :s AND completedAt < :e AND exitReason IN (:r1, :r2, :r3, :r4)',
-    ProjectionExpression: 'enrollmentId, sequenceId, userId, listId, leadId, leadEmail, #st, exitReason, completedAt, exitCause, emailSends, linkedInReplyAt',
+    ProjectionExpression: 'enrollmentId, sequenceId, userId, listId, leadId, leadEmail, #st, exitReason, enrolledAt, completedAt, exitCause, emailSends, linkedInReplyAt',
     ExpressionAttributeNames: { '#st': 'status' },
-    ExpressionAttributeValues: { ':u': userId, ':s': sinceIso, ':e': untilIso, ':r1': 'replied', ':r2': 'engagement', ':r3': 'bounced', ':r4': 'unsubscribed' },
+    ExpressionAttributeValues: { ':u': userId, ':lo': lo, ':s': sinceIso, ':e': untilIso, ':r1': 'replied', ':r2': 'engagement', ':r3': 'bounced', ':r4': 'unsubscribed' },
   };
 }
 
-export async function queryExitedEnrollments(userId: string, sinceIso: string, untilIso: string, query: (input: AWS.DynamoDB.DocumentClient.QueryInput) => Promise<AWS.DynamoDB.DocumentClient.QueryOutput> = (input) => client().query(input).promise()): Promise<{ rows: EnrollmentRow[]; truncated: boolean }> {
+export async function queryExitedEnrollments(
+  userId: string, sinceIso: string, untilIso: string,
+  query: (input: AWS.DynamoDB.DocumentClient.QueryInput) => Promise<AWS.DynamoDB.DocumentClient.QueryOutput> = (input) => client().query(input).promise(),
+  deadlineMs: number = Number.POSITIVE_INFINITY, now: () => number = Date.now, maxPages: number = MAX_PAGES,
+): Promise<{ rows: EnrollmentRow[]; truncated: boolean }> {
   const rows: EnrollmentRow[] = [];
   let start: AWS.DynamoDB.DocumentClient.Key | undefined;
   let pages = 0;
@@ -262,8 +295,22 @@ export async function queryExitedEnrollments(userId: string, sinceIso: string, u
     const page = await query({ ...exitedEnrollmentsQuery(userId, sinceIso, untilIso), ...(start ? { ExclusiveStartKey: start } : {}) });
     rows.push(...((page.Items ?? []) as EnrollmentRow[]));
     start = page.LastEvaluatedKey;
-  } while (start && ++pages < MAX_PAGES);
+  } while (start && ++pages < maxPages && now() < deadlineMs);
   return { rows, truncated: !!start };
+}
+
+/**
+ * Whether a message could be the reply this exit was about: received while the lead was enrolled, and not after the exit was written (5 minutes allowed for
+ * clocks). An older reply still in the same thread (to an earlier email) is never quoted as this one. A message with no date is not quoted.
+ */
+export function replyInWindow(receivedAt: unknown, row: Pick<EnrollmentRow, 'enrolledAt' | 'completedAt'>): boolean {
+  const at = Date.parse(String(receivedAt ?? ''));
+  if (!Number.isFinite(at)) return false;
+  const from = Date.parse(String(row.enrolledAt ?? ''));
+  const to = Date.parse(String(row.completedAt ?? ''));
+  if (Number.isFinite(from) && at < from) return false;
+  if (Number.isFinite(to) && at > to + 5 * 60_000) return false;
+  return true;
 }
 
 /** The newest message from the lead in the conversation of the enrollment's last mailbox email that the classifier counts as a person's reply. */
@@ -279,6 +326,7 @@ async function enrollmentReplyText(row: EnrollmentRow): Promise<string | null> {
   const thread = await provider.getSentThread(row.userId, send.accountId!, send);
   const replies = thread
     .filter((m) => !m.fromMailbox && plainMailbox(m.from)?.toLowerCase() === lead)
+    .filter((m) => replyInWindow(m.receivedAt, row))
     .filter((m) => !NOT_A_REPLY.has(classifyReply({ headers: m.headers, from: m.from, subject: m.subject, bodyText: m.bodyText }).cls))
     .sort((a, b) => String(b.receivedAt ?? '').localeCompare(String(a.receivedAt ?? '')));
   return replies[0]?.bodyText ?? null;
@@ -289,7 +337,7 @@ export async function realCollectDeps(): Promise<CollectDeps> {
   const { crmDb } = await import('./db');
   const { dripSequenceDb } = await import('./dripSequenceDb');
   return {
-    queryExitedEnrollments: (userId, since, until) => queryExitedEnrollments(userId, since, until),
+    queryExitedEnrollments: (userId, since, until, deadlineMs) => queryExitedEnrollments(userId, since, until, undefined, deadlineMs),
     getSequence: async (id) => (await dripSequenceDb.getSequence(id)) as any,
     getLead: async (listId, leadId) => (await crmDb.getLeadById(listId, leadId)) as any,
     getList: async (listId) => (await crmDb.getLeadListById(listId)) as any,
