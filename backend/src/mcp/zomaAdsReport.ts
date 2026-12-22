@@ -209,13 +209,16 @@ function summarize(r: Omit<ZomaAdsReport, 'summary'>, noneInAccount: boolean): s
     `${label}: spend ${money(m.spend, r.currency)}, ${m.impressions} impressions, ${m.clicks} clicks, CTR ${m.ctr === null ? '—' : `${m.ctr}%`}, ` +
     `CPC ${money(m.cpc, r.currency)}, ${m.conversions} conversions, ROAS ${m.roas === null ? '—' : m.roas}`;
   const head = `Meta ads report for act_${r.account_id}, ${range}${r.conversion_event ? ` (conversions = ${r.conversion_event})` : ' (no conversion actions recorded)'}:`;
-  const notInAccount = (r.campaign_ids_not_in_account ?? []).map((id) => `Campaign ${id} is not in the selected ad account.`);
+  const missing = [
+    ...(r.campaign_ids_not_in_account ?? []).map((id) => `Campaign ${id} is not in the selected ad account.`),
+    ...(r.campaign_ids_not_checked ?? []).map((id) => `Could not check whether campaign ${id} is in the selected ad account.`),
+  ];
   if (r.rows.length === 0) {
-    return [head, ...(noneInAccount ? [] : ['No delivery in this range (no spend or impressions).']), ...notInAccount].join('\n');
+    return [head, ...(noneInAccount ? [] : ['No delivery in this range (no spend or impressions).']), ...missing].join('\n');
   }
   return [
     head,
-    ...notInAccount,
+    ...missing,
     line('Total', t),
     ...(r.level === 'campaign' ? r.rows.map((row) => `• ${line(row.campaign_name || row.campaign_id || 'campaign', row)}`) : []),
   ].join('\n');
