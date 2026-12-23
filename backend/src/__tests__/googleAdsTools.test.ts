@@ -1215,6 +1215,12 @@ describe('handleCallGoogleAdsReportingApi — error handling', () => {
     expect(result.error).toBe('mode must be "raw", "dashboard", or "serving_chain"');
   });
 
+  it('ENG-3613: names the code when the connection failed with an empty message', async () => {
+    (googleAdsService.queryReporting as jest.Mock).mockRejectedValueOnce(Object.assign(new Error(''), { code: 'ETIMEDOUT' }));
+    const result = await service.handleCallGoogleAdsReportingApi('user-123', { customer_id: '1234567890', mode: 'raw', query: 'SELECT campaign.id FROM campaign' });
+    expect(result).toEqual({ success: false, error: 'ETIMEDOUT' });
+  });
+
   it('ENG-1300: a 403 (error.response.status) classifies as auth/config end-to-end', async () => {
     (googleAdsService.getQuickMetrics as jest.Mock).mockRejectedValueOnce({
       response: { status: 403, data: { error: { details: [{ errors: [{ message: 'Permission denied.' }] }] } } },
