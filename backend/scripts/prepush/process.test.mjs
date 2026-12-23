@@ -2,10 +2,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runCheck, takeMachineLock } from './process.mjs';
+import { readMemoryPressure, runCheck, takeMachineLock, waitForMemory } from './process.mjs';
 
 const dir = mkdtempSync(path.join(os.tmpdir(), 'prepush-process-'));
 test.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -87,4 +87,58 @@ test('takeMachineLock: a holder that was killed does not block the next push', a
   const release = await takeMachineLock({ port, pollMs: 20, maxWaitMs: 5000 });
   assert.equal(typeof release, 'function');
   await release();
+});
+
+// A made-up cgroup tree: { '/batch.slice': { high, max, full: [avg10, avg60] } }, with this process in `own`.
+function cgroupTree(name, own, groups) {
+  const root = path.join(dir, name);
+  mkdirSync(root, { recursive: true });
+  writeFileSync(path.join(root, 'membership'), `0::${own}\n`);
+  for (const [group, { high = 'max', max = 'max', full }] of Object.entries(groups)) {
+    const at = path.join(root, 'fs', group);
+    mkdirSync(at, { recursive: true });
+    writeFileSync(path.join(at, 'memory.high'), `${high}\n`);
+    writeFileSync(path.join(at, 'memory.max'), `${max}\n`);
+    writeFileSync(path.join(at, 'memory.pressure'), `some avg10=99.00 avg60=99.00 avg300=99.00 total=1\nfull avg10=${full[0]} avg60=${full[1]} avg300=0.00 total=1\n`);
+  }
+  return { membership: path.join(root, 'membership'), cgroups: path.join(root, 'fs') };
+}
+
+test('readMemoryPressure: reports the worst limited group above this process', () => {
+  const tree = cgroupTree('worst', '/batch.slice/push.scope', {
+    '/batch.slice': { high: 4831838208, full: ['97.10', '60.00'] },
+    '/batch.slice/push.scope': { max: 3758096384, full: ['2.00', '1.00'] },
+  });
+  assert.deepEqual(readMemoryPressure(tree), { group: 'batch.slice', last10s: 97.1, last60s: 60 });
+});
+
+test('readMemoryPressure: groups without a memory limit do not count', () => {
+  const tree = cgroupTree('unlimited', '/user.slice', { '/user.slice': { full: ['97.10', '60.00'] } });
+  assert.equal(readMemoryPressure(tree), null);
+});
+
+test('readMemoryPressure: null without cgroup files (macOS, Windows) and on cgroup v1', () => {
+  assert.equal(readMemoryPressure({ membership: path.join(dir, 'missing'), cgroups: path.join(dir, 'missing') }), null);
+  const v1 = path.join(dir, 'v1');
+  writeFileSync(v1, '5:memory:/user.slice\n');
+  assert.equal(readMemoryPressure({ membership: v1, cgroups: dir }), null);
+});
+
+test('waitForMemory: does not wait without a reading or below the limit', async () => {
+  const never = { maxWaitMs: 60000, onWait: () => assert.fail('waited') };
+  assert.equal(await waitForMemory({ ...never, read: () => null }), null);
+  assert.equal(await waitForMemory({ ...never, read: () => ({ group: 'g', last10s: 7, last60s: 90 }) }), null);
+});
+
+test('waitForMemory: says once that it waits, and goes on when the pressure drops', async () => {
+  const readings = [97, 80, 3];
+  let waits = 0;
+  const read = () => ({ group: 'g', last10s: readings.shift(), last60s: 50 });
+  assert.equal(await waitForMemory({ read, pollMs: 5, onWait: () => { waits += 1; } }), null);
+  assert.deepEqual({ waits, left: readings.length }, { waits: 1, left: 0 });
+});
+
+test('waitForMemory: returns the reading when the pressure stays high, so the caller can refuse', async () => {
+  const high = { group: 'g', last10s: 97, last60s: 50 };
+  assert.deepEqual(await waitForMemory({ read: () => high, maxWaitMs: 30, pollMs: 5 }), high);
 });
