@@ -379,6 +379,20 @@ export async function assertMetaPageAccessForCreate(
   throw new MetaToolkitRefusal(metaPageAccessRefusalText(config, { pageId: blocked, link }));
 }
 
+/**
+ * ENG-3593: Meta still returns deleted and archived objects by id but refuses to change them, except renaming (or
+ * deleting) an archived one, so such an UPDATE is refused before a preview.
+ * https://developers.facebook.com/documentation/ads-commerce/marketing-api/best-practices/manage-your-ad-object-status
+ */
+function refuseGoneObject(entity: string, id: string | undefined, prior: Record<string, any> | null, params: any): void {
+  const what = `${entity} ${prior?.name ? `"${prior.name}" (${id})` : id}`;
+  if (prior?.status === 'DELETED') throw new MetaToolkitRefusal(`${what} is deleted and cannot be changed. Nothing was sent to Meta.`);
+  const renameOnly = Object.keys(params).every((k) => k === 'name' || params[k] === undefined);
+  if (prior?.status === 'ARCHIVED' && !renameOnly) {
+    throw new MetaToolkitRefusal(`${what} is archived. Meta only allows renaming or deleting it. Nothing was sent to Meta.`);
+  }
+}
+
 function errorText(result: any): string {
   return String(result?.error || result?.message || 'The change could not be prepared.');
 }
@@ -457,6 +471,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   }
   const priorId = targetId(entity, args);
   const prior = action === 'UPDATE' && priorId ? await deps.readBack(userId, accountId, entity, priorId).catch(() => null) : null;
+  if (action === 'UPDATE') refuseGoneObject(entity, priorId, prior, params);
   const diff = action === 'UPDATE' ? fieldDiffLines(params, money.params, prior) : [];
   // ENG-2364: updateCampaign adds the no-cap bid strategy when a budget lands on a campaign
   // with no strategy; the preview names it so what is approved is what is written.
