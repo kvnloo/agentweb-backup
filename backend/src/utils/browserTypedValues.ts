@@ -57,7 +57,10 @@ export function maskBrowserTypedValues(toolName: string, args: unknown): MaskedB
       for (const [k, v] of entries) {
         if (describesField && DESCRIPTIVE_KEYS.has(k) && typeof v === 'string') descriptions.push({ holder, key: k, text: v });
       }
-      return holder;
+      if (describesField) return holder;
+      // The keys of a typed object are typed text too.
+      for (const [k] of entries) if (k.trim() && !DESCRIPTIVE_KEYS.has(k)) typed.add(k);
+      return MASK;
     }
     const text = String(value);
     if (describesField) {

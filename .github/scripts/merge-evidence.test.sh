@@ -1691,6 +1691,21 @@ else
   printf "      skip. A path filter here, or an upstream job that can skip into it, destroys that.\n"
 fi
 
+# ENG-679: branch protection counts a skipped required check as passed, so a
+# draft run must not report this job under the required name.
+TESTS_RUN=$((TESTS_RUN + 1))
+DISCRIMINATOR_NAME="$(awk '
+  /^  detect-changes:/ { in_job = 1; next }
+  in_job && /^  [a-z]/ { exit }
+  in_job && /^    name:/ { sub(/^    name: */, ""); print; exit }
+' "${WORKFLOW}")"
+if [ "${DISCRIMINATOR_NAME}" = "\${{ github.event.pull_request.draft && 'Detect changed projects (draft)' || 'Detect changed projects' }}" ]; then
+  printf "ok    invariant: a draft run does not report the required check 'Detect changed projects'\n"
+else
+  TESTS_FAILED=$((TESTS_FAILED + 1))
+  printf "FAIL  invariant: a draft run must not report the required check 'Detect changed projects'. Found name: '%s'\n" "${DISCRIMINATOR_NAME}"
+fi
+
 # ---------------------------------------------------------------------------
 # Invariant guard — nothing may be serialized in front of the backend suites
 # ---------------------------------------------------------------------------

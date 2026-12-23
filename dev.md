@@ -1,3 +1,39 @@
+## ENG-865: a failed deploy alerts even when GitHub loses the run (2026-12-23)
+
+- On 2026-11-29 GitHub had an internal error during a production deploy (run 46217555022). It closed the run as failed and never created the alert job, so nobody was told.
+- `deploy-alert-backstop.yml` now runs after every failed Deploy run and sends the same Slack alert if the run did not send one. Deploys that alert by themselves still send one message.
+
+## ENG-679: a draft run no longer satisfies the required check (2026-12-23)
+
+- GitHub counts a skipped required check as passed. A draft run skipped `Detect changed projects`, so a PR just marked ready could merge before its real run started.
+- On a draft, the job now reports as `Detect changed projects (draft)`. The required check stays missing until the ready run executes it.
+
+## ENG-3582: Altered-link tests always alter the link (2026-12-23)
+
+Three Zoma tests replaced the last two characters of a random signed link with a fixed pair, which sometimes left the link valid, so the test failed at random. They now change a character that is always part of the signature. Test-only.
+
+## ENG-3575: Stripe checkout reads the price's plan label (2026-12-23)
+
+`checkout.session.completed` now sets the plan from `metadata.plan` on the price or its product, through the same `resolveSubscriptionTypeForPrice` that subscription updates use (ENG-2724). Before, only the Starter and Pro price ids were known, so a new customer on a Max or custom price kept their old plan when `customer.subscription.created` arrived before the account was linked.
+
+The account is linked first and the plan is written second. If the product lookup fails, the webhook answers 500 and Stripe sends it again. The label is required: a price without a valid one leaves the plan as it is and logs the price and customer ids. Labels match tier names in any case. If the plan settings cannot be read, the webhook also answers 500; if the product was deleted in Stripe, it answers 200 and the plan stays as it is. Subscription updates follow the same rules.
+
+## ENG-3568: image results name the model that made the image (2026-12-23)
+
+When a request or the admin default still names a retired Gemini preview id, `generate_image` calls Google with the current id (#4527) but the result, the human review summary and the creative lineage record still named the old one. They now name the current id. The image and its cost were already right. Old records are not changed.
+
+## ENG-1281: agent-engine no longer calls Google Custom Search (2026-12-23)
+
+Google switches the Custom Search JSON API off in January 2027. #3873 moved the backend to You.com but missed one caller: the browser agent's `search_web` action in `agent-engine/web_agent.py`. That action is deleted, together with `get_google_search_api_key`, `GOOGLE_SEARCH_ENGINE_ID` and the README and `.env.example` setup steps. The browser agent keeps `search_google`, which opens Google in the browser. The "no Google Custom Search" test now covers `agent-engine` as well as `backend/src`.
+
+Takes effect on the VM only after an agent-engine deploy (`agent-engine/deploy/RUNBOOK.md`).
+
+## ENG-3574: A wrong action on a Zoma read tool no longer asks for a change preview (2026-12-22)
+
+`zomaErrorNextStep` (`backend/src/mcp/zomaNextStep.ts`) took any message with "PREVIEW" or "preview_token" for a change preview that had
+expired. An unknown action, or `confirm` / `preview_token` sent to a tool without a preview, now gets the general next step.
+The same goes for arguments refused before any preview is made, such as activating a campaign and changing its budget in one call.
+
 ## ENG-3572: the pre-push typecheck waits when its memory group is short (2026-12-23)
 
 On Atem all background jobs share `batch.slice`, which Linux slows down above 4.5 GB. A typecheck started while the group is already short stalls past its time limit, and every other job in the group stalls with it. The hook now reads `memory.pressure` of its own cgroup and its parents (only those with a memory limit). At 15% or more of the last 10 seconds it waits up to 3 minutes (`AGENTWEB_PREPUSH_MEMORY_WAIT_MS`), then refuses the push. It never skips the typecheck. If a check runs out of time while memory is short, the message says so. Machines without a limited cgroup (macOS, Windows) behave as before.

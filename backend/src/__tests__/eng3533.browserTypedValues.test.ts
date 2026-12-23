@@ -77,6 +77,22 @@ describe('typed browser values never reach the failed-call row', () => {
     expect(row).toContain('Cannot use [redacted] here');
   });
 
+  it.each([
+    ['an object', TYPE, { ref: 'e1', text: { hunter22: 1 } }],
+    ['an object inside a list', 'playwright_browser_select_option', { ref: 'e1', values: [{ hunter22: true }] }],
+    ['an object as a field value', FILL, { fields: [{ name: 'Config', ref: 'e1', value: { hunter22: { on: true } } }] }],
+    ['a JSON string', TYPE, { ref: 'e1', text: '{"hunter22":1}' }],
+  ])('masks the keys of what was typed: %s', async (_label, tool, input) => {
+    const { row } = await recordFailure(tool, input, new Error('Cannot use hunter22 here'));
+    expect(row).not.toContain('hunter22');
+    expect(row).toContain('Cannot use [redacted] here');
+  });
+
+  it('keeps the field names when the fields are sent as an object', async () => {
+    const { args } = await recordFailure(FILL, { fields: { Password: PASSWORD } });
+    expect(args).toEqual({ fields: { Password: '[redacted]' } });
+  });
+
   it('masks a typed "false" in the description, but not a checkbox state', async () => {
     const typed = await recordFailure(TYPE, { ref: 'e1', element: 'Answer, type false', text: 'false' });
     expect(typed.args.element).toBe('Answer, type [redacted]');

@@ -25,6 +25,8 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ALERT_SCRIPT="${SCRIPT_DIR}/deploy-failure-alert.sh"
+BACKSTOP_SCRIPT="${SCRIPT_DIR}/deploy-alert-backstop.sh"
+BACKSTOP_WORKFLOW="${SCRIPT_DIR}/../workflows/deploy-alert-backstop.yml"
 DEPLOY_WORKFLOW="${SCRIPT_DIR}/../workflows/deploy.yml"
 
 # Planted in the secret fixture. If this string reaches the log, argv, or any
@@ -839,6 +841,74 @@ if grep_effective "${ALERT_SCRIPT}" 'GITHUB_OUTPUT|GITHUB_ENV'; then
     'the script writes GITHUB_OUTPUT/GITHUB_ENV — a masked value there is dropped'
 else
   pass 'the token never crosses a step boundary'
+fi
+
+# ---------------------------------------------------------------------------
+# Backstop — a failed run that never created its own alert job
+# ---------------------------------------------------------------------------
+
+printf '\nbackstop (deploy-alert-backstop.sh)\n'
+
+# run_backstop <mock_dir> <backend> <partner> <alert, or absent>
+run_backstop() {
+  local dir="$1"
+  jq -n --arg b "$2" --arg p "$3" --arg a "$4" '{jobs: ([
+      {id: 1, name: "Detect changed projects", conclusion: "success", steps: []},
+      {id: 2, name: "Backend deploy to production", conclusion: $b, steps: []},
+      {id: 3, name: "Partner portal deploy to production", conclusion: $p, steps: []},
+      {id: 4, name: "Alert on production deploy failure", conclusion: $a, steps: []}
+    ] | map(select(.conclusion != "absent")))}' >"${dir}/gh_jobs.json"
+  printf '[]\n' >"${dir}/gh_annotations.json"
+  ALERT_SCRIPT="${BACKSTOP_SCRIPT}" run_alert "${dir}" BACKEND_RESULT='' PARTNER_RESULT=''
+}
+
+# Run 46217555022, 2026-11-29: GitHub lost the deploy job and closed the run.
+M=$(new_mock_dir)
+run_backstop "$M" cancelled skipped absent
+check 'a run GitHub lost, with no alert job, is announced' 0 'Deploy-failure alert delivered'
+check_posted 'and the message names the lost job' 'Backend deploy to production: cancelled'
+check_no_canary 'and the bot token does not leak'
+
+M=$(new_mock_dir)
+run_backstop "$M" failure skipped failure
+check 'a run whose own alert failed to send is announced' 0 'Deploy-failure alert delivered'
+
+M=$(new_mock_dir)
+run_backstop "$M" failure skipped success
+check 'a run that sent its own alert is not announced twice' 0 'sent its own alert'
+check_nothing_posted 'and nothing reaches Slack'
+
+M=$(new_mock_dir)
+run_backstop "$M" skipped skipped skipped
+check 'a run where no deploy job failed is silent' 0 'No deploy job failed'
+check_nothing_posted 'and nothing reaches Slack'
+
+M=$(new_mock_dir)
+run_backstop "$M" cancelled skipped absent
+printf '{"message":"Server Error"}\n' >"$M/gh_jobs.json"
+ALERT_SCRIPT="${BACKSTOP_SCRIPT}" run_alert "$M"
+TESTS_RUN=$(( TESTS_RUN + 1 ))
+if [ "${LAST_EXIT}" -ne 0 ]; then
+  pass 'an answer with no job list fails loudly'
+else
+  record_fail 'an answer with no job list fails loudly' "${LAST_OUTPUT}"
+fi
+
+M=$(new_mock_dir)
+set_fixture "$M" gh_jobs_exit 1
+ALERT_SCRIPT="${BACKSTOP_SCRIPT}" run_alert "$M"
+check 'an unreadable job list fails loudly' 1 'mock jobs failure'
+
+# The backstop finds jobs by display name, so a rename in deploy.yml breaks it.
+for name in 'Alert on production deploy failure' 'Backend deploy to production' 'Partner portal deploy to production'; do
+  check_workflow "deploy.yml still has a job named '${name}'" "^    name: ${name}\$" 'present'
+done
+check_workflow 'deploy.yml is still named Deploy, which the backstop listens for' '^name: Deploy$' 'present'
+TESTS_RUN=$(( TESTS_RUN + 1 ))
+if grep_effective "${BACKSTOP_WORKFLOW}" '^    workflows: \[Deploy\]$'; then
+  pass 'the backstop workflow listens for Deploy'
+else
+  record_fail 'the backstop workflow listens for Deploy' 'workflow_run trigger not found'
 fi
 
 # ---------------------------------------------------------------------------
