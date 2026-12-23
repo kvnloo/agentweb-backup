@@ -111,6 +111,10 @@ const buildEventDetails = (eventType: string, eventData: any) => {
         details.push({ label: 'Warning', value: 'Auto send skipped — email validation found this address cannot receive mail.', style: 'color:#b45309;background:#fef3c7;padding:6px 10px;border-radius:4px;margin-top:4px;' });
       } else if (eventData.autoSendStatus === 'skipped_contact_check_failed') {
         details.push({ label: 'Warning', value: 'Auto send skipped — we could not check whether this contact is marked do-not-contact. The draft is saved, so you can review and send it yourself.', style: 'color:#b45309;background:#fef3c7;padding:6px 10px;border-radius:4px;margin-top:4px;' });
+      } else if (eventData.autoSendStatus === 'skipped_outreach_paused') {
+        details.push({ label: 'Warning', value: 'Auto send skipped — outreach is paused for this account. The draft is saved; nothing was sent.', style: 'color:#b45309;background:#fef3c7;padding:6px 10px;border-radius:4px;margin-top:4px;' });
+      } else if (eventData.autoSendStatus === 'skipped_outreach_pause_unverified') {
+        details.push({ label: 'Warning', value: 'Auto send skipped — we could not check whether outreach is paused for this account. The draft is saved, so you can review and send it yourself.', style: 'color:#b45309;background:#fef3c7;padding:6px 10px;border-radius:4px;margin-top:4px;' });
       } else if (eventData.autoSendStatus === 'skipped_no_email') {
         details.push({ label: 'Warning', value: 'Auto send skipped — lead has no email address.', style: 'color:#b45309;background:#fef3c7;padding:6px 10px;border-radius:4px;margin-top:4px;' });
       } else if (eventData.autoSendStatus === 'failed') {

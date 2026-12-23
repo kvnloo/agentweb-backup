@@ -12,7 +12,7 @@
  * Usage storage reuses existing MCP usage events. ENG-2880 activation observations
  * additionally use a gated AW-Users attribute (dark; DATA-PLANE approval required).
  */
-import { redactMetaToken } from '../utils/metaReadErrorClass';
+import { classifyMetaReadFailure, redactMetaToken } from '../utils/metaReadErrorClass';
 import { withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { emitActivationLogin, observeActivationWrite } from '../services/zomaActivationEvents';
 import { agentApiKeyService } from '../services/agentApiKeyService';
@@ -33,7 +33,7 @@ import { explainMetaError, isDiagnosticsRead } from './metaToolkitDiagnostics';
 import { getMetaHelpArticles } from './metaToolkitHelp';
 import { executeMetaToolkitWrite, isGuardedWriteRequest } from './metaToolkitWrites';
 import { runZomaTool, ZomaNotReadyError } from './zomaOnboarding';
-import { googleToolkitEnabled, META_PROVIDER, resolveProviderAccount } from './zomaProviders';
+import { googleToolkitEnabled, META_PROVIDER, resolveProviderAccount, type ConnectionRecovery } from './zomaProviders';
 import { validateZomaToken, ZOMA_TOKEN_PREFIX } from './zomaDeviceFlow';
 import { isMetaHealthTool, runMetaHealthTool } from './metaToolkitHealth';
 import { isMetaCatalogTool, runMetaCatalogTool } from './metaToolkitCatalogs';
@@ -47,7 +47,16 @@ import { executeMetaToolkitCreative, isCreativeAssetRequest, prepareZomaUpload }
 import { isLifecycleWriteRequest } from './metaToolkitWriteSurface';
 import { executeMetaToolkitLifecycle } from './metaToolkitLifecycle';
 import { executeMetaToolkitAudience } from './metaToolkitAudiences';
-import { DATABRICKS_READ_ONLY_MESSAGE, isDatabricksAllowedCall, isDatabricksClient } from './zomaDatabricksReadOnly';
+import { isDatabricksClient } from './zomaDatabricksOrigin';
+import {
+  databricksApprovalMissing,
+  DATABRICKS_APPROVAL_REQUIRED_MESSAGE,
+  needsDatabricksApproval,
+  previewTokenExpiry,
+  withDatabricksApprovalLink,
+} from './zomaDatabricksApproval';
+import { defaultZomaApprovalStore, type ZomaApprovalStore } from './zomaApprovalStore';
+import { withoutPreviewInternals } from './zomaChangeReview';
 import { directoryClientOf, type ZomaDirectoryClient } from './zomaDirectoryClients';
 import { isCatalogGatedTool, zomaUnavailableToolMessage } from './zomaUnavailableTools';
 import { isMissingCatalogPermission, metaCatalogReconnectMessage, metaCatalogsEnabledForUserId } from './zomaCatalogAccess';
@@ -79,10 +88,17 @@ function journeyAfterCall(userId: string, event: 'first_read' | 'first_write', p
   void zomaMilestone(userId, event, { emit: 'if_advanced', props: { product: TOOLKIT_PRODUCT, ...props } });
 }
 
+/** Says on an executed write (or each write of a bulk result) that it is missing from usage. Reads and previews are left alone. */
+function markWriteNotRecorded(result: any): void {
+  for (const write of Array.isArray(result?.results) ? result.results : [result]) {
+    if (typeof write?.verification === 'string') write.metering = 'failed: this write executed but was not recorded in usage';
+  }
+}
+
 export class MetaToolkitAuthError extends Error {
   readonly status: 401 | 403 | 429 | 503;
   readonly retryAfterSeconds?: number;
-  constructor(message: string, status: 401 | 403 | 429 | 503, retryAfterSeconds?: number) {
+  constructor(message: string, status: 401 | 403 | 429 | 503, retryAfterSeconds?: number, readonly connectionRecovery?: ConnectionRecovery) {
     super(message);
     this.name = 'MetaToolkitAuthError';
     this.status = status;
@@ -103,7 +119,7 @@ export interface MetaToolkitCaller {
   clientId?: string;
   /** ENG-2496 device-flow Zoma token id (never the token). */
   zomaTokenId?: string;
-  /** ENG-2747: OAuth client registered from a Databricks workspace; only reads and stage-1 writes are open to it. */
+  /** ENG-2747: OAuth client registered from a Databricks workspace; changes that can raise spend need the user's approval (zomaDatabricksApproval.ts). */
   databricksOrigin?: boolean;
   /**
    * OAuth client registered from the Claude connectors directory or the ChatGPT apps directory
@@ -121,6 +137,8 @@ export interface MetaToolkitGatewayDeps {
   listAccounts: (userId: string) => Promise<ConnectedAccount[]>;
   execute: typeof executeMetaToolkitCall;
   recordUsage: typeof recordMcpToolUse;
+  /** Databricks "Approve makes the change": where a preview awaiting approval is kept; defaults to AW-ZomaDeviceAuth. */
+  approvalStore?: () => ZomaApprovalStore;
   /** Injectable bounded BUC backoff sleep. */
   sleep?: (ms: number) => Promise<void>;
   now: () => number;
@@ -170,7 +188,7 @@ export interface MetaToolkitGatewayDeps {
   /** ENG-3131: paywall before a write that makes ads live; defaults to assertZomaPublishAllowed (no-op while billing is off). */
   assertPublishAllowed?: (userId: string, context: { platform: string; toolName?: string; directoryClient?: ZomaDirectoryClient }) => Promise<void>;
   /** ENG-3127: last-30-day spend of a connected Meta ad account; defaults to a Graph insights read. */
-  accountSpend?: (account: ConnectedAccount, accountId: string) => Promise<number>;
+  accountSpend?: (account: ConnectedAccount, accountId: string) => Promise<number | AccountSpend>;
   /** ENG-3134 zoma_ads_report; defaults to runZomaAdsReport (Graph insights read). */
   runAdsReport?: (account: ConnectedAccount, accountId: string, args: any) => Promise<any>;
   /** ENG-3156 zoma_industry_benchmark; defaults to runZomaIndustryBenchmark (Graph reads + one classification call). */
@@ -245,7 +263,7 @@ export async function authenticateMetaToolkitCaller(
   const oauth = await deps.validateOAuthToken(token);
   if (!oauth?.userId) throw new MetaToolkitAuthError('Invalid access token.', 401);
   enforceCredentialLimit(deps, `oauth:${oauth.userId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
-  // ENG-2747: a client registered from a Databricks workspace gets reads and stage-1 writes only (zomaDatabricksReadOnly.ts).
+  // ENG-2747: a client registered from a Databricks workspace; its spend-raising changes need the user's approval (zomaDatabricksApproval.ts).
   // Fail closed: if the client lookup fails, the call is refused (retryable), never let through.
   let origin: OAuthClientOrigin;
   try {
@@ -265,7 +283,7 @@ export async function authenticateMetaToolkitCaller(
 
 /** Where an OAuth client was registered from, read from its redirect URIs. */
 interface OAuthClientOrigin {
-  /** ENG-2747: a Databricks workspace (reads and stage-1 writes only). */
+  /** ENG-2747: a Databricks workspace (spend-raising changes need the user's approval). */
   databricks: boolean;
   /** The Claude or ChatGPT app directory (ChatGPT callers get neutral billing text). */
   directoryClient?: ZomaDirectoryClient;
@@ -326,6 +344,23 @@ export async function resolveMetaToolkitAdAccount(
   requestedAccountId: unknown,
   deps: MetaToolkitGatewayDeps = defaultDeps,
 ): Promise<string> {
+  return (await selectMetaToolkitAdAccount(userId, requestedAccountId, deps)).accountId;
+}
+
+type NamedAdAccount = { account_id: string; name?: string };
+/** ENG-3529: set only when Zoma chose between several usable accounts, so the answer can say which one it is about. */
+type ChosenAdAccount = NamedAdAccount & { chosen_by: 'highest_spend_last_30_days'; other_accounts: NamedAdAccount[] };
+
+const nameAdAccount = (account: ConnectedAccount): NamedAdAccount => ({
+  account_id: META_PROVIDER.accountIds(account)[0],
+  ...(account.account_name ? { name: account.account_name } : {}),
+});
+
+async function selectMetaToolkitAdAccount(
+  userId: string,
+  requestedAccountId: unknown,
+  deps: MetaToolkitGatewayDeps,
+): Promise<{ accountId: string; chosen?: ChosenAdAccount }> {
   // ENG-3336: a supplied id must be a string/number of digits (act_ optional). String() would turn ['111'] into a
   // connected id, and an empty string would silently fall back to auto-selection.
   if (requestedAccountId !== undefined && requestedAccountId !== null) {
@@ -336,21 +371,28 @@ export async function resolveMetaToolkitAdAccount(
   }
   const accounts = await deps.listAccounts(userId);
   const now = deps.now();
-  const resolved = resolveProviderAccount(META_PROVIDER, accounts, requestedAccountId, now);
-  if (resolved.ok) return resolved.accountId;
+  const resolved = resolveProviderAccount(META_PROVIDER, accounts, requestedAccountId, now, userId);
+  if (resolved.ok) return { accountId: resolved.accountId };
   if (resolved.kind === 'ambiguous') {
     const usable = accounts.filter((a) => META_PROVIDER.isAdAccount(a) && META_PROVIDER.isUsable(a, now));
     const picked = await pickActiveMetaAccount(userId, usable, deps);
-    if (picked) return picked;
+    if (picked) {
+      const named = usable.map(nameAdAccount);
+      const chosen = named.find((a) => a.account_id === picked) ?? { account_id: picked };
+      return {
+        accountId: picked,
+        chosen: { ...chosen, chosen_by: 'highest_spend_last_30_days', other_accounts: named.filter((a) => a.account_id !== picked) },
+      };
+    }
     throw new MetaToolkitRefusal(ambiguousAccountMessage(usable));
   }
-  throw new MetaToolkitAuthError(resolved.message, 403);
+  throw new MetaToolkitAuthError(resolved.message, 403, undefined, resolved.connectionRecovery);
 }
 
 /**
  * ENG-3127: with several usable Meta ad accounts and no account_id, run against the one account
- * that is actually advertising (strictly highest last-30-day spend, > 0). A tie or no spend
- * anywhere still refuses, but the refusal names every account so the agent can pick one.
+ * that is actually advertising (strictly highest last-30-day spend, > 0). A tie, spend in different
+ * currencies or no spend anywhere still refuses, but the refusal names every account so the agent can pick one.
  * Cached per user for 10 minutes so the spend probe is not repeated on every call.
  */
 const ACTIVE_ACCOUNT_TTL_MS = 10 * 60 * 1000;
@@ -360,14 +402,39 @@ export function __resetActiveMetaAccountCache() {
   activeAccountCache.clear();
 }
 
-async function defaultAccountSpend(account: ConnectedAccount, accountId: string): Promise<number> {
+/** Spend is in the ad account's own currency (ENG-3563). */
+type AccountSpend = { spend: number; currency?: string };
+
+/** ENG-3554: Meta did not say what an account spent, so no account can be called the biggest spender. */
+class AccountSpendUnknown extends Error {}
+
+async function defaultAccountSpend(account: ConnectedAccount, accountId: string): Promise<number | AccountSpend> {
   const token = (account.config as any)?.access_token;
   if (!token) return 0;
-  const url = `https://graph.facebook.com/v21.0/act_${accountId}/insights?fields=spend&date_preset=last_30d&access_token=${encodeURIComponent(token)}`;
-  const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
-  if (!res.ok) return 0;
-  const body: any = await res.json();
-  return Number(body?.data?.[0]?.spend ?? 0) || 0;
+  const url = `https://graph.facebook.com/v21.0/act_${accountId}/insights?fields=spend,account_currency&date_preset=last_30d&access_token=${encodeURIComponent(token)}`;
+  let res: Response;
+  let body: any;
+  try {
+    res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+    body = await res.json().catch((error) => {
+      // An error page that is not JSON still has its HTTP status; a cut-off or unreadable answer has nothing.
+      if (res.ok) throw error;
+      return null;
+    });
+  } catch {
+    throw new AccountSpendUnknown();
+  }
+  if (!res.ok) {
+    // Only a known lasting refusal (no permission, bad token, no such account) counts as $0, or one broken account
+    // would end the automatic choice. Meta's own code decides when there is one (it also sends rate limits as HTTP
+    // 400 or 403), except that HTTP 429 and 5xx are never lasting, whatever the code.
+    const failure = classifyMetaReadFailure(body?.error?.code === undefined ? { status: res.status } : { error: body.error });
+    const noSuchAccount = Number(body?.error?.code) === 100 && Number(body?.error?.error_subcode) === 33;
+    if (res.status === 429 || res.status >= 500 || (failure.kind !== 'credential' && !noSuchAccount)) throw new AccountSpendUnknown();
+    return 0;
+  }
+  if (!Array.isArray(body?.data)) throw new AccountSpendUnknown();
+  return { spend: Number(body.data[0]?.spend ?? 0) || 0, currency: body.data[0]?.account_currency };
 }
 
 async function pickActiveMetaAccount(
@@ -386,22 +453,31 @@ async function pickActiveMetaAccount(
     usable.map(async (a) => {
       const id = META_PROVIDER.accountIds(a)[0];
       try {
-        return { id, spend: await spendOf(a, id) };
-      } catch {
-        return { id, spend: 0 };
+        const read = await spendOf(a, id);
+        return { id, ...(typeof read === 'number' ? { spend: read } : read) };
+      } catch (error) {
+        return { id, spend: error instanceof AccountSpendUnknown ? null : 0 };
       }
     }),
   );
+  // ENG-3554: the account Meta gave no answer for may be the biggest spender. Not cached, so the next call asks again.
+  if (!spends.every((s): s is AccountSpend & { id: string } => s.spend !== null)) return null;
   spends.sort((x, y) => y.spend - x.spend);
   const top = spends[0];
-  const accountId = top && top.spend > 0 && (spends.length < 2 || top.spend > spends[1].spend) ? top.id : null;
+  // An account can have two connection rows (an old `facebook` one); it does not tie with itself.
+  const next = spends.find((s) => s.id !== top?.id);
+  // ENG-3563: 30,000 JPY is not more than 5,000 USD. Without exchange rates, spend in different currencies has no biggest.
+  const sameCurrency = new Set(spends.filter((s) => s.spend > 0).map((s) => s.currency)).size <= 1;
+  const accountId = top && top.spend > 0 && sameCurrency && (!next || top.spend > next.spend) ? top.id : null;
   activeAccountCache.set(userId, { key, accountId, at: now });
   return accountId;
 }
 
 function ambiguousAccountMessage(usable: ConnectedAccount[]): string {
+  const idOf = (a: ConnectedAccount) => META_PROVIDER.accountIds(a)[0];
   const list = usable
-    .map((a) => `${(a as any).account_name || 'Meta ad account'} (${META_PROVIDER.accountIds(a)[0]})`)
+    .filter((a, i) => usable.findIndex((b) => idOf(b) === idOf(a)) === i)
+    .map((a) => `${(a as any).account_name || 'Meta ad account'} (${idOf(a)})`)
     .join(', ');
   return `Multiple Meta ad accounts are connected and none is clearly the active one; pass account_id. Connected: ${list}.`;
 }
@@ -477,18 +553,36 @@ export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, dep
   const caller = await authenticateMetaToolkitCaller(request.authorization, deps);
   request.onCaller?.(caller);
   void emitActivationLogin(caller.userId);
+  return handleAuthenticatedMetaToolkitCall(caller, request, deps);
+}
+
+/**
+ * The call for an already-authenticated caller. Also used by the Databricks approval page, which makes a previewed
+ * change as the caller that previewed it when the user clicks Approve (zomaApprovalExecution.ts).
+ */
+export async function handleAuthenticatedMetaToolkitCall(
+  caller: MetaToolkitCaller,
+  request: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>,
+  deps: MetaToolkitGatewayDeps = defaultDeps,
+) {
   const reconnectRefusal = async () => {
     const link = await (deps.catalogReconnectLink ?? defaultCatalogReconnectLink)(caller.userId).catch(() => undefined);
     return new MetaToolkitRefusal(metaCatalogReconnectMessage(link));
   };
   try {
-    const result: any = await runAuthenticatedMetaToolkitCall(caller, request, deps);
+    let result: any = await runAuthenticatedMetaToolkitCall(caller, request, deps);
+    // Databricks stage 2: a preview of a change that can raise spend carries the link where the user approves it.
+    if (caller.databricksOrigin && needsDatabricksApproval(request.toolName, request.args)) {
+      const executesOnApprove = await keepForApproval(caller, request.toolName, request.args, result, deps);
+      result = withDatabricksApprovalLink(result, caller.userId, request.toolName, undefined, { executesOnApprove });
+    }
     // A catalog write Meta refused in-band (nothing changed) for a missing permission, e.g. catalog_management
     // declined while business_management was granted: same reconnect message as a refused read.
     if (isCatalogGatedTool(request.toolName) && result?.success === false && typeof result?.message === 'string' && isMissingCatalogPermission(result.message)) {
       throw await reconnectRefusal();
     }
-    return result;
+    // The change review (sealed into approval_url above) and the cannot-raise-spend mark are Zoma's own; no agent receives them.
+    return withoutPreviewInternals(result);
   } catch (raw) {
     // A catalog tool on a Meta connection that did not grant the catalog permissions: say how to fix it
     // (reconnect and approve) instead of passing on Meta's raw "(#100) Requires business_management permission".
@@ -497,7 +591,7 @@ export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, dep
       error = await reconnectRefusal();
     }
     // Databricks' gateway replaces the text of every MCP tool error with a generic "The external MCP tool
-    // failed" line, so the model and the user never see why a call was refused (read-only gate, Meta
+    // failed" line, so the model and the user never see why a call was refused (a missing approval, Meta
     // rejecting a read, no Meta account connected). Answer those to a Databricks-origin caller as a normal
     // result carrying the reason. Nothing is loosened: the call was still refused or failed, and it is not
     // metered (ENG-2747).
@@ -508,7 +602,69 @@ export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, dep
   }
 }
 
-async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advertised: MetaToolkitCallRequest, deps: MetaToolkitGatewayDeps) {
+/** JSON with object keys sorted, so the same arguments compare equal whatever their key order. */
+function stableJson(value: unknown): string {
+  return JSON.stringify(value, (_k, v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]])) : v));
+}
+
+/** The previewed arguments without the confirm fields: what the Approve click repeats with confirm=true. */
+function previewedArgs(args: Record<string, any> | undefined): Record<string, unknown> {
+  const { confirm: _c, preview_token: _p, approval_code: _a, ...rest } = args ?? {};
+  return rest;
+}
+
+/**
+ * Databricks "Approve makes the change": keep a preview that needs approval so the Approve click can make it
+ * (zomaApprovalStore.ts). False when it was not kept (a cut, a result without a preview, too large, or a store
+ * error); the link then falls back to showing an approval code.
+ */
+async function keepForApproval(caller: MetaToolkitCaller, toolName: string, args: Record<string, any> | undefined, result: any, deps: MetaToolkitGatewayDeps): Promise<boolean> {
+  if (!result || typeof result !== 'object' || typeof result.preview_token !== 'string' || !result.preview_token || result.spend_cannot_rise === true) return false;
+  try {
+    const store = (deps.approvalStore ?? defaultZomaApprovalStore)();
+    return await store.putPending(result.preview_token, {
+      userId: caller.userId,
+      toolName,
+      args: previewedArgs(args),
+      caller: { ...caller },
+      expiresAt: previewTokenExpiry(result.preview_token, deps.now()),
+    });
+  } catch (error) {
+    console.error('[meta-toolkit] could not keep the preview for approval:', error instanceof Error ? error.message : error);
+    return false;
+  }
+}
+
+/**
+ * A Databricks confirm without a valid code, of a preview kept for the Approve click: the outcome of that click
+ * (not made again, not metered again), or that the user has not approved yet. Null when nothing was kept for it.
+ */
+async function approvalClickOutcome(caller: MetaToolkitCaller, toolName: string, args: Record<string, any> | undefined, deps: MetaToolkitGatewayDeps) {
+  const previewToken = args?.preview_token;
+  if (typeof previewToken !== 'string' || !previewToken) return null;
+  const stored = await (deps.approvalStore ?? defaultZomaApprovalStore)().get(previewToken).catch(() => null);
+  // Only the same user repeating the same call (tool and arguments) gets this preview's outcome.
+  if (!stored || stored.userId !== caller.userId || stored.toolName !== toolName || stableJson(stored.args) !== stableJson(previewedArgs(args))) return null;
+  if (stored.status === 'done' && stored.outcome) {
+    const o = stored.outcome;
+    const result = o.result && typeof o.result === 'object' ? o.result : { success: o.success, message: o.message };
+    const note = o.unconfirmed
+      ? 'The user approved this change and Zoma tried to make it, but could not confirm the result. Check the current state before trying again; this call did not change anything.'
+      : o.success
+        ? 'Zoma made this change when the user clicked Approve; this call did not change anything again.'
+        : 'The user approved this change, but it was not made (see message). This call did not change anything; to try again, preview the change again.';
+    return { ...(result as object), note };
+  }
+  return {
+    success: false,
+    status: stored.status === 'executing' ? 'APPROVED_IN_PROGRESS' : 'AWAITING_APPROVAL',
+    message: stored.status === 'executing'
+      ? 'The user approved this change and Zoma is making it now. Call again in a few seconds for the result.'
+      : 'The user has not approved this change yet, so nothing has changed. Ask them to open approval_url and click Approve, then call again.',
+  };
+}
+
+async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advertised: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>, deps: MetaToolkitGatewayDeps) {
   // ENG-3463: every advertised `action` is a string enum. A non-text action (e.g. {"toString":1}) is refused here,
   // before any tool coerces it with String() and answers an internal TypeError instead of a refusal (Opslane run 3249).
   const action = advertised.args?.action;
@@ -517,6 +673,13 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   }
   // ENG-3193: a split ads tool (meta_ads_read, google_ads_write, ...) first passes its own action-set check, then
   // runs as its legacy tool through the unchanged dispatch below. Gating, scope and metering use the advertised name.
+  // Databricks stage 2: approval_code is checked here and never passed on, so it is not part of the change a
+  // preview_token is bound to (the confirm must match its preview exactly).
+  const approvalCode = advertised.args?.approval_code;
+  if (advertised.args && 'approval_code' in advertised.args) {
+    const { approval_code: _approvalCode, ...rest } = advertised.args;
+    advertised = { ...advertised, args: rest };
+  }
   const legacyToolName = resolveSplitAdsToolCall(advertised.toolName, advertised.args);
   const request = legacyToolName ? { ...advertised, toolName: legacyToolName } : advertised;
   const toolName = advertised.toolName;
@@ -526,19 +689,24 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   const catalogsEnabled = isCatalogGatedTool(toolName) && (await (deps.metaCatalogsEnabledFor ?? metaCatalogsEnabledForUserId)(caller.userId));
   const unavailable = (deps.unavailableToolMessage ?? zomaUnavailableToolMessage)(toolName, catalogsEnabled);
   if (unavailable) throw new MetaToolkitRefusal(unavailable);
-  // ENG-2747 / Databricks stage 1: anything outside reads and stage-1 writes is refused before any upstream call or metering.
-  if (caller.databricksOrigin && !isDatabricksAllowedCall(toolName, request.args)) {
-    // Tool name and action only: arguments can hold ad copy and ids. Shows a model retrying a write.
-    console.warn('[meta-toolkit] databricks gate refused', {
+  // Databricks stage 2: every tool is open, but confirming a change that can raise spend needs the approval code the
+  // signed-in user got from the preview's approval link. Checked before any upstream call or metering.
+  if (caller.databricksOrigin && databricksApprovalMissing(caller.userId, toolName, request.args, approvalCode)) {
+    const clicked = await approvalClickOutcome(caller, toolName, request.args, deps);
+    if (clicked) return clicked;
+    // Tool name and action only: arguments can hold ad copy and ids. Shows a model confirming without the user.
+    console.warn('[meta-toolkit] databricks approval missing', {
       tool: String(toolName).slice(0, 80),
       action: typeof request.args?.action === 'string' ? request.args.action.slice(0, 40) : undefined,
     });
-    throw new MetaToolkitRefusal(DATABRICKS_READ_ONLY_MESSAGE);
+    throw new MetaToolkitRefusal(DATABRICKS_APPROVAL_REQUIRED_MESSAGE);
   }
   // ENG-3130: a call is billable only when it succeeded. Thrown calls never get here; a result
   // that reports failure in-band (success:false, not a preview or a dispatched write) is not
   // metered either. Each metered call is one Stripe meter event (no-op while billing is off);
   // a billing failure is logged and never fails the call.
+  // ENG-3527: neither does a usage row that cannot be saved. The change is already applied by then,
+  // and an error would invite a retry and a duplicate.
   const meter = async (platform?: string, result?: unknown) => {
     if (result !== undefined && !isBillableResult(result)) {
       // Not metered and not counted as usage, but still audited: any call that failed in-band (read or write) leaves a row.
@@ -564,20 +732,26 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     void Promise.resolve()
       .then(() => (deps.reportBillableCall ?? reportZomaBillableCall)(caller.userId, `zoma-${crypto.randomUUID()}`))
       .catch((error) => console.error('[meta-toolkit] billing meter failed:', error instanceof Error ? error.message : error));
-    return deps.recordUsage({
-      product: TOOLKIT_PRODUCT,
-      userId: caller.userId,
-      toolName,
-      ...(platform ? { platform } : {}),
-      authMethod: caller.authMethod,
-      apiKeyId: caller.apiKeyId,
-      clientId: caller.clientId,
-      // ENG-2747: the gateway has no client name; tag Databricks-origin OAuth callers directly.
-      ...(caller.databricksOrigin ? { clientType: 'databricks' as const } : {}),
-      sessionId: request.sessionId,
-      userAgent: request.userAgent,
-      ref: request.ref,
-    });
+    try {
+      return await deps.recordUsage({
+        product: TOOLKIT_PRODUCT,
+        userId: caller.userId,
+        toolName,
+        ...(platform ? { platform } : {}),
+        authMethod: caller.authMethod,
+        apiKeyId: caller.apiKeyId,
+        clientId: caller.clientId,
+        // ENG-2747: the gateway has no client name; tag Databricks-origin OAuth callers directly.
+        ...(caller.databricksOrigin ? { clientType: 'databricks' as const } : {}),
+        sessionId: request.sessionId,
+        userAgent: request.userAgent,
+        ref: request.ref,
+      });
+    } catch (error) {
+      console.error('[meta-toolkit] usage metering failed:', error instanceof Error ? error.message : error);
+      markWriteNotRecorded(result);
+      return false;
+    }
   };
 
   // ENG-3131: the paywall sits in front of writes that make ads live (preview included, so the
@@ -621,7 +795,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       journeyAfterCall(caller.userId, 'first_write', { platform: 'meta', toolName });
     }).catch((error) => {
       console.error('[meta-toolkit] write metering failed:', error instanceof Error ? error.message : error);
-      result.metering = 'failed: this write executed but was not recorded in usage';
+      markWriteNotRecorded(result);
     });
   };
 
@@ -653,8 +827,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     assertMetaToolkitScope(caller, request.toolName, request.toolName === 'zoma_support_ticket');
     let result;
     try {
-      // Databricks stage 1: a Databricks-origin caller gets its own setup state (changes that cannot raise spend
-      // need no payment method; no checkout link). ENG-3225 had made it read-only.
+      // A Databricks-origin caller gets the same setup state as every client, plus a note on approvals.
       result = await (deps.runZomaTool ?? runZomaTool)(request.toolName, request.args ?? {}, {
         userId: caller.userId,
         ...(caller.databricksOrigin ? { databricks: true } : {}),
@@ -695,7 +868,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           journeyAfterCall(caller.userId, 'first_write', { platform: 'google_ads', toolName });
           return recorded;
         },
-        accessError: (message) => new MetaToolkitAuthError(message, 403),
+        accessError: (message, recovery) => new MetaToolkitAuthError(message, 403, undefined, recovery),
       });
       if (!googleWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'google_ads', toolName });
       return stripCredentials(googleResult);
@@ -723,7 +896,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           journeyAfterCall(caller.userId, 'first_write', { platform: 'google_ads', toolName });
           return recorded;
         },
-        accessError: (message) => new MetaToolkitAuthError(message, 403),
+        accessError: (message, recovery) => new MetaToolkitAuthError(message, 403, undefined, recovery),
       });
       if (!ytWrite && youtubeResult?.success !== false) journeyAfterCall(caller.userId, 'first_read', { platform: 'google_ads', toolName });
       return stripCredentials(youtubeResult);
@@ -747,7 +920,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           journeyAfterCall(caller.userId, 'first_write', { platform: 'x_ads', toolName: request.toolName });
           return recorded;
         },
-        accessError: (message) => new MetaToolkitAuthError(message, 403),
+        accessError: (message, recovery) => new MetaToolkitAuthError(message, 403, undefined, recovery),
         assertPublishAllowed: () => assertPublishAllowed('x_ads'),
       });
       if (!xWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'x_ads', toolName: request.toolName });
@@ -777,7 +950,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
           journeyAfterCall(caller.userId, 'first_write', { platform: 'linkedin_ads', toolName: request.toolName });
           return recorded;
         },
-        accessError: (message) => new MetaToolkitAuthError(message, 403),
+        accessError: (message, recovery) => new MetaToolkitAuthError(message, 403, undefined, recovery),
         sleep: deps.sleep,
       });
       if (!liWrite && liResult?.success !== false) journeyAfterCall(caller.userId, 'first_read', { platform: 'linkedin_ads', toolName: request.toolName });
@@ -807,8 +980,10 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       || isLifecycleWriteRequest(request.toolName, args) || isMetaCatalogWrite(request.toolName)
       || isMetaEventSourceWrite(request.toolName) || isMetaCatalogFeedWrite(request.toolName)
         || isMetaExperimentWrite(request.toolName) || isMetaBoostTool(request.toolName);
-  return withMetaToolkitBackoff(metaWrite, deps.sleep, async () => {
-  const accountId = await resolveMetaToolkitAdAccount(caller.userId, args.account_id, deps);
+  let chosenAccount: ChosenAdAccount | undefined;
+  const answer: any = await withMetaToolkitBackoff(metaWrite, deps.sleep, async () => {
+  const { accountId, chosen } = await selectMetaToolkitAdAccount(caller.userId, args.account_id, deps);
+  chosenAccount = chosen;
   if (audienceTool || toolAcceptsAccountId(toolName)) args.account_id = accountId;
 
   // ENG-3134: reporting on the resolved (owned, usable) account with that connection's own token.
@@ -902,7 +1077,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   if (isMetaBoostTool(request.toolName)) {
     const result: any = await (deps.runBoostTool ?? runMetaBoostTool)(request.toolName, caller.userId, accountId, args);
     await recordExecutedWrite('AD', 'CREATE', result);
-    await meter('meta');
+    if ((await meter('meta')) === false) markWriteNotRecorded(result);
     return stripCredentials(result);
   }
 
@@ -967,4 +1142,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   if (!guardedWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'meta', toolName });
   return stripCredentials(result);
   });
+  return chosenAccount && answer && typeof answer === 'object' && !Array.isArray(answer)
+    ? { ...answer, ad_account_used: stripCredentials(chosenAccount) }
+    : answer;
 }

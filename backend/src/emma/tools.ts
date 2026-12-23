@@ -4375,7 +4375,7 @@ emmaToolRegistry.register({
   name: 'send_email_to_lead',
   definition: {
     name: 'send_email_to_lead',
-    description: 'Send the existing email draft to a lead using the configured CRM sender. The lead must have an email address and an email draft already created. A sender email must be configured for the lead list first — this is set per lead list by selecting the lead list and clicking "Senders". If no sender is configured, inform the user to select their lead list and click "Senders" to configure one.',
+    description: 'Send the existing email draft to a lead using the configured CRM sender. The lead must have an email address and an email draft already created. A sender email must be configured for the lead list first — this is set per lead list by selecting the lead list and clicking "Senders". If no sender is configured, inform the user to select their lead list and click "Senders" to configure one. An email to a CRM lead gets the lead\'s unsubscribe link and the account\'s company mailing address (US law, CAN-SPAM) in its footer; when the result has mailingAddressMissing, tell the user its note (only they can set the address: in CRM, click Add mailing address on the Sequences tab, or open any lead list and click the Senders button with the envelope icon, then Company mailing address).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -4409,7 +4409,7 @@ emmaToolRegistry.register({
       'Use this for ad-hoc emails that are NOT tied to a CRM lead draft — e.g. "send an email to alice@example.com". ' +
       'This does NOT require a connected mailbox: it sends through the user\'s configured sender (a verified custom-domain sender, or a connected Gmail / Outlook mailbox sender). ' +
       'Prefer this over the `email` tool when the user has no connected mailbox but has a configured sender. ' +
-      'If no sender is configured, tell the user to open CRM, select a lead list, and click "Senders" to configure one. ' +
+      'If no sender is configured, tell the user to open CRM, select a lead list, and click "Senders" to configure one. An email to a CRM lead gets the lead\'s unsubscribe link and the account\'s company mailing address (US law, CAN-SPAM) in its footer; when the result has mailingAddressMissing, tell the user its note (only they can set the address: in CRM, click Add mailing address on the Sequences tab, or open any lead list and click the Senders button with the envelope icon, then Company mailing address). ' +
       'IMPORTANT about delivery: a successful result means the email was ACCEPTED for delivery by the provider, NOT that it reached the recipient\'s inbox. Do not claim guaranteed delivery — say it was "sent" or "queued for delivery". The provider cannot detect a well-formed but non-existent mailbox at send time; such messages bounce asynchronously to the sender\'s own inbox. Always double-check the recipient address with the user before sending if it looks suspicious. Malformed addresses are rejected before sending.',
     inputSchema: {
       type: 'object',
@@ -5067,7 +5067,7 @@ emmaToolRegistry.register({
   name: 'generate_image',
   definition: {
     name: 'generate_image',
-    description: 'Generate or edit images using AI image generation models. Supports both text-to-image generation and image editing with input images.\n\nMULTIPLE VARIANTS: When the user asks for several INDEPENDENT variants of the same brief (e.g. "generate 3 variants"), emit ALL the generate_image calls together in a SINGLE turn — one tool call per variant. They run in parallel (bounded), so N variants finish in roughly the time of one instead of N× and stay within the turn\'s time limit; generating them one-by-one across separate turns is slow and can time out. Only chain image calls sequentially when a later image genuinely DEPENDS on an earlier one (e.g. editing a just-generated image).\n\nLOGO COMPOSITING BEST PRACTICES (tested and confirmed):\n- When the user wants an image with their logo, ALWAYS use the logo_image parameter with the logo URL from their brand guidelines (read_brand_guidelines tool). Do NOT describe the logo in the prompt — pass the actual PNG URL.\n- For logo compositing, prefer gemini-3.1-flash-image or gemini-3-pro-image-preview. Both successfully composite PNG logos with high fidelity. gemini-3.1-flash-image renders the logo largest and most prominently. These models also produce 4096×4096 output.\n- gpt-image-2 also supports logo compositing via logo_image and works correctly, preserving the logo faithfully at 1024×1024 (may add unrequested design elements around it).\n- gpt-image-1 is NOT reliable for logo compositing — it rewrites the logo (e.g. replaces the actual text in the logo with the company name from the prompt). Avoid gpt-image-1 when logo fidelity matters.\n- NEVER tell the user that AI image generation cannot composite a real logo — gemini-3-pro-image-preview, gemini-3.1-flash-image, and gpt-image-2 all handle it correctly when logo_image is provided.\n- NEVER switch the output format from image to HTML without explicit user approval.\n- Brand guideline PNG logos from the attachments array composite cleanly — use them directly.\n\nTRANSPARENT BACKGROUNDS — DO NOT use generate_image to "redraw the logo on a transparent background". This model redraws the mark and can drift its icon/letters/colors, and it CANNOT guarantee a true alpha channel. To make an existing logo\'s background transparent, use the remove_image_background tool (it operates on the original pixels and outputs genuine alpha). If the user already has a transparent PNG of the logo, use that directly. Only fall back to generation if no source logo exists at all.\n\nTEXT & DATA RELIABILITY (known model limitation — brief around it, do NOT retry expecting a better roll):\n- Image models cannot reliably render small exact text — specific IDs/codes, short spelled-out strings, or any string that must match character-for-character (e.g. "campaign 120214893"). At small sizes the model commonly repeats a garbled or truncated approximation of the string in every occurrence instead of the real value. Do NOT ask for an exact short identifier to appear (especially more than once) and do NOT retry the same prompt hoping the string comes out right next time — it won\'t reliably. Instead brief around it: use a generic/illustrative label ("Campaign A"), keep any exact identifier out of the image and reference it in the surrounding chat text instead, or enlarge it to be the sole hero text of the image rather than one of several small repeated labels.\n- When a prompt asks for a data-shaped layout (a table, chart, or list of metrics), the model tends to invent plausible-looking numbers/data for cells it doesn\'t actually have values for, rather than leaving them blank. NEVER ask generate_image to fill in real metrics or figures you don\'t already have from a tool result — either pass the exact real values in the prompt, or explicitly instruct the prompt to leave those cells blank or empty. Never present the resulting image\'s invented numbers to the user as real data.\n- This also applies when the USER never asked for real data at all. A prompt that merely describes dashboard-like UI elements (a "metrics preview" panel, KPI cards, a progress/stat block, a completion/progress-bar PERCENTAGE) without specifying values will still get invented numbers filled in — the model treats an unstated metric as one it should make up, not one to leave blank. Whenever your own generate_image prompt includes any such element, explicitly state placeholder values ("--", empty, or a generic status word) for it, exactly as you would for an explicit data-table request. Do not assume omitting a value is enough to keep it blank — and do NOT write a specific-looking number into the prompt yourself as a design flourish (e.g. "progress bar at 75%") unless it came from a real tool result. A plausible percentage you invented while writing the prompt is exactly the fabricated data this rule exists to prevent, even though nothing about generating it looks broken.\n- A data-shaped prompt is automatically re-checked against the actual generated image unless you set metrics_verified=true — only do that when every value in the prompt is genuinely sourced from a real tool result this turn, since it skips the check.',
+    description: 'Generate or edit images using AI image generation models. Supports both text-to-image generation and image editing with input images.\n\nMULTIPLE VARIANTS: When the user asks for several INDEPENDENT variants of the same brief (e.g. "generate 3 variants"), emit ALL the generate_image calls together in a SINGLE turn — one tool call per variant. They run in parallel (bounded), so N variants finish in roughly the time of one instead of N× and stay within the turn\'s time limit; generating them one-by-one across separate turns is slow and can time out. Only chain image calls sequentially when a later image genuinely DEPENDS on an earlier one (e.g. editing a just-generated image).\n\nLOGO COMPOSITING BEST PRACTICES (tested and confirmed):\n- When the user wants an image with their logo, ALWAYS use the logo_image parameter with the logo URL from their brand guidelines (read_brand_guidelines tool). Do NOT describe the logo in the prompt — pass the actual PNG URL.\n- For logo compositing, prefer gemini-3.1-flash-image or gemini-3-pro-image. Both successfully composite PNG logos with high fidelity. gemini-3.1-flash-image renders the logo largest and most prominently. These models also produce 4096×4096 output.\n- gpt-image-2 also supports logo compositing via logo_image and works correctly, preserving the logo faithfully at 1024×1024 (may add unrequested design elements around it).\n- gpt-image-1 is NOT reliable for logo compositing — it rewrites the logo (e.g. replaces the actual text in the logo with the company name from the prompt). Avoid gpt-image-1 when logo fidelity matters.\n- NEVER tell the user that AI image generation cannot composite a real logo — gemini-3-pro-image, gemini-3.1-flash-image, and gpt-image-2 all handle it correctly when logo_image is provided.\n- NEVER switch the output format from image to HTML without explicit user approval.\n- Brand guideline PNG logos from the attachments array composite cleanly — use them directly.\n\nTRANSPARENT BACKGROUNDS — DO NOT use generate_image to "redraw the logo on a transparent background". This model redraws the mark and can drift its icon/letters/colors, and it CANNOT guarantee a true alpha channel. To make an existing logo\'s background transparent, use the remove_image_background tool (it operates on the original pixels and outputs genuine alpha). If the user already has a transparent PNG of the logo, use that directly. Only fall back to generation if no source logo exists at all.\n\nTEXT & DATA RELIABILITY (known model limitation — brief around it, do NOT retry expecting a better roll):\n- Image models cannot reliably render small exact text — specific IDs/codes, short spelled-out strings, or any string that must match character-for-character (e.g. "campaign 120214893"). At small sizes the model commonly repeats a garbled or truncated approximation of the string in every occurrence instead of the real value. Do NOT ask for an exact short identifier to appear (especially more than once) and do NOT retry the same prompt hoping the string comes out right next time — it won\'t reliably. Instead brief around it: use a generic/illustrative label ("Campaign A"), keep any exact identifier out of the image and reference it in the surrounding chat text instead, or enlarge it to be the sole hero text of the image rather than one of several small repeated labels.\n- When a prompt asks for a data-shaped layout (a table, chart, or list of metrics), the model tends to invent plausible-looking numbers/data for cells it doesn\'t actually have values for, rather than leaving them blank. NEVER ask generate_image to fill in real metrics or figures you don\'t already have from a tool result — either pass the exact real values in the prompt, or explicitly instruct the prompt to leave those cells blank or empty. Never present the resulting image\'s invented numbers to the user as real data.\n- This also applies when the USER never asked for real data at all. A prompt that merely describes dashboard-like UI elements (a "metrics preview" panel, KPI cards, a progress/stat block, a completion/progress-bar PERCENTAGE) without specifying values will still get invented numbers filled in — the model treats an unstated metric as one it should make up, not one to leave blank. Whenever your own generate_image prompt includes any such element, explicitly state placeholder values ("--", empty, or a generic status word) for it, exactly as you would for an explicit data-table request. Do not assume omitting a value is enough to keep it blank — and do NOT write a specific-looking number into the prompt yourself as a design flourish (e.g. "progress bar at 75%") unless it came from a real tool result. A plausible percentage you invented while writing the prompt is exactly the fabricated data this rule exists to prevent, even though nothing about generating it looks broken.\n- A data-shaped prompt is automatically re-checked against the actual generated image unless you set metrics_verified=true — only do that when every value in the prompt is genuinely sourced from a real tool result this turn, since it skips the check.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -5081,7 +5081,7 @@ emmaToolRegistry.register({
         },
         size: {
           type: 'string',
-          description: 'Image size or ratio. For GPT models: 1024x1024, 1536x1024, 1024x1536, or auto. For Runway models: use ratio format like 1344:768, 768:1344, 1024:1024, 832x1248, etc. For Gemini 3 models (gemini-3-pro-image-preview, gemini-3.1-flash-image): use ratio format like 1:1, 9:16, 16:9, 3:4, 4:3, 3:2, 2:3, 5:4, 4:5, 21:9, or auto. Use "auto" for automatic sizing.',
+          description: 'Image size or ratio. For GPT models: 1024x1024, 1536x1024, 1024x1536, or auto. For Runway models: use ratio format like 1344:768, 768:1344, 1024:1024, 832x1248, etc. For Gemini 3 models (gemini-3-pro-image, gemini-3.1-flash-image): use ratio format like 1:1, 9:16, 16:9, 3:4, 4:3, 3:2, 2:3, 5:4, 4:5, 21:9, or auto. Use "auto" for automatic sizing.',
           default: 'auto'
         },
         quality: {
@@ -5103,8 +5103,8 @@ emmaToolRegistry.register({
         },
         imageModel: {
           type: 'string',
-          description: 'Optional: Specific image generation model to use. Model guide: gemini-3.1-flash-image (Google, BEST for logo compositing — renders logo most prominently, 4K output), gemini-3-pro-image-preview (Google, excellent for logo compositing, 4K output), gpt-image-2 (Azure, good for logo compositing — preserves logo faithfully, 1024×1024, may add extra design elements), gpt-image-1 (Azure, DO NOT USE for logo compositing — rewrites logo text instead of preserving it; fine for text-to-image with no logo), gemini-2.5-flash-image (Google, text-to-image only, no logo compositing), gen4_image (Runway, cinematic/photorealistic), gemini_2.5_flash (Runway). When logo_image is provided and no model is specified, gemini-3-pro-image-preview is the default.',
-          enum: ['gemini-3-pro-image-preview', 'gemini-3.1-flash-image', 'gpt-image-1', 'gpt-image-2', 'gemini-2.5-flash-image', 'gen4_image', 'gemini_2.5_flash']
+          description: 'Optional: Specific image generation model to use. Model guide: gemini-3.1-flash-image (Google, BEST for logo compositing — renders logo most prominently, 4K output), gemini-3-pro-image (Google, excellent for logo compositing, 4K output), gpt-image-2 (Azure, good for logo compositing — preserves logo faithfully, 1024×1024, may add extra design elements), gpt-image-1 (Azure, DO NOT USE for logo compositing — rewrites logo text instead of preserving it; fine for text-to-image with no logo), gemini-2.5-flash-image (Google, text-to-image only, no logo compositing), gen4_image (Runway, cinematic/photorealistic), gemini_2.5_flash (Runway). When logo_image is provided and no model is specified, gemini-3-pro-image is the default.',
+          enum: ['gemini-3-pro-image', 'gemini-3.1-flash-image', 'gpt-image-1', 'gpt-image-2', 'gemini-2.5-flash-image', 'gen4_image', 'gemini_2.5_flash']
         },
         confirm: {
           type: 'boolean',
@@ -6738,7 +6738,7 @@ emmaToolRegistry.register({
     description:
       'Read, search, and send emails across connected email accounts (Gmail, and more providers in the future). ' +
       'Always call list_connected_accounts first to get the account_id for the user\'s email account. ' +
-      'NOTE: this tool requires a CONNECTED Gmail account. To send a one-off email when the user has NO connected Gmail account but HAS a configured sender (CRM → Senders), use send_email_from_sender instead. ' +
+      'NOTE: this tool requires a CONNECTED Gmail account. To send a one-off email when the user has NO connected Gmail account but HAS a configured sender (CRM → Senders), use send_email_from_sender instead. An email to a CRM lead gets the lead\'s unsubscribe link and the account\'s company mailing address (US law, CAN-SPAM) in its footer; when the result has mailingAddressMissing, tell the user its note (only they can set the address: in CRM, click Add mailing address on the Sequences tab, or open any lead list and click the Senders button with the envelope icon, then Company mailing address). ' +
       'Actions:\n' +
       '  \u2022 search \u2014 find emails by query. Gmail syntax: "from:alice@example.com subject:invoice newer_than:7d is:unread has:attachment"\n' +
       '  \u2022 list   \u2014 list recent emails from a folder (INBOX, SENT, TRASH, SPAM, or custom label)\n' +
@@ -6889,11 +6889,20 @@ emmaToolRegistry.register({
               return { success: false, blocked: true, error: refusal.error, reason: refusal.reason, ...(refusal.requires_confirmation ? { requires_confirmation: true, unvalidated: refusal.unvalidated, risky: refusal.risky, senderWarnings: refusal.senderWarnings } : {}) };
             }
           }
+          // ENG-3401: the account-level outreach pause (of the caller's account and the mailbox owner's), right before the limit, so a paused send uses no slot.
+          {
+            const { outreachPauseRefusal } = await import('../services/outreachPause');
+            const paused = await outreachPauseRefusal([userId, ownerUserId]);
+            if (paused) return { success: false, blocked: true, error: paused.message, reason: paused.code };
+          }
           // ENG-3401: a direct send to exactly one lead of ours carries its unsubscribe link (and List-Unsubscribe where the provider can set it).
           let unsubscribe: { body: string; headers?: Record<string, string> };
+          let mailingAddress: string | null = null;
           try {
             const { unsubscribeForDirectSend } = await import('../services/directSendUnsubscribe');
-            unsubscribe = await unsubscribeForDirectSend({ userIds: [userId, ownerUserId], to: args.to, cc: args.cc, bcc: args.bcc, body: String(args.body ?? ''), isHtml: args.is_html });
+            const { getMailingAddressOrNull } = await import('../services/mailingAddress');
+            mailingAddress = await getMailingAddressOrNull(ownerUserId); // CAN-SPAM: the company address in the same footer (the mailbox owner's account)
+            unsubscribe = await unsubscribeForDirectSend({ userIds: [userId, ownerUserId], to: args.to, cc: args.cc, bcc: args.bcc, body: String(args.body ?? ''), isHtml: args.is_html, mailingAddress });
           } catch (e) {
             console.error('[Emma] unsubscribe link could not be prepared, not sending:', e instanceof Error ? e.name : 'UnknownError');
             return { success: false, blocked: true, error: 'Not sent: the unsubscribe link for this lead could not be prepared, so nothing was sent. Try again shortly.', reason: 'unsubscribe_unavailable' };
@@ -6916,6 +6925,11 @@ emmaToolRegistry.register({
           });
           const { recordSuccessfulSend } = await import('../services/sentMessageShadow');
           recordSuccessfulSend({ channel: 'email', userId: ownerUserId, recipients: [args.to, args.cc, args.bcc].flat().filter((v): v is string => typeof v === 'string' && !!v), providerId: result.messageId, adapter: 'emma:email' });
+          // An email to a lead went out without the company mailing address: tell the user, and where to add it.
+          if (unsubscribe.headers && !mailingAddress) {
+            const { MAILING_ADDRESS_MISSING_NOTE } = await import('../services/mailingAddress');
+            return { success: true, messageId: result.messageId, threadId: result.threadId, mailingAddressMissing: true, note: MAILING_ADDRESS_MISSING_NOTE };
+          }
           return { success: true, messageId: result.messageId, threadId: result.threadId };
         }
 
@@ -6929,6 +6943,37 @@ emmaToolRegistry.register({
       throw err;
     }
   }
+});
+
+// ENG-3401: the account-level outreach pause. Emma (and any run, scheduled or not) may PAUSE outreach; nothing an agent can call resumes it.
+emmaToolRegistry.register({
+  name: 'pause_outreach',
+  definition: {
+    name: 'pause_outreach',
+    description: 'Pause outreach for this whole account at once: emails to leads from AgentWeb (direct sends, CRM and group sends), LinkedIn invitations, messages and InMails, every sequence step, and adding leads to Smartlead or Lemlist all stop until an owner or admin resumes it in Settings. Use it when the user asks to stop, hold or pause outreach. You cannot resume it; only an owner or admin can. It does NOT stop campaigns already running inside Smartlead or Lemlist (pause those there) or X and WhatsApp messages: say so when they apply. Pausing an account that is already paused changes nothing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reason: { type: 'string', maxLength: 500, description: 'Why outreach is being paused, in a sentence (kept in the audit trail).' },
+      },
+      required: ['reason'],
+    },
+  },
+  execute: async (args: any, context?: any) => {
+    const userId = context?.userId;
+    if (!userId) throw new Error('Missing user context');
+    if (context?.restrictionProfile) return { success: false, blocked: true, error: 'Not available in a shared session.' };
+    const { cleanReason, pauseOutreach } = await import('../services/outreachPause');
+    const reason = cleanReason(args?.reason);
+    if (!reason) return { success: false, error: 'Give a reason: say why outreach is being paused.' };
+    const status = await pauseOutreach(userId, { userId, kind: 'agent', via: context?.isUnattendedRun === true ? 'emma_unattended' : 'emma' }, reason);
+    return {
+      success: true,
+      paused: status.paused,
+      ...(status.changed ? {} : { alreadyPaused: true }),
+      message: `${status.changed ? 'Outreach is now paused for this account' : 'Outreach was already paused for this account (nothing changed)'}: AgentWeb sends no email to leads, no LinkedIn invitation or message, runs no sequence step and adds no leads to Smartlead or Lemlist. Campaigns already running inside Smartlead or Lemlist keep sending until they are paused there. Only an owner or admin can resume outreach, in Settings; you cannot.`,
+    };
+  },
 });
 
 // ─── Account Memory Tools ────────────────────────────────────────
@@ -9576,6 +9621,8 @@ ASSET METRICS (CAMPAIGN LIST_ASSETS):
                ADD_CONTACTS/REMOVE_CONTACTS only work on MANUAL or SNAPSHOT lists.
                DELETE is soft-delete — recoverable within 90 days. Scopes: crm.lists.read / crm.lists.write.
 
+  ACTIVITY_SYNC → GET_STATUS (read-only): whether AgentWeb writes sent outreach and detected replies to this account's HubSpot contacts (lead status, mapped properties, timeline), the property mapping, and the last success/failure. Turned on by AgentWeb staff only.
+
 NOT AVAILABLE VIA API: Ad metrics (Google/Meta — use those tools), social engagement counts.
 
 TYPICAL WORKFLOW:
@@ -9585,7 +9632,7 @@ TYPICAL WORKFLOW:
     inputSchema: {
       type: 'object',
       properties: {
-        entity_type:      { type: 'string', enum: ['CAMPAIGN', 'EMAIL', 'FORM', 'LANDING_PAGE', 'BLOG_POST', 'WORKFLOW', 'SOCIAL', 'CONTACT_LIST', 'CONTACTS', 'DEALS'], description: 'HubSpot resource to operate on (CONTACTS supports LIST/SEARCH; DEALS supports LIST_PIPELINES/SEARCH/GET_CONTACTS, read-only).' },
+        entity_type:      { type: 'string', enum: ['CAMPAIGN', 'EMAIL', 'FORM', 'LANDING_PAGE', 'BLOG_POST', 'WORKFLOW', 'SOCIAL', 'CONTACT_LIST', 'CONTACTS', 'DEALS', 'ACTIVITY_SYNC'], description: 'HubSpot resource to operate on (CONTACTS supports LIST/SEARCH; DEALS supports LIST_PIPELINES/SEARCH/GET_CONTACTS, read-only; ACTIVITY_SYNC supports GET_STATUS, read-only).' },
         deal_stage:       { type: 'string', description: 'DEALS SEARCH: stage label (e.g. "New Business Meetings") or internal stage id.' },
         pipeline:         { type: 'string', description: 'DEALS SEARCH: pipeline id (from LIST_PIPELINES).' },
         deal_id:          { type: 'string', description: 'DEALS GET_CONTACTS: deal id.' },

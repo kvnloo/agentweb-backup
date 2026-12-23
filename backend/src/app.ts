@@ -16,6 +16,7 @@ import adminRoutes from "./routes/admin";
 import adminUsageRoutes from "./routes/adminUsage";
 import adminZomaScoreboardRoutes from "./routes/adminZomaScoreboard";
 import adminZomaReferralsRoutes from "./routes/adminZomaReferrals";
+import adminHubspotActivityRoutes from "./routes/adminHubspotActivitySync";
 import adminKnowledgeApiKeysRoutes from "./routes/adminKnowledgeApiKeys";
 import mcpUsageAdminRoutes from "./routes/mcpUsageAdmin";
 import adminV0CreditsRoutes from "./routes/adminV0Credits";
@@ -53,6 +54,7 @@ import gtmPlanRoutes from "./routes/gtmPlan";
 import crmRoutes from "./routes/crm";
 import crmCompaniesRoutes from "./routes/crmCompanies";
 import sequenceRoutes from "./routes/sequences";
+import callListExportRoutes from "./routes/callListExport";
 import crmPublicRoutes from "./routes/crmPublic";
 import subscriptionRoutes from "./routes/subscription";
 import booksRoutes from "./routes/books";
@@ -64,6 +66,7 @@ import lumaAuthRoutes from "./routes/lumaAuth";
 import smartleadAuthRoutes from "./routes/smartleadAuth";
 import stackadaptAuthRoutes from "./routes/stackadaptAuth";
 import smartleadPushRoutes from "./routes/smartleadPush";
+import outreachPauseRoutes from "./routes/outreachPause";
 import smartleadWebhookRoutes, { smartleadWebhookPreParse } from "./routes/smartleadWebhook";
 import lemlistAuthRoutes from "./routes/lemlistAuth";
 import lemlistRoutes from "./routes/lemlist";
@@ -96,6 +99,7 @@ import hubspotAuthRoutes from "./routes/hubspotAuth";
 import attioAuthRoutes from "./routes/attioAuth";
 import crmSyncRoutes from "./routes/crmSync";
 import adsThresholdsRoutes from "./routes/adsThresholds";
+import paidAdsDashboardRoutes from "./routes/paidAdsDashboard";
 import outcomeLedgerRoutes from "./routes/outcomeLedger";
 import crmWebhookRoutes from "./routes/crmWebhook";
 import mcpServersRoutes, { mcpOAuthPublicRouter } from "./routes/mcpServers";
@@ -474,6 +478,7 @@ app.use("/api/admin/agent-runs", authenticateAgentRunsSecretOrAdmin(agentRunsRou
 app.use("/api/admin", adminZomaScoreboardRoutes);
 app.use("/api/admin", adminZomaActivationRoutes);
 app.use("/api/admin", adminZomaReferralsRoutes);
+app.use("/api/admin", adminHubspotActivityRoutes); // HubSpot activity sync: per-account settings, status, kill switch (authenticateToken + isAdmin inside)
 app.use("/api/admin", adminKnowledgeApiKeysRoutes); // ENG-3250: admin-minted knowledge keys (authenticateToken + isAdmin inside)
 app.use("/api/admin", adminRoutes);
 app.use("/api/admin", adminUsageRoutes);
@@ -548,8 +553,10 @@ app.use("/api/crm", crmWebhookRoutes);  // per-list webhook URLs — must be aft
 // mounted BEFORE crmRoutes which applies authenticateToken to everything.
 import apolloWebhookRoutes from "./routes/apolloWebhook";
 app.use("/api/crm/webhooks/apollo", apolloWebhookRoutes);
+app.use("/api/outreach-pause", outreachPauseRoutes); // ENG-3401: account-level outreach pause (agents may pause; only an owner or admin resumes)
 app.use("/api/crm/smartlead-push", smartleadPushRoutes);  // before the main crm routes
 app.use("/api/crm/sequences", sequenceRoutes);
+app.use("/api/crm/call-list", callListExportRoutes); // call list export (sequence or lists, with outreach status); before the main crm routes
 app.use("/api/crm/companies", crmCompaniesRoutes);
 app.use("/api/crm", crmRoutes);
 // ENG-1100 — caller-scoped, Super Premium-gated recap read paths (ENG-711 consumer).
@@ -558,6 +565,7 @@ app.use("/api/recap", recapRoutes);
 // ENG-918 — per-account ads-detection thresholds. Every route authenticates and re-derives
 // ad-account ownership from the caller's own connected accounts; see the route file's header.
 app.use("/api/ads-thresholds", adsThresholdsRoutes);
+app.use("/api/ads/dashboard", paidAdsDashboardRoutes);
 // ENG-1550 — outcome ledger. Read is owner-scoped like ads-thresholds; record/score are
 // admin-only — a recommendation is the agent's own prediction, not a customer-set value. See the
 // route file's header.

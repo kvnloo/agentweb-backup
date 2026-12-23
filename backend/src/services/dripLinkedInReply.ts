@@ -6,12 +6,21 @@ import { NativeMailCheckDeferredError } from './dripNativeMailCheck';
 import { linkedInOutreachService } from './linkedInOutreachService';
 import { accountMemberId, backingOffMs, linkedInErrorKind, looksLikeLinkedInPersonId, type MemberIdCache, ProfileReadHeldError, readLinkedInProfile } from './dripLinkedInReads';
 import { hasInviteStep, isLinkedInStep } from '../utils/linkedInStep';
+import { classifyMailFailure } from './mailFailureClass';
+import { mailboxLabel } from './mailboxHoldWording';
 
 /** We could not tell whether the lead answered on LinkedIn: the step waits under the rules of an unreadable mailbox (see the worker). */
 export class LinkedInReplyUnreadableError extends NativeMailCheckDeferredError {
-  /** `retryMs`: when to look again, when that is known (the account's back-off ends then); otherwise the worker's own wait for an unreadable account. */
-  constructor(reason: string, accountLevel: boolean, readonly retryMs?: number) {
-    super(reason, accountLevel);
+  /**
+   * `retryMs`: when to look again, when that is known (the account's back-off ends then); otherwise the worker's own wait for an unreadable account.
+   * B1-M: `source.accountId`: the account that was read (when one was picked), so the hold names it.
+   */
+  constructor(reason: string, accountLevel: boolean, readonly retryMs?: number, source: { accountId?: string | null } = {}) {
+    const failure = classifyMailFailure({ name: 'LinkedInReplyUnreadableError', message: reason, accountLevel }, 'linkedin');
+    super(reason, accountLevel, false, {
+      ...failure,
+      ...(source.accountId ? { account: { provider: 'linkedin' as const, accountId: source.accountId, label: mailboxLabel('linkedin') } } : {}),
+    });
     this.name = 'LinkedInReplyUnreadableError';
     this.message = `Could not verify replies on LinkedIn: ${reason}`;
   }
@@ -22,10 +31,15 @@ export { linkedInErrorKind } from './dripLinkedInReads';
 export interface LinkedInReply { id: string; provider_id: string; text: string | null; timestamp: string }
 
 /** The account whose conversations with this lead can be trusted, or null. `strict`: one that is proven signed in. */
+/** The LinkedIn account that wrote to this lead: the enrollment's, else the account of the last LinkedIn step it passed. */
+function accountThatWrote(enrollment: SequenceEnrollment, sequence: DripSequence): string | undefined {
+  const passed = (sequence.steps ?? []).slice(0, enrollment.currentStep).filter((s) => isLinkedInStep(s) && s.linkedInAccountId);
+  return enrollment.linkedInAccountId ?? passed[passed.length - 1]?.linkedInAccountId ?? undefined;
+}
+
 export async function accountToRead(enrollment: SequenceEnrollment, sequence: DripSequence, strict: boolean, memberIds?: MemberIdCache): Promise<string | null> {
   const { resolveLinkedInAccountForWrite } = await import('./agentMode/linkedInDailyVolumeGate');
-  const passed = (sequence.steps ?? []).slice(0, enrollment.currentStep).filter((s) => isLinkedInStep(s) && s.linkedInAccountId);
-  const wrote = enrollment.linkedInAccountId ?? passed[passed.length - 1]?.linkedInAccountId;
+  const wrote = accountThatWrote(enrollment, sequence);
   if (wrote && await resolveLinkedInAccountForWrite(enrollment.userId, wrote)) {
     const state = await linkedInOutreachService.probeAccountSession(wrote);
     if (state === 'connected' || (state === 'unknown' && !strict)) return wrote;
@@ -55,6 +69,8 @@ export async function findLinkedInReply(
   chat?: { id: string; type?: number },
   /** The pass's member-id lookups (the reply watch has its own; the worker's by default). */
   memberIds?: MemberIdCache,
+  /** B1-M: told the accounts whose conversations with this lead were just read (the one read, and the one that wrote when that is another). */
+  onRead?: (accountIds: string[]) => void,
 ): Promise<LinkedInReply | null> {
   const invites = hasInviteStep(sequence.steps);
   const inTouch = !!enrollment.lastLinkedInSentAt || !!enrollment.linkedInAccountId;
@@ -63,15 +79,17 @@ export async function findLinkedInReply(
   // list at once, on an account that may view only so many. The request step finds it when its turn comes. A sequence with messages only looks, as before:
   // it may be stopped by a reply in an older conversation before its first message.
   if (invites && !inTouch && !enrollment.linkedInProviderId) return null;
+  let readOn: string | null = null; // B1-M: the account being read, for a hold
   try {
     const accountId = await accountToRead(enrollment, sequence, strict, memberIds);
+    readOn = accountId;
     if (!accountId) {
-      if (strict) throw new LinkedInReplyUnreadableError('the LinkedIn account that wrote to this lead is not connected', true);
+      if (strict) throw new LinkedInReplyUnreadableError('the LinkedIn account that wrote to this lead is not connected', true, undefined, { accountId: accountThatWrote(enrollment, sequence) });
       return null;
     }
     // In a sequence with a request, nothing is read on an account LinkedIn refused a moment ago, for anybody, until the back-off is over; nothing is sent meanwhile.
     const off = strict ? backingOffMs(accountId) : 0;
-    if (off > 0) throw new LinkedInReplyUnreadableError('LinkedIn is not accepting requests from this account for now', true, off);
+    if (off > 0) throw new LinkedInReplyUnreadableError('LinkedIn is not accepting requests from this account for now', true, off, { accountId });
     let providerId = enrollment.linkedInProviderId;
     if (!providerId && linkedInUrl) {
       // Counted against the account's reads in a sequence with a request; read as before in one with messages only.
@@ -86,15 +104,19 @@ export async function findLinkedInReply(
     }
     if (!providerId) return null;
     const enrolledAt = new Date(enrollment.enrolledAt).getTime();
+    const wasRead = () => { try { onRead?.([...new Set([accountId, accountThatWrote(enrollment, sequence)].filter((a): a is string => !!a))]); } catch { /* a listener never fails the read */ } };
     if (!invites) {
-      // A sequence with messages only judges as before.
+      // A sequence with messages only judges as before, except that a LinkedIn event ("accepted your invitation", a reaction) is not a message the lead
+      // wrote (ENG-3401 AR), the same rule as the request path below.
       const messages = await linkedInOutreachService.getMessagesWithContact(providerId, accountId);
-      const replies = messages.filter((m) => m.is_sender === 0 && new Date(m.timestamp).getTime() > enrolledAt);
+      wasRead();
+      const replies = messages.filter((m) => m.is_sender === 0 && m.is_event !== 1 && new Date(m.timestamp).getTime() > enrolledAt);
       return replies.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))[0] ?? null;
     }
     const messages = chat
       ? await linkedInOutreachService.getMessagesInChat(chat.id, chat.type)
       : await linkedInOutreachService.getMessagesWithContact(providerId, accountId, { oneToOne: true });
+    wasRead();
     // Our own LinkedIn member, as the account reading says now (what we wrote carries its id); the one stored when we wrote only when that lookup fails.
     // `is_sender` has been wrong before, so the sender decides.
     const live = await accountMemberId(accountId, memberIds);
@@ -111,7 +133,7 @@ export async function findLinkedInReply(
     return replies.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))[0] ?? null;
   } catch (err: any) {
     if (err instanceof LinkedInReplyUnreadableError) throw err;
-    if (strict) throw new LinkedInReplyUnreadableError(String(err?.message ?? err), err instanceof ProfileReadHeldError ? err.accountLevel : linkedInErrorKind(err) !== 'recipient');
+    if (strict) throw new LinkedInReplyUnreadableError(String(err?.message ?? err), err instanceof ProfileReadHeldError ? err.accountLevel : linkedInErrorKind(err) !== 'recipient', undefined, { accountId: readOn ?? accountThatWrote(enrollment, sequence) });
     console.error(`[dripWorker] LinkedIn reply check failed for enrollment ${enrollment.enrollmentId}:`, err);
     return null; // as before: an unreadable LinkedIn does not hold this sequence
   }

@@ -446,20 +446,25 @@ function videoResult(videoId: string, st: { status: string; thumbnail_url?: stri
   }
   if (st.status === 'processing') {
     // ENG-2931: still processing is not a confirmed upload outcome, so never success.
+    // ENG-3571: own next_step, because the shared one for UNCONFIRMED / MISMATCH says to GET the object, which does not fit a video.
+    const next_step = `Do not create the creative yet. Re-check with AD_CREATIVE UPLOAD_VIDEO and params.video_id = "${videoId}" (no video_url) in a minute.`;
     return {
       success: false,
       verification: 'UNCONFIRMED',
       video_id: videoId,
       video_status: 'processing',
-      message: `Video ${videoId} is uploaded but Meta is still processing it. Do not create the creative yet. Re-check with AD_CREATIVE UPLOAD_VIDEO and params.video_id = "${videoId}" (no video_url) in a minute.`,
+      message: `Video ${videoId} is uploaded but Meta is still processing it. ${next_step}`,
+      next_step,
     };
   }
+  const next_step = 'Check the file (MP4/MOV, H.264) and upload it again.';
   return {
     success: false,
     verification: 'MISMATCH',
     video_id: videoId,
     video_status: st.status,
-    message: `Meta could not process video ${videoId}${st.error ? `: ${st.error}` : ''}. Check the file (MP4/MOV, H.264) and upload it again.`,
+    message: `Meta could not process video ${videoId}${st.error ? `: ${st.error}` : ''}. ${next_step}`,
+    next_step,
   };
 }
 
@@ -499,7 +504,7 @@ export async function executeMetaToolkitCreative(userId: string, rawArgs: any, d
     const { fetchUrl } = await resolveAssetUrl(userId, params.image_url, 'image', deps);
     const result = await deps.uploadImage(userId, fetchUrl, accountId);
     if (!result?.success || !result.image_hash) {
-      return { success: false, status: 'FAILED', message: String(result?.message || result?.error || 'Meta did not accept the image.'), meta_error: result?.meta_error };
+      return { success: false, status: 'FAILED', failed_step: 'UPLOAD IMAGE', message: String(result?.message || result?.error || 'Meta did not accept the image.'), meta_error: result?.meta_error };
     }
     return {
       success: true,
@@ -520,7 +525,7 @@ export async function executeMetaToolkitCreative(userId: string, rawArgs: any, d
     const result = await deps.uploadVideo(userId, fetchUrl, accountId);
     const videoId = result?.video?.id ? String(result.video.id) : '';
     if (!result?.success || !videoId) {
-      return { success: false, status: 'FAILED', message: String(result?.message || result?.error || 'Meta did not accept the video.') };
+      return { success: false, status: 'FAILED', failed_step: 'UPLOAD VIDEO', message: String(result?.message || result?.error || 'Meta did not accept the video.') };
     }
     return videoResult(videoId, await waitForVideo(userId, accountId, videoId, deps, true));
   }
@@ -690,7 +695,7 @@ async function createCreative(userId: string, accountId: string, input: any, dep
     };
   }
   if (!result?.success || result?.blocked || result?.throttled) {
-    return { success: false, status: 'FAILED', message: String(result?.error || result?.message || 'Meta did not create the creative.') };
+    return { success: false, status: 'FAILED', failed_step: 'CREATE AD_CREATIVE', message: String(result?.error || result?.message || 'Meta did not create the creative.') };
   }
   if (!createdId) {
     return {

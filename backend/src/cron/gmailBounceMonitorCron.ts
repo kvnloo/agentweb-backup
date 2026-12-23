@@ -11,7 +11,7 @@ import { userDb } from '../services/db';
 import { gmailService } from '../services/gmailService';
 import { sweepGmailBounces } from '../services/gmailBounceSweep';
 import { sweepGmailOptOuts } from '../services/gmailOptOutSweep';
-import { getReplyOptOutMode, getReplyStopMode, type ReplyOptOutMode } from '../services/replyOptOutMode';
+import { getReplyOptOutMode, getReplyStopMode, getReplyStopModeForUsers, markScopesListed, ReplyStopScopesUnreadableError, type ReplyOptOutMode } from '../services/replyOptOutMode';
 import { isEvaluationUser } from '../services/evaluationPolicy';
 import { isCronEnabled } from '../utils/instanceState';
 
@@ -44,9 +44,13 @@ const lastComplete = new Map<string, number>();
 
 let optOutRunning = false;
 
-const readModes = async (): Promise<{ mode: ReplyOptOutMode; stopMode: ReplyOptOutMode }> => {
-  const [mode, stopMode] = await withTimeout(Promise.all([getReplyOptOutMode(), getReplyStopMode()]), 30 * 1000);
-  return { mode, stopMode: stopMode === 'unknown' ? 'off' : stopMode };
+/**
+ * The two settings. With `userId`, the stop mode for that mailbox owner's scopes (CAN, temporary: `reply_stops_outreach_mark_scopes`); without, the global one.
+ * `anyListed`: some scope is listed, so a pass whose global settings are both off still reads the mailboxes of listed owners.
+ */
+const readModes = async (userId?: string): Promise<{ mode: ReplyOptOutMode; stopMode: ReplyOptOutMode; anyListed: boolean }> => {
+  const [mode, stopMode, anyListed] = await withTimeout(Promise.all([getReplyOptOutMode(), userId ? getReplyStopModeForUsers([userId]) : getReplyStopMode(), markScopesListed()]), 30 * 1000);
+  return { mode, stopMode: stopMode === 'unknown' ? 'off' : stopMode, anyListed };
 };
 
 interface Mailbox { userId: string; accountId: string }
@@ -59,12 +63,22 @@ async function runOptOutPass(mailboxes: Mailbox[], now: Date): Promise<void> {
   let mode: ReplyOptOutMode = 'off';
   let stopMode: ReplyOptOutMode = 'off';
   try {
-    ({ mode, stopMode } = await readModes());
-    if (mode === 'off' && stopMode === 'off') return;
+    let anyListed: boolean;
+    ({ mode, stopMode, anyListed } = await readModes());
+    if (mode === 'off' && stopMode === 'off' && !anyListed) return;
     for (const { userId, accountId } of mailboxes) {
       if (!isCronEnabled()) break; // the server is shutting down: the next one reads the same window
-      ({ mode, stopMode } = await readModes()); // read again for each mailbox: switching it off stops a pass that is under way
-      if (mode === 'off' && stopMode === 'off') break;
+      try {
+        ({ mode, stopMode, anyListed } = await readModes(userId)); // read again for each mailbox: switching it off stops a pass that is under way
+      } catch (error) {
+        // CAN (r1 B1): a scope is listed and this owner's scopes cannot be read, so whether their replies are judged as mark cannot be told. Their mailbox is left for the next run
+        // (nothing is marked seen, its window is kept); the other mailboxes go on.
+        if (!(error instanceof ReplyStopScopesUnreadableError)) throw error;
+        totals.failed++;
+        console.error(`${TAG} Opt-out pass: the scopes of a mailbox owner could not be read; their mailbox is left for the next run`);
+        continue;
+      }
+      if (mode === 'off' && stopMode === 'off') { if (anyListed) continue; break; } // CAN: only this owner's scopes are not listed
       const flight = `${userId}|${accountId}`;
       if (optOutInFlight.has(flight)) continue;
       try {

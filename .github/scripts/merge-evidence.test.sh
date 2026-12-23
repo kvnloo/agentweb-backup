@@ -96,6 +96,9 @@ if [ "$sub" = "api" ]; then
       # Cases that mean to exercise the new rule set files.txt explicitly.
       emit_file files.txt files_exit 'partner-portal/src/App.tsx'
       ;;
+    *issues/*/comments*)
+      emit_file comments.json comments_exit '[]'
+      ;;
     *compare/*)
       # ENG-1003: what the base branch gained since this PR diverged. Emitted
       # as raw JSON, not a projected list, because the gate reads two things
@@ -1161,10 +1164,21 @@ d="$(new_fixture_dir)"
 pr_view "${d}" 'MERGEABLE'
 checkruns "${d}" '[
   {"name":"Detect changed projects","status":"completed","conclusion":"success"},
-  '"$(opslane_live '2026-11-06T03:12:22Z')"'
+  '"$(opslane_live '2026-11-06T02:42:22Z')"'
 ]'
 MERGE_EVIDENCE_NOW="${eng2833_now}" run_gate "${d}"
 check 'ENG-2833: Opslane in_progress past the threshold does not block' 0 'VERDICT: PASS'
+check 'ENG-3509: the dropped run is logged with the 60 minute default' 0 'ignored 1 Opslane check-run(s) still running after 60m'
+
+# ENG-3509 — healthy runs take up to 39 minutes; 45 minutes is still testing.
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" '[
+  {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+  '"$(opslane_live '2026-11-06T02:57:57Z')"'
+]'
+MERGE_EVIDENCE_NOW="${eng2833_now}" run_gate "${d}"
+check 'ENG-3509: an Opslane run 45 minutes in still holds' 2 'PENDING'
 
 d="$(new_fixture_dir)"
 pr_view "${d}" 'MERGEABLE'
@@ -1983,6 +1997,102 @@ checkruns "${d}" "${PORTAL_HEALTHY_RUNS}"
 changed_files "${d}" 'src/pages/Settings.tsx'
 run_gate_repo "${d}" "${PORTAL_REPO}" MERGE_EVIDENCE_DRAFT_JOB='Renamed job'
 check 'ENG-3481: MERGE_EVIDENCE_DRAFT_JOB overrides the portal default and fails closed' 3 "'Renamed job' is not present"
+
+# ---------------------------------------------------------------------------
+# ENG-3493 — a draft-time run can have the higher check-suite id
+# ---------------------------------------------------------------------------
+#
+# agentweb#4650 at b7d8dbcf9, trimmed: a push to the draft and the ready flip
+# started two Build runs in the same second. Both completed, so neither is
+# superseded, and the draft-time run (all skipped) got the higher suite id.
+
+# race_runs <discriminator conclusion> <backend build conclusion> of the ready run
+race_runs() {
+  printf '[
+    {"id":157186829022,"app":{"id":15368},"check_suite":{"id":137576182381},"name":"Backend build","status":"completed","conclusion":"skipped"},
+    {"id":157186827775,"app":{"id":15368},"check_suite":{"id":137576182381},"name":"Detect changed projects","status":"completed","conclusion":"skipped"},
+    {"id":157186979641,"app":{"id":15368},"check_suite":{"id":137576179751},"name":"Backend build","status":"completed","conclusion":"%s"},
+    {"id":157186819799,"app":{"id":15368},"check_suite":{"id":137576179751},"name":"Detect changed projects","status":"completed","conclusion":"%s"},
+    {"id":157186822423,"app":{"id":15368},"check_suite":{"id":137576182184},"name":"dev.md fragment guard","status":"completed","conclusion":"success"}
+  ]' "$2" "$1"
+}
+
+RACE_WFRUNS='[
+  {"id":50920214342,"workflow_id":191827888,"run_number":9001,"run_attempt":1,"status":"completed","conclusion":"success","check_suite_id":137576179751},
+  {"id":50920215386,"workflow_id":191827888,"run_number":9002,"run_attempt":1,"status":"completed","conclusion":"skipped","check_suite_id":137576182381}
+]'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "$(race_runs success success)"
+workflowruns "${d}" "${RACE_WFRUNS}"
+changed_files "${d}" 'backend/src/__tests__/eng3372.zomaErrorPageBoundary.test.ts'
+run_gate_repo "${d}" 'AgentWebPro/agentweb'
+check 'ENG-3493: a newer draft-time run does not hide a green ready run' 0 'VERDICT: PASS'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "$(race_runs success failure)"
+workflowruns "${d}" "${RACE_WFRUNS}"
+changed_files "${d}" 'backend/src/index.ts'
+run_gate_repo "${d}" 'AgentWebPro/agentweb'
+check 'ENG-3493: a failed ready run behind a newer draft-time run is FAIL' 1 'Backend build (failure)'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "$(race_runs cancelled skipped)"
+workflowruns "${d}" "${RACE_WFRUNS}"
+changed_files "${d}" 'backend/src/index.ts'
+run_gate_repo "${d}" 'AgentWebPro/agentweb'
+check 'ENG-3493: a cancelled ready discriminator is still NO_EVIDENCE' 3 'was CANCELLED'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "$(race_runs skipped skipped)"
+workflowruns "${d}" "${RACE_WFRUNS}"
+changed_files "${d}" 'backend/src/index.ts'
+run_gate_repo "${d}" 'AgentWebPro/agentweb'
+check 'ENG-3493: two draft-time runs and no real one is NO_EVIDENCE' 3 'is a draft-time run'
+
+# ---------------------------------------------------------------------------
+# ENG-3522 — a QA Fail comment blocks the merge
+# ---------------------------------------------------------------------------
+
+# qa_comment <created_at> <author_association> <body>
+qa_comment() {
+  jq -nc --arg at "$1" --arg who "$2" --arg body "$3" \
+    '{created_at: $at, author_association: $who, body: $body, html_url: ("https://example.test/c/" + $at)}'
+}
+
+# qa_case <description> <expected exit> <expected output> <comments.json body>
+qa_case() {
+  d="$(new_fixture_dir)"
+  pr_view "${d}" 'MERGEABLE'
+  checkruns "${d}" "${HEALTHY_RUNS}"
+  printf '%s' "$4" >"${d}/comments.json"
+  run_gate "${d}"
+  check "ENG-3522: $1" "$2" "$3"
+}
+
+FAIL_1="$(qa_comment 2026-12-22T08:22:03Z MEMBER 'QA: Fail — two people get no link')"
+PASS_2="$(qa_comment 2026-12-22T09:00:00Z MEMBER 'QA: Pass — backend-only')"
+
+qa_case 'a green PR whose newest QA verdict is Fail is FAIL and links it' 1 'https://example.test/c/2026-12-22T08:22:03Z' "[${FAIL_1}]"
+qa_case 'a bold verdict is read too' 1 'VERDICT: FAIL' "[$(qa_comment 2026-12-22T08:22:03Z MEMBER '**QA: Fail** — broken')]"
+qa_case 'a later Pass clears the Fail' 0 'VERDICT: PASS' "[${FAIL_1},${PASS_2}]"
+qa_case 'a Fail on the second page is newer than a Pass on the first' 1 'VERDICT: FAIL' "[$(qa_comment 2026-12-22T07:00:00Z MEMBER 'QA: Pass')][${FAIL_1}]"
+qa_case '"QA: Running" after a Fail is not a verdict' 1 'VERDICT: FAIL' "[${FAIL_1},$(qa_comment 2026-12-22T09:00:00Z MEMBER 'QA: Running smoke test')]"
+qa_case 'a Fail from someone without repo access is ignored' 0 'VERDICT: PASS' "[$(qa_comment 2026-12-22T08:22:03Z NONE 'QA: Fail')]"
+qa_case 'text that only mentions a QA Fail is ignored' 0 'VERDICT: PASS' "[$(qa_comment 2026-12-22T08:22:03Z MEMBER 'Fixed the QA: Fail above')]"
+qa_case 'a Block is named and does not stop the merge' 0 'NOT blocking: the newest QA verdict is Block' "[$(qa_comment 2026-12-22T08:22:03Z MEMBER 'QA: Block — no preview')]"
+qa_case 'an unparseable comment list is ERROR, never PASS' 4 'VERDICT: ERROR' '{"message":"Bad credentials"}'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "${HEALTHY_RUNS}"
+echo 1 >"${d}/comments_exit"
+run_gate "${d}"
+check 'ENG-3522: unreadable comments are ERROR, never PASS' 4 'a QA Fail cannot be ruled out'
 
 printf '\n%s tests, %s failed\n' "${TESTS_RUN}" "${TESTS_FAILED}"
 [ "${TESTS_FAILED}" -eq 0 ]

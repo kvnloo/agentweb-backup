@@ -16,7 +16,7 @@ jest.mock('../services/db', () => ({
 }));
 
 import jwt from 'jsonwebtoken';
-import { getUserFromToken } from '../middleware/auth';
+import { authenticateToken, getUserFromToken } from '../middleware/auth';
 import { userDb } from '../services/db';
 
 const ADMIN = { userId: 'admin-1', email: 'admin@example.com', isAdmin: true, roles: [] };
@@ -164,5 +164,32 @@ describe('ENG-1506 — delegate tokens are revocable', () => {
     );
     const result = await getUserFromToken(reqWith(token));
     expect(result.user).toBeNull();
+  });
+});
+
+describe('delegateInfo.viaStaffPortal (company mailing address): only a marked token from a delegator who is still a non-contractor admin', () => {
+  const marked = (extra: Record<string, unknown> = {}) => delegateToken({ delegateAccess: {
+    via: 'staff_portal', adminUserId: 'admin-1', adminEmail: 'admin@example.com', targetUserId: 'target-1', targetEmail: 'customer@example.com', ...extra } });
+  async function delegateInfoFor(token: string, admin: any = ADMIN): Promise<any> {
+    (userDb.getUserById as jest.Mock).mockImplementation(async (id: string) => (id === 'admin-1' ? admin : target()));
+    const req: any = reqWith(token);
+    const next = jest.fn();
+    await authenticateToken(req, { status: jest.fn().mockReturnThis(), json: jest.fn() } as any, next);
+    expect(next).toHaveBeenCalled();
+    return req.delegateInfo;
+  }
+
+  it('a marked token from an admin: true', async () => {
+    expect(await delegateInfoFor(marked())).toMatchObject({ isDelegated: true, viaStaffPortal: true, adminEmail: 'admin@example.com' });
+  });
+  it('an unmarked token (agent client_id, older token): false', async () => {
+    expect(await delegateInfoFor(delegateToken())).toMatchObject({ isDelegated: true, viaStaffPortal: false });
+  });
+  it('a marked token whose delegator is now a contractor and no longer an admin: false', async () => {
+    const contractor = { ...ADMIN, isAdmin: false, roles: ['contractor'], contractorAssignedUserIds: ['target-1'] };
+    expect(await delegateInfoFor(marked(), contractor)).toMatchObject({ isDelegated: true, isContractor: true, viaStaffPortal: false });
+  });
+  it('a token with another via value: false', async () => {
+    expect(await delegateInfoFor(marked({ via: 'mcp' }))).toMatchObject({ isDelegated: true, viaStaffPortal: false });
   });
 });

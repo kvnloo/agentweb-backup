@@ -29,7 +29,7 @@ jest.mock('../services/googleAdsService', () => ({
 import { googleAdsService } from '../services/googleAdsService';
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
-import { isDatabricksAllowedCall } from '../mcp/zomaDatabricksReadOnly';
+import { needsDatabricksApproval } from '../mcp/zomaDatabricksApproval';
 import { isZomaPublishWrite } from '../mcp/zomaBilling';
 import { youtubeAdsWritesEnabled } from '../mcp/zomaToolDefinitions';
 import { refuseYouTubeWriteWhenNotOffered } from '../mcp/youtubeAdsToolkitManifest';
@@ -350,8 +350,8 @@ describe('the gateway: scope, paywall, read mode and Databricks', () => {
     expect(isZomaPublishWrite('google_ads', { entity_type: 'CAMPAIGN', action: 'UPDATE', status: 'PAUSED' })).toBe(false);
     expect(isZomaPublishWrite('google_ads', createArgs())).toBe(false);
     expect(isZomaPublishWrite('google_ads', { status: ['ENABLED'] })).toBe(false); // the shape check refuses it; it must not be mistaken for a paused write
-    expect(isDatabricksAllowedCall('youtube_ads_write', WRITE_CALL)).toBe(false);
-    expect(isDatabricksAllowedCall('youtube_ads_read', { customer_id: CID, entity_type: 'CAMPAIGN', action: 'LIST' })).toBe(true);
+    // From Databricks, a YouTube write needs the user's approval (deny-by-default: not known to be spend-neutral).
+    expect(needsDatabricksApproval('youtube_ads_write', WRITE_CALL)).toBe(true);
   });
 });
 

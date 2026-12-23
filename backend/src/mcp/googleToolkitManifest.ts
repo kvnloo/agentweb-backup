@@ -108,7 +108,7 @@ const GOOGLE_ADS_WRITE_DESCRIPTION =
   'CAMPAIGN/AD_GROUP UPDATE: status is sent alone; a rename, network change or ad-group max CPC change is its own preview showing current vs new (cpc_bid also in micros). ' +
   'CAMPAIGN_CONVERSION_GOAL UPDATE (resource_name from LIST, biddable boolean only): preview shows campaign, category, origin and current/new biddable. ' +
   `${GOOGLE_PREVIEW_CONFIRM} ` +
-  'New campaigns and ad groups are always created PAUSED; enabling (status=ENABLED) is its own separate preview and approval. ' +
+  'New campaigns and ad groups are always created PAUSED; enabling (status=ENABLED) is its own separate preview and approval. Check intended Search ad groups, keywords and ads or Performance Max asset groups separately. ENABLED is not proof of delivery; check impressions. ' +
   'Budgets are in MAJOR units of the account currency (amount: 50 = $50.00/day); the preview echoes the micros. ' +
   'A shared budget (explicitly_shared) caps every campaign attached to it; the preview names how many. ' +
   'KEYWORD ADD (ad_group_resource_name, keywords[{text, matchType BROAD|PHRASE|EXACT}]) / UPDATE (criterion_resource_name, status) / ' +

@@ -1313,6 +1313,10 @@ export async function linkedinOutreach(
   // ENG-3401: a send to a CRM lead (list_id + lead_id, or found by profile_url) is refused when the lead is do-not-contact or replied to our outreach; while that
   // setting stops anybody, a send by provider id alone is refused too (nobody to look up).
   if (action === 'send-invite' || action === 'send-message' || action === 'send-inmail') {
+    // ENG-3401: the account-level outreach pause stops every LinkedIn invitation, message and InMail while it is on (asked first: it needs no lookup).
+    const { outreachPauseRefusal } = await import('../../services/outreachPause');
+    const paused = await outreachPauseRefusal([userId]);
+    if (paused) return { success: false, blocked: true, code: paused.code, error: paused.message };
     const { linkedInLeadRefusal } = await import('../../services/outreachStop');
     const refusal = await linkedInLeadRefusal(userId, args.list_id, args.lead_id, profile_url);
     if (refusal) return refusal;

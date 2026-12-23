@@ -27,11 +27,11 @@ import { getBackendUrl } from './oauth/authChallenge';
 import { zomaMcpStateClaims } from './zomaSetupLinks';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import { getMcpUserUsage, type McpUserUsage } from '../services/mcpUsageEventsService';
-import { getAccessiblePageIds, getMetaAdsNoPagesMessage, getMetaPagesAccessState } from '../utils/metaAdsScope';
+import { getAccessiblePageIds, getMetaAdsNoPagesMessage, getMetaPagesAccessState, META_ADS_ASSET_ACCESS_MESSAGE } from '../utils/metaAdsScope';
 import { META_BUSINESS_PAGES_SETTINGS_URL } from './metaPageAccessRefusal';
 import {
   GOOGLE_ADS_PROVIDER, googleToolkitEnabled, LINKEDIN_ADS_PROVIDER, LINKEDIN_READ_SCOPES_NEEDED, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled,
-  linkedInConnectionHolds, LINKEDIN_WRITE_SCOPE_NEEDED, META_PROVIDER, metaConnectionIsUsable, X_ADS_PROVIDER, xAdsToolkitEnabled, ZOMA_PROVIDERS, type ZomaPlatform, type ZomaProvider,
+  connectionGoneMessage, isOwnAccount, linkedInConnectionHolds, LINKEDIN_WRITE_SCOPE_NEEDED, META_PROVIDER, metaConnectionIsUsable, metaUnusableMessage, ownAccountsToReconnect, X_ADS_PROVIDER, xAdsToolkitEnabled, ZOMA_PROVIDERS, type ZomaPlatform, type ZomaProvider,
 } from './zomaProviders';
 
 import { linkedInAdsHiddenFrom, youtubeAdsToolkitEnabled, type ZomaToolName } from './zomaToolDefinitions';
@@ -96,6 +96,14 @@ export interface ZomaGoogleAdsAccountSummary {
   login_customer_id?: string;
 }
 
+/**
+ * ENG-3519: set only while the platform is ready: the caller's own accounts there whose login is gone while
+ * another one still works. `link` is then a connect link for them.
+ */
+interface ZomaGoneLogins {
+  needs_reconnect_account_ids?: string[];
+}
+
 export interface ZomaReadiness {
   email?: string;
   /**
@@ -108,8 +116,15 @@ export interface ZomaReadiness {
    * `reason: 'meta_reconnect_for_changes'`: a connected Meta ad account lacks a recorded
    * ads_management grant, so reads work but the write gate refuses every change on it. `link` is
    * then a reconnect link (auth_type=rerequest) and setup is not "All set".
+   * `reason: 'meta_ad_account_not_shared'` (ENG-3516): none of the person's own connected ad accounts
+   * (`not_shared_account_ids`) was shared with them in Meta, and every login is still valid.
+   * An admin fixes that in Meta Business Settings, so there is no `link`.
    */
-  meta: { ready: boolean; accounts: ZomaMetaAccountSummary[]; link?: string; reason?: 'meta_reconnect_for_changes'; reconnect_account_ids?: string[] };
+  meta: {
+    ready: boolean; accounts: ZomaMetaAccountSummary[]; link?: string;
+    reason?: 'meta_reconnect_for_changes' | 'meta_ad_account_not_shared';
+    reconnect_account_ids?: string[]; not_shared_account_ids?: string[];
+  } & ZomaGoneLogins;
   /**
    * ENG-2823/ENG-2973: always present. While the Google Ads provider is disabled
    * (ZOMA_GOOGLE_ENABLED off) it is `{ available: false, ready: false, accounts: [],
@@ -123,7 +138,7 @@ export interface ZomaReadiness {
     link?: string;
     writes_enabled: boolean;
     reason?: 'google_ads_provider_disabled';
-  };
+  } & ZomaGoneLogins;
   /**
    * ENG-3142: present only while ZOMA_X_ADS_ENABLED is on (absent otherwise, so X is never
    * advertised before the flip).
@@ -134,7 +149,7 @@ export interface ZomaReadiness {
     accounts: Array<{ account_id: string; name?: string; currency?: string }>;
     link?: string;
     writes_enabled: boolean;
-  };
+  } & ZomaGoneLogins;
   /**
    * Present only while ZOMA_LINKEDIN_ADS_ENABLED is "read" or "true" (absent otherwise, so LinkedIn is
    * never advertised before the flip). Read mode: reading and reporting work, `writes_enabled` is false
@@ -150,7 +165,7 @@ export interface ZomaReadiness {
     link?: string;
     writes_enabled: boolean;
     reason?: 'linkedin_standard_tier_pending' | 'linkedin_reconnect_for_changes';
-  };
+  } & ZomaGoneLogins;
   /** Meta writes (unchanged meaning). Google writes are google_ads.writes_enabled. */
   writes_enabled: boolean;
   /**
@@ -173,9 +188,9 @@ export interface ZomaReadiness {
   /** ENG-3134: Zoma's guide. */
   docs_url?: string;
   /**
-   * A Databricks-origin connection (zomaDatabricksReadOnly.ts). Since Databricks stage 1 it can make changes
-   * that cannot raise spend, which are free, so writes_enabled ignores the payment method and nothing that only
-   * matters for turning ads on (payment method, plan) is a step. ENG-3225 had made it read-only.
+   * A Databricks-origin connection (zomaDatabricksOrigin.ts). Since Databricks stage 2 it has the same setup,
+   * plan and tools as every client; changes that can raise spend also need the user's approval in the browser
+   * (zomaDatabricksApproval.ts), which ZOMA_DATABRICKS_STATUS_NOTE explains.
    */
   databricks?: true;
   /**
@@ -462,7 +477,7 @@ export async function getZomaReadiness(
   const payment: ZomaReadiness['payment'] = zomaPaymentMethodRequired() ? { ready: false } : { ready: false, required: false };
   try {
     payment.ready = await hasPaymentMethod(user, userId, deps);
-    if (!payment.ready && mintLinks && !databricks && !restrictsInChatSelling(audience)) payment.link = await paymentSetupLink(user, userId, deps);
+    if (!payment.ready && mintLinks && !restrictsInChatSelling(audience)) payment.link = await paymentSetupLink(user, userId, deps);
   } catch (error) {
     // Fail closed: an unreadable payment state never enables writes.
     payment.ready = false;
@@ -471,9 +486,19 @@ export async function getZomaReadiness(
   }
 
   const allAccounts = await deps.listAccounts(userId);
+  const goneLogins = (provider: ZomaProvider, ready: boolean): ZomaGoneLogins => {
+    const ids = ready ? ownAccountsToReconnect(provider, allAccounts, userId, deps.now()) : [];
+    return ids.length > 0 ? { needs_reconnect_account_ids: ids } : {};
+  };
   const accounts = usableAccounts(allAccounts, META_PROVIDER, deps.now());
-  const meta: ZomaReadiness['meta'] = { ready: accounts.length > 0, accounts: accounts.map(summarize) };
-  if (!meta.ready && mintLinks) {
+  const meta: ZomaReadiness['meta'] = { ready: accounts.length > 0, accounts: accounts.map(summarize), ...goneLogins(META_PROVIDER, accounts.length > 0) };
+  // ENG-3521: a teammate's shared account says nothing about whether this person's own Meta login would work.
+  const metaAccounts = allAccounts.filter((a) => META_PROVIDER.isAdAccount(a) && isOwnAccount(a, userId));
+  if (!meta.ready && metaAccounts.length > 0 && metaAccounts.every((a) => metaUnusableMessage(a, deps.now()))) {
+    meta.reason = 'meta_ad_account_not_shared';
+    meta.not_shared_account_ids = [...new Set(metaAccounts.map((a) => META_PROVIDER.accountIds(a)[0]).filter(Boolean))];
+  }
+  if (!meta.ready && !meta.reason && mintLinks) {
     try {
       meta.link = await deps.buildMetaConnectUrl(userId);
     } catch (error) {
@@ -483,7 +508,6 @@ export async function getZomaReadiness(
 
   // A connection without a recorded ads_management grant reads fine, but the write gate refuses every
   // change on it and tells the user to get a reconnect link from zoma_status, so offer that link here.
-  // Read-only callers never change ads, so it does not apply to them.
   // ENG-3246: an asset-tier refusal (ad account not shared with this person) is not fixed by reconnecting.
   const lackingAdsPermission = meta.accounts
     .filter((a, i) => a.ads_management !== 'granted' && (accounts[i]?.config as any)?.ads_scope_tier !== 'asset')
@@ -491,18 +515,16 @@ export async function getZomaReadiness(
   if (meta.ready && lackingAdsPermission.length > 0) {
     meta.reason = 'meta_reconnect_for_changes';
     meta.reconnect_account_ids = lackingAdsPermission;
-    if (mintLinks) {
-      try {
-        meta.link = await deps.buildMetaConnectUrl(userId);
-      } catch (error) {
-        console.error('[zoma] meta reconnect link failed:', error instanceof Error ? error.message : error);
-      }
+  }
+  if (mintLinks && (meta.reason === 'meta_reconnect_for_changes' || meta.needs_reconnect_account_ids)) {
+    try {
+      meta.link = await deps.buildMetaConnectUrl(userId);
+    } catch (error) {
+      console.error('[zoma] meta reconnect link failed:', error instanceof Error ? error.message : error);
     }
   }
 
-  // Databricks can only make changes that cannot raise spend (no go-live), and those are free: no payment needed.
-  const paidOrFree = databricks || payment.ready;
-  const writes_enabled = paidOrFree && meta.ready && meta.accounts.some((a) => a.ads_management === 'granted');
+  const writes_enabled = payment.ready && meta.ready && meta.accounts.some((a) => a.ads_management === 'granted');
   let blocker = metaPageBlocker(accounts);
   if (blocker && mintLinks) {
     try {
@@ -525,9 +547,10 @@ export async function getZomaReadiness(
       available: true,
       ready: google.length > 0,
       accounts: google.map(summarizeGoogle),
-      writes_enabled: paidOrFree && google.length > 0,
+      writes_enabled: payment.ready && google.length > 0,
+      ...goneLogins(GOOGLE_ADS_PROVIDER, google.length > 0),
     };
-    if (!g.ready && mintLinks) {
+    if ((!g.ready || g.needs_reconnect_account_ids) && mintLinks) {
       try {
         g.link = await (deps.buildGoogleAdsConnectUrl ?? defaultGoogleAdsConnectUrl)(userId);
       } catch (error) {
@@ -543,9 +566,10 @@ export async function getZomaReadiness(
       available: true,
       ready: xAccounts.length > 0,
       accounts: xAccounts.map((a) => ({ account_id: String((a.config as any)?.ad_account_id ?? a.account_id), name: a.account_name, currency: (a.config as any)?.currency })),
-      writes_enabled: paidOrFree && xAccounts.length > 0,
+      writes_enabled: payment.ready && xAccounts.length > 0,
+      ...goneLogins(X_ADS_PROVIDER, xAccounts.length > 0),
     };
-    if (!x.ready && mintLinks) {
+    if ((!x.ready || x.needs_reconnect_account_ids) && mintLinks) {
       try {
         x.link = await (deps.buildXAdsConnectUrl ?? defaultXAdsConnectUrl)(userId);
       } catch (error) {
@@ -568,10 +592,11 @@ export async function getZomaReadiness(
       available: true,
       ready: readReady.length > 0,
       accounts: liAccounts.map((a) => ({ account_id: a.account_id, name: a.account_name, currency: (a.config as any)?.currency })),
-      writes_enabled: writesOn && paidOrFree && canChange,
+      writes_enabled: writesOn && payment.ready && canChange,
       ...(!writesOn ? { reason: 'linkedin_standard_tier_pending' as const } : readReady.length > 0 && !canChange ? { reason: 'linkedin_reconnect_for_changes' as const } : {}),
+      ...goneLogins(LINKEDIN_ADS_PROVIDER, readReady.length > 0),
     };
-    if (mintLinks && (!li.ready || li.reason === 'linkedin_reconnect_for_changes')) {
+    if (mintLinks && (!li.ready || li.reason === 'linkedin_reconnect_for_changes' || li.needs_reconnect_account_ids)) {
       try {
         li.link = await (deps.buildLinkedInAdsConnectUrl ?? defaultLinkedInAdsConnectUrl)(userId);
       } catch (error) {
@@ -585,25 +610,21 @@ export async function getZomaReadiness(
   if (failure && (failure.platform === 'meta' || readiness[failure.platform]?.available)) {
     readiness.connect_failure = failure;
   }
-  if (mintLinks && deps.getPlan && !databricks) {
+  if (mintLinks && deps.getPlan) {
     const plan = await deps.getPlan(userId, audience);
     if (plan) readiness.plan = plan;
-  } else if (opts.planState && deps.getPlan && !databricks && adsExperience !== null && adsExperience !== 'not_interested') {
+  } else if (opts.planState && deps.getPlan && adsExperience !== null && adsExperience !== 'not_interested') {
     // Same rule as the minting read above, so a wait never sees a plan step the plain status does not show.
     // zoma_status wait: plan state only (no Checkout session), to see a plan the user just started.
     const plan = await deps.getPlan(userId, { mintLink: false });
     if (plan) readiness.plan = plan;
   }
-  // A Databricks caller never needs a payment method: reads and its changes work without one.
-  readiness.next_step = nextStep(adsExperience, databricks ? { ready: true } : payment, meta, readiness.google_ads, readiness.x_ads, readiness.linkedin_ads, audience)
+  readiness.next_step = nextStep(adsExperience, payment, meta, readiness.google_ads, readiness.x_ads, readiness.linkedin_ads, audience)
     ?? (blocker ? formatMetaPageBlocker(blocker) : null)
     ?? (meta.reason === 'meta_reconnect_for_changes' && adsExperience !== null && adsExperience !== 'not_interested'
       ? metaReconnectForChangesText(meta.link, meta.reconnect_account_ids, meta.accounts.length)
       : null);
-  if (databricks) {
-    readiness.payment = { ready: payment.ready, required: false };
-    readiness.databricks = true;
-  }
+  if (databricks) readiness.databricks = true;
   readiness.docs_url = zomaDocsUrl(deps);
   await emitActivation(userId, ActivationStage.OnboardingStarted);
   if (meta.ready || readiness.google_ads?.ready || readiness.x_ads?.ready) await emitActivation(userId, ActivationStage.AdAccountConnected);
@@ -627,6 +648,20 @@ export function metaReconnectForChangesText(link?: string, accountIds: string[] 
       : 'Call zoma_status again for a fresh Meta reconnect link (the link could not be created just now).',
     'Tell me when it is done and I will re-check.',
   ].join('\n');
+}
+
+/** ENG-3516: what the ads tools already say for an ad account that was never shared with this person. */
+const metaNotSharedText = (meta: ZomaReadiness['meta']): string =>
+  `${META_ADS_ASSET_ACCESS_MESSAGE} Affected account: ${(meta.not_shared_account_ids ?? []).map((id) => `act_${id}`).join(', ')}.`;
+
+/** ENG-3519: the ads tools' own words for a login that is gone, plus the accounts and the link that fixes them. */
+function goneLoginLines(provider: ZomaProvider, state: ZomaGoneLogins & { link?: string }): string[] {
+  const ids = state.needs_reconnect_account_ids;
+  if (!ids) return [];
+  const affected = ids.map((id) => (provider.platform === 'meta' ? `act_${id}` : id)).join(', ');
+  return [`      ${connectionGoneMessage(provider)} Affected account: ${affected}. Reconnect ${provider.label}${
+    state.link ? ` → ${state.link}` : `. Call zoma_status again for a fresh ${provider.label} connect link (the link could not be created just now).`
+  }`];
 }
 
 /** ENG-3134: Zoma's own guide (served by the API, no AgentWeb/Emma app). */
@@ -667,7 +702,9 @@ function nextStep(
     // ENG-3134: the answer leads straight to Meta connect; a new advertiser gets the setup guide
     // after the link (same link once they have an ad account), never instead of it.
     return [
-      meta.link
+      meta.reason === 'meta_ad_account_not_shared'
+        ? metaNotSharedText(meta)
+        : meta.link
         ? `Connect Meta (Facebook login) and pick your ad account → ${meta.link}`
         : 'Call zoma_status again for a fresh Meta connect link (the link could not be created just now).',
       // ENG-3135: never fall back to the bare ads.google.com — that is Google's campaign signup.
@@ -687,7 +724,8 @@ function nextStep(
           : 'Or call zoma_status again for a fresh LinkedIn Ads connect link (the link could not be created just now).']
         : []),
       'Tell me when it is connected and I will re-check.',
-      ...(adsExperience === 'new_to_ads' ? ['', newToAdsGuideText(linkedin)] : [ZOMA_META_LOGIN_NOTE]),
+      // Both notes are about making a Meta connection, which this person already has when a reason is set.
+      ...(meta.reason ? [] : adsExperience === 'new_to_ads' ? ['', newToAdsGuideText(linkedin)] : [ZOMA_META_LOGIN_NOTE]),
     ].join('\n');
   }
   if (!payment.ready) {
@@ -731,6 +769,11 @@ export function formatZomaStatus(r: ZomaReadiness, audience: ZomaBillingAudience
     `  ${box(r.meta.ready)} Meta ad account connected${
       r.meta.accounts.length ? ` (${r.meta.accounts.map((a) => `${a.account_id}${a.currency ? `, ${a.currency}` : ''}`).join('; ')})` : ''
     }${!r.meta.ready && r.google_ads.available && r.google_ads.ready && r.meta.link ? ` → ${r.meta.link}` : ''}`,
+    // With no other platform connected, next_step already says this.
+    ...(r.meta.reason === 'meta_ad_account_not_shared' && (r.google_ads.ready || r.x_ads?.ready || r.linkedin_ads?.ready)
+      ? [`      ${metaNotSharedText(r.meta)}`]
+      : []),
+    ...goneLoginLines(META_PROVIDER, r.meta),
     ...(r.meta.reason === 'meta_reconnect_for_changes'
       ? [`  [ ] Meta permission to change ads${
         r.meta.reconnect_account_ids?.length && r.meta.reconnect_account_ids.length < r.meta.accounts.length
@@ -744,14 +787,14 @@ export function formatZomaStatus(r: ZomaReadiness, audience: ZomaBillingAudience
         r.google_ads.accounts.length
           ? ` (${r.google_ads.accounts.map((a) => `${a.customer_id}${a.currency ? `, ${a.currency}` : ''}`).join('; ')})`
           : r.google_ads.link ? ` → ${r.google_ads.link}` : ''
-      }`]
+      }`, ...goneLoginLines(GOOGLE_ADS_PROVIDER, r.google_ads)]
       : []),
     ...(r.x_ads
       ? [`  ${box(r.x_ads.ready)} X Ads account connected${
         r.x_ads.accounts.length
           ? ` (${r.x_ads.accounts.map((a) => `${a.account_id}${a.currency ? `, ${a.currency}` : ''}`).join('; ')})`
           : r.x_ads.link ? ` → ${r.x_ads.link}` : ''
-      }`]
+      }`, ...goneLoginLines(X_ADS_PROVIDER, r.x_ads)]
       : []),
     ...(r.linkedin_ads
       ? [
@@ -761,6 +804,7 @@ export function formatZomaStatus(r: ZomaReadiness, audience: ZomaBillingAudience
             : r.linkedin_ads.link ? ` → ${r.linkedin_ads.link}` : ''
         }`,
         ...(r.linkedin_ads.ready ? [`      ${linkedInAdsStatusNote(r.linkedin_ads)}`] : []),
+        ...goneLoginLines(LINKEDIN_ADS_PROVIDER, r.linkedin_ads),
       ]
       : []),
     ...(r.plan ? [formatZomaPlanLine(r.plan, getZomaBillingConfig(), audience)] : []),
@@ -802,11 +846,12 @@ export function formatZomaUsage(
   return lines.join('\n');
 }
 
-/** ENG-3225: what zoma_status tells a read-only (Databricks) caller in place of any change wording. */
+/** ENG-3225 / Databricks stage 2: what zoma_status adds for a Databricks caller (the approval step for spend-raising changes). */
 export const ZOMA_DATABRICKS_STATUS_NOTE =
-  'From Databricks, Zoma reads and reports, and makes changes that cannot raise spend: creating paused or draft items, pausing, ' +
-  'editing names, targeting and ads, and audiences. Turning ads on, budget, bid or schedule changes and deletes are not available here yet; ' +
-  'they need Zoma connected from Claude, ChatGPT, Codex or Cursor.';
+  'From Databricks, Zoma works as it does everywhere: every change is previewed first. A change that can raise spend ' +
+  '(turning ads on, budget, bid or schedule changes, boosting a post, experiments) also needs the user\'s approval: its ' +
+  'preview returns an approval_url, and when the user clicks Approve there, Zoma makes the change itself. Then repeat ' +
+  'the call with confirm=true and the preview_token to get the result.';
 
 /**
  * zoma_status wait=true: the agent hands the user a setup link (Meta, Google, X, LinkedIn, payment) and then
@@ -839,6 +884,9 @@ function setupSignature(r: ZomaReadiness, planPart?: string): string {
     // A plan that could not be read is unknown, never a state of its own.
     planPart ?? (r.plan?.check_failed ? 'plan:?' : r.plan && !r.plan.publish_enabled ? `plan:${r.plan.status}` : 'plan:ok'),
   ];
+  // Added only when a login is gone, so every other setup_state stays the same as before.
+  const gone = [r.meta, r.google_ads, r.x_ads, r.linkedin_ads].map((p) => p?.needs_reconnect_account_ids?.slice().sort() ?? null);
+  if (gone.some(Boolean)) parts.push(gone);
   return JSON.stringify(parts);
 }
 
@@ -1046,7 +1094,6 @@ export async function runZomaTool(
     return { summary: `${lead}\n\n${waited.changed ? withWaitHint(summary, readiness, setupState) : summary}`, ...readiness, setup_state: setupState, waited };
   }
   if (name === 'zoma_support_ticket') {
-    if (context.databricks) throw new ZomaNotReadyError('Support tickets are not available from Databricks.');
     const text = args && typeof args === 'object' && 'description' in args ? args.description : null;
     if (typeof text !== 'string' || !text.trim() || text.trim().length > 2000 ||
         /\bbearer\s+[\w.+/~=-]{12,}|(?:access_token|password|api[_-]?key|cookie)\s*[:=]\s*\S+|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{10,}|\beyJ[\w-]+\.[\w-]+\.[\w-]+/i.test(text)) {

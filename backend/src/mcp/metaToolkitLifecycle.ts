@@ -22,6 +22,7 @@
 import { getJwtSecret } from '../config/jwt';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import type { LifecycleEntity, MetaCopyOptions, MetaGraphContext, MetaNodeState } from '../services/agentMode/metaToolkitLifecycleGraph';
+import { isMetaOutcomeUnknown } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { assertAdsManagementGranted } from './metaToolkitWrites';
 import { LIFECYCLE_WRITE_ACTIONS } from './metaToolkitWriteSurface';
@@ -258,7 +259,7 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
 
   // A thrown write may still have applied (timeout, network), so the read-back decides.
   let applyError: string | undefined;
-  let metaAnswered = false;
+  let metaRefused = false;
   let copied: { copiedId?: string; childIds: string[] } = { childIds: [] };
   try {
     if (action === 'ARCHIVE') await deps.archive(userId, accountId, entity, id);
@@ -266,7 +267,8 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
     else copied = await deps.copy(userId, accountId, entity, id, opts);
   } catch (error) {
     applyError = error instanceof Error ? error.message : String(error);
-    metaAnswered = !!(error as any)?.response;
+    // A 5xx or 408 is not a refusal: the copy may exist, and a retry would make a second one (ENG-3515).
+    metaRefused = !isMetaOutcomeUnknown(error);
   }
 
   const readId = action === 'COPY' ? copied.copiedId : id;
@@ -279,8 +281,8 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
       readFailed = true;
     }
   }
-  // Meta answered with an error and the read-back shows nothing changed: a definite failure.
-  const unchanged = action === 'COPY' ? !readId && metaAnswered : !!readBack && readBack.status === node.status;
+  // Meta refused it, or the read-back shows nothing changed: a definite failure.
+  const unchanged = action === 'COPY' ? !readId && metaRefused : !!readBack && readBack.status === node.status;
   if (applyError && unchanged) {
     return { status: 'FAILED', success: false, message: `Meta refused the ${action}: ${applyError}. Nothing was changed.` };
   }

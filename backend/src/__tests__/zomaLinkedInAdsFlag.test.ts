@@ -37,7 +37,7 @@ import { getMetaToolkitManifest } from '../mcp/metaToolkitManifest';
 import { getGoogleToolkitManifest } from '../mcp/googleToolkitManifest';
 import { getXAdsToolkitManifest } from '../mcp/xAdsToolkitManifest';
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
-import { databricksToolView } from '../mcp/zomaDatabricksReadOnly';
+import { databricksToolView } from '../mcp/zomaDatabricksOrigin';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
 import { adsExperienceQuestionText, zomaAdsExperienceOptions, zomaNewToAdsSteps } from '../mcp/zomaAdsExperience';
 import { zomaErrorNextStep } from '../mcp/zomaNextStep';
@@ -331,7 +331,7 @@ describe('flag "true": both tools', () => {
     const tools: any[] = toolkitManifest(false);
     expect(tools.map((t) => t.name)).toEqual(expect.arrayContaining(['linkedin_ads_read', 'linkedin_ads_write']));
     expect(tools.find((t) => t.name === 'linkedin_ads_write').annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
-    // Databricks stage 1 lists the write tool; the gate refuses its spend-raising calls (zomaDatabricksReadOnly.ts).
+    // Databricks lists the write tool; its spend-raising confirms need the user's approval (zomaDatabricksApproval.ts).
     expect(databricksToolView(tools).map((t) => t.name)).toContain('linkedin_ads_write');
   });
 
@@ -388,6 +388,9 @@ describe('flag "true": both tools', () => {
     const readOnlyConsent: any = await getZomaReadiness('u1', onboardingDeps([liAccount({ scopes: ['r_ads', 'r_ads_reporting'] })]));
     expect(readOnlyConsent.linkedin_ads).toMatchObject({ ready: true, writes_enabled: false, reason: 'linkedin_reconnect_for_changes', link: expect.any(String) });
     expect(formatZomaStatus(readOnlyConsent)).toContain('reconnect LinkedIn Ads');
+    // ENG-3517: a login LinkedIn refused is not a connection, whatever its stored expiry: the status offers a connect link.
+    const refused: any = await getZomaReadiness('u1', onboardingDeps([liAccount({ needs_reconnect: true })]));
+    expect(refused.linkedin_ads).toMatchObject({ ready: false, accounts: [], link: expect.any(String) });
   });
 
   it('the guide serves the part about changes too, including the default safety limit', () => {

@@ -47,6 +47,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - Material customer, sales, marketing, social, or press copy that Harsha has not
   reviewed stops before publish/merge. Already-approved copy can be applied
   mechanically without a second review gate.
+- Zoma PRs (Harsha, 2026-12-22): Manan (`mananv-argusoft`) and Anurag
+  (`anurag-seth`) approve and merge Zoma changes, code and public copy, their
+  own PRs included. Either one's approval replaces the Harsha copy review
+  above. Ask them, never Harsha or Fangfang. Green checks and the
+  database/data-plane gate still apply.
 - Repair failed or missing tests, evaluators, CI, staging, deploy, attribution,
   and monitoring as pipeline defects. Do not make Harsha the fallback gate.
 - For OPS, GROW, Sales, Marketing, and CS, invoke Emma directly wherever she has
