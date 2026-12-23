@@ -20,7 +20,7 @@
  * sources are later slices.
  */
 
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { readAllPages } from './metaToolkitPaging';
 
 export const META_CATALOG_TOOL_NAMES = [
@@ -139,7 +139,7 @@ export async function readBusinessCatalogs(
     readAllPages(read, `${businessId}/client_product_catalogs`, catalogParams),
   ]);
   for (const [list, access] of [[owned, 'owned'], [shared, 'shared']] as const) {
-    for (const c of Array.isArray(list?.data) ? list.data : []) {
+    for (const c of requireMetaRows(list, 'Could not read catalogs from Meta: Meta request failed.')) {
       const id = String(c?.id ?? '');
       if (id && !catalogs.has(id)) catalogs.set(id, { catalog_id: id, name: c?.name, product_count: c?.product_count, vertical: c?.vertical, access });
     }

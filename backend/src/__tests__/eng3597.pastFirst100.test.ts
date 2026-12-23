@@ -76,6 +76,12 @@ describe('ENG-3597 what an ad account has past the first 100', () => {
     ]));
   });
 
+  it.each(['owned_product_catalogs', 'client_product_catalogs'])('refuses instead of showing no catalogs when Meta answers %s without a list', async (edge) => {
+    const all = graph();
+    const read = jest.fn(async (u: string, a: string, path: string, params: Record<string, string>) => (path === `42/${edge}` ? {} : all(u, a, path, params)));
+    await expect(catalog('meta_list_catalogs', {}, read)).rejects.toThrow('Could not read catalogs from Meta: Meta request failed.');
+  });
+
   it('previews deleting a feed and a feed rule from page 2', async () => {
     await expect(feed('meta_product_feed_delete', { catalog_id: '501', feed_id: '601' }, graph())).resolves.toMatchObject({ status: 'PREVIEW' });
     await expect(feed('meta_feed_rule_delete', { catalog_id: '501', feed_id: '601', rule_id: '801' }, graph())).resolves.toMatchObject({ status: 'PREVIEW' });
