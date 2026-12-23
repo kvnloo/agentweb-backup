@@ -244,6 +244,14 @@ async function listPaged(ctx: Ctx, path: string, fields: string) {
 }
 
 const audienceIds = (list: unknown): string[] => (Array.isArray(list) ? list.map((a: any) => String(a?.id ?? '')).filter(Boolean) : []);
+/** ENG-3602: Meta also keeps audiences in flexible_spec entries (targeted) and in exclusions (excluded). */
+const targetedAudienceIds = (targeting: any): string[] => [
+  ...audienceIds(targeting?.custom_audiences),
+  ...(Array.isArray(targeting?.flexible_spec) ? targeting.flexible_spec.flatMap((s: any) => audienceIds(s?.custom_audiences)) : []),
+];
+const excludedAudienceIds = (targeting: any): string[] => [
+  ...audienceIds(targeting?.excluded_custom_audiences), ...audienceIds(targeting?.exclusions?.custom_audiences),
+];
 const isActive = (adSet: any) => adSet?.effective_status === 'ACTIVE' || adSet?.status === 'ACTIVE';
 
 /** Ad sets in the account whose targeting includes or excludes the audience. */
@@ -255,8 +263,8 @@ async function adSetsUsing(ctx: Ctx, audienceId: string) {
     throw new MetaToolkitRefusal(`Could not list ad sets: ${metaMessage(error)}`);
   }
   const adSets = listed.items.flatMap((a: any) => {
-    const included = audienceIds(a?.targeting?.custom_audiences).includes(audienceId);
-    const excluded = audienceIds(a?.targeting?.excluded_custom_audiences).includes(audienceId);
+    const included = targetedAudienceIds(a?.targeting).includes(audienceId);
+    const excluded = excludedAudienceIds(a?.targeting).includes(audienceId);
     if (!included && !excluded) return [];
     return [{ id: String(a.id), name: a.name ?? null, status: a.status ?? null, effective_status: a.effective_status ?? null, usage: included ? 'included' : 'excluded' }];
   });
@@ -642,7 +650,7 @@ async function excludeCustomers(ctx: Ctx, args: any, params: any) {
   const plans = adSets.map((s: any) => {
     const targeting = s.targeting && typeof s.targeting === 'object' ? s.targeting : {};
     const excluded = audienceIds(targeting.excluded_custom_audiences);
-    if (audience.id && audienceIds(targeting.custom_audiences).includes(audience.id)) {
+    if (audience.id && targetedAudienceIds(targeting).includes(audience.id)) {
       throw new MetaToolkitRefusal(`Ad set "${s.name}" (${s.id}) targets audience ${audience.id}; it cannot also exclude it. Remove it from that ad set's targeting first.`);
     }
     return { adSet: s, targeting, excluded, already: !!audience.id && excluded.includes(audience.id) };

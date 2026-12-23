@@ -898,6 +898,13 @@ const refuseNotFound = (what: string, rn: string): never => {
   throw new MetaToolkitRefusal(`${what} ${rn} was not found in this Google Ads account. Nothing was sent.`);
 };
 
+/** ENG-3591: Google still returns removed objects by resource name, but refuses every change to them, so they are refused before a preview. */
+function refuseRemoved(noun: string, ...states: Array<{ status?: string } | null | undefined>): void {
+  if (states.some((s) => s?.status === 'REMOVED')) {
+    throw new MetaToolkitRefusal(`This ${noun} (or the campaign or ad group it belongs to) is removed in Google Ads and cannot be changed. Nothing was sent.`);
+  }
+}
+
 const failedResult = (step: string, result: any) => ({
   status: 'FAILED', success: false, failed_step: step,
   message: String(result?.error || result?.message || 'Google Ads did not apply the change.'),
@@ -991,6 +998,7 @@ export async function executeGoogleToolkitWrite(
   const readParent = async <T>(what: string): Promise<T> => {
     const parent = await deps.read(userId, cid, validated.parent!.kind, validated.parent!.resourceName);
     if (!parent) refuseNotFound(what, validated.parent!.resourceName);
+    refuseRemoved(what.toLowerCase(), parent);
     return parent as T;
   };
   /** Existing keywords at the parent; a duplicate is refused here, before any token is minted. */
@@ -1037,6 +1045,7 @@ export async function executeGoogleToolkitWrite(
   } else if (op === 'BUDGET UPDATE') {
     const prior: GoogleBudgetState | null = await deps.read(userId, cid, 'budget', validated.target!.resourceName);
     if (!prior) refuseNotFound('Budget', validated.target!.resourceName);
+    refuseRemoved('budget', prior);
     if (youtubeRulesOn && prior) refuseYouTubeBudget(prior);
     state = { prior };
     lines.push(`Change budget "${prior!.name ?? prior!.resourceName}": ${money(prior!.amountMicros)} → ${money(validated.budgetMicros!)}.`);
@@ -1045,6 +1054,7 @@ export async function executeGoogleToolkitWrite(
   } else if (op === 'CAMPAIGN CREATE') {
     const budget: GoogleBudgetState | null = await deps.read(userId, cid, 'budget', String(validated.dispatchArgs.budget_resource_name));
     if (!budget) refuseNotFound('Budget', String(validated.dispatchArgs.budget_resource_name));
+    refuseRemoved('budget', budget);
     if (!budget!.explicitlyShared && budget!.referenceCount > 0) {
       throw new MetaToolkitRefusal('That budget already belongs to another campaign and is not shared. Create a new BUDGET for this campaign (or use a shared one). Nothing was sent.');
     }
@@ -1076,6 +1086,7 @@ export async function executeGoogleToolkitWrite(
   } else if (op === 'AD_GROUP CREATE') {
     const campaign: GoogleCampaignState | null = await deps.read(userId, cid, 'campaign', String(validated.dispatchArgs.campaign_resource_name));
     if (!campaign) refuseNotFound('Campaign', String(validated.dispatchArgs.campaign_resource_name));
+    refuseRemoved('campaign', campaign);
     if (youtubeRulesOn && campaign) refuseYouTubeCampaign(campaign.channelType, `Campaign "${campaign.name ?? campaign.resourceName}"`);
     state = { campaign };
     const bid = validated.dispatchArgs.cpc_bid_micros as number | undefined;
@@ -1134,6 +1145,7 @@ export async function executeGoogleToolkitWrite(
     const noun = capitalize(NOUN[kind] ?? kind);
     const prior = await deps.read(userId, cid, kind, validated.target!.resourceName);
     if (!prior) refuseNotFound(noun, validated.target!.resourceName);
+    refuseRemoved(NOUN[kind] ?? kind, prior);
     if (kind === 'keyword' && prior.negative) {
       throw new MetaToolkitRefusal('Negative keywords have no status to change. Use KEYWORD REMOVE to stop excluding it. Nothing was sent.');
     }
@@ -1201,6 +1213,7 @@ export async function executeGoogleToolkitWrite(
         state = { ...state, campaign };
       }
     }
+    refuseRemoved(NOUN[kind] ?? kind, adGroup, campaign);
     const budgetName = campaign?.budget;
     if (validated.expectedStatus === 'ENABLED' && isCustomerResource(cid, 'budget', budgetName)) {
       const budget: GoogleBudgetState | null = await deps.read(userId, cid, 'budget', budgetName);

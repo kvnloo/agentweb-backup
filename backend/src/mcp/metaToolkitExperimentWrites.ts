@@ -256,29 +256,36 @@ export async function runMetaExperimentWriteTool(
     }
     return out;
   };
+  /** The account's studies, page by page. */
+  const studyPages = async function* (fields: string) {
+    let after: string | undefined;
+    const seen = new Set<string>();
+    for (let page = 0; page < 50; page += 1) {
+      const res = await get(`${account}/ad_studies`, { fields, limit: '100', ...(after ? { after } : {}) });
+      // ENG-3543: no list is a failed read, not "no campaign is in a study" or "not this account's study".
+      if (!Array.isArray(res?.data)) throw graphRefusal(new Error('Meta request failed'), 'read from Meta');
+      yield res;
+      const next = res?.paging?.next ? res?.paging?.cursors?.after : undefined;
+      if (typeof next !== 'string' || !next || seen.has(next)) return;
+      seen.add(next); after = next;
+    }
+  };
   /** Campaigns already in a running or scheduled study on this account. */
   const campaignsInStudies = async () => {
     const nowS = Math.floor(deps.now() / 1000);
     const busy = new Map<string, string>();
-    const studies = await get(`${account}/ad_studies`, { fields: 'id,end_time,cells{campaigns}', limit: '100' });
-    // ENG-3543: no list is a failed read, not "no campaign is in a study".
-    if (!Array.isArray(studies?.data)) throw graphRefusal(new Error('Meta request failed'), 'read from Meta');
-    for (const s of studies.data) {
-      const end = Date.parse(String(s?.end_time ?? '')) / 1000;
-      if (Number.isFinite(end) && end <= nowS) continue;
-      for (const cell of list(s?.cells)) for (const camp of list(cell?.campaigns)) busy.set(String(camp?.id ?? camp), String(s.id));
+    for await (const studies of studyPages('id,end_time,cells{campaigns}')) {
+      for (const s of list(studies)) {
+        const end = Date.parse(String(s?.end_time ?? '')) / 1000;
+        if (Number.isFinite(end) && end <= nowS) continue;
+        for (const cell of list(s?.cells)) for (const camp of list(cell?.campaigns)) busy.set(String(camp?.id ?? camp), String(s.id));
+      }
     }
     return busy;
   };
   const ownedStudy = async (studyId: string) => {
-    let after: string | undefined;
-    const seen = new Set<string>();
-    for (let page = 0; page < 50; page += 1) {
-      const owned = await get(`${account}/ad_studies`, { fields: 'id', limit: '100', ...(after ? { after } : {}) });
+    for await (const owned of studyPages('id')) {
       if (list(owned).some((s: any) => String(s?.id) === studyId)) return;
-      const next = owned?.paging?.next ? owned?.paging?.cursors?.after : undefined;
-      if (typeof next !== 'string' || !next || seen.has(next)) break;
-      seen.add(next); after = next;
     }
     throw new MetaToolkitRefusal(`Study ${studyId} is not in the selected ad account. Nothing was changed.`);
   };
@@ -334,10 +341,12 @@ export async function runMetaExperimentWriteTool(
     if (args.name !== undefined && (typeof args.name !== 'string' || !args.name.trim() || args.name.length > 200)) throw new MetaToolkitRefusal('name must be 1-200 characters.');
     if (args.description !== undefined && (typeof args.description !== 'string' || args.description.length > 1000)) throw new MetaToolkitRefusal('description must be a string up to 1000 characters.');
     const window = parseWindow(args, nowS, false);
-    if (window.start_time === undefined && window.end_time !== undefined) {
-      const start = Date.parse(String(before?.start_time ?? '')) / 1000;
-      if (Number.isFinite(start)) {
-        const d = window.end_time - start;
+    if (window.start_time !== undefined || window.end_time !== undefined) {
+      // The side that is not being changed comes from the study itself.
+      const start = window.start_time ?? Date.parse(String(before?.start_time ?? '')) / 1000;
+      const end = window.end_time ?? Date.parse(String(before?.end_time ?? '')) / 1000;
+      if (Number.isFinite(start) && Number.isFinite(end)) {
+        const d = end - start;
         if (d < MIN_DURATION_S || d > MAX_DURATION_S) throw new MetaToolkitRefusal('A study must run 4 to 90 days (end_time - start_time).');
       }
     }

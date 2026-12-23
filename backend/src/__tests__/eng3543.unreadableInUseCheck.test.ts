@@ -85,7 +85,19 @@ describe.each(UNREADABLE)('ENG-3543 answer without a list: %s', (_label, answer)
     const refusal = 'Could not read from Meta: Meta request failed. Nothing was changed.';
     await expect(runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u', '111', create, deps)).rejects.toThrow(refusal);
     await expect(runMetaExperimentWriteTool('ads_experiment_check_eligibility', 'u', '111', { campaign_ids: ['11', '12'] }, deps)).rejects.toThrow(refusal);
+    // The ownership check reads the same list: "not in the selected ad account" would be a wrong answer.
+    await expect(runMetaExperimentWriteTool('ads_experiment_abtest_update_test', 'u', '111', { study_id: '77', name: 'New name' }, deps)).rejects.toThrow(refusal);
     expect(graph.mock.calls.every((c) => c[2] === 'GET')).toBe(true);
+  });
+
+  it('eligibility gives no verdict when a later page of studies cannot be read', async () => {
+    const graph = jest.fn(async (_u: string, _a: string, _m: string, path: string, params: any) => {
+      if (path !== 'act_111/ad_studies') return { id: path, account_id: 'act_111', effective_status: 'ACTIVE' };
+      return params.after ? answer : { data: [], paging: { next: 'https://graph.example/next', cursors: { after: 'c1' } } };
+    });
+    const deps = { graph, secret: () => 's', now: () => NOW, consumedTokens: new Map(), tokenOutcomes: new Map() } as unknown as MetaExperimentWriteDeps;
+    await expect(runMetaExperimentWriteTool('ads_experiment_check_eligibility', 'u', '111', { campaign_ids: ['11', '12'] }, deps))
+      .rejects.toThrow('Could not read from Meta: Meta request failed. Nothing was changed.');
   });
 });
 
