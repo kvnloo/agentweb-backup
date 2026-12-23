@@ -84,6 +84,12 @@ class MemoryStore implements ZomaReportScheduleStore {
     Object.assign(r, { status: 'active', launchedAt: l, nextReportAt: n, updatedAt: now });
     return true;
   }
+  async markDormant(u: string, a: string, now: string) {
+    const r = this.rows.get(this.key(u, a));
+    if (!r || r.status !== 'active') return false;
+    Object.assign(r, { status: 'dormant', updatedAt: now });
+    return true;
+  }
   async claimSlot(u: string, a: string, due: string, next: string, now: string) {
     const r = this.rows.get(this.key(u, a));
     if (!r || r.status !== 'active' || r.nextReportAt !== due) return false;

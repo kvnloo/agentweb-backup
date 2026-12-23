@@ -107,6 +107,8 @@ export interface ZomaReportScheduleStore {
   create(record: ZomaReportSchedule): Promise<boolean>;
   /** Conditional: dormant -> active with a new first report. False when it is not dormant. */
   resumeDormant(userId: string, adAccountId: string, launchedAtIso: string, nextReportAt: string, nowIso: string): Promise<boolean>;
+  /** Conditional: active -> dormant. False when the user paused or stopped it meanwhile (ENG-3564). */
+  markDormant(userId: string, adAccountId: string, nowIso: string): Promise<boolean>;
   /** Exactly-once slot claim: advances nextReportAt only if it still equals `dueIso` and the row is active. */
   claimSlot(userId: string, adAccountId: string, dueIso: string, nextIso: string, nowIso: string): Promise<boolean>;
   /** Conditional on the row existing. */
@@ -181,6 +183,17 @@ export class DynamoZomaReportScheduleStore implements ZomaReportScheduleStore {
       ConditionExpression: '#status = :dormant',
       ExpressionAttributeNames: { '#status': 'status' },
       ExpressionAttributeValues: { ':active': 'active', ':dormant': 'dormant', ':l': launchedAtIso, ':n': nextReportAt, ':now': nowIso },
+    });
+  }
+
+  async markDormant(userId: string, adAccountId: string, nowIso: string) {
+    return this.conditional({
+      TableName: this.table,
+      Key: { userId, adAccountId },
+      UpdateExpression: 'SET #status = :dormant, updatedAt = :now',
+      ConditionExpression: '#status = :active',
+      ExpressionAttributeNames: { '#status': 'status' },
+      ExpressionAttributeValues: { ':active': 'active', ':dormant': 'dormant', ':now': nowIso },
     });
   }
 
@@ -466,6 +479,8 @@ export async function runZomaReportScheduleTool(
   const action = String(args?.action ?? 'GET').toUpperCase();
   if (!(SCHEDULE_ACTIONS as readonly string[]).includes(action)) throw new MetaToolkitRefusal(`action must be one of: ${SCHEDULE_ACTIONS.join(', ')}.`);
   const accountId = args?.account_id === undefined ? undefined : String(args.account_id).replace(/^act_/, '');
+  // ENG-3564: an empty id must not turn a change to one schedule into a change to all of them.
+  if (accountId !== undefined && !/^\d{1,32}$/.test(accountId)) throw new MetaToolkitRefusal('account_id must be a Meta ad account id (digits, optionally prefixed act_).');
   const all = await store.listForUser(userId);
   const targets = accountId ? all.filter((s) => s.adAccountId === accountId) : all;
   if (accountId && !targets.length) throw new MetaToolkitRefusal(`No measurement report schedule exists for ad account ${accountId}. One is set up when a campaign goes live through Zoma.`);
@@ -596,7 +611,7 @@ export async function runZomaMeasurementReports(deps: MeasurementRunnerDeps = de
       if (!user || !deps.enabledFor(user) || !isReportRecipient(user)) continue;
       // No spend for 14+ days: go dormant without emailing; the next ship resumes it.
       if ((await deps.recentSpend(s.userId, s.adAccountId, DORMANT_AFTER_DAYS)) <= 0) {
-        if (await store.update(s.userId, s.adAccountId, { status: 'dormant' }, nowIso)) result.dormant += 1;
+        if (await store.markDormant(s.userId, s.adAccountId, nowIso)) result.dormant += 1;
         continue;
       }
       // Build (and host) everything BEFORE the claim: a failure here must not burn the slot.
