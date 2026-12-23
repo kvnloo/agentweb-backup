@@ -99,7 +99,7 @@ Rules:
 
 ### Archive, delete, copy
 Pass the entity's id (`campaign_id`, `ad_set_id` or `ad_id`); same preview and approval flow as above.
-- `ARCHIVE` stops delivery and keeps the entity and its history. Prefer it over `DELETE`.
+- `ARCHIVE` stops delivery for good and keeps the entity and its history. It can't be undone. To run it again later, pause it instead.
 - `DELETE` cannot be undone. Say so to the user before asking for approval.
 - Both are refused when the entity spent in the last 24 hours (or Zoma could not check). Pause it first; only if the user explicitly accepts stopping it while it spends, repeat with `confirm_recent_spend: true` (it is part of the previewed call).
 - `COPY` duplicates the entity, always PAUSED. `params.deep_copy: true` also copies a campaign's ad sets and ads (or an ad set's ads). Put an ad set copy into another campaign with `params.campaign_id`, an ad copy into another ad set with `params.adset_id`. The result's `id` is the new copy.

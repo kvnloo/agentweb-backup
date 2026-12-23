@@ -221,7 +221,9 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
   const spendLine = spend === null ? '' : `Spend in the last 24 hours: ${spend.toFixed(2)} (account currency).`;
   // ENG-3595: an archived object can only be renamed or deleted, so archiving is as final as deleting.
   // https://developers.facebook.com/docs/marketing-api/best-practices/storing_adobjects
-  const pauseInstead = node.status === 'ARCHIVED' ? '' : ` If the user may want to run it again, ${node.status === 'PAUSED' ? 'leave it paused' : 'pause it'} instead.`;
+  // effective_status covers an ad set or ad whose parent is archived or deleted: pausing can't keep it usable either.
+  const final = [node.status, node.effective_status].some((s) => s === 'ARCHIVED' || s === 'DELETED');
+  const pauseInstead = final ? '' : ` If the user may want to run it again, ${node.status === 'PAUSED' ? 'leave it paused' : 'pause it'} instead.`;
   const previewText = [
     'PREVIEW — nothing has changed yet.',
     action === 'ARCHIVE' ? `Archive ${describe(entity, node)}. This cannot be undone: it stops delivery and can never run again. Meta keeps it and its history.${pauseInstead}` : '',

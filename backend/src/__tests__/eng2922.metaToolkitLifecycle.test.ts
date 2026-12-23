@@ -17,6 +17,8 @@ jest.mock('../mcp/oauth/oauthService', () => ({ mcpOAuthService: { validateAcces
 jest.mock('../services/mcpUsageEventsService', () => ({ recordMcpToolUse: jest.fn(), recordMcpWriteExecuted: jest.fn() }));
 jest.mock('../services/agentModeService', () => ({ agentModeService: {} }));
 
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import { executeMetaToolkitLifecycle, type MetaToolkitLifecycleDeps } from '../mcp/metaToolkitLifecycle';
 import { copyMetaNode, readMetaRecentSpend, readOwnedMetaNode, recentSpendWindow, type MetaGraphContext } from '../services/agentMode/metaToolkitLifecycleGraph';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
@@ -86,6 +88,22 @@ describe('ENG-2922 Meta ARCHIVE / DELETE / COPY', () => {
     expect(preview).not.toMatch(/archive instead/i);
     if (advice) expect(preview).toContain(advice);
     else expect(preview).not.toContain('run it again');
+  });
+
+  it.each([['ARCHIVE', 'ARCHIVED'], ['DELETE', 'ARCHIVED'], ['DELETE', 'DELETED']])(
+    '%s preview gives no pausing advice for a paused one whose parent is %s', async (action, effective) => {
+      const { deps, nodes } = makeDeps();
+      Object.assign(nodes['900'], { status: 'PAUSED', effective_status: effective });
+      const { preview }: any = await executeMetaToolkitLifecycle('u1', args(action), deps);
+      expect(preview).toContain('This cannot be undone: it stops delivery and can never run again.');
+      expect(preview).not.toContain('run it again');
+    },
+  );
+
+  it('the public guide does not say to prefer archiving over deleting', () => {
+    const guide = readFileSync(join(__dirname, '../../docs/meta-toolkit-skill.md'), 'utf8');
+    expect(guide).toContain("`ARCHIVE` stops delivery for good and keeps the entity and its history. It can't be undone. To run it again later, pause it instead.");
+    expect(guide).not.toContain('Prefer it over `DELETE`');
   });
 
   it('the meta_ads_delete description says neither can be undone', () => {
