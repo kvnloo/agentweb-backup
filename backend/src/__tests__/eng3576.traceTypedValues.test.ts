@@ -2,6 +2,7 @@
  * ENG-3576: the admin agent run page showed passwords the agent typed into a web form. The trace is
  * built from chat history, which keeps the original call, and masked arguments by key name only.
  */
+import { buildAgentRunSummaries, type AgentRunEventRow } from '../services/agentRunInspectorService';
 import { buildAgentRunTrace, TRACE_LIMITS } from '../services/agentRunTrace';
 import { renderTraceForJudge } from '../services/taskSuccessJudge';
 
@@ -72,4 +73,65 @@ it('shows the arguments, result and error of other tools as before', () => {
   expect(JSON.parse(call.argsJson)).toEqual({ filters: [{ field: 'status', value: 'ACTIVE' }] });
   expect(call.error).toBe('ACTIVE is not allowed');
   expect(traceOf('list_leads', '{broken', 'ok').calls[0].argsJson).toBe('{broken');
+});
+
+it('still shows the trace when one stored call is nested too deeply to mask, and hides what that call typed', () => {
+  const deep = `${'{"a":'.repeat(21000)}"${PASSWORD}"${'}'.repeat(21000)}`;
+  const [call] = traceOf(FILL, deep, `typed ${PASSWORD}`).calls;
+  expect(call.argsJson).toBe('[redacted]');
+  expect(call.result).toBe('[redacted]');
+});
+
+it('gives the length of the masked result, so the size and the cut mark match the text shown', () => {
+  const typeOne = { element: 'Code', ref: 'e5', text: '1' };
+  const short = traceOf(TYPE, typeOne, '1 '.repeat(100)).calls[0];
+  expect(short.resultChars).toBe(short.result!.length);
+  expect(short.resultTruncated).toBe(false);
+  const long = traceOf(TYPE, typeOne, '1 '.repeat(TRACE_LIMITS.resultChars / 2 - 10)).calls[0];
+  expect(long.resultTruncated).toBe(true);
+  expect(long.resultChars).toBeGreaterThan(long.result!.length);
+});
+
+describe('Diagnostics, for rows saved before typed text was masked', () => {
+  const row = (eventType: string, dimensions: AgentRunEventRow['dimensions']) =>
+    buildAgentRunSummaries([{ eventType, subjectId: 'r1', ts: '2026-12-01T00:00:00Z', dimensions } as AgentRunEventRow])[0];
+  const failed = (dimensions: AgentRunEventRow['dimensions']) => row('agent_tool_failed', { toolName: FILL, ...dimensions });
+
+  it('hides the typed text in a failed call and keeps the rest of the message', () => {
+    const run = failed({ failedArgsJson: JSON.stringify(fill), errorMessage: `Could not fill e12 with ${PASSWORD}` });
+    expect(JSON.stringify(run)).not.toContain(PASSWORD);
+    expect(run.outcomes[0].errorMessage).toBe('Could not fill e12 with [redacted]');
+    expect(run.outcomes[0].failedArgsJson).toContain('Password');
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['cut', JSON.stringify(fill).slice(0, -4)],
+    ['nested too deeply', `${'{"a":'.repeat(21000)}"${PASSWORD}"${'}'.repeat(21000)}`],
+  ])('hides the whole message when the arguments are %s', (_name, failedArgsJson) => {
+    const run = failed({ ...(failedArgsJson ? { failedArgsJson } : {}), errorMessage: `Could not fill e12 with ${PASSWORD}` });
+    expect(JSON.stringify(run)).not.toContain(PASSWORD);
+    expect(run.outcomes[0].errorMessage).toBe('[redacted]');
+  });
+
+  it('hides the half of the typed text that the stored message was cut in', () => {
+    const stored = `${'x '.repeat(146)}${PASSWORD}`.slice(0, 300);
+    expect(stored).toContain('made-up');
+    expect(JSON.stringify(failed({ failedArgsJson: JSON.stringify(fill), errorMessage: stored }))).not.toContain('made');
+  });
+
+  it('hides it in the arguments of a decision', () => {
+    const preview = JSON.stringify([{ tool: FILL, args: fill }, { tool: 'list_leads', args: { status: 'ACTIVE' } }]);
+    const run = row('agent_decision', { toolNames: `${FILL},list_leads`, toolArgsPreview: preview });
+    expect(JSON.stringify(run)).not.toContain(PASSWORD);
+    expect(run.decisions[0].toolArgsPreview).toContain('ACTIVE');
+    expect(row('agent_decision', { toolNames: FILL, toolArgsPreview: `${preview.slice(0, 130)}...` }).decisions[0].toolArgsPreview).toBe('[redacted]');
+  });
+
+  it('leaves other tools and already masked rows as they are', () => {
+    const other = { toolName: 'list_leads', failedArgsJson: '{"value":"ACTIVE"}', errorMessage: 'ACTIVE is not allowed' };
+    expect(row('agent_tool_failed', other).outcomes[0]).toMatchObject({ errorMessage: other.errorMessage, failedArgsJson: other.failedArgsJson });
+    const parse = 'Failed to parse arguments: [redacted] is not valid JSON';
+    expect(failed({ errorMessage: parse }).outcomes[0].errorMessage).toBe(parse);
+  });
 });
