@@ -57,6 +57,21 @@ it('lets an org save the enrichment default even though the picker hides it as s
   expect(enrichment.allowedModels).toContain(luna);
   expect(enrichment.effectiveModel).toBe(luna);
 });
+it.each([
+  ['gemini-3-pro-image-preview', 'gemini-3-pro-image'],
+  ['gemini-3.1-flash-image-preview', 'gemini-3.1-flash-image'],
+])('saves retired image id %s as %s and keeps the other roles in the same save (ENG-3568)', async (retired, current) => {
+  (orgDb.updateModelRoles as jest.Mock).mockResolvedValue('next');
+  const saved = { image: current, enrichment: 'gemini-3.8-flash' };
+  const res = await request(app).put('/').send({ modelRoles: { ...saved, image: retired }, revision: 'rev' });
+  expect(res.status).toBe(200);
+  expect(res.body).toEqual({ modelRoles: saved, revision: 'next' });
+  expect(orgDb.updateModelRoles).toHaveBeenCalledWith('a', saved, 'rev');
+});
+it('refuses a retired image id in a role that is not image (ENG-3568)', async () => {
+  expect((await request(app).put('/').send({ modelRoles: { chat: 'gemini-3-pro-image-preview' }, revision: 'rev' })).status).toBe(400);
+  expect(orgDb.updateModelRoles).not.toHaveBeenCalled();
+});
 it('CRM_ENRICH_V3_DEFAULT_MODEL rolls the enrichment default back without a deploy, and a bad value is ignored (ENG-2720)', async () => {
   const luna = 'openrouter/openai/gpt-5.6-luna';
   try {
