@@ -116,17 +116,49 @@ function typedValuesMasker(typedValues: Iterable<string>): (text: string) => str
       forms.add(json.replace(/\\"/g, '"').replace(/'/g, "\\'"));
     }
   }
+  forms.delete('');
+  if (forms.size === 0) return (text) => text;
+  // Looked up by their first characters, not joined into one RegExp: that throws from about 30 KB of typed text.
+  const byStart = new Map<string, string[]>();
+  for (const form of [...forms].sort((a, b) => b.length - a.length)) {
+    const start = form.slice(0, SHORT_FORM + 1);
+    const sameStart = byStart.get(start);
+    if (sameStart) sameStart.push(form);
+    else byStart.set(start, [form]);
+  }
   // One pass, longest first: a value that contains another is masked whole, and masks are not masked again.
-  const alternatives = [...forms].filter(Boolean).sort((a, b) => b.length - a.length).map(wholeWordWhenShort);
-  if (alternatives.length === 0) return (text) => text;
-  const pattern = new RegExp(alternatives.join('|'), 'gu');
-  return (text) => text.replace(pattern, MASK);
+  return (text) => {
+    let out = '';
+    let copied = 0;
+    for (let at = 0; at < text.length; ) {
+      const length = typedLengthAt(text, at, byStart);
+      if (length > 0) {
+        out += text.slice(copied, at) + MASK;
+        copied = at + length;
+      }
+      at += length || 1;
+    }
+    return out + text.slice(copied);
+  };
 }
 
-/** A one to three character value is masked only on its own, so typing "a" does not blank every "a" in the message. */
-function wholeWordWhenShort(form: string): string {
-  const escaped = form.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
-  return form.length < 4 ? `(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])` : escaped;
+/** Values up to this long are masked only on their own, so typing "a" does not blank every "a" in the message. */
+const SHORT_FORM = 3;
+
+/** Length of the longest typed value that starts at this position, or 0. */
+function typedLengthAt(text: string, at: number, byStart: Map<string, string[]>): number {
+  const long = byStart.get(text.slice(at, at + SHORT_FORM + 1))?.find((form) => text.startsWith(form, at));
+  if (long && long.length > SHORT_FORM) return long.length;
+  for (let length = SHORT_FORM; length > 0; length--) {
+    const end = at + length;
+    if (end <= text.length && byStart.has(text.slice(at, end)) && standsAlone(text, at, end)) return length;
+  }
+  return 0;
+}
+
+function standsAlone(text: string, start: number, end: number): boolean {
+  // Two units on each side, because a letter can be a surrogate pair.
+  return !/[\p{L}\p{N}]$/u.test(text.slice(Math.max(0, start - 2), start)) && !/^[\p{L}\p{N}]/u.test(text.slice(end, end + 2));
 }
 
 function parseContainer(text: string): object | undefined {
