@@ -62,14 +62,11 @@ describe('price book version (ENG-1250 §5, ENG-1934)', () => {
     expect({ version: LLM_PRICE_BOOK_VERSION, fingerprint: fingerprint() }).toEqual({
       version: '2026-12-22',
       // Claude Opus 5.6 / Sonnet 5.6 rows added at their 5.5 rates (2026-12-21 launch).
-      fingerprint: '3c45ddfc808dfb13',
+      fingerprint: 'b2df9574576bb63f',
     });
   });
 });
 
-// Model-upgrade audit 2026-11-15: OpenRouter's anthropic/claude-sonnet-5.5 record lists
-// input_cache_read 0.0000001/token = $0.10/1M (5% of input, the same generation cut as
-// Opus 5.5's $0.20 on a $4 input). The book had $0.20 — 2x the provider rate.
 // Claude Opus 5.6 / Sonnet 5.6 (released 2026-12-21) are priced exactly like their 5.5
 // predecessors per platform.claude.com/docs/en/about-claude/pricing and OpenRouter's live records.
 describe('Claude 5.6 prices (frontier scout 2026-12-22)', () => {
@@ -91,6 +88,9 @@ describe('Claude 5.6 prices (frontier scout 2026-12-22)', () => {
   });
 });
 
+// Model-upgrade audit 2026-11-15: OpenRouter's anthropic/claude-sonnet-5.5 record lists
+// input_cache_read 0.0000001/token = $0.10/1M (5% of input, the same generation cut as
+// Opus 5.5's $0.20 on a $4 input). The book had $0.20 — 2x the provider rate.
 describe('Claude Sonnet 5.5 price (model-upgrade audit 2026-11-15)', () => {
   it('matches the provider-published rates, including the 5%-of-input cache read', () => {
     expect(MODEL_PRICING['openrouter/anthropic/claude-sonnet-5.5']).toEqual({
@@ -221,6 +221,8 @@ describe('llmPricing', () => {
     });
 
     it('prices the Pro image model above the flash tier', () => {
+      expect(IMAGE_GENERATION_PRICING_USD['gemini-3-pro-image']).toBe(0.134);
+      // Retired preview id stays priced for historical rows.
       expect(IMAGE_GENERATION_PRICING_USD['gemini-3-pro-image-preview']).toBe(0.134);
     });
 

@@ -17,6 +17,7 @@ import {
   pathsForBase,
   checkNodeVersion,
   REQUIRED_NODE_MAJOR,
+  jestWorkerCount,
 } from './logic.mjs';
 
 test('parsePushLine: normal branch push', () => {
@@ -87,12 +88,25 @@ test('isBackendPath: does not match portal/landing/unrelated files', () => {
   assert.equal(isBackendPath('.github/workflows/deploy.yml'), false); // only tests.yml is named
 });
 
-test('resolveBaseSha: known remote SHA diffs from itself', () => {
-  const base = resolveBaseSha(
-    { remoteSha: 'known123', localSha: 'local456' },
-    { commitExists: (sha) => sha === 'known123', mergeBase: () => { throw new Error('should not be called'); }, parentOf: () => { throw new Error('should not be called'); } }
-  );
-  assert.equal(base, 'known123');
+// `ancestors[x]` lists x and every commit before it, newest first.
+const mergeBaseFrom = (ancestors) => (a, b) => ancestors[a].find((c) => ancestors[b].includes(c)) ?? null;
+const noParent = () => { throw new Error('should not be called'); };
+
+test('resolveBaseSha: a push that takes in nothing from main diffs from the known remote SHA', () => {
+  const ancestors = { 'origin/main': ['m2', 'm1'], m1: ['m1'], remote: ['remote', 'm1'], local: ['local', 'remote', 'm1'] };
+  const base = resolveBaseSha({ remoteSha: 'remote', localSha: 'local' }, { commitExists: () => true, mergeBase: mergeBaseFrom(ancestors), parentOf: noParent });
+  assert.equal(base, 'remote');
+});
+
+test('resolveBaseSha: a push that merges newer main in diffs from that main commit (ENG-3541)', () => {
+  const ancestors = { 'origin/main': ['m2', 'm1'], m2: ['m2', 'm1'], remote: ['remote', 'm1'], local: ['local', 'm2', 'remote', 'm1'] };
+  const base = resolveBaseSha({ remoteSha: 'remote', localSha: 'local' }, { commitExists: () => true, mergeBase: mergeBaseFrom(ancestors), parentOf: noParent });
+  assert.equal(base, 'm2');
+});
+
+test('resolveBaseSha: known remote SHA with no history shared with main diffs from itself', () => {
+  const base = resolveBaseSha({ remoteSha: 'remote', localSha: 'local' }, { commitExists: () => true, mergeBase: () => null, parentOf: noParent });
+  assert.equal(base, 'remote');
 });
 
 test('resolveBaseSha: new branch (ZERO remote) falls back to merge-base with origin/main', () => {
@@ -525,4 +539,24 @@ test('checkNodeVersion: an unreadable version fails closed, and the required maj
     assert.match(r.message, /unknown version/);
   }
   assert.equal(checkNodeVersion('20.0.0', 20).ok, true);
+});
+
+const GB = 1024 ** 3;
+
+test('jestWorkerCount: memory limits the workers on Atem (16 cores, 9.7 GB)', () => {
+  assert.equal(jestWorkerCount({ cores: 16, totalBytes: 9.7 * GB, availableBytes: 6 * GB }), 3);
+});
+
+test('jestWorkerCount: fewer under a memory limit, as in a 4 GB background command on Atem', () => {
+  assert.equal(jestWorkerCount({ cores: 16, totalBytes: 9.7 * GB, availableBytes: 3.98 * GB }), 2);
+});
+
+test('jestWorkerCount: with plenty of memory it is half the cores', () => {
+  assert.equal(jestWorkerCount({ cores: 16, totalBytes: 64 * GB, availableBytes: 40 * GB }), 8);
+  assert.equal(jestWorkerCount({ cores: 10, totalBytes: 16 * GB }), 5); // a Mac: no available figure
+});
+
+test('jestWorkerCount: never below one worker', () => {
+  assert.equal(jestWorkerCount({ cores: 1, totalBytes: 64 * GB }), 1);
+  assert.equal(jestWorkerCount({ cores: 16, totalBytes: 9.7 * GB, availableBytes: 0.5 * GB }), 1);
 });

@@ -23,8 +23,8 @@ const ROWS: Record<string, unknown> = {
   'line_items/l1': LINE_ITEM,
 };
 
-/** Runs preview then confirm. `onWrite` answers every POST/PUT; `lists` answers list reads by last path part. */
-async function run(args: Record<string, unknown>, onWrite: (path: string) => Reply, lists: Record<string, unknown[]> = {}) {
+/** Runs preview then confirm. `onWrite` answers every POST/PUT; `lists` answers list reads by last path part; `readBack` the read of a new line item. */
+async function run(args: Record<string, unknown>, onWrite: (path: string) => Reply, lists: Record<string, unknown[]> = {}, readBack?: () => Reply) {
   const writes: string[] = [];
   const created: Record<string, unknown> = {};
   const fetchImpl = async (url: string, init: { method: string }) => {
@@ -35,6 +35,7 @@ async function run(args: Record<string, unknown>, onWrite: (path: string) => Rep
       if (path === 'line_items') created['line_items/new1'] = { ...Object.fromEntries(parsed.searchParams), id: 'new1' };
       return onWrite(path);
     }
+    if (readBack && path === 'line_items/new1') return readBack();
     const row = ROWS[path] ?? created[path];
     return row ? json({ data: row }) : json({ data: path === 'funding_instruments' ? [ROWS['funding_instruments/fi1']] : lists[path] ?? [] });
   };
@@ -99,6 +100,15 @@ describe('ENG-3514 an X reply that cannot be read', () => {
     it('a definite refusal still says the targeting was not set', async () => {
       const { result } = await run(args, reply(() => json({ errors: [{ code: 'BAD', message: 'bad keyword' }] }, 400)));
       expect(result.verification).toBe('MISMATCH');
+      expect(result.targeting_error).toMatch(/its targeting was not set: .*bad keyword/);
+    });
+
+    it.each([
+      ['has no line item', () => json({})],
+      ['is a server error', () => json({ errors: [{ code: 'DOWN', message: 'down' }] }, 500)],
+    ])('a definite refusal still says so when the read-back %s', async (_n, readBack) => {
+      const { result } = await run(args, reply(() => json({ errors: [{ code: 'BAD', message: 'bad keyword' }] }, 400)), {}, readBack);
+      expect(result).toMatchObject({ success: false, verification: 'UNCONFIRMED', read_back_error: expect.any(String) });
       expect(result.targeting_error).toMatch(/its targeting was not set: .*bad keyword/);
     });
   });

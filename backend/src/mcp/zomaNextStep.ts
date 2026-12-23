@@ -149,6 +149,10 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
   return OTHER_NEXT;
 }
 
+/** A change that was sent but whose result could not be confirmed. */
+const unconfirmedNextStep = (verification: string) =>
+  `The change was sent but not confirmed (${verification}). Re-read the object (GET) before retrying so nothing is duplicated.`;
+
 const isObject = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 
 /** What else is available after a read: every change (on Databricks, with its approval step: DATABRICKS_NOTE). */
@@ -172,6 +176,9 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
     if (result.status === 'TERMS_NOT_ACCEPTED' && typeof result.terms_url === 'string') {
       return "Give the user terms_url to accept Meta's Custom Audience Terms. Then call zoma_status with wait=true, waiting_for=meta_custom_audience_terms and account_id set to this ad account: it returns as soon as they accept; then repeat the same request.";
     }
+    // ENG-3565: checked before success:false. The write tools report these two with success:false, but the change may
+    // have been made, so "retry once" could create a duplicate.
+    if (result.verification === 'UNCONFIRMED' || result.verification === 'MISMATCH') return unconfirmedNextStep(result.verification);
     if (result.success === false) return zomaErrorNextStep(String(result.message ?? result.error ?? ''), options);
     if (typeof result.preview_token === 'string') {
       return 'Show this preview to the user. Only after they approve it, repeat the exact same call with confirm=true and this preview_token.';
@@ -187,7 +194,7 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
       const schedule = isObject(result.report_schedule) ? ` ${scheduleNoticeText(result.report_schedule as ScheduleNotice)} Tell the user.` : '';
       return result.verification === 'CONFIRMED'
         ? `Done and verified. Tell the user what changed; new campaigns, ad sets and ads stay PAUSED until they approve activation (its own preview).${schedule}`
-        : `The change was sent but not confirmed (${result.verification}). Re-read the object (GET) before retrying so nothing is duplicated.`;
+        : unconfirmedNextStep(result.verification);
     }
   }
   if (toolName === 'zoma_ads_report') {

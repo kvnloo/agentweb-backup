@@ -53,6 +53,7 @@ import gtmPlanRoutes from "./routes/gtmPlan";
 import crmRoutes from "./routes/crm";
 import crmCompaniesRoutes from "./routes/crmCompanies";
 import sequenceRoutes from "./routes/sequences";
+import callListExportRoutes from "./routes/callListExport";
 import crmPublicRoutes from "./routes/crmPublic";
 import subscriptionRoutes from "./routes/subscription";
 import booksRoutes from "./routes/books";
@@ -553,6 +554,7 @@ app.use("/api/crm/webhooks/apollo", apolloWebhookRoutes);
 app.use("/api/outreach-pause", outreachPauseRoutes); // ENG-3401: account-level outreach pause (agents may pause; only an owner or admin resumes)
 app.use("/api/crm/smartlead-push", smartleadPushRoutes);  // before the main crm routes
 app.use("/api/crm/sequences", sequenceRoutes);
+app.use("/api/crm/call-list", callListExportRoutes); // call list export (sequence or lists, with outreach status); before the main crm routes
 app.use("/api/crm/companies", crmCompaniesRoutes);
 app.use("/api/crm", crmRoutes);
 // ENG-1100 — caller-scoped, Super Premium-gated recap read paths (ENG-711 consumer).

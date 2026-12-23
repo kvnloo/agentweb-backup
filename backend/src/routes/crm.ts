@@ -40,7 +40,7 @@ import AdmZip from 'adm-zip';
 import { emailEventsDb } from '../services/emailEventsDb';
 import { dynamodb } from '../config/aws';
 import { io } from '../server';
-import { isDoNotContact, getDoNotContactReason } from '../utils/leadContactStatus';
+import { isDoNotContact, getDoNotContactReason, staleBounceReasonUpdate } from '../utils/leadContactStatus';
 import { isPushedToSmartlead } from '../services/smartleadMarkers';
 import { isPushedToLemlist } from '../services/lemlistMarkers';
 import { contactSuppressionAuditEnabled, contactSuppressionAuditEvent, guardLeadPutBody, leadWriteChannel, stripServerOwnedCreateKeys, touchesContactSuppression } from '../utils/leadWriteGuard';
@@ -2940,6 +2940,8 @@ router.put('/lists/:listId/leads/bulk-contact-status', async (req: Request, res:
         if (contactStatusNote) {
           updates.contactStatusNote = contactStatusNote;
         }
+        // A person marking do not contact / unsubscribed with no reason: an earlier "bounced" reason must not survive (it would read as a bounce).
+        Object.assign(updates, staleBounceReasonUpdate(existing, contactStatus, contactStatusReason, contactStatusNote));
         // When setting to active, also clear legacy unsubscribe flag
         if (contactStatus === 'active') {
           updates.unsubscribedFromGroupEmail = false;

@@ -1,4 +1,5 @@
-import { IMAGE_MODEL_IDS } from './imageModelRegistry';
+import { IMAGE_MODEL_IDS, normalizeImageModel } from './imageModelRegistry';
+export { normalizeImageModel };
 import { resolveModelForUser } from './modelRoles';
 import axios from "axios";
 import { getSecret } from "../utils/secretsManager";
@@ -37,29 +38,11 @@ const SUPPORTED_MODELS = IMAGE_MODEL_IDS;
 
 type SupportedModel = typeof SUPPORTED_MODELS[number];
 
-// Legacy image-model id → canonical (GA) id. The preview Gemini 3.1 Flash Image
-// endpoint was replaced by the GA `gemini-3.1-flash-image` endpoint; we normalize
-// any persisted/incoming preview id to the GA id before routing or pricing.
-const LEGACY_IMAGE_MODEL_ALIASES: Record<string, string> = {
-  "gemini-3.1-flash-image-preview": "gemini-3.1-flash-image",
-};
-
 // ENG-410: the Azure image-gen endpoint is now sourced entirely from
 // `{env}/AgentWeb/Azure/Image` (JSON `{ apiKey, endpoint }`), which points at the
 // AgentWeb-owned resource. The previous hardcoded fallback endpoint lived in departed
 // co-founder Rui's personal Microsoft account and has been removed; a secret without an
 // endpoint now fails loudly instead of silently routing there.
-
-/**
- * Normalize a legacy image-model id to its canonical (GA) equivalent.
- * Unknown/canonical ids (and undefined) pass through unchanged.
- */
-export function normalizeImageModel<T extends string | undefined>(model: T): T {
-  if (model && LEGACY_IMAGE_MODEL_ALIASES[model]) {
-    return LEGACY_IMAGE_MODEL_ALIASES[model] as T;
-  }
-  return model;
-}
 
 interface ImageGenerationParams {
   prompt: string;
@@ -433,7 +416,7 @@ export class ImageService {
         secretName = process.env.NODE_ENV === "development"
           ? "dev/AgentWeb/Azure/Image"
           : "prod/AgentWeb/Azure/Image";
-      } else if (model === "gemini-2.5-flash-image" || model === "gemini-3-pro-image-preview" || model === "gemini-3.1-flash-image" || model === "gemini-3.1-flash-image-preview") {
+      } else if (model === "gemini-2.5-flash-image" || model === "gemini-3-pro-image" || model === "gemini-3.1-flash-image") {
         // Google Gemini
         secretName = process.env.NODE_ENV === "development" 
           ? "dev/AgentWeb/Google/Image" 
@@ -564,7 +547,7 @@ export class ImageService {
       const inputImageCount = params.inputImages ? params.inputImages.length : 0;
 
       // Determine which model to use before validation
-      // If model not defined, use gemini-3-pro-image-preview as default (supports multiple input images)
+      // If model not defined, use gemini-3-pro-image as default (supports multiple input images)
       if (!params.imageModel) {
         params.imageModel = await resolveModelForUser(params.userId, 'image');
       }
@@ -603,7 +586,7 @@ export class ImageService {
           generationPromise = this.generateWithAzureAI(params, modelToUse, hasInputImages);
         } else if (modelToUse === "gemini-2.5-flash-image") {
           generationPromise = this.generateWithGoogleGemini(params);
-        } else if (modelToUse === "gemini-3-pro-image-preview" || modelToUse === "gemini-3.1-flash-image") {
+        } else if (modelToUse === "gemini-3-pro-image" || modelToUse === "gemini-3.1-flash-image") {
           generationPromise = this.generateWithGoogleGemini3Pro(params);
         } else if (modelToUse === "gen4_image" || modelToUse === "gemini_2.5_flash") {
           generationPromise = this.generateWithRunwayML(params, modelToUse);
@@ -1222,7 +1205,7 @@ export class ImageService {
     placement?: PlacementId
   ): Promise<CreativeGateResult | undefined> {
     try {
-      const mapsSizeToAspect = model === "gemini-3-pro-image-preview" || model === "gemini-3.1-flash-image";
+      const mapsSizeToAspect = model === "gemini-3-pro-image" || model === "gemini-3.1-flash-image";
       const gates = await runCreativeGates(imageBuffer, {
         requestedSize: size,
         ...(placement ? { placement } : {}),
@@ -1297,7 +1280,7 @@ export class ImageService {
    */
   private async generateWithGoogleGemini3Pro(params: ImageGenerationParams): Promise<ImageGenerationResult> {
     try {
-      const modelId = params.imageModel || 'gemini-3-pro-image-preview';
+      const modelId = params.imageModel || 'gemini-3-pro-image';
       const apiKey = await this.getApiKey(modelId);
       // Metered Gemini client (shadow usage metering) — wraps the same
       // @google/genai GoogleGenAI client; the stream is passed through unchanged.
@@ -1388,7 +1371,7 @@ export class ImageService {
 
       // Process streaming response to find image data.
       //
-      // Gemini 3 image models ("thinking" models, e.g. gemini-3-pro-image-preview
+      // Gemini 3 image models ("thinking" models, e.g. gemini-3-pro-image
       // and gemini-3.1-flash-image) emit up to two INTERIM draft images
       // before the final rendered image. Per Google's docs, "the last image within
       // Thinking is also the final rendered image", and interim drafts are flagged
@@ -1653,7 +1636,7 @@ export class ImageService {
   async isAvailable(): Promise<boolean> {
     try {
       // Try to get API key from Secrets Manager for the default model
-      const defaultModel = "gemini-3-pro-image-preview";
+      const defaultModel = "gemini-3-pro-image";
       await this.getApiKey(defaultModel);
       return true;
     } catch (error) {

@@ -207,7 +207,9 @@ export function findForeignBackendRefs(refs, perRefMaps, currentHeadSha, prefixe
 
 /**
  * Decide the base SHA to diff a ref against.
- *   - A known remote SHA (already on the remote, commitExists(remoteSha) true) diffs from itself.
+ *   - A known remote SHA (already on the remote, commitExists(remoteSha) true) diffs from itself,
+ *     unless the push takes in newer main. Then the base is the merge-base with origin/main, so the
+ *     files main changed do not count and all of the branch's own changes are tested again (ENG-3541).
  *   - A new branch (remoteSha === ZERO) or an unknown/unreachable remote SHA (force-pushed history,
  *     a shallow clone that never fetched it) falls back to the merge-base with origin/main.
  *   - If even that fails (e.g. no shared history — degenerate/test repo), diffs against the parent
@@ -215,8 +217,11 @@ export function findForeignBackendRefs(refs, perRefMaps, currentHeadSha, prefixe
  * `commitExists` / `mergeBase` / `parentOf` are injected so this is testable without real git.
  */
 export function resolveBaseSha({ remoteSha, localSha }, { commitExists, mergeBase, parentOf }) {
-  if (remoteSha && remoteSha !== ZERO && commitExists(remoteSha)) return remoteSha;
   const mb = mergeBase('origin/main', localSha);
+  if (remoteSha && remoteSha !== ZERO && commitExists(remoteSha)) {
+    const takesInMain = mb && mergeBase(mb, remoteSha) !== mb;
+    return takesInMain ? mb : remoteSha;
+  }
   if (mb) return mb;
   return parentOf(localSha);
 }
@@ -276,6 +281,24 @@ export function evaluateListTestsResult({ error, status, stdout }) {
   }
   const suites = (stdout || '').split('\n').filter((l) => l.endsWith('.test.ts'));
   return { ok: true, suites };
+}
+
+/** A jest worker on this backend can grow to about 1.55 GB (measured on Atem, ENG-3547). */
+const JEST_WORKER_BYTES = 1.6 * 1024 ** 3;
+
+/**
+ * How many jest workers fit here: half the cores, as before, but never more than fit in half of the
+ * machine's memory or in the memory this process may still use. Atem has 16 cores and 9.7 GB, and its
+ * agents' background commands may use only 4 GB. Half the cores started 8 workers there; the kernel
+ * killed some of them, which failed the push although no test had failed (ENG-3547).
+ *
+ * `availableBytes` is optional: on macOS the figure leaves out memory the system can reclaim, so it is
+ * far too low to use.
+ */
+export function jestWorkerCount({ cores, totalBytes, availableBytes = Infinity }) {
+  const byCores = Math.floor(cores / 2);
+  const byMemory = Math.floor(Math.min(totalBytes / 2, availableBytes) / JEST_WORKER_BYTES);
+  return Math.max(1, Math.min(byCores, byMemory));
 }
 
 function basenameOf(p) {

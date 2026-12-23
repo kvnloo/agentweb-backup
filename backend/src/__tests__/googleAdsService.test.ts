@@ -1359,6 +1359,44 @@ describe('getQuickMetrics — with campaignIds filter', () => {
   });
 });
 
+describe('getQuickMetrics — presets GAQL has no literal for (ENG-3534)', () => {
+  // 03:00 UTC on 1 March is still 28 February in Los Angeles.
+  beforeEach(() => jest.useFakeTimers({ now: new Date('2026-03-01T03:00:00Z'), doNotFake: ['nextTick', 'setImmediate'] }));
+  afterEach(() => jest.useRealTimers());
+
+  const queryFor = async (datePreset: string, timeZone: string): Promise<string> => {
+    mockAxiosPost.mockResolvedValueOnce({ data: { results: [{ customer: { timeZone } }] } });
+    mockAxiosPost.mockResolvedValueOnce({ data: { results: [] } });
+    await service.getQuickMetrics('user-123', '1234567890', { datePreset });
+    return mockAxiosPost.mock.calls[1][1].query;
+  };
+
+  it('LAST_90_DAYS is the 90 days up to yesterday in the account time zone', async () => {
+    expect(await queryFor('LAST_90_DAYS', 'America/Los_Angeles')).toContain("segments.date BETWEEN '2025-11-30' AND '2026-02-27'");
+  });
+
+  it('uses the account date, not the server date', async () => {
+    expect(await queryFor('LAST_90_DAYS', 'UTC')).toContain("segments.date BETWEEN '2025-12-01' AND '2026-02-28'");
+  });
+
+  it('THIS_YEAR is 1 January up to today', async () => {
+    expect(await queryFor('THIS_YEAR', 'America/Los_Angeles')).toContain("segments.date BETWEEN '2026-01-01' AND '2026-02-28'");
+  });
+
+  it('fails instead of guessing when the time zone cannot be read', async () => {
+    mockAxiosPost.mockResolvedValueOnce({ data: { results: [] } });
+    await expect(service.getQuickMetrics('user-123', '1234567890', { datePreset: 'THIS_YEAR' })).rejects.toThrow('time zone');
+    expect(mockAxiosPost).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['TODAY', 'YESTERDAY', 'LAST_7_DAYS', 'LAST_30_DAYS', 'THIS_MONTH', 'LAST_MONTH'])('%s is still sent as a literal in one request', async (datePreset) => {
+    mockAxiosPost.mockResolvedValueOnce({ data: { results: [] } });
+    await service.getQuickMetrics('user-123', '1234567890', { datePreset });
+    expect(mockAxiosPost).toHaveBeenCalledTimes(1);
+    expect(mockAxiosPost.mock.calls[0][1].query).toContain(`segments.date DURING ${datePreset}`);
+  });
+});
+
 describe('getQuickMetrics — spend totals use raw micros not toFixed strings', () => {
   it('totals.spend is sum of raw spend, not sum of toFixed(2) strings', async () => {
     mockAxiosPost.mockResolvedValueOnce({

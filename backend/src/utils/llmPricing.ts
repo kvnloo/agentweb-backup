@@ -356,7 +356,9 @@ export const IMAGE_GENERATION_PRICING_USD: Record<string, number> = {
   'gpt-image-1': 0.04,
   'gpt-image-2': 0.04,
   'gemini-2.5-flash-image': 0.039,
-  'gemini-3-pro-image-preview': 0.134, // Pro ("Nano Banana Pro") standard-tier; was mispriced at flash-tier 0.039 (ai.google.dev)
+  // Legacy preview id kept so historical usage records still price correctly.
+  'gemini-3-pro-image-preview': 0.134,
+  'gemini-3-pro-image': 0.134, // Pro ("Nano Banana Pro") standard-tier; was mispriced at flash-tier 0.039 (ai.google.dev)
   'gemini-3.1-flash-image': 0.039,
   // Legacy preview id kept so historical usage records still price correctly.
   'gemini-3.1-flash-image-preview': 0.039,

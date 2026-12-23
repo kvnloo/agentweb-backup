@@ -6,7 +6,7 @@
 //   2. If none of the pushed commits touch backend/ (or the CI path files that count as backend
 //      per .github/workflows/tests.yml `backend` filter), exit 0 in < 1s.
 //   3. Otherwise run, sequentially (never concurrently — both are memory-heavy):
-//        a. tsc --noEmit over backend/tsconfig.json     (budget TSC_BUDGET_MS)
+//        a. TypeScript 7 --noEmit over backend/tsconfig.json (budget TSC_BUDGET_MS)
 //        b. jest on: changed/added *.test.ts files  union  findRelatedTests(changed src files),
 //           capped at RELATED_CAP suites; above the cap only the directly changed test files run
 //           plus name-matched suites (hub files such as agentModeService.ts relate roughly half
@@ -21,16 +21,20 @@
 //
 // The branching logic (ref parsing, base-SHA resolution, suite selection) lives in
 // ./prepush/logic.mjs and is unit-tested there (`node --test backend/scripts/prepush/logic.test.mjs`).
+// Starting, stopping and queueing the checks lives in ./prepush/process.mjs, with its own tests next to it.
 // This file is intentionally thin: it wires that logic to real git/tsc/jest processes.
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { checkNodeVersion, parsePushLine, isBackendPath, resolveBaseSha, classifyChangedFiles, selectJestSuites, evaluateListTestsResult, parseDiffRaw, mergeStatusByPathAcrossRefs, findForeignBackendRefs, basesForDeletedPaths, distinctBasesForDeletedPaths, pathsForBase } from './prepush/logic.mjs';
+import { checkNodeVersion, parsePushLine, isBackendPath, resolveBaseSha, classifyChangedFiles, selectJestSuites, evaluateListTestsResult, parseDiffRaw, mergeStatusByPathAcrossRefs, findForeignBackendRefs, basesForDeletedPaths, distinctBasesForDeletedPaths, pathsForBase, jestWorkerCount } from './prepush/logic.mjs';
+import { MEMORY_PRESSURE_LIMIT, readMemoryPressure, runCheck, takeMachineLock, waitForMemory } from './prepush/process.mjs';
 
 const TSC_BUDGET_MS = Number(process.env.AGENTWEB_PREPUSH_TSC_BUDGET_MS || 4 * 60 * 1000);
 const JEST_BUDGET_MS = Number(process.env.AGENTWEB_PREPUSH_JEST_BUDGET_MS || 6 * 60 * 1000);
+const MEMORY_WAIT_MS = Number(process.env.AGENTWEB_PREPUSH_MEMORY_WAIT_MS) || 3 * 60 * 1000;
+const TS_VERSION = '7.1.2';
 const RELATED_CAP = Number(process.env.AGENTWEB_PREPUSH_RELATED_CAP || 150);
 
 function git(args, opts = {}) {
@@ -253,16 +257,19 @@ function discoverRelatedSuites(jestBin, cwd, targets) {
   return evaluated.suites.map((a) => path.relative(cwd, a));
 }
 
-function run(label, cmd, args, { cwd, budgetMs }) {
+async function run(label, cmd, args, { cwd, budgetMs }) {
   const t0 = Date.now();
   log(`${label} …`);
-  const r = spawnSync(cmd, args, {
-    cwd, stdio: ['ignore', 'inherit', 'inherit'], timeout: budgetMs, killSignal: 'SIGKILL',
-    env: { ...process.env, CI: '1', FORCE_COLOR: '0' },
-  });
+  const r = await runCheck(cmd, args, { cwd, budgetMs, env: { ...process.env, CI: '1', FORCE_COLOR: '0' } });
   const secs = ((Date.now() - t0) / 1000).toFixed(0);
-  if (r.error && r.error.code === 'ETIMEDOUT') fail(`${label} exceeded its ${budgetMs / 1000}s budget (this is a slow-machine signal, not a green).`);
-  if (r.status !== 0) fail(`${label} FAILED after ${secs}s — fix before pushing.`);
+  if (r.timedOut) {
+    const memory = readMemoryPressure({ window: 'last60s' });
+    const cause = memory && memory.last60s >= MEMORY_PRESSURE_LIMIT
+      ? `the machine is short of memory: ${memory.group} was stopped waiting for memory ${memory.last60s}% of the last minute. Push again when less is running`
+      : 'this is a slow-machine signal';
+    fail(`${label} exceeded its ${budgetMs / 1000}s budget. That is not a green; ${cause}.`);
+  }
+  if (r.status !== 0) fail(`${label} FAILED after ${secs}s${r.error ? ` (${r.error.message})` : ''} — fix before pushing.`);
   log(`${label} ok (${secs}s)`);
 }
 
@@ -308,11 +315,23 @@ if (!existsSync(bin('tsc')) || !existsSync(bin('jest'))) {
 }
 
 // (a) type-check — the ONLY thing that type-checks __tests__ (ts-jest here is isolatedModules)
-// The heap is a ceiling, not a reservation. A full backend type-check measured about 6.7 GB of heap (`tsc --extendedDiagnostics`,
-// 12.8k files) on 2026-11-24, which crashed at the old 6144 MB cap even on a clean origin/main (exit 134), so every push failed here.
-run('tsc --noEmit (backend)', process.execPath,
-  ['--max-old-space-size=10240', path.join(backend, 'node_modules', 'typescript', 'bin', 'tsc'), '--noEmit', '-p', path.join(backend, 'tsconfig.json')],
+// TypeScript 7 with one checker thread needs about 3.5 GB here; the installed 5.7 needs 6.7 GB, more than a swarm job on Atem may
+// use (ENG-3539). `--types '*'` restores the 5.7 default of loading every @types package. The build stays on 5.7. TypeScript 7 runs
+// through npx because it cannot be installed next to 5.7: both packages provide a `tsc` command.
+process.env.GOGC ??= '60'; // TypeScript 7 is a Go program; collecting earlier keeps the peak down
+// One typecheck per machine at a time: Atem does not have the memory for two (ENG-3544).
+const releaseLock = await takeMachineLock({ onWait: () => log('another push on this machine is running its typecheck; waiting for it (up to 10 minutes) …') });
+if (!releaseLock) log('could not get the typecheck lock; running the typecheck without it.');
+// Started while the memory group is already short, the typecheck stalls and takes every job in the group with it (ENG-3572).
+const short = await waitForMemory({
+  maxWaitMs: MEMORY_WAIT_MS,
+  onWait: (m) => log(`short of memory: ${m.group} was stopped waiting for memory ${m.last10s}% of the last 10 seconds; waiting up to ${MEMORY_WAIT_MS / 1000}s before the typecheck …`),
+});
+if (short) fail(`still short of memory after ${MEMORY_WAIT_MS / 1000}s (${short.group}: ${short.last10s}% of the last 10 seconds). The typecheck did not run, so nothing was pushed. Push again when less is running.`);
+await run(`typecheck with TypeScript ${TS_VERSION} (backend)`, 'npx',
+  ['--yes', '--prefer-offline', `--package=typescript@${TS_VERSION}`, '--', 'tsc', '--noEmit', '-p', path.join(backend, 'tsconfig.json'), '--singleThreaded', '--types', '*'],
   { cwd: backend, budgetMs: TSC_BUDGET_MS });
+await releaseLock?.();
 
 // (b) targeted jest
 const rel = (f) => path.relative(backend, path.join(root, f));
@@ -384,7 +403,11 @@ if (capped) {
   log(`related set is ${relatedSuites.length} suites (> cap ${RELATED_CAP}) — a hub file changed; running ${testChanged.length} directly changed + ${namedMatched.length} name-matched suite(s). CI runs the full suite on ready-flip.`);
 }
 if (!suites.length) { log('no runnable test files selected; type-check was the gate.'); process.exit(0); }
-run(`jest on ${suites.length} suite(s) --bail`, process.execPath,
-  ['--max-old-space-size=4096', bin('jest'), ...suites, '--bail', '--silent', '--forceExit', '--maxWorkers=50%'],
+const workers = jestWorkerCount({
+  cores: os.availableParallelism(), totalBytes: os.totalmem(),
+  availableBytes: process.platform === 'linux' ? process.availableMemory() : undefined,
+});
+await run(`jest on ${suites.length} suite(s) --bail, ${workers} worker(s)`, process.execPath,
+  ['--max-old-space-size=4096', bin('jest'), ...suites, '--bail', '--silent', '--forceExit', `--maxWorkers=${workers}`],
   { cwd: backend, budgetMs: JEST_BUDGET_MS });
 log('green — pushing.');

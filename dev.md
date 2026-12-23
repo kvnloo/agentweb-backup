@@ -1,3 +1,169 @@
+## ENG-3572: the pre-push typecheck waits when its memory group is short (2026-12-23)
+
+On Atem all background jobs share `batch.slice`, which Linux slows down above 4.5 GB. A typecheck started while the group is already short stalls past its time limit, and every other job in the group stalls with it. The hook now reads `memory.pressure` of its own cgroup and its parents (only those with a memory limit). At 15% or more of the last 10 seconds it waits up to 3 minutes (`AGENTWEB_PREPUSH_MEMORY_WAIT_MS`), then refuses the push. It never skips the typecheck. If a check runs out of time while memory is short, the message says so. Machines without a limited cgroup (macOS, Windows) behave as before.
+
+`GOGC=30 GOMEMLIMIT=3000MiB` is not the fix: it saved about 0.2 GB and used about five times the processor time.
+
+## ENG-3569: The Zoma measurement report doesn't judge a campaign it couldn't read (2026-12-23)
+
+- The report reads each campaign's objective and start date in a separate Meta call. When that call failed, a campaign launched yesterday no longer counted as new, and the report could advise pausing it. Such a campaign is now listed under "Not judged on conversions" with the reason, and its numbers are still shown.
+- An answer without a list is now a failed read. Before, the report could say an engagement campaign had "no destination URL" when it did not know.
+- Code: `backend/src/mcp/zomaMeasurementReport.ts`. Measurement reports stay behind `ZOMA_MEASUREMENT_REPORTS_ENABLED` or the allowlist.
+
+## ENG-3564: A stopped Zoma report email stays stopped, and an empty account_id is refused (2026-12-23)
+
+- The hourly report job set schedules without spend to `dormant` without checking that they were still active. A pause, stop or unsubscribe made during the job's Meta call was lost, and the next launch turned the emails back on. The write now only applies to an active schedule (`markDormant`).
+- `zoma_report_schedule` with `account_id: ""` or `"act_"` changed every schedule. It is now refused. Leaving `account_id` out still means every schedule.
+- Code: `backend/src/mcp/zomaReportSchedule.ts`. Measurement reports stay behind `ZOMA_MEASUREMENT_REPORTS_ENABLED` or the allowlist.
+
+## ENG-3571: A Meta video that is not ready gets its own next step again (2026-12-22)
+
+After ENG-3565, a video Meta was still processing (or could not process) came with "re-read the object before retrying". `videoResult` in
+`backend/src/mcp/metaToolkitCreatives.ts` now sets `next_step` to the instruction already in its message: re-check with the video id, or
+check the file and upload it again.
+
+## ENG-3566: An X Ads change doesn't say "was not found" when X's answer has no data (2026-12-22)
+
+Before an X Ads change, Zoma reads the campaign, line item or media item. An answer without that object is now a failed
+read (`xAdsObject` in `backend/src/services/xAdsClient.ts`), as lists already were since ENG-3555. "Not found" is only said
+for a 404 or a deleted object. After a change was sent, such an answer makes the result UNCONFIRMED instead of MISMATCH.
+
+## ENG-3565: After an unconfirmed ad change, Zoma's next step is to look before retrying (2026-12-22)
+
+When an ad platform gave no clear answer to a confirmed change, Zoma's message said to check first, but `next_step` said
+"retry once", which could create a duplicate. A failed result with `verification` UNCONFIRMED or MISMATCH now gets the
+existing "re-read the object before retrying" text. The rule is in `backend/src/mcp/zomaNextStep.ts`.
+
+## ENG-3563: Zoma asks which Meta ad account to use when their spend is in different currencies (2026-12-23)
+
+- With several Meta ad accounts and no `account_id`, Zoma runs on the biggest spender. It compared plain numbers, so 30,000 JPY beat 5,000 USD.
+- It now also reads `account_currency`. If the accounts that spent money use different currencies, it asks for `account_id` with the existing message. Accounts that spent nothing don't count.
+- Code: `pickActiveMetaAccount` in `backend/src/mcp/metaToolkitGateway.ts`.
+
+## ENG-3559: POST /mcp takes a full 1 MiB knowledge base file, and says 413 when a request is too large (2026-12-22)
+
+- `/mcp` parsed its body with Express's default limit (100 KB), before the 50 MB parser in `app.ts`. Larger calls got HTTP 500, although `create_knowledge_base_file` and `update_knowledge_base_file_content` promise 1,048,576 bytes.
+- Now the credential is checked first and the body parsed after it, up to `MCP_MAX_BODY_BYTES` (six times the file limit, because JSON can write one byte as `\u0022`, plus 256 KB). A bad key gets 401 with none of its body parsed. A request with no Authorization header is still parsed first, at 100 KB, because anonymous discovery depends on the method it names.
+- Over the limit: HTTP 413 with a JSON-RPC error that names the limit.
+- A test that mocks `apiTools` as `{}` has no size limit on `/mcp` (the constant is missing there); use the real module to test sizes.
+
+## ENG-3555: X Ads reads no longer say "nothing there" when X's answer can't be read (2026-12-22)
+
+When X answers with success but without a list, `x_ads_read`, the checks around an X Ads write and connecting X Ads
+now treat it as a failed read. Before, it counted as an empty list: activating a campaign could say it had no line
+items and skip the spend limit, and `GET_STATS` could leave out part of the date range. A real empty list still means "none".
+
+## ENG-3554: Zoma no longer picks an ad account when Meta didn't say what another one spent (2026-12-22)
+
+With several Meta ad accounts and no `account_id`, Zoma runs on the biggest spender. A timeout, rate limit, server
+error or unreadable answer from Meta counted as $0, so Zoma could pick a smaller account and keep it for 10 minutes.
+Now it asks for `account_id`, as it already does when no account stands out, and asks Meta again on the next call.
+An account Meta refuses for a known lasting reason (no permission, bad token, no such account) still counts as $0;
+any other refusal does not. An account with two connection rows is named once and no longer ties with itself.
+
+## ENG-3552: Zoma's LinkedIn reads and weekly report no longer say "nothing there" when LinkedIn's answer can't be read (2026-12-22)
+
+- `linkedin_ads_read` turned a LinkedIn answer without a list into `count: 0`. Its list actions and `GET_ANALYTICS` now give the existing "LinkedIn could not ..." error.
+- In the weekly report such an answer counted as a week without delivery. It is now a failed read: retried on the next tick, and shown as unreadable on the last one.
+
+## ENG-3550: Zoma refuses to activate a LinkedIn campaign group when its campaigns can't be read (2026-12-22)
+
+- An answer from LinkedIn without a campaign list was read as an empty list, so the spend limit was checked against 0.
+- `fetchAllPages` in `linkedInAdsService.ts` now marks such a result `unreadable`, and the group ACTIVATE is refused with the existing "could not list" error. Other callers get the same elements as before.
+
+## ENG-3548: Zoma no longer confirms an event source disconnect it could not check (2026-12-22)
+
+After `meta_event_source_disconnect`, Zoma reads the catalog's event sources to check that the pixel is gone. A Meta answer with no list in it was read as an empty list, so the disconnect was reported as confirmed. It is now reported as UNCONFIRMED. The same answer before a connect or disconnect stops the tool before it writes, and `meta_event_source_get` gives an error instead of an empty list.
+
+A real empty list is unchanged. Unreadable catalog diagnostics are still ignored in `meta_event_source_get_recommendations`.
+
+## ENG-3547: The pre-push hook starts only as many jest workers as fit in memory (2026-12-22)
+
+- It used half the cores: 8 workers on Atem, up to 1.55 GB each, on a 9.7 GB machine whose agents' background commands may use only 4 GB. The kernel killed some, and the push failed although no test had failed.
+- It now also counts what fits in half of the machine's memory and, on Linux, in the memory the push may still use, including such a limit: at most 3 on Atem, 2 in a 4 GB background command. A machine with enough memory still gets half its cores.
+- The hook prints the number it chose. The suites it picks and the pass/fail rule have not changed.
+
+## ENG-3546: Opslane tester notes for Zoma go in on main (2026-12-22)
+
+- Opslane's setup PR (#3294) says it reads `opslane.yml` from the base branch, so a tester note that is only in a PR may not reach the tester. Merge the note to `main` first, then take `main` into the PR.
+- Added the notes from #4713 (check what the Meta stand-in returns before testing an answer without a list) and #4695 (which `zoma_ads_report` field shows that the campaign read was made).
+
+## ENG-3544: the pre-push hook stops everything it started when a check times out (2026-12-22)
+
+After the 240 s budget the hook stopped only `npx`; the TypeScript process below it kept running with up to 3 GB, so the
+next push ran out of memory too. Each check now runs in its own process group and the whole group is stopped. Pushes on
+one machine also take turns for the typecheck, and waiting does not use up the budget.
+
+## ENG-3541: The pre-push hook no longer tests all of main when an old branch merges main in (2026-12-22)
+
+When a push takes in newer `main`, the hook now compares with `main` instead of the branch's old commit on GitHub. It tests everything the branch changes and skips the files only `main` changed. PR #4313 changes 3 files and had 1,337 suites selected.
+
+Other pushes are checked as before. The full typecheck still runs on every push that has backend changes.
+
+## ENG-3540: Opslane is told how to count Meta requests (2026-12-22)
+
+Opslane failed #4695 and #4078 because `GET /__twin/requests?contains=...` on its Meta stand-in returned 0, while the app's answer in the same recording showed the read had happened. Why the search misses them is not known; it is Opslane's code.
+
+`opslane.yml` now tells the tester to read the unfiltered list and match the path itself, and to report the count as not testable if that list is empty too. The merge gate is unchanged.
+
+## ENG-3367: Zoma catalog checks no longer call an unreadable Meta answer healthy (2026-12-22)
+
+`meta_get_catalog_diagnostics` and `meta_get_dynamic_ads_health` treated a Meta answer with no list in it as an empty list, so the agent was told the catalog had no problems. Both now give the error they already give when a read fails. A real empty list is unchanged.
+
+The other catalog list tools still return an empty list in that case; `eng3364` pins that for product feeds.
+
+## ENG-3539: the pre-push typecheck now fits in swarm memory (2026-12-22)
+
+The hook typechecked the backend with TypeScript 5.7, which needs about 6.7 GB. Swarm jobs on Atem get 4.5 GB, so every backend push from them was killed.
+
+It now runs TypeScript 7.1.2 with one checker thread (`--singleThreaded`, `GOGC=60`): 56 seconds and 3.5 GB for the same 13,515 files. With the default number of checkers it was killed at 3 GB. TypeScript 7 loads no `@types` package unless told to, so the hook passes `--types '*'`; without it there are 291,039 false errors.
+
+The build and the on-demand GitHub typecheck stay on 5.7. The two versions can disagree: 7 found two `Buffer` type errors that 5.7 accepts.
+
+## ENG-3534: the Google Ads report works for the last 90 days and for this year (2026-12-22)
+
+`call_google_ads_reporting_api` in dashboard mode offers `LAST_90_DAYS` and `THIS_YEAR`, but Google's query
+language has no such literals, so both always failed. `getQuickMetrics` in `googleAdsService.ts` now sends
+them as dates in the ad account's time zone. The last 90 days end yesterday, as Google's `LAST_30_DAYS` does.
+
+## ENG-3529: Zoma says which Meta ad account an answer is about when it chose one (2026-12-22)
+
+- With several usable Meta ad accounts and no `account_id`, Zoma runs on the biggest spender of the last 30 days (ENG-3127) but the answer never said so. The result now carries `ad_account_used`: `account_id`, `name`, `chosen_by: "highest_spend_last_30_days"` and `other_accounts` (ids and names).
+- It is added in one place, at the end of `runAuthenticatedMetaToolkitCall` (`backend/src/mcp/metaToolkitGateway.ts`), so every Meta tool that runs on an ad account has it. It is left out when the caller passed `account_id` or only one account is usable.
+- Google, YouTube, X and LinkedIn refuse when several accounts match, so they do not need it.
+
+## ENG-3527: a completed Zoma ad change is no longer reported as an error when our usage row cannot be saved (2026-12-22)
+
+Every Zoma tool call ends by saving an `mcp_tool_used` row. When that save failed, the error replaced the
+result, even though the ad platform had already applied the change, so an agent could retry and create a
+duplicate. `meter` in `metaToolkitGateway.ts` now logs the failure and returns the result. An executed write
+says `metering: failed: this write executed but was not recorded in usage`, as it already did when the
+separate write record failed. YouTube Ads already did this.
+
+## ENG-3524: Zoma ads tools stop sending people to an admin over a teammate's unshared Meta ad account (2026-12-22)
+
+- When no Meta login works and the only ad account in view is a teammate's that was never shared in Meta, a Meta ads tool called without `account_id` now says to connect Meta, as `zoma_status` already does. It used to say only that an admin must grant access.
+- `resolveProviderAccount` (`backend/src/mcp/zomaProviders.ts`) takes the caller's `userId` and leaves teammates' accounts out of the reason it gives. This holds for every ad platform. A teammate's working account is still used.
+- Also fixes the `npm run typecheck` error on main in `eng3293.agentSuiteSlackProvision.test.ts` (missing `orgId`, since #4687).
+
+## ENG-3523: AgentSuite tries the next Slack channel name when the real client throws `name_taken` (2026-12-22)
+
+`hardenSlackConnectClient` only looked for `name_taken` in a returned response. The real
+`@slack/web-api` client throws API errors, so a taken channel name failed provisioning on the first
+try. A thrown `name_taken` now moves on to `-2`, `-3` and so on, up to `maxNameAttempts`. Any other
+thrown error still stops at once.
+
+Still dark: `SLACK_START_PROVISION_ENABLED` is off.
+
+## ENG-3296: AgentSuite Slack provisioning sends its funnel events (2026-12-22)
+
+`provisionAgentSuiteSlackConnect` now writes `slack_start_channel_created`, `slack_start_invite_sent` and
+`slack_start_invite_blocked` to the loop-events table. It takes a required `submittedAt` and `orgId`, so each event
+has its org and its time since the form was submitted. The steps are read from the Slack client's answers, because the
+real client throws on an API error and the result of a thrown invite does not say that a channel exists. For the same
+reason, the ops alert now names the invite step when the invite threw. Still switched off
+(`SLACK_START_PROVISION_ENABLED`), and nothing calls it yet.
+
 ## ENG-3522: merge-evidence.sh returns FAIL when QA's newest verdict is Fail (2026-12-22)
 
 - PR #4680 was merged five minutes after QA commented `QA: Fail` on its exact head. `merge-evidence.sh` read only check runs, so it said PASS.
