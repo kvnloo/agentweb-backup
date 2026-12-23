@@ -34,8 +34,13 @@ export interface MaskedBrowserArgs {
   maskText: (text: string) => string;
 }
 
+/** True for the browser tools whose arguments can hold text the agent typed. */
+export function isBrowserTypingTool(toolName: string): boolean {
+  return TYPING_TOOL.test(toolName);
+}
+
 export function maskBrowserTypedValues(toolName: string, args: unknown): MaskedBrowserArgs {
-  if (!TYPING_TOOL.test(toolName)) return { args, maskText: (text) => text };
+  if (!isBrowserTypingTool(toolName)) return { args, maskText: (text) => text };
   if (args === null || args === undefined) return { args, maskText: maskParserQuote };
   const typed = new Set<string>();
   let hasBrokenJson = false;
