@@ -50,6 +50,6 @@ it('returns the reusable image hash without provider internals', async () => {
 it.each([400, 429, 503])('preserves Meta error details for HTTP %i without confirming upload', async status => {
   const meta_error = { status };
   await expect(upload({ success: false, error: 'upload refused', meta_error })).resolves.toEqual({
-    success: false, status: 'FAILED', message: 'upload refused', meta_error,
+    success: false, status: 'FAILED', failed_step: 'UPLOAD IMAGE', message: 'upload refused', meta_error,
   });
 });

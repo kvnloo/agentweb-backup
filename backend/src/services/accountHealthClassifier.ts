@@ -421,7 +421,7 @@ export function classifyAccountHealth(signals: AccountHealthSignals): AccountHea
     evidence.push({
       code: 'ads_connection_expired',
       kind: requirement.status === 'required' ? 'risk' : 'gap',
-      detail: `every ad account token has expired (latest ${connection.expiredAt})`,
+      detail: `every ad account token has expired${connection.expiredAt ? ` (latest ${connection.expiredAt})` : ''}`,
     });
     evidence.push(requirement.evidence);
   } else {

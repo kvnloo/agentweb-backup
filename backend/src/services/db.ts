@@ -958,6 +958,8 @@ export interface User {
 }
 
 export interface Organization {
+  /** ENG-3414: dark by default; no setter or migration. */
+  paidAdsDashboardEnabled?: boolean;
   modelRoles?: import('./modelRoles').ModelRoles;
   leadNotifications?: LeadNotificationsConfig;
   hotLeadCall?: import('./hotLeadCallConfig').HotLeadCallConfig;
@@ -8037,7 +8039,7 @@ export const crmDb = {
    * which is right for "the freshest match" but would miss a pushed contact who is in more than 10 lists. Capped so one address can never turn
    * into an unbounded read. Same cross-tenant index: the caller must prove ownership of every row it acts on.
    */
-  async findAllLeadsByEmail(email: string, maxItems = 200, keep?: (lead: any, page: any[]) => boolean | Promise<boolean>) {
+  async findAllLeadsByEmail(email: string, maxItems = 200, keep?: (lead: any, page: any[]) => boolean | Promise<boolean>, opts: { quietCap?: boolean } = {}) {
     const value = (email ?? '').trim().toLowerCase();
     if (!value) return [];
     try {
@@ -8059,7 +8061,8 @@ export const crmDb = {
         startKey = result.LastEvaluatedKey;
         if (keep && startKey && ++pages >= KEEP_MAX_PAGES) throw new Error('too many contacts share this address');
       } while (startKey && items.length < maxItems);
-      if (items.length >= maxItems) console.warn(`[crmDb.findAllLeadsByEmail] hit the ${maxItems}-row cap for one address: a matching lead may be missing from the result`);
+      // quietCap: a caller that asks for the first match only (maxItems 1) reaches the cap on every success; for it the warning is noise.
+      if (items.length >= maxItems && !opts.quietCap) console.warn(`[crmDb.findAllLeadsByEmail] hit the ${maxItems}-row cap for one address: a matching lead may be missing from the result`);
       return items.slice(0, maxItems);
     } catch (error) {
       handleDynamoDbError(error, 'findAllLeadsByEmail');
@@ -10463,6 +10466,33 @@ export const crmDb = {
       return result.Attributes;
     } catch (error) {
       handleDynamoDbError(error, "addLeadEngagement");
+      throw error;
+    }
+  },
+
+  /**
+   * ENG-3261: puts LinkedIn's invitation id on a connection-request engagement recorded without it (`engagements[index]`, the one with `eventId`), and on
+   * nothing else. Compare-and-swap like addLeadEngagement's `expectedUpdatedAt`: it lands only while the lead is unchanged since the caller read it and the
+   * engagement at that place is still that one; otherwise the error carries `preconditionFailed` and the caller reads the lead again.
+   */
+  async setLeadEngagementInvitationId(listId: string, leadId: string, index: number, eventId: string, invitationId: string, expectedUpdatedAt: string) {
+    if (!Number.isInteger(index) || index < 0) throw new Error(`Invalid engagement index ${index}`);
+    let stampedUpdatedAt = new Date().toISOString();
+    if (stampedUpdatedAt <= expectedUpdatedAt) {
+      const bumped = new Date(new Date(expectedUpdatedAt).getTime() + 1);
+      if (!Number.isNaN(bumped.getTime())) stampedUpdatedAt = bumped.toISOString();
+    }
+    try {
+      await dynamodb.update({
+        TableName: `${TABLE_PREFIX}AW-Leads`,
+        Key: { listId, leadId },
+        UpdateExpression: `SET engagements[${index}].eventData.invitationId = :invitationId, updatedAt = :updatedAt`,
+        ConditionExpression: `updatedAt = :expectedUpdatedAt AND engagements[${index}].eventId = :eventId`,
+        ExpressionAttributeValues: { ':invitationId': invitationId, ':updatedAt': stampedUpdatedAt, ':expectedUpdatedAt': expectedUpdatedAt, ':eventId': eventId },
+      }).promise();
+    } catch (error: any) {
+      if (error?.code === 'ConditionalCheckFailedException') throw Object.assign(new Error('Lead engagement precondition failed'), { preconditionFailed: true });
+      handleDynamoDbError(error, "setLeadEngagementInvitationId");
       throw error;
     }
   },

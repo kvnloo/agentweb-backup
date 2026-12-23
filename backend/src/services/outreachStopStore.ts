@@ -7,6 +7,8 @@
  *   outreach-stop#<digest(scope, address)> the stop itself, one per scope (an organisation, or a user) and address: the source of truth. No address is
  *                                          stored. No expiry: a stop lasts until a person lifts it, or its account or organisation is deleted
  *   outreach-scope#<digest(scope)> / <stop pk>  one per stop row, so the rows of a scope can be found and deleted with it (deleteScopeStops)
+ *   outreach-stop-audit#<stop pk> / <iso>#<suffix>  ENG-3401 (B1-S): the history of one stop row: each reply that stopped (or stopped again) the person, and each
+ *                                          bring-back. Listed under the scope too (outreach-scope#<digest(scope)> / outreach-stop-audit#<stop pk>), and deleted with it.
  *
  * The digests are plain versioned SHA-256 (a distinct prefix per kind), deliberately not keyed by a server secret: a rotated secret would make every stop
  * unfindable and silently let the people they stopped be written to again. The table holds nothing AW-Leads does not already hold in clear (the addresses).
@@ -19,12 +21,47 @@ import { orgDb, userDb } from './db';
 import crypto from 'crypto';
 import { SMARTLEAD_PUSH_RUNS_TABLE } from './smartleadPushRunDb';
 
-export type OutreachStopKind = 'replied' | 'not_interested';
+/** ENG-3401 (B1-S): from the weakest to the strongest. `asked_to_stop`: the reply asked us to stop writing (a request to stop, not only "not interested"). */
+export type OutreachStopKind = 'replied' | 'not_interested' | 'asked_to_stop';
+const KIND_RANK: Record<OutreachStopKind, number> = { replied: 0, not_interested: 1, asked_to_stop: 2 };
+/** The stronger of two kinds (asked_to_stop > not_interested > replied). */
+export const strongerKind = (a: OutreachStopKind, b: OutreachStopKind): OutreachStopKind => (KIND_RANK[b] > KIND_RANK[a] ? b : a);
+/** A stored kind as read: anything that is not one of the three (a value a later version wrote, or garbage) is the strongest, `asked_to_stop`. */
+const kindOf = (v: unknown): OutreachStopKind => (v === 'replied' || v === 'not_interested' || v === 'asked_to_stop' ? v : 'asked_to_stop');
+
+/**
+ * ENG-3401 (B1-S): where the reply that the row's `replyId` names came from. Every field is optional (rows written before B1-S have none):
+ * `channel` the medium it came in by (`gmail`, `outlook`), `viaAccount` the mailbox account it came into, `repliedToUserId` the user whose outreach it answered,
+ * `answeredEnrollmentId` the sequence enrollment whose email it answered (absent when found by the inbox pass), `classifierVersion` the reply classifier that let it count.
+ */
+export interface StopReplyMeta { channel?: string; viaAccount?: string; repliedToUserId?: string; answeredEnrollmentId?: string; classifierVersion?: string }
+const META_FIELDS = ['channel', 'viaAccount', 'repliedToUserId', 'answeredEnrollmentId', 'classifierVersion'] as const;
+/** The meta fields that are set (DynamoDB stores no undefined), each a string of at most 500 characters. */
+const metaOf = (from: any): StopReplyMeta => {
+  const out: StopReplyMeta = {};
+  for (const f of META_FIELDS) if (typeof from?.[f] === 'string' && from[f]) out[f] = String(from[f]).slice(0, 500);
+  return out;
+};
+
 /**
  * A stop as read. `address` is the one it was looked up by (it is not stored). Active while nobody brought them back, or a reply came after what the person saw
  * when they did (`seenAt`; on rows lifted before it was kept, `resumedAt`).
  */
-export interface StopRow { scope: string; address: string; at: string; kind: OutreachStopKind; replyId: string; rev: number; resumedAt?: string; resumedBy?: string; seenAt?: string }
+export interface StopRow extends StopReplyMeta { scope: string; address: string; at: string; kind: OutreachStopKind; replyId: string; rev: number; resumedAt?: string; resumedBy?: string; seenAt?: string }
+
+/** ENG-3401 (B1-S): one entry of a stop's history (outreach-stop-audit#). */
+export interface StopAuditEntry {
+  event: 'stopped' | 'restopped' | 'brought_back';
+  /** When it was written. */
+  at: string;
+  /** The stop row's revision after it. */
+  rev: number;
+  by?: string;
+  via?: string;
+  replyId?: string;
+  replyAt?: string;
+  classifierVersion?: string;
+}
 
 const SK = 'OUTREACH';
 const DAY_MS = 86_400_000;
@@ -65,6 +102,10 @@ const stopKey = (scope: string, address: string) => {
 };
 /** Where the stop rows of a scope are listed. */
 const scopeIndexPk = (scope: string) => `outreach-scope#${digest('scope', scope)}`;
+/** Where the history of one stop row is kept (its partition is named after the stop row's key). */
+const auditPk = (stopPk: string) => `outreach-stop-audit#${stopPk}`;
+/** A short, unkeyed digest of a provider's reply id: the audit key of a reply, so the same reply read twice is written once. */
+const replyTag = (replyId: string) => crypto.createHash('sha256').update(`aw-outreach-reply:v1\0${replyId}`).digest('hex').slice(0, 24);
 /** A lead address as an outreach record keeps it: a digest, never the address. */
 const recipientDigest = (address: string) => digest('recipient', address);
 
@@ -100,6 +141,15 @@ export async function bringBackScopes(userIds: Array<string | undefined>): Promi
   const reads = await scopesOf(userIds);
   const members = await Promise.all(reads.filter((s) => s.startsWith('org:')).map((s) => orgDb.getOrgMembers(s.slice(4))));
   return [...new Set([...reads, ...members.flat().map((m: { userId?: string }) => (m?.userId ? `user:${m.userId}` : '')).filter(Boolean)])];
+}
+
+/**
+ * CAN (r2): the scopes last resolved for this user on this instance, even when that entry has expired (the map keeps expired entries until it is cleared or the scope
+ * is forgotten), or null when none was ever resolved here. Never reads; it is what a failed read of the user's scopes falls back to.
+ */
+export function lastKnownScopesOf(userId: string): string[] | null {
+  const entry = scopes.get(userId);
+  return entry ? [...entry.reads] : null;
 }
 
 /**
@@ -164,8 +214,8 @@ export async function isOutreachSent(accountId: string, gmailId: string, sender:
 const toStop = (item: any, address: string): StopRow | null => {
   if (!item) return null;
   return {
-    scope: String(item.scope ?? ''), address, at: String(item.at ?? ''), kind: item.stopKind === 'replied' ? 'replied' : 'not_interested', // anything unreadable is the stronger stop
-    replyId: String(item.replyId ?? ''), rev: Number(item.rev) || 0,
+    scope: String(item.scope ?? ''), address, at: String(item.at ?? ''), kind: kindOf(item.stopKind), // anything unreadable is the strongest stop
+    replyId: String(item.replyId ?? ''), rev: Number(item.rev) || 0, ...metaOf(item),
     ...(item.resumedAt ? { resumedAt: String(item.resumedAt), resumedBy: String(item.resumedBy ?? '') } : {}),
     ...(item.seenAt ? { seenAt: String(item.seenAt) } : {}),
   };
@@ -201,9 +251,12 @@ async function batchRead(keys: AWS.DynamoDB.DocumentClient.KeyList, consistent: 
   }
 }
 
-/** Of two stops in force for one address (two scopes), the one that decides: "not interested" first, then the later reply. Always one whole row, never a mix of two. */
+/**
+ * Of two stops in force for one address (two scopes), the one that decides: the stronger kind first (asked_to_stop > not_interested > replied), then the later
+ * reply. Always one whole row, never a mix of two.
+ */
 const stronger = (a: StopRow, b: StopRow): StopRow => {
-  if (a.kind !== b.kind) return a.kind === 'not_interested' ? a : b;
+  if (a.kind !== b.kind) return strongerKind(a.kind, b.kind) === a.kind ? a : b;
   return time(b.at) > time(a.at) ? b : a;
 };
 
@@ -241,33 +294,62 @@ export async function getActiveStops(scopes: string[], addresses: string[], cons
 }
 
 /**
- * Records a reply. A reply already counted, or one no later than what a person saw when they brought them back, changes nothing (`lifted` for the latter):
- * reading it again does not undo the person's decision. Otherwise the stop takes the latest time, and "not interested" is never softened by a later reply while
- * it is in force.
+ * ENG-3401 (B1-S): writes one history entry of a stop. A reply's entry is keyed by its time and its id, so the same reply read again (by another enrollment, or
+ * the inbox pass) is written once; a bring-back's by the time and a random suffix. Throws when it cannot be written.
  */
-export async function markStop(scope: string, address: string, reply: { at: string; kind: OutreachStopKind; replyId: string }): Promise<{ changed: boolean; lifted?: true }> {
+async function writeAudit(stopPk: string, sk: string, entry: StopAuditEntry): Promise<void> {
+  const item: Record<string, unknown> = { pk: auditPk(stopPk), sk };
+  for (const [k, v] of Object.entries(entry)) if (v !== undefined && v !== '') item[k] = v;
+  try {
+    await db().put({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, Item: item, ConditionExpression: 'attribute_not_exists(pk)' }).promise();
+  } catch (e) {
+    if (!isConditional(e)) throw e; // already written: the same reply, read again
+  }
+}
+
+/** A reply as markStop records it: its time, kind and provider id, and where it came from (all of that optional). */
+export type StopReply = { at: string; kind: OutreachStopKind; replyId: string } & StopReplyMeta;
+
+/**
+ * Records a reply. A reply already counted, or one no later than what a person saw when they brought them back, changes nothing (`lifted` for the latter):
+ * reading it again does not undo the person's decision. Otherwise the stop takes the latest time and the stronger kind (asked_to_stop > not_interested >
+ * replied: a stronger kind is never softened by a later reply while it is in force). The row keeps where its latest reply came from (StopReplyMeta).
+ * B1-S: every reply that counts is also written to the stop's history (event `stopped`, or `restopped` after a bring-back), before the row: a history that cannot
+ * be written fails the record like the row would (call again; the same reply is not written twice).
+ */
+export async function markStop(scope: string, address: string, reply: StopReply): Promise<{ changed: boolean; lifted?: true }> {
   const email = stopAddress(address);
   if (!email) throw new Error('outreach store: unusable key');
+  const key = stopKey(scope, email);
   for (let attempt = 0; attempt < 3; attempt++) {
     const row = await getStop(scope, email, true);
-    let next: { at: string; kind: OutreachStopKind; replyId: string };
+    let next: { at: string; kind: OutreachStopKind; replyId: string; meta: StopReplyMeta };
     // A reply no later than what the person saw when they brought them back was part of their decision, whether or not a later one stopped them again since.
     const seenByPerson = !!row?.resumedAt && !(time(reply.at) > liftedThrough(row));
-    if (!row) next = reply;
-    else if (row.replyId === reply.replyId) return { changed: false, ...(isActive(row) ? {} : { lifted: true as const }) };
-    else if (seenByPerson) return { changed: false, lifted: true };
-    else if (!isActive(row)) next = reply; // a new reply after the bring-back: only it counts
+    if (row && row.replyId === reply.replyId) return { changed: false, ...(isActive(row) ? {} : { lifted: true as const }) };
+    if (seenByPerson) return { changed: false, lifted: true };
+    const restopped = !!row && !isActive(row);
+    if (!row || restopped) next = { at: reply.at, kind: reply.kind, replyId: reply.replyId, meta: metaOf(reply) }; // a new reply after the bring-back: only it counts
     else {
       const later = time(reply.at) > time(row.at);
-      next = { at: later ? reply.at : row.at, kind: row.kind === 'not_interested' || reply.kind === 'not_interested' ? 'not_interested' : 'replied', replyId: later ? reply.replyId : row.replyId };
-      if (next.at === row.at && next.kind === row.kind) return { changed: false };
+      next = { at: later ? reply.at : row.at, kind: strongerKind(row.kind, reply.kind), replyId: later ? reply.replyId : row.replyId, meta: later ? metaOf(reply) : metaOf(row) };
     }
+    const unchanged = !!row && !restopped && next.at === row.at && next.kind === row.kind;
+    // A new row and its history are listed under the scope first (a listing without a row or an entry is harmless), so no history entry is ever written that deleteScopeStops cannot find.
+    if (!row) {
+      await db().put({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, Item: { pk: scopeIndexPk(scope), sk: key.pk } }).promise();
+      await db().put({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, Item: { pk: scopeIndexPk(scope), sk: auditPk(key.pk) } }).promise();
+    }
+    // Then the history, before the row: a row is never changed by a reply its history does not show.
+    await writeAudit(key.pk, `${reply.at}#r${replyTag(reply.replyId)}`, {
+      event: restopped ? 'restopped' : 'stopped', at: new Date().toISOString(), rev: unchanged ? row!.rev : (row?.rev ?? 0) + 1,
+      replyId: reply.replyId, replyAt: reply.at, ...(metaOf(reply).classifierVersion ? { classifierVersion: metaOf(reply).classifierVersion } : {}),
+    });
+    if (unchanged) return { changed: false };
     try {
-      // A new row is listed under its scope first, so it can be found when that scope's account is deleted (a listing without a row is harmless).
-      if (!row) await db().put({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, Item: { pk: scopeIndexPk(scope), sk: stopKey(scope, email).pk } }).promise();
       await db().put({
         TableName: SMARTLEAD_PUSH_RUNS_TABLE,
-        Item: { ...stopKey(scope, email), scope, at: next.at, stopKind: next.kind, replyId: next.replyId, rev: (row?.rev ?? 0) + 1, updatedAt: new Date().toISOString(),
+        Item: { ...key, scope, at: next.at, stopKind: next.kind, replyId: next.replyId, ...next.meta, rev: (row?.rev ?? 0) + 1, updatedAt: new Date().toISOString(),
           ...(row?.resumedAt ? { resumedAt: row.resumedAt, resumedBy: row.resumedBy } : {}),
           ...(row?.seenAt ? { seenAt: row.seenAt } : {}) },
         ConditionExpression: row ? 'rev = :rev' : 'attribute_not_exists(pk)',
@@ -283,25 +365,62 @@ export async function markStop(scope: string, address: string, reply: { at: stri
 
 /**
  * A person brings them back, having seen the stop as read (`seenAt` = its reply time: any reply after that stops them again, even one read later). Only while the
- * stop is as read: a reply recorded in between wins (false).
+ * stop is as read: a reply recorded in between wins (false). B1-S: written to the stop's history first (`brought_back`, by whom, `via`: `session` for a person in
+ * the app); a history that cannot be written refuses the bring-back (throws), and the entry is taken back when the row changed in between.
  */
-export async function resumeStop(row: StopRow, by: string): Promise<boolean> {
+export async function resumeStop(row: StopRow, by: string, via = 'session'): Promise<boolean> {
+  const key = stopKey(row.scope, row.address);
+  const at = new Date().toISOString();
+  const sk = `${at}#b${crypto.randomBytes(6).toString('hex')}`;
+  await writeAudit(key.pk, sk, { event: 'brought_back', at, rev: row.rev + 1, by, via });
   try {
     await db().update({
-      TableName: SMARTLEAD_PUSH_RUNS_TABLE, Key: stopKey(row.scope, row.address),
+      TableName: SMARTLEAD_PUSH_RUNS_TABLE, Key: key,
       UpdateExpression: 'SET resumedAt = :now, resumedBy = :by, seenAt = :seen, rev = :next, updatedAt = :now',
       ConditionExpression: 'rev = :rev',
-      ExpressionAttributeValues: { ':now': new Date().toISOString(), ':by': by, ':seen': row.at, ':rev': row.rev, ':next': row.rev + 1 },
+      ExpressionAttributeValues: { ':now': at, ':by': by, ':seen': row.at, ':rev': row.rev, ':next': row.rev + 1 },
     }).promise();
     return true;
   } catch (e) {
-    if (isConditional(e)) return false;
+    if (isConditional(e)) {
+      await db().delete({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, Key: { pk: auditPk(key.pk), sk } }).promise()
+        .catch((err) => console.warn('[outreachStopStore] could not take back a bring-back entry that did not happen:', (err as Error)?.name)); // best effort; its rev names no row state
+      return false;
+    }
     throw e;
   }
 }
 
+/** The most pages of a stop row's history one read follows (see getStopAudit). */
+const MAX_AUDIT_PAGES = 20;
+
 /**
- * Deletes every stop row of a scope (`user:<id>` when that account is deleted) and its listing. Returns how many rows went. Throws when a read or a delete fails:
+ * ENG-3401 (B1-S): the history of one stop row, oldest first, the newest `limit` entries by the time each was written (a reply read late is listed when it was read, not when it arrived;
+ * entries written at the same moment by their key). The entries are keyed by reply time, so the pages are read, then cut: selecting and ordering use the same time. At most
+ * `MAX_AUDIT_PAGES` pages are read, newest reply first (a history that long is not a real one: one small entry per reply). Throws when it cannot be read.
+ */
+export async function getStopAudit(scope: string, address: string, limit = 50): Promise<StopAuditEntry[]> {
+  const email = stopAddress(address);
+  if (!email) return [];
+  const pk = auditPk(stopKey(scope, email).pk);
+  const found: Array<{ out: StopAuditEntry; sk: string }> = [];
+  let start: AWS.DynamoDB.DocumentClient.Key | undefined;
+  let pages = 0;
+  do {
+    const page = await db().query({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, KeyConditionExpression: 'pk = :pk', ExpressionAttributeValues: { ':pk': pk }, ScanIndexForward: false, ...(start ? { ExclusiveStartKey: start } : {}) }).promise();
+    for (const i of page.Items ?? []) {
+      const out: StopAuditEntry = { event: i.event === 'restopped' || i.event === 'brought_back' ? i.event : 'stopped', at: String(i.at ?? ''), rev: Number(i.rev) || 0 };
+      for (const f of ['by', 'via', 'replyId', 'replyAt', 'classifierVersion'] as const) if (typeof i[f] === 'string' && i[f]) out[f] = i[f];
+      found.push({ out, sk: String(i.sk ?? '') });
+    }
+    start = page.LastEvaluatedKey;
+  } while (start && ++pages < MAX_AUDIT_PAGES);
+  found.sort((a, b) => ((time(a.out.at) || 0) - (time(b.out.at) || 0)) || (a.sk < b.sk ? -1 : a.sk > b.sk ? 1 : 0));
+  return (limit > 0 ? found.slice(-limit) : []).map((e) => e.out);
+}
+
+/**
+ * Deletes every stop row of a scope (`user:<id>` when that account is deleted), its history (B1-S) and its listing. Returns how many rows went. Throws when a read or a delete fails:
  * run it again (deleting twice is harmless).
  */
 export async function deleteScopeStops(scope: string): Promise<number> {
@@ -312,11 +431,25 @@ export async function deleteScopeStops(scope: string): Promise<number> {
   do {
     const page = await db().query({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, KeyConditionExpression: 'pk = :pk', ExpressionAttributeValues: { ':pk': pk }, ...(start ? { ExclusiveStartKey: start } : {}) }).promise();
     for (const item of page.Items ?? []) {
-      const stopPk = String(item.sk ?? '');
-      if (stopPk.startsWith('outreach-stop#')) { await db().delete({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, Key: { pk: stopPk, sk: SK } }).promise(); deleted++; }
+      const listed = String(item.sk ?? '');
+      if (listed.startsWith('outreach-stop#')) {
+        await db().delete({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, Key: { pk: listed, sk: SK } }).promise();
+        deleted++;
+        await deleteAuditOf(auditPk(listed)); // B1-S: its history too (also for a row written before its history was listed)
+      } else if (listed.startsWith('outreach-stop-audit#')) await deleteAuditOf(listed);
       await db().delete({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, Key: { pk, sk: item.sk } }).promise();
     }
     start = page.LastEvaluatedKey;
   } while (start);
   return deleted;
+}
+
+/** Deletes every history entry of one stop row (deleteScopeStops). Throws when a read or a delete fails. */
+async function deleteAuditOf(pk: string): Promise<void> {
+  let start: AWS.DynamoDB.DocumentClient.Key | undefined;
+  do {
+    const page = await db().query({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, KeyConditionExpression: 'pk = :pk', ExpressionAttributeValues: { ':pk': pk }, ...(start ? { ExclusiveStartKey: start } : {}) }).promise();
+    for (const item of page.Items ?? []) await db().delete({ TableName: SMARTLEAD_PUSH_RUNS_TABLE, Key: { pk, sk: item.sk } }).promise();
+    start = page.LastEvaluatedKey;
+  } while (start);
 }

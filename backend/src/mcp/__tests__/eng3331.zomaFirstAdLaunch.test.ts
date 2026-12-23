@@ -291,7 +291,10 @@ describe('ENG-3331 first-ad creation and launch contract', () => {
     expect(result.verification).not.toBe('CONFIRMED');
     expect(result.message).not.toMatch(/confirmed by read-back|created and read back|successfully/i);
     if (fault === 'rejected') {
-      expect(result).toMatchObject({ status: 'FAILED', message: expect.stringContaining('supply geo_locations.countries') });
+      expect(result).toMatchObject({
+        status: 'FAILED', message: expect.stringContaining('supply geo_locations.countries'),
+        failed_step: `${request(index, prior).action} ${request(index, prior).entity_type}`,
+      });
     } else if (fault === 'mismatch') {
       expect(result).toMatchObject({ verification: 'MISMATCH', id: IDS[request(index, prior).entity_type] });
       expect(result.message).toMatch(/Review|check/);

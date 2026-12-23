@@ -62,7 +62,7 @@ describe('price book version (ENG-1250 §5, ENG-1934)', () => {
     expect({ version: LLM_PRICE_BOOK_VERSION, fingerprint: fingerprint() }).toEqual({
       version: '2026-12-18',
       // Sonnet 5 corrected from $3/$15 to its permanent $2/$10 list price.
-      fingerprint: 'f7be22e8ad83e07b',
+      fingerprint: '15a7654dd5bda4a0',
     });
   });
 });
@@ -202,6 +202,8 @@ describe('llmPricing', () => {
     });
 
     it('prices the Pro image model above the flash tier', () => {
+      expect(IMAGE_GENERATION_PRICING_USD['gemini-3-pro-image']).toBe(0.134);
+      // Retired preview id stays priced for historical rows.
       expect(IMAGE_GENERATION_PRICING_USD['gemini-3-pro-image-preview']).toBe(0.134);
     });
 

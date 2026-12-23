@@ -1,3 +1,4 @@
+import { outreachPauseCode } from "./outreachPause";
 import { crmDb } from "./db";
 import { canDestructiveCrmList } from "./crmAccessControl";
 import { leadListAlertService } from "./leadListAlertService";
@@ -67,6 +68,7 @@ export function getLemlistPushService(): LemlistPushService {
     },
     secret: getJwtSecret(),
     enabled: () => lemlistPushEnabled(),
+    outreachPaused: outreachPauseCode,
     now: () => new Date(),
   });
   return push;

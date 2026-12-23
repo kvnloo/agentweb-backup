@@ -5,6 +5,8 @@ import { WebhookRequiredHeaders } from 'svix';
 import { webhookService, ResendWebhookEvent } from '../services/webhookService';
 import { emitResendEngagementSignal } from '../services/serverSignalEmitter';
 import { emailEventsDb } from '../services/emailEventsDb';
+import { classifyResendReply } from '../services/resendReplyClass';
+import { classifyNativeBounceWithBasis } from '../services/dripNativeMailCheck';
 import { leadListAlertService } from '../services/leadListAlertService';
 import { crmDb, userDb, tempEmailDb } from '../services/db';
 import { dripSequenceDb } from '../services/dripSequenceDb';
@@ -407,6 +409,16 @@ router.post('/resend', async (req: express.Request, res: express.Response) => {
       case 'email.received': {
         const toAddresses = Array.isArray(event.data.to) ? event.data.to : [event.data.to];
         console.log(`Email received: ${event.data.email_id} from ${event.data.from} to ${toAddresses.join(', ')}`);
+        // ENG-3401 (AR): is it a person's reply or a machine's (an automatic reply, a bounce, a receipt)? Read after this webhook is answered (no wait,
+        // so Resend does not retry and duplicate) and stored on the event; until then, and if the read fails, the reply counts (dripEngagementExit).
+        if (!isEmmaEvent) {
+          void classifyResendReply(eventId, event.data, {
+            getReceivedEmail: (id, deadline) => resendService.getReceivedEmailForClassify(id, deadline),
+            setReplyClass: (id, verdict, bounce) => emailEventsDb.setReplyClass(id, verdict, bounce),
+            readBounce: (message, to) => classifyNativeBounceWithBasis({ ...message, deliveryStatusText: message.deliveryStatusText ?? '' }, to),
+            log: (line) => console.log(line),
+          });
+        }
         if (emmaEmailService.isEmmaEmail(toAddresses)) {
           // Process asynchronously - don't block webhook response
           void (async () => {
@@ -1581,6 +1593,21 @@ router.post('/forward-lead', async (req: express.Request, res: express.Response)
                       } catch (err) {
                         console.error(`Auto send skipped: could not check whether lead ${lead.leadId} replied to earlier outreach:`, (err as Error)?.name);
                         autoSendStatus = 'skipped_replied_unverified';
+                      }
+                    }
+                    // ENG-3401: the account-level outreach pause (strict: a pause that cannot be checked skips the send too). The draft is kept. A pause that
+                    // could not be checked (the read already retried once) is looked at once more after AUTO_SEND_PAUSE_RECHECK_MS, in this process, before the
+                    // send is given up; then the owner's alert says the draft is saved for them to send.
+                    if (!autoSendStatus) {
+                      const pauseModule = await import('../services/outreachPause');
+                      let pauseRefusal = await pauseModule.outreachPauseRefusal([leadList.userId]);
+                      if (pauseRefusal?.code === 'outreach_pause_unverified') {
+                        await new Promise((resolve) => setTimeout(resolve, pauseModule.AUTO_SEND_PAUSE_RECHECK_MS));
+                        pauseRefusal = await pauseModule.outreachPauseRefusal([leadList.userId]);
+                      }
+                      if (pauseRefusal) {
+                        console.log(`Auto send skipped: lead ${lead.leadId} in list ${leadList.listId}: ${pauseRefusal.code}`);
+                        autoSendStatus = pauseRefusal.code === 'outreach_paused' ? 'skipped_outreach_paused' : 'skipped_outreach_pause_unverified';
                       }
                     }
 

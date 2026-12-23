@@ -146,9 +146,10 @@ export function isZomaPublishWrite(platform: 'meta' | 'google_ads' | 'x_ads' | '
   if (platform === 'google_ads') return args?.status === 'ENABLED';
   // ENG-3142: creates are always PAUSED. The X write validator coerces `action` with String(), so the paywall
   // must classify the same coerced value: a non-string action (e.g. ["ACTIVATE"]) must not skip it.
-  if (platform === 'x_ads') return String(args?.action ?? '') === 'ACTIVATE';
+  // ENG-3463: safeText, not String(), so an action like {"toString":1} is "not a publish write" instead of a TypeError.
+  if (platform === 'x_ads') return safeText(args?.action ?? '') === 'ACTIVATE';
   if (platform === 'linkedin_ads') return safeText(args?.action) === 'ACTIVATE'; // creates are always DRAFT; coerced like the validator, but never throws
-  return String(args?.action ?? '').toUpperCase() === 'UPDATE' && args?.params?.status === 'ACTIVE';
+  return safeText(args?.action ?? '').toUpperCase() === 'UPDATE' && args?.params?.status === 'ACTIVE';
 }
 
 export type ZomaPlanStatus = 'none' | Stripe.Subscription.Status;

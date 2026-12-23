@@ -6,6 +6,8 @@
 import { processDueEnrollments } from '../services/dripSequenceWorker';
 
 jest.mock('../services/outreachStop', () => ({ isEnrollmentStopped: async () => false })); // has its own tests
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -17,6 +19,7 @@ jest.mock('../services/dripSequenceDb', () => ({
     setEnrollmentLinkedInProviderId: jest.fn(),
     claimEnrollment: jest.fn(),
     releaseEnrollmentClaim: jest.fn(),
+    renewEnrollmentClaim: jest.fn(),
   },
 }));
 
@@ -90,6 +93,7 @@ beforeEach(() => {
   mockRecipientTrust.mockReset().mockResolvedValue([]); // by default the lookup finds nothing: the lead's own record decides
   (emailEventsDb.getEventsByEmailDomainAndLeadEmail as jest.Mock).mockResolvedValue([]);
   db.claimEnrollment.mockResolvedValue(true);
+  db.renewEnrollmentClaim.mockResolvedValue(true); // ENG-3261: this pass still holds the enrollment right before its send
   db.releaseEnrollmentClaim.mockResolvedValue(undefined as any);
   db.snoozeEnrollment.mockResolvedValue(undefined as any);
   db.exitEnrollment.mockResolvedValue(undefined as any);
@@ -117,7 +121,7 @@ describe('drip worker — outreach gate (ENG-3401)', () => {
   it('HOLDS a new enrollment whose lead has no validation result: nothing sent, snoozed, not advanced', async () => {
     const stats = await run(lead());
     expect(mockSendAsSender).not.toHaveBeenCalled();
-    expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String));
+    expect(db.snoozeEnrollment).toHaveBeenCalledWith('e1', expect.any(String), undefined, undefined, 'mailbox', expect.objectContaining({ step: 0, claimedAt: expect.any(String) })); // ENG-3261: under this pass's claim
     expect(db.advanceEnrollment).not.toHaveBeenCalled();
     expect(db.completeEnrollment).not.toHaveBeenCalled();
     expect(stats.sent).toBe(0);
@@ -250,6 +254,7 @@ describe('drip worker — outreach gate (ENG-3401)', () => {
     jest.clearAllMocks();
     jest.spyOn(Date, 'now').mockReturnValue(TODAY);
     db.claimEnrollment.mockResolvedValue(true);
+    db.renewEnrollmentClaim.mockResolvedValue(true);
     db.releaseEnrollmentClaim.mockResolvedValue(undefined as any);
     db.getAllDueEnrollments.mockResolvedValue([enrollment() as any]);
     db.getSequence.mockResolvedValue(sequence({ allowUnvalidated: true }) as any);

@@ -20,6 +20,7 @@ import {
 import { crmDb } from '../services/db';
 import { isSessionList, SESSION_LIST_SEQUENCE_ERROR } from '../utils/sessionList';
 import { resolveSenderForRouteSend, loadSenderConfig } from '../services/crmSenderService';
+import { getMailingAddressOrNull, isMailingAddressMissing, mailingAddressRefusal, sequenceHasEmailStep } from '../services/mailingAddress';
 import { testRecipientRefusals } from '../services/crmSendGuard';
 import { sendSenderRefusal } from '../services/senderAddressPolicy';
 import { CrmSender } from '../services/crmSenderTypes';
@@ -33,6 +34,9 @@ import {
   requiredChannels, leadIsReachable, skipKeyForChannels, enrollmentIdentity,
   enrollmentIdentityCandidates,
 } from '../utils/leadReachability';
+import { INVITE_NOTE_MAX_CHARS, inviteStepProblem, withoutUnsetStepChoices } from '../utils/linkedInStep';
+import { parseSendWindowInput, type SequenceSendWindow } from '../services/dripSendWindowSetting';
+import { ACTION_COPY, actorOf, isContinuable, mayAct, notContinuableMessage, personOf, plausibleId, stateOf } from '../services/heldEnrollmentActions';
 
 /**
  * ENG-2127: the by-list enrol accepts a `lifecycle` filter and hands it to
@@ -153,16 +157,35 @@ function heldUnvalidated(sequence: any, leads: any[], channels: ReadonlySet<stri
   return { ...(held > 0 ? { held } : {}), heldNote: [heldPart, deadPart].filter(Boolean).join(' ') };
 }
 
+/**
+ * The send window a write asks for: undefined (not given), null (none: send at any hour, unpaced) or a validated window. `current` (an update) supplies
+ * the timezone and its mode when the body leaves them out. An invalid one is refused with a 400 before anything is written.
+ */
+function sendWindowOfBody(raw: unknown, current?: SequenceSendWindow | null): { value?: SequenceSendWindow | null; error?: string } {
+  if (raw === undefined) return {};
+  if (raw === null) return { value: null };
+  const parsed = parseSendWindowInput(raw, current);
+  return parsed.ok ? { value: parsed.value } : { error: parsed.error };
+}
+
+const invalidSendWindow = (error: string) => ({ error: `Invalid send window: ${error}`, code: 'invalid_send_window' });
+
 const router = express.Router();
 
 // ─── Sequences CRUD ───────────────────────────────────────────────────────────
+
+/** A sequence whose missing mailing address matters: it has an email step and sends or can be started (not archived). */
+const emailSequenceInPlay = (s: { status?: string; steps?: unknown } | null | undefined): boolean => !!s && s.status !== 'archived' && sequenceHasEmailStep(s.steps);
 
 // GET /api/crm/sequences
 router.get('/', authenticateToken, async (req: Request, res: Response) => {
   const authReq = req as AuthenticatedRequest;
   try {
-    const sequences = await dripSequenceDb.listSequences(authReq.user!.userId);
-    res.json({ sequences });
+    const [sequences, addressMissing] = await Promise.all([dripSequenceDb.listSequences(authReq.user!.userId), isMailingAddressMissing(authReq.user!.userId)]);
+    // CAN-SPAM: the account has no company mailing address and has an email sequence that sends or can be started (active, paused or draft). Active
+    // sequences still send (without it); the portal and the agent say so. An account with no such sequence is not told.
+    const mailingAddressMissing = addressMissing && sequences.some(emailSequenceInPlay);
+    res.json({ sequences, mailingAddressMissing });
   } catch (err) {
     console.error('[sequences] listSequences error:', err);
     res.status(500).json({ error: 'Failed to fetch sequences' });
@@ -231,24 +254,42 @@ async function stepsReferenceForeignLinkedInAccount(
   return false;
 }
 
+/** ENG-3261: the longest note the step's account can send. LinkedIn's own maximum when no account is connected yet; the worker judges it again when it sends. */
+async function inviteNoteLimit(userId: string, step: Record<string, any>): Promise<number> {
+  const { linkedInOutreachService } = await import('../services/linkedInOutreachService');
+  const accountId = step.linkedInAccountId || await linkedInOutreachService.resolveAccountId(userId, { ownOnly: true }).catch(() => null);
+  return accountId ? linkedInOutreachService.getInviteCharLimitForAccount(userId, accountId) : INVITE_NOTE_MAX_CHARS;
+}
+
 // POST /api/crm/sequences
 router.post('/', authenticateToken, async (req: Request, res: Response) => {
   const authReq = req as AuthenticatedRequest;
-  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, steps, status, allowUnvalidated } = req.body;
+  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, status, allowUnvalidated } = req.body;
+  const steps = withoutUnsetStepChoices(req.body.steps); // ENG-3261: a LinkedIn choice sent as null or blank is not set, never refused or stored
   if (!name || typeof name !== 'string' || !name.trim()) {
     return res.status(400).json({ error: 'name is required' });
   }
+  // No window unless the body sets one (absent or null: email steps go out at any hour as soon as they are due, as before, which onboarding and
+  // conversion mail needs). The portal and the tools offer business hours for cold outreach.
+  const window = sendWindowOfBody(req.body.sendWindow);
+  if (window.error) return res.status(400).json(invalidSendWindow(window.error));
+  const sendWindow = window.value ?? null;
 
   try {
     if (await stepsReferenceForeignLinkedInAccount(authReq.user!.userId, steps)) {
       return res.status(403).json({ error: LINKEDIN_STEP_ACCOUNT_ERROR });
     }
+    const inviteProblem = await inviteStepProblem(steps, (step) => inviteNoteLimit(authReq.user!.userId, step));
+    if (inviteProblem) return res.status(400).json({ error: inviteProblem });
     const unknownSenders = await unknownStepSenderIds(authReq.user!.userId, steps);
     if (unknownSenders.length > 0) return res.status(422).json(unknownSenderError(unknownSenders));
     // ENG-3401: a sequence created straight into 'active' starts sending; it may not hold a token the worker would send as literal text.
     if (status === 'active') {
       const unsupported = unsupportedVariablesInSteps(steps);
       if (unsupported.length > 0) return res.status(422).json(unsupportedVariablesError(unsupported, 'activate this sequence'));
+      // CAN-SPAM: a sequence that sends email is not started without the account's company mailing address.
+      const noAddress = sequenceHasEmailStep(steps) ? await mailingAddressRefusal(authReq.user!.userId, 'activate this sequence') : null;
+      if (noAddress) return res.status(noAddress.status).json({ error: noAddress.message, code: noAddress.code });
     }
     const input: CreateSequenceInput = {
       userId: authReq.user!.userId,
@@ -259,6 +300,7 @@ router.post('/', authenticateToken, async (req: Request, res: Response) => {
       enrollmentCondition,
       exitConditions,
       ...(typeof allowUnvalidated === 'boolean' ? { allowUnvalidated } : {}),
+      sendWindow,
       steps,
       status,
     };
@@ -279,7 +321,8 @@ router.get('/:sequenceId', authenticateToken, async (req: Request, res: Response
     if (sequence.userId !== authReq.user!.userId) return res.status(403).json({ error: 'Forbidden' });
     // ENG-2573: read-only hint so UI/Emma can warn that open/click exits may be machine-triggered.
     const { machineSusceptibleExits } = await import('../services/exitConditionTrust');
-    res.json({ sequence, machineSusceptibleExits: machineSusceptibleExits(sequence.exitConditions) });
+    const mailingAddressMissing = emailSequenceInPlay(sequence) ? await isMailingAddressMissing(authReq.user!.userId) : false;
+    res.json({ sequence, machineSusceptibleExits: machineSusceptibleExits(sequence.exitConditions), mailingAddressMissing });
   } catch (err) {
     console.error('[sequences] getSequence error:', err);
     res.status(500).json({ error: 'Failed to fetch sequence' });
@@ -289,7 +332,8 @@ router.get('/:sequenceId', authenticateToken, async (req: Request, res: Response
 // PUT /api/crm/sequences/:sequenceId
 router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response) => {
   const authReq = req as AuthenticatedRequest;
-  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, autoEnrollListIds, steps, status, expectedUpdatedAt, requireStatusNot, allowUnvalidated } = req.body;
+  const { name, description, campaignType, enrollmentTrigger, enrollmentCondition, exitConditions, autoEnrollListIds, status, expectedUpdatedAt, requireStatusNot, allowUnvalidated } = req.body;
+  const steps = withoutUnsetStepChoices(req.body.steps); // ENG-3261: as on create (steps are replaced whole on update, so not set means the default)
   try {
     // ENG-2311: auto-enrolment is driven solely by autoEnrollListIds, so refusing a session
     // list HERE (the only writer besides by-list enrol, guarded below) keeps every enrol path
@@ -315,6 +359,8 @@ router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response
     if (await stepsReferenceForeignLinkedInAccount(authReq.user!.userId, steps, alreadyPinned)) {
       return res.status(403).json({ error: LINKEDIN_STEP_ACCOUNT_ERROR });
     }
+    const inviteProblem = await inviteStepProblem(steps, (step) => inviteNoteLimit(authReq.user!.userId, step));
+    if (inviteProblem) return res.status(400).json({ error: inviteProblem });
     const current = stored ?? (status === 'active' ? await dripSequenceDb.getSequence(req.params.sequenceId) : null);
     const own = current && current.userId === authReq.user!.userId ? current : null;
     // A client may send the status back with every save: 'active' on a sequence that is active already activates nothing.
@@ -332,8 +378,26 @@ router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response
       if (willBeActive) {
         const unsupported = unsupportedVariablesInSteps(Array.isArray(steps) ? steps : own?.steps);
         if (unsupported.length > 0) return res.status(422).json(unsupportedVariablesError(unsupported, activates ? 'activate this sequence' : 'save these steps on an active sequence'));
+        // CAN-SPAM: starting to send email needs the account's company mailing address: activating a sequence with an email step, or giving an active
+        // sequence (LinkedIn-only until now) its first email step. A sequence that already sends email is never stopped or blocked from saving by this
+        // (it sends without the address and says so: mailingAddressMissing).
+        const addsFirstEmailStep = !activates && own !== null && Array.isArray(steps) && sequenceHasEmailStep(steps) && !sequenceHasEmailStep(own.steps);
+        if (activates || addsFirstEmailStep) {
+          const noAddress = sequenceHasEmailStep(Array.isArray(steps) ? steps : own?.steps)
+            ? await mailingAddressRefusal(authReq.user!.userId, activates ? 'activate this sequence' : 'add email steps to this active sequence')
+            : null;
+          if (noAddress) return res.status(noAddress.status).json({ error: noAddress.message, code: noAddress.code });
+        }
       }
     }
+    // A window without a timezone (or its mode) keeps the stored one. Read only for the caller's own sequence; anyone else gets updateSequence's 403.
+    let windowBase: SequenceSendWindow | null | undefined = own?.sendWindow;
+    if (req.body.sendWindow && typeof req.body.sendWindow === 'object' && !own) {
+      const read = await dripSequenceDb.getSequence(req.params.sequenceId);
+      windowBase = read && read.userId === authReq.user!.userId ? read.sendWindow : undefined;
+    }
+    const window = sendWindowOfBody(req.body.sendWindow, windowBase);
+    if (window.error) return res.status(400).json(invalidSendWindow(window.error));
     const input: UpdateSequenceInput = {
       name,
       description,
@@ -343,6 +407,7 @@ router.put('/:sequenceId', authenticateToken, async (req: Request, res: Response
       exitConditions,
       autoEnrollListIds,
       ...(typeof allowUnvalidated === 'boolean' ? { allowUnvalidated } : {}),
+      ...(window.value !== undefined ? { sendWindow: window.value } : {}),
       steps,
       status,
     };
@@ -751,22 +816,116 @@ router.post(
   },
 );
 
-// DELETE /api/crm/sequences/:sequenceId/enrollments/:enrollmentId — manual exit
+// DELETE /api/crm/sequences/:sequenceId/enrollments/:enrollmentId — the owner ends one lead's sequence (exited, manual)
+// ENG-3401 (B2): one conditional write (dripSequenceDb.endEnrollmentByOwner): an unknown id or another sequence's enrollment is 404 with nothing written; a
+// lead whose sequence already ended is 409 with its current state, untouched (it used to be overwritten as `manual`, and an unknown id made an empty record).
+// A lead ended while on hold records exitCause owner_ended_held, only while that hold is still in force. Staff signed in as the customer may end (it only stops
+// sending); `by` is then the staff member.
 router.delete(
   '/:sequenceId/enrollments/:enrollmentId',
   authenticateToken,
   async (req: Request, res: Response) => {
-    const authReq = req as AuthenticatedRequest;
+    const { sequenceId, enrollmentId } = req.params;
     try {
-      const sequence = await dripSequenceDb.getSequence(req.params.sequenceId);
-      if (!sequence) return res.status(404).json({ error: 'Sequence not found' });
-      if (sequence.userId !== authReq.user!.userId) return res.status(403).json({ error: 'Forbidden' });
+      if (!plausibleId(sequenceId)) return res.status(404).json({ error: ACTION_COPY.sequenceNotFound, message: ACTION_COPY.sequenceNotFoundMessage });
+      const sequence = await dripSequenceDb.getSequence(sequenceId);
+      if (!sequence) return res.status(404).json({ error: ACTION_COPY.sequenceNotFound, message: ACTION_COPY.sequenceNotFoundMessage });
+      const allowed = mayAct('end', req, sequence);
+      if (!allowed.ok) return res.status(403).json({ error: 'Forbidden', message: allowed.message });
 
-      await dripSequenceDb.exitEnrollment(req.params.enrollmentId, 'manual');
-      res.json({ success: true });
+      const notFound = () => res.status(404).json({ code: 'enrollment_not_found', message: ACTION_COPY.enrollmentNotFound });
+      if (!plausibleId(enrollmentId)) return notFound();
+      const enrollment = await dripSequenceDb.getEnrollment(enrollmentId, { consistentRead: true });
+      if (!enrollment || enrollment.sequenceId !== sequenceId) return notFound();
+      const alreadyEnded = (e: typeof enrollment) => res.status(409).json({
+        code: 'enrollment_already_ended', status: e.status, exitReason: e.exitReason, completedAt: e.completedAt, message: ACTION_COPY.alreadyEnded(e.exitReason),
+      });
+      if (enrollment.status !== 'active') return alreadyEnded(enrollment);
+
+      const result = await dripSequenceDb.endEnrollmentByOwner(sequenceId, enrollment, actorOf(req));
+      if (result.outcome === 'not_found') return notFound();
+      if (result.outcome === 'already_ended') return alreadyEnded(result.enrollment);
+      res.json({ success: true, endedWhileHeld: result.cause });
     } catch (err) {
-      console.error('[sequences] exitEnrollment error:', err);
-      res.status(500).json({ error: 'Failed to exit enrollment' });
+      console.error('[sequences] exitEnrollment error:', (err as Error)?.name, (err as Error)?.message);
+      res.status(500).json({ error: 'Failed to exit enrollment', message: ACTION_COPY.endFailed });
+    }
+  },
+);
+
+// POST /api/crm/sequences/:sequenceId/enrollments/:enrollmentId/continue-held — ENG-3401 (B2): the owner continues a lead held because one email we sent it
+// cannot be checked for a reply (message_unreadable: thread_missing or bounce_unclassified). The check then reads past that one email (or those notices) and
+// the next step goes, unless something else holds it. Body: { heldReason, heldDetail } as the page showed them (optional heldAt and sendKey, checked when
+// given). Only the sequence's owner, as a person in the app (personRequest). Any other hold, or one that changed since the page was read, is 409.
+router.post(
+  '/:sequenceId/enrollments/:enrollmentId/continue-held',
+  authenticateToken,
+  async (req: Request, res: Response) => {
+    const { sequenceId, enrollmentId } = req.params;
+    try {
+      if (!plausibleId(sequenceId)) return res.status(404).json({ error: ACTION_COPY.sequenceNotFound, message: ACTION_COPY.sequenceNotFoundMessage });
+      const sequence = await dripSequenceDb.getSequence(sequenceId);
+      if (!sequence) return res.status(404).json({ error: ACTION_COPY.sequenceNotFound, message: ACTION_COPY.sequenceNotFoundMessage });
+      const allowed = mayAct('continue', req, sequence);
+      if (!allowed.ok) return res.status(403).json({ code: 'person_only', message: allowed.message });
+
+      const notFound = () => res.status(404).json({ code: 'enrollment_not_found', message: ACTION_COPY.enrollmentNotFound });
+      if (!plausibleId(enrollmentId)) return notFound();
+      const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+      const short = (v: unknown, max: number) => typeof v === 'string' && v.length > 0 && v.length <= max;
+      const optional = (v: unknown, max: number) => v === undefined || short(v, max);
+      // heldDetail may be absent (a busy or unknown hold has none); sendKey is required below whenever the row names an email.
+      if (!short(body.heldReason, 64) || !optional(body.heldDetail, 64) || !optional(body.heldAt, 64) || !optional(body.sendKey, 1024)) {
+        return res.status(400).json({ code: 'bad_request', message: ACTION_COPY.badRequest });
+      }
+
+      const read = () => dripSequenceDb.getEnrollment(enrollmentId, { consistentRead: true });
+      let enrollment = await read();
+      if (!enrollment || enrollment.sequenceId !== sequenceId) return notFound();
+      // In this order: ended; a hold Continue is not for (whatever the page sent: the sentence says what to do instead); a hold other than the one the page
+      // showed; the page did not say which email it showed although the row names one; a different email.
+      const refuse = (e: NonNullable<typeof enrollment>) => {
+        if (e.status !== 'active') {
+          return res.status(409).json({ code: 'enrollment_already_ended', ...stateOf(e), message: ACTION_COPY.alreadyEnded(e.exitReason) });
+        }
+        if (e.heldReason && !isContinuable(e.heldReason, e.heldDetail)) {
+          return res.status(409).json({ code: 'not_continuable', ...stateOf(e), message: notContinuableMessage(e) });
+        }
+        const same = e.heldReason === body.heldReason && e.heldDetail === body.heldDetail && (body.heldAt === undefined || e.heldAt === body.heldAt);
+        if (!same) return res.status(409).json({ code: 'hold_changed', ...stateOf(e), message: ACTION_COPY.holdChanged });
+        const rowKey = e.heldSend?.sendKey;
+        if (rowKey && body.sendKey === undefined) return res.status(400).json({ code: 'send_key_required', message: ACTION_COPY.sendKeyMissing });
+        if (body.sendKey !== undefined && rowKey !== body.sendKey) return res.status(409).json({ code: 'hold_changed', ...stateOf(e), message: ACTION_COPY.holdChanged });
+        return null;
+      };
+      const refused = refuse(enrollment);
+      if (refused) return refused;
+      const expect = { heldReason: enrollment.heldReason as string, heldDetail: enrollment.heldDetail as string };
+      if (enrollment.heldSend?.excusedAt) return res.json({ continued: true, alreadyContinued: true }); // a second Continue of the same hold writes nothing
+      const notices = enrollment.heldSend?.noticeIds;
+      const bounce = expect.heldDetail === 'bounce_unclassified';
+      if (!enrollment.heldSend?.sendKey || (bounce && !(Array.isArray(notices) && notices.length > 0))) {
+        // Held before this change: which email it is about is not on the row yet (for a bounce, which notices: excusing the whole conversation instead would
+        // stop it being read). The lead is looked at now, so the next look records it.
+        await dripSequenceDb.lookAtHeldNow(enrollmentId, expect);
+        return res.status(409).json({ code: 'hold_not_identified', ...stateOf(enrollment), message: ACTION_COPY.holdNotIdentified });
+      }
+
+      const written = await dripSequenceDb.excuseSend(enrollmentId, {
+        sendKey: enrollment.heldSend.sendKey,
+        ...(bounce ? { noticeIds: notices } : {}),
+      }, personOf(req), expect);
+      if (written === 'written') return res.json({ continued: true });
+      // Refused: the row changed in between. Read it again and say where it stands (another Continue got there first: nothing more to do).
+      enrollment = await read();
+      if (!enrollment || enrollment.sequenceId !== sequenceId) return notFound();
+      const again = refuse(enrollment);
+      if (again) return again;
+      if (enrollment.heldSend?.excusedAt) return res.json({ continued: true, alreadyContinued: true });
+      return res.status(409).json({ code: 'hold_changed', ...stateOf(enrollment), message: ACTION_COPY.holdChanged });
+    } catch (err) {
+      console.error('[sequences] continueHeld error:', (err as Error)?.name, (err as Error)?.message);
+      res.status(500).json({ error: 'Failed to continue enrollment', message: ACTION_COPY.continueFailed });
     }
   },
 );
@@ -820,7 +979,8 @@ router.post(
     const withRewrittenImages = rewriteS3ImageUrls(withBanner, assetBaseUrl);
     const withNormalizedUrls = normalizeYoutubeUrls(withRewrittenImages);
     // Wire up unsubscribe URL with the real portal domain
-    const testHtml = injectUnsubscribeUrl(withNormalizedUrls, testUnsubscribeUrl);
+    // The company mailing address goes in, as in the real send, so the test shows what leads get (none set: the test shows none).
+    const testHtml = injectUnsubscribeUrl(withNormalizedUrls, testUnsubscribeUrl, undefined, await getMailingAddressOrNull(userId));
 
     // ENG-266 Part 3: route through the sender's real provider (same fallback pattern
     // as the crm.ts send sites).

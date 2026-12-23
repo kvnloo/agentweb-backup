@@ -135,6 +135,8 @@ const defaultDeps: MetaBoostDeps = {
   tokenOutcomes: new Map(),
 };
 
+/** The step a stopped boost names in `failed_step`, in the same form as meta_ads_write's `CREATE AD_SET`. */
+const BOOST_STEPS = { campaign: 'CREATE CAMPAIGN', 'ad set': 'CREATE AD_SET', creative: 'CREATE AD_CREATIVE', ad: 'CREATE AD' } as const;
 const ALLOWED_ARGS = ['account_id', 'ig_account_id', 'ig_media_id', 'page_id', 'daily_budget', 'countries', 'age_min', 'age_max', 'duration_days', 'name'];
 const numericId = (v: unknown): v is string => typeof v === 'string' && /^\d+$/.test(v);
 const rows = (res: any): any[] => (Array.isArray(res?.data) ? res.data : []);
@@ -308,21 +310,22 @@ export async function runMetaBoostTool(
         : ' Nothing was created.';
     };
     /** A step that stopped the boost. Unknown outcomes and partial boosts are never reported as done. */
-    const stopped = (what: string, reason: string, unknown: boolean) => {
+    const stopped = (what: keyof typeof BOOST_STEPS, reason: string, unknown: boolean) => {
+      const failed_step = BOOST_STEPS[what];
       if (unknown) {
         return {
           success: false, verification: 'UNCONFIRMED' as WriteVerification, id: created.campaign_id ?? null, created,
           message: `UNCONFIRMED: the ${what} request failed without a definite answer from Meta (${reason}), so it may or may not exist. Do not retry blindly; check the ad account first.${leftovers()}`,
         };
       }
-      if (!created.campaign_id) return { status: 'FAILED', success: false, id: null, created, message: `The ${what} was refused (${reason}).${leftovers()}` };
+      if (!created.campaign_id) return { status: 'FAILED', success: false, failed_step, id: null, created, message: `The ${what} was refused (${reason}).${leftovers()}` };
       return {
-        status: 'PARTIAL', success: false, verification: 'UNCONFIRMED' as WriteVerification, id: created.campaign_id, created,
+        status: 'PARTIAL', success: false, failed_step, verification: 'UNCONFIRMED' as WriteVerification, id: created.campaign_id, created,
         message: `The boost is incomplete: the ${what} was refused (${reason}).${leftovers()}`,
       };
     };
     /** Dispatch one prepared CREATE. Returns the new id, or the outcome that ends the boost. */
-    const create = async (what: string, dispatch: any): Promise<{ id: string } | { stop: any }> => {
+    const create = async (what: keyof typeof BOOST_STEPS, dispatch: any): Promise<{ id: string } | { stop: any }> => {
       let dispatched: { result: any; createdId?: string | null };
       try {
         dispatched = await deps.dispatch(userId, dispatch);
