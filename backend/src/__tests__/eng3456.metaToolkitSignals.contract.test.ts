@@ -6,6 +6,7 @@
  * retries, and the shape of the result when Meta fails. The Graph client is a jest mock; nothing here
  * opens a socket.
  */
+import { assertOptimisationEventConfigured } from '../mcp/metaToolkitConversionGate';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 import {
   executeSignalsRead,
@@ -384,13 +385,44 @@ describe('executeSignalsRead: the pixel must be in the selected ad account', () 
   it.each([
     ['an account with no pixels', { data: [] }],
     ['a page with other pixels and no further page', pageOf(['1', '4567', '45'])],
-    ['a body with no data', {}],
-    ['an empty body', null],
-    ['data that is not a list', { data: { id: '456' } }],
-    ['data that is text', { data: '456' }],
     ['a list with entries that are not objects', { data: [null, undefined, '456', 456] }],
   ])('%s: refused, and the pixel is never read', async (_what, body) => {
     await notOwned(graphOf(body), 1);
+  });
+
+  describe('ENG-3607: a pixel list that cannot be read is a failed read, not a missing pixel', () => {
+    const UNREADABLE: Array<[string, unknown]> = [
+      ['a body with no data', {}], ['an empty body', null], ['data that is not a list', { data: { id: '456' } }], ['data that is text', { data: '456' }],
+    ];
+    const FAILED = { success: false, message: 'Meta could not complete this read.' };
+
+    it.each(UNREADABLE)('%s: the pixel is never read', async (_what, body) => {
+      for (const name of PIXEL_TOOLS) {
+        const graph = graphOf(body);
+        await expect(run(name, { pixel_id: '456' }, graph)).resolves.toMatchObject(FAILED);
+        expect(graph.get).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it('also on a later page', async () => {
+      const graph = graphOf(pageOf(['1'], 'P2'), {});
+      await expect(run('ads_get_dataset_details', { pixel_id: '456' }, graph)).resolves.toMatchObject(FAILED);
+      expect(graph.get).toHaveBeenCalledTimes(2);
+    });
+
+    it('the ad set check says it could not check', async () => {
+      const lookup = {
+        listCustomConversions: jest.fn(),
+        // As in agentModeService.toolkitMetaConversionLookup: a failed read throws its message.
+        listPixelEventNames: async (pixel_id: string) => {
+          const body: any = await run('ads_get_dataset_stats', { pixel_id, aggregation: 'event' }, graphOf({}));
+          if (body?.success === false) throw new Error(body.message);
+          return [];
+        },
+      };
+      await expect(assertOptimisationEventConfigured({ pixel_id: '456', custom_event_type: 'OTHER', custom_event_str: 'X' }, lookup))
+        .rejects.toThrow('Could not check the optimisation event with Meta right now (Meta could not complete this read.). Nothing was sent; try again shortly.');
+    });
   });
 
   it('a cursor with no next page ends the walk', async () => {
