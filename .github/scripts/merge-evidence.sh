@@ -131,6 +131,8 @@
 #   5  FOREIGN_OWNER the PR belongs to an Argusoft engineer (ENG-2116). Not a
 #                   verdict on the code: those owners merge their own work, so
 #                   an agent must never treat this PR as merge-eligible.
+#   6  TRUNK_BROKEN the PR is fine, but the last deploy of the base branch
+#                   failed, so merging queues another deploy behind it (ENG-837)
 #
 # Environment:
 #   REPO                        owner/repo
@@ -152,6 +154,10 @@
 #   MERGE_EVIDENCE_RETIRED_CHECKS newline-separated check-run names ignored
 #                               outright, any conclusion (default "Require
 #                               Greptile Review") — see section 3, Pass 3
+#   MERGE_EVIDENCE_TRUNK_OVERRIDE_REASON
+#                               why this PR may merge onto a base whose last
+#                               deploy failed, normally because it is the fix.
+#                               Printed with the verdict; also say it on the PR.
 
 set -uo pipefail
 
@@ -1215,6 +1221,56 @@ fi
 
   fi
 }
+
+# ---------------------------------------------------------------------------
+# 9. The base branch must be able to ship (ENG-837)
+# ---------------------------------------------------------------------------
+#
+# Merging deploys. On 2026-08-01 a failed deploy of main went unnoticed for ~17
+# hours while more PRs merged behind it, each with perfect evidence of its own.
+# trunk-deploy-state.sh was written to answer this, and nothing called it.
+#
+# Last on purpose: a PR with its own problem should hear about that one.
+#
+# The workflow name is per repository. A repo that is not listed has no Deploy
+# workflow this gate knows how to read, and the log says it was not checked.
+deploy_workflow() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    agentwebpro/agentweb) printf '%s' 'Deploy' ;;
+    agentwebpro/agentweb-customer-portal) printf '%s' 'Deploy to AWS Elastic Beanstalk' ;;
+  esac
+}
+DEPLOY_WORKFLOW="$(deploy_workflow "${REPO}")"
+
+if [ -z "${DEPLOY_WORKFLOW}" ]; then
+  log "deploy state of ${base_ref} NOT checked: no deploy workflow is known for ${REPO}."
+elif [ "${base_ref}" != 'main' ]; then
+  log "deploy state NOT checked: this PR merges into ${base_ref}, which does not deploy to production."
+else
+  trunk_output="$(TRUNK_REPO="${REPO}" TRUNK_BRANCH="${base_ref}" \
+    TRUNK_DEPLOY_WORKFLOW="${DEPLOY_WORKFLOW}" TRUNK_COMMIT_LOOKBACK=100 \
+    TRUNK_DEPLOY_OVERRIDE_REASON="${MERGE_EVIDENCE_TRUNK_OVERRIDE_REASON:-}" \
+    bash "$(dirname "${BASH_SOURCE[0]}")/trunk-deploy-state.sh" --refuse-failed 2>"${stderr_file}")"
+  trunk_exit=$?
+  trunk_reason="$(sed -n 's/^reason=//p' <<<"${trunk_output}")"
+  trunk_run="$(sed -n 's/^run_url=//p' <<<"${trunk_output}")"
+  case "${trunk_exit}" in
+    0)
+      if grep -q '^override=' <<<"${trunk_output}"; then
+        log "OVERRIDDEN: the deploy check on ${base_ref} did not pass (${trunk_reason}), and this reason was given: ${MERGE_EVIDENCE_TRUNK_OVERRIDE_REASON}"
+      else
+        log "the last deploy of ${base_ref} that finished did not fail: ${trunk_run}"
+      fi
+      ;;
+    1)
+      verdict 'TRUNK_BROKEN' "the checks on ${REPO}#${PR_NUMBER} are good, but the last deploy of ${base_ref} failed: ${trunk_run}. Fix that first, or re-run it if the cause has gone. To merge the fix itself, set MERGE_EVIDENCE_TRUNK_OVERRIDE_REASON to the reason and say it on the PR."
+      exit 6
+      ;;
+    *)
+      hard_fail "could not tell whether the last deploy of ${base_ref} failed (exit ${trunk_exit}): ${trunk_reason} $(tr '\n' ' ' <"${stderr_file}")"
+      ;;
+  esac
+fi
 
 # Acceptance criterion 5: the run is known real, so remaining skips are path
 # filters working correctly. Name them, and label them, so the distinction is
