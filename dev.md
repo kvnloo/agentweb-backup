@@ -1,3 +1,121 @@
+## ENG-3591: google_ads_write refuses changes to removed Google Ads objects before the preview (2026-12-23)
+
+- Google still returns a removed campaign, ad group, ad, keyword, asset group or budget when it is read by resource name, with status `REMOVED`, but refuses every change to it. `google_ads_write` previewed such a change as normal, so the user approved something that could only fail. It is now refused first, with the sentence `youtube_ads_write` already used.
+- Not covered: an edit, pause or new ad under an ad group whose campaign is removed. Those calls don't read the campaign.
+- Code: `refuseRemoved` in `backend/src/mcp/googleToolkitWrites.ts`.
+
+## ENG-3590: Unsubscribing from the Zoma measurement report also covers new ad accounts (2026-12-23)
+
+- The unsubscribe link and STOP only changed schedules that existed. A launch in an ad account without a schedule created a new active one, so the emails came back. When every schedule a user has is stopped, the new one is now saved as stopped, and RESUME turns it on.
+- A user with one ad account who stops only that account's report is treated the same way: the launch answer says the report is stopped and how to resume it.
+- Code: `enrollReportSchedule` in `backend/src/mcp/zomaReportSchedule.ts`. Measurement reports are still off in production.
+
+## ENG-3589: Docker test environments don't record agent runs (2026-12-23)
+
+#4754 (ENG-3585) turned the agent run recorder on in `test-env/Dockerfile.backend` so Opslane has run records.
+`test-env/docker-compose.yml` builds the same image, but those environments use production's AWS account, so their
+runs would have been saved in `Dev-AW-LoopEvents`, which production's daily agent-mode job reads. The compose file
+now sets `AGENT_RUNTIME_SPINE_ENABLED` to false. To record runs in one environment, set it to `true` in the
+shell on the instance where you run `docker compose up`; a value in `.env.test-env` has no effect, because `environment` wins over `env_file`.
+
+## ENG-3585: Opslane ignores new `env` entries in opslane.yml (2026-12-23)
+
+`opslane.yml` has set `AGENT_RUNTIME_SPINE_ENABLED: "true"` since #4217, but Opslane's later reports on #4283
+and #4352 say it is unset, and #4744 failed because no agent run records were written. Opslane seems to run from
+a saved copy of the `env` section. It does build `test-env/Dockerfile.backend`, so the setting is now an `ENV`
+default there too. Whether that reaches Opslane's app is unproven until a new run reads agent run records.
+
+## ENG-865: a failed deploy alerts even when GitHub loses the run (2026-12-23)
+
+- On 2026-11-29 GitHub had an internal error during a production deploy (run 46217555022). It closed the run as failed and never created the alert job, so nobody was told.
+- `deploy-alert-backstop.yml` now runs after every failed Deploy run and sends the same Slack alert if the run did not send one. Deploys that alert by themselves still send one message.
+
+## ENG-679: a draft run no longer satisfies the required check (2026-12-23)
+
+- GitHub counts a skipped required check as passed. A draft run skipped `Detect changed projects`, so a PR just marked ready could merge before its real run started.
+- On a draft, the job now reports as `Detect changed projects (draft)`. The required check stays missing until the ready run executes it.
+
+## ENG-3582: Altered-link tests always alter the link (2026-12-23)
+
+Three Zoma tests replaced the last two characters of a random signed link with a fixed pair, which sometimes left the link valid, so the test failed at random. They now change a character that is always part of the signature. Test-only.
+
+## ENG-3575: Stripe checkout reads the price's plan label (2026-12-23)
+
+`checkout.session.completed` now sets the plan from `metadata.plan` on the price or its product, through the same `resolveSubscriptionTypeForPrice` that subscription updates use (ENG-2724). Before, only the Starter and Pro price ids were known, so a new customer on a Max or custom price kept their old plan when `customer.subscription.created` arrived before the account was linked.
+
+The account is linked first and the plan is written second. If the product lookup fails, the webhook answers 500 and Stripe sends it again. The label is required: a price without a valid one leaves the plan as it is and logs the price and customer ids. Labels match tier names in any case. If the plan settings cannot be read, the webhook also answers 500; if the product was deleted in Stripe, it answers 200 and the plan stays as it is. Subscription updates follow the same rules.
+
+## ENG-3568: image results name the model that made the image (2026-12-23)
+
+When a request or the admin default still names a retired Gemini preview id, `generate_image` calls Google with the current id (#4527) but the result, the human review summary and the creative lineage record still named the old one. They now name the current id. The image and its cost were already right. Old records are not changed.
+
+## ENG-1281: agent-engine no longer calls Google Custom Search (2026-12-23)
+
+Google switches the Custom Search JSON API off in January 2027. #3873 moved the backend to You.com but missed one caller: the browser agent's `search_web` action in `agent-engine/web_agent.py`. That action is deleted, together with `get_google_search_api_key`, `GOOGLE_SEARCH_ENGINE_ID` and the README and `.env.example` setup steps. The browser agent keeps `search_google`, which opens Google in the browser. The "no Google Custom Search" test now covers `agent-engine` as well as `backend/src`.
+
+Takes effect on the VM only after an agent-engine deploy (`agent-engine/deploy/RUNBOOK.md`).
+
+## ENG-3574: A wrong action on a Zoma read tool no longer asks for a change preview (2026-12-22)
+
+`zomaErrorNextStep` (`backend/src/mcp/zomaNextStep.ts`) took any message with "PREVIEW" or "preview_token" for a change preview that had
+expired. An unknown action, or `confirm` / `preview_token` sent to a tool without a preview, now gets the general next step.
+The same goes for arguments refused before any preview is made, such as activating a campaign and changing its budget in one call.
+
+## ENG-3572: the pre-push typecheck waits when its memory group is short (2026-12-23)
+
+On Atem all background jobs share `batch.slice`, which Linux slows down above 4.5 GB. A typecheck started while the group is already short stalls past its time limit, and every other job in the group stalls with it. The hook now reads `memory.pressure` of its own cgroup and its parents (only those with a memory limit). At 15% or more of the last 10 seconds it waits up to 3 minutes (`AGENTWEB_PREPUSH_MEMORY_WAIT_MS`), then refuses the push. It never skips the typecheck. If a check runs out of time while memory is short, the message says so. Machines without a limited cgroup (macOS, Windows) behave as before.
+
+`GOGC=30 GOMEMLIMIT=3000MiB` is not the fix: it saved about 0.2 GB and used about five times the processor time.
+
+## ENG-3569: The Zoma measurement report doesn't judge a campaign it couldn't read (2026-12-23)
+
+- The report reads each campaign's objective and start date in a separate Meta call. When that call failed, a campaign launched yesterday no longer counted as new, and the report could advise pausing it. Such a campaign is now listed under "Not judged on conversions" with the reason, and its numbers are still shown.
+- An answer without a list is now a failed read. Before, the report could say an engagement campaign had "no destination URL" when it did not know.
+- Code: `backend/src/mcp/zomaMeasurementReport.ts`. Measurement reports stay behind `ZOMA_MEASUREMENT_REPORTS_ENABLED` or the allowlist.
+
+## ENG-3564: A stopped Zoma report email stays stopped, and an empty account_id is refused (2026-12-23)
+
+- The hourly report job set schedules without spend to `dormant` without checking that they were still active. A pause, stop or unsubscribe made during the job's Meta call was lost, and the next launch turned the emails back on. The write now only applies to an active schedule (`markDormant`).
+- `zoma_report_schedule` with `account_id: ""` or `"act_"` changed every schedule. It is now refused. Leaving `account_id` out still means every schedule.
+- Code: `backend/src/mcp/zomaReportSchedule.ts`. Measurement reports stay behind `ZOMA_MEASUREMENT_REPORTS_ENABLED` or the allowlist.
+
+## ENG-3571: A Meta video that is not ready gets its own next step again (2026-12-22)
+
+After ENG-3565, a video Meta was still processing (or could not process) came with "re-read the object before retrying". `videoResult` in
+`backend/src/mcp/metaToolkitCreatives.ts` now sets `next_step` to the instruction already in its message: re-check with the video id, or
+check the file and upload it again.
+
+## ENG-3566: An X Ads change doesn't say "was not found" when X's answer has no data (2026-12-22)
+
+Before an X Ads change, Zoma reads the campaign, line item or media item. An answer without that object is now a failed
+read (`xAdsObject` in `backend/src/services/xAdsClient.ts`), as lists already were since ENG-3555. "Not found" is only said
+for a 404 or a deleted object. After a change was sent, such an answer makes the result UNCONFIRMED instead of MISMATCH.
+
+## ENG-3565: After an unconfirmed ad change, Zoma's next step is to look before retrying (2026-12-22)
+
+When an ad platform gave no clear answer to a confirmed change, Zoma's message said to check first, but `next_step` said
+"retry once", which could create a duplicate. A failed result with `verification` UNCONFIRMED or MISMATCH now gets the
+existing "re-read the object before retrying" text. The rule is in `backend/src/mcp/zomaNextStep.ts`.
+
+## ENG-3563: Zoma asks which Meta ad account to use when their spend is in different currencies (2026-12-23)
+
+- With several Meta ad accounts and no `account_id`, Zoma runs on the biggest spender. It compared plain numbers, so 30,000 JPY beat 5,000 USD.
+- It now also reads `account_currency`. If the accounts that spent money use different currencies, it asks for `account_id` with the existing message. Accounts that spent nothing don't count.
+- Code: `pickActiveMetaAccount` in `backend/src/mcp/metaToolkitGateway.ts`.
+
+## ENG-3559: POST /mcp takes a full 1 MiB knowledge base file, and says 413 when a request is too large (2026-12-22)
+
+- `/mcp` parsed its body with Express's default limit (100 KB), before the 50 MB parser in `app.ts`. Larger calls got HTTP 500, although `create_knowledge_base_file` and `update_knowledge_base_file_content` promise 1,048,576 bytes.
+- Now the credential is checked first and the body parsed after it, up to `MCP_MAX_BODY_BYTES` (six times the file limit, because JSON can write one byte as `\u0022`, plus 256 KB). A bad key gets 401 with none of its body parsed. A request with no Authorization header is still parsed first, at 100 KB, because anonymous discovery depends on the method it names.
+- Over the limit: HTTP 413 with a JSON-RPC error that names the limit.
+- A test that mocks `apiTools` as `{}` has no size limit on `/mcp` (the constant is missing there); use the real module to test sizes.
+
+## ENG-3555: X Ads reads no longer say "nothing there" when X's answer can't be read (2026-12-22)
+
+When X answers with success but without a list, `x_ads_read`, the checks around an X Ads write and connecting X Ads
+now treat it as a failed read. Before, it counted as an empty list: activating a campaign could say it had no line
+items and skip the spend limit, and `GET_STATS` could leave out part of the date range. A real empty list still means "none".
+
 ## ENG-3554: Zoma no longer picks an ad account when Meta didn't say what another one spent (2026-12-22)
 
 With several Meta ad accounts and no `account_id`, Zoma runs on the biggest spender. A timeout, rate limit, server
