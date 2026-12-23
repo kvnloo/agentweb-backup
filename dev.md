@@ -1,3 +1,19 @@
+## ZOMA sign-ups from our own ads are reported to Meta, off by default (2026-12-23)
+
+- `services/zomaAdEvents.ts` + `zomaAdEventStore.ts` (new table `AW-ZomaAdEvents`, 30-day TTL): a measurable zomamcp.com visit is stored by `POST /api/zoma/attribution`; a new ZOMA account from that visit queues one `CompleteRegistration`, and the paid trial fee one `StartTrial`. Sent every minute with retries.
+- The visitor ID (`?vid=` on the MCP URL) travels like the tracking code and ends inside the signed sign-up intent, so the customer portal needs no change to carry it.
+- Off unless `ZOMA_META_EVENTS_ENABLED=true`. Also needs `ZOMA_META_DATASET_ID` and `ZOMA_META_CAPI_TOKEN`. Staging only: `ZOMA_META_TEST_EVENT_CODE`. Rollback: set the switch to anything else.
+- The older server-side `CompleteRegistration` in `controllers/auth.ts` no longer fires for ZOMA sign-ups.
+- Opt-out by email: `src/scripts/zoma-forget-ad-visit.ts`.
+
+## ENG-3608: Zoma health reads refuse an answer they can't read (2026-12-23)
+
+- `runMetaHealthTool` in `backend/src/mcp/metaToolkitHealth.ts` turned an empty answer, or an error body with HTTP 200, into "ads will not deliver", "0 ad sets" or "0 recommendations". It now gives the existing "Could not read ... from Meta" refusal.
+
+## ENG-3607: A pixel list that can't be read is a failed read, not a missing pixel (2026-12-23)
+
+- The pixel reads in `backend/src/mcp/metaToolkitSignals.ts` first look for the pixel in the ad account's list. An answer without a list gave "That pixel is not in the selected ad account." It now gives the existing failed-read result. When Meta's answer carries an error, its message and code are passed on, so a temporary error says to try again shortly.
+
 ## ENG-3605: Turning on an X campaign is refused when a running line item has no daily budget (2026-12-23)
 
 - An X line item can have only a total budget. X then spreads it over the flight, so its daily spend is unknown. Zoma counted it as 0 when a campaign was turned on, so the spend limit passed and the preview could say "up to 0.00 USD/day".
