@@ -2,7 +2,7 @@ import Stripe from 'stripe';
 import { createStripeClient } from './stripeClientFactory';
 import dotenv from 'dotenv';
 import { userDb, orgDb, User } from './db';
-import { getTierConfig, DEFAULT_PAGES } from './subscriptionService';
+import { findTierNameForLabel, getTierConfig, DEFAULT_PAGES } from './subscriptionService';
 import { paymentHistoryDb } from './paymentHistoryDb';
 import { syncUserUpdateToLeadList } from './crmAutoSyncService';
 import { waitlistDb, WaitlistEntry } from './waitlistDb';
@@ -1164,7 +1164,7 @@ export async function handleCheckoutSessionCompleted(session: any): Promise<void
       }
     } else {
       console.warn(
-        `[STRIPE] Checkout ${session.id}: price ${price?.id ?? 'unknown'} of customer ${stripeCustomerId} names no plan. Plan left unchanged.`
+        `[STRIPE] Checkout ${session.id}: price ${price?.id ?? 'unknown'} of customer ${stripeCustomerId} has no label that names a plan. Plan left unchanged.`
       );
     }
   }
@@ -2342,9 +2342,9 @@ export function deriveSubscriptionTypeFromPriceId(priceId: string): string | nul
   return null;
 }
 
-/** Tiers that must never be granted from Stripe metadata: internal-only tiers,
- * and Free (a billed subscription can never resolve to the unpaid tier). */
-const METADATA_PLAN_DENYLIST: ReadonlySet<string> = new Set(['Super Premium', 'Free', 'Sandbox']);
+/** Tiers (lower case) that must never be granted from Stripe metadata: internal-only
+ * tiers, and Free (a billed subscription can never resolve to the unpaid tier). */
+const METADATA_PLAN_DENYLIST: ReadonlySet<string> = new Set(['super premium', 'free', 'sandbox']);
 
 // Hard wall-clock cap on the product lookup (ENG-2724), above Stripe's 5s idle timeout.
 const PRODUCT_LOOKUP_DEADLINE_MS = 6000;
@@ -2354,8 +2354,10 @@ const PRODUCT_LOOKUP_DEADLINE_MS = 6000;
  * `plan` metadata for prices outside the Starter/Pro env mapping (Max, custom
  * contract prices). Metadata is read from the price (what is actually billed),
  * then its product (retrieved when not expanded; lookup errors propagate so
- * webhooks retry). Subscription metadata is never used. A plan is only accepted when it names a tier defined
- * in AW-Settings `subscription_types` (via getTierConfig). An unmappable price
+ * webhooks retry, except a product that no longer exists, which has no label).
+ * Subscription metadata is never used. A plan is only accepted when it names a
+ * tier defined in AW-Settings `subscription_types`, ignoring case; if that
+ * setting cannot be read, the error propagates too. An unmappable price
  * returns null with a warning so callers keep the existing tier.
  */
 export async function resolveSubscriptionTypeForPrice(
@@ -2370,13 +2372,8 @@ export async function resolveSubscriptionTypeForPrice(
   const tryPlan = async (raw: unknown): Promise<string | null> => {
     if (typeof raw !== 'string') return null;
     const plan = raw.trim();
-    if (!plan || METADATA_PLAN_DENYLIST.has(plan)) return null;
-    try {
-      if (await getTierConfig(plan)) return plan;
-    } catch {
-      console.warn(`[STRIPE] Tier lookup failed for metadata plan (price ${priceId})`);
-    }
-    return null;
+    if (!plan || METADATA_PLAN_DENYLIST.has(plan.toLowerCase())) return null;
+    return findTierNameForLabel(plan);
   };
 
   // Price metadata first; the product is retrieved only when the price plan is
@@ -2404,6 +2401,10 @@ export async function resolveSubscriptionTypeForPrice(
           );
         }),
       ]);
+    } catch (err: any) {
+      // A deleted product never comes back, so retrying cannot help (ENG-3575).
+      if (err?.code !== 'resource_missing') throw err;
+      console.warn(`[STRIPE] Product ${price.product} of price ${priceId} no longer exists in Stripe`);
     } finally {
       if (deadline) clearTimeout(deadline);
     }

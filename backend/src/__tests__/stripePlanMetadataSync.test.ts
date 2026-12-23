@@ -38,7 +38,11 @@ const KNOWN_TIERS: Record<string, any> = {
 };
 const mockGetTierConfig = jest.fn(async (name: string) => KNOWN_TIERS[name] ?? null);
 
+const mockFindTierName = jest.fn(async (label: string) =>
+  Object.keys(KNOWN_TIERS).find((n) => n.toLowerCase() === label.trim().toLowerCase()) ?? null);
+
 jest.mock('../services/subscriptionService', () => ({
+  findTierNameForLabel: (label: string) => mockFindTierName(label),
   getTierConfig: (name: string) => mockGetTierConfig(name),
   DEFAULT_PAGES: ['/'],
 }));
@@ -127,7 +131,7 @@ describe('resolveSubscriptionTypeForPrice', () => {
     try {
       await expect(resolveSubscriptionTypeForPrice({ id: 'price_c', metadata: { plan: 'Sandbox' } })).resolves.toBeNull();
       await expect(resolveSubscriptionTypeForPrice({ id: 'price_c', product: { metadata: { plan: 'Sandbox' } } })).resolves.toBeNull();
-      expect(mockGetTierConfig).not.toHaveBeenCalledWith('Sandbox');
+      expect(mockFindTierName).not.toHaveBeenCalled();
     } finally {
       warn.mockRestore();
     }
@@ -144,15 +148,26 @@ describe('resolveSubscriptionTypeForPrice', () => {
     }
   });
 
-  it('does not log account-controlled metadata when tier lookup throws', async () => {
+  it('propagates unreadable plan settings without logging the label, so the webhook can be retried', async () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
-    mockGetTierConfig.mockRejectedValueOnce(new Error('lookup unavailable'));
+    mockFindTierName.mockRejectedValueOnce(new Error('settings unavailable'));
     try {
-      await resolveSubscriptionTypeForPrice({ id: 'price_c', metadata: { plan: 'private@example.com' } });
+      await expect(resolveSubscriptionTypeForPrice({ id: 'price_c', metadata: { plan: 'private@example.com' } }))
+        .rejects.toThrow('settings unavailable');
       expect(JSON.stringify(warn.mock.calls)).not.toContain('private@example.com');
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it('returns the tier name as defined when the label differs in case or spaces', async () => {
+    await expect(resolveSubscriptionTypeForPrice({ id: 'price_c', metadata: { plan: ' max ' } })).resolves.toBe('Max');
+  });
+
+  it.each(['super premium', 'FREE', 'sandbox'])('never grants %s, whatever its case', async (plan) => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    await expect(resolveSubscriptionTypeForPrice({ id: 'price_c', metadata: { plan } })).resolves.toBeNull();
+    warn.mockRestore();
   });
 
   it('retrieves an unexpanded product to read its plan label', async () => {
@@ -414,6 +429,25 @@ describe('handleCheckoutSessionCompleted — Max/custom price (ENG-3575)', () =>
     expect(written()).toMatchObject({ stripe_customer_id: 'cus_x', stripe_subscription_id: 'sub_x' });
   });
 
+  it('answers normally and leaves the plan when the product no longer exists in Stripe', async () => {
+    mockStripe.subscriptions.retrieve.mockResolvedValue(makeSub({ id: 'price_c', product: 'prod_gone' }));
+    mockStripe.products.retrieve.mockRejectedValueOnce(Object.assign(new Error('No such product'), { code: 'resource_missing' }));
+    await handleCheckoutSessionCompleted(session);
+    expect(written()).toMatchObject({ stripe_customer_id: 'cus_x', stripe_subscription_id: 'sub_x' });
+    expect(written()).not.toHaveProperty('subscriptionType');
+    expect(warn.mock.calls.some(([m]) => m.includes('price_c') && m.includes('cus_x'))).toBe(true);
+  });
+
+  it('errors when the plan settings cannot be read, and sets the plan on the retry', async () => {
+    mockStripe.subscriptions.retrieve.mockResolvedValue(makeSub({ id: 'price_max', metadata: { plan: 'max' } }));
+    mockFindTierName.mockRejectedValueOnce(new Error('settings unavailable'));
+    await expect(handleCheckoutSessionCompleted(session)).rejects.toThrow('settings unavailable');
+    expect(written()).not.toHaveProperty('subscriptionType');
+
+    await handleCheckoutSessionCompleted(session);
+    expect(written()).toMatchObject({ subscriptionType: 'Max', allowedPages: ['max'] });
+  });
+
   it('stores the link when the subscription cannot be fetched, errors, and sets the plan on the retry', async () => {
     mockStripe.subscriptions.retrieve
       .mockRejectedValueOnce(new Error('stripe unavailable'))
@@ -421,7 +455,7 @@ describe('handleCheckoutSessionCompleted — Max/custom price (ENG-3575)', () =>
     await expect(handleCheckoutSessionCompleted(session)).rejects.toThrow('stripe unavailable');
     expect(written()).toMatchObject({ stripe_customer_id: 'cus_x', stripe_subscription_id: 'sub_x' });
     expect(written()).not.toHaveProperty('subscriptionType');
-    expect(warn.mock.calls.some(([m]) => m.includes('names no plan'))).toBe(false);
+    expect(warn.mock.calls.some(([m]) => m.includes('no label that names a plan'))).toBe(false);
 
     await handleCheckoutSessionCompleted(session);
     expect(written()).toMatchObject({ subscriptionType: 'Max', allowedPages: ['max'] });
