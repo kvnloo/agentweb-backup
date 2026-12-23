@@ -20,6 +20,9 @@ const CONTROL_TYPES = new Set([
   'text', 'textarea', 'input', 'select', 'password', 'email', 'number', 'tel', 'url', 'search',
 ]);
 
+/** Arguments that hold the list of fields. Only here, and at the top level, do the keys above describe a field. */
+const FIELD_LISTS = new Set(['fields', 'elements']);
+
 const MASK = '[redacted]';
 
 export interface MaskedBrowserArgs {
@@ -35,31 +38,44 @@ export function maskBrowserTypedValues(toolName: string, args: unknown): MaskedB
   const seen = new WeakSet<object>();
   const descriptions: Array<{ holder: Record<string, unknown>; key: string; text: string }> = [];
 
-  const mask = (value: unknown, key?: string): unknown => {
+  // `describesField` is false inside a typed value: `{"name":"hunter2"}` can itself be the typed text.
+  const mask = (value: unknown, describesField: boolean, key?: string, isChoice = false): unknown => {
     if (value === null || value === undefined || typeof value === 'boolean') return value;
     if (typeof value === 'object') {
       if (seen.has(value)) return MASK;
       seen.add(value);
-      if (Array.isArray(value)) return value.map((item) => mask(item));
-      const holder: Record<string, unknown> = Object.fromEntries(Object.entries(value).map(([k, v]) => [k, mask(v, k)]));
-      for (const [k, v] of Object.entries(value)) {
-        if (DESCRIPTIVE_KEYS.has(k) && typeof v === 'string') descriptions.push({ holder, key: k, text: v });
+      if (Array.isArray(value)) return value.map((item) => mask(item, describesField));
+      const entries = Object.entries(value);
+      const choice = describesField && entries.some(([k, v]) => k === 'type' && /^(?:checkbox|radio)$/i.test(String(v)));
+      const holder: Record<string, unknown> = Object.fromEntries(
+        entries.map(([k, v]) => {
+          const isLabel = DESCRIPTIVE_KEYS.has(k) || k === 'type' || k === 'key';
+          const inFieldList = describesField && (FIELD_LISTS.has(k) || (isLabel && typeof v !== 'object'));
+          return [k, mask(v, inFieldList, k, choice)];
+        }),
+      );
+      for (const [k, v] of entries) {
+        if (describesField && DESCRIPTIVE_KEYS.has(k) && typeof v === 'string') descriptions.push({ holder, key: k, text: v });
       }
       return holder;
     }
     const text = String(value);
-    if (key && DESCRIPTIVE_KEYS.has(key)) return value;
-    if (key === 'type' && CONTROL_TYPES.has(text.toLowerCase())) return value;
-    if (key === 'key' && NAMED_KEY.test(text)) return value;
-    // Models sometimes send the whole field list as a JSON string.
+    if (describesField) {
+      if (key && DESCRIPTIVE_KEYS.has(key)) return value;
+      if (key === 'type' && CONTROL_TYPES.has(text.toLowerCase())) return value;
+      if (key === 'key' && NAMED_KEY.test(text)) return value;
+    }
     const parsed = parseContainer(text);
-    if (parsed) return mask(parsed);
+    // Models sometimes send the whole field list as a JSON string.
+    if (parsed && describesField && (!key || FIELD_LISTS.has(key))) return mask(parsed, true);
+    // Typed text that is JSON: an error message may quote only a part of it.
+    if (parsed) mask(parsed, false);
     // A checkbox state is not typed text, and "true" would be masked all over an error message.
-    if (text.trim() && !/^(?:true|false)$/i.test(text.trim())) typed.add(text);
+    if (text.trim() && !(isChoice && /^(?:true|false)$/i.test(text.trim()))) typed.add(text);
     return MASK;
   };
 
-  const masked = mask(args);
+  const masked = mask(args, true);
   const maskText = typedValuesMasker(typed);
   // Models also repeat the typed text in the description: "Password field, type hunter2".
   for (const { holder, key, text } of descriptions) holder[key] = maskText(text);
