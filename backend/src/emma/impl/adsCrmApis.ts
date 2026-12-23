@@ -1474,7 +1474,7 @@ export async function handleCallGoogleAdsReportingApi(userId: string, args: {
     console.error('[AgentMode] handleCallGoogleAdsReportingApi error:', error);
     const gadsErrors: any[] = error?.response?.data?.error?.details?.[0]?.errors || [];
     const gadsError = gadsErrors.length ? gadsErrors.map((e: any) => e.message).join('; ') : undefined;
-    return { success: false, error: gadsError || error.message || 'Unknown error', code };
+    return { success: false, error: gadsError || error.message || error.code || 'Unknown error', code };
   }
 }
 

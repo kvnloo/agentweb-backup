@@ -1,3 +1,13 @@
+## ENG-3610: Opening many Zoma sessions no longer uses up the limit for tool calls (2026-12-23)
+
+- `initialize`, `tools/list` and `GET /tools` now count in their own per-credential bucket (`meta-toolkit:connect:…`); tool calls count in `meta-toolkit:call:…`. Both keep the same number (60 a minute, or the API key's own limit).
+- Why: each new agent session costs two requests, so 30 sessions a minute on one credential left nothing for tool calls.
+- Unchanged: the per-IP limit, sign-in checks, and the 429 answer.
+
+## ENG-3601: Diagnostics hides typed text that a stored error message was cut inside (2026-12-23)
+
+The recorder cuts an error message at 300 characters. For rows saved before ENG-3533, that cut can fall inside text the agent typed. The admin page then removed only the last word, so a typed phrase kept its first words. `maskText` in `backend/src/utils/browserTypedValues.ts` now takes `isCut` and hides the longest ending that is the start of a typed value. A cut message that ends in something else still loses its last word, because that word can be typed text in another case or URL-encoded. No stored row changes.
+
 ## ZOMA sign-ups from our own ads are reported to Meta, off by default (2026-12-23)
 
 - `services/zomaAdEvents.ts` + `zomaAdEventStore.ts` (new table `AW-ZomaAdEvents`, 30-day TTL): a measurable zomamcp.com visit is stored by `POST /api/zoma/attribution`; a new ZOMA account from that visit queues one `CompleteRegistration`, and the paid trial fee one `StartTrial`. Sent every minute with retries.
