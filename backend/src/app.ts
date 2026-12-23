@@ -420,7 +420,6 @@ app.use("/api/webhooks/unipile", express.json({ type: () => true, limit: "1mb" }
 // ENG-2315: public tracker ingest. Its own 16kb parser must run before the global 50mb one below
 // (body-parser skips a request whose body is already parsed).
 app.use("/api/track/event", ...trackBodyParser);
-app.use("/api/zoma/attribution", express.json({ limit: "8kb" })); // public and small, for the same reason
 // ENG-2271: Twilio voice callbacks are small flat forms; parse them with a narrow limit first (body-parser
 // skips a body that is already parsed), so the global 50mb extended parser below never sees them.
 app.use("/api/webhooks/twilio-voice", twilioVoiceBodyParser);
@@ -442,6 +441,7 @@ const publicSubscriberBody = (limit: string) => [
 ];
 app.use(/^\/api\/tasks\/+[^\/]+\/+(?:subscribers\/+(?:join|confirm)|resubscribe)\/*$/i, ...publicSubscriberBody("8kb"));
 app.use(/^\/api\/tasks\/+[^\/]+\/+unsubscribe\/*$/i, ...publicSubscriberBody("32kb"));
+app.use("/api/zoma/attribution", ...publicSubscriberBody("8kb")); // zomamcp.com's public visit beacon
 app.use("/api/reply-digest/stop", ...publicSubscriberBody("8kb")); // the reply digest's public stop link: a token, nothing more
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
