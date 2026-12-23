@@ -35,9 +35,13 @@ const PRESENCE_TEST = /^([A-Za-z_][A-Za-z0-9_.-]{0,60})(?:\s*!=\s*(?:blank|empty
 /**
  * Filled by Lemlist from the sender's own settings, in the exact spelling its help centre documents (2026-12-10): "Set up your email signature"
  * (articles/4452781) and the fixed list of sender variables in "How to use variables to personalize emails" (articles/4518866). Not a lead's field.
+ *
+ * unsubscribeUrl is Lemlist's own unsubscribe link: with a campaign's "add an unsubscribe link" setting on (2026-12-14, a real campaign), every email step
+ * ends with <a href="{{unsubscribeUrl}}">, so reporting it warned of an empty gap on any campaign that has the link.
  */
 const FILLED_BY_LEMLIST: ReadonlySet<string> = new Set([
   "signature", "sender.name", "sender.firstName", "sender.lastName", "sender.jobTitle", "sender.customLink", "sender.phone", "sender.mobile", "sender.contactEmail",
+  "unsubscribeUrl",
 ]);
 const FIELD_SET: ReadonlySet<string> = new Set(LEMLIST_LEAD_FIELDS);
 /** Sent for every contact (they are added by it), so it is never required of one and never unknown. */

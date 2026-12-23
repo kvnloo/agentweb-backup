@@ -948,6 +948,8 @@ describe('AgentModeService - generate_image function', () => {
       expect(AgentModeService.IMAGE_API_MODELS).toContain('gemini-3.1-flash-image');
       // preview retained so persisted settings/sessions still validate
       expect(AgentModeService.IMAGE_API_MODELS).toContain('gemini-3.1-flash-image-preview');
+      expect(AgentModeService.IMAGE_API_MODELS).toContain('gemini-3-pro-image');
+      expect(AgentModeService.IMAGE_API_MODELS).toContain('gemini-3-pro-image-preview');
     });
 
     it('prices the GA id (and its preview alias) at 0.039 per image', () => {

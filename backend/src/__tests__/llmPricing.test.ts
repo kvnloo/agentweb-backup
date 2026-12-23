@@ -60,9 +60,9 @@ describe('price book version (ENG-1250 §5, ENG-1934)', () => {
 
   it('matches the prices it versions — bump LLM_PRICE_BOOK_VERSION and this pin together', () => {
     expect({ version: LLM_PRICE_BOOK_VERSION, fingerprint: fingerprint() }).toEqual({
-      version: '2026-11-15',
-      // Sonnet 5.5 cache reads corrected from $0.20/M to the provider's $0.10/M.
-      fingerprint: '669a45de042e3931',
+      version: '2026-12-15',
+      // Added gemini-3-pro-image (GA id) at the preview id's price; no rate changed.
+      fingerprint: '7a59f653ac512236',
     });
   });
 });
@@ -200,6 +200,8 @@ describe('llmPricing', () => {
     });
 
     it('prices the Pro image model above the flash tier', () => {
+      expect(IMAGE_GENERATION_PRICING_USD['gemini-3-pro-image']).toBe(0.134);
+      // Retired preview id stays priced for historical rows.
       expect(IMAGE_GENERATION_PRICING_USD['gemini-3-pro-image-preview']).toBe(0.134);
     });
 

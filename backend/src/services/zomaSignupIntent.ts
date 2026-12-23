@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'crypto';
 import { getJwtSecret } from '../config/jwt';
 import { zomaDatabricksLaunchEnabled } from './zomaOpenWindow';
+import { safeTrackingCode } from './signupTrackingCode';
 
 // Domain-separated from login tokens. The consent page already forwards signupIntent.
 const signature = (payload: string) => createHmac('sha256', getJwtSecret()).update(`zoma-signup:${payload}`).digest('base64url');
@@ -85,16 +86,17 @@ export function isZomaSignup(body: { signupProduct?: unknown; signupIntent?: unk
 export type GooglePortal = 'customer' | 'genius' | 'partner';
 const STATE_SEPARATOR = '~';
 
-export function encodeGoogleOAuthState(portal: GooglePortal, signupIntent?: unknown): string {
-  if (portal === 'customer' && hasValidZomaSignupIntent(signupIntent)) return `${portal}${STATE_SEPARATOR}${signupIntent}`;
+export function encodeGoogleOAuthState(portal: GooglePortal, signupIntent?: unknown, code?: unknown): string {
+  if (portal === 'customer' && hasValidZomaSignupIntent(signupIntent)) return `${portal}${STATE_SEPARATOR}${signupIntent}${safeTrackingCode(code) ? `${STATE_SEPARATOR}${code}` : ''}`;
   return portal;
 }
 
-export function parseGoogleOAuthState(state: unknown): { portal: GooglePortal; zomaSignup: boolean; databricksSignup?: true } {
+export function parseGoogleOAuthState(state: unknown): { portal: GooglePortal; zomaSignup: boolean; databricksSignup?: true; trackingCode?: string } {
   const raw = typeof state === 'string' ? state : '';
-  const [head, intent, extra] = raw.split(STATE_SEPARATOR);
+  const [head, intent, code, extra] = raw.split(STATE_SEPARATOR);
   const portal: GooglePortal = head === 'customer' || head === 'genius' ? head : 'partner';
-  const zomaSignup = portal === 'customer' && extra === undefined && hasValidZomaSignupIntent(intent);
+  const trackingCode = safeTrackingCode(code);
+  const zomaSignup = portal === 'customer' && extra === undefined && (code === undefined || !!trackingCode) && hasValidZomaSignupIntent(intent);
   // ENG-2781: only present when true, so every other state parses to exactly what it always did.
-  return { portal, zomaSignup, ...(zomaSignup && isDatabricksSignupIntent(intent) ? { databricksSignup: true as const } : {}) };
+  return { portal, zomaSignup, ...(zomaSignup && trackingCode ? { trackingCode } : {}), ...(zomaSignup && isDatabricksSignupIntent(intent) ? { databricksSignup: true as const } : {}) };
 }

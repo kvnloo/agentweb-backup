@@ -17,6 +17,8 @@ import { crmDb, userDb } from '../services/db';
 import { emailEventsDb } from '../services/emailEventsDb';
 import { settingsService } from '../services/settingsService';
 
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -30,7 +32,7 @@ jest.mock('../services/dripSequenceDb', () => ({
 }));
 jest.mock('../services/resendService', () => ({ resendService: { sendEmail: jest.fn() } }));
 jest.mock('../services/db', () => ({
-  crmDb: { getLeadById: jest.fn() },
+  crmDb: { getLeadById: jest.fn(), findAllLeadsByEmail: async () => [] },
   userDb: { getUserById: jest.fn() },
 }));
 jest.mock('../services/emailEventsDb', () => ({
@@ -43,6 +45,8 @@ jest.mock('../utils/emailVariables', () => ({
   injectUnsubscribeUrl: jest.fn((s: string) => s),
   rewriteS3ImageUrls: jest.fn((s: string) => s),
   normalizeYoutubeUrls: jest.fn((s: string) => s),
+  // ENG-3401: the worker's unrenderable-step check runs for real (fixtures must be renderable).
+  unsupportedVariablesInStep: jest.requireActual('../utils/emailVariables').unsupportedVariablesInStep,
 }));
 
 const USER_ID = 'user-1';
@@ -130,6 +134,23 @@ describe('drip engagement exit — the query must use a REAL partition key (ENG-
     await processDueEnrollments();
 
     expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+  });
+
+  // ENG-3401 AR: a reply the webhook classified as written by a machine does not exit, and is not logged again on every pass (it was logged once
+  // when it was classified).
+  it('does NOT exit on an automatic reply, and does not log it on every pass', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      (dripSequenceDb.getSequence as jest.Mock).mockResolvedValue(sequenceWith(['replied']));
+      mockEvents.mockResolvedValue([{ eventType: 'email.received', leadEmail: LEAD_EMAIL, createdAt: ENGAGED_AT, replyClass: 'auto_reply' }]);
+
+      await processDueEnrollments();
+
+      expect(dripSequenceDb.exitEnrollment).not.toHaveBeenCalledWith('e1', 'engagement');
+      expect(warn.mock.calls.some((c) => String(c[0]).includes('suspected_machine_engagement'))).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('does NOT exit when the event type is not one the sequence asked for', async () => {

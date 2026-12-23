@@ -45,6 +45,12 @@ jest.mock('../services/journeyAttribution', () => ({
   journeyAttribution: mockAttr,
 }));
 
+// ENG-3389: the consent decision reads the Zoma device named by `state` for its ref and choice.
+const mockGetDevice = jest.fn();
+jest.mock('../mcp/zomaDeviceStore', () => ({
+  DynamoZomaDeviceStore: jest.fn().mockImplementation(() => ({ getDevice: (...a: unknown[]) => mockGetDevice(...a) })),
+}));
+
 jest.mock('../middleware/auth', () => ({
   authenticateToken: (req: any, _res: any, next: any) => {
     req.user = { userId: 'user-9', email: 'o@acme.com', isAdmin: false };
@@ -59,6 +65,7 @@ import request from 'supertest';
 import { setupMcpOAuth } from '../mcp/oauth/oauthRoutes';
 import { buildMcpAuthChallenge } from '../mcp/oauth/authChallenge';
 import {
+  discoverAuthorizationServerMetadata,
   discoverOAuthProtectedResourceMetadata,
   extractWWWAuthenticateParams,
   selectResourceURL,
@@ -93,6 +100,13 @@ const authorize = (extra: Record<string, string>) =>
     .query({ response_type: 'code', client_id: 'c1', redirect_uri: 'http://localhost:9/cb', code_challenge: 'ch', code_challenge_method: 'S256', ...extra });
 
 describe('GET /oauth/authorize product capture', () => {
+  it('carries a shape-checked optional C-suite code only into Zoma consent', async () => {
+    const aim_code = 'aim1.w.0123456789abcdef.123.0123456789abcdef01234567';
+    const res = await authorize({ resource: `${BASE}/api/meta-toolkit/mcp`, aim_code });
+    expect(new URL(res.headers.location).searchParams.get('aim_code')).toBe(aim_code);
+    const invalid = await authorize({ resource: `${BASE}/api/meta-toolkit/mcp`, aim_code: 'private@example.test' });
+    expect(new URL(invalid.headers.location).searchParams.has('aim_code')).toBe(false);
+  });
   it('adds a signed signup intent only to Zoma consent redirects', async () => {
     const { isZomaSignup } = require('../services/zomaSignupIntent');
     const zomaRequests: Record<string, string>[] = [{ resource: `${BASE}/api/meta-toolkit/mcp` }, { client_id: 'zoma-device-setup' }];
@@ -176,6 +190,63 @@ describe('POST /oauth/authorize/decision product propagation', () => {
     expect(mockSvc.createAuthorizationCode.mock.calls[0][0]).toMatchObject({ product: 'zoma', attributionConfidence: 'inferred' });
     await flush();
     expect(mockAttr.recordSignupAttribution.mock.calls[0][1]).toMatchObject({ product: 'zoma', path: 'zoma_device', client: 'zoma_device' });
+  });
+
+  describe('ENG-3389 device choice on the first signup write', () => {
+    const deviceId = 'b'.repeat(64);
+    const verifier = 'device-verifier';
+    const challenge = require('crypto').createHash('sha256').update(verifier).digest('base64url');
+    const decideDevice = (body: Record<string, string>) => {
+      mockSvc.getClient.mockResolvedValue({ clientId: 'zoma-device-setup', clientName: 'Zoma (agent setup)', redirectUris: ['http://localhost:9/cb'], tokenEndpointAuthMethod: 'none' });
+      return request(app())
+        .post('/oauth/authorize/decision')
+        .type('form')
+        .send({ client_id: 'zoma-device-setup', redirect_uri: 'http://localhost:9/cb', approved: 'true', ...body });
+    };
+
+    it('writes the device ref and choice with the consent signup when state and PKCE challenge match the device', async () => {
+      mockGetDevice.mockResolvedValue({ deviceId, pkceVerifier: verifier, ref: 'hn_launch', chose: 'user_named' });
+      const res = await decideDevice({ state: deviceId, code_challenge: challenge });
+      expect(res.status).toBe(302);
+      await flush();
+      expect(mockGetDevice).toHaveBeenCalledWith(deviceId);
+      expect(mockAttr.recordSignupAttribution).toHaveBeenCalledWith(
+        'user-9',
+        { product: 'zoma', path: 'zoma_device', client: 'zoma_device', ref: 'hn_launch', choice: 'user_named', confidence: 'inferred' },
+        { requireSignupSource: 'mcp' },
+      );
+    });
+
+    it('writes the signup without a choice when the PKCE challenge is not that device\'s', async () => {
+      mockGetDevice.mockResolvedValue({ deviceId, pkceVerifier: verifier, ref: 'hn_launch', chose: 'user_named' });
+      await decideDevice({ state: deviceId, code_challenge: 'someone-elses-challenge' });
+      await flush();
+      const written = mockAttr.recordSignupAttribution.mock.calls[0][1];
+      expect(written).toMatchObject({ product: 'zoma', path: 'zoma_device', client: 'zoma_device' });
+      expect(written.choice).toBeUndefined();
+      expect(written.ref).toBeUndefined();
+    });
+
+    it('still writes the signup when the device read fails', async () => {
+      mockGetDevice.mockRejectedValue(new Error('dynamo down'));
+      const res = await decideDevice({ state: deviceId, code_challenge: challenge });
+      expect(res.status).toBe(302);
+      await flush();
+      await flush();
+      const written = mockAttr.recordSignupAttribution.mock.calls[0][1];
+      expect(written).toMatchObject({ product: 'zoma', path: 'zoma_device', client: 'zoma_device' });
+      expect(written.choice).toBeUndefined();
+    });
+
+    it('never reads a device for another client, even with a device-shaped state', async () => {
+      await request(app())
+        .post('/oauth/authorize/decision')
+        .type('form')
+        .send({ client_id: 'c1', redirect_uri: 'http://localhost:9/cb', approved: 'true', state: deviceId, code_challenge: challenge });
+      await flush();
+      expect(mockGetDevice).not.toHaveBeenCalled();
+      expect(mockAttr.recordSignupAttribution.mock.calls[0][1].choice).toBeUndefined();
+    });
   });
 
   it('the website plan-start client is not counted as an MCP authorization and records a zoma_web_plan signup', async () => {
@@ -294,7 +365,7 @@ describe('ENG-2781 Databricks-origin OAuth clients and the Zoma seat cap', () =>
       expect(mockZomaAuthorizationAdmission.mock.calls).toEqual([['user-9']]);
     });
 
-    it('mirrors the read-only gate: a client with any Databricks redirect URI is Databricks-origin', async () => {
+    it("mirrors the gateway's Databricks test: a client with any Databricks redirect URI is Databricks-origin", async () => {
       mockSvc.getClient.mockResolvedValue({ ...databricksClient({ clientName: 'Claude' }), redirectUris: [LOCAL_REDIRECT, DATABRICKS_REDIRECT] });
       expect((await decide(LOCAL_REDIRECT)).status).toBe(302);
       expect(mockZomaAuthorizationAdmission).toHaveBeenCalledWith('user-9', { databricks: true, clientId: 'c1' });
@@ -491,5 +562,162 @@ describe('POST /oauth/token product propagation', () => {
     await flush();
     expect(mockAttr.advanceZomaStage).not.toHaveBeenCalled();
     expect(mockAttr.touchProduct).not.toHaveBeenCalled();
+  });
+});
+
+// ChatGPT discovers OAuth from Zoma's MCP URL but sends no RFC 8707 `resource`, so Zoma gets its
+// own authorization server whose authorization endpoint always means Zoma.
+describe('Zoma authorization server', () => {
+  const get = (path: string) => request(app()).get(path);
+  const sdkFetch = async (url: string | URL) => {
+    const u = new URL(String(url));
+    const res = await request(app()).get(u.pathname + u.search);
+    return new Response(JSON.stringify(res.body), { status: res.status, headers: { 'content-type': 'application/json' } });
+  };
+  const authorizeAt = (path: string, extra: Record<string, string> = {}) =>
+    request(app())
+      .get(path)
+      .query({ response_type: 'code', client_id: 'c1', redirect_uri: 'http://localhost:9/cb', code_challenge: 'ch', code_challenge_method: 'S256', ...extra });
+
+  it('points only the Zoma resource at the Zoma authorization server', async () => {
+    expect((await get('/.well-known/oauth-protected-resource/api/meta-toolkit/mcp')).body.authorization_servers).toEqual([`${BASE}/zoma`]);
+    expect((await get('/.well-known/oauth-protected-resource/mcp')).body.authorization_servers).toEqual([BASE]);
+    expect((await get('/.well-known/oauth-protected-resource')).body.authorization_servers).toEqual([BASE]);
+  });
+
+  it('serves Zoma metadata at the RFC 8414 path with shared token and registration endpoints', async () => {
+    const res = await get('/.well-known/oauth-authorization-server/zoma').expect(200);
+    expect(res.body).toMatchObject({
+      issuer: `${BASE}/zoma`,
+      authorization_endpoint: `${BASE}/oauth/zoma/authorize`,
+      token_endpoint: `${BASE}/oauth/token`,
+      registration_endpoint: `${BASE}/oauth/register`,
+      code_challenge_methods_supported: ['S256'],
+    });
+  });
+
+  it('leaves the shared metadata on the shared authorization endpoint', async () => {
+    const res = await get('/.well-known/oauth-authorization-server').expect(200);
+    expect(res.body.issuer).toBe(BASE);
+    expect(res.body.authorization_endpoint).toBe(`${BASE}/oauth/authorize`);
+  });
+
+  it('the MCP SDK follows Zoma discovery to the Zoma authorization endpoint', async () => {
+    const prm = await discoverOAuthProtectedResourceMetadata(new URL(`${BASE}/api/meta-toolkit/mcp`), {}, sdkFetch as any);
+    const asMetadata = await discoverAuthorizationServerMetadata(prm.authorization_servers![0], { fetchFn: sdkFetch as any });
+    expect(asMetadata?.issuer).toBe(`${BASE}/zoma`);
+    expect(asMetadata?.authorization_endpoint).toBe(`${BASE}/oauth/zoma/authorize`);
+  });
+
+  it('treats an authorization at the Zoma endpoint with no resource as Zoma', async () => {
+    const { isZomaSignup } = require('../services/zomaSignupIntent');
+    const res = await authorizeAt('/oauth/zoma/authorize');
+    expect(res.status).toBe(302);
+    expect(isZomaSignup({ signupIntent: new URL(res.headers.location).searchParams.get('mcp_signup_intent') })).toBe(true);
+    expect(mockSvc.savePendingAuthorization).toHaveBeenCalledWith('c1', 'ch', { product: 'zoma', confidence: 'explicit' });
+    expect(mockZomaAuthorizationAdmission).toHaveBeenCalledTimes(0);
+  });
+
+  it('keeps the shared endpoint without a resource unattributed', async () => {
+    const res = await authorizeAt('/oauth/authorize');
+    expect(res.status).toBe(302);
+    expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
+    expect(mockSvc.savePendingAuthorization).not.toHaveBeenCalled();
+  });
+
+  it('a repeated resource at the Zoma endpoint is not read as Zoma', async () => {
+    const res = await request(app()).get(
+      '/oauth/zoma/authorize?response_type=code&client_id=c1&redirect_uri=http%3A%2F%2Flocalhost%3A9%2Fcb&code_challenge=ch&code_challenge_method=S256'
+        + `&resource=${encodeURIComponent(`${BASE}/mcp`)}&resource=${encodeURIComponent('https://other.example/mcp')}`,
+    );
+    expect(res.status).toBe(302);
+    expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
+    expect(mockSvc.savePendingAuthorization).not.toHaveBeenCalled();
+  });
+
+  describe('Zoma ChatGPT app on the shared endpoint', () => {
+    const ZOMA_CHATGPT = 'https://chatgpt.com/connector/oauth/AymfhyoHiI15';
+    const chatgptClient = (uri: string) =>
+      mockSvc.getClient.mockResolvedValue({ clientId: 'c1', clientName: 'ChatGPT', redirectUris: [uri], tokenEndpointAuthMethod: 'none' });
+
+    it('treats the Zoma ChatGPT app redirect with no resource as Zoma', async () => {
+      chatgptClient(ZOMA_CHATGPT);
+      const res = await authorizeAt('/oauth/authorize', { redirect_uri: ZOMA_CHATGPT });
+      expect(res.status).toBe(302);
+      expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(true);
+      expect(mockSvc.savePendingAuthorization).toHaveBeenCalledWith('c1', 'ch', { product: 'zoma', confidence: 'explicit' });
+    });
+
+    it('an explicit resource from the Zoma ChatGPT app still wins', async () => {
+      chatgptClient(ZOMA_CHATGPT);
+      const res = await authorizeAt('/oauth/authorize', { redirect_uri: ZOMA_CHATGPT, resource: `${BASE}/mcp` });
+      expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
+    });
+
+    it('another ChatGPT app redirect with no resource is not read as Zoma', async () => {
+      const other = 'https://chatgpt.com/connector/oauth/someOtherApp';
+      chatgptClient(other);
+      const res = await authorizeAt('/oauth/authorize', { redirect_uri: other });
+      expect(res.status).toBe(302);
+      expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
+      expect(mockSvc.savePendingAuthorization).not.toHaveBeenCalled();
+    });
+  });
+
+  it('an explicit resource still wins at the Zoma endpoint', async () => {
+    const res = await authorizeAt('/oauth/zoma/authorize', { resource: `${BASE}/mcp` });
+    expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
+    expect(mockSvc.savePendingAuthorization).toHaveBeenCalledWith('c1', 'ch', { product: 'emma_mcp', confidence: 'explicit' });
+  });
+});
+
+// ENG-3489: `?aim_code=` on the Zoma MCP URL travels the same chain as `?ref=` and reaches Zoma consent.
+describe('aim_code survives the 401 challenge -> protected-resource metadata -> authorize chain', () => {
+  const CODE = 'aim1.w.0123456789abcdef.123.0123456789abcdef01234567';
+  const ZOMA = '/api/meta-toolkit/mcp';
+  const sdkFetch = async (url: string | URL) => {
+    const u = new URL(String(url));
+    const res = await request(app()).get(u.pathname + u.search);
+    return new Response(JSON.stringify(res.body), { status: res.status, headers: { 'content-type': 'application/json' } });
+  };
+
+  it('the challenge and metadata echo a safe code next to ref; an unsafe one is dropped and nothing is rejected', async () => {
+    expect(buildMcpAuthChallenge(BASE, undefined, ZOMA, 'hn', CODE))
+      .toContain(`resource_metadata="${BASE}/.well-known/oauth-protected-resource${ZOMA}?ref=hn&aim_code=${CODE}"`);
+    expect(buildMcpAuthChallenge(BASE, undefined, ZOMA, undefined, CODE))
+      .toContain(`resource_metadata="${BASE}/.well-known/oauth-protected-resource${ZOMA}?aim_code=${CODE}"`);
+    const ok = await request(app()).get(`/.well-known/oauth-protected-resource${ZOMA}?ref=hn&aim_code=${CODE}`);
+    expect(ok.body.resource).toBe(`${BASE}${ZOMA}?ref=hn&aim_code=${CODE}`);
+    const bad = await request(app()).get(`/.well-known/oauth-protected-resource${ZOMA}?aim_code=${encodeURIComponent('private@example.test')}`);
+    expect(bad.status).toBe(200);
+    expect(bad.body.resource).toBe(`${BASE}${ZOMA}`);
+  });
+
+  it('the MCP SDK sends a resource that carries the code, and authorize forwards it to Zoma consent with ref', async () => {
+    const serverUrl = new URL(`${BASE}${ZOMA}?ref=hn_launch&aim_code=${CODE}`);
+    const challenge = new Response(null, { status: 401, headers: { 'WWW-Authenticate': buildMcpAuthChallenge(BASE, undefined, ZOMA, 'hn_launch', CODE) } });
+    const { resourceMetadataUrl } = extractWWWAuthenticateParams(challenge);
+    const metadata = await discoverOAuthProtectedResourceMetadata(serverUrl, { resourceMetadataUrl }, sdkFetch as any);
+    const resource = await selectResourceURL(serverUrl, {} as any, metadata);
+    expect(resource?.href).toBe(serverUrl.href);
+
+    const res = await authorize({ resource: resource!.href });
+    const consent = new URL(res.headers.location);
+    expect(consent.searchParams.get('aim_code')).toBe(CODE);
+    expect(mockSvc.savePendingAuthorization).toHaveBeenCalledWith('c1', 'ch', expect.objectContaining({ product: 'zoma', ref: 'hn_launch' }));
+  });
+
+  it('an explicit authorize aim_code wins over the resource; an unsafe resource code is dropped and consent still opens', async () => {
+    const other = 'aim1.w.fedcba9876543210.123.0123456789abcdef01234567';
+    const explicit = await authorize({ resource: `${BASE}${ZOMA}?aim_code=${CODE}`, aim_code: other });
+    expect(new URL(explicit.headers.location).searchParams.get('aim_code')).toBe(other);
+    const unsafe = await authorize({ resource: `${BASE}${ZOMA}?aim_code=${encodeURIComponent('a b<c>')}` });
+    expect(unsafe.status).toBe(302);
+    expect(new URL(unsafe.headers.location).searchParams.has('aim_code')).toBe(false);
+  });
+
+  it('an Emma resource never gets the code on its consent redirect', async () => {
+    const res = await authorize({ resource: `${BASE}/mcp?aim_code=${CODE}` });
+    expect(new URL(res.headers.location).searchParams.has('aim_code')).toBe(false);
   });
 });

@@ -45,9 +45,11 @@ export function metaConnectionIsUsable(account: ConnectedAccount, now: number): 
 /**
  * ENG-3246: an asset-tier refusal (app grant present, ad account never shared
  * with this person) is not fixed by reconnecting; say who can fix it instead.
+ * ENG-3521: an expired login does need a reconnect, whatever else is wrong with it.
  */
-export function metaUnusableMessage(account: ConnectedAccount, _now: number): string | undefined {
+export function metaUnusableMessage(account: ConnectedAccount, now: number): string | undefined {
   const config: any = account.config;
+  if (typeof config?.token_expires_at === 'number' && config.token_expires_at < now) return undefined;
   if (config?.ads_scope_revoked_at && config?.ads_scope_tier === 'asset') return META_ADS_ASSET_ACCESS_MESSAGE;
   return undefined;
 }
@@ -73,11 +75,11 @@ const normalizeGoogleId = (id: unknown) => String(id ?? '').trim().replace(/-/g,
  * A Google Ads connection (routes/googleAdsAuth.ts /connect) carries customer_id +
  * login_customer_id. googleAdsService refreshes an expired access token with the refresh
  * token, so expiry alone does not make it unusable; no refresh token and an expired
- * access token does.
+ * access token does. So does needs_reconnect: Google refused the refresh token (googleAdsLogin.ts).
  */
 export function googleAdsConnectionIsUsable(account: ConnectedAccount, now: number): boolean {
   const cfg: any = account.config;
-  if (!cfg?.customer_id) return false;
+  if (!cfg?.customer_id || cfg.needs_reconnect) return false;
   if (cfg.refresh_token) return true;
   if (!cfg.access_token) return false;
   return !(typeof cfg.token_expires_at === 'number' && cfg.token_expires_at < now);
@@ -123,11 +125,12 @@ const normalizeLinkedInAdsId = (id: unknown) => String(id ?? '').trim().replace(
  * A LinkedIn Ads connection (routes/linkedInAdsAuth.ts /connect, shared with Zoma's connect page)
  * is an ad-account row with an access token. An expired access token is refreshed with the refresh
  * token before every call (services/linkedInAdsCredentials.ts), so expiry alone does not make it
- * unusable; no refresh token and an expired access token does.
+ * unusable; no refresh token and an expired access token does. So does needs_reconnect: LinkedIn
+ * refused the saved login (linkedInAdsToolkitGateway.ts).
  */
 export function linkedInAdsConnectionIsUsable(account: ConnectedAccount, now: number): boolean {
   const cfg: any = account.config;
-  if (!cfg?.access_token) return false;
+  if (!cfg?.access_token || cfg.needs_reconnect) return false;
   if (cfg.refresh_token) return true;
   return !(typeof cfg.token_expires_at === 'number' && cfg.token_expires_at < now);
 }
@@ -163,41 +166,75 @@ export const ZOMA_PROVIDERS: Record<ZomaPlatform, ZomaProvider> = {
 
 export { googleToolkitEnabled, xAdsToolkitEnabled, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled } from './zomaToolDefinitions';
 
+export type ConnectionRecovery = {
+  error: 'not_connected' | 'platform_not_connected' | 'authorization_expired';
+  platform: ZomaPlatform;
+};
+
 export type AccountResolution =
   | { ok: true; accountId: string; account: ConnectedAccount }
-  | { ok: false; kind: 'forbidden' | 'ambiguous'; message: string };
+  | { ok: false; kind: 'forbidden' | 'ambiguous'; message: string; connectionRecovery?: ConnectionRecovery };
+
+/** What a tool says when the login behind a connected account is gone; "Reconnect <platform>" follows it. */
+export const connectionGoneMessage = ({ label, accountNoun }: ZomaProvider): string =>
+  `The ${label} connection for this ${accountNoun.replace(`${label} `, '')} was revoked or expired.`;
+
+/** False only for an account a teammate shared with the org: only its owner can reconnect it or get it shared in Meta. */
+export const isOwnAccount = (account: ConnectedAccount, userId: string): boolean =>
+  [undefined, null, '', userId].includes((account as { userId?: string | null }).userId);
+
+/**
+ * ENG-3519: ids of the caller's own connected accounts whose login is gone and that a reconnect fixes: the ones
+ * resolveProviderAccount answers with authorization_expired. A teammate's shared account is left out, because
+ * only its owner can reconnect it.
+ */
+export function ownAccountsToReconnect(provider: ZomaProvider, accounts: ConnectedAccount[], userId: string, now: number): string[] {
+  const gone = accounts.filter((a) =>
+    provider.isAdAccount(a) && !provider.isUsable(a, now) && !provider.unusableMessage?.(a, now) && isOwnAccount(a, userId));
+  return [...new Set(gone.map((a) => provider.accountIds(a)[0]).filter(Boolean))];
+}
 
 /**
  * Resolve the account a call runs against, from the caller's own + org-shared connections.
  * A requested account must be one the caller can see and its connection must be usable;
  * without a request, exactly one usable connection must exist.
+ * ENG-3524: when none is usable, `userId` keeps teammates' accounts out of the reason given, as in zoma_status.
  */
 export function resolveProviderAccount(
   provider: ZomaProvider,
   accounts: ConnectedAccount[],
   requestedAccountId: unknown,
   now: number,
+  userId: string,
 ): AccountResolution {
-  const own = accounts.filter(provider.isAdAccount);
+  const visible = accounts.filter(provider.isAdAccount);
   const requested = provider.normalizeId(requestedAccountId);
   const label = provider.label;
+  const recovery = (error: ConnectionRecovery['error']) => ({ connectionRecovery: { error, platform: provider.platform } });
 
   if (requested) {
-    const match = own.find((a) => provider.accountIds(a).includes(requested));
+    const match = visible.find((a) => provider.accountIds(a).includes(requested));
     if (!match) return { ok: false, kind: 'forbidden', message: `That ${provider.accountNoun} is not connected to this account.` };
     if (!provider.isUsable(match, now)) {
       const specific = provider.unusableMessage?.(match, now);
       if (specific) return { ok: false, kind: 'forbidden', message: specific };
-      return { ok: false, kind: 'forbidden', message: `The ${label} connection for this ${provider.accountNoun.replace(`${label} `, '')} was revoked or expired. Reconnect ${label}.` };
+      return { ok: false, kind: 'forbidden', ...recovery('authorization_expired'), message: `${connectionGoneMessage(provider)} Reconnect ${label}.` };
     }
     return { ok: true, accountId: requested, account: match };
   }
 
-  const usable = own.filter((a) => provider.isUsable(a, now));
+  const usable = visible.filter((a) => provider.isUsable(a, now));
   if (usable.length === 0) {
-    const specific = own.length === 1 ? provider.unusableMessage?.(own[0], now) : undefined;
+    const own = visible.filter((a) => isOwnAccount(a, userId));
+    // ENG-3513: when no connection can be fixed by reconnecting, say what does fix them. Any other one is fixed by a reconnect.
+    const specific = own.length > 0 && own.every((a) => provider.unusableMessage?.(a, now)) ? provider.unusableMessage?.(own[0], now) : undefined;
     if (specific) return { ok: false, kind: 'forbidden', message: specific };
-    return { ok: false, kind: 'forbidden', message: `No usable ${provider.accountNoun} is connected. Connect or reconnect ${label}.` };
+    const otherPlatform = Object.values(ZOMA_PROVIDERS).some((other) =>
+      other !== provider && accounts.some((a) => other.isAdAccount(a) && other.isUsable(a, now)));
+    const connectionRecovery = own.length === 0
+      ? recovery(otherPlatform ? 'platform_not_connected' : 'not_connected')
+      : recovery('authorization_expired');
+    return { ok: false, kind: 'forbidden', ...connectionRecovery, message: `No usable ${provider.accountNoun} is connected. Connect or reconnect ${label}.` };
   }
   if (usable.length > 1) {
     return { ok: false, kind: 'ambiguous', message: `Multiple ${provider.accountNoun}s are connected; pass ${provider.accountArg}.` };

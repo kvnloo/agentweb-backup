@@ -88,10 +88,10 @@ describe('zomaNextStep — connected (success) states', () => {
     expect(zomaNextStep('meta_ads_write', { confirm: true }, {})).toMatch(/Read the object back/);
   });
 
-  it('read-only callers are never offered changes; others are', () => {
-    expect(zomaNextStep('zoma_ads_report', {}, {}, { readOnly: true })).toMatch(/read-only/);
-    expect(zomaNextStep('zoma_ads_report', {}, {})).toMatch(/Changes are available/);
-    expect(zomaNextStep('meta_ads_read', {}, [], { readOnly: true })).not.toMatch(/Changes are available/);
+  it('Databricks callers are offered every change plus the approval step; others every change', () => {
+    expect(zomaNextStep('zoma_ads_report', {}, {}, { databricks: true })).toMatch(/Changes are available too; every change.*approval_url/);
+    expect(zomaNextStep('zoma_ads_report', {}, {})).toMatch(/Changes are available too; every change/);
+    expect(zomaNextStep('zoma_ads_report', {}, {})).not.toMatch(/approval_url/);
   });
 
   it('tool-family follow-ups', () => {
@@ -117,7 +117,7 @@ describe('zomaErrorNextStep — unconnected / partial-setup states', () => {
 
   it('Meta validation vs permission refusals', () => {
     expect(zomaErrorNextStep('(#100) Invalid parameter')).toMatch(/Meta rejected a value/);
-    expect(zomaErrorNextStep('(#100) Invalid parameter', { readOnly: true })).toMatch(/retry the corrected read/);
+    expect(zomaErrorNextStep('(#100) Invalid parameter', { databricks: true })).toBe(zomaErrorNextStep('(#100) Invalid parameter'));
     expect(zomaErrorNextStep('(#200) Requires business_management permission')).toMatch(/permission on its side/);
   });
 

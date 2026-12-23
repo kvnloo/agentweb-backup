@@ -50,7 +50,7 @@ function onboardingDeps(w: World): ZomaOnboardingDeps & Record<string, jest.Mock
   } as any;
 }
 
-function writeDeps(w: World): MetaToolkitWriteDeps & Record<string, jest.Mock> {
+function writeDeps(w: World): MetaToolkitWriteDeps & { dispatch: jest.MockedFunction<MetaToolkitWriteDeps['dispatch']> } {
   const od = onboardingDeps(w);
   return {
     assertReady: jest.fn((userId: string) => assertZomaWriteReady(userId, od)),
@@ -62,7 +62,8 @@ function writeDeps(w: World): MetaToolkitWriteDeps & Record<string, jest.Mock> {
       summary: `${action} ${entity} on ${accountId}`,
       metaWriteDispatch: { entity_type: entity, action, account_id: accountId, resolvedAccountId: accountId, campaign_id: c, ad_set_id: as, ad_id: ad, params },
     })),
-    dispatch: jest.fn().mockResolvedValue({ result: { success: true, message: 'created' }, createdId: '999' }),
+    dispatch: jest.fn<ReturnType<MetaToolkitWriteDeps['dispatch']>, Parameters<MetaToolkitWriteDeps['dispatch']>>()
+      .mockResolvedValue({ result: { success: true, message: 'created' }, createdId: '999' }),
     readBack: jest.fn().mockResolvedValue({ id: '999', status: 'PAUSED', effective_status: 'PAUSED', name: 'First Ad Campaign', objective: 'OUTCOME_TRAFFIC' }),
     assertCreativeOwned: jest.fn().mockResolvedValue(undefined),
     connectLink: jest.fn().mockResolvedValue(CONNECT),
@@ -71,7 +72,7 @@ function writeDeps(w: World): MetaToolkitWriteDeps & Record<string, jest.Mock> {
     secret: () => 'eng-3308-secret',
     now: () => NOW,
     consumedTokens: new Map(),
-  } as any;
+  };
 }
 
 const firstCampaign = { entity_type: 'CAMPAIGN', action: 'CREATE', account_id: '111', params: { name: 'First Ad Campaign', objective: 'OUTCOME_TRAFFIC' } };

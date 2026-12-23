@@ -44,7 +44,7 @@ import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { assertAdsManagementGranted, assertMetaPageAccessForCreate } from './metaToolkitWrites';
 import { MetaService } from '../services/metaService';
 import { probePublicMediaUrl, SsrfBlockedError } from '../utils/ssrfGuard';
-import { googleToolkitEnabled } from './zomaToolDefinitions';
+import { googleToolkitEnabled, X_MEDIA_MAX_GIF_BYTES, X_MEDIA_MAX_IMAGE_BYTES, X_MEDIA_MAX_VIDEO_BYTES, xAdsMediaEnabledForUser, xAdsToolkitEnabled } from './zomaToolDefinitions';
 import { isOutcomeUnknownFailure } from './zomaWriteGuard';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 
@@ -127,20 +127,34 @@ function shadowClassifyCreative(userId: string, accountId: string, params: any, 
   }
 }
 
+/**
+ * zoma_prepare_upload readiness: a staged file can feed Meta, a Google Ads ASSET UPLOAD (ENG-2928) or
+ * an X Ads MEDIA UPLOAD (ENG-3231), so a user ready on any enabled one of them may stage.
+ */
+export async function assertZomaUploadReady(userId: string, check: typeof assertZomaWriteReady = assertZomaWriteReady): Promise<void> {
+  const xMedia = xAdsToolkitEnabled() && xAdsMediaEnabledForUser(userId);
+  try {
+    await check(userId);
+  } catch (error) {
+    if (!(error instanceof ZomaNotReadyError) || (!googleToolkitEnabled() && !xMedia)) throw error;
+    if (googleToolkitEnabled()) {
+      try {
+        await check(userId, undefined, 'google_ads');
+        return;
+      } catch (googleError) {
+        if (!(googleError instanceof ZomaNotReadyError) || !xMedia) throw googleError;
+      }
+    }
+    await check(userId, undefined, 'x_ads');
+  }
+}
+
 const ams = async () => (await import('../services/agentModeService')).agentModeService;
 const s3 = async () => import('../utils/s3Utils');
 
 export const defaultDeps: MetaToolkitCreativeDeps = {
   assertReady: (userId) => assertZomaWriteReady(userId),
-  // ENG-2928: a staged file can also feed a Google Ads ASSET UPLOAD, so a Google-only user may stage.
-  assertUploadReady: async (userId) => {
-    try {
-      await assertZomaWriteReady(userId);
-    } catch (error) {
-      if (!(error instanceof ZomaNotReadyError) || !googleToolkitEnabled()) throw error;
-      await assertZomaWriteReady(userId, undefined, 'google_ads');
-    }
-  },
+  assertUploadReady: (userId) => assertZomaUploadReady(userId),
   listAccounts: getAccountsByUserIdIncludingOrgShared,
   bucket: () => process.env.AWS_S3_BUCKET || 'agentweb-user-files',
   presignPut: () => {
@@ -332,6 +346,12 @@ export async function resolveZomaImageUrl(userId: string, raw: unknown, field: s
   return (await resolveAssetUrl(userId, raw, 'image', deps, field)).fetchUrl;
 }
 
+/** ENG-3231: the same rule for an X Ads video (own staged file or public https video URL). */
+export async function resolveZomaVideoUrl(userId: string, raw: unknown, field: string, depsIn: MetaToolkitCreativeDeps = defaultDeps): Promise<string> {
+  const deps = await withS3Defaults(depsIn);
+  return (await resolveAssetUrl(userId, raw, 'video', deps, field)).fetchUrl;
+}
+
 /** zoma_prepare_upload: presigned PUT for a local file under the caller's own prefix. */
 export async function prepareZomaUpload(userId: string, args: any, depsIn: MetaToolkitCreativeDeps = defaultDeps) {
   const deps = await withS3Defaults(depsIn);
@@ -349,6 +369,7 @@ export async function prepareZomaUpload(userId: string, args: any, depsIn: MetaT
   if (size !== undefined && (!Number.isFinite(size) || size <= 0 || size > max)) {
     throw new MetaToolkitRefusal(`size_bytes must be between 1 and ${max} for a ${kind}.`);
   }
+  const xLimit = kind === 'video' ? X_MEDIA_MAX_VIDEO_BYTES : ext === 'gif' ? X_MEDIA_MAX_GIF_BYTES : X_MEDIA_MAX_IMAGE_BYTES;
   try {
     await (deps.assertUploadReady ?? deps.assertReady)(userId);
   } catch (error) {
@@ -374,6 +395,10 @@ export async function prepareZomaUpload(userId: string, args: any, depsIn: MetaT
       // Google image assets accept PNG, JPG and GIF only, so a WebP file is not offered to Google.
       (kind === 'image' && googleToolkitEnabled() && /\.(png|jpe?g|gif)$/i.test(filename)
         ? ' (Meta), or google_ads_write entity_type ASSET, action UPLOAD, asset_type IMAGE or LOGO, name (required), data = file_url (Google Ads)' : '') +
+      // X Ads video accepts MP4/MOV only, so a WebM file is not offered to X.
+      // ...and only within X's own size limit when the size is known (a larger file would be refused after the user uploaded it).
+      (xAdsToolkitEnabled() && xAdsMediaEnabledForUser(userId) && ext !== 'webm' && (size === undefined || size <= xLimit)
+        ? `, or x_ads_write entity_type MEDIA, action UPLOAD, media_type ${kind === 'image' ? 'IMAGE' : 'VIDEO'}, media_url = file_url (X Ads; at most ${xLimit / 1048576} MB for this file type)` : '') +
       `. The upload URL expires in 15 minutes and only accepts Content-Type ${contentType}.`,
   };
 }
@@ -421,20 +446,25 @@ function videoResult(videoId: string, st: { status: string; thumbnail_url?: stri
   }
   if (st.status === 'processing') {
     // ENG-2931: still processing is not a confirmed upload outcome, so never success.
+    // ENG-3571: own next_step, because the shared one for UNCONFIRMED / MISMATCH says to GET the object, which does not fit a video.
+    const next_step = `Do not create the creative yet. Re-check with AD_CREATIVE UPLOAD_VIDEO and params.video_id = "${videoId}" (no video_url) in a minute.`;
     return {
       success: false,
       verification: 'UNCONFIRMED',
       video_id: videoId,
       video_status: 'processing',
-      message: `Video ${videoId} is uploaded but Meta is still processing it. Do not create the creative yet. Re-check with AD_CREATIVE UPLOAD_VIDEO and params.video_id = "${videoId}" (no video_url) in a minute.`,
+      message: `Video ${videoId} is uploaded but Meta is still processing it. ${next_step}`,
+      next_step,
     };
   }
+  const next_step = 'Check the file (MP4/MOV, H.264) and upload it again.';
   return {
     success: false,
     verification: 'MISMATCH',
     video_id: videoId,
     video_status: st.status,
-    message: `Meta could not process video ${videoId}${st.error ? `: ${st.error}` : ''}. Check the file (MP4/MOV, H.264) and upload it again.`,
+    message: `Meta could not process video ${videoId}${st.error ? `: ${st.error}` : ''}. ${next_step}`,
+    next_step,
   };
 }
 
@@ -474,7 +504,7 @@ export async function executeMetaToolkitCreative(userId: string, rawArgs: any, d
     const { fetchUrl } = await resolveAssetUrl(userId, params.image_url, 'image', deps);
     const result = await deps.uploadImage(userId, fetchUrl, accountId);
     if (!result?.success || !result.image_hash) {
-      return { success: false, status: 'FAILED', message: String(result?.message || result?.error || 'Meta did not accept the image.'), meta_error: result?.meta_error };
+      return { success: false, status: 'FAILED', failed_step: 'UPLOAD IMAGE', message: String(result?.message || result?.error || 'Meta did not accept the image.'), meta_error: result?.meta_error };
     }
     return {
       success: true,
@@ -495,7 +525,7 @@ export async function executeMetaToolkitCreative(userId: string, rawArgs: any, d
     const result = await deps.uploadVideo(userId, fetchUrl, accountId);
     const videoId = result?.video?.id ? String(result.video.id) : '';
     if (!result?.success || !videoId) {
-      return { success: false, status: 'FAILED', message: String(result?.message || result?.error || 'Meta did not accept the video.') };
+      return { success: false, status: 'FAILED', failed_step: 'UPLOAD VIDEO', message: String(result?.message || result?.error || 'Meta did not accept the video.') };
     }
     return videoResult(videoId, await waitForVideo(userId, accountId, videoId, deps, true));
   }
@@ -665,7 +695,7 @@ async function createCreative(userId: string, accountId: string, input: any, dep
     };
   }
   if (!result?.success || result?.blocked || result?.throttled) {
-    return { success: false, status: 'FAILED', message: String(result?.error || result?.message || 'Meta did not create the creative.') };
+    return { success: false, status: 'FAILED', failed_step: 'CREATE AD_CREATIVE', message: String(result?.error || result?.message || 'Meta did not create the creative.') };
   }
   if (!createdId) {
     return {

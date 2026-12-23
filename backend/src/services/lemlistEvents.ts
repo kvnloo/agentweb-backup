@@ -1,5 +1,6 @@
-import { classifyInboundReply, stripQuotedText, type InboundReplyKind } from "./dripInboundReplyClassifier";
+import { classifyReply, stripQuotedText, type InboundReplyKind } from "./dripInboundReplyClassifier";
 import { sliceSafe, stripUnsafeChars } from "./smartleadSafeText";
+import { replyExcerpt } from "./smartleadEvents";
 import type { LemlistInboxMessage } from "./lemlistService";
 
 /**
@@ -8,9 +9,9 @@ import type { LemlistInboxMessage } from "./lemlistService";
  *
  * A reply only counts when it is a person's. Lemlist's own out-of-office detection reports `outOfOffice` instead of `emailsReplied`; that type is
  * ignored here. For the replies that do arrive as `emailsReplied`, `looksLikeLemlistAutoReply` (below) drops an auto-reply or out-of-office on the
- * words of its subject or the start of its body. It is Lemlist's own filter, NOT the shared drip classifier (dripInboundReplyClassifier.ts, used by
- * Smartlead and others): that one matches "auto-reply" anywhere in a body, which would swallow a real reply such as "please stop sending
- * auto-reply style emails to me", and a real reply is what stops a sequence. A delivery with no reply text and a plain subject (including
+ * words of its subject or the start of its body. It is Lemlist's own filter: the shared classifier (dripInboundReplyClassifier.classifyReply) runs it
+ * in its Lemlist mode instead of its own text rules, which are built for mail with headers (Lemlist sends none), and only overrides it for a calendar
+ * answer (owner decision D7: a calendar accept or decline is a reply). A real reply is what stops a sequence. A delivery with no reply text and a plain subject (including
  * "Re: <our subject>") IS a reply: Lemlist does not always include the text, the poll's activity rows never do, and a lead wrongly kept in a
  * sequence is worse than a lead wrongly paused (which Lemlist can resume). The out-of-office cross-check against Lemlist's own activity log
  * (lemlistEventService.ts) covers what the words miss.
@@ -60,6 +61,8 @@ export interface LemlistEvent {
   subject?: string;
   /** The reply's text when the event carried it: shown in the list owner's alert, never stored on the contact. */
   replyText?: string;
+  /** The person's own words for the owner's alert (see replyForAlert); empty when none can be told apart from quoted mail. */
+  replyWords?: string;
   /** Set for a reply: what the classifier decided. */
   replyClass?: InboundReplyKind;
   /** True when it came from the poll rather than a webhook. */
@@ -431,6 +434,25 @@ const cutWrappedAttribution = (body: string): string => {
  */
 const ownWords = (body: string): string => stripQuotedText(cutWrappedAttribution(body)) || belowQuote(body);
 
+/** Where a mail client starts the earlier message in an HTML reply: a quote block, or the wrapper Gmail, Thunderbird, Yahoo or Outlook put around it. */
+const HTML_QUOTE = /<blockquote|<[^<>]{0,300}(?:gmail_quote|moz-cite-prefix|yahoo_quoted|divRplyFwdMsg|appendonsend|mail-editor-reference-message-container|border-top:\s*solid\s+#)/i;
+
+/** A real HTML tag or comment. An address in angle brackets, or "<5", is not one. */
+const IS_HTML = /<(?:!--|\/?(?:!doctype|html|head|body|div|p|br|span|table|blockquote|a|b|i|u|em|strong|font|ul|ol|li|meta|style)(?=[\s/>]))/i;
+
+/**
+ * What the list owner's alert quotes: the person's own words. Everything from the first quoted part on is left out, then the quote headers
+ * Smartlead's excerpt knows (several languages). Undefined when nothing stands above the quote: better no words than our own email shown as theirs.
+ */
+export const replyForAlert = (raw: unknown): string | undefined => {
+  if (typeof raw !== "string") return undefined;
+  const at = raw.search(HTML_QUOTE);
+  const top = at < 0 ? raw : raw.slice(0, at);
+  // Plain text keeps its "<" and ">": only HTML has its tags taken out and its character references decoded.
+  const body = IS_HTML.test(raw) ? replyBody(top) : top;
+  return body ? replyExcerpt({ preview_text: body }) : undefined;
+};
+
 /** The unquoted lines after the first ">" line; nothing when there is none. Linear. */
 function belowQuote(body: string): string {
   const lines = body.replace(/\r\n/g, "\n").split("\n");
@@ -440,7 +462,7 @@ function belowQuote(body: string): string {
 
 /**
  * True when the message is an automatic reply or an out-of-office notice, by the rules in the comment above. Quoted history is not read; a message
- * with no words at all is NOT an auto-reply. (This is not the shared drip classifier: see the file header.)
+ * with no words at all is NOT an auto-reply. (Run through the shared classifier's Lemlist mode: see the file header.)
  */
 export function looksLikeLemlistAutoReply(subject: string | undefined, bodyText: string | undefined): boolean {
   const { core: s, prefixed } = cleanSubject(normalizeForFilter(subject ?? ""));
@@ -479,7 +501,7 @@ export type InboxVerdict = "auto_reply" | "real" | "unusable";
  * through the same wording filter as a webhook reply. "unusable" (no reply message, none dated, none close enough, no activity time) means the caller
  * could not tell, and counts the reply: Lemlist itself classified it as a reply.
  */
-export function verifyReplyAgainstInbox(messages: LemlistInboxMessage[], activityAtMs: number | undefined): { verdict: InboxVerdict } {
+export function verifyReplyAgainstInbox(messages: LemlistInboxMessage[], activityAtMs: number | undefined): { verdict: InboxVerdict; raw?: string } {
   if (activityAtMs === undefined || !Number.isFinite(activityAtMs)) return { verdict: "unusable" };
   let best: { message: LemlistInboxMessage; distance: number } | undefined;
   for (const m of messages) {
@@ -488,7 +510,14 @@ export function verifyReplyAgainstInbox(messages: LemlistInboxMessage[], activit
     if (distance <= INBOX_MATCH_WINDOW_MS && (!best || distance < best.distance)) best = { message: m, distance };
   }
   if (!best) return { verdict: "unusable" };
-  return { verdict: looksLikeLemlistAutoReply(text(best.message.subject, 300), replyBody(best.message.body)) ? "auto_reply" : "real" };
+  const subject = text(best.message.subject, 300);
+  const body = replyBody(best.message.body);
+  if (classifyReply({ subject, bodyText: body, source: "lemlist", vendorAutoReply: looksLikeLemlistAutoReply(subject, body) }).cls === "auto_reply") return { verdict: "auto_reply" };
+  // The words are shown to the owner, so they are handed back only when it is certain whose they are: the one email reply near this activity.
+  // The thread holds every channel and campaign of the contact.
+  const emailReplies = messages.filter(m => m.type === "emailsReplied" && m.at !== undefined && Math.abs(m.at - activityAtMs) <= INBOX_MATCH_WINDOW_MS);
+  const certain = emailReplies.length === 1 && emailReplies[0] === best.message;
+  return certain && best.message.body ? { verdict: "real", raw: best.message.body } : { verdict: "real" };
 }
 
 /**
@@ -535,14 +564,20 @@ export function parseLemlistEvent(body: unknown, opts: { expectedType?: string; 
   };
 
   if (kind === "reply") {
-    const bodyText = replyBody(body.text ?? body.textBody ?? body.body ?? body.message ?? body.html);
-    if (looksLikeLemlistAutoReply(subject, bodyText)) return { ok: false, reason: "out_of_office" };
-    // The shared classifier is asked only who the message is from: a mail-daemon address is a bounce, not a person. Its text rules are not used.
-    if (classifyInboundReply({ from: email }).kind === "bounce") return { ok: false, reason: "bounce" };
+    const raw = body.text ?? body.textBody ?? body.body ?? body.message ?? body.html;
+    const bodyText = replyBody(raw);
+    // The shared classifier in its Lemlist mode: Lemlist's own wording filter, then the sender (a mail-daemon address is a bounce, not a person). Its other
+    // text rules are not used. A calendar answer is never dropped for its wording (owner decision D7).
+    const { cls } = classifyReply({ from: email, subject, bodyText, source: "lemlist", vendorAutoReply: looksLikeLemlistAutoReply(subject, bodyText) });
+    if (cls === "auto_reply") return { ok: false, reason: "out_of_office" };
+    if (cls === "bounce") return { ok: false, reason: "bounce" };
     // Only quoted history ("> ..." lines, "On ... wrote:"): nothing of the person's own. No text at all is a reply (see above).
     if (bodyText && !stripQuotedText(bodyText) && !ownWords(bodyText)) return { ok: false, reason: "empty_reply" };
     event.replyClass = "human_reply";
-    if (bodyText) event.replyText = bodyText;
+    if (bodyText) {
+      event.replyText = bodyText;
+      event.replyWords = replyForAlert(raw) ?? "";
+    }
   }
   return { ok: true, event };
 }

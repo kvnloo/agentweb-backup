@@ -2,6 +2,7 @@
 import { summarizeChannels, YOUTUBE_CHANNEL_COUNT, youtubeQueries } from '../services/youtubeAdsReadService';
 import type { WriteVerification } from './zomaWriteGuard';
 import { CRITERIA_READ_LIMIT, lastId, youtubeWriteQueries } from './youtubeAdsWriteQueries';
+import { YOUTUBE_OPTED_OUT_AUTOMATIONS } from './youtubeAdsWriteOperations';
 import type { ValidatedYouTubeWrite } from './youtubeAdsWriteValidation';
 
 type CreateSpec = Extract<ValidatedYouTubeWrite, { kind: 'create' }>['plan'];
@@ -125,9 +126,13 @@ export async function readBackCreate(
       if (!ids.ad) unread.push('the ad text (Google did not return the ad id)');
       if (textRows) {
         // Only the row for the created ad counts; another row (an ad replaced in between) must never confirm it.
-        const ad = textRows.find((x: any) => x?.adGroupAd?.resourceName === ids.ad)?.adGroupAd?.ad?.demandGenVideoResponsiveAd;
+        const row = textRows.find((x: any) => x?.adGroupAd?.resourceName === ids.ad)?.adGroupAd;
+        const ad = row?.ad?.demandGenVideoResponsiveAd;
         if (!ad) unread.push('the ad text');
         else {
+          const optedOut = new Set((row.adGroupAdAssetAutomationSettings ?? [])
+            .filter((s: any) => s?.assetAutomationStatus === 'OPTED_OUT').map((s: any) => s.assetAutomationType));
+          if (YOUTUBE_OPTED_OUT_AUTOMATIONS.some((t) => !optedOut.has(t))) problems.push('automatic video and text generation is not switched off');
           if (String(ad.businessName?.text ?? '').trim() !== p.businessName) problems.push('the business name differs');
           if (!sameTexts(p.headlines, ad.headlines)) problems.push('the headlines differ');
           if (!sameTexts(p.longHeadlines, ad.longHeadlines)) problems.push('the long headlines differ');

@@ -5,8 +5,8 @@ import { run } from "./verify-manage-brand.mjs";
 
 const reply = (status, body = {}) => ({ status, json: async () => body });
 // In-memory brand store emulating POST /api/brand/guidelines merge semantics.
-const mk = ({ dropFounders = false, ignoreField = null, failRestore = false, sparse = false } = {}) => {
-  const store = { brandData: { brandName: "QA", valueProposition: "v", toneOfVoice: "t", targetAudience: "a", founders: [{ name: "F" }], keyMessages: ["k"] }, attachments: [{ key: "logo" }] };
+const mk = ({ dropFounders = false, ignoreField = null, failRestore = false, sparse = false, reorderFounders = false, editFounders = false } = {}) => {
+  const store = { brandData: { brandName: "QA", valueProposition: "v", toneOfVoice: "t", targetAudience: "a", founders: [{ name: "F", styleTone: "s", jobTitle: "CEO" }], keyMessages: ["k"] }, attachments: [{ key: "logo" }] };
   if (sparse) delete store.brandData.toneOfVoice;
   let posts = 0;
   const fetchImpl = async (url, init) => {
@@ -19,6 +19,8 @@ const mk = ({ dropFounders = false, ignoreField = null, failRestore = false, spa
       if (failRestore && posts === 2) return reply(500);
       for (const [k, v] of Object.entries(body)) if (k !== ignoreField) store.brandData[k] = v;
       if (dropFounders) store.brandData.founders = [];
+      if (reorderFounders) store.brandData.founders = [{ jobTitle: "CEO", name: "F", styleTone: "s" }];
+      if (editFounders) store.brandData.founders = [{ jobTitle: "CTO", name: "F", styleTone: "s" }];
       return reply(200, {});
     }
     return reply(404);
@@ -41,6 +43,16 @@ test("fails when a field is not written", async () => {
 
 test("fails when founders are dropped", async () => {
   const { fetchImpl } = mk({ dropFounders: true });
+  await assert.rejects(run(opts(fetchImpl)), /founders not preserved/);
+});
+
+test("passes when the store returns a founder's fields in another order", async () => {
+  const { fetchImpl } = mk({ reorderFounders: true });
+  assert.deepEqual(await run(opts(fetchImpl)), { ok: true });
+});
+
+test("fails when a founder's field changes", async () => {
+  const { fetchImpl } = mk({ editFounders: true });
   await assert.rejects(run(opts(fetchImpl)), /founders not preserved/);
 });
 

@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from "crypto";
 import { lemlistEnabled } from "./lemlistFlags";
+import { lemlistEnv } from "./lemlistSettings";
 import { lemlistWebhookSecret } from "./lemlistWebhookToken";
 import { logSafe } from "./lemlistLogSafe";
 import { LEMLIST_ID } from "./lemlistService";
@@ -55,12 +56,12 @@ export class LemlistMarkerKeyUnavailableError extends Error {
  * webhook secret is ever rotated (see dev/pending/lemlist-integration-mvp.md), and from then on the two move independently.
  */
 export function lemlistMarkerSecret(): string {
-  const dedicated = process.env.LEMLIST_MARKER_SECRET;
+  const dedicated = lemlistEnv().LEMLIST_MARKER_SECRET;
   return dedicated ? dedicated : lemlistWebhookSecret();
 }
 
 /** The one line to log as an error at startup when the integration is on and the markers have no secret of their own; null when there is nothing to say. */
-export function lemlistMarkerSecretWarning(env: Record<string, string | undefined> = process.env): string | null {
+export function lemlistMarkerSecretWarning(env: Record<string, string | undefined> = lemlistEnv()): string | null {
   if (!lemlistEnabled(env) || env.LEMLIST_MARKER_SECRET) return null;
   return "[Lemlist] LEMLIST_MARKER_SECRET is not set: Lemlist push markers will be orphaned if the webhook or JWT secret ever rotates (set it to the current secret's value before rotating).";
 }
@@ -161,9 +162,43 @@ export function isMarkedForLemlistCampaign(lead: WithSystem, campaignId: string)
  * isPushedToSmartlead, whichever connection pushed it and whether or not the integration is switched on, except that ONLY a validly signed marker written
  * for this address counts (a list editor can write any `system` key, and must not be able to stop AgentWeb's mail with one). A released marker no longer
  * counts. With no server secret nothing can be verified, so nothing counts. Deliberately NOT part of `isDoNotContact` (see isPushedToSmartlead).
+ * A contact Lemlist refused because it is already in another of the customer's campaigns counts too (see LemlistElsewhere): Lemlist is emailing it.
  */
 export function isPushedToLemlist(lead: WithSystem): boolean {
-  return Object.keys(lead?.system ?? {}).some(key => key.startsWith(PREFIX) && isMarkedForLemlistCampaign(lead, key.slice(PREFIX.length)));
+  return isHeldByAnotherLemlistCampaign(lead)
+    || Object.keys(lead?.system ?? {}).some(key => key.startsWith(PREFIX) && isMarkedForLemlistCampaign(lead, key.slice(PREFIX.length)));
+}
+
+/**
+ * Lemlist refused the contact at a push because it is already in another of the customer's campaigns (409, deduplicate=true). NOT a marker of a push: it
+ * never stops a later push (the contact can be added once it has left the other campaign) and no event reads it. Its one job is to keep AgentWeb's own
+ * senders off an address Lemlist already holds. Signed like a marker, for one address, under a key outside the marker prefix.
+ */
+export interface LemlistElsewhere {
+  seenAt: string;
+  accountId: string;
+  email: string;
+  sig?: string;
+}
+
+export const LEMLIST_ELSEWHERE_KEY = "lemlistElsewhere";
+
+const elsewhereSignature = (m: Pick<LemlistElsewhere, "accountId" | "email" | "seenAt">): string =>
+  createHmac("sha256", markerKey()).update(JSON.stringify(["lemlist-elsewhere-v1", m.accountId, m.email, m.seenAt])).digest("hex");
+
+export function buildLemlistElsewhere(input: { accountId: string; email: string; now?: Date }): LemlistElsewhere {
+  const record = { seenAt: (input.now ?? new Date()).toISOString(), accountId: input.accountId, email: input.email.trim().toLowerCase() };
+  return { ...record, sig: elsewhereSignature(record) };
+}
+
+export function isHeldByAnotherLemlistCampaign(lead: WithSystem): boolean {
+  const value = lead?.system?.[LEMLIST_ELSEWHERE_KEY] as LemlistElsewhere | undefined;
+  if (!value || typeof value.sig !== "string" || !HEX_SHA256.test(value.sig) || value.email !== addressOf(lead)) return false;
+  try {
+    return timingSafeEqual(Buffer.from(elsewhereSignature(value), "hex"), Buffer.from(value.sig, "hex"));
+  } catch {
+    return false;
+  }
 }
 
 /** Every validly signed Lemlist marker a lead carries that was written through this connection. */

@@ -1,10 +1,14 @@
+import { emailTrust } from "./emailTrust";
 import { createHash, createHmac, timingSafeEqual } from "crypto";
 import { isDoNotContact } from "../utils/leadContactStatus";
 import { isAcceptableEmail, sanitizeValue } from "./smartleadPayload";
-import { buildLemlistMarker, isMarkedForLemlistCampaign, lemlistMarkerKey, lemlistMarkerKeyAvailable, type LemlistMarker } from "./lemlistMarkers";
+import {
+  buildLemlistElsewhere, buildLemlistMarker, isHeldByAnotherLemlistCampaign, isMarkedForLemlistCampaign, LEMLIST_ELSEWHERE_KEY, lemlistMarkerKey, lemlistMarkerKeyAvailable, type LemlistElsewhere, type LemlistMarker,
+} from "./lemlistMarkers";
 import { logSafe, redactEmails } from "./lemlistLogSafe";
 import { connectionOf, fail, lemlistFailure, resolveOrFail, type Fail, type LemlistFailureVerdict, type Resolved, type ResolvedLemlist } from "./lemlistResult";
 import { LemlistApiError, type AddLeadOutcome, type LemlistCampaignSummary, type LemlistLeadInput, type LemlistReplySettings, type LemlistSequenceStep } from "./lemlistService";
+import { OUTREACH_PAUSED_MESSAGE, OUTREACH_PAUSE_UNVERIFIED_MESSAGE } from "./outreachPause";
 import { isLemlistLeadField, lemlistFieldFor, readSequenceVariables, type LemlistLeadField } from "./lemlistSequenceVariables";
 
 /**
@@ -17,7 +21,8 @@ import { isLemlistLeadField, lemlistFieldFor, readSequenceVariables, type Lemlis
  *    in the list are pushed once, and Lemlist's own "already in this campaign" (409) is recorded as pushed rather than as a failure.
  *  - ONE SEQUENCE AT A TIME: contacts are added with deduplicate=true, so Lemlist refuses one that is already in ANOTHER campaign of the customer's
  *    team (409 LEAD_ALREADY_IN_OTHER_CAMPAIGN). That contact is skipped and counted (`alreadyInOtherCampaign`): not a failure, and no marker, so a
- *    later push can add them once they have left the other campaign. The preview and the approval card say so.
+ *    later push can add them once they have left the other campaign. The preview and the approval card say so. It is recorded as held by Lemlist
+ *    (LemlistElsewhere), so AgentWeb's own senders do not email them as well.
  *  - HONEST COUNTS: once a start has begun it answers with what reached Lemlist, never with an error. A contact that was added but whose record could not
  *    be written stops the push (nobody else is added unrecorded) and the answer says that AgentWeb's own senders are not blocked for it.
  *  - THE KILL SWITCH (LEMLIST_PUSH_ENABLED) is checked before the start and before every contact, so turning it off stops a push mid-way.
@@ -35,7 +40,7 @@ export const DEFAULT_COHORT = 50;
 export const MAX_LIST_SCAN = 5000;
 export const PUSH_TOKEN_TTL_MS = 30 * 60 * 1000;
 /** Said in every preview and on the approval card: Lemlist's own rule (deduplicate=true) that a contact cannot be in two campaigns at once. */
-export const OTHER_CAMPAIGN_NOTE = "Contacts that are already in another Lemlist campaign are skipped: they are not added a second time.";
+export const OTHER_CAMPAIGN_NOTE = "Contacts this push finds already in another Lemlist campaign are skipped (not added); AgentWeb then stops emailing them from this list.";
 
 type Lead = Record<string, any>;
 
@@ -47,7 +52,9 @@ export interface LemlistPushDeps {
   /** Up to `max` leads of a list. */
   readLeads(listId: string, max: number): Promise<Lead[]>;
   readLeadConsistent(listId: string, leadId: string): Promise<Lead | null>;
-  writeMarker(listId: string, leadId: string, key: string, marker: LemlistMarker): Promise<void>;
+  /** ENG-3401: of these addresses (lower-cased as given), the people kept out of automated outreach because they replied to it. Throws when it cannot be sure. */
+  outreachStopped?(userIds: string[], emails: string[]): Promise<Set<string>>;
+  writeMarker(listId: string, leadId: string, key: string, marker: LemlistMarker | LemlistElsewhere): Promise<void>;
   lemlist: {
     listCampaigns(apiKey: string): Promise<LemlistCampaignSummary[]>;
     getReplySettings(apiKey: string, campaignId: string): Promise<LemlistReplySettings>;
@@ -56,12 +63,14 @@ export interface LemlistPushDeps {
   };
   secret: string;
   enabled(): boolean;
+  /** ENG-3401: the account-level outreach pause of these users (services/outreachPause). Required, so a service built without it cannot push past a pause. */
+  outreachPaused(userIds: string[]): Promise<"outreach_paused" | "outreach_pause_unverified" | null>;
   now(): Date;
 }
 
 /** A contact with no value for a variable the campaign's emails use: it would be emailed "Hi ,". */
 export type MissingFieldReason = `missing_${LemlistLeadField}`;
-export type SkipReason = "no_email" | "invalid_email" | "do_not_contact" | "undeliverable" | "unverified" | "already_pushed" | "duplicate" | "unsafe_text" | MissingFieldReason;
+export type SkipReason = "no_email" | "invalid_email" | "do_not_contact" | "replied" | "undeliverable" | "unverified" | "already_pushed" | "duplicate" | "unsafe_text" | MissingFieldReason;
 
 export interface PushPreview {
   campaign: { id: string; name: string; status: string };
@@ -74,8 +83,10 @@ export interface PushPreview {
   notes: string[];
   /** What the campaign's emails use, read from its steps; absent when they could not be read. `required` are the lead fields a contact must have (the others are left out as missing_<field>). */
   sequence?: { variables: string[]; required: LemlistLeadField[]; unchecked: string[] };
-  /** The campaign is running: contacts start receiving email as soon as they are added. */
+  /** The campaign is running: contacts start receiving email as soon as they are added, unless `launchWait` says they wait. */
   requiresActiveConfirmation: boolean;
+  /** Running campaign whose added contacts may not be emailed until someone launches them in Lemlist. Absent: they are sent to as soon as they are added. */
+  launchWait?: LaunchWait;
   /** The campaign's emails carry no unsubscribe link and it is running. */
   requiresUnsubscribeAcknowledgement: boolean;
   /** The emails use a variable AgentWeb sends no value for, or could not be read: they may render with an empty gap for every contact (see warnings). */
@@ -113,12 +124,21 @@ interface TokenPayload {
   requiresBlankAcknowledgement: boolean;
   /** sha256 of the variables with no value that the approval covered. */
   blankHash: string;
+  /** What the card said about added contacts waiting for a launch: start refuses if that no longer holds. */
+  launchWait?: LaunchWait;
   exp: number;
 }
 
 /** Said when a contact reached Lemlist but its record could not be written: without the record nothing in AgentWeb knows the contact is Lemlist's. */
 const notRecordedWarning = (more: boolean): string =>
   `1 contact is in the Lemlist campaign but could not be recorded in AgentWeb. AgentWeb's own senders are NOT blocked for that contact, so they could also get AgentWeb email, and their replies, bounces and unsubscribes will not show in the CRM.${more ? " The push stopped there and the contacts after it were not added." : ""} To record that contact, preview and add this list to the same campaign again (Lemlist does not add a contact twice).`;
+/** ENG-3401: what the person is told when whether outreach is paused could not be checked part-way through a push (nobody paused it). */
+const OUTREACH_PAUSE_UNVERIFIED_STOP_WARNING =
+  "AgentWeb could not check whether outreach is paused for this account, so the push stopped part-way to be safe. The counts show what reached Lemlist; the other contacts were not added. Preview and add the list again to add them.";
+/** ENG-3401: what the person is told when the account's outreach was paused part-way through a push. */
+const OUTREACH_PAUSE_STOP_WARNING =
+  "Outreach was paused for this account part-way through, so the push stopped. The counts show what reached Lemlist; the other contacts were not added. Once outreach is resumed, preview and add the list again to add them.";
+
 const READ_FAILED_WARNING =
   "AgentWeb could not read a contact from the list, so the push stopped part-way. The counts show what reached Lemlist; the other contacts were not added. Preview and add the list again to add them.";
 const logFailure = (what: string, error: unknown): void =>
@@ -183,12 +203,13 @@ export function buildLemlistLead(lead: Lead): { ok: true; input: LemlistLeadInpu
   return { ok: true, input };
 }
 
-/** Why a lead may not be pushed now, or null. `suppressed` holds addresses opted out anywhere in the list. */
-function skipReason(lead: Lead, campaignId: string, includeUnverified: boolean, suppressed: Set<string>, required: ReadonlyArray<LemlistLeadField> = []): SkipReason | null {
+/** Why a lead may not be pushed now, or null. `suppressed` holds addresses opted out anywhere in the list; `stopped`, people who replied to the customer's outreach (ENG-3401). */
+function skipReason(lead: Lead, campaignId: string, includeUnverified: boolean, suppressed: Set<string>, required: ReadonlyArray<LemlistLeadField> = [], stopped: Set<string> = new Set()): SkipReason | null {
   const email = typeof lead.email === "string" ? lead.email.trim().toLowerCase() : "";
   if (isDoNotContact(lead) || (email && suppressed.has(email))) return "do_not_contact";
+  if (email && stopped.has(email)) return "replied";
   if (isMarkedForLemlistCampaign(lead, campaignId)) return "already_pushed";
-  const status = lead.customFields?.email_validation?.status;
+  const status = emailTrust(lead); // the result for THIS address
   if (status === "undeliverable") return "undeliverable";
   if (status !== "deliverable" && !includeUnverified) return email ? "unverified" : "no_email";
   const built = buildLemlistLead(lead);
@@ -211,7 +232,20 @@ const nearMissMessage = (names: string[]): string =>
 const SIGNING_UNAVAILABLE = fail(503, "secret_unavailable", "Adding contacts to Lemlist is unavailable right now: the server cannot sign its push records. Nothing was sent.");
 
 const SENDING = new Set(["running"]);
+
+export type LaunchWait = "all" | "some" | "unknown";
+
+/** What Lemlist's auto-launch setting does with a contact added to a running campaign; undefined means it is sent to at once. Not read: "unknown". */
+function launchWaitOf(settings: LemlistReplySettings | undefined): LaunchWait | undefined {
+  if (settings?.autoReview === undefined) return "unknown";
+  if (!settings.autoReview) return "all";
+  const takes = settings.autoReviewConditions;
+  return takes?.length && !takes.includes("unverified") ? "some" : undefined;
+}
 const CLOSED = new Set(["archived", "ended"]);
+
+/** ENG-3401: whose stops a push reads: the pusher's and the list owner's. */
+const stopReaders = (userId: string, list: Lead): string[] => [...new Set([userId, ...(typeof list.userId === "string" && list.userId ? [list.userId] : [])])];
 
 export class LemlistPushService {
   constructor(private readonly deps: LemlistPushDeps) {}
@@ -305,12 +339,20 @@ export class LemlistPushService {
     const includeUnverified = args.includeUnverified === true;
     const suppressed = new Set<string>();
     for (const l of leads) if (isDoNotContact(l) && typeof l.email === "string" && l.email.trim()) suppressed.add(l.email.trim().toLowerCase());
+    let stopped: Set<string>;
+    try {
+      // ENG-3401: the pusher's scopes and the list owner's (as group email and the Smartlead run read them).
+      stopped = (await this.deps.outreachStopped?.(stopReaders(userId, listCheck.list), leads.map(l => l.email).filter((e): e is string => typeof e === "string" && !!e.trim()))) ?? new Set();
+    } catch (error) {
+      logFailure("could not check who replied to earlier outreach", error);
+      return fail(503, "replied_unverified", "Could not check who has replied to your earlier outreach, so nothing was previewed. Try again in a minute.");
+    }
     const skipped: Partial<Record<SkipReason, number>> = {};
     const seen = new Set<string>();
     const eligible: string[] = [];
     for (const lead of leads) {
       if (typeof lead.leadId !== "string") continue;
-      let reason = skipReason(lead, campaign.id, includeUnverified, suppressed, required);
+      let reason = skipReason(lead, campaign.id, includeUnverified, suppressed, required, stopped);
       const email = typeof lead.email === "string" ? lead.email.trim().toLowerCase() : "";
       if (!reason && seen.has(email)) reason = "duplicate";
       if (reason) {
@@ -324,11 +366,15 @@ export class LemlistPushService {
     if (eligible.length === 0) blocks.push("No contact in this list can be added (see the skipped counts).");
 
     const requested = args.cohort !== undefined && Number.isSafeInteger(args.cohort) && args.cohort > 0 ? args.cohort : DEFAULT_COHORT;
-    const chosen = eligible.slice(0, Math.min(requested, MAX_COHORT));
+    // Contacts Lemlist refused before (held by another campaign) go last, the longest untried first: they are all tried again in turn, but never fill
+    // the cohort ahead of new ones.
+    const held = new Map<string, string>(leads.filter(l => isHeldByAnotherLemlistCampaign(l)).map(l => [l.leadId, String(l.system[LEMLIST_ELSEWHERE_KEY].seenAt)]));
+    const chosen = [...eligible.filter(id => !held.has(id)), ...eligible.filter(id => held.has(id)).sort((a, b) => held.get(a)!.localeCompare(held.get(b)!))]
+      .slice(0, Math.min(requested, MAX_COHORT));
     const payload: TokenPayload = {
       v: 1, userId, accountId: resolved.accountId, listId: args.listId, campaignId: campaign.id, campaignStatus: campaign.status, includeUnverified, requiredFields: required,
       leadIds: chosen, requiresActiveConfirmation: sending, requiresUnsubscribeAcknowledgement: sending && noUnsubscribe,
-      requiresBlankAcknowledgement, blankHash: blankHashOf(blankFields),
+      requiresBlankAcknowledgement, blankHash: blankHashOf(blankFields), ...(sending && launchWaitOf(replySettings) ? { launchWait: launchWaitOf(replySettings) } : {}),
       exp: this.deps.now().getTime() + PUSH_TOKEN_TTL_MS,
     };
     return {
@@ -343,6 +389,7 @@ export class LemlistPushService {
         notes: [OTHER_CAMPAIGN_NOTE],
         ...(sequence ? { sequence } : {}),
         requiresActiveConfirmation: payload.requiresActiveConfirmation,
+        ...(payload.launchWait ? { launchWait: payload.launchWait } : {}),
         requiresUnsubscribeAcknowledgement: payload.requiresUnsubscribeAcknowledgement,
         requiresBlankAcknowledgement,
         ...(replySettings ? { replySettings } : {}),
@@ -356,7 +403,7 @@ export class LemlistPushService {
   async start(userId: string, body: { token: unknown; acknowledgements?: { lawfulBasis?: boolean; activeConfirmed?: boolean; noUnsubscribeAccepted?: boolean; blankFieldsAccepted?: boolean } }): Promise<
     | {
         ok: true; added: number; alreadyInCampaign: number; alreadyInOtherCampaign: number; skipped: Partial<Record<SkipReason | "gone", number>>; failed: number;
-        stopped?: "kill_switch" | "key_rejected" | "rate_limited" | "outcome_unknown" | "not_recorded" | "read_failed";
+        stopped?: "kill_switch" | "key_rejected" | "rate_limited" | "outcome_unknown" | "not_recorded" | "read_failed" | "outreach_paused" | "outreach_pause_unverified";
         /** Of the contacts counted in `added` / `alreadyInCampaign`, how many AgentWeb has no record of: its own senders are NOT blocked for them. */
         notRecorded?: number;
         /** What the person has to be told about a push that stopped on AgentWeb's side. */
@@ -369,6 +416,9 @@ export class LemlistPushService {
     if (!lemlistMarkerKeyAvailable()) return SIGNING_UNAVAILABLE;
     const p = verifyLemlistPushToken(this.deps.secret, body.token, this.deps.now().getTime());
     if (!p || p.userId !== userId) return fail(400, "invalid_token", "This preview has expired or is not valid. Preview again.");
+    // ENG-3401: the account-level outreach pause (strict: a pause that cannot be checked refuses too). Asked again before every contact below.
+    const pausedCode = await this.deps.outreachPaused([userId]);
+    if (pausedCode) return fail(pausedCode === "outreach_paused" ? 423 : 503, pausedCode, pausedCode === "outreach_paused" ? OUTREACH_PAUSED_MESSAGE : OUTREACH_PAUSE_UNVERIFIED_MESSAGE);
     const ack = body.acknowledgements ?? {};
     if (ack.lawfulBasis !== true) return fail(400, "acknowledgement_required", "Confirm you have a lawful basis to email these contacts.");
     if (p.requiresActiveConfirmation && ack.activeConfirmed !== true) return fail(400, "acknowledgement_required", "Confirm the campaign is already sending.");
@@ -394,11 +444,14 @@ export class LemlistPushService {
     try {
       replySettings = await this.deps.lemlist.getReplySettings(resolved.apiKey, campaign.id);
     } catch {
-      replySettings = undefined; // unreadable (plan below Email Pro): treated as at the preview, where it was a warning, not a requirement
+      replySettings = undefined; // unreadable (plan below Email Pro): the unsubscribe check is skipped; the launch check below refuses if the preview had read it
     }
     const nowSending = SENDING.has(campaign.status);
     const nowNeedsActive = nowSending;
     const nowNeedsUnsubscribe = nowSending && replySettings?.addUnsubscribeLink === false;
+    if (campaign.status === p.campaignStatus && nowSending && launchWaitOf(replySettings) !== p.launchWait) {
+      return fail(409, "campaign_changed", "The campaign's auto-launch setting changed since the preview, or could not be read again. Nothing was added. Preview again.", { was: p.campaignStatus, now: campaign.status });
+    }
     if (campaign.status !== p.campaignStatus || CLOSED.has(campaign.status) || (nowNeedsActive && !p.requiresActiveConfirmation) || (nowNeedsUnsubscribe && !p.requiresUnsubscribeAcknowledgement)) {
       return fail(409, "campaign_changed", `The campaign changed since the preview (it was ${p.campaignStatus}, it is ${campaign.status}${nowNeedsUnsubscribe && !p.requiresUnsubscribeAcknowledgement ? ", and its emails now have no unsubscribe link" : ""}). Nothing was added. Preview again.`, {
         was: p.campaignStatus, now: campaign.status,
@@ -423,6 +476,11 @@ export class LemlistPushService {
     const seen = new Set<string>();
     for (const [index, leadId] of p.leadIds.entries()) {
       if (!this.deps.enabled()) return { ok: true, ...out, stopped: "kill_switch" };
+      if (index > 0) {
+        const pausedNow = await this.deps.outreachPaused([userId]);
+        if (pausedNow === "outreach_paused") return { ok: true, ...out, stopped: "outreach_paused", warning: OUTREACH_PAUSE_STOP_WARNING };
+        if (pausedNow) return { ok: true, ...out, stopped: "outreach_pause_unverified", warning: OUTREACH_PAUSE_UNVERIFIED_STOP_WARNING };
+      }
       let lead: Lead | null;
       try {
         lead = await this.deps.readLeadConsistent(p.listId, leadId);
@@ -431,8 +489,15 @@ export class LemlistPushService {
         return { ok: true, ...out, stopped: "read_failed", warning: READ_FAILED_WARNING };
       }
       if (!lead) { skip("gone"); continue; }
-      // Re-checked on the fresh record: an opt-out, a new marker or an edit made since the preview wins.
-      const reason = skipReason(lead, p.campaignId, p.includeUnverified, new Set(), p.requiredFields);
+      // Re-checked on the fresh record: an opt-out, a reply to earlier outreach, a new marker or an edit made since the preview wins.
+      let stoppedNow: Set<string>;
+      try {
+        stoppedNow = (typeof lead.email === "string" && lead.email.trim() && (await this.deps.outreachStopped?.(stopReaders(userId, listCheck.list), [lead.email]))) || new Set();
+      } catch (error) {
+        logFailure(`could not check whether lead ${logSafe(p.listId)}/${logSafe(leadId)} replied to earlier outreach, push stopped`, error);
+        return { ok: true, ...out, stopped: "read_failed", warning: READ_FAILED_WARNING };
+      }
+      const reason = skipReason(lead, p.campaignId, p.includeUnverified, new Set(), p.requiredFields, stoppedNow);
       const built = buildLemlistLead(lead);
       if (reason || !built.ok) { skip(reason ?? (built.ok ? "invalid_email" : built.reason)); continue; }
       if (seen.has(built.input.email)) { skip("duplicate"); continue; }
@@ -452,8 +517,17 @@ export class LemlistPushService {
         out.failed++;
         continue;
       }
-      // Already in another of the customer's campaigns: skipped on purpose, not marked (the marker means "pushed to THIS campaign").
-      if (result.result === "already_in_other_campaign") { out.alreadyInOtherCampaign++; continue; }
+      // Already in another of the customer's campaigns: skipped on purpose, not marked (the marker means "pushed to THIS campaign"). Lemlist is emailing
+      // them there, so it is recorded that AgentWeb's own senders should not. Best effort: nothing was added, so a failed write does not stop the push.
+      if (result.result === "already_in_other_campaign") {
+        out.alreadyInOtherCampaign++;
+        try {
+          await this.deps.writeMarker(p.listId, leadId, LEMLIST_ELSEWHERE_KEY, buildLemlistElsewhere({ accountId: p.accountId, email: built.input.email, now: this.deps.now() }));
+        } catch (error) {
+          logFailure(`lead ${logSafe(p.listId)}/${logSafe(leadId)} is in another Lemlist campaign but could not be recorded`, error);
+        }
+        continue;
+      }
       // The contact is in the campaign from here on, so it is counted whether or not the record can be written.
       if (result.result === "added") out.added++;
       else out.alreadyInCampaign++;

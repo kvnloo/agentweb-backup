@@ -23,6 +23,7 @@ const EXPECTED: Record<string, { sites: string[]; who: string }> = {
       "function runVerifiedChatInner", // ... and its continuation call
       "function scheduleAutoMediaContinuation", // automatic follow-up turn
       "function scheduleAutoWorkPlanContinuation", // automatic follow-up turn
+      "function timeoutResumeChainDeps", // continuation: same owner/session portal follow-up, not direct owner_chat
       "method createSessionWithPlan", // plan launch (two call sites)
       "method createSessionWithPlan",
       "method generateConversableResponse", // anonymous visitor through a conversable link

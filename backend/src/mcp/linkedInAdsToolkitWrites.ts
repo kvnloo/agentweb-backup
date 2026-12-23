@@ -56,6 +56,7 @@ import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassif
 import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches, stableStringify, type WriteVerification,
 } from './zomaWriteGuard';
+import { spendCannotRise } from './zomaSpendDirection';
 
 // ── Spend ceiling (LINKEDIN_ADS_TOOLKIT_SPEND_CEILING) ───────────────────────────
 
@@ -742,8 +743,12 @@ export async function executeLinkedInAdsWrite(
             if (g.success && typeof g.data?.status === 'string') lines.push(`It delivers only while its campaign group "${t(g.data.name, 150)}" is ACTIVE (now ${t(g.data.status, 30)}).`);
           }
         } else if (v.kind === 'group') {
-          const listed = await before('list the campaigns of the campaign group', (tok) => api.listCampaigns(tok, acct, { campaign_group_id: v.target!.id }));
-          const campaigns: any[] = Array.isArray(listed.data?.elements) ? listed.data.elements : [];
+          const listed = await before('list the campaigns of the campaign group', async (tok) => {
+            const answer = await api.listCampaigns(tok, acct, { campaign_group_id: v.target!.id });
+            // ENG-3550: without a list the unlocked spend is unknown, not 0, so the spend limit cannot be checked.
+            return answer.success && (answer.data?.unreadable || !Array.isArray(answer.data?.elements)) ? { success: false } : answer;
+          });
+          const campaigns: any[] = listed.data.elements;
           const live = campaigns.filter((c) => c?.status === 'ACTIVE');
           state = { ...state, campaigns: campaigns.map((c) => ({ id: trailingId(c?.id), status: c?.status, daily: c?.dailyBudget?.amount === undefined ? undefined : String(c.dailyBudget.amount) })) };
           const unbounded = live.filter((c) => amountToMicros(c?.dailyBudget?.amount) === undefined);
@@ -867,7 +872,14 @@ export async function executeLinkedInAdsWrite(
     } catch {
       /* telemetry must never break a preview */
     }
-    return previewResponse({ secret, userId, now, fingerprint, preview: lines.join('\n') });
+    // A proven cut needs no browser approval on Databricks (zomaSpendDirection); a classification failure means it can raise spend.
+    let cannotRise = false;
+    try {
+      cannotRise = spendCannotRise(linkedInWriteToCampaignChanges(userId, acct, v, (state as any).prior), Object.keys(args));
+    } catch {
+      cannotRise = false;
+    }
+    return previewResponse({ secret, userId, now, fingerprint, preview: lines.join('\n'), spendCannotRise: cannotRise });
   }
   if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
     throw new MetaToolkitRefusal('preview_token is missing, expired, or does not match these arguments (or the object changed since the preview). Get a fresh PREVIEW. Nothing was sent.');

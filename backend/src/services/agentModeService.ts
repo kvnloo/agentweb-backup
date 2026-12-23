@@ -1,3 +1,4 @@
+import { getSelectedMetaAdsCredentials } from './emmaMetaAdsCredentials';
 import { addCompanionTools } from './agentMode/companionTools';
 import { personOnlyApprovalsIn } from './personOnlyApprovals';
 import { metaWriteRateShaper, META_BUDGET_THROTTLE_SUBCODE } from './agentMode/metaWriteRateShaper';
@@ -15,7 +16,7 @@ import { enforceEvaluationTool, isEvaluationUser, shouldOfferEvaluationWorkspace
 import { restrictionRefusal, ToolRestrictionDenied, SHARE_VISITOR_SCHEDULE_PROFILE, scheduleProvenanceUnverifiableRefusal, isSensitiveToolCall, isSensitiveInVisitorScheduleCall, isServerSideBrowserCodeTool, browserCallTouchesServerFiles, sensitiveActionScheduleRefusal, scheduleContentEditTarget, isSensitiveWholeTool, isFullControlGatedWholeTool, isRefusedByScheduleBlockList, sensitiveActionRefusal, sensitiveActionUnverifiableRefusal, normalizeRestrictionClaim, type RestrictionProfileId } from './toolRestrictionProfiles';
 import { readScheduleProvenance, SCHEDULE_WRITE_TOOL_NAMES } from '../utils/scheduleProvenance';
 import { normalizeEmailList } from '../utils/validation';
-import { describeMetaError } from '../utils/metaErrorDetail';
+import { describeMetaError, isMetaOutcomeUnknown } from '../utils/metaErrorDetail';
 import { applyEvaluationWorkspaceListing } from './agentMode/evaluationWorkspaceListing';
 import { sandboxAwarePollDelayMs } from './agentMode/sandboxPolling';
 import { markSandboxRun, forgetSandboxRun, isSandboxRun, releaseSandboxRun } from './agentMode/sandboxTelemetry';
@@ -68,6 +69,7 @@ import {
   evaluateTurnTimeBudget,
   buildTurnTimeBudgetNudge,
   TURN_TIME_BUDGET_FALLBACK_CONTENT,
+  TURN_TIME_BUDGET_FALLBACK_CONTENT_AUTO_CONTINUE,
 } from '../utils/turnTimeBudget';
 import { isBookkeepingTool, reconcileFalseFailureReport } from '../utils/falseFailureReport';
 import { ScheduledRunPreCheckLLMResult } from '../utils/scheduledRunPreCheck';
@@ -75,7 +77,7 @@ import { computeTermination } from './agentMode/core/agentStep';
 import { ANTI_LOOP_STOP_MESSAGE, EMPTY_FINAL_RESPONSE_FALLBACK, STEP_BUDGET_FINAL_SYNTHESIS_MESSAGE } from './agentMode/core/termination';
 import { recordPagingCalls, PAGING_SPIRAL_STOP_MESSAGE } from './agentMode/core/pagingSpiral';
 import { createSerialReadState, recordSerialReadStep, serialReadNudgeMessage } from './agentMode/core/serialReadSpiral';
-import { toPlainSynthesisMessages, isPlainAnswer, withinDeadline, PLAIN_SYNTHESIS_MARGIN_MS } from './agentMode/core/plainSynthesis';
+import { toPlainSynthesisMessages, isPlainAnswer, withinDeadline, PLAIN_SYNTHESIS_MARGIN_MS, PLAIN_SYNTHESIS_INSTRUCTION_AUTO_CONTINUE } from './agentMode/core/plainSynthesis';
 import { sanitizeGeminiSchema } from './agentMode/core/geminiNativeClient';
 import {
   normalizeOpenRouterResponseMetadata,
@@ -102,6 +104,9 @@ import { isUnusableSynthesis, buildExecutedActionsFallback, buildExecutedActions
 // ENG-2103 (F2 design-decision-list follow-up, Pattern A): agentMode/brandLogo's
 // 4 exports and agentMode/dataFabricationGuard's 5 exports were used only by
 // generateImage, which moved to emma/impl/mediaVideo.ts (imports them there directly).
+import { timeoutResumeMayContinue } from './agentMode/timeoutResumeChain';
+import { responseAsksUser } from './agentMode/timeoutResume';
+import { createTimeoutResumeGuard, currentTimeoutResumeScope, productionTimeoutResumeStore } from './agentMode/timeoutResumeGuard';
 import { executePreparedTools, mediaGenProducedAsset, seedMediaCallKeysFromHistory, seedSearchCallCountFromHistory, type ToolDispatchPorts } from './agentMode/core/toolDispatch';
 import { computeCheckpointBatch, isPersistedResponseMessage } from './agentMode/incrementalPersist';
 import { recoverLeadFromWrongList } from './agentMode/leadRecovery';
@@ -2170,9 +2175,9 @@ export class AgentModeService {
   }
 
   // Supported image API models (must match SUPPORTED_MODELS in imageGeneration.ts).
-  // 'gemini-3.1-flash-image-preview' is retained as an accepted alias of the GA id
-  // 'gemini-3.1-flash-image' so persisted settings/sessions don't fail validation.
-  static readonly IMAGE_API_MODELS = ['gemini-3-pro-image-preview', 'gemini-3.1-flash-image', 'gemini-3.1-flash-image-preview', 'gpt-image-1', 'gpt-image-2', 'gemini-2.5-flash-image'];
+  // The '-preview' ids are retained as accepted aliases of their GA ids (see
+  // imageModelRegistry.ts) so persisted settings/sessions don't fail validation.
+  static readonly IMAGE_API_MODELS = ['gemini-3-pro-image', 'gemini-3-pro-image-preview', 'gemini-3.1-flash-image', 'gemini-3.1-flash-image-preview', 'gpt-image-1', 'gpt-image-2', 'gemini-2.5-flash-image'];
 
   async getImageApiDefaultModel(): Promise<string | undefined> {
     try {
@@ -3806,6 +3811,27 @@ export class AgentModeService {
       // iterations below, mirroring the media-asset run-total pattern just above.
       let searchCallCountThisRun = seedSearchCallCountFromHistory(sessionHistory as any);
 
+      // ENG-3394: only a portal /generate turn of an opted-in org runs inside a timeout-resume
+      // scope; every other caller has none and dispatches exactly as before. Built once per run
+      // so its repeat-read set spans every iteration of this round.
+      const timeoutResumeScope = currentTimeoutResumeScope();
+      const timeoutResumeWriteGuard = timeoutResumeScope && sessionId
+        ? createTimeoutResumeGuard({
+          store: await productionTimeoutResumeStore(),
+          sessionId,
+          scope: timeoutResumeScope,
+          history: sessionHistory as any[],
+        })
+        : undefined;
+      // Decide at each output boundary, after this round's reads/writes/questions, not at scope creation.
+      const timeoutResumeAutoContinues = () => timeoutResumeMayContinue(
+        timeoutResumeScope, sessionId, userId, [...sessionHistory, ...messages.slice(initialMessageCount)],
+        { timeout: 'soft', cancelled: isCancelled?.() === true, pausedBySessionLimit: sessionLimit?.reached() === true,
+          asksUser: responseAsksUser({ content, toolCalls }) },
+      );
+      const timeBudgetFallbackContent = async () => await timeoutResumeAutoContinues()
+        ? TURN_TIME_BUDGET_FALLBACK_CONTENT_AUTO_CONTINUE : TURN_TIME_BUDGET_FALLBACK_CONTENT;
+
       // ENG-907: whole-turn WALL-CLOCK budget — the analogue of the step budget below.
       // A broad research turn can stay far under `maxIterations` and still burn the whole
       // 10-minute controller cap issuing discovery calls; when the cap fires the run is
@@ -4061,7 +4087,7 @@ export class AgentModeService {
             );
             (messages as any[]).push({
               role: 'system',
-              content: buildTurnTimeBudgetNudge(timeBudget, 'final_synthesis'),
+              content: buildTurnTimeBudgetNudge(timeBudget, 'final_synthesis', { autoContinue: await timeoutResumeAutoContinues() }),
             });
           } else if (timeBudget.phase === 'wrap_up' && !timeBudgetWrapUpWarned) {
             timeBudgetWrapUpWarned = true;
@@ -4387,6 +4413,7 @@ export class AgentModeService {
                   longestLlmCallMs: Math.max(longestLlmCallMsThisRun, longestToolDispatchMsThisRun),
                 }),
                 'final_synthesis',
+                { autoContinue: await timeoutResumeAutoContinues() },
               ),
             });
             continue;
@@ -4420,7 +4447,7 @@ export class AgentModeService {
         if (synthesisRetryUnaffordable) {
           // ENG-2778 (CodeRabbit): a failed step-budget synthesis has no time-budget cause;
           // clear stale narration so the post-loop step-limit fallback applies instead.
-          content = stepBudgetSynthesis ? '' : TURN_TIME_BUDGET_FALLBACK_CONTENT;
+          content = stepBudgetSynthesis ? '' : await timeBudgetFallbackContent();
           break;
         }
         const llmDurationMs = Date.now() - llmStart;
@@ -4663,6 +4690,9 @@ export class AgentModeService {
             plainSynthesisTried = true;
             const plainStart = Date.now();
             const plainMessages = toPlainSynthesisMessages(trimmedMessages);
+            if (await timeoutResumeAutoContinues()) {
+              plainMessages[plainMessages.length - 1].content = PLAIN_SYNTHESIS_INSTRUCTION_AUTO_CONTINUE;
+            }
             const plainSpan = startRunChildSpan(agentRuntimeRunId, `${SPAN_CHAT_PREFIX} ${llmModel}`, {
               [ATTR_GEN_AI_OPERATION_NAME]: GEN_AI_OP_CHAT,
               [ATTR_GEN_AI_REQUEST_MODEL]: llmModel,
@@ -5176,16 +5206,19 @@ export class AgentModeService {
           approvedRevisionImageSources,
           priorSearchCallCount: searchCallCountThisRun,
           priorMediaBudgetDeferred: mediaBudgetDeferredThisRun,
-          ports: this.buildToolDispatchPorts({
-            agentRuntimeRunId,
-            sessionId,
-            userId,
-            iteration,
-            mediaAssetsProducedThisRun,
-            mediaGenerationDeadlineMs,
-            observeFullToolResult: (toolName: string, fullResult: any) => crmEvidence.record(toolName, fullResult),
-            socketEmit,
-          }),
+          ports: {
+            ...this.buildToolDispatchPorts({
+              agentRuntimeRunId,
+              sessionId,
+              userId,
+              iteration,
+              mediaAssetsProducedThisRun,
+              mediaGenerationDeadlineMs,
+              observeFullToolResult: (toolName: string, fullResult: any) => crmEvidence.record(toolName, fullResult),
+              socketEmit,
+            }),
+            ...(timeoutResumeWriteGuard ? { writeTargetGuard: timeoutResumeWriteGuard } : {}),
+          },
         });
         const toolDispatchDurationMs = Date.now() - toolDispatchStart;
         if (toolDispatchDurationMs > longestToolDispatchMsThisRun) {
@@ -5545,7 +5578,7 @@ export class AgentModeService {
       // normally writes the partial deliverable itself; if it came back empty, say the
       // time limit was hit rather than returning nothing at all.
       if (truncatedByTimeBudget && !content) {
-        content = TURN_TIME_BUDGET_FALLBACK_CONTENT;
+        content = await timeBudgetFallbackContent();
       }
 
       // Finalize guard (ENG-143/135/124): claimed-vs-executed truthfulness check at
@@ -7084,6 +7117,9 @@ export class AgentModeService {
     // Session Notifications (no email integration required)
     'notify_session',
 
+    // ENG-3401: the outreach pause (pause only). Foundation so an agent can always stop outreach when asked.
+    'pause_outreach',
+
     // Ad-hoc email send via the user's CONFIGURED sender (CRM → Senders).
     // Lets the agent send a one-off email without a connected Gmail account and
     // without a CRM lead+draft. Foundation so it is always offered alongside the
@@ -7148,6 +7184,8 @@ export class AgentModeService {
     // this, users with a configured sender but no connected Gmail still cannot send
     // a one-off email from chat (the reported bug).
     'send_email_from_sender',
+    // ENG-3401: the outreach pause is an emergency stop: force-merged so a stale `foundation_tools` override cannot hide it.
+    'pause_outreach',
     // Basic file reading. Force-merged because the prod `foundation_tools`
     // AW-Settings override omits DEFAULT-only additions — without this, an
     // attached file cannot be read until the user manually installs
@@ -8616,6 +8654,17 @@ export class AgentModeService {
       for (const field of keep) {
         if (result?.[field] !== undefined) minimal[field] = result[field];
       }
+      return minimal;
+    }
+
+    // ENG-3401: the portal refreshes its "outreach paused" banner when it sees a pause_outreach call whose result says
+    // success: true. Reduced to {} it never saw that, so a pause made in the floating chat only showed after a reload
+    // (found live on the test server). Only the outcome flags travel; the message stays with the model.
+    if (toolName === 'pause_outreach') {
+      const minimal: Record<string, any> = { success: result?.success === true };
+      if (result?.alreadyPaused === true) minimal.alreadyPaused = true;
+      if (result?.blocked === true) minimal.blocked = true;
+      if (typeof result?.error === 'string') minimal.error = result.error.slice(0, 300);
       return minimal;
     }
 
@@ -11315,8 +11364,8 @@ export class AgentModeService {
       : leadsImpl.addLeadEngagement(listId, leadId, eventType, userId, eventData, eventDate);
   }
 
-  public async sendEmailToLead(listId: string, leadId: string, userId: string): Promise<any> {
-    return leadsImpl.sendEmailToLead(listId, leadId, userId);
+  public async sendEmailToLead(listId: string, leadId: string, userId: string, opts?: { acknowledgeUnverified?: boolean }): Promise<any> {
+    return leadsImpl.sendEmailToLead(listId, leadId, userId, opts);
   }
 
   /**
@@ -12126,50 +12175,6 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
   }
 
   /**
-   * Fail closed before spending a Meta API call we can prove will be refused.
-   *
-   * Only an authoritative 'missing' (recorded `granted_scopes` that contain no
-   * ads scope) blocks here. A legacy record with no `granted_scopes` reads as
-   * 'unknown' and is allowed through — its `scopes` field holds the scopes we
-   * *requested*, not what Meta granted, so refusing on it would lock out
-   * connections that actually work. Those are caught after the fact by
-   * normalizeMetaAdsReadError. (ENG-629)
-   */
-  private async assertMetaAdsScope(selected: any): Promise<void> {
-    const { getMetaAdsScopeState, buildMetaAdsScopeError } = await import('../utils/metaAdsScope');
-    if (getMetaAdsScopeState(selected?.config) !== 'missing') return;
-
-    const label = selected?.account_id || selected?.config?.ad_account_id;
-    throw buildMetaAdsScopeError({
-      accountLabel: label ? `act_${String(label).replace('act_', '')}` : undefined,
-      tier: selected?.config?.ads_scope_tier,
-    });
-  }
-
-  /**
-   * Ensure the selected Meta ad-account token is usable, refreshing it inline
-   * if it is expired or close to expiry. Meta has no refresh tokens, so we
-   * re-exchange the still-valid (or recently-expired-but-exchangeable) token
-   * via fb_exchange_token. Only throws if the token is expired AND the refresh
-   * could not produce a working token — otherwise the work proceeds without
-   * blocking the user. Mutates `selected.config` in place on success.
-   */
-  private async ensureUsableMetaToken(selected: any, userId: string): Promise<void> {
-    const { ensureFreshMetaAdAccountToken } = await import('./metaTokenRefresh');
-    // Mutates selected.config in place on a successful refresh; never throws.
-    await ensureFreshMetaAdAccountToken(selected, userId);
-
-    const expiresAt = selected.config.token_expires_at;
-    if (expiresAt && expiresAt < Date.now()) {
-      // Still expired after attempting a refresh — exchange failed (token too
-      // old / revoked). This is the only case that should block the work.
-      throw this.makeMetaAuthError(
-        'Meta access token has expired and could not be refreshed automatically. Please reconnect your Meta account in settings.'
-      );
-    }
-  }
-
-  /**
    * ENG-1801: resolve WHICH userId's Meta credentials getMetaCredentials should
    * read, given an optional admin-only client_id scope override.
    *
@@ -12239,7 +12244,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     userId: string,
     accountId?: string,
     clientScope?: { clientId?: string; callerIsAdmin?: boolean; toolName: string }
-  ) {
+  ): Promise<{ accountId: string; accessToken: string; connection?: import('./connectedAccountsDb').ConnectedAccountWithUser }> {
     const { effectiveUserId, strict } = await this.resolveMetaCredentialScope(
       userId,
       clientScope?.clientId,
@@ -12343,14 +12348,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         );
       }
 
-      await this.ensureUsableMetaToken(selected, selected.userId || effectiveUserId);
-      await this.assertMetaAdsScope(selected);
-
-      return {
-        accountId: clean(selected.account_id || selected.config?.ad_account_id),
-        accessToken: selected.config.access_token,
-        connection: selected
-      };
+      return getSelectedMetaAdsCredentials(selected, selected.userId || effectiveUserId);
     }
 
     // 3. Handle multiple accounts ambiguity (strict === false past this point —
@@ -12368,16 +12366,9 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     // 4. Default to the single available account
     const selected = fbAccounts[0];
 
-    await this.ensureUsableMetaToken(selected, selected.userId || effectiveUserId);
-    await this.assertMetaAdsScope(selected);
-
+    const credentials = await getSelectedMetaAdsCredentials(selected, selected.userId || effectiveUserId);
     console.log(`[AgentMode] Using Meta credentials from connected_accounts for user ${effectiveUserId} (Account: ${selected.account_name})`);
-
-    return {
-      accountId: clean(selected.account_id || selected.config?.ad_account_id),
-      accessToken: selected.config.access_token,
-      connection: selected
-    };
+    return credentials;
   }
 
   /**
@@ -16351,10 +16342,9 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
       const meta = error?.response?.data?.error;
-      const status = Number(error?.response?.status);
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      wrapped.outcomeUnknown = !error?.response || status >= 500 || status === 408;
+      wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
       throw wrapped;
     }
   }
@@ -16444,6 +16434,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message, error_user_msg: meta.error_user_msg }
         : null;
       wrapped.status = error?.response?.status;
+      wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
       throw wrapped;
     }
   }
@@ -16540,10 +16531,9 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
       const meta = error?.response?.data?.error;
-      const status = Number(error?.response?.status);
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      wrapped.outcomeUnknown = !error?.response || status >= 500 || status === 408;
+      wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
       throw wrapped;
     }
   }
@@ -16616,10 +16606,9 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
       const meta = error?.response?.data?.error;
-      const status = Number(error?.response?.status);
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      wrapped.outcomeUnknown = !error?.response || status >= 500 || status === 408;
+      wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
       throw wrapped;
     }
   }

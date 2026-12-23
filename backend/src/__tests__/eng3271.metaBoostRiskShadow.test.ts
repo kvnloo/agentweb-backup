@@ -11,7 +11,6 @@ jest.mock('../utils/scheduledPublishConsentGuard', () => ({
 }));
 jest.mock('../services/evaluationPolicy', () => ({ enforceEvaluationTool: jest.fn().mockResolvedValue(undefined) }));
 
-import { runMetaBoostTool, isMetaBoostTool, META_BOOST_TOOL_DEFINITIONS, type MetaBoostDeps } from '../mcp/metaToolkitBoost';
 // ENG-3271: shadow-only risk classification of ads_boost_ig_post previews.
 import { runMetaBoostTool, metaBoostToCampaignChanges, type MetaBoostDeps } from '../mcp/metaToolkitBoost';
 

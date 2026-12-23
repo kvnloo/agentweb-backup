@@ -35,17 +35,17 @@ describe('Zoma resolveProviderAccount Meta refusal', () => {
   const now = Date.now();
 
   it('asset tier (requested) names the ad-account admin fix, not reconnect', () => {
-    const r = resolveProviderAccount(META_PROVIDER, [metaAccount({ ads_scope_revoked_at: 'x', ads_scope_tier: 'asset' })], '42', now);
+    const r = resolveProviderAccount(META_PROVIDER, [metaAccount({ ads_scope_revoked_at: 'x', ads_scope_tier: 'asset' })], '42', now, 'u1');
     expect(r).toEqual({ ok: false, kind: 'forbidden', message: META_ADS_ASSET_ACCESS_MESSAGE });
   });
 
   it('asset tier (single connection, no request) names the admin fix', () => {
-    const r = resolveProviderAccount(META_PROVIDER, [metaAccount({ ads_scope_revoked_at: 'x', ads_scope_tier: 'asset' })], undefined, now);
+    const r = resolveProviderAccount(META_PROVIDER, [metaAccount({ ads_scope_revoked_at: 'x', ads_scope_tier: 'asset' })], undefined, now, 'u1');
     expect(r).toEqual({ ok: false, kind: 'forbidden', message: META_ADS_ASSET_ACCESS_MESSAGE });
   });
 
   it('oauth tier keeps the reconnect message', () => {
-    const r: any = resolveProviderAccount(META_PROVIDER, [metaAccount({ ads_scope_revoked_at: 'x', ads_scope_tier: 'oauth' })], '42', now);
+    const r: any = resolveProviderAccount(META_PROVIDER, [metaAccount({ ads_scope_revoked_at: 'x', ads_scope_tier: 'oauth' })], '42', now, 'u1');
     expect(r.ok).toBe(false);
     expect(r.message).toMatch(/revoked or expired\. Reconnect Meta\./);
   });

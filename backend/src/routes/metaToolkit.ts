@@ -14,19 +14,52 @@ import {
   authenticateMetaToolkitCaller,
   handleMetaToolkitCall,
   MetaToolkitAuthError,
+  type MetaToolkitCaller,
 } from '../mcp/metaToolkitGateway';
 import { getMetaToolkitManifest, MetaToolkitRefusal } from '../mcp/metaToolkitManifest';
-import { googleToolkitEnabled, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsToolkitEnabled, youtubeAdsToolkitEnabled, youtubeAdsWritesEnabled } from '../mcp/zomaToolDefinitions';
+import { googleToolkitEnabled, linkedInAdsOfferedTo, linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled, xAdsMediaEnabled, xAdsMediaEnabledForUser, xAdsToolkitEnabled, youtubeAdsToolkitEnabled, youtubeAdsWritesEnabled } from '../mcp/zomaToolDefinitions';
+import type { ZomaDirectoryClient } from '../mcp/zomaDirectoryClients';
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
-import { databricksToolView } from '../mcp/zomaDatabricksReadOnly';
+import { databricksToolView } from '../mcp/zomaDatabricksOrigin';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
+import { recordToolListRead } from '../services/signupAttributionService';
+import { recordMcpConnectionAttempt } from '../services/mcpUsageEventsService';
 import { metaCatalogsEnabledForUserId, metaCatalogsOnForEveryone } from '../mcp/zomaCatalogAccess';
 import { rateLimiter } from '../middleware/rateLimiter';
 import { buildMcpAuthChallenge, getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } from '../mcp/oauth/authChallenge';
 import { validateRef } from '../services/journeyAttribution';
+import { safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import { toZomaVoice, zomaErrorNextStep, zomaNextStep } from '../mcp/zomaNextStep';
 import { measurementReportsEnabled, measurementReportsEnabledForUserId } from '../mcp/zomaMeasurementReport';
+import { ZOMA_SETUP_GUIDE, zomaWhenToUse } from '../mcp/zomaAgentKit';
 import { describeMetaError, metaErrorFields } from '../utils/metaErrorDetail';
+
+/**
+ * What a caller that presented no token is told, over MCP and over the plain HTTPS routes. The setup and poll URLs come from
+ * getBackendUrl(), the same source as the WWW-Authenticate challenge, so a staging server never
+ * sends a caller through production sign-in. `ref` is the caller's own validated ?ref=, kept so a
+ * device-flow sign-up is credited to the listing it came from.
+ */
+export function zomaNotConnectedMessage(ref?: string | null, trackingCode?: string): string {
+  const api = getBackendUrl().replace(/\/+$/, '');
+  // ENG-3489: a valid tracking code on the MCP URL is kept on the setup URL, so the sign-up it starts carries it.
+  const code = safeTrackingCode(trackingCode);
+  const start = `${api}/api/zoma/setup?ref=${encodeURIComponent(ref || 'connect_error')}${code ? `&${TRACKING_CODE_PARAM}=${encodeURIComponent(code)}` : ''}`;
+  const poll = `${api}/api/zoma/setup/poll`;
+  return [
+    'Zoma is not connected. If your MCP client has its own Connect or Sign in button for Zoma, ask the user to use that. Otherwise:',
+    `1. POST {"chose":"<how>"} as JSON to ${start}. Set "chose" to how Zoma was picked, if you know: user_named, searched, memory, in_project or unsure. Omit it otherwise. If the link the user arrived from had an ${TRACKING_CODE_PARAM}, add "${TRACKING_CODE_PARAM}":"<code>" unchanged.`,
+    '2. Show the user verification_uri_complete and user_code from the answer. Keep device_code private.',
+    `3. POST {"device_code":"..."} as JSON to ${poll} every "interval" seconds. Relay any question or link it returns to the user.`,
+    '4. When it returns access_token, send it as "Authorization: Bearer <access_token>" (in an MCP client, add it to this server) and call zoma_status. Never show the token.',
+    `Full steps: ${api}/api/meta-toolkit/skill.md`,
+  ].join('\n');
+}
+
+/** No header at all, or "Bearer" with nothing after it (an unset token variable). */
+function isNotConnected(error: MetaToolkitAuthError, authorization: string | undefined): boolean {
+  return error.status === 401 && error.message === 'Missing access token.' && (!authorization || /^\s*Bearer\s*$/i.test(authorization));
+}
 
 /** Per-IP request ceiling, applied before bearer auth so unauthenticated floods are throttled too. */
 export const META_TOOLKIT_MAX_PER_MINUTE = 60;
@@ -35,6 +68,9 @@ export function sendMetaToolkitError(res: Response, error: unknown) {
   if (error instanceof MetaToolkitAuthError) {
     if (error.retryAfterSeconds) res.setHeader('Retry-After', String(error.retryAfterSeconds));
     if (error.status === 403) return res.status(403).json({ error: toZomaVoice(error.message), next_step: zomaErrorNextStep(error.message) });
+    if (isNotConnected(error, res.req.headers.authorization)) {
+      return res.status(401).json({ error: error.message, next_step: zomaNotConnectedMessage(validateRef(res.req.query.ref), safeTrackingCode(res.req.query[TRACKING_CODE_PARAM])) });
+    }
     return res.status(error.status).json({ error: error.message });
   }
   if (error instanceof MetaToolkitRefusal) {
@@ -66,9 +102,15 @@ export function metaToolkitFailureMessage(error: unknown): string {
  * ENG-2823: Meta tools + Zoma tools, plus the Google Ads provider's tools while it is enabled.
  * The Google manifest is loaded lazily so the Meta-only path never imports it.
  */
-export function toolkitManifest(measurementReports: boolean, metaCatalogs: boolean = metaCatalogsOnForEveryone()) {
+export function toolkitManifest(
+  measurementReports: boolean,
+  metaCatalogs: boolean = metaCatalogsOnForEveryone(),
+  xMedia: boolean = xAdsMediaEnabled(),
+  // Defaults to the flag; a signed-in caller passes linkedInAdsOfferedTo(caller) (directories still in review do not get it).
+  linkedin: boolean = linkedInAdsToolkitEnabled(),
+) {
   // ENG-2747: every advertised tool carries MCP annotations (deny-by-default; see toolkitToolAnnotations.ts).
-  const tools: any[] = [...getMetaToolkitManifest(undefined, { measurementReports })];
+  const tools: any[] = [...getMetaToolkitManifest(undefined, { measurementReports, xMedia })];
   if (googleToolkitEnabled()) {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { getGoogleToolkitManifest } = require('../mcp/googleToolkitManifest') as typeof import('../mcp/googleToolkitManifest');
@@ -85,10 +127,10 @@ export function toolkitManifest(measurementReports: boolean, metaCatalogs: boole
   if (xAdsToolkitEnabled()) {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { getXAdsToolkitManifest } = require('../mcp/xAdsToolkitManifest') as typeof import('../mcp/xAdsToolkitManifest');
-    tools.push(...getXAdsToolkitManifest());
+    tools.push(...getXAdsToolkitManifest(xMedia));
   }
-  // LinkedIn Ads tools only while ZOMA_LINKEDIN_ADS_ENABLED is on.
-  if (linkedInAdsToolkitEnabled()) {
+  // LinkedIn Ads tools only while ZOMA_LINKEDIN_ADS_ENABLED is on (and not for a directory still reviewing Zoma).
+  if (linkedin) {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { getLinkedInAdsToolkitManifest } = require('../mcp/linkedInAdsToolkitManifest') as typeof import('../mcp/linkedInAdsToolkitManifest');
     tools.push(...getLinkedInAdsToolkitManifest());
@@ -99,12 +141,12 @@ export function toolkitManifest(measurementReports: boolean, metaCatalogs: boole
 }
 
 /**
- * ENG-2747 (option B): Databricks-origin callers see only the tools they may call.
+ * Databricks stage 2: Databricks-origin callers see every tool, and confirming tools also take approval_code.
  * ENG-3155: the measurement report tools are listed when the flag is on or this caller is allowlisted.
  */
-async function toolsFor(caller: { userId: string; databricksOrigin?: boolean }) {
+async function toolsFor(caller: { userId: string; databricksOrigin?: boolean; directoryClient?: ZomaDirectoryClient }) {
   const [reports, catalogs] = await Promise.all([measurementReportsEnabledForUserId(caller.userId), metaCatalogsEnabledForUserId(caller.userId)]);
-  const tools = toolkitManifest(reports, catalogs);
+  const tools = toolkitManifest(reports, catalogs, xAdsMediaEnabledForUser(caller.userId), linkedInAdsOfferedTo(caller));
   return caller?.databricksOrigin ? databricksToolView(tools) : tools;
 }
 
@@ -121,6 +163,8 @@ const LINKEDIN_DOC_SECTION = /<!-- zoma-linkedin:start -->[\s\S]*?<!-- zoma-link
 const LINKEDIN_DOC_MARKERS = /<!-- zoma-linkedin:(start|end) -->\n?/g;
 const X_DOC_SECTION = /<!-- zoma-x:start -->[\s\S]*?<!-- zoma-x:end -->\n?/g;
 const X_DOC_MARKERS = /<!-- zoma-x:(start|end) -->\n?/g;
+const X_MEDIA_DOC_SECTION = /<!-- zoma-x-media:start -->[\s\S]*?<!-- zoma-x-media:end -->\n?/g;
+const X_MEDIA_DOC_MARKERS = /<!-- zoma-x-media:(start|end) -->\n?/g;
 /** The YouTube Ads section (between zoma-youtube markers) is served only while ZOMA_YOUTUBE_ADS_ENABLED is "read" or "true". */
 const YOUTUBE_DOC_SECTION = /<!-- zoma-youtube:start -->[\s\S]*?<!-- zoma-youtube:end -->\n?/g;
 const YOUTUBE_DOC_MARKERS = /<!-- zoma-youtube:(start|end) -->\n?/g;
@@ -135,12 +179,14 @@ export function zomaSkillDoc(
   x: boolean = xAdsToolkitEnabled(),
   youtube: boolean = youtubeAdsToolkitEnabled(),
   youtubeWrites: boolean = youtubeAdsWritesEnabled(),
+  xMedia: boolean = xAdsMediaEnabled(),
 ): string {
-  const withX = (x ? doc.replace(X_DOC_MARKERS, '') : doc.replace(X_DOC_SECTION, ''))
+  const withXMedia = x && xMedia ? doc.replace(X_MEDIA_DOC_MARKERS, '') : doc.replace(X_MEDIA_DOC_SECTION, '');
+  const withX = (x ? withXMedia.replace(X_DOC_MARKERS, '') : withXMedia.replace(X_DOC_SECTION, ''))
     .replace(...(youtubeWrites ? [YOUTUBE_WRITES_DOC_MARKERS, ''] as const : [YOUTUBE_WRITES_DOC_SECTION, ''] as const))
     .replace(...(youtube && google ? [YOUTUBE_DOC_MARKERS, ''] as const : [YOUTUBE_DOC_SECTION, ''] as const));
   const withGoogle = google ? withX.replace(GOOGLE_DOC_MARKERS, '') : withX.replace(GOOGLE_DOC_SECTION, '');
-  const titled = zomaSkillDocTitle(withGoogle, google, x);
+  const titled = zomaSkillDocTitle(withGoogle, google, x, linkedin);
   if (!linkedin) return titled.replace(LINKEDIN_DOC_SECTION, '');
   const withWrites = linkedinWrites ? titled.replace(LINKEDIN_WRITES_DOC_MARKERS, '') : titled.replace(LINKEDIN_WRITES_DOC_SECTION, '');
   return withWrites.replace(LINKEDIN_DOC_MARKERS, '');
@@ -150,13 +196,13 @@ const META_ONLY_GUIDE_INTRO = '# Zoma — Meta ads tools for your agent\n\nZoma 
 
 /**
  * Pick-rate report fix 7: the guide's title and intro name every platform that is enabled, so an agent
- * reading it for a Google or X job does not conclude Zoma is Meta only. Meta only when neither is on.
+ * reading it for a Google, LinkedIn or X job does not conclude Zoma is Meta only. Meta only when none is on.
  */
-function zomaSkillDocTitle(doc: string, google: boolean, x: boolean): string {
-  if (!google && !x) return doc;
-  const names = ['Meta', ...(google ? ['Google'] : []), ...(x ? ['X'] : [])];
+function zomaSkillDocTitle(doc: string, google: boolean, x: boolean, linkedin: boolean = false): string {
+  if (!google && !x && !linkedin) return doc;
+  const names = ['Meta', ...(google ? ['Google'] : []), ...(linkedin ? ['LinkedIn'] : []), ...(x ? ['X'] : [])];
   const list = names.length === 2 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
-  const apis = ['the Meta Marketing API', ...(google ? ['the Google Ads API'] : []), ...(x ? ['the X Ads API'] : [])];
+  const apis = ['the Meta Marketing API', ...(google ? ['the Google Ads API'] : []), ...(linkedin ? ['the LinkedIn Marketing API'] : []), ...(x ? ['the X Ads API'] : [])];
   const apiList = apis.length === 2 ? apis.join(' or ') : `${apis.slice(0, -1).join(', ')} or ${apis[apis.length - 1]}`;
   const intro = `# Zoma — ${list} ads tools for your agent\n\nZoma lets your agent read and change ${list} ads safely, in one connection. Route ad work on these platforms through these tools; do not call ${apiList} directly.`;
   return doc.replace(META_ONLY_GUIDE_INTRO, () => intro);
@@ -175,6 +221,19 @@ router.use((req: Request, res: Response, next) => {
 
 /** ENG-2303 P5 — public agent guide for the toolkit (served from backend/docs, like /skill.md). */
 router.get('/skill.md', (_req: Request, res: Response) => {
+  try {
+    const doc = fs.readFileSync(path.join(__dirname, '../../docs/zoma-agent-skill.md'), 'utf-8');
+    const names = toolkitManifest(measurementReportsEnabled()).map((tool) => `\`${tool.name}\``).join(', ');
+    res.type('text/markdown').send(doc
+      .replace('{{when_to_use}}', zomaWhenToUse(googleToolkitEnabled(), xAdsToolkitEnabled()))
+      .replace('{{setup_guide}}', ZOMA_SETUP_GUIDE)
+      .replace('{{tool_names}}', names));
+  } catch {
+    res.status(404).json({ error: 'Documentation not found' });
+  }
+});
+
+router.get('/reference.md', (_req: Request, res: Response) => {
   try {
     const doc = fs.readFileSync(path.join(__dirname, '../../docs/meta-toolkit-skill.md'), 'utf-8');
     res.type('text/markdown').send(zomaSkillDoc(doc));
@@ -196,17 +255,17 @@ router.post('/tools/:name/call', async (req: Request, res: Response) => {
   try {
     const body = (req.body && typeof req.body === 'object') ? req.body : {};
     const args = body.args && typeof body.args === 'object' ? body.args : {};
-    let readOnly = false;
+    let databricks = false;
     const result = await handleMetaToolkitCall({
       authorization: req.headers.authorization,
       toolName: req.params.name,
       args,
       sessionId: typeof body.session_id === 'string' ? body.session_id : undefined,
       userAgent: req.get('user-agent') ?? undefined,
-      onCaller: (caller) => { readOnly = caller.databricksOrigin === true; },
+      onCaller: (caller) => { databricks = caller.databricksOrigin === true; },
     });
     // ENG-3134: every response names the next step (zoma_status carries its own in `result`).
-    const next = zomaNextStep(req.params.name, args, result, { readOnly });
+    const next = zomaNextStep(req.params.name, args, result, { databricks });
     return res.json({ result, ...(next ? { next_step: next } : {}) });
   } catch (error) {
     return sendMetaToolkitError(res, error);
@@ -254,26 +313,49 @@ function toolResultContent(result: unknown, nextStep: string | null) {
 export function zomaMcpInstructions(
   google: boolean = googleToolkitEnabled(),
   linkedin: boolean = linkedInAdsToolkitEnabled(),
-  // ENG-3225: a Databricks-origin connection is read-only, so it is never told about changes.
-  readOnly = false,
+  // A Databricks-origin connection: same tools; spend-raising changes need the user's approval (zomaDatabricksApproval.ts).
+  databricks = false,
 ): string {
   const others = [google ? 'Google' : '', linkedin ? 'LinkedIn' : ''].filter(Boolean);
   const names = `Meta (Facebook and Instagram)${others.length ? ` and ${others.join(' and ')}` : ''}`;
   return [
-    readOnly
-      ? `Zoma reports on the user's ${names} ads. This connection is read-only.`
-      : `Zoma connects to the user's ${names} ads.`,
+    zomaWhenToUse(google, xAdsToolkitEnabled()),
+    'Call zoma_status first.',
+    `Zoma connects to the user's ${names} ads.`,
     'It covers how the ads are doing and what they spent, why ads aren\'t spending, delivering or got rejected, ' +
       // ENG-3226: no client lists Ad Library search (zomaUnavailableTools.ts), so competitor ads are not offered.
-      (readOnly ? 'and their audiences.' : 'pausing or changing ads, budgets or targeting, and audiences and retargeting.'),
+      'pausing or changing ads, budgets or targeting, and audiences and retargeting.',
+    'Only with write access: for suspected Zoma bugs or persistent failures, you can call zoma_support_ticket once with the tool, reproduction steps and expected vs actual results. Omit secrets, personal data and raw logs. Give the user the returned ticket ID.',
     'zoma_status shows the connection and setup state and the next setup step. Before anything is set up, that step is one question about ' +
       'how familiar the user is with ads; call zoma_status again with ads_experience set to their answer to get the following step (usually the Meta connect link). Setup links are made for this user; pass them on unchanged.',
     'Once an ad account is connected, zoma_ads_report answers spend, impressions, clicks, CTR, CPC, conversions and ROAS by campaign for any date range. ' +
-      (readOnly
-        ? 'Never offer to pause, activate, re-budget, edit or delete anything: changes are not available on this connection. If the user asks for one, say it needs Zoma connected from Claude, ChatGPT, Codex or Cursor. '
-        : 'Every change to ads is a two-step preview → confirm; never confirm without the user\'s explicit approval. ') +
+      'Every change to ads is a two-step preview → confirm; never confirm without the user\'s explicit approval. ' +
+      (databricks
+        ? 'On this connection a change that can raise spend also needs the user\'s approval in their browser: its preview returns an approval_url; send it to the user. When they click Approve there, Zoma makes the change itself; then repeat the call with confirm=true and the preview_token to get the result. '
+        : '') +
       'Each tool response ends with the next step to take.',
   ].join('\n');
+}
+
+/**
+ * ENG-3504: one usage event per signed-in connection, so a customer whose agent connects but never
+ * calls a tool is still visible. Fire-and-forget: it can neither delay nor change the answer.
+ */
+function recordConnection(req: Request, caller: MetaToolkitCaller, clientInfo: unknown): void {
+  const name = (clientInfo as { name?: unknown } | null | undefined)?.name;
+  void Promise.resolve()
+    .then(() => recordMcpConnectionAttempt({
+      product: 'zoma',
+      userId: caller.userId,
+      authMethod: caller.authMethod,
+      apiKeyId: caller.apiKeyId,
+      clientId: caller.clientId,
+      clientName: typeof name === 'string' ? name.slice(0, 100) : undefined,
+      ...(caller.databricksOrigin ? { clientType: 'databricks' as const } : {}),
+      userAgent: req.get('user-agent') ?? undefined,
+      ref: typeof req.query.ref === 'string' ? req.query.ref : undefined,
+    }))
+    .catch((error) => console.error('[meta-toolkit] connection event failed:', error instanceof Error ? error.message : error));
 }
 
 // No SSE stream is offered; MCP Streamable HTTP requires 405 for GET in that case.
@@ -305,6 +387,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
         // 401 + an RFC 9728 challenge, which is what makes Claude Code / Codex open the browser
         // OAuth login. Serving initialize anonymously left clients "connected" with no tools.
         const caller = await authenticateMetaToolkitCaller(req.headers.authorization);
+        recordConnection(req, caller, params.clientInfo);
         return rpcResult(res, id, {
           protocolVersion:
             typeof params.protocolVersion === 'string' && META_TOOLKIT_MCP_SUPPORTED_VERSIONS.has(params.protocolVersion)
@@ -312,7 +395,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
               : META_TOOLKIT_MCP_PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: 'agentweb-meta-toolkit', title: 'Zoma', version: '1.0.0' },
-          instructions: zomaMcpInstructions(googleToolkitEnabled(), linkedInAdsToolkitEnabled(), caller?.databricksOrigin === true),
+          instructions: zomaMcpInstructions(googleToolkitEnabled(), linkedInAdsOfferedTo(caller), caller?.databricksOrigin === true),
         });
       }
       case 'ping':
@@ -324,12 +407,17 @@ router.post('/mcp', async (req: Request, res: Response) => {
         // request that carries no Authorization header gets it. A presented token is still
         // validated (invalid or expired stays 401 + challenge, so refresh is unchanged), and
         // initialize and tools/call still require sign-in, so OAuth discovery is unchanged.
+        // A list that was served counts as a read (never one refused with 401); counting is fire-and-forget and cannot change the answer.
         if (!req.headers.authorization) {
           // Global flag only: per-user rollouts (measurement reports) need a signed-in caller.
-          return rpcResult(res, id, { tools: toolkitManifest(measurementReportsEnabled()) });
+          const tools = toolkitManifest(measurementReportsEnabled());
+          recordToolListRead(req.headers).catch(() => undefined);
+          return rpcResult(res, id, { tools });
         }
         const caller = await authenticateMetaToolkitCaller(req.headers.authorization);
-        return rpcResult(res, id, { tools: await toolsFor(caller) });
+        const tools = await toolsFor(caller);
+        recordToolListRead(req.headers).catch(() => undefined);
+        return rpcResult(res, id, { tools });
       }
       case 'tools/call': {
         if (typeof params.name !== 'string' || !params.name) {
@@ -342,7 +430,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
           return rpcError(res, id, -32602, 'Invalid params: tools/call arguments must be an object.');
         }
         const callArgs = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
-        let readOnly = false;
+        let databricks = false;
         try {
           const result = await handleMetaToolkitCall({
             authorization: req.headers.authorization,
@@ -352,10 +440,18 @@ router.post('/mcp', async (req: Request, res: Response) => {
             userAgent: req.get('user-agent') ?? undefined,
             // ENG-2906: `?ref=` on the MCP URL; validated (or dropped) when the event is recorded.
             ref: typeof req.query.ref === 'string' ? req.query.ref : undefined,
-            onCaller: (caller) => { readOnly = caller.databricksOrigin === true; },
+            onCaller: (caller) => { databricks = caller.databricksOrigin === true; },
           });
-          return rpcResult(res, id, { content: toolResultContent(result, zomaNextStep(params.name, callArgs, result, { readOnly })), isError: false });
+          return rpcResult(res, id, { content: toolResultContent(result, zomaNextStep(params.name, callArgs, result, { databricks })), isError: false });
         } catch (error) {
+          if (error instanceof MetaToolkitAuthError && error.status === 403 && error.connectionRecovery) {
+            const recovery = {
+              ...error.connectionRecovery,
+              message: `${error.message} Call zoma_status for a fresh, signed connection link for this user, then give them that link unchanged.`,
+              next_tool: 'zoma_status',
+            };
+            return rpcResult(res, id, { content: toolResultContent(recovery, null), structuredContent: recovery, isError: true });
+          }
           // A refusal is a tool-level failure the model should see, not a transport error.
           if (error instanceof MetaToolkitRefusal) {
             return rpcResult(res, id, { content: toolResultContent(error.message, zomaErrorNextStep(error.message)), isError: true });
@@ -377,11 +473,15 @@ router.post('/mcp', async (req: Request, res: Response) => {
             req.headers.authorization ? 'invalid_token' : undefined,
             META_TOOLKIT_MCP_RESOURCE_PATH,
             validateRef(req.query.ref), // ENG-2906: carry ?ref= into the resource metadata
+            safeTrackingCode(req.query[TRACKING_CODE_PARAM]), // ENG-3489: and the tracking code
           ),
         );
       }
       // ENG-3134: a 403 is about the caller's own setup ("No usable Meta ad account is connected"); say the fix.
       const message = error.status === 403 ? `${toZomaVoice(error.message)} Next step: ${zomaErrorNextStep(error.message)}` : error.message;
+      if (isNotConnected(error, req.headers.authorization)) {
+        return rpcError(res, id, -32001, zomaNotConnectedMessage(validateRef(req.query.ref), safeTrackingCode(req.query[TRACKING_CODE_PARAM])), 401);
+      }
       return rpcError(res, id, -32001, message, error.status);
     }
     console.error('[meta-toolkit] MCP call failed:', error instanceof Error ? error.message : error);

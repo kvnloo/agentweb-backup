@@ -1,4 +1,4 @@
-import { runMetaPagesTool, PAGES_PATH_RE, META_PAGES_TOOL_DEFINITIONS, META_PAGES_TOOL_NAMES } from '../mcp/metaToolkitPages';
+import { runMetaPagesTool, PAGES_PATH_RE, META_PAGES_TOOL_DEFINITIONS, META_PAGES_TOOL_NAMES, type MetaPagesDeps } from '../mcp/metaToolkitPages';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 
 function deps(responses: Record<string, any>) {
@@ -10,7 +10,9 @@ function deps(responses: Record<string, any>) {
       if (!(path in responses)) throw new Error(`unexpected ${path}`);
       return responses[path];
     }),
-  };
+    readGrantedPages: jest.fn<ReturnType<MetaPagesDeps['readGrantedPages']>, Parameters<MetaPagesDeps['readGrantedPages']>>()
+      .mockResolvedValue({ pages: [], total: 0, incomplete: false }),
+  } satisfies MetaPagesDeps & { calls: typeof calls };
 }
 
 describe('ENG-2920 Zoma Pages / Instagram / Ad Library reads', () => {
@@ -85,7 +87,7 @@ describe('ENG-2920 Zoma Pages / Instagram / Ad Library reads', () => {
     try {
       const rejected: any = new Error('(#10) Application does not have permission for this action');
       rejected.metaError = { code: 10, error_subcode: 2332004, message: rejected.message };
-      const d = { readGraph: jest.fn().mockRejectedValue(rejected) };
+      const d = { ...deps({}), readGraph: jest.fn().mockRejectedValue(rejected) };
       const search = { ad_reached_countries: ['US'], search_terms: 'shoes' };
       await expect(runMetaPagesTool('ads_library_search', 'u', '42', search, d)).rejects.toThrow(/does not have permission[\s\S]*facebook\.com\/ID/);
       expect(warn).toHaveBeenCalledWith('[meta-toolkit] ads_library_search rejected by Meta', expect.objectContaining({ code: 10, subcode: 2332004 }));
