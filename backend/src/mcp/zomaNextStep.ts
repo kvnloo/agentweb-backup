@@ -94,10 +94,23 @@ const META_BILLING_NEXT =
   'waiting_for=meta_payment_method and account_id set to this ad account: it returns when Meta has the payment method; then retry.';
 
 /**
- * ENG-3574: a call the tool cannot take: an action it does not have (the list can name PREVIEW, the ad preview read)
- * or confirm / preview_token on a tool without a preview. A fresh change preview fixes neither.
+ * ENG-3574: a call the tool cannot take: an action it does not have (the list can name PREVIEW, the ad preview read),
+ * confirm / preview_token on a tool without a preview, or arguments that are refused before any preview is made
+ * (going live together with another change, micros, a change too large to show). A fresh change preview fixes none of them.
  */
-const WRONG_CALL = /\baction must be one of\b|\bis read-only and does not take\b|\btakes no confirm\b|\bdoes not accept: /i;
+const WRONG_CALL = new RegExp(
+  [
+    '\\baction must be one of\\b',
+    '\\bis read-only and does not take\\b',
+    '\\btakes no confirm\\b',
+    '\\bdoes not accept: ',
+    '\\bpreview and approval\\b',
+    '\\bis not accepted by the Google Ads toolkit\\b',
+    '\\bis not available to external Meta Toolkit callers\\b',
+    '\\bso it is not previewed\\b',
+  ].join('|'),
+  'i',
+);
 
 /** Next step after a refused / failed call, from its message. */
 export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions = {}): string {

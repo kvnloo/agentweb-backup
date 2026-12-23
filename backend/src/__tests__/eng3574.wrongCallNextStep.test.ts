@@ -53,6 +53,20 @@ describe('ENG-3574 zomaErrorNextStep', () => {
     expect(zomaErrorNextStep('meta_product_feed_create takes no confirm / preview_token.')).toBe(GENERAL);
   });
 
+  // Messages copied from the Meta, Google and LinkedIn write code: the same call without confirm is refused again.
+  it.each([
+    'Activation (status=ACTIVE) must be its own change with its own preview and approval. Change the budget first, then activate separately.',
+    'New campaigns, ad sets and ads are always created PAUSED. Create it paused first, then activate it with a separate UPDATE status=ACTIVE preview and approval.',
+    'Copies are always created PAUSED. Activate the copy afterwards with UPDATE status=ACTIVE and its own preview and approval.',
+    'Status is not an argument. New campaign groups, campaigns and creatives are always created as DRAFT; to start delivery use a separate ACTIVATE (its own preview and approval).',
+    'cpc_bid_micros is not accepted by the Google Ads toolkit; pass cpc_bid in major units of USD (it is converted to micros and echoed in the preview).',
+    'params.confirm is not available to external Meta Toolkit callers. Use the top-level confirm + preview_token flow.',
+    'This change is too large to show you in full (over 9000 characters), so it is not previewed and nothing was sent. Split it into smaller changes.',
+  ])('arguments refused before any preview: "%s"', (message) => {
+    expect(zomaErrorNextStep(message)).toBe(GENERAL);
+    expect(zomaErrorNextStep(message, { databricks: true })).toBe(GENERAL);
+  });
+
   it.each([
     'preview_token is missing, expired, or does not match these arguments (or the object changed since the preview). Get a fresh PREVIEW. Nothing was sent.',
     'This preview_token was already used. Get a fresh PREVIEW. Nothing was sent.',
