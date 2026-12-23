@@ -234,6 +234,18 @@ function bearerToken(authorization: string | undefined | null): string | null {
   return match ? match[1] : null;
 }
 
+const connectionUnverified = () => new MetaToolkitAuthError('Could not verify this connection right now. Try again shortly.', 503, 5);
+
+/** A credential or its account that can't be read is a temporary failure: never a sign-out, and never let through. */
+async function readCredential<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    console.error('[meta-toolkit] credential lookup failed:', error instanceof Error ? error.message : error);
+    throw connectionUnverified();
+  }
+}
+
 /** Authenticate an external caller. Only account-scoped credentials; the internal static token is refused. */
 export async function authenticateMetaToolkitCaller(
   authorization: string | undefined | null,
@@ -245,7 +257,7 @@ export async function authenticateMetaToolkitCaller(
   if (!token) throw new MetaToolkitAuthError('Missing access token.', 401);
 
   if (token.startsWith('aw_')) {
-    const key = await deps.validateApiKey(token);
+    const key = await readCredential(() => deps.validateApiKey(token));
     if (!key?.userId) throw new MetaToolkitAuthError('Invalid or revoked API key.', 401);
     if (key.expiresAt && Date.parse(key.expiresAt) <= deps.now()) {
       throw new MetaToolkitAuthError('API key has expired.', 401);
@@ -255,13 +267,13 @@ export async function authenticateMetaToolkitCaller(
   }
 
   if (token.startsWith(ZOMA_TOKEN_PREFIX)) {
-    const zoma = await (deps.validateZomaToken ?? ((raw: string) => validateZomaToken(raw)))(token);
+    const zoma = await readCredential(() => (deps.validateZomaToken ?? ((raw: string) => validateZomaToken(raw)))(token));
     if (!zoma?.userId) throw new MetaToolkitAuthError('Invalid or revoked Zoma token.', 401);
     enforceCredentialLimit(deps, `${bucket}:zoma:${zoma.tokenId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
     return { userId: zoma.userId, authMethod: 'zoma_token', zomaTokenId: zoma.tokenId };
   }
 
-  const oauth = await deps.validateOAuthToken(token);
+  const oauth = await readCredential(() => deps.validateOAuthToken(token));
   if (!oauth?.userId) throw new MetaToolkitAuthError('Invalid access token.', 401);
   enforceCredentialLimit(deps, `${bucket}:oauth:${oauth.userId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
   // ENG-2747: a client registered from a Databricks workspace; its spend-raising changes need the user's approval (zomaDatabricksApproval.ts).
@@ -271,7 +283,7 @@ export async function authenticateMetaToolkitCaller(
     origin = await oauthClientOrigin(oauth.clientId, deps);
   } catch (error) {
     console.error('[meta-toolkit] OAuth client lookup failed:', error instanceof Error ? error.message : error);
-    throw new MetaToolkitAuthError('Could not verify this connection right now. Try again shortly.', 503, 5);
+    throw connectionUnverified();
   }
   return {
     userId: oauth.userId,
