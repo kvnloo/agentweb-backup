@@ -330,8 +330,8 @@ function respondIfSeatLimitReached(error: unknown, res: Response): Response | nu
  */
 function orgConnectedAccountStatus(account: any): Record<string, unknown> {
   const deadLogin = describeDeadLogin(account);
-  if (deadLogin) return deadLogin;
   const meta = describeMetaAdsConnectionStatus(account);
+  if (deadLogin) return { ...meta.capability, ...deadLogin };
   if (!meta.override) return { ...meta.capability };
   return {
     ...meta.capability,
