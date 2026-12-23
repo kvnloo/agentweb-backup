@@ -13,6 +13,7 @@
  * only. No new table, key or persistence model (data-plane gate respected).
  */
 import { classifyMetaReadFailure, redactMetaToken } from '../utils/metaReadErrorClass';
+import { noteMetaLoginGone } from './metaLogin';
 import { withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { mcpOAuthService } from './oauth/oauthService';
@@ -1004,9 +1005,19 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       || isMetaEventSourceWrite(request.toolName) || isMetaCatalogFeedWrite(request.toolName)
         || isMetaExperimentWrite(request.toolName) || isMetaBoostTool(request.toolName);
   let chosenAccount: ChosenAdAccount | undefined;
+  let usedAccountId: string | undefined;
+  // ENG-3623: a call Meta refused because the login is gone also marks the connection, so zoma_status asks for a reconnect.
+  const noteLoginGone = async (failure: unknown) => {
+    if (usedAccountId === undefined) return;
+    await noteMetaLoginGone(failure, caller.userId, async () => {
+      const used = resolveProviderAccount(META_PROVIDER, await deps.listAccounts(caller.userId), usedAccountId, deps.now(), caller.userId);
+      return used.ok ? used.account : undefined;
+    });
+  };
   const answer: any = await withMetaToolkitBackoff(metaWrite, deps.sleep, async () => {
   const { accountId, chosen } = await selectMetaToolkitAdAccount(caller.userId, args.account_id, deps);
   chosenAccount = chosen;
+  usedAccountId = accountId;
   if (audienceTool || toolAcceptsAccountId(toolName)) args.account_id = accountId;
 
   // ENG-3134: reporting on the resolved (owned, usable) account with that connection's own token.
@@ -1164,7 +1175,11 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   await meter('meta', result);
   if (!guardedWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'meta', toolName });
   return stripCredentials(result);
+  }).catch(async (error) => {
+    await noteLoginGone(error);
+    throw error;
   });
+  await noteLoginGone(answer);
   return chosenAccount && answer && typeof answer === 'object' && !Array.isArray(answer)
     ? { ...answer, ad_account_used: stripCredentials(chosenAccount) }
     : answer;
