@@ -21,6 +21,7 @@
  */
 
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { readAllPages } from './metaToolkitPaging';
 
 export const META_CATALOG_TOOL_NAMES = [
   'meta_list_catalogs', 'meta_list_products', 'meta_list_product_sets', 'meta_list_product_feeds',
@@ -134,8 +135,8 @@ export async function readBusinessCatalogs(
   if (!/^\d+$/.test(businessId)) return { businessId: '', catalogs };
   const catalogParams = { fields: CATALOG_FIELDS, limit: '100' };
   const [owned, shared] = await Promise.all([
-    read(`${businessId}/owned_product_catalogs`, catalogParams),
-    read(`${businessId}/client_product_catalogs`, catalogParams),
+    readAllPages(read, `${businessId}/owned_product_catalogs`, catalogParams),
+    readAllPages(read, `${businessId}/client_product_catalogs`, catalogParams),
   ]);
   for (const [list, access] of [[owned, 'owned'], [shared, 'shared']] as const) {
     for (const c of Array.isArray(list?.data) ? list.data : []) {

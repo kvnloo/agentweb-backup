@@ -27,6 +27,7 @@
  */
 import { getJwtSecret } from '../config/jwt';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { readAllPages } from './metaToolkitPaging';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
 import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
@@ -230,7 +231,7 @@ export async function runMetaCatalogFeedTool(
     if (forWrite && c.access !== 'owned') throw new MetaToolkitRefusal(`Catalog ${id} is shared with this business, not owned by it; only its owner can change it. Nothing was changed.`);
     return id;
   };
-  const feedsOf = async (catalogId: string) => list(await read(`${catalogId}/product_feeds`, { fields: FEED_FIELDS, limit: '100' }));
+  const feedsOf = async (catalogId: string) => list(await readAllPages(read, `${catalogId}/product_feeds`, { fields: FEED_FIELDS, limit: '100' }));
   const ownedFeed = async (catalogId: string, raw: unknown) => {
     const id = String(raw ?? '');
     if (!numericId(id)) throw new MetaToolkitRefusal('feed_id must be a numeric Meta product feed id.');
@@ -238,7 +239,7 @@ export async function runMetaCatalogFeedTool(
     if (!feed) throw new MetaToolkitRefusal(`Feed ${id} is not a feed of catalog ${catalogId}. Nothing was changed.`);
     return { id, feed };
   };
-  const rulesOf = async (feedId: string) => list(await read(`${feedId}/rules`, { fields: RULE_FIELDS, limit: '100' }));
+  const rulesOf = async (feedId: string) => list(await readAllPages(read, `${feedId}/rules`, { fields: RULE_FIELDS, limit: '100' }));
 
   /** Execute one write and verify it by read-back; never throws for a Meta outcome. */
   const write = async (
