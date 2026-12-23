@@ -89,13 +89,22 @@ export async function xAdsRequest<T = any>(opts: XAdsRequestOptions): Promise<T>
   }
 }
 
+/**
+ * ENG-3555: the rows of an X list or stats answer. An answer without a list is a failed read, never an empty
+ * one, so "no line items" or "no spend" can only come from X itself.
+ */
+export function xAdsRows(body: any): any[] {
+  if (!Array.isArray(body?.data)) throw new XAdsApiError('X Ads API 200: the answer has no list', 200);
+  return body.data;
+}
+
 /** Follow `next_cursor` up to `maxPages` (X caps count at 1000 per page). */
 export async function xAdsListAll(opts: XAdsRequestOptions, maxPages = 5): Promise<any[]> {
   const rows: any[] = [];
   let cursor: string | undefined;
   for (let page = 0; page < maxPages; page += 1) {
     const body = await xAdsRequest({ ...opts, query: { count: 200, ...(opts.query ?? {}), ...(cursor ? { cursor } : {}) } });
-    if (Array.isArray(body?.data)) rows.push(...body.data);
+    rows.push(...xAdsRows(body));
     cursor = body?.next_cursor || undefined;
     if (!cursor) break;
   }
