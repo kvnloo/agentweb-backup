@@ -648,6 +648,23 @@ export async function executeXAdsWrite(
     const verdict = evaluateMetaSpendCeiling(policy, { field: 'daily_budget', proposed: v.fields.daily_budget_amount_local_micro, prior });
     if (!verdict.allowed) throw new MetaToolkitRefusal(spendCeilingRefusalMessage(verdict, policy, v.fields.daily_budget_amount_local_micro, prior, currency));
   }
+  if (policy && v.target && v.fields.total_budget_amount_local_micro !== undefined && v.fields.daily_budget_amount_local_micro === undefined) {
+    // ENG-3612: without a daily budget the total is all that limits the spend, so raising it gets the same
+    // change limit as a daily budget. A line item's campaign can hold the daily budget (older campaigns).
+    const prior = state.prior as any;
+    let capped = typeof prior.daily_budget_amount_local_micro === 'number';
+    if (!capped && v.target.kind === 'line_item') {
+      const campaign = await mustRead('campaign', prior.campaign_id);
+      state = { ...state, campaign: pick(campaign, STABLE.campaign) };
+      capped = typeof campaign.daily_budget_amount_local_micro === 'number';
+    }
+    if (!capped) {
+      const proposed = v.fields.total_budget_amount_local_micro;
+      const before = prior.total_budget_amount_local_micro;
+      const verdict = evaluateMetaSpendCeiling(policy, { field: 'lifetime_budget', proposed, prior: before });
+      if (!verdict.allowed) throw new MetaToolkitRefusal(spendCeilingRefusalMessage(verdict, policy, proposed, before, currency, 'total_budget'));
+    }
+  }
   if (policy && v.fields.entity_status === 'ACTIVE') {
     const verdict = evaluateMetaSpendCeiling(policy, { field: 'daily_budget', proposed: activateBudgetMicros });
     if (!verdict.allowed) throw new MetaToolkitRefusal(`Activating would start spend at its daily budget. ${spendCeilingRefusalMessage(verdict, policy, activateBudgetMicros, undefined, currency)}`);
