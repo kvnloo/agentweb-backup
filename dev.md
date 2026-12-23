@@ -1,3 +1,22 @@
+## ENG-3563: Zoma asks which Meta ad account to use when their spend is in different currencies (2026-12-23)
+
+- With several Meta ad accounts and no `account_id`, Zoma runs on the biggest spender. It compared plain numbers, so 30,000 JPY beat 5,000 USD.
+- It now also reads `account_currency`. If the accounts that spent money use different currencies, it asks for `account_id` with the existing message. Accounts that spent nothing don't count.
+- Code: `pickActiveMetaAccount` in `backend/src/mcp/metaToolkitGateway.ts`.
+
+## ENG-3559: POST /mcp takes a full 1 MiB knowledge base file, and says 413 when a request is too large (2026-12-22)
+
+- `/mcp` parsed its body with Express's default limit (100 KB), before the 50 MB parser in `app.ts`. Larger calls got HTTP 500, although `create_knowledge_base_file` and `update_knowledge_base_file_content` promise 1,048,576 bytes.
+- Now the credential is checked first and the body parsed after it, up to `MCP_MAX_BODY_BYTES` (six times the file limit, because JSON can write one byte as `\u0022`, plus 256 KB). A bad key gets 401 with none of its body parsed. A request with no Authorization header is still parsed first, at 100 KB, because anonymous discovery depends on the method it names.
+- Over the limit: HTTP 413 with a JSON-RPC error that names the limit.
+- A test that mocks `apiTools` as `{}` has no size limit on `/mcp` (the constant is missing there); use the real module to test sizes.
+
+## ENG-3555: X Ads reads no longer say "nothing there" when X's answer can't be read (2026-12-22)
+
+When X answers with success but without a list, `x_ads_read`, the checks around an X Ads write and connecting X Ads
+now treat it as a failed read. Before, it counted as an empty list: activating a campaign could say it had no line
+items and skip the spend limit, and `GET_STATS` could leave out part of the date range. A real empty list still means "none".
+
 ## ENG-3554: Zoma no longer picks an ad account when Meta didn't say what another one spent (2026-12-22)
 
 With several Meta ad accounts and no `account_id`, Zoma runs on the biggest spender. A timeout, rate limit, server
