@@ -12,6 +12,7 @@
  *   then every `cadence`. Enrolling again while active changes nothing (conditional write).
  *   A due schedule whose account had no spend in the last 14 days goes `dormant` (no email); the next
  *   ship resumes it. A user's own pause/stop is never undone by a ship; zoma_report_schedule resumes it.
+ *   Once every schedule of a user is stopped, a ship in another ad account saves that one as stopped too.
  *
  * Exactly once per slot: the runner claims a slot by advancing `nextReportAt` with a conditional update
  * on its current value BEFORE sending, so concurrent or repeated passes can never send it twice. A failed
@@ -317,10 +318,13 @@ export async function enrollReportSchedule(
     };
   };
 
+  // ENG-3590: "stop" (the unsubscribe link included) also covers ad accounts that have no schedule yet, so theirs starts stopped.
+  const others = (await store.listForUser(userId)).filter((s) => s.adAccountId !== adAccountId);
+  const status: ReportScheduleStatus = others.length > 0 && others.every((s) => s.status === 'stopped') ? 'stopped' : 'active';
   const record: ZomaReportSchedule = {
-    userId, adAccountId, status: 'active', cadence: 'weekly', nextReportAt: first, launchedAt: nowIso, createdAt: nowIso, updatedAt: nowIso,
+    userId, adAccountId, status, cadence: 'weekly', nextReportAt: first, launchedAt: nowIso, createdAt: nowIso, updatedAt: nowIso,
   };
-  if (await store.create(record)) return notice(record, 'created', record);
+  if (await store.create(record)) return notice(record, status === 'stopped' ? 'kept_user_choice' : 'created', record);
   if (await store.resumeDormant(userId, adAccountId, nowIso, first, nowIso)) {
     const existing = await store.get(userId, adAccountId);
     return notice({ status: 'active', cadence: existing?.cadence ?? 'weekly', nextReportAt: first }, 'resumed', existing);
