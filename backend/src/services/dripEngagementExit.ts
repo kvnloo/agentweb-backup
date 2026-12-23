@@ -15,6 +15,7 @@
  */
 import { classifyEngagementEvent, ClassifyReason, EngagementEvent } from './dripEngagementClassifier';
 import { NOT_A_REPLY, type ReplyClass } from './dripInboundReplyClassifier';
+import type { ExitCause } from './dripSequenceDb';
 
 export type EngagementExitCondition = 'opened' | 'clicked' | 'replied';
 
@@ -109,4 +110,22 @@ export function selectEngagementExitTrigger(
     suppressed.push({ event: e, reason: result.reason });
   }
   return { trigger: null, suppressed };
+}
+
+/**
+ * The cause an exit on a person's reply records (`exitCause: { cause: 'reply' }`), so an `engagement` exit can be told from an open or a click later. `extra`: the stop
+ * the reply wrote, when it wrote one (its kind and time).
+ */
+export function replyExitCause(extra: Partial<Pick<ExitCause, 'stopAt' | 'stopKind' | 'channel'>> = {}): ExitCause {
+  return { cause: 'reply', at: new Date().toISOString(), ...extra };
+}
+
+/** The cause of an engagement exit triggered by this stored event: `reply` for an inbound reply (email.received), `open` or `click` for those. */
+export function exitCauseOfTrigger(trigger: { eventType?: unknown } | null | undefined): ExitCause | undefined {
+  switch (trigger?.eventType) {
+    case 'email.received': return replyExitCause();
+    case 'email.opened': return { cause: 'open', at: new Date().toISOString() };
+    case 'email.clicked': return { cause: 'click', at: new Date().toISOString() };
+    default: return undefined;
+  }
 }

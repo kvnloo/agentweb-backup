@@ -49,11 +49,11 @@ export const replyAlertProduct = (eventType: string, eventData: unknown): ReplyA
   return source === "smartlead" ? "Smartlead" : source === "lemlist" ? "Lemlist" : source === "linkedin" ? "LinkedIn" : undefined;
 };
 
-const escapeHtml = (value: string): string =>
+export const escapeHtml = (value: string): string =>
   value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
 /** One line: no control, zero-width or direction-changing characters (a name or subject must never add a header line or reorder the text), trimmed and shortened. */
-const oneLine = (value: unknown, max: number): string => {
+export const oneLine = (value: unknown, max: number): string => {
   const cleaned = stripUnsafeChars(String(value ?? "")).replace(/\s+/g, " ").trim();
   if (!hasVisibleText(cleaned)) return "";
   return cleaned.length > max ? `${sliceSafe(cleaned, max - 1).trimEnd()}\u2026` : cleaned;
@@ -96,23 +96,27 @@ const noteWithoutReply = (product: ReplyAlertProduct, ended?: boolean) => produc
 /** The most of a reply the email shows. */
 const REPLY_SHOWN_MAX = 600;
 const REPLY_SHOWN_LINES = 15;
-const CAPTION = "The contact's own words. Check any link before you click it.";
+export const REPLY_CAPTION = "The contact's own words. Check any link before you click it.";
+const CAPTION = REPLY_CAPTION;
 
-/** The reply text as it is shown: safe characters, line breaks normalized, blank runs shrunk, at most REPLY_SHOWN_LINES lines and REPLY_SHOWN_MAX characters, cut at a word where there is one. */
-const shownReply = (value: unknown): string => {
+/**
+ * The reply text as it is shown: safe characters, line breaks normalized, blank runs shrunk, at most `maxLines` lines and `maxChars` characters (REPLY_SHOWN_LINES and
+ * REPLY_SHOWN_MAX here; the reply digest shows less), cut at a word where there is one.
+ */
+export const shownReply = (value: unknown, maxChars = REPLY_SHOWN_MAX, maxLines = REPLY_SHOWN_LINES): string => {
   const lines = stripUnsafeChars(String(value ?? "")).replace(/\r\n?/g, "\n").split("\n").map(line => line.trimEnd());
   let cleaned = lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
   if (!hasVisibleText(cleaned)) return "";
   let cut = false;
   const kept = cleaned.split("\n");
-  if (kept.length > REPLY_SHOWN_LINES) {
-    cleaned = kept.slice(0, REPLY_SHOWN_LINES).join("\n").trimEnd();
+  if (kept.length > maxLines) {
+    cleaned = kept.slice(0, maxLines).join("\n").trimEnd();
     cut = true;
   }
-  if (cleaned.length > REPLY_SHOWN_MAX) {
-    const head = sliceSafe(cleaned, REPLY_SHOWN_MAX - 1);
+  if (cleaned.length > maxChars) {
+    const head = sliceSafe(cleaned, maxChars - 1);
     const space = head.lastIndexOf(" ");
-    cleaned = (space > REPLY_SHOWN_MAX * 0.6 ? head.slice(0, space) : head).trimEnd();
+    cleaned = (space > maxChars * 0.6 ? head.slice(0, space) : head).trimEnd();
     cut = true;
   }
   return cut ? `${cleaned}\u2026` : cleaned;

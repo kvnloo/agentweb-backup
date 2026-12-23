@@ -1634,6 +1634,21 @@ createTestAccount().then(async () => {
         console.error('[gmailBounceMonitorCron] Failed to initialize:', error);
       }
 
+      // Daily reply digest — every 5 minutes: each account with the digest on gets it at its local time, once per slot across instances
+      // (a conditional write claims the slot). Off by default for every account. Off switches: env REPLY_DIGEST_DISABLED=1, or setting reply_digest_mode = off.
+      try {
+        const { runReplyDigestTick } = await import('./services/replyDigestService');
+        const REPLY_DIGEST_INTERVAL_MS = 5 * 60 * 1000;
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('replyDigestCron', runReplyDigestTick())
+            .catch(e => console.error('[replyDigestCron] Error:', e));
+        }, REPLY_DIGEST_INTERVAL_MS);
+        console.log('[replyDigestCron] Initialized — running every 5 minutes');
+      } catch (error) {
+        console.error('[replyDigestCron] Failed to initialize:', error);
+      }
+
       // LinkedIn reply watch (ENG-3261) — every 15 minutes: a LinkedIn reply to a sequence with a connection-request step ends it for that lead and is told to the
       // owner. Read-only on LinkedIn. Off switch: setting linkedin_reply_watch_mode = off.
       try {
