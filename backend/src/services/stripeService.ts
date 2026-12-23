@@ -1105,10 +1105,10 @@ export async function handleCheckoutSessionCompleted(session: any): Promise<void
     }
   }
 
-  // Derive subscription tier — prefer subscription.items over session.line_items.
-  // Returns null when the price ID is unknown/missing; we refuse to silently
-  // promote the user in that case (see deriveSubscriptionType notes).
-  const subscriptionType = deriveSubscriptionType(session, subscription);
+  // Starter/Pro come straight from the price id. Any other price needs its
+  // `plan` label (ENG-3575), which is looked up after the account is linked.
+  const price = checkoutPlanPrice(session, subscription);
+  const subscriptionType = price?.id ? deriveSubscriptionTypeFromPriceId(price.id) : null;
   const tierConfig = subscriptionType ? await getTierConfig(subscriptionType) : null;
 
   const updateData: Record<string, any> = {
@@ -1135,9 +1135,40 @@ export async function handleCheckoutSessionCompleted(session: any): Promise<void
   }
 
   await userDb.updateUser(user.userId, updateData);
+
+  // ENG-3575: Max and custom prices. A failing lookup propagates, so Stripe
+  // redelivers the event; the link above is already stored by then.
+  let endedDuringLookup = false;
+  if (!subscriptionType) {
+    const labelledType = price ? await resolveTierForSubscription(price, subscription) : null;
+    if (labelledType) {
+      const labelledConfig = await getTierConfig(labelledType);
+      const tierUpdate = {
+        subscriptionType: labelledType,
+        allowedPages: labelledConfig?.allowedPages ?? [...DEFAULT_PAGES],
+        allowedSkills: labelledConfig?.allowedSkills ?? ['*'],
+      };
+      try {
+        await userDb.updateUser(user.userId, tierUpdate, { condition: STORED_STATUS_NOT_ENDED_CONDITION });
+        Object.assign(updateData, tierUpdate);
+      } catch (err: any) {
+        if (err?.code !== 'ConditionalCheckFailedException') throw err;
+        endedDuringLookup = true;
+        console.warn(
+          `[STRIPE] Skipping plan for user ${user.userId}: subscription ended while checkout ${session.id} was being handled`
+        );
+      }
+    } else {
+      console.warn(
+        `[STRIPE] Checkout ${session.id}: price ${price?.id ?? 'unknown'} of customer ${stripeCustomerId} names no plan. Plan left unchanged.`
+      );
+    }
+  }
+
   syncUserUpdateToLeadList(user.email, {
     subscriptionType: updateData.subscriptionType,
-    subscription_status: updateData.subscription_status,
+    // A cancellation that landed during the lookup has already synced its status.
+    subscription_status: endedDuringLookup ? undefined : updateData.subscription_status,
     stripe_customer_id: updateData.stripe_customer_id,
   });
 
@@ -2386,49 +2417,14 @@ export async function resolveSubscriptionTypeForPrice(
   return null;
 }
 
-function deriveSubscriptionType(session: any, subscription?: any): string | null {
-  // Stripe webhook events for checkout.session.completed do NOT expand
-  // line_items by default, so session.line_items is typically undefined
-  // inside a webhook handler. Prefer subscription.items (which the caller
-  // fetches explicitly) and fall back to session.line_items only when a
-  // caller happens to have expanded them (e.g. an admin-invoked flow that
-  // retrieves the session with { expand: ['line_items'] }).
-  //
-  // NOTE: still `items.data[0]`, not `findBasePlanItem` — left alone by the
-  // seat-billing (ENG-2243..2246) correctness review as low-risk: a
-  // freshly-completed checkout session's subscription is brand new and
-  // can't yet carry a seat line item (that's only added later, via
-  // purchaseExtraSeat), so there's nothing for items.data[0] to collide
-  // with here. Don't copy this pattern elsewhere a subscription's items can
-  // have grown since creation — see findBasePlanItem's doc comment.
-  const priceId = subscription?.items?.data?.[0]?.price?.id
-    || session.line_items?.data?.[0]?.price?.id
-    || session.display_items?.[0]?.price?.id;
-
-  if (!priceId) {
-    console.error(
-      `[STRIPE] No priceId in checkout session ${session.id} or subscription — cannot derive tier. Skipping tier update.`
-    );
-    return null;
-  }
-  if (priceId === process.env.STRIPE_STARTER_PRICE_ID) return 'Starter';
-  if (priceId === process.env.STRIPE_COMPLETE_PRICE_ID) return 'Pro';
-
-  // Unknown price: do NOT silently default. Previously this path returned
-  // 'Super Premium', which meant every checkout with a price the backend
-  // didn't recognise (misconfigured env var, new price in Stripe, stale
-  // dev config) got a free upgrade to the top tier. Return null so the
-  // handler keeps the user's existing tier untouched and we get a loud log.
-  const starterHint = process.env.STRIPE_STARTER_PRICE_ID
-    ? `…${process.env.STRIPE_STARTER_PRICE_ID.slice(-10)}`
-    : '(unset)';
-  const completeHint = process.env.STRIPE_COMPLETE_PRICE_ID
-    ? `…${process.env.STRIPE_COMPLETE_PRICE_ID.slice(-10)}`
-    : '(unset)';
-  console.error(
-    `[STRIPE] Unknown priceId '${priceId}' in session ${session.id}. Expected STARTER=${starterHint} or COMPLETE=${completeHint}. Not writing subscriptionType.`
-  );
-  return null;
+/**
+ * The plan price of a completed checkout. The webhook payload has no
+ * `line_items` unless a caller expanded them, so the fetched subscription
+ * comes first.
+ */
+function checkoutPlanPrice(session: any, subscription?: any): any {
+  const basePrice = subscription?.items?.data?.length ? findBasePlanItem(subscription)?.price : undefined;
+  return basePrice ?? session.line_items?.data?.[0]?.price ?? session.display_items?.[0]?.price;
 }
 
 /**
