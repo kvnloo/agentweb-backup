@@ -664,6 +664,16 @@ async function approvalClickOutcome(caller: MetaToolkitCaller, toolName: string,
   };
 }
 
+/** ENG-3616: why a call failed, as a plain code and an HTTP status. Anything that could be text is left out. */
+function failedCallReason(result: unknown): { errorCode?: string; httpStatus?: number } {
+  const r = (result && typeof result === 'object' ? result : {}) as Record<string, unknown>;
+  const errorCode = [r.errorClass, r.errorCode, r.errorType, r.authError === true ? 'auth' : undefined]
+    .find((v): v is string => typeof v === 'string' && /^(?!.*\d{4})[A-Za-z][A-Za-z0-9_]{0,59}$/.test(v)); // four digits in a row could be an id
+  const status = r.code;
+  const httpStatus = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
+  return { errorCode, httpStatus };
+}
+
 async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advertised: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>, deps: MetaToolkitGatewayDeps) {
   // ENG-3463: every advertised `action` is a string enum. A non-text action (e.g. {"toString":1}) is refused here,
   // before any tool coerces it with String() and answers an internal TypeError instead of a refusal (Opslane run 3249).
@@ -723,6 +733,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
             ...(caller.databricksOrigin ? { clientType: 'databricks' as const } : {}),
             sessionId: request.sessionId,
             userAgent: request.userAgent,
+            ...failedCallReason(result),
           }),
         )
         .catch((error) => console.error('[meta-toolkit] failed-call audit failed:', error instanceof Error ? error.message : error));
