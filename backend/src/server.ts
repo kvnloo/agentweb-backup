@@ -912,6 +912,17 @@ createTestAccount().then(async () => {
         console.error('[signup-attribution] Failed to start the recovery:', error);
       }
 
+      // ZOMA sign-ups from our own ads, reported to Meta (zomaAdEvents.ts). Every minute; a no-op unless ZOMA_META_EVENTS_ENABLED is true.
+      try {
+        const { flushZomaAdEvents } = await import('./services/zomaAdEvents');
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('ZomaAdEvents', flushZomaAdEvents()).catch(e => console.error('[zoma-ad-events] flush error:', e?.name));
+        }, 60 * 1000).unref();
+      } catch (error) {
+        console.error('[zoma-ad-events] Failed to start:', (error as Error)?.name);
+      }
+
       // HubSpot activity sync (hubspotActivitySync.ts): events not processed when they were queued, retries, and anything an instance left when it stopped.
       // Every minute; nothing happens for an account that has not been switched on, or while the operator kill switch is on.
       try {
