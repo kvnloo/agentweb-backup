@@ -358,11 +358,11 @@ export async function recordMcpToolUse(
  * ENG-3130: audit row for a call that finished but reported failure in-band (`success:false`).
  * Same table and key shape as tool use, but a different event type: it is not in
  * MCP_USAGE_EVENT_TYPES and `getMcpUserUsage` counts only `mcp_tool_used`, so a failed call is
- * never counted as usage and never billed. Tool name, platform and client only, no arguments or
- * error text (they can hold ad copy and ids).
+ * never counted as usage and never billed. Tool name, platform, client and the result's short error
+ * code only, no arguments or error text (they can hold ad copy and ids).
  */
 export async function recordMcpToolFailed(
-  input: McpToolUseInput,
+  input: McpToolUseInput & { errorCode?: string; httpStatus?: number },
   store: McpUsageEventStore = defaultStore,
 ): Promise<boolean> {
   if (!input.userId) return false;
@@ -384,6 +384,8 @@ export async function recordMcpToolFailed(
       toolName: input.toolName,
       userAgent: cleanString(input.userAgent),
       platform: cleanString(input.platform),
+      errorCode: input.errorCode,
+      httpStatus: input.httpStatus,
     },
   });
 
