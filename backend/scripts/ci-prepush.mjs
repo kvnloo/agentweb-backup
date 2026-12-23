@@ -33,7 +33,7 @@ import { MEMORY_PRESSURE_LIMIT, readMemoryPressure, runCheck, takeMachineLock, w
 
 const TSC_BUDGET_MS = Number(process.env.AGENTWEB_PREPUSH_TSC_BUDGET_MS || 4 * 60 * 1000);
 const JEST_BUDGET_MS = Number(process.env.AGENTWEB_PREPUSH_JEST_BUDGET_MS || 6 * 60 * 1000);
-const MEMORY_WAIT_MS = Number(process.env.AGENTWEB_PREPUSH_MEMORY_WAIT_MS || 3 * 60 * 1000);
+const MEMORY_WAIT_MS = Number(process.env.AGENTWEB_PREPUSH_MEMORY_WAIT_MS) || 3 * 60 * 1000;
 const TS_VERSION = '7.1.2';
 const RELATED_CAP = Number(process.env.AGENTWEB_PREPUSH_RELATED_CAP || 150);
 
@@ -263,8 +263,8 @@ async function run(label, cmd, args, { cwd, budgetMs }) {
   const r = await runCheck(cmd, args, { cwd, budgetMs, env: { ...process.env, CI: '1', FORCE_COLOR: '0' } });
   const secs = ((Date.now() - t0) / 1000).toFixed(0);
   if (r.timedOut) {
-    const memory = readMemoryPressure();
-    const cause = memory && Math.max(memory.last10s, memory.last60s) >= MEMORY_PRESSURE_LIMIT
+    const memory = readMemoryPressure({ window: 'last60s' });
+    const cause = memory && memory.last60s >= MEMORY_PRESSURE_LIMIT
       ? `the machine is short of memory: ${memory.group} was stopped waiting for memory ${memory.last60s}% of the last minute. Push again when less is running`
       : 'this is a slow-machine signal';
     fail(`${label} exceeded its ${budgetMs / 1000}s budget. That is not a green; ${cause}.`);

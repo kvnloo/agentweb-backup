@@ -112,6 +112,15 @@ test('readMemoryPressure: reports the worst limited group above this process', (
   assert.deepEqual(readMemoryPressure(tree), { group: 'batch.slice', last10s: 97.1, last60s: 60 });
 });
 
+test('readMemoryPressure: over the last minute, another group can be the worst', () => {
+  const tree = cgroupTree('window', '/batch.slice/push.scope', {
+    '/batch.slice': { high: 4831838208, full: ['5.00', '60.00'] },
+    '/batch.slice/push.scope': { max: 3758096384, full: ['10.00', '10.00'] },
+  });
+  assert.equal(readMemoryPressure(tree).group, 'push.scope');
+  assert.equal(readMemoryPressure({ ...tree, window: 'last60s' }).group, 'batch.slice');
+});
+
 test('readMemoryPressure: groups without a memory limit do not count', () => {
   const tree = cgroupTree('unlimited', '/user.slice', { '/user.slice': { full: ['97.10', '60.00'] } });
   assert.equal(readMemoryPressure(tree), null);

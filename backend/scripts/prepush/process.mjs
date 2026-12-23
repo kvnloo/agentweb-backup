@@ -67,9 +67,9 @@ export const MEMORY_PRESSURE_LIMIT = 15;
 /**
  * How short of memory this process's Linux cgroup is: the share of time, in percent, in which nothing in the group could
  * run because all of it was waiting for memory. Looks at the group and its parents, but only those with a memory limit,
- * and returns the worst one as { group, last10s, last60s }. Returns null when there is no such group.
+ * and returns the worst one over `window` as { group, last10s, last60s }. Returns null when there is no such group.
  */
-export function readMemoryPressure({ membership = '/proc/self/cgroup', cgroups = '/sys/fs/cgroup' } = {}) {
+export function readMemoryPressure({ window = 'last10s', membership = '/proc/self/cgroup', cgroups = '/sys/fs/cgroup' } = {}) {
   const read = (...parts) => { try { return readFileSync(path.join(...parts), 'utf8'); } catch { return ''; } };
   const own = /^0::(\/.*)$/m.exec(read(membership))?.[1];
   if (!own) return null;
@@ -77,9 +77,8 @@ export function readMemoryPressure({ membership = '/proc/self/cgroup', cgroups =
   for (let group = own; ; group = path.dirname(group)) {
     const limited = ['memory.high', 'memory.max'].some((file) => /^\d/.test(read(cgroups, group, file)));
     const full = limited && /^full avg10=([\d.]+) avg60=([\d.]+)/m.exec(read(cgroups, group, 'memory.pressure'));
-    if (full && (!worst || Number(full[1]) > worst.last10s)) {
-      worst = { group: path.basename(group) || '/', last10s: Number(full[1]), last60s: Number(full[2]) };
-    }
+    const reading = full && { group: path.basename(group) || '/', last10s: Number(full[1]), last60s: Number(full[2]) };
+    if (reading && (!worst || reading[window] > worst[window])) worst = reading;
     if (group === path.dirname(group)) return worst;
   }
 }
@@ -88,7 +87,7 @@ export function readMemoryPressure({ membership = '/proc/self/cgroup', cgroups =
  * Waits while the group is short of memory. Resolves to null once it is not (or there is no such group), or to the last
  * reading if it still is after maxWaitMs. The caller must then refuse, not skip the check.
  */
-export async function waitForMemory({ read = readMemoryPressure, maxWaitMs = 3 * 60 * 1000, pollMs = 5000, onWait = () => {} } = {}) {
+export async function waitForMemory({ read = () => readMemoryPressure(), maxWaitMs = 3 * 60 * 1000, pollMs = 5000, onWait = () => {} } = {}) {
   const deadline = Date.now() + maxWaitMs;
   for (let waiting = false; ; waiting = true) {
     const pressure = read();
