@@ -107,15 +107,6 @@ if [ "$sub" = "api" ]; then
     *issues/*/comments*)
       emit_file comments.json comments_exit '[]'
       ;;
-    *pulls/*/commits*)
-      # ENG-3604: the PR's commits, oldest first, already projected to SHAs.
-      emit_file prcommits.txt prcommits_exit ''
-      ;;
-    *commits/*check_name=Opslane*)
-      prior="${sub2#*commits/}"
-      prior="${prior%%/*}"
-      emit_file "opslane_${prior}.json" "opslane_${prior}_exit" '{"total_count":0,"check_runs":[]}'
-      ;;
     *'/commits?sha='*)
       emit_file trunk_commits trunk_commits_exit 'c1'
       ;;
@@ -2274,59 +2265,43 @@ check 'ENG-3522: unreadable comments are ERROR, never PASS' 4 'a QA Fail cannot 
 # ENG-3604 — Opslane skipped this head, but failed an earlier one
 # ---------------------------------------------------------------------------
 
-# skipped_fixture <title at head>: commits old1, old2, HEAD; no earlier verdicts yet
-skipped_fixture() {
+SKIPPED="Opslane didn't verify this commit"
+
+# opslane_comment <updated_at> <text>; the texts below are cut from real comments
+opslane_comment() {
+  jq -nc --arg at "$1" --arg body "$2" \
+    '{user: {login: "opslane[bot]"}, author_association: "NONE", created_at: "2026-12-23T17:00:00Z", updated_at: $at, body: ("<!-- opslane-verify:run=1 sha=abc1234 -->\n" + $body), html_url: ("https://example.test/o/" + $at)}'
+}
+# skip_case <description> <expected exit> <expected output> <comments> [title at head] [labels]
+skip_case() {
   d="$(new_fixture_dir)"
   pr_view "${d}" 'MERGEABLE'
+  jq --argjson l "${6:-[]}" '.labels = $l' "${d}/pr_view.json" >"${d}/v" && mv "${d}/v" "${d}/pr_view.json"
   checkruns "${d}" '[
     {"name":"Detect changed projects","status":"completed","conclusion":"success"},
     {"name":"Backend build","status":"completed","conclusion":"success"},
-    '"$(opslane_run neutral "$1")"'
+    '"$(opslane_run neutral "${5:-${SKIPPED}}")"'
   ]'
-  printf 'old1\nold2\n%s\n' "${HEAD}" >"${d}/prcommits.txt"
+  printf '%s' "$4" >"${d}/comments.json"
+  run_gate "${d}"
+  check "ENG-3604: $1" "$2" "$3"
 }
-# prior_opslane <sha> <conclusion>
-prior_opslane() {
-  printf '{"total_count":1,"check_runs":[{"name":"Opslane","app":{"slug":"opslane"},"status":"completed","conclusion":"%s","completed_at":"2026-12-23T17:39:00Z","details_url":"https://example.test/opslane/%s"}]}' "$2" "$1" >"${d}/opslane_$1.json"
-}
-SKIPPED="Opslane didn't verify this commit"
+OLD_FAIL=$'\n\n---\n\n<sub>The review of `d3cd489`:</sub>\n\n## ❌ 2 problems to fix'
+O_FAIL="$(opslane_comment 2026-12-23T17:10:00Z $'\n## ❌ 2 problems to fix\n\n7 tests')"
+O_STILL="$(opslane_comment 2026-12-23T17:20:00Z $'### Re-checked `ab596c2` after your push: 0 of 1 problem fixed\n\n- ❌ Still failing: [P1] Catalog list comes back empty'"${OLD_FAIL}")"
+O_FIXED="$(opslane_comment 2026-12-23T17:30:00Z $'### Re-checked `020bce1` after your push: 2 of 2 problems fixed\n\n- ✅ Fixed: [P1] The guide'"${OLD_FAIL}")"
+O_P2="$(opslane_comment 2026-12-23T17:30:00Z $'\n## ⚠️ 1 problem worth a look')"
+O_GOOD="$(opslane_comment 2026-12-23T17:30:00Z $'\n## ✅ All looks good')"
 
-skipped_fixture "${SKIPPED}"; prior_opslane old2 failure
-run_gate "${d}"
-check 'ENG-3604: a skipped head after a failed one is FAIL and links the run' 1 'https://example.test/opslane/old2'
-
-skipped_fixture "${SKIPPED}"; prior_opslane old1 failure; prior_opslane old2 neutral
-run_gate "${d}"
-check 'ENG-3604: a second skipped head does not hide the failure' 1 'https://example.test/opslane/old1'
-
-skipped_fixture "${SKIPPED}"; prior_opslane old1 failure; prior_opslane old2 success
-run_gate "${d}"
-check 'ENG-3604: a later pass clears the failure' 0 'VERDICT: PASS'
-
-skipped_fixture "${SKIPPED}"
-run_gate "${d}"
-check 'ENG-3604: a skipped head with no earlier verdict still passes' 0 'VERDICT: PASS'
-
-skipped_fixture 'Nothing to verify in this PR'; prior_opslane old2 failure
-run_gate "${d}"
-check 'ENG-3604: "nothing to verify" is an answer about this head, not a skip' 0 'VERDICT: PASS'
-
-skipped_fixture "${SKIPPED}"; prior_opslane old2 failure
-jq '.labels = [{"name":"opslane:merge-anyway"}]' "${d}/pr_view.json" >"${d}/v" && mv "${d}/v" "${d}/pr_view.json"
-run_gate "${d}"
-check 'ENG-3604: opslane:merge-anyway clears the hold' 0 'VERDICT: PASS'
-
-skipped_fixture "${SKIPPED}"; echo 1 >"${d}/prcommits_exit"
-run_gate "${d}"
-check 'ENG-3604: unreadable commits are ERROR, never PASS' 4 'an earlier Opslane failure cannot be ruled out'
-
-skipped_fixture "${SKIPPED}"; echo 1 >"${d}/opslane_old2_exit"
-run_gate "${d}"
-check 'ENG-3604: an unreadable earlier result is ERROR, never PASS' 4 'an earlier failure cannot be ruled out'
-
-skipped_fixture "${SKIPPED}"; printf '{"message":"Bad credentials"}' >"${d}/opslane_old2.json"
-run_gate "${d}"
-check 'ENG-3604: an unparseable earlier result is ERROR, never PASS' 4 'an earlier failure cannot be ruled out'
+skip_case 'a skipped head after a failed review is FAIL and links it' 1 'https://example.test/o/2026-12-23T17:10:00Z' "[${O_FAIL}]"
+skip_case 'a re-check that still fails a P1 is FAIL' 1 'VERDICT: FAIL' "[${O_STILL}]"
+skip_case 'a re-check that fixed everything passes, with the old review below it' 0 'VERDICT: PASS' "[${O_FIXED}]"
+skip_case 'a P2-only review passes' 0 'VERDICT: PASS' "[${O_P2}]"
+skip_case 'a newer good review clears an older failed one' 0 'VERDICT: PASS' "[${O_GOOD},${O_FAIL}]"
+skip_case 'no Opslane review at all passes' 0 'VERDICT: PASS' '[]'
+skip_case '"nothing to verify" is an answer about this head, not a skip' 0 'VERDICT: PASS' "[${O_FAIL}]" 'Nothing to verify in this PR'
+skip_case 'opslane:merge-anyway clears the hold' 0 'VERDICT: PASS' "[${O_FAIL}]" "Opslane didn't verify this commit" '[{"name":"opslane:merge-anyway"}]'
+skip_case 'a comment in an unknown form is ERROR, never PASS' 4 'a form this gate does not know' "[$(opslane_comment 2026-12-23T17:30:00Z 'Something new')]"
 
 printf '\n%s tests, %s failed\n' "${TESTS_RUN}" "${TESTS_FAILED}"
 [ "${TESTS_FAILED}" -eq 0 ]
