@@ -2,8 +2,18 @@
 const mockUsers: Record<string, any> = {};
 const mockRead = jest.fn();
 jest.mock('../services/db', () => ({ userDb: { getUserById: (id: string) => mockRead(id) } }));
+const mockCreateCode = jest.fn();
+jest.mock('../mcp/oauth/oauthService', () => ({ mcpOAuthService: {
+  getClient: async () => ({ clientId: 'c1', clientName: 'native', redirectUris: ['http://127.0.0.1:49152/callback'] }),
+  takePendingAuthorization: async () => null,
+  createAuthorizationCode: (p: unknown) => mockCreateCode(p),
+} }));
+jest.mock('../services/mcpUsageEventsService', () => ({ classifyMcpClient: () => 'hermes', recordMcpOAuthAuthorized: async () => true }));
 
+import express from 'express';
+import request from 'supertest';
 import jwt from 'jsonwebtoken';
+import { setupMcpOAuth } from '../mcp/oauth/oauthRoutes';
 import { authenticateToken, getUserFromToken } from '../middleware/auth';
 import { getJwtSecret } from '../config/jwt';
 import { mintDelegateToken } from '../services/delegateAccessToken';
@@ -64,4 +74,20 @@ it('a failed read answers as before: no user, or the error for a caller that ask
   mockRead.mockRejectedValue(new Error('throttled'));
   expect(await userOf(login())).toBeUndefined();
   await expect(getUserFromToken(req(login()), { rethrowErrors: true })).rejects.toThrow('throttled');
+});
+
+it('an open login of a frozen account cannot approve an agent or a Zoma plan sign-in', async () => {
+  const app = express();
+  app.use(express.json());
+  setupMcpOAuth(app);
+  mockCreateCode.mockResolvedValue({ code: 'code-1' });
+  const token = login();
+  const approve = () => request(app).post('/oauth/authorize/decision').set('Authorization', `Bearer ${token}`)
+    .send({ client_id: 'c1', redirect_uri: 'http://127.0.0.1:49152/callback', code_challenge: 'x'.repeat(43), code_challenge_method: 'S256', approved: 'true' });
+  mockUsers.cust.isActive = false;
+  expect((await approve()).status).toBe(401);
+  expect(mockCreateCode).not.toHaveBeenCalled();
+  mockUsers.cust.isActive = true;
+  const approved = await approve();
+  expect([approved.status, approved.headers.location]).toEqual([302, 'http://127.0.0.1:49152/callback?code=code-1']);
 });
