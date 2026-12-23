@@ -535,6 +535,15 @@ export const googleCallback = async (
     // requests/emails to the org owner each time they log in.
     const isNewUser = !user;
 
+    // ENG-3620: the same answer a password login gives, before anything is written to the account.
+    if (user?.isActive === false) {
+      return done({
+        statusCode: 403,
+        message: "Account has been deactivated. Please contact support.",
+        code: "account_deactivated",
+      }, null);
+    }
+
     // ENG-3124: state is `<portal>` or `customer~<signed Zoma intent>` (Google sign-in started
     // on the MCP consent page). A Zoma signup returns to the consent/device flow, never Emma.
     const { portal: portalOrigin, zomaSignup, databricksSignup, adVisitId } = parseGoogleOAuthState(req.query.state);
