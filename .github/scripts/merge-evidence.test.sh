@@ -1946,7 +1946,7 @@ PORTAL_DRAFT_RUN_RUNS='[
 run_gate_repo() {
   local dir="$1" repo="$2"
   shift 2
-  LAST_OUTPUT="$(env -u MERGE_EVIDENCE_DRAFT_JOB "$@" \
+  LAST_OUTPUT="$(env -u MERGE_EVIDENCE_DRAFT_JOB -u MERGE_EVIDENCE_BACKEND_JOBS "$@" \
     MERGE_EVIDENCE_MOCK_DIR="${dir}" REPO="${repo}" PR_NUMBER='1364' GH_TOKEN='mock' \
     bash "${GATE_SCRIPT}" 2>&1)"
   LAST_EXIT=$?
@@ -2012,6 +2012,46 @@ checkruns "${d}" "${PORTAL_HEALTHY_RUNS}"
 changed_files "${d}" 'src/pages/Settings.tsx'
 run_gate_repo "${d}" "${PORTAL_REPO}" MERGE_EVIDENCE_DRAFT_JOB='Renamed job'
 check 'ENG-3481: MERGE_EVIDENCE_DRAFT_JOB overrides the portal default and fails closed' 3 "'Renamed job' is not present"
+
+# ---------------------------------------------------------------------------
+# ENG-3587 — the required build job default is per repository
+# ---------------------------------------------------------------------------
+#
+# agentweb-customer-portal#1381 changed only .github/workflows/tests.yml. That
+# path needs a build job to have passed, and the portal has no `Backend build`.
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "${PORTAL_HEALTHY_RUNS}"
+changed_files "${d}" '.github/workflows/tests.yml'
+run_gate_repo "${d}" "${PORTAL_REPO}"
+check 'ENG-3587: a green portal PR that edits tests.yml passes with no override' 0 'VERDICT: PASS'
+
+run_gate_repo "${d}" "${PORTAL_REPO}" MERGE_EVIDENCE_BACKEND_JOBS='Renamed build'
+check 'ENG-3587: MERGE_EVIDENCE_BACKEND_JOBS overrides the portal default and fails closed' 3 'Renamed build (ABSENT)'
+
+for state in skipped cancelled; do
+  d="$(new_fixture_dir)"
+  pr_view "${d}" 'MERGEABLE'
+  checkruns "${d}" "$(printf '%s' "${PORTAL_HEALTHY_RUNS}" | jq --arg s "${state}" 'map(if .name == "test-build" then .conclusion = $s else . end)')"
+  changed_files "${d}" '.github/workflows/tests.yml'
+  run_gate_repo "${d}" "${PORTAL_REPO}"
+  check "ENG-3587: a portal test-build that was ${state} is NO_EVIDENCE" 3 "test-build (${state})"
+done
+
+# `test-build` is not evidence for agentweb, and an unknown repo gets the
+# agentweb default.
+for repo in 'AgentWebPro/agentweb' 'AgentWebPro/some-other-repo'; do
+  d="$(new_fixture_dir)"
+  pr_view "${d}" 'MERGEABLE'
+  checkruns "${d}" '[
+    {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+    {"name":"test-build","status":"completed","conclusion":"success"}
+  ]'
+  changed_files "${d}" '.github/workflows/tests.yml'
+  run_gate_repo "${d}" "${repo}"
+  check "ENG-3587: ${repo} still needs Backend build" 3 'Backend build (ABSENT)'
+done
 
 # ---------------------------------------------------------------------------
 # ENG-3493 — a draft-time run can have the higher check-suite id
