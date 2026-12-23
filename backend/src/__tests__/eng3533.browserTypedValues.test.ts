@@ -1,0 +1,105 @@
+/**
+ * ENG-3533: a failed browser form call stored the typed password in Dev-AW-LoopEvents, because the
+ * recorder masked by key name and form fields arrive as `{ name, ref, value }`.
+ */
+import { AgentRunRecorder } from '../loops/instances/agent-mode/runRecorder';
+import type { DynamoAttributeMap, DynamoPort } from '../loops/core/ports';
+
+const PASSWORD = `Made-up"Pa'ss$1\\9`;
+const FILL = 'playwright_browser_fill_form';
+const TYPE = 'playwright_browser_type';
+
+async function recordFailure(toolName: string, args: unknown, error: unknown = new Error('Ref not found')) {
+  const items: DynamoAttributeMap[] = [];
+  const port: DynamoPort = {
+    putItem: jest.fn(async (_table: string, item: DynamoAttributeMap) => { items.push(item); }),
+    getItem: jest.fn(async () => null),
+    query: jest.fn(async () => ({ items: [] })),
+  };
+  await new AgentRunRecorder(port, { now: () => new Date('2026-12-23T00:00:00Z') }).toolFailed('run-1', { toolName, error, args });
+  const dimensions = (items[0] as any).dimensions;
+  return { dimensions, args: dimensions.failedArgsJson && JSON.parse(dimensions.failedArgsJson), row: JSON.stringify(items[0]) };
+}
+
+describe('typed browser values never reach the failed-call row', () => {
+  it.each([
+    ['fields with a ref', { fields: [{ name: 'Password', ref: 'e12', type: 'textbox', value: PASSWORD }] }],
+    ['fields with a selector', { fields: [{ name: 'Password', selector: '#pw', value: PASSWORD }] }],
+    ['fields with only a name', { fields: [{ name: 'Password', value: PASSWORD }] }],
+    ['elements with a ref', { elements: [{ element: 'Password', ref: 'e12', value: PASSWORD }] }],
+    ['elements with a selector', { elements: [{ selector: '#pw', text: PASSWORD }] }],
+    ['elements with only a name', { elements: [{ name: 'Password', value: PASSWORD }] }],
+    ['a value key nobody expected', { fields: [{ name: 'Password', ref: 'e12', fill_with: PASSWORD }] }],
+    ['typed text under "type"', { fields: [{ name: 'Password', ref: 'e12', type: PASSWORD }] }],
+    ['the field list as a JSON string', { fields: JSON.stringify([{ name: 'Password', ref: 'e12', value: PASSWORD }]) }],
+    ['a field list that is not valid JSON', { fields: `[{name: Password, value: ${PASSWORD}` }],
+  ])('%s', async (_label, args) => {
+    const { row } = await recordFailure(FILL, args);
+    expect(row).not.toContain('Made-up');
+    expect(row).toContain('[redacted]');
+  });
+
+  it('playwright_browser_type', async () => {
+    const { args, row } = await recordFailure(TYPE, { element: 'Password', ref: 'e12', text: PASSWORD, submit: true });
+    expect(row).not.toContain('Made-up');
+    expect(args).toEqual({ element: 'Password', ref: 'e12', text: '[redacted]', submit: true });
+  });
+
+  it('masks a numeric code', async () => {
+    const { args } = await recordFailure(TYPE, { ref: 'e3', text: 481516 });
+    expect(args.text).toBe('[redacted]');
+  });
+
+  it('keeps what is needed to diagnose the failure', async () => {
+    const { args } = await recordFailure(FILL, {
+      fields: [
+        { name: 'Password', ref: 'e12', selector: '#pw', type: 'textbox', value: PASSWORD },
+        { name: 'Remember me', ref: 'e13', type: 'checkbox', value: true },
+      ],
+    });
+    expect(args).toEqual({
+      fields: [
+        { name: 'Password', ref: 'e12', selector: '#pw', type: 'textbox', value: '[redacted]' },
+        { name: 'Remember me', ref: 'e13', type: 'checkbox', value: true },
+      ],
+    });
+  });
+});
+
+describe('typed browser values never reach the stored error message', () => {
+  const fields = { fields: [{ name: 'Password', ref: 'e12', value: PASSWORD }] };
+
+  it.each([
+    ['as typed', `Could not type ${PASSWORD} into e12`],
+    ['quoted as JSON', `Invalid input: ${JSON.stringify({ value: PASSWORD })}`],
+    ['quoted in a locator call', `locator.fill('${PASSWORD.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}') timed out`],
+  ])('%s', async (_label, message) => {
+    const { dimensions } = await recordFailure(FILL, fields, new Error(message));
+    expect(dimensions.errorMessage).not.toContain('Made-up');
+    expect(dimensions.errorMessage).toContain('[redacted]');
+  });
+
+  it('when the 300-character cut falls inside the password', async () => {
+    const { dimensions } = await recordFailure(FILL, fields, `${'x'.repeat(292)}${PASSWORD}`);
+    expect(dimensions.errorMessage).not.toContain('Made');
+  });
+
+  it('a short value is masked on its own but not inside other words', async () => {
+    const { dimensions } = await recordFailure(TYPE, { ref: 'e3', text: 'a' }, 'Cannot type "a" into a text area');
+    expect(dimensions.errorMessage).toBe('Cannot type "[redacted]" into [redacted] text area');
+  });
+});
+
+it('stores neither the arguments nor the message when they cannot be masked', async () => {
+  const args = { fields: [{ name: 'Password', get value(): string { throw new Error('unreadable'); } }] };
+  const { dimensions } = await recordFailure(FILL, args, new Error(`Could not type ${PASSWORD}`));
+  expect(dimensions.failedArgsJson).toBeUndefined();
+  expect(dimensions.errorMessage).toBe('[redacted: could not be masked]');
+});
+
+it('leaves other tools alone', async () => {
+  const input = { filters: [{ field: 'status', value: 'ACTIVE' }], text: 'hello' };
+  const { args, dimensions } = await recordFailure('call_meta_marketing_api', input, new Error('ACTIVE is not allowed'));
+  expect(args).toEqual(input);
+  expect(dimensions.errorMessage).toBe('ACTIVE is not allowed');
+});

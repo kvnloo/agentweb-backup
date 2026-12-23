@@ -51,6 +51,7 @@ import { shouldForceScheduledAutocomplete } from './agentMode/core/scheduledAuto
 import { rankMemoriesByRelevance, buildMemoryContextMessage } from '../utils/memoryRanking';
 import { embedText } from '../utils/embeddings';
 import { toolResultError } from '../utils/toolResultError';
+import { maskBrowserTypedValues } from '../utils/browserTypedValues';
 import { buildIterationLimitReport } from './agentMode/core/iterationLimitReport';
 import { requiredToolsBudgetNote, uncalledRequiredTools } from './agentMode/core/stepBudgetRequiredTools';
 import { recordSessionBreakerShadowTurn, shadowTurnCostUsd } from './sessionBreakerShadow';
@@ -911,10 +912,10 @@ function summarizeToolArgKeys(
 function summarizeToolArgs(
   toolResults: Array<{ toolCall: any; functionArgs?: any }>,
 ): string {
-  const safe = toolResults.map((r) => ({
-    tool: r.toolCall?.function?.name ?? 'unknown',
-    args: redactTelemetryValue(r.functionArgs),
-  }));
+  const safe = toolResults.map((r) => {
+    const tool = r.toolCall?.function?.name ?? 'unknown';
+    return { tool, args: redactTelemetryValue(maskBrowserTypedValues(tool, r.functionArgs).args) };
+  });
   const json = JSON.stringify(safe);
   return json.length > AGENT_RUNTIME_ARG_PREVIEW_MAX_CHARS
     ? `${json.slice(0, AGENT_RUNTIME_ARG_PREVIEW_MAX_CHARS - 3)}...`

@@ -1,0 +1,84 @@
+/**
+ * Masks what the agent typed into a web page before a browser tool call reaches telemetry (ENG-3533).
+ *
+ * Form fields arrive as `{ name, ref, value }`, so a password sits under a key that does not look
+ * secret. Models also invent argument names, so this keeps the keys that describe a field and masks
+ * every other value, instead of listing the keys that may hold typed text.
+ */
+
+const TYPING_TOOL = /(?:^|_)browser_(?:fill_form|type)$/;
+
+/** Keys that say which field was meant. `element`, `label`, `description` and `field` are names models use for `name`. */
+const DESCRIPTIVE_KEYS = new Set(['name', 'ref', 'selector', 'element', 'label', 'description', 'field']);
+/** `type` is kept only when it is a kind of control: a model can also put the typed text there. */
+const CONTROL_TYPES = new Set([
+  'textbox', 'checkbox', 'radio', 'combobox', 'slider',
+  'text', 'textarea', 'input', 'select', 'password', 'email', 'number', 'tel', 'url', 'search',
+]);
+
+const MASK = '[redacted]';
+
+export interface MaskedBrowserArgs {
+  args: unknown;
+  /** The values that were masked, so the same text can be removed from an error message. */
+  typedValues: string[];
+}
+
+export function maskBrowserTypedValues(toolName: string, args: unknown): MaskedBrowserArgs {
+  if (!TYPING_TOOL.test(toolName)) return { args, typedValues: [] };
+  const typed = new Set<string>();
+  const seen = new WeakSet<object>();
+
+  const mask = (value: unknown, key?: string): unknown => {
+    if (value === null || value === undefined || typeof value === 'boolean') return value;
+    if (typeof value === 'object') {
+      if (seen.has(value)) return MASK;
+      seen.add(value);
+      if (Array.isArray(value)) return value.map((item) => mask(item));
+      return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, mask(v, k)]));
+    }
+    const text = String(value);
+    if (key && DESCRIPTIVE_KEYS.has(key)) return value;
+    if (key === 'type' && CONTROL_TYPES.has(text.toLowerCase())) return value;
+    // Models sometimes send the whole field list as a JSON string.
+    const parsed = parseContainer(text);
+    if (parsed) return mask(parsed);
+    // A checkbox state is not typed text, and "true" would be masked all over an error message.
+    if (text.trim() && !/^(?:true|false)$/i.test(text.trim())) typed.add(text);
+    return MASK;
+  };
+
+  return { args: mask(args), typedValues: [...typed] };
+}
+
+/** Removes typed values from an error message, also where they are quoted as JSON or as a Playwright locator call. */
+export function maskTypedValuesInText(text: string, typedValues: readonly string[]): string {
+  const forms = new Set<string>();
+  for (const value of typedValues) {
+    for (const form of [value, value.trim()]) {
+      const json = JSON.stringify(form).slice(1, -1);
+      forms.add(form);
+      forms.add(json);
+      forms.add(json.replace(/\\"/g, '"').replace(/'/g, "\\'"));
+    }
+  }
+  // One pass, longest first: a value that contains another is masked whole, and masks are not masked again.
+  const alternatives = [...forms].filter(Boolean).sort((a, b) => b.length - a.length).map(wholeWordWhenShort);
+  return alternatives.length === 0 ? text : text.replace(new RegExp(alternatives.join('|'), 'gu'), MASK);
+}
+
+/** A one to three character value is masked only on its own, so typing "a" does not blank every "a" in the message. */
+function wholeWordWhenShort(form: string): string {
+  const escaped = form.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
+  return form.length < 4 ? `(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])` : escaped;
+}
+
+function parseContainer(text: string): object | undefined {
+  if (!/^\s*[[{]/.test(text)) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
