@@ -180,10 +180,6 @@ def get_smtp_pass() -> str:
     return _env_or_json_secret('SMTP_PASS', 'smtp', 'pass')
 
 
-def get_google_search_api_key() -> str:
-    return _env_or_string_secret('GOOGLE_SEARCH_API_KEY', 'google-search')
-
-
 def get_runway_api_key() -> str:
     return _env_or_string_secret('RUNWAY_API_KEY', 'runway')
 
