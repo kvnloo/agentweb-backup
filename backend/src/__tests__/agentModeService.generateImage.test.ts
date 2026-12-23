@@ -285,6 +285,35 @@ describe('AgentModeService - generate_image function', () => {
   });
 
   describe('Model Parameter Handling', () => {
+    it.each([
+      ['gemini-3-pro-image-preview', 'gemini-3-pro-image'],
+      ['gemini-3.1-flash-image-preview', 'gemini-3.1-flash-image'],
+      ['gpt-image-2', 'gpt-image-2'],
+    ])('names the model that made the image: %s is recorded as %s (ENG-3568)', async (requested, recorded) => {
+      mockImageService.generateImage.mockResolvedValue({
+        success: true, imageUrl: 'https://example.com/image.png', filename: 'test.png',
+      });
+
+      const result = await (agentModeService as any).generateImage(
+        'Test prompt', 'test.png', '1024:1024', 'medium', [], 'user123', 'session123', requested, undefined, undefined, 'ad');
+
+      expect(result.imageModel).toBe(recorded);
+      expect(enqueueAutoHumanEvalSpy).toHaveBeenCalledWith(expect.objectContaining({
+        outputSummary: expect.stringContaining(`Model: ${recorded}.`),
+      }));
+    });
+
+    it('records the GA id when the admin default is a retired preview id (ENG-3568)', async () => {
+      mockImageService.generateImage.mockResolvedValue({
+        success: true, imageUrl: 'https://example.com/image.png', filename: 'test.png',
+      });
+
+      const result = await (agentModeService as any).generateImage(
+        'Test prompt', 'test.png', '1024:1024', 'medium', [], 'user123', 'session123', undefined, undefined, undefined, 'ad');
+
+      expect(result.imageModel).toBe('gemini-3.1-flash-image');
+    });
+
     it('should pass imageModel parameter to imageService', async () => {
       mockImageService.generateImage.mockResolvedValue({
         success: true,
