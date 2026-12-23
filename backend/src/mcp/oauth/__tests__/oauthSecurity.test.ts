@@ -314,6 +314,7 @@ describe('how long a connection lasts (ENG-3614)', () => {
   });
   test('used tokens are kept for as long as the connection can last, so a late replay is still seen', async () => {
     const p = await signIn(); const second = await useUntil(p.refreshToken, 1, 1, 1);
+    row(p.accessToken).expiresAt = Math.floor(start / 1000) + 30 * DAY; // as written before ENG-3614
     await useUntil(second.refresh_token, 20, 20, 1);
     for (const t of [p.accessToken, second.access_token]) expect(row(t).expiresAt).toBe(Math.floor(start / 1000) + 365 * DAY);
   });

@@ -645,7 +645,6 @@ export class McpOAuthService {
       ':familyLimit': familyLimit,
     };
     // The root carries the family deadline, so it moves in the same transaction as the rotation.
-    const extendRoot = 'refreshExpiresAt = :familyExpiresAt';
     const isRoot = familyId === record.tokenHash;
     if (isRoot) {
       conditions.push('familyRevoked = :unused');
@@ -654,15 +653,15 @@ export class McpOAuthService {
     const TransactItems: AWS.DynamoDB.DocumentClient.TransactWriteItemList = [
       { Update: { TableName: this.tokensTable, Key: { tokenHash: record.tokenHash },
         // Keep the consumed row (TTL) as long as the family can last, or a late replay would go unnoticed.
-        UpdateExpression: `SET revoked = :used, revokedAtSec = :now, expiresAt = :familyLimit${isRoot ? `, ${extendRoot}` : ''}`, ConditionExpression: conditions.join(' AND '), ExpressionAttributeValues: values } },
+        UpdateExpression: `SET revoked = :used, revokedAtSec = :now, expiresAt = :familyLimit${isRoot ? ', refreshExpiresAt = :familyExpiresAt' : ''}`, ConditionExpression: conditions.join(' AND '), ExpressionAttributeValues: values } },
       { Put: { TableName: this.tokensTable, Item: successor, ConditionExpression: 'attribute_not_exists(tokenHash)' } },
     ];
     if (!isRoot) {
       TransactItems.push({ Update: {
         TableName: this.tokensTable, Key: { tokenHash: familyId },
-        UpdateExpression: `SET ${extendRoot}`,
+        UpdateExpression: 'SET refreshExpiresAt = :familyExpiresAt, expiresAt = :familyLimit',
         ConditionExpression: 'familyRevoked = :unused AND refreshExpiresAt > :now',
-        ExpressionAttributeValues: { ':unused': false, ':now': now, ':familyExpiresAt': familyExpiresAt },
+        ExpressionAttributeValues: { ':unused': false, ':now': now, ':familyExpiresAt': familyExpiresAt, ':familyLimit': familyLimit },
       } });
     }
     if (isEvaluationUser(record.userId)) TransactItems.push(activeEvaluationCondition(record.userId, TABLE_PREFIX));
