@@ -93,6 +93,12 @@ const META_BILLING_NEXT =
   'They add it at https://business.facebook.com/billing_hub/payment_settings for this ad account. Then call zoma_status with wait=true, ' +
   'waiting_for=meta_payment_method and account_id set to this ad account: it returns when Meta has the payment method; then retry.';
 
+/**
+ * ENG-3574: a call the tool cannot take: an action it does not have (the list can name PREVIEW, the ad preview read)
+ * or confirm / preview_token on a tool without a preview. A fresh change preview fixes neither.
+ */
+const WRONG_CALL = /\baction must be one of\b|\bis read-only and does not take\b|\btakes no confirm\b/i;
+
 /** Next step after a refused / failed call, from its message. */
 export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions = {}): string {
   const step = baseErrorNextStep(message, options);
@@ -135,6 +141,7 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
     return 'Tell the user their LinkedIn Ads connection needs to be reconnected; call zoma_status to see the state of the connection.';
   }
   if (DIRECTORY_PLAN_NEEDED.test(message)) return DIRECTORY_PLAN_NEXT;
+  if (WRONG_CALL.test(message)) return OTHER_NEXT;
   if (/preview_token|PREVIEW/i.test(message)) {
     return 'Call again without confirm to get a fresh PREVIEW, show it to the user, and confirm only after they approve it.';
   }
