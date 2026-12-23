@@ -774,6 +774,8 @@ export async function executeXAdsWrite(
 
   // Independent read-back.
   const result: Record<string, unknown> = { success: false, op: v.op };
+  // Set before the read-back, which can fail: X already refused the targeting.
+  if (targetingRejected) result.targeting_error = `The line item was created PAUSED but its targeting was not set: ${targetingError}`;
   let verification: WriteVerification = 'UNCONFIRMED';
   try {
     if (v.op === 'PROMOTED_TWEET CREATE') {
@@ -824,7 +826,6 @@ export async function executeXAdsWrite(
       if (v.op === 'LINE_ITEM CREATE' && v.targeting.length && id) {
         if (targetingRejected) {
           verification = 'MISMATCH';
-          result.targeting_error = `The line item was created PAUSED but its targeting was not set: ${targetingError}`;
         } else {
           const criteria = await deps.listAll({ credentials: session.credentials, fetchImpl: session.fetchImpl, path: `/accounts/${acct}/targeting_criteria`, query: { line_item_ids: id } });
           const have = new Set(criteria.filter((c) => !c.deleted).map((c) => `${c.targeting_type}:${String(c.targeting_value).toLowerCase()}`));
