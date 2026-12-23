@@ -21,6 +21,17 @@ async function recordFailure(toolName: string, args: unknown, error: unknown = n
   return { dimensions, args: dimensions.failedArgsJson && JSON.parse(dimensions.failedArgsJson), row: JSON.stringify(items[0]) };
 }
 
+it.each([
+  ['one long text', 'hunter22 '.repeat(20_000)],
+  ['JSON with many words', JSON.stringify(Array.from({ length: 10_000 }, (_, i) => `hunter${i}`))],
+  ['JSON with many short words', JSON.stringify([...Array.from({ length: 10_000 }, (_, i) => i.toString(36)), 'hunter22'])],
+])('a very long typed text is masked and its row is kept: %s', async (_label, text) => {
+  const { args, dimensions } = await recordFailure(TYPE, { ref: 'target', text }, new Error(`Could not type "${text}" or "hunter22"`));
+  expect(args).toEqual({ ref: 'target', text: '[redacted]' });
+  expect(dimensions.errorMessage).toMatch(/^Could not type "\[redacted\]"/);
+  expect(dimensions.errorMessage).not.toContain('hunter1');
+});
+
 describe('typed browser values never reach the failed-call row', () => {
   it.each([
     ['fields with a ref', { fields: [{ name: 'Password', ref: 'e12', type: 'textbox', value: PASSWORD }] }],
