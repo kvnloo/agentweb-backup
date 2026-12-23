@@ -414,6 +414,19 @@ describe('handleCheckoutSessionCompleted — Max/custom price (ENG-3575)', () =>
     expect(written()).toMatchObject({ stripe_customer_id: 'cus_x', stripe_subscription_id: 'sub_x' });
   });
 
+  it('stores the link when the subscription cannot be fetched, errors, and sets the plan on the retry', async () => {
+    mockStripe.subscriptions.retrieve
+      .mockRejectedValueOnce(new Error('stripe unavailable'))
+      .mockResolvedValue(makeSub({ id: 'price_max', metadata: { plan: 'Max' } }));
+    await expect(handleCheckoutSessionCompleted(session)).rejects.toThrow('stripe unavailable');
+    expect(written()).toMatchObject({ stripe_customer_id: 'cus_x', stripe_subscription_id: 'sub_x' });
+    expect(written()).not.toHaveProperty('subscriptionType');
+    expect(warn.mock.calls.some(([m]) => m.includes('names no plan'))).toBe(false);
+
+    await handleCheckoutSessionCompleted(session);
+    expect(written()).toMatchObject({ subscriptionType: 'Max', allowedPages: ['max'] });
+  });
+
   it('does not grant a labelled plan from a subscription that has already ended', async () => {
     mockStripe.subscriptions.retrieve.mockResolvedValue({ ...makeSub({ id: 'price_max', metadata: { plan: 'Max' } }), status: 'canceled' });
     await handleCheckoutSessionCompleted(session);

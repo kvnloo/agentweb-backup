@@ -1094,6 +1094,7 @@ export async function handleCheckoutSessionCompleted(session: any): Promise<void
   let actualStatus = 'active';
   let currentPeriodEnd: string | undefined;
   let subscription: any = null;
+  let subscriptionFetchError: unknown;
   if (stripeSubscriptionId) {
     try {
       const s = getStripeOrThrow();
@@ -1102,6 +1103,7 @@ export async function handleCheckoutSessionCompleted(session: any): Promise<void
       currentPeriodEnd = getSubscriptionPeriodEndIso(subscription);
     } catch (err) {
       console.warn(`Could not fetch subscription ${stripeSubscriptionId} for status:`, err);
+      subscriptionFetchError = err;
     }
   }
 
@@ -1137,7 +1139,9 @@ export async function handleCheckoutSessionCompleted(session: any): Promise<void
   await userDb.updateUser(user.userId, updateData);
 
   // ENG-3575: Max and custom prices. A failing lookup propagates, so Stripe
-  // redelivers the event; the link above is already stored by then.
+  // redelivers the event; the link above is already stored by then. The same
+  // goes for a failed subscription fetch that left the price unknown.
+  if (!price && subscriptionFetchError) throw subscriptionFetchError;
   let endedDuringLookup = false;
   if (!subscriptionType) {
     const labelledType = price ? await resolveTierForSubscription(price, subscription) : null;
