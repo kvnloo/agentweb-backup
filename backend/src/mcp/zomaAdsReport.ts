@@ -285,7 +285,8 @@ export async function noteCampaignsNotInAccount(
     ? await campaignsMissingFromAccount(requested, accountId, token, deps)
     : { campaign_ids_not_checked: requested };
   const sentences = missingCampaignSentences(missing);
-  return { ...result, ...missing, ...(sentences.length ? { message: [result.message, ...sentences].filter(Boolean).join(' ') } : {}) };
+  const before = typeof result.message === 'string' ? result.message.replace(/[^.!?]$/, '$&.') : ''; // the tool's own message has no full stop
+  return { ...result, ...missing, ...(sentences.length ? { message: [before, ...sentences].filter(Boolean).join(' ') } : {}) };
 }
 
 export async function runZomaAdsReport(
