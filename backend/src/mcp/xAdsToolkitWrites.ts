@@ -48,7 +48,7 @@
  */
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
-import { xAdsListAll, xAdsRequest, xAdsRows, XAdsApiError, type XAdsRequestOptions } from '../services/xAdsClient';
+import { xAdsListAll, xAdsObject, xAdsRequest, xAdsRows, XAdsApiError, type XAdsRequestOptions } from '../services/xAdsClient';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { formatMicros, googleSpendCeilingPolicyFromEnv, majorToMicros, spendCeilingRefusalMessage } from './googleToolkitWrites';
 import { X_MEDIA_MAX_GIF_BYTES, X_MEDIA_MAX_IMAGE_BYTES, X_MEDIA_MAX_VIDEO_BYTES, xAdsMediaEnabled, xAdsMediaEnabledForUser } from './zomaToolDefinitions';
@@ -478,9 +478,8 @@ export async function executeXAdsWrite(
 
   const read = async (kind: 'funding_instrument' | 'campaign' | 'line_item', id: string) => {
     try {
-      const body = await call({ path: `/accounts/${acct}/${PATH[kind]}/${encodeURIComponent(id)}` });
-      const row = body?.data;
-      return row && !row.deleted ? row : null;
+      const row = xAdsObject(await call({ path: `/accounts/${acct}/${PATH[kind]}/${encodeURIComponent(id)}` }));
+      return row.deleted ? null : row;
     } catch (error) {
       if (error instanceof XAdsApiError && error.status === 404) return null;
       throw error;
@@ -495,8 +494,8 @@ export async function executeXAdsWrite(
   /** A media library entry, or null when this account's library does not have it. */
   const readMedia = async (key: string) => {
     try {
-      const row = (await call({ path: `/accounts/${acct}/media_library/${encodeURIComponent(key)}` }))?.data;
-      return row && !row.deleted ? row : null;
+      const row = xAdsObject(await call({ path: `/accounts/${acct}/media_library/${encodeURIComponent(key)}` }));
+      return row.deleted ? null : row;
     } catch (error) {
       if (error instanceof XAdsApiError && error.status === 404) return null;
       throw error;
