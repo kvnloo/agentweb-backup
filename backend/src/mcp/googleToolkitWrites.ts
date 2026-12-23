@@ -910,6 +910,7 @@ const failedResult = (step: string, result: any) => ({
   status: 'FAILED', success: false, failed_step: step,
   message: String(result?.error || result?.message || 'Google Ads did not apply the change.'),
   ...(result?.errorCode ? { errorCode: result.errorCode } : {}),
+  ...(result?.authError ? { authError: true } : {}),
   ...(result?.code ? { code: result.code } : {}),
   ...(result?.blocked ? { blocked: true, reason: result.reason } : {}),
 });

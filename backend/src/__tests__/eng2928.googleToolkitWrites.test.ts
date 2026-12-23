@@ -368,6 +368,9 @@ describe('ENG-2928 assets (non-spending: no preview token)', () => {
     const rejected = writeDeps({ dispatch: jest.fn().mockResolvedValue({ success: false, code: 400, errorCode: 'IMAGE_TOO_LARGE', error: 'IMAGE_TOO_LARGE: The file is too large.' }) });
     expect(await executeGoogleToolkitWrite('u1', args, 'USD', rejected)).toMatchObject({ status: 'FAILED', failed_step: 'UPLOAD ASSET', errorCode: 'IMAGE_TOO_LARGE', code: 400 });
 
+    const signedOut = writeDeps({ dispatch: jest.fn().mockResolvedValue({ success: false, authError: true, error: 'Reconnect Google Ads in Settings.' }) });
+    expect(await executeGoogleToolkitWrite('u1', args, 'USD', signedOut)).toMatchObject({ status: 'FAILED', authError: true });
+
     const privateUrl = writeDeps({ resolveImageUrl: jest.fn().mockRejectedValue(new MetaToolkitRefusal('That URL does not point to a public address.')) });
     await expect(executeGoogleToolkitWrite('u1', args, 'USD', privateUrl)).rejects.toThrow(/public address/);
     expect(privateUrl.dispatch).not.toHaveBeenCalled();
