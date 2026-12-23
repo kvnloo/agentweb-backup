@@ -104,6 +104,24 @@ describe('typed browser values never reach the stored error message', () => {
     expect(dimensions.errorMessage).not.toContain('Made');
   });
 
+  it.each([
+    ['in the middle', '{"ref":"e1","text":hunter22}'],
+    ['from the start', 'hunter22'],
+    ['before a line break', '{"text":\n"hunter22" hunter22\n}'],
+  ])('when the arguments are not valid JSON and the parser quotes them: %s', async (_label, sent) => {
+    let message = '';
+    try { JSON.parse(sent); } catch (error) { message = `Failed to parse arguments: ${(error as Error).message}`; }
+    const { dimensions } = await recordFailure(TYPE, undefined, new Error(message));
+    expect(dimensions.errorMessage).toMatch(/^Failed to parse arguments: /);
+    expect(dimensions.errorMessage).not.toContain('hunter');
+    expect(dimensions.errorMessage).toContain('JSON');
+  });
+
+  it('keeps a message without arguments that quotes nothing', async () => {
+    const { dimensions } = await recordFailure(TYPE, undefined, new Error('Browser is not available'));
+    expect(dimensions.errorMessage).toBe('Browser is not available');
+  });
+
   it('a short value is masked on its own but not inside other words', async () => {
     const { dimensions } = await recordFailure(TYPE, { ref: 'e3', text: 'a' }, 'Cannot type "a" into a text area');
     expect(dimensions.errorMessage).toBe('Cannot type "[redacted]" into [redacted] text area');

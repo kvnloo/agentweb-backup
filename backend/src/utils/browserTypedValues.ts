@@ -24,12 +24,13 @@ const MASK = '[redacted]';
 
 export interface MaskedBrowserArgs {
   args: unknown;
-  /** The values that were masked, so the same text can be removed from an error message. */
-  typedValues: string[];
+  /** Removes the same typed text from the call's error message. */
+  maskText: (text: string) => string;
 }
 
 export function maskBrowserTypedValues(toolName: string, args: unknown): MaskedBrowserArgs {
-  if (!TYPING_TOOL.test(toolName)) return { args, typedValues: [] };
+  if (!TYPING_TOOL.test(toolName)) return { args, maskText: (text) => text };
+  if (args === null || args === undefined) return { args, maskText: maskParserQuote };
   const typed = new Set<string>();
   const seen = new WeakSet<object>();
   const descriptions: Array<{ holder: Record<string, unknown>; key: string; text: string }> = [];
@@ -59,14 +60,19 @@ export function maskBrowserTypedValues(toolName: string, args: unknown): MaskedB
   };
 
   const masked = mask(args);
-  const typedValues = [...typed];
+  const maskText = typedValuesMasker(typed);
   // Models also repeat the typed text in the description: "Password field, type hunter2".
-  for (const { holder, key, text } of descriptions) holder[key] = maskTypedValuesInText(text, typedValues);
-  return { args: masked, typedValues };
+  for (const { holder, key, text } of descriptions) holder[key] = maskText(text);
+  return { args: masked, maskText };
 }
 
-/** Removes typed values from an error message, also where they are quoted as JSON or as a Playwright locator call. */
-export function maskTypedValuesInText(text: string, typedValues: readonly string[]): string {
+/** Arguments that are not valid JSON never become an object, but the parser's message quotes a part of them. */
+function maskParserQuote(text: string): string {
+  return text.replace(/^(Failed to parse arguments: )?[\s\S]*(?= is not valid JSON)/, `$1${MASK}`);
+}
+
+/** Finds typed values in a text, also where they are quoted as JSON or as a Playwright locator call. */
+function typedValuesMasker(typedValues: Iterable<string>): (text: string) => string {
   const forms = new Set<string>();
   for (const value of typedValues) {
     for (const form of [value, value.trim()]) {
@@ -78,7 +84,9 @@ export function maskTypedValuesInText(text: string, typedValues: readonly string
   }
   // One pass, longest first: a value that contains another is masked whole, and masks are not masked again.
   const alternatives = [...forms].filter(Boolean).sort((a, b) => b.length - a.length).map(wholeWordWhenShort);
-  return alternatives.length === 0 ? text : text.replace(new RegExp(alternatives.join('|'), 'gu'), MASK);
+  if (alternatives.length === 0) return (text) => text;
+  const pattern = new RegExp(alternatives.join('|'), 'gu');
+  return (text) => text.replace(pattern, MASK);
 }
 
 /** A one to three character value is masked only on its own, so typing "a" does not blank every "a" in the message. */

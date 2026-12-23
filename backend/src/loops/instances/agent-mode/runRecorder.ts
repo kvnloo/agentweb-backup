@@ -31,7 +31,7 @@ import { asSubjectId } from '../../core/types';
 import { eventToItem, LOOP_EVENTS_TABLE } from '../../core/sensors/eventTableEventSource';
 import { classifyToolErrorClass } from '../../../utils/toolErrorClassifier';
 import { classifyToolFailureType } from '../../../utils/toolFailureType';
-import { maskBrowserTypedValues, maskTypedValuesInText } from '../../../utils/browserTypedValues';
+import { maskBrowserTypedValues } from '../../../utils/browserTypedValues';
 import { AGENT_MODE_LOOP_ID } from './eventTypes';
 import {
   EVT_CLAIM_CHECK_ERROR,
@@ -459,11 +459,11 @@ function errorMessageOf(error: unknown): string {
 /** The arguments and error message of a failed call, without text the agent typed into a page (ENG-3533). */
 function failureText(toolName: string, rawArgs: unknown, error: unknown): { failedArgsJson?: string; errorMessage: string } {
   try {
-    const { args, typedValues } = maskBrowserTypedValues(toolName, rawArgs);
+    const { args, maskText } = maskBrowserTypedValues(toolName, rawArgs);
     return {
       failedArgsJson: serializeFailedArgs(args),
       // Mask before the cut: half a password at the end would no longer match.
-      errorMessage: maskTypedValuesInText(fullErrorMessageOf(error), typedValues).slice(0, 300),
+      errorMessage: maskText(fullErrorMessageOf(error)).slice(0, 300),
     };
   } catch {
     // Telemetry must never throw, and unmasked text must not be stored instead.
