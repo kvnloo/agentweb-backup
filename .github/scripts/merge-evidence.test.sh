@@ -2077,13 +2077,13 @@ deploys() {
   printf '[%s]\n' "$2" >"$1/runlist.json"
   printf 'c3\nc2\nc1\n' >"$1/trunk_commits"
 }
-green_pr() {
+trunk_case_pr() {
   d="$(new_fixture_dir)"
   pr_view "${d}" 'MERGEABLE' false OPEN "${HEAD}" CLEAN "${1:-main}"
   checkruns "${d}" "${HEALTHY_RUNS}"
 }
 
-green_pr
+trunk_case_pr
 deploys "${d}" "$(deploy_run 32 completed failure c3),$(deploy_run 31 completed success c2)"
 run_gate "${d}"
 check 'ENG-837: a green PR is refused when the last deploy of main failed' 6 'VERDICT: TRUNK_BROKEN'
@@ -2095,7 +2095,7 @@ check 'ENG-837: and the reason is printed' 0 'OVERRIDDEN: the deploy check on ma
 check 'ENG-837: with its text' 0 'reverts the change that broke the deploy'
 
 for conclusion in timed_out startup_failure; do
-  green_pr
+  trunk_case_pr
   deploys "${d}" "$(deploy_run 32 completed "${conclusion}" c3)"
   run_gate "${d}"
   check "ENG-837: a deploy that ended ${conclusion} counts as failed" 6 'TRUNK_BROKEN'
@@ -2103,47 +2103,47 @@ done
 
 # The usual state right after a merge: the newest deploy runs, the one before it
 # was replaced in the queue, an older one shipped.
-green_pr
+trunk_case_pr
 deploys "${d}" "$(deploy_run 33 in_progress '' c3),$(deploy_run 32 completed cancelled c2),$(deploy_run 31 completed success c1)"
 run_gate "${d}"
 check 'ENG-837: a running or replaced deploy does not hold a merge' 0 'the last deploy of main that finished did not fail: https://example.test/runs/31'
 
-green_pr
+trunk_case_pr
 deploys "${d}" "$(deploy_run 33 in_progress '' c3),$(deploy_run 32 completed cancelled c2),$(deploy_run 31 completed failure c1)"
 run_gate "${d}"
 check 'ENG-837: a running or replaced deploy does not hide an older failure' 6 'https://example.test/runs/31'
 
 # Re-running an old good deploy makes it the newest run, not the newest commit.
-green_pr
+trunk_case_pr
 deploys "${d}" "$(deploy_run 31 completed success c1),$(deploy_run 32 completed failure c3)"
 run_gate "${d}"
 check 'ENG-837: a re-run of an older commit does not hide a newer failure' 6 'https://example.test/runs/32'
 
-green_pr
+trunk_case_pr
 deploys "${d}" "$(deploy_run 33 completed success c3),$(deploy_run 32 completed failure c2)"
 run_gate "${d}"
 check 'ENG-837: a later good deploy clears the failure' 0 'VERDICT: PASS'
 
 # Not being able to read the deploy history is an error, never a pass.
 for missing in runlist_exit trunk_commits_exit; do
-  green_pr
+  trunk_case_pr
   echo 1 >"${d}/${missing}"
   run_gate "${d}"
   check "ENG-837: ${missing} is an ERROR" 4 'could not tell whether the last deploy of main failed'
 done
-green_pr
+trunk_case_pr
 deploys "${d}" ''
 run_gate "${d}"
 check 'ENG-837: no finished deploy at all is an ERROR' 4 'could not tell'
 
 # The PR's own problem is reported first.
-green_pr
+trunk_case_pr
 pr_view "${d}" 'MERGEABLE' true
 deploys "${d}" "$(deploy_run 32 completed failure c3)"
 run_gate "${d}"
 check 'ENG-837: a draft still hears that it is a draft' 3 'is a draft'
 
-green_pr 'release-x'
+trunk_case_pr 'release-x'
 deploys "${d}" "$(deploy_run 32 completed failure c3)"
 run_gate "${d}"
 check 'ENG-837: a PR into another branch is not held by main' 0 'deploy state NOT checked'
