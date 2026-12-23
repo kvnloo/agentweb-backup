@@ -116,6 +116,7 @@ export const META_EVENT_SOURCE_TOOL_DEFINITIONS = [
         },
         custom_data: {
           type: 'object',
+          description: 'Optional value and currency of the conversion.',
           properties: { value: { type: 'number' }, currency: { type: 'string', description: 'ISO 4217 code, for example USD.' } },
           additionalProperties: false,
         },
