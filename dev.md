@@ -1,3 +1,15 @@
+## ENG-3566: An X Ads change doesn't say "was not found" when X's answer has no data (2026-12-22)
+
+Before an X Ads change, Zoma reads the campaign, line item or media item. An answer without that object is now a failed
+read (`xAdsObject` in `backend/src/services/xAdsClient.ts`), as lists already were since ENG-3555. "Not found" is only said
+for a 404 or a deleted object. After a change was sent, such an answer makes the result UNCONFIRMED instead of MISMATCH.
+
+## ENG-3565: After an unconfirmed ad change, Zoma's next step is to look before retrying (2026-12-22)
+
+When an ad platform gave no clear answer to a confirmed change, Zoma's message said to check first, but `next_step` said
+"retry once", which could create a duplicate. A failed result with `verification` UNCONFIRMED or MISMATCH now gets the
+existing "re-read the object before retrying" text. The rule is in `backend/src/mcp/zomaNextStep.ts`.
+
 ## ENG-3563: Zoma asks which Meta ad account to use when their spend is in different currencies (2026-12-23)
 
 - With several Meta ad accounts and no `account_id`, Zoma runs on the biggest spender. It compared plain numbers, so 30,000 JPY beat 5,000 USD.
