@@ -66,6 +66,7 @@ import smartleadAuthRoutes from "./routes/smartleadAuth";
 import stackadaptAuthRoutes from "./routes/stackadaptAuth";
 import smartleadPushRoutes from "./routes/smartleadPush";
 import outreachPauseRoutes from "./routes/outreachPause";
+import replyDigestRoutes from "./routes/replyDigest";
 import smartleadWebhookRoutes, { smartleadWebhookPreParse } from "./routes/smartleadWebhook";
 import lemlistAuthRoutes from "./routes/lemlistAuth";
 import lemlistRoutes from "./routes/lemlist";
@@ -354,6 +355,9 @@ app.use((req, res, next) => {
       // ENG-2991: the confirmation page's button is a plain form post. The signed link in the email is the credential (no cookie is sent), so
       // this needs no origin check, and without it the button is refused on any deployment whose address is not on the list above.
       /^\/api\/tasks\/+[^\/]+\/+subscribers\/+confirm\/*$/i.test(req.path) ||
+      // The reply digest's "stop sending me this digest" page posts a plain form (and mail programs post one-click unsubscribes with no origin): the signed
+      // link is the credential, no cookie is used.
+      req.path === '/api/reply-digest/stop' ||
       req.path.startsWith('/api/lead-magnet/') ||
       // ENG-2315: the tracker SDK and its ingest are called from visitors' browsers on any customer
       // domain. Origins are enforced per list inside the route (trackingConfig.allowedOrigins), not here.
@@ -433,6 +437,7 @@ const publicSubscriberBody = (limit: string) => [
 ];
 app.use(/^\/api\/tasks\/+[^\/]+\/+(?:subscribers\/+(?:join|confirm)|resubscribe)\/*$/i, ...publicSubscriberBody("8kb"));
 app.use(/^\/api\/tasks\/+[^\/]+\/+unsubscribe\/*$/i, ...publicSubscriberBody("32kb"));
+app.use("/api/reply-digest/stop", ...publicSubscriberBody("8kb")); // the reply digest's public stop link: a token, nothing more
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
 
@@ -551,6 +556,7 @@ app.use("/api/crm", crmWebhookRoutes);  // per-list webhook URLs — must be aft
 // mounted BEFORE crmRoutes which applies authenticateToken to everything.
 import apolloWebhookRoutes from "./routes/apolloWebhook";
 app.use("/api/crm/webhooks/apollo", apolloWebhookRoutes);
+app.use("/api/reply-digest", replyDigestRoutes); // daily reply digest: settings, test send, and the public signed "stop sending me this digest" link
 app.use("/api/outreach-pause", outreachPauseRoutes); // ENG-3401: account-level outreach pause (agents may pause; only an owner or admin resumes)
 app.use("/api/crm/smartlead-push", smartleadPushRoutes);  // before the main crm routes
 app.use("/api/crm/sequences", sequenceRoutes);
