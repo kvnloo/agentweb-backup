@@ -12,7 +12,7 @@
  * Storage: reuses agent API keys, MCP OAuth tokens, connected accounts and MCP usage events
  * only. No new table, key or persistence model (data-plane gate respected).
  */
-import { redactMetaToken } from '../utils/metaReadErrorClass';
+import { classifyMetaReadFailure, redactMetaToken } from '../utils/metaReadErrorClass';
 import { withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { mcpOAuthService } from './oauth/oauthService';
@@ -401,14 +401,36 @@ export function __resetActiveMetaAccountCache() {
   activeAccountCache.clear();
 }
 
+/** ENG-3554: Meta did not say what an account spent, so no account can be called the biggest spender. */
+class AccountSpendUnknown extends Error {}
+
 async function defaultAccountSpend(account: ConnectedAccount, accountId: string): Promise<number> {
   const token = (account.config as any)?.access_token;
   if (!token) return 0;
   const url = `https://graph.facebook.com/v21.0/act_${accountId}/insights?fields=spend&date_preset=last_30d&access_token=${encodeURIComponent(token)}`;
-  const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
-  if (!res.ok) return 0;
-  const body: any = await res.json();
-  return Number(body?.data?.[0]?.spend ?? 0) || 0;
+  let res: Response;
+  let body: any;
+  try {
+    res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+    body = await res.json().catch((error) => {
+      // An error page that is not JSON still has its HTTP status; a cut-off or unreadable answer has nothing.
+      if (res.ok) throw error;
+      return null;
+    });
+  } catch {
+    throw new AccountSpendUnknown();
+  }
+  if (!res.ok) {
+    // Only a known lasting refusal (no permission, bad token, no such account) counts as $0, or one broken account
+    // would end the automatic choice. Meta's own code decides when there is one (it also sends rate limits as HTTP
+    // 400 or 403), except that HTTP 429 and 5xx are never lasting, whatever the code.
+    const failure = classifyMetaReadFailure(body?.error?.code === undefined ? { status: res.status } : { error: body.error });
+    const noSuchAccount = Number(body?.error?.code) === 100 && Number(body?.error?.error_subcode) === 33;
+    if (res.status === 429 || res.status >= 500 || (failure.kind !== 'credential' && !noSuchAccount)) throw new AccountSpendUnknown();
+    return 0;
+  }
+  if (!Array.isArray(body?.data)) throw new AccountSpendUnknown();
+  return Number(body.data[0]?.spend ?? 0) || 0;
 }
 
 async function pickActiveMetaAccount(
@@ -428,21 +450,27 @@ async function pickActiveMetaAccount(
       const id = META_PROVIDER.accountIds(a)[0];
       try {
         return { id, spend: await spendOf(a, id) };
-      } catch {
-        return { id, spend: 0 };
+      } catch (error) {
+        return { id, spend: error instanceof AccountSpendUnknown ? null : 0 };
       }
     }),
   );
+  // ENG-3554: the account Meta gave no answer for may be the biggest spender. Not cached, so the next call asks again.
+  if (!spends.every((s): s is { id: string; spend: number } => s.spend !== null)) return null;
   spends.sort((x, y) => y.spend - x.spend);
   const top = spends[0];
-  const accountId = top && top.spend > 0 && (spends.length < 2 || top.spend > spends[1].spend) ? top.id : null;
+  // An account can have two connection rows (an old `facebook` one); it does not tie with itself.
+  const next = spends.find((s) => s.id !== top?.id);
+  const accountId = top && top.spend > 0 && (!next || top.spend > next.spend) ? top.id : null;
   activeAccountCache.set(userId, { key, accountId, at: now });
   return accountId;
 }
 
 function ambiguousAccountMessage(usable: ConnectedAccount[]): string {
+  const idOf = (a: ConnectedAccount) => META_PROVIDER.accountIds(a)[0];
   const list = usable
-    .map((a) => `${(a as any).account_name || 'Meta ad account'} (${META_PROVIDER.accountIds(a)[0]})`)
+    .filter((a, i) => usable.findIndex((b) => idOf(b) === idOf(a)) === i)
+    .map((a) => `${(a as any).account_name || 'Meta ad account'} (${idOf(a)})`)
     .join(', ');
   return `Multiple Meta ad accounts are connected and none is clearly the active one; pass account_id. Connected: ${list}.`;
 }

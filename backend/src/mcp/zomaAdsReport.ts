@@ -272,7 +272,8 @@ async function campaignsMissingFromAccount(
 /** Adds what the check found to a finished answer; the numbers in it stay as they were. */
 export function withMissingCampaigns(result: any, missing: MissingCampaigns): any {
   const sentences = missingCampaignSentences(missing);
-  return { ...result, ...missing, ...(sentences.length ? { message: [result.message, ...sentences].filter(Boolean).join(' ') } : {}) };
+  const before = typeof result.message === 'string' ? result.message.replace(/[^.!?]$/, '$&.') : ''; // the tool's own message has no full stop
+  return { ...result, ...missing, ...(sentences.length ? { message: [before, ...sentences].filter(Boolean).join(' ') } : {}) };
 }
 
 /**

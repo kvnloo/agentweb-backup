@@ -52,7 +52,7 @@ describe('ENG-3532 get_meta_ads_metrics on a campaign that is not in the ad acco
     accountHas('1');
     const answer = await call(metrics(0), args);
     expect(answer).toMatchObject({ ...metrics(0), message: expect.any(String), campaign_ids_not_in_account: ['9'] });
-    expect(answer.message).toBe('Meta ads metrics loaded for 90d timeframe Campaign 9 is not in the selected ad account.');
+    expect(answer.message).toBe('Meta ads metrics loaded for 90d timeframe. Campaign 9 is not in the selected ad account.');
     expect(new URL(fetchMock.mock.calls[0][0]).pathname).toMatch(/\/act_111\/campaigns$/);
     expect(JSON.stringify(answer)).not.toContain('secret-');
   });
@@ -74,7 +74,7 @@ describe('ENG-3532 get_meta_ads_metrics on a campaign that is not in the ad acco
   });
 
   // Without a sentence next to them, zeros after a failed check read as "no delivery" (as in ENG-3531).
-  const notChecked = (r: any) => `${r.message ? `${r.message} ` : ''}Could not check whether campaign 9 is in the selected ad account.`;
+  const notChecked = (r: any) => `${r.message ? `${r.message}. ` : ''}Could not check whether campaign 9 is in the selected ad account.`;
 
   it('keeps the metrics and says which ids were not checked when Meta fails', async () => {
     fetchMock.mockRejectedValue(new Error('timeout'));
