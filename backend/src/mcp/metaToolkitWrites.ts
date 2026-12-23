@@ -387,11 +387,6 @@ export async function assertMetaPageAccessForCreate(
 function refuseGoneObject(entity: string, id: string | undefined, prior: Record<string, any> | null, params: any): void {
   const what = `${entity} ${prior?.name ? `"${prior.name}" (${id})` : id}`;
   if (prior?.status === 'DELETED') throw new MetaToolkitRefusal(`${what} is deleted and cannot be changed. Nothing was sent to Meta.`);
-  // Only an activation: a user must still be able to pause a running ad while Meta's reads fail.
-  // The text speaks for this call only: an earlier confirm of the same change may already have been sent.
-  if (id && !prior && params.status === 'ACTIVE') {
-    throw new MetaToolkitRefusal(`Could not read the current status of ${what}, so this call sent nothing to Meta. Try again.`);
-  }
   const renameOnly = Object.keys(params).every((k) => k === 'name' || params[k] === undefined);
   if (prior?.status === 'ARCHIVED' && !renameOnly) {
     throw new MetaToolkitRefusal(`${what} is archived. Meta only allows renaming or deleting it. Nothing was sent to Meta.`);
@@ -548,6 +543,12 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   );
   if (!preview?.awaitingUserConfirmation || !preview.metaWriteDispatch) {
     throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${errorText(preview)}`);
+  }
+  // ENG-3593: the object could be deleted. Checked after the gate, so a wrong id gets the gate's ad account message.
+  // Only an activation: a user must still be able to pause a running ad while Meta's reads fail.
+  // The text speaks for this call only: an earlier confirm of the same change may already have been sent.
+  if (action === 'UPDATE' && priorId && !prior && params.status === 'ACTIVE') {
+    throw new MetaToolkitRefusal(`Could not read the current status of ${entity} ${priorId}, so this call sent nothing to Meta. Try again.`);
   }
 
   /*

@@ -6,12 +6,12 @@ jest.mock('../services/connectedAccountsDb', () => ({ getAccountsByUserIdIncludi
 
 import { executeMetaToolkitWrite, type MetaToolkitWriteDeps } from '../mcp/metaToolkitWrites';
 
-function run(entity: string, params: Record<string, unknown>, current: Record<string, unknown> | null) {
+function run(entity: string, params: Record<string, unknown>, current: Record<string, unknown> | null, gateRefusal?: string) {
   const deps = {
     assertReady: async () => undefined,
     listAccounts: async () => [{ platform: 'meta', account_id: 'act_111', config: { account_type: 'ad_account', ad_account_id: '111', access_token: 't', granted_scopes: ['ads_management'] } }],
     previewMoney: async (_u: string, _a: string, p: any) => ({ params: p, currency: 'USD', confirmation: '' }),
-    preview: jest.fn(async (_u: string, entity_type: string, action: string) => ({ success: true, awaitingUserConfirmation: true, summary: 's', metaWriteDispatch: { entity_type, action, params } })),
+    preview: jest.fn(async (_u: string, entity_type: string, action: string) => (gateRefusal ? { success: false, error: gateRefusal } : { success: true, awaitingUserConfirmation: true, summary: 's', metaWriteDispatch: { entity_type, action, params } })),
     dispatch: jest.fn(),
     readBack: async () => current,
     assertCreativeOwned: async () => undefined,
@@ -61,10 +61,15 @@ describe('ENG-3593 meta_ads_write UPDATE and objects that are gone in Meta', () 
     await expect(run(entity, params, current).result).resolves.toMatchObject({ status: 'PREVIEW', preview_token: expect.any(String) });
   });
 
-  it.each(['CAMPAIGN', 'AD_SET', 'AD'])('activating a %s that Meta cannot read is refused before a preview', async (entity) => {
+  it.each(['CAMPAIGN', 'AD_SET', 'AD'])('activating a %s that Meta cannot read is refused, without a preview token', async (entity) => {
     const { deps, result } = run(entity, { status: 'ACTIVE' }, null);
     await expect(result).rejects.toThrow(`Could not read the current status of ${entity} 5, so this call sent nothing to Meta. Try again.`);
-    expect(deps.preview).not.toHaveBeenCalled();
+    expect(deps.dispatch).not.toHaveBeenCalled();
+  });
+
+  it.each(['CAMPAIGN', 'AD_SET', 'AD'])('activating a %s from another ad account gets the account message, not "Try again"', async (entity) => {
+    const { deps, result } = run(entity, { status: 'ACTIVE' }, null, 'ACCOUNT_SCOPE_REFUSED: 5 is not in ad account 111.');
+    await expect(result).rejects.toThrow('Not prepared, nothing was sent to Meta: ACCOUNT_SCOPE_REFUSED: 5 is not in ad account 111.');
     expect(deps.dispatch).not.toHaveBeenCalled();
   });
 });
