@@ -1,3 +1,63 @@
+## ENG-3563: Zoma asks which Meta ad account to use when their spend is in different currencies (2026-12-23)
+
+- With several Meta ad accounts and no `account_id`, Zoma runs on the biggest spender. It compared plain numbers, so 30,000 JPY beat 5,000 USD.
+- It now also reads `account_currency`. If the accounts that spent money use different currencies, it asks for `account_id` with the existing message. Accounts that spent nothing don't count.
+- Code: `pickActiveMetaAccount` in `backend/src/mcp/metaToolkitGateway.ts`.
+
+## ENG-3559: POST /mcp takes a full 1 MiB knowledge base file, and says 413 when a request is too large (2026-12-22)
+
+- `/mcp` parsed its body with Express's default limit (100 KB), before the 50 MB parser in `app.ts`. Larger calls got HTTP 500, although `create_knowledge_base_file` and `update_knowledge_base_file_content` promise 1,048,576 bytes.
+- Now the credential is checked first and the body parsed after it, up to `MCP_MAX_BODY_BYTES` (six times the file limit, because JSON can write one byte as `\u0022`, plus 256 KB). A bad key gets 401 with none of its body parsed. A request with no Authorization header is still parsed first, at 100 KB, because anonymous discovery depends on the method it names.
+- Over the limit: HTTP 413 with a JSON-RPC error that names the limit.
+- A test that mocks `apiTools` as `{}` has no size limit on `/mcp` (the constant is missing there); use the real module to test sizes.
+
+## ENG-3555: X Ads reads no longer say "nothing there" when X's answer can't be read (2026-12-22)
+
+When X answers with success but without a list, `x_ads_read`, the checks around an X Ads write and connecting X Ads
+now treat it as a failed read. Before, it counted as an empty list: activating a campaign could say it had no line
+items and skip the spend limit, and `GET_STATS` could leave out part of the date range. A real empty list still means "none".
+
+## ENG-3554: Zoma no longer picks an ad account when Meta didn't say what another one spent (2026-12-22)
+
+With several Meta ad accounts and no `account_id`, Zoma runs on the biggest spender. A timeout, rate limit, server
+error or unreadable answer from Meta counted as $0, so Zoma could pick a smaller account and keep it for 10 minutes.
+Now it asks for `account_id`, as it already does when no account stands out, and asks Meta again on the next call.
+An account Meta refuses for a known lasting reason (no permission, bad token, no such account) still counts as $0;
+any other refusal does not. An account with two connection rows is named once and no longer ties with itself.
+
+## ENG-3552: Zoma's LinkedIn reads and weekly report no longer say "nothing there" when LinkedIn's answer can't be read (2026-12-22)
+
+- `linkedin_ads_read` turned a LinkedIn answer without a list into `count: 0`. Its list actions and `GET_ANALYTICS` now give the existing "LinkedIn could not ..." error.
+- In the weekly report such an answer counted as a week without delivery. It is now a failed read: retried on the next tick, and shown as unreadable on the last one.
+
+## ENG-3550: Zoma refuses to activate a LinkedIn campaign group when its campaigns can't be read (2026-12-22)
+
+- An answer from LinkedIn without a campaign list was read as an empty list, so the spend limit was checked against 0.
+- `fetchAllPages` in `linkedInAdsService.ts` now marks such a result `unreadable`, and the group ACTIVATE is refused with the existing "could not list" error. Other callers get the same elements as before.
+
+## ENG-3548: Zoma no longer confirms an event source disconnect it could not check (2026-12-22)
+
+After `meta_event_source_disconnect`, Zoma reads the catalog's event sources to check that the pixel is gone. A Meta answer with no list in it was read as an empty list, so the disconnect was reported as confirmed. It is now reported as UNCONFIRMED. The same answer before a connect or disconnect stops the tool before it writes, and `meta_event_source_get` gives an error instead of an empty list.
+
+A real empty list is unchanged. Unreadable catalog diagnostics are still ignored in `meta_event_source_get_recommendations`.
+
+## ENG-3547: The pre-push hook starts only as many jest workers as fit in memory (2026-12-22)
+
+- It used half the cores: 8 workers on Atem, up to 1.55 GB each, on a 9.7 GB machine whose agents' background commands may use only 4 GB. The kernel killed some, and the push failed although no test had failed.
+- It now also counts what fits in half of the machine's memory and, on Linux, in the memory the push may still use, including such a limit: at most 3 on Atem, 2 in a 4 GB background command. A machine with enough memory still gets half its cores.
+- The hook prints the number it chose. The suites it picks and the pass/fail rule have not changed.
+
+## ENG-3546: Opslane tester notes for Zoma go in on main (2026-12-22)
+
+- Opslane's setup PR (#3294) says it reads `opslane.yml` from the base branch, so a tester note that is only in a PR may not reach the tester. Merge the note to `main` first, then take `main` into the PR.
+- Added the notes from #4713 (check what the Meta stand-in returns before testing an answer without a list) and #4695 (which `zoma_ads_report` field shows that the campaign read was made).
+
+## ENG-3544: the pre-push hook stops everything it started when a check times out (2026-12-22)
+
+After the 240 s budget the hook stopped only `npx`; the TypeScript process below it kept running with up to 3 GB, so the
+next push ran out of memory too. Each check now runs in its own process group and the whole group is stopped. Pushes on
+one machine also take turns for the typecheck, and waiting does not use up the budget.
+
 ## ENG-3541: The pre-push hook no longer tests all of main when an old branch merges main in (2026-12-22)
 
 When a push takes in newer `main`, the hook now compares with `main` instead of the branch's old commit on GitHub. It tests everything the branch changes and skips the files only `main` changed. PR #4313 changes 3 files and had 1,337 suites selected.

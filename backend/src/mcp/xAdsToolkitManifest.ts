@@ -15,7 +15,7 @@
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { xAdsMediaEnabled } from './zomaToolDefinitions';
 import { withUseWhen } from './zomaUseWhen';
-import { xAdsListAll, xAdsRequest, type XFetch } from '../services/xAdsClient';
+import { xAdsListAll, xAdsRequest, xAdsRows, type XFetch } from '../services/xAdsClient';
 import type { OAuth1Credentials } from '../utils/oauth1';
 
 export const X_ADS_READ_TOOL = 'x_ads_read';
@@ -271,7 +271,7 @@ const sumSeries = (series: StatsSeries): StatsTotal => {
 export function mergeStatsWindows(responses: any[], granularity: 'DAY' | 'TOTAL'): Array<{ id: string; metrics: Record<string, StatsSeries | StatsSeriesGroup | StatsTotal | Record<string, StatsTotal>> }> {
   const byId = new Map<string, Record<string, StatsSeries | StatsSeriesGroup>>();
   for (const body of responses) {
-    for (const row of Array.isArray(body?.data) ? body.data : []) {
+    for (const row of xAdsRows(body)) {
       const merged = byId.get(row.id) ?? {};
       const metrics = row?.id_data?.[0]?.metrics ?? {};
       for (const [key, value] of Object.entries(metrics)) {

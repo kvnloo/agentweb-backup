@@ -12,7 +12,7 @@
  * Storage: reuses agent API keys, MCP OAuth tokens, connected accounts and MCP usage events
  * only. No new table, key or persistence model (data-plane gate respected).
  */
-import { redactMetaToken } from '../utils/metaReadErrorClass';
+import { classifyMetaReadFailure, redactMetaToken } from '../utils/metaReadErrorClass';
 import { withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { mcpOAuthService } from './oauth/oauthService';
@@ -187,7 +187,7 @@ export interface MetaToolkitGatewayDeps {
   /** ENG-3131: paywall before a write that makes ads live; defaults to assertZomaPublishAllowed (no-op while billing is off). */
   assertPublishAllowed?: (userId: string, context: { platform: string; toolName?: string; directoryClient?: ZomaDirectoryClient }) => Promise<void>;
   /** ENG-3127: last-30-day spend of a connected Meta ad account; defaults to a Graph insights read. */
-  accountSpend?: (account: ConnectedAccount, accountId: string) => Promise<number>;
+  accountSpend?: (account: ConnectedAccount, accountId: string) => Promise<number | AccountSpend>;
   /** ENG-3134 zoma_ads_report; defaults to runZomaAdsReport (Graph insights read). */
   runAdsReport?: (account: ConnectedAccount, accountId: string, args: any) => Promise<any>;
   /** ENG-3156 zoma_industry_benchmark; defaults to runZomaIndustryBenchmark (Graph reads + one classification call). */
@@ -390,8 +390,8 @@ async function selectMetaToolkitAdAccount(
 
 /**
  * ENG-3127: with several usable Meta ad accounts and no account_id, run against the one account
- * that is actually advertising (strictly highest last-30-day spend, > 0). A tie or no spend
- * anywhere still refuses, but the refusal names every account so the agent can pick one.
+ * that is actually advertising (strictly highest last-30-day spend, > 0). A tie, spend in different
+ * currencies or no spend anywhere still refuses, but the refusal names every account so the agent can pick one.
  * Cached per user for 10 minutes so the spend probe is not repeated on every call.
  */
 const ACTIVE_ACCOUNT_TTL_MS = 10 * 60 * 1000;
@@ -401,14 +401,39 @@ export function __resetActiveMetaAccountCache() {
   activeAccountCache.clear();
 }
 
-async function defaultAccountSpend(account: ConnectedAccount, accountId: string): Promise<number> {
+/** Spend is in the ad account's own currency (ENG-3563). */
+type AccountSpend = { spend: number; currency?: string };
+
+/** ENG-3554: Meta did not say what an account spent, so no account can be called the biggest spender. */
+class AccountSpendUnknown extends Error {}
+
+async function defaultAccountSpend(account: ConnectedAccount, accountId: string): Promise<number | AccountSpend> {
   const token = (account.config as any)?.access_token;
   if (!token) return 0;
-  const url = `https://graph.facebook.com/v21.0/act_${accountId}/insights?fields=spend&date_preset=last_30d&access_token=${encodeURIComponent(token)}`;
-  const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
-  if (!res.ok) return 0;
-  const body: any = await res.json();
-  return Number(body?.data?.[0]?.spend ?? 0) || 0;
+  const url = `https://graph.facebook.com/v21.0/act_${accountId}/insights?fields=spend,account_currency&date_preset=last_30d&access_token=${encodeURIComponent(token)}`;
+  let res: Response;
+  let body: any;
+  try {
+    res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+    body = await res.json().catch((error) => {
+      // An error page that is not JSON still has its HTTP status; a cut-off or unreadable answer has nothing.
+      if (res.ok) throw error;
+      return null;
+    });
+  } catch {
+    throw new AccountSpendUnknown();
+  }
+  if (!res.ok) {
+    // Only a known lasting refusal (no permission, bad token, no such account) counts as $0, or one broken account
+    // would end the automatic choice. Meta's own code decides when there is one (it also sends rate limits as HTTP
+    // 400 or 403), except that HTTP 429 and 5xx are never lasting, whatever the code.
+    const failure = classifyMetaReadFailure(body?.error?.code === undefined ? { status: res.status } : { error: body.error });
+    const noSuchAccount = Number(body?.error?.code) === 100 && Number(body?.error?.error_subcode) === 33;
+    if (res.status === 429 || res.status >= 500 || (failure.kind !== 'credential' && !noSuchAccount)) throw new AccountSpendUnknown();
+    return 0;
+  }
+  if (!Array.isArray(body?.data)) throw new AccountSpendUnknown();
+  return { spend: Number(body.data[0]?.spend ?? 0) || 0, currency: body.data[0]?.account_currency };
 }
 
 async function pickActiveMetaAccount(
@@ -427,22 +452,31 @@ async function pickActiveMetaAccount(
     usable.map(async (a) => {
       const id = META_PROVIDER.accountIds(a)[0];
       try {
-        return { id, spend: await spendOf(a, id) };
-      } catch {
-        return { id, spend: 0 };
+        const read = await spendOf(a, id);
+        return { id, ...(typeof read === 'number' ? { spend: read } : read) };
+      } catch (error) {
+        return { id, spend: error instanceof AccountSpendUnknown ? null : 0 };
       }
     }),
   );
+  // ENG-3554: the account Meta gave no answer for may be the biggest spender. Not cached, so the next call asks again.
+  if (!spends.every((s): s is AccountSpend & { id: string } => s.spend !== null)) return null;
   spends.sort((x, y) => y.spend - x.spend);
   const top = spends[0];
-  const accountId = top && top.spend > 0 && (spends.length < 2 || top.spend > spends[1].spend) ? top.id : null;
+  // An account can have two connection rows (an old `facebook` one); it does not tie with itself.
+  const next = spends.find((s) => s.id !== top?.id);
+  // ENG-3563: 30,000 JPY is not more than 5,000 USD. Without exchange rates, spend in different currencies has no biggest.
+  const sameCurrency = new Set(spends.filter((s) => s.spend > 0).map((s) => s.currency)).size <= 1;
+  const accountId = top && top.spend > 0 && sameCurrency && (!next || top.spend > next.spend) ? top.id : null;
   activeAccountCache.set(userId, { key, accountId, at: now });
   return accountId;
 }
 
 function ambiguousAccountMessage(usable: ConnectedAccount[]): string {
+  const idOf = (a: ConnectedAccount) => META_PROVIDER.accountIds(a)[0];
   const list = usable
-    .map((a) => `${(a as any).account_name || 'Meta ad account'} (${META_PROVIDER.accountIds(a)[0]})`)
+    .filter((a, i) => usable.findIndex((b) => idOf(b) === idOf(a)) === i)
+    .map((a) => `${(a as any).account_name || 'Meta ad account'} (${idOf(a)})`)
     .join(', ');
   return `Multiple Meta ad accounts are connected and none is clearly the active one; pass account_id. Connected: ${list}.`;
 }
