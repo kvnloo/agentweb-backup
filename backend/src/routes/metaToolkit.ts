@@ -260,7 +260,8 @@ function argumentsBesideArgs(toolName: string, body: Record<string, unknown>): R
   const { args: _args, session_id: _sessionId, ...beside } = body;
   if (!Object.keys(beside).length) return {};
   // Every tool any caller can be offered: this only names arguments, the gateway still decides who may call what.
-  const advertised = toolkitManifest(true, true, true).find((tool) => tool.name === toolName)?.inputSchema?.properties ?? {};
+  // The Databricks view adds approval_code (ENG-3603); the gateway drops it for everyone else.
+  const advertised = databricksToolView(toolkitManifest(true, true, true)).find((tool) => tool.name === toolName)?.inputSchema?.properties ?? {};
   return Object.fromEntries(Object.entries(beside).filter(([key]) => Object.prototype.hasOwnProperty.call(advertised, key)));
 }
 
