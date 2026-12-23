@@ -673,7 +673,9 @@ fi
 # head and skipped the next (daily limit). The failed check-run cannot be read
 # back: Opslane rewrites it to neutral "Superseded" on the next push. Its PR
 # comment keeps the verdict. After a re-check the old review stays below a `---`
-# line, so only the part above it counts. Only the titles that mean "no test
+# line, so only the part above it counts. A `## ⚪` comment holds no test result
+# ("couldn't test this push", "not enough to verify"), so the one before it
+# decides. Only the titles that mean "no test
 # finished" count: "nothing to verify" is Opslane's own answer about this head.
 # `opslane:merge-anyway` is the human override and clears the hold.
 OPSLANE_UNTESTED_TITLES='["Opslane couldn'"'"'t test this commit","Opslane didn'"'"'t verify this commit","Opslane couldn'"'"'t verify this commit"]'
@@ -685,7 +687,8 @@ fi
 opslane_override="$(printf '%s' "${pr_json}" | jq -r '[ .labels[]?.name ] | index("opslane:merge-anyway") != null' 2>/dev/null)"
 if [ "${opslane_untested}" -gt 0 ] && [ "${opslane_override}" != 'true' ]; then
   if ! opslane_last="$(printf '%s' "${comments_json}" | jq -rs '
-      add | [ .[] | select(.user.login == "opslane[bot]" and ((.body // "") | startswith("<!-- opslane-verify:"))) ]
+      add | [ .[] | select(.user.login == "opslane[bot]" and ((.body // "") | startswith("<!-- opslane-verify:"))
+          and ((.body // "") | gsub("\r"; "") | split("\n---\n")[0] | test("(^|\n)## ⚪") | not)) ]
       | (max_by(.updated_at // .created_at) // null)
       | if . == null then ["none", ""] else
           ((.body | gsub("\r"; "") | split("\n---\n")[0]) as $top

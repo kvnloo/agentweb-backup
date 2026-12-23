@@ -2301,6 +2301,12 @@ skip_case 'a newer good review clears an older failed one' 0 'VERDICT: PASS' "[$
 skip_case 'no Opslane review at all passes' 0 'VERDICT: PASS' '[]'
 skip_case '"nothing to verify" is an answer about this head, not a skip' 0 'VERDICT: PASS' "[${O_FAIL}]" 'Nothing to verify in this PR'
 skip_case 'opslane:merge-anyway clears the hold' 0 'VERDICT: PASS' "[${O_FAIL}]" "Opslane didn't verify this commit" '[{"name":"opslane:merge-anyway"}]'
+# QA on #4775: these headings are real (#4617, #4630, #4533) and hold no test result.
+for heading in "We couldn't test this push" "We couldn't verify this push" 'Not enough to verify this PR'; do
+  O_NONE="$(opslane_comment 2026-12-23T17:40:00Z $'\n## ⚪ '"${heading}")"
+  skip_case "'${heading}' with no earlier review passes" 0 'VERDICT: PASS' "[${O_NONE}]"
+  skip_case "'${heading}' after a failed review is FAIL and links that review" 1 'https://example.test/o/2026-12-23T17:10:00Z' "[${O_FAIL},${O_NONE}]"
+done
 skip_case 'a comment in an unknown form is ERROR, never PASS' 4 'a form this gate does not know' "[$(opslane_comment 2026-12-23T17:30:00Z 'Something new')]"
 
 printf '\n%s tests, %s failed\n' "${TESTS_RUN}" "${TESTS_FAILED}"
