@@ -79,6 +79,22 @@ describe('ENG-3569 campaign details that cannot be read', () => {
     expect(r.excluded_from_conversion_findings.map((e) => e.campaign_id)).toEqual(['3', '4']);
     expect(r.caveats.map((c) => c.campaign_id)).toEqual(['2']);
   });
+
+  it.each([
+    ['objective and start date', { id: '2' }],
+    ['start date', { id: '2', objective: 'OUTCOME_SALES' }],
+    ['objective', { id: '2', start_time: '2026-08-01T00:00:00+0000' }],
+  ])('a campaign listed without its %s is not judged', async (_case, listed) => {
+    const r = await build({ 'act_111/campaigns': { data: CAMPAIGNS.map((c) => (c.id === '2' ? listed : c)) } });
+    expect(r.excluded_from_conversion_findings).toContainEqual({ campaign_id: '2', campaign_name: 'Launched yesterday', reason: NOT_CHECKED });
+    expect(JSON.stringify(r.findings)).not.toContain('Launched yesterday');
+  });
+
+  it('the creation date is enough when there is no start date', async () => {
+    const r = await build({ 'act_111/campaigns': { data: CAMPAIGNS.map(({ start_time, ...c }) => ({ ...c, created_time: start_time })) } });
+    expect(r.caveats.map((c) => c.campaign_id)).toEqual(['2']);
+    expect(r.excluded_from_conversion_findings.map((e) => e.campaign_id)).toEqual(['4']);
+  });
 });
 
 describe('ENG-3569 ad destinations that cannot be read', () => {

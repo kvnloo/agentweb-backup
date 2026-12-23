@@ -598,7 +598,7 @@ export async function buildZomaMeasurementReport(
     conversionEvent: ads.conversion_event,
     newAccount,
     withDestination: destinations ?? null,
-    withoutDetails: new Set(campaigns.map((c) => c.campaign_id).filter((id) => !metaById.has(id))),
+    withoutDetails: new Set(campaigns.filter((c) => !c.objective || Number.isNaN(Date.parse(c.started_at ?? ''))).map((c) => c.campaign_id)),
     currency: ads.currency,
   });
 
