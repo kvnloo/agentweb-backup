@@ -1,3 +1,23 @@
+## ENG-3591: google_ads_write refuses changes to removed Google Ads objects before the preview (2026-12-23)
+
+- Google still returns a removed campaign, ad group, ad, keyword, asset group or budget when it is read by resource name, with status `REMOVED`, but refuses every change to it. `google_ads_write` previewed such a change as normal, so the user approved something that could only fail. It is now refused first, with the sentence `youtube_ads_write` already used.
+- Not covered: an edit, pause or new ad under an ad group whose campaign is removed. Those calls don't read the campaign.
+- Code: `refuseRemoved` in `backend/src/mcp/googleToolkitWrites.ts`.
+
+## ENG-3590: Unsubscribing from the Zoma measurement report also covers new ad accounts (2026-12-23)
+
+- The unsubscribe link and STOP only changed schedules that existed. A launch in an ad account without a schedule created a new active one, so the emails came back. When every schedule a user has is stopped, the new one is now saved as stopped, and RESUME turns it on.
+- A user with one ad account who stops only that account's report is treated the same way: the launch answer says the report is stopped and how to resume it.
+- Code: `enrollReportSchedule` in `backend/src/mcp/zomaReportSchedule.ts`. Measurement reports are still off in production.
+
+## ENG-3589: Docker test environments don't record agent runs (2026-12-23)
+
+#4754 (ENG-3585) turned the agent run recorder on in `test-env/Dockerfile.backend` so Opslane has run records.
+`test-env/docker-compose.yml` builds the same image, but those environments use production's AWS account, so their
+runs would have been saved in `Dev-AW-LoopEvents`, which production's daily agent-mode job reads. The compose file
+now sets `AGENT_RUNTIME_SPINE_ENABLED` to false. To record runs in one environment, set it to `true` in the
+shell on the instance where you run `docker compose up`; a value in `.env.test-env` has no effect, because `environment` wins over `env_file`.
+
 ## ENG-3585: Opslane ignores new `env` entries in opslane.yml (2026-12-23)
 
 `opslane.yml` has set `AGENT_RUNTIME_SPINE_ENABLED: "true"` since #4217, but Opslane's later reports on #4283
