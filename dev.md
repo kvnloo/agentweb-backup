@@ -1,3 +1,13 @@
+## ENG-3613: outgoing calls get 2 s per address to connect, not 250 ms (2026-12-23)
+
+- Node gives each address of an IPv4 + IPv6 host 250 ms to connect. Our servers have no IPv6 route, so a short stall failed calls to hosts that were up. `allowSlowConnects()` in `backend/src/server.ts` sets 2 s for the whole process.
+- A Google Ads report that fails with an empty message now names the code (`ETIMEDOUT`), not "Unknown error". Google Ads writes are unchanged.
+
+## ENG-3612: raising an X total budget that no daily budget caps gets the 2x limit (2026-12-23)
+
+- `x_ads_write` UPDATE with `total_budget` skipped the spend limit. It now applies the limit's change ratio when neither the line item, its campaign nor the same call has a daily budget. Meta and LinkedIn already do this for lifetime budgets.
+- Nothing changes when a daily budget caps the spend. The refusal reuses the existing text with `total_budget` as the field name.
+
 ## ENG-3610: Opening many Zoma sessions no longer uses up the limit for tool calls (2026-12-23)
 
 - `initialize`, `tools/list` and `GET /tools` now count in their own per-credential bucket (`meta-toolkit:connect:…`); tool calls count in `meta-toolkit:call:…`. Both keep the same number (60 a minute, or the API key's own limit).
