@@ -69,6 +69,7 @@ import {
   type ZomaStateClaims,
 } from './zomaSetupLinks';
 import { isEvaluationUser, requireActiveEvaluation } from '../services/evaluationPolicy';
+import { isAccountFrozen } from '../services/frozenAccount';
 import { getJwtSecret } from '../config/jwt';
 import type { MetaFinalizeResult, MetaAdAccountSelection } from '../services/metaOAuthFinalize';
 import { MCP_CONSENT_SIGNUP_SOURCE, validateRef, validateChoice, ZOMA_DEVICE_OAUTH_CLIENT_ID } from '../services/journeyAttribution';
@@ -124,7 +125,7 @@ export interface ZomaDeviceFlowDeps {
   mintPaymentLink: (userId: string, urls: { successUrl: string; cancelUrl: string }) => Promise<string>;
   ensureClient: (redirectUri: string) => Promise<void>;
   consumeAuthCode: (code: string, redirectUri: string, verifier: string) => Promise<{ userId: string } | null>;
-  /** Fails closed for a sandbox (evaluation) principal without an active evaluation, like MCP OAuth. */
+  /** False for a frozen account and for a sandbox (evaluation) principal without an active evaluation, like MCP OAuth. */
   principalAllowed: (userId: string) => Promise<boolean>;
   links: ZomaLinkCodec;
   /** Verifies a Meta OAuth state exactly as the portal callback does; null when invalid/expired. */
@@ -157,7 +158,7 @@ export const defaultZomaDeviceFlowDeps: ZomaDeviceFlowDeps = {
   consumeAuthCode: (code, redirectUri, verifier) =>
     mcpOAuthService.consumeAuthorizationCode(code, ZOMA_DEVICE_CLIENT_ID, redirectUri, verifier),
   principalAllowed: async (userId) => {
-    if (!isEvaluationUser(userId)) return true;
+    if (!isEvaluationUser(userId)) return !(await isAccountFrozen(userId));
     try {
       await requireActiveEvaluation(userId);
       return true;
