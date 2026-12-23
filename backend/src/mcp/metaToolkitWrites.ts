@@ -388,8 +388,9 @@ function refuseGoneObject(entity: string, id: string | undefined, prior: Record<
   const what = `${entity} ${prior?.name ? `"${prior.name}" (${id})` : id}`;
   if (prior?.status === 'DELETED') throw new MetaToolkitRefusal(`${what} is deleted and cannot be changed. Nothing was sent to Meta.`);
   // Only an activation: a user must still be able to pause a running ad while Meta's reads fail.
+  // The text speaks for this call only: an earlier confirm of the same change may already have been sent.
   if (id && !prior && params.status === 'ACTIVE') {
-    throw new MetaToolkitRefusal(`Could not read the current status of ${what}, so it was not activated. Nothing was sent to Meta. Try again.`);
+    throw new MetaToolkitRefusal(`Could not read the current status of ${what}, so this call sent nothing to Meta. Try again.`);
   }
   const renameOnly = Object.keys(params).every((k) => k === 'name' || params[k] === undefined);
   if (prior?.status === 'ARCHIVED' && !renameOnly) {

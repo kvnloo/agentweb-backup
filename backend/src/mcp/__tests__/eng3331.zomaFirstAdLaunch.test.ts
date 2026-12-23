@@ -238,7 +238,10 @@ describe('ENG-3331 first-ad creation and launch contract', () => {
     let token = preview.preview_token;
     if (change === 'expired') f.advance(PREVIEW_TOKEN_TTL_MS);
     if (change === 'other user') user = 'other-user';
-    if (change === 'other target') args.ad_id = '9999';
+    if (change === 'other target') {
+      args.ad_id = '9999';
+      f.state.set('9999', { ...f.state.get(IDS.AD)!, id: '9999' }); // readable, so the token binding is what refuses it
+    }
     if (change === 'changed status') args.params.status = 'PAUSED';
     if (change === 'changed provider state') f.state.get(IDS.AD)!.name = 'changed since preview';
     if (change === 'tampered token') token += 'tampered';
