@@ -274,7 +274,7 @@ trap 'rm -f "${stderr_file}"' EXIT
 # ---------------------------------------------------------------------------
 
 pr_json="$(gh pr view "${PR_NUMBER}" --repo "${REPO}" \
-  --json number,state,isDraft,mergeable,headRefOid,baseRefName,author,headRefName \
+  --json number,state,isDraft,mergeable,headRefOid,baseRefName,author,headRefName,labels \
   2>"${stderr_file}")"
 gh_exit=$?
 
@@ -667,6 +667,43 @@ opslane_noop="$(printf '%s' "${runs_json}" | jq -r --argjson t "${OPSLANE_NOOP_T
   "[ .check_runs[] | ${opslane_filter} ] | length" 2>/dev/null)"
 if ! grep -qE '^[0-9]+$' <<<"${opslane_noop}"; then
   hard_fail "failed to identify Opslane nothing-to-verify check-runs at ${head_sha}"
+fi
+# ENG-3604: a skipped head says nothing, so Opslane's last real verdict on this
+# PR still stands. #4768 passed here with an open P1, because Opslane failed one
+# head and skipped the next (daily limit). Only the titles that mean "no test
+# finished" count: "nothing to verify" is Opslane's own answer about this head.
+# `opslane:merge-anyway` is the human override and clears the hold.
+OPSLANE_UNTESTED_TITLES='["Opslane couldn'"'"'t test this commit","Opslane didn'"'"'t verify this commit","Opslane couldn'"'"'t verify this commit"]'
+if ! opslane_untested="$(printf '%s' "${runs_json}" | jq -r --argjson t "${OPSLANE_UNTESTED_TITLES}" \
+  "[ .check_runs[] | ${opslane_filter} ] | length" 2>/dev/null)" \
+  || ! grep -qE '^[0-9]+$' <<<"${opslane_untested}"; then
+  hard_fail "failed to identify skipped Opslane check-runs at ${head_sha}"
+fi
+opslane_override="$(printf '%s' "${pr_json}" | jq -r '[ .labels[]?.name ] | index("opslane:merge-anyway") != null' 2>/dev/null)"
+if [ "${opslane_untested}" -gt 0 ] && [ "${opslane_override}" != 'true' ]; then
+  if ! pr_commits="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}/commits?per_page=100" --paginate --jq '.[].sha' 2>"${stderr_file}")"; then
+    hard_fail "Opslane skipped ${head_sha}, and the earlier commits of ${REPO}#${PR_NUMBER} cannot be read, so an earlier Opslane failure cannot be ruled out: $(tr '\n' ' ' <"${stderr_file}")"
+  fi
+  # GitHub lists the commits oldest first; the first verdict from the end counts.
+  while IFS= read -r prior_sha; do
+    { [ -n "${prior_sha}" ] && [ "${prior_sha}" != "${head_sha}" ]; } || continue
+    if ! prior_runs="$(gh api "repos/${REPO}/commits/${prior_sha}/check-runs?check_name=Opslane&per_page=100" 2>"${stderr_file}" </dev/null)" \
+      || ! prior_verdict="$(printf '%s' "${prior_runs}" | jq -r '
+          if (.check_runs | type) == "array" then .check_runs else error("no check_runs") end
+          | [ .[] | select((.app.slug // "") == "opslane" and .name == "Opslane" and .status == "completed"
+                and (.conclusion == "success" or .conclusion == "failure")) ]
+          | (max_by(.completed_at // "") // {}) | [(.conclusion // "none"), (.details_url // .html_url // "no-url")] | join("\u001f")' 2>/dev/null)"; then
+      hard_fail "Opslane skipped ${head_sha}, and its result on the earlier commit ${prior_sha} cannot be read, so an earlier failure cannot be ruled out: $(tr '\n' ' ' <"${stderr_file}")"
+    fi
+    IFS="${SEP}" read -r prior_conclusion prior_url <<<"${prior_verdict}"
+    case "${prior_conclusion}" in
+      success) break ;;
+      failure)
+        verdict 'FAIL' "Opslane skipped head ${head_sha}, and its last real test of ${REPO}#${PR_NUMBER}, on ${prior_sha}, failed: ${prior_url} — push again when Opslane is testing, or a human adds the opslane:merge-anyway label."
+        exit 1
+        ;;
+    esac
+  done < <(printf '%s\n' "${pr_commits}" | tac)
 fi
 if [ "${opslane_noop}" -gt 0 ]; then
   if ! runs_json="$(printf '%s' "${runs_json}" | jq -c --argjson t "${OPSLANE_NOOP_TITLES}" \
