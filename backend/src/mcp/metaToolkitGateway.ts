@@ -187,7 +187,7 @@ export interface MetaToolkitGatewayDeps {
   /** ENG-3131: paywall before a write that makes ads live; defaults to assertZomaPublishAllowed (no-op while billing is off). */
   assertPublishAllowed?: (userId: string, context: { platform: string; toolName?: string; directoryClient?: ZomaDirectoryClient }) => Promise<void>;
   /** ENG-3127: last-30-day spend of a connected Meta ad account; defaults to a Graph insights read. */
-  accountSpend?: (account: ConnectedAccount, accountId: string) => Promise<number>;
+  accountSpend?: (account: ConnectedAccount, accountId: string) => Promise<number | AccountSpend>;
   /** ENG-3134 zoma_ads_report; defaults to runZomaAdsReport (Graph insights read). */
   runAdsReport?: (account: ConnectedAccount, accountId: string, args: any) => Promise<any>;
   /** ENG-3156 zoma_industry_benchmark; defaults to runZomaIndustryBenchmark (Graph reads + one classification call). */
@@ -390,8 +390,8 @@ async function selectMetaToolkitAdAccount(
 
 /**
  * ENG-3127: with several usable Meta ad accounts and no account_id, run against the one account
- * that is actually advertising (strictly highest last-30-day spend, > 0). A tie or no spend
- * anywhere still refuses, but the refusal names every account so the agent can pick one.
+ * that is actually advertising (strictly highest last-30-day spend, > 0). A tie, spend in different
+ * currencies or no spend anywhere still refuses, but the refusal names every account so the agent can pick one.
  * Cached per user for 10 minutes so the spend probe is not repeated on every call.
  */
 const ACTIVE_ACCOUNT_TTL_MS = 10 * 60 * 1000;
@@ -401,13 +401,16 @@ export function __resetActiveMetaAccountCache() {
   activeAccountCache.clear();
 }
 
+/** Spend is in the ad account's own currency (ENG-3563). */
+type AccountSpend = { spend: number; currency?: string };
+
 /** ENG-3554: Meta did not say what an account spent, so no account can be called the biggest spender. */
 class AccountSpendUnknown extends Error {}
 
-async function defaultAccountSpend(account: ConnectedAccount, accountId: string): Promise<number> {
+async function defaultAccountSpend(account: ConnectedAccount, accountId: string): Promise<number | AccountSpend> {
   const token = (account.config as any)?.access_token;
   if (!token) return 0;
-  const url = `https://graph.facebook.com/v21.0/act_${accountId}/insights?fields=spend&date_preset=last_30d&access_token=${encodeURIComponent(token)}`;
+  const url = `https://graph.facebook.com/v21.0/act_${accountId}/insights?fields=spend,account_currency&date_preset=last_30d&access_token=${encodeURIComponent(token)}`;
   let res: Response;
   let body: any;
   try {
@@ -430,7 +433,7 @@ async function defaultAccountSpend(account: ConnectedAccount, accountId: string)
     return 0;
   }
   if (!Array.isArray(body?.data)) throw new AccountSpendUnknown();
-  return Number(body.data[0]?.spend ?? 0) || 0;
+  return { spend: Number(body.data[0]?.spend ?? 0) || 0, currency: body.data[0]?.account_currency };
 }
 
 async function pickActiveMetaAccount(
@@ -449,19 +452,22 @@ async function pickActiveMetaAccount(
     usable.map(async (a) => {
       const id = META_PROVIDER.accountIds(a)[0];
       try {
-        return { id, spend: await spendOf(a, id) };
+        const read = await spendOf(a, id);
+        return { id, ...(typeof read === 'number' ? { spend: read } : read) };
       } catch (error) {
         return { id, spend: error instanceof AccountSpendUnknown ? null : 0 };
       }
     }),
   );
   // ENG-3554: the account Meta gave no answer for may be the biggest spender. Not cached, so the next call asks again.
-  if (!spends.every((s): s is { id: string; spend: number } => s.spend !== null)) return null;
+  if (!spends.every((s): s is AccountSpend & { id: string } => s.spend !== null)) return null;
   spends.sort((x, y) => y.spend - x.spend);
   const top = spends[0];
   // An account can have two connection rows (an old `facebook` one); it does not tie with itself.
   const next = spends.find((s) => s.id !== top?.id);
-  const accountId = top && top.spend > 0 && (!next || top.spend > next.spend) ? top.id : null;
+  // ENG-3563: 30,000 JPY is not more than 5,000 USD. Without exchange rates, spend in different currencies has no biggest.
+  const sameCurrency = new Set(spends.filter((s) => s.spend > 0).map((s) => s.currency)).size <= 1;
+  const accountId = top && top.spend > 0 && sameCurrency && (!next || top.spend > next.spend) ? top.id : null;
   activeAccountCache.set(userId, { key, accountId, at: now });
   return accountId;
 }
