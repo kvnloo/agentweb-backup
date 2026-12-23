@@ -145,7 +145,10 @@
 #                               AgentWebPro/agentweb-customer-portal,
 #                               "Detect changed projects" for everything else
 #   MERGE_EVIDENCE_BACKEND_JOBS newline-separated build jobs that must carry a
-#                               `success` when the diff touches backend paths
+#                               `success` when the diff touches backend paths.
+#                               Default is per REPO (ENG-3587): "test-build" for
+#                               AgentWebPro/agentweb-customer-portal, "Backend
+#                               build" for everything else
 #   MERGE_EVIDENCE_RETIRED_CHECKS newline-separated check-run names ignored
 #                               outright, any conclusion (default "Require
 #                               Greptile Review") — see section 3, Pass 3
@@ -182,7 +185,19 @@ BACKEND_PATHS='backend/
 # separated; names are matched exactly, and a name that never appears in the
 # payload is treated as "did not run" rather than ignored, so a rename fails
 # closed instead of quietly deleting the requirement.
-BACKEND_JOBS="${MERGE_EVIDENCE_BACKEND_JOBS:-Backend build}"
+#
+# ENG-3587: the default is per repository, for the reason given above
+# default_draft_job. The portal has no `Backend build`, so a portal PR that
+# edited its own tests.yml (#1381) was refused with every check green. Its
+# `test-build` runs with `always()` on every non-draft PR and succeeds only if
+# static-checks and every test shard did.
+default_backend_jobs() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    agentwebpro/agentweb-customer-portal) printf '%s' 'test-build' ;;
+    *) printf '%s' 'Backend build' ;;
+  esac
+}
+BACKEND_JOBS="${MERGE_EVIDENCE_BACKEND_JOBS:-$(default_backend_jobs "${REPO}")}"
 
 # ENG-1453: check-run names ignored outright, regardless of conclusion.
 # GitHub's commits/{sha}/check-runs endpoint retains a check run forever, even
