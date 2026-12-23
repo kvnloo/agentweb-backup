@@ -48,7 +48,7 @@
  */
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
-import { xAdsListAll, xAdsRequest, XAdsApiError, type XAdsRequestOptions } from '../services/xAdsClient';
+import { xAdsListAll, xAdsRequest, xAdsRows, XAdsApiError, type XAdsRequestOptions } from '../services/xAdsClient';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { formatMicros, googleSpendCeilingPolicyFromEnv, majorToMicros, spendCeilingRefusalMessage } from './googleToolkitWrites';
 import { X_MEDIA_MAX_GIF_BYTES, X_MEDIA_MAX_IMAGE_BYTES, X_MEDIA_MAX_VIDEO_BYTES, xAdsMediaEnabled, xAdsMediaEnabledForUser } from './zomaToolDefinitions';
@@ -789,10 +789,10 @@ export async function executeXAdsWrite(
       result.post_id = createdId;
       if (cardUri) result.card_uri = cardUri;
       if (createdId) {
-        const rows = (await call({
+        const rows = xAdsRows(await call({
           path: `/accounts/${acct}/tweets`, query: { tweet_type: 'PUBLISHED', timeline_type: 'NULLCAST', tweet_ids: createdId },
-        }))?.data;
-        const row = (Array.isArray(rows) ? rows : []).find((r: any) => String(r?.id_str ?? r?.id) === createdId);
+        }));
+        const row = rows.find((r: any) => String(r?.id_str ?? r?.id) === createdId);
         const textOk = row && postText(row.full_text ?? row.text) === postText(v.fields.text);
         // A website card must show on the post: a row without card_uri is unconfirmed, not a match.
         const cardMissing = !!cardUri && !!row && (row.card_uri === undefined || row.card_uri === null);
