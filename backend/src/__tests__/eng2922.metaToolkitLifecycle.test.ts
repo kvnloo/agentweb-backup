@@ -71,6 +71,28 @@ describe('ENG-2922 Meta ARCHIVE / DELETE / COPY', () => {
     for (const fn of ['archive', 'remove', 'copy']) expect(mock[fn]).not.toHaveBeenCalled();
   });
 
+  // ENG-3595: Meta can't turn an archived object on again, so archiving is no way to keep it for later.
+  it.each([
+    ['ARCHIVE', 'ACTIVE', 'If the user may want to run it again, pause it instead.'],
+    ['ARCHIVE', 'PAUSED', 'If the user may want to run it again, leave it paused instead.'],
+    ['DELETE', 'ACTIVE', 'If the user may want to run it again, pause it instead.'],
+    ['DELETE', 'PAUSED', 'If the user may want to run it again, leave it paused instead.'],
+    ['DELETE', 'ARCHIVED', null],
+  ])('%s preview of a %s campaign says it is final', async (action, status, advice) => {
+    const { deps, nodes } = makeDeps();
+    nodes['900'].status = status;
+    const { preview }: any = await executeMetaToolkitLifecycle('u1', args(action), deps);
+    expect(preview).toContain('This cannot be undone: it stops delivery and can never run again.');
+    expect(preview).not.toMatch(/archive instead/i);
+    if (advice) expect(preview).toContain(advice);
+    else expect(preview).not.toContain('run it again');
+  });
+
+  it('the meta_ads_delete description says neither can be undone', () => {
+    const tool = getMetaToolkitManifest().find((t: any) => t.name === 'meta_ads_delete');
+    expect(tool?.description).toContain('Neither can be undone');
+  });
+
   it('ARCHIVE confirms by read-back ARCHIVED; repeating it is NO_CHANGE', async () => {
     const { deps, mock } = makeDeps();
     const preview: any = await executeMetaToolkitLifecycle('u1', args('ARCHIVE'), deps);

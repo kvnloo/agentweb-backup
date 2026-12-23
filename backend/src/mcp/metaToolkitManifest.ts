@@ -70,7 +70,7 @@ const META_ADS_WRITE_DESCRIPTION =
   `Read ids with ${META_ADS_READ_TOOL} (PAGE LIST for page_id). To archive or delete use ${META_ADS_DELETE_TOOL}.`;
 
 const META_ADS_DELETE_DESCRIPTION =
-  'Meta (Facebook / Instagram) campaign, ad set and ad removal: ARCHIVE (stops delivery, keeps history) or DELETE (irreversible) of a CAMPAIGN, AD_SET or AD. ' +
+  'Meta (Facebook / Instagram) campaign, ad set and ad removal: ARCHIVE (keeps history) or DELETE of a CAMPAIGN, AD_SET or AD. Neither can be undone: delivery stops for good. ' +
   'Refused when the entity spent in the last 24 hours unless confirm_recent_spend=true after the user explicitly accepts it; prefer pausing first ' +
   `(${META_ADS_WRITE_TOOL} UPDATE status=PAUSED). ${PREVIEW_CONFIRM}`;
 
