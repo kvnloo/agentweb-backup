@@ -1,3 +1,9 @@
+## ENG-3563: Zoma asks which Meta ad account to use when their spend is in different currencies (2026-12-23)
+
+- With several Meta ad accounts and no `account_id`, Zoma runs on the biggest spender. It compared plain numbers, so 30,000 JPY beat 5,000 USD.
+- It now also reads `account_currency`. If the accounts that spent money use different currencies, it asks for `account_id` with the existing message. Accounts that spent nothing don't count.
+- Code: `pickActiveMetaAccount` in `backend/src/mcp/metaToolkitGateway.ts`.
+
 ## ENG-3559: POST /mcp takes a full 1 MiB knowledge base file, and says 413 when a request is too large (2026-12-22)
 
 - `/mcp` parsed its body with Express's default limit (100 KB), before the 50 MB parser in `app.ts`. Larger calls got HTTP 500, although `create_knowledge_base_file` and `update_knowledge_base_file_content` promise 1,048,576 bytes.
