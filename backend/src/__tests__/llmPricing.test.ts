@@ -60,10 +60,31 @@ describe('price book version (ENG-1250 §5, ENG-1934)', () => {
 
   it('matches the prices it versions — bump LLM_PRICE_BOOK_VERSION and this pin together', () => {
     expect({ version: LLM_PRICE_BOOK_VERSION, fingerprint: fingerprint() }).toEqual({
-      version: '2026-12-18',
+      version: '2026-12-23',
       // Sonnet 5 corrected from $3/$15 to its permanent $2/$10 list price.
-      fingerprint: '15a7654dd5bda4a0',
+      fingerprint: 'e3fce78f3c859d8e',
     });
+  });
+});
+
+// Claude Opus 5.6 / Sonnet 5.6 (released 2026-12-21) are priced exactly like their 5.5
+// predecessors per platform.claude.com/docs/en/about-claude/pricing and OpenRouter's live records.
+describe('Claude 5.6 prices (frontier scout 2026-12-22)', () => {
+  it('prices Opus 5.6 at $4/$20 with a $0.20 cache read and $5 cache write', () => {
+    expect(getModelPrice('openrouter/anthropic/claude-opus-5.6')).toEqual(
+      expect.objectContaining({ inPerM: 4, outPerM: 20, cacheReadPerM: 0.2, cacheWritePerM: 5 }),
+    );
+  });
+
+  it('prices Sonnet 5.6 at $2/$10 with a $0.10 cache read and $2.50 cache write', () => {
+    expect(getModelPrice('openrouter/anthropic/claude-sonnet-5.6')).toEqual(
+      expect.objectContaining({ inPerM: 2, outPerM: 10, cacheReadPerM: 0.1, cacheWritePerM: 2.5 }),
+    );
+  });
+
+  it('keeps each 5.6 row on the same rates as its 5.5 predecessor', () => {
+    expect(getModelPrice('openrouter/anthropic/claude-opus-5.6')).toEqual(getModelPrice('openrouter/anthropic/claude-opus-5.5'));
+    expect(getModelPrice('openrouter/anthropic/claude-sonnet-5.6')).toEqual(getModelPrice('openrouter/anthropic/claude-sonnet-5.5'));
   });
 });
 
@@ -277,7 +298,7 @@ describe('llmPricing', () => {
       // at add time (ENG-2293) — not inferred from the registry's human-editable
       // `description` field, which the draft-PR review step explicitly tells
       // reviewers to rewrite before marking a model ready.
-      const explicitCacheOverrides = new Set(['gpt-4o', 'openrouter/anthropic/claude-fable-5.1', 'gemini-3.8-flash', 'openrouter/anthropic/claude-opus-5.5', 'openrouter/x-ai/grok-4.7', 'openrouter/anthropic/claude-sonnet-5.5', 'openrouter/deepseek/deepseek-v4-pro-0813', 'openrouter/deepseek/deepseek-v4.1-flash', 'openrouter/google/gemini-3.5-flash-lite', 'openrouter/openai/gpt-6.1-sol', 'openrouter/z-ai/glm-5.3', 'openrouter/z-ai/glm-5.3-flash', 'openrouter/anthropic/claude-haiku-5.5']);
+      const explicitCacheOverrides = new Set(['gpt-4o', 'openrouter/anthropic/claude-fable-5.1', 'gemini-3.8-flash', 'openrouter/anthropic/claude-opus-5.5', 'openrouter/x-ai/grok-4.7', 'openrouter/anthropic/claude-sonnet-5.5', 'openrouter/deepseek/deepseek-v4-pro-0813', 'openrouter/deepseek/deepseek-v4.1-flash', 'openrouter/google/gemini-3.5-flash-lite', 'openrouter/openai/gpt-6.1-sol', 'openrouter/z-ai/glm-5.3', 'openrouter/z-ai/glm-5.3-flash', 'openrouter/anthropic/claude-haiku-5.5', 'openrouter/anthropic/claude-opus-5.6', 'openrouter/anthropic/claude-sonnet-5.6']);
       for (const [model, price] of Object.entries(MODEL_PRICING)) {
         if (price.outPerM === 0) continue; // embeddings have no cache convention
         if (explicitCacheOverrides.has(model)) continue;

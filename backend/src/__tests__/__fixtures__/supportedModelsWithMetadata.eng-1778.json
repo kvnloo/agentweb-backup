@@ -37,6 +37,24 @@
       "costScoreSource": "AgentWeb blended rate (75% input / 25% output), computed live from the real per-token billing price table (llmPricing.ts MODEL_PRICING) — never a separately hand-typed number"
     },
     {
+      "id": "openrouter/anthropic/claude-opus-5.6",
+      "name": "Claude Opus 5.6",
+      "tier": "ultra_premium",
+      "description": "Anthropic's newest flagship model for coding & agentic work",
+      "provider": "anthropic",
+      "costScore": 67,
+      "costScoreSource": "AgentWeb blended rate (75% input / 25% output), computed live from the real per-token billing price table (llmPricing.ts MODEL_PRICING) — never a separately hand-typed number"
+    },
+    {
+      "id": "openrouter/anthropic/claude-sonnet-5.6",
+      "name": "Claude Sonnet 5.6",
+      "tier": "pro",
+      "description": "Auto-added from OpenRouter; benchmark score shown when available.",
+      "provider": "anthropic",
+      "costScore": 58,
+      "costScoreSource": "AgentWeb blended rate (75% input / 25% output), computed live from the real per-token billing price table (llmPricing.ts MODEL_PRICING) — never a separately hand-typed number"
+    },
+    {
       "id": "openrouter/deepseek/deepseek-v4-pro-0813",
       "name": "DeepSeek V4 Pro 0813",
       "tier": "cheap",
@@ -546,6 +564,15 @@
       "qualityScore": 40.9,
       "qualityScoreSource": "Artificial Analysis Intelligence Index, API v2, snapshot 2026-10-07, gemini-3-8-flash (https://artificialanalysis.ai/)",
       "costScore": 45,
+      "costScoreSource": "AgentWeb blended rate (75% input / 25% output), computed live from the real per-token billing price table (llmPricing.ts MODEL_PRICING) — never a separately hand-typed number"
+    },
+    {
+      "id": "openrouter/anthropic/claude-opus-5.6",
+      "name": "Claude Opus 5.6",
+      "tier": "ultra_premium",
+      "description": "Anthropic's newest flagship model for coding & agentic work",
+      "provider": "anthropic",
+      "costScore": 67,
       "costScoreSource": "AgentWeb blended rate (75% input / 25% output), computed live from the real per-token billing price table (llmPricing.ts MODEL_PRICING) — never a separately hand-typed number"
     },
     {
