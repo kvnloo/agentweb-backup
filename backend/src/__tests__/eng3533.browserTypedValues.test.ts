@@ -45,6 +45,26 @@ describe('typed browser values never reach the failed-call row', () => {
     expect(args).toEqual({ element: 'Password', ref: 'e12', text: '[redacted]', submit: true });
   });
 
+  it.each(['name', 'element', 'selector'])('the password repeated in "%s"', async (key) => {
+    const { args, row } = await recordFailure(FILL, { fields: [{ [key]: `Password field, type ${PASSWORD}`, ref: 'e12', value: PASSWORD }] });
+    expect(row).not.toContain('Made-up');
+    expect(args.fields[0]).toEqual({ [key]: 'Password field, type [redacted]', ref: 'e12', value: '[redacted]' });
+  });
+
+  it.each([
+    ['a character key', 'playwright_browser_press_key', { key: 'q' }, { key: '[redacted]' }],
+    ['a shifted character key', 'playwright_browser_press_key', { key: 'Shift+Q' }, { key: '[redacted]' }],
+    ['a whole password sent as a key', 'playwright_browser_press_key', { key: PASSWORD }, { key: '[redacted]' }],
+    ['a chosen option', 'playwright_browser_select_option', { element: 'Birth year', ref: 'e4', values: ['1984'] }, { element: 'Birth year', ref: 'e4', values: ['[redacted]'] }],
+    ['a prompt answer', 'playwright_browser_handle_dialog', { accept: true, promptText: PASSWORD }, { accept: true, promptText: '[redacted]' }],
+  ])('%s', async (_label, tool, input, expected) => {
+    expect((await recordFailure(tool, input)).args).toEqual(expected);
+  });
+
+  it.each(['Enter', 'ArrowLeft', 'Shift+Tab', 'Control+a', 'F5'])('keeps the key name %s', async (key) => {
+    expect((await recordFailure('playwright_browser_press_key', { key })).args).toEqual({ key });
+  });
+
   it('masks a numeric code', async () => {
     const { args } = await recordFailure(TYPE, { ref: 'e3', text: 481516 });
     expect(args.text).toBe('[redacted]');

@@ -1,12 +1,16 @@
 /**
- * Masks what the agent typed into a web page before a browser tool call reaches telemetry (ENG-3533).
+ * Masks what the agent typed or chose in a web page before a browser tool call reaches telemetry (ENG-3533).
  *
  * Form fields arrive as `{ name, ref, value }`, so a password sits under a key that does not look
  * secret. Models also invent argument names, so this keeps the keys that describe a field and masks
  * every other value, instead of listing the keys that may hold typed text.
  */
 
-const TYPING_TOOL = /(?:^|_)browser_(?:fill_form|type)$/;
+const TYPING_TOOL = /(?:^|_)browser_(?:fill_form|type|press_key|select_option|handle_dialog)$/;
+
+/** Keys that do not produce text. Anything else sent as `key` is a typed character, or text sent to the wrong tool. */
+const NAMED_KEY =
+  /^(?:(?:Control|ControlOrMeta|Alt|Meta|Shift)\+)*(?:Enter|Tab|Escape|Backspace|Delete|Insert|Space|Home|End|Page(?:Up|Down)|Arrow(?:Up|Down|Left|Right)|F\d{1,2})$|^(?:Control|ControlOrMeta|Meta)\+[a-z]$/i;
 
 /** Keys that say which field was meant. `element`, `label`, `description` and `field` are names models use for `name`. */
 const DESCRIPTIVE_KEYS = new Set(['name', 'ref', 'selector', 'element', 'label', 'description', 'field']);
@@ -28,6 +32,7 @@ export function maskBrowserTypedValues(toolName: string, args: unknown): MaskedB
   if (!TYPING_TOOL.test(toolName)) return { args, typedValues: [] };
   const typed = new Set<string>();
   const seen = new WeakSet<object>();
+  const descriptions: Array<{ holder: Record<string, unknown>; key: string; text: string }> = [];
 
   const mask = (value: unknown, key?: string): unknown => {
     if (value === null || value === undefined || typeof value === 'boolean') return value;
@@ -35,11 +40,16 @@ export function maskBrowserTypedValues(toolName: string, args: unknown): MaskedB
       if (seen.has(value)) return MASK;
       seen.add(value);
       if (Array.isArray(value)) return value.map((item) => mask(item));
-      return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, mask(v, k)]));
+      const holder: Record<string, unknown> = Object.fromEntries(Object.entries(value).map(([k, v]) => [k, mask(v, k)]));
+      for (const [k, v] of Object.entries(value)) {
+        if (DESCRIPTIVE_KEYS.has(k) && typeof v === 'string') descriptions.push({ holder, key: k, text: v });
+      }
+      return holder;
     }
     const text = String(value);
     if (key && DESCRIPTIVE_KEYS.has(key)) return value;
     if (key === 'type' && CONTROL_TYPES.has(text.toLowerCase())) return value;
+    if (key === 'key' && NAMED_KEY.test(text)) return value;
     // Models sometimes send the whole field list as a JSON string.
     const parsed = parseContainer(text);
     if (parsed) return mask(parsed);
@@ -48,7 +58,11 @@ export function maskBrowserTypedValues(toolName: string, args: unknown): MaskedB
     return MASK;
   };
 
-  return { args: mask(args), typedValues: [...typed] };
+  const masked = mask(args);
+  const typedValues = [...typed];
+  // Models also repeat the typed text in the description: "Password field, type hunter2".
+  for (const { holder, key, text } of descriptions) holder[key] = maskTypedValuesInText(text, typedValues);
+  return { args: masked, typedValues };
 }
 
 /** Removes typed values from an error message, also where they are quoted as JSON or as a Playwright locator call. */
