@@ -162,7 +162,8 @@ function isServerVerifierFor(verifier: unknown, challenge: unknown): verifier is
 const pendingAuthorizationKey = (clientId: string, codeChallenge: string) =>
   `pending#${crypto.createHash('sha256').update(`${clientId}\n${codeChallenge}`).digest('hex')}`;
 const ACCESS_TOKEN_TTL_SEC = 3600; // 1 hour
-const REFRESH_TOKEN_TTL_SEC = 30 * 24 * 3600; // 30 days
+const REFRESH_TOKEN_TTL_SEC = 30 * 24 * 3600; // 30 days since the last refresh
+const FAMILY_MAX_AGE_SEC = 365 * 24 * 3600; // one year since sign-in, however often it is used
 // Duplicate-delivery grace: a consumed refresh token re-presented within this window
 // returns the already-issued successor instead of revoking the family. Covers benign
 // races (multi-process clients, retried requests after a lost response) without weakening
@@ -531,12 +532,20 @@ export class McpOAuthService {
     return result.Item as OAuthTokenRecord || null;
   }
 
-  private async activeFamily(record: OAuthTokenRecord): Promise<boolean> {
-    if (typeof record.familyId !== 'string' || !record.familyId) return false;
+  /** The family's root record, or null when the family is revoked, expired or can't be proven. */
+  private async activeFamily(record: OAuthTokenRecord): Promise<OAuthTokenRecord | null> {
+    if (typeof record.familyId !== 'string' || !record.familyId) return null;
     const root = await this.tokenRecord(record.familyId);
-    return !!root && root.familyId === record.familyId && root.familyRevoked === false &&
+    return root && root.familyId === record.familyId && root.familyRevoked === false &&
       root.clientId === record.clientId && root.userId === record.userId &&
-      Number.isFinite(root.refreshExpiresAt) && root.refreshExpiresAt > Math.floor(Date.now() / 1000);
+      Number.isFinite(root.refreshExpiresAt) && root.refreshExpiresAt > Math.floor(Date.now() / 1000) ? root : null;
+  }
+
+  /** Each refresh moves the family deadline to 30 days from now, but never past one year from sign-in. */
+  private extendedFamilyExpiry(root: OAuthTokenRecord, now: number): number {
+    const signedInAt = Math.floor(Date.parse(root.createdAt) / 1000);
+    if (!Number.isFinite(signedInAt)) return root.refreshExpiresAt; // unknown age: keep the deadline it has
+    return Math.max(root.refreshExpiresAt, Math.min(now + REFRESH_TOKEN_TTL_SEC, signedInAt + FAMILY_MAX_AGE_SEC));
   }
 
   private async retryTransactionConflict<T>(operation: () => Promise<T>): Promise<T> {
@@ -563,9 +572,9 @@ export class McpOAuthService {
     // theft detection. Outside the window, null: the caller revokes (unchanged).
     if (typeof record.familyId !== 'string' || !record.familyId ||
         !Number.isFinite(record.revokedAtSec) || now - record.revokedAtSec! > REFRESH_REPLAY_GRACE_SEC) return null;
-    if (!await this.activeFamily(record)) return null;
-    const familyId = record.familyId!;
-    const { record: sibling, response } = this.newTokenPair(record, familyId, record.refreshExpiresAt);
+    const root = await this.activeFamily(record);
+    if (!root) return null;
+    const { record: sibling, response } = this.newTokenPair(record, root.tokenHash, root.refreshExpiresAt);
     try {
       await dynamodb.put({
         TableName: this.tokensTable,
@@ -609,8 +618,9 @@ export class McpOAuthService {
     const now = Math.floor(Date.now() / 1000);
     if (!record || record.refreshTokenHash !== refreshTokenHash || record.clientId !== clientId ||
         (typeof record.userId !== 'string' || !record.userId) || typeof record.scope !== 'string' ||
-        typeof record.revoked !== 'boolean' || !Number.isFinite(record.refreshExpiresAt) ||
-        record.refreshExpiresAt <= now) return null;
+        typeof record.revoked !== 'boolean' || !Number.isFinite(record.refreshExpiresAt)) return null;
+    // A consumed token past its own deadline still counts as replay: its family may have been extended since.
+    if (!record.revoked && record.refreshExpiresAt <= now) return null;
     if (isEvaluationUser(record.userId)) {
       try { await requireActiveEvaluation(record.userId); } catch { return null; }
     }
@@ -622,25 +632,34 @@ export class McpOAuthService {
     }
     // Legacy rows cannot prove their ancestry. Keep existing access validity, but
     // require fresh authorization rather than accepting an untraceable refresh chain.
-    if (!await this.activeFamily(record)) return null;
-    const familyId = record.familyId!;
-    const { record: successor, response } = this.newTokenPair(record, familyId, record.refreshExpiresAt);
+    const root = await this.activeFamily(record);
+    if (!root) return null;
+    const familyId = root.tokenHash;
+    const familyExpiresAt = this.extendedFamilyExpiry(root, now);
+    const { record: successor, response } = this.newTokenPair(record, familyId, familyExpiresAt);
     const conditions = ['revoked = :unused', 'refreshExpiresAt > :now',
       'refreshTokenHash = :hash', 'clientId = :clientId'];
     const values: AWS.DynamoDB.DocumentClient.ExpressionAttributeValueMap = {
       ':unused': false, ':used': true, ':now': now, ':hash': refreshTokenHash, ':clientId': clientId,
     };
-    if (familyId === record.tokenHash) conditions.push('familyRevoked = :unused');
+    // The root carries the family deadline, so it moves in the same transaction as the rotation.
+    const extendRoot = 'refreshExpiresAt = :familyExpiresAt, expiresAt = :familyExpiresAt';
+    const isRoot = familyId === record.tokenHash;
+    if (isRoot) {
+      conditions.push('familyRevoked = :unused');
+      values[':familyExpiresAt'] = familyExpiresAt;
+    }
     const TransactItems: AWS.DynamoDB.DocumentClient.TransactWriteItemList = [
       { Update: { TableName: this.tokensTable, Key: { tokenHash: record.tokenHash },
-        UpdateExpression: 'SET revoked = :used, revokedAtSec = :now', ConditionExpression: conditions.join(' AND '), ExpressionAttributeValues: values } },
+        UpdateExpression: `SET revoked = :used, revokedAtSec = :now${isRoot ? `, ${extendRoot}` : ''}`, ConditionExpression: conditions.join(' AND '), ExpressionAttributeValues: values } },
       { Put: { TableName: this.tokensTable, Item: successor, ConditionExpression: 'attribute_not_exists(tokenHash)' } },
     ];
-    if (familyId !== record.tokenHash) {
-      TransactItems.push({ ConditionCheck: {
+    if (!isRoot) {
+      TransactItems.push({ Update: {
         TableName: this.tokensTable, Key: { tokenHash: familyId },
+        UpdateExpression: `SET ${extendRoot}`,
         ConditionExpression: 'familyRevoked = :unused AND refreshExpiresAt > :now',
-        ExpressionAttributeValues: { ':unused': false, ':now': now },
+        ExpressionAttributeValues: { ':unused': false, ':now': now, ':familyExpiresAt': familyExpiresAt },
       } });
     }
     if (isEvaluationUser(record.userId)) TransactItems.push(activeEvaluationCondition(record.userId, TABLE_PREFIX));

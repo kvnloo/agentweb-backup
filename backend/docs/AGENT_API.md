@@ -148,7 +148,7 @@ This returns RFC 8414 metadata including all endpoint URLs, supported grant type
 #### Token Lifetimes
 
 - **Access token**: 1 hour
-- **Refresh token**: 30 days
+- **Refresh token**: 30 days from the last refresh, up to one year from sign-in
 - **Authorization code**: 10 minutes (single-use)
 
 #### PKCE Requirement

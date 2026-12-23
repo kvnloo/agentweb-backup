@@ -36,6 +36,7 @@ async function pair() { return service.createTokenPair({ clientId: client.client
 function refresh(token: string, extras: any = {}) {
   return request(app).post('/oauth/token').send({ grant_type: 'refresh_token', refresh_token: token, client_id: client.clientId, ...extras });
 }
+const DAY = 24 * 3600;
 function row(token: string) { return mockDb.rows.get(`AW-MCPOAuthTokens:${hash(token)}`); }
 
 test.each(['wrong', undefined])('invalid verifier %p preserves the code for a subsequent valid exchange', async wrong => {
@@ -151,7 +152,7 @@ test('transaction failure cannot consume the old token or leave an orphan succes
   mockDb.beforeWrite = undefined;
   expect((await refresh(p.refreshToken)).status).toBe(200);
 });
-test('access expiry stays one hour while family evidence survives until fixed refresh expiry', async () => {
+test('access expiry stays one hour while family evidence survives until the refresh expiry', async () => {
   const p = await pair(); const r = row(p.accessToken);
   expect(r.expiresAt).toBeGreaterThanOrEqual(r.refreshExpiresAt);
   expect(r.accessExpiresAt).toBeLessThan(r.refreshExpiresAt);
@@ -159,7 +160,7 @@ test('access expiry stays one hour while family evidence survives until fixed re
   try {
     expect(await service.validateAccessToken(p.accessToken)).toBeNull();
     const next = await refresh(p.refreshToken); expect(next.status).toBe(200);
-    expect(row(next.body.access_token).refreshExpiresAt).toBe(r.refreshExpiresAt);
+    expect(row(next.body.access_token).refreshExpiresAt).toBe(row(p.accessToken).refreshExpiresAt);
   } finally { jest.restoreAllMocks(); }
 });
 test('legacy access remains valid but refresh without recoverable lineage requires reauthentication', async () => {
@@ -208,9 +209,10 @@ test('incorrect confidential credentials on replay preserve the successor', asyn
   expect((await refresh(p.refreshToken, { client_secret: 'wrong' })).status).toBe(401);
   expect((await refresh(next.body.refresh_token, { client_secret: client.clientSecret })).status).toBe(200);
 });
-test('refresh reports the actual access lifetime near fixed family expiry', async () => {
-  const p = await pair(); const expiry = row(p.accessToken).refreshExpiresAt;
-  jest.spyOn(Date, 'now').mockReturnValue((expiry - 10) * 1000);
+test('refresh reports the actual access lifetime near the one-year limit', async () => {
+  const p = await pair(); const r = row(p.accessToken); const limit = Math.floor(Date.parse(r.createdAt) / 1000) + 365 * DAY;
+  r.refreshExpiresAt = r.expiresAt = limit;
+  jest.spyOn(Date, 'now').mockReturnValue((limit - 10) * 1000);
   try {
     const next = await refresh(p.refreshToken); expect(next.status).toBe(200);
     expect(next.body.expires_in).toBe(10);
@@ -264,4 +266,67 @@ test.each([
   const correct = request(app).post('/oauth/token');
   if (method === 'client_secret_basic') correct.auth(client.clientId, client.clientSecret);
   expect((await correct.send({ ...body, ...(method === 'client_secret_post' ? { client_id: client.clientId, client_secret: client.clientSecret } : {}) })).status).toBe(200);
+});
+
+describe('how long a connection lasts (ENG-3614)', () => {
+  const start = Date.now();
+  const onDay = (d: number) => { jest.spyOn(Date, 'now').mockReturnValue(start + d * DAY * 1000); };
+  beforeEach(() => onDay(0));
+  afterEach(() => jest.restoreAllMocks());
+  // createdAt comes from new Date(), which the Date.now mock does not move.
+  const signIn = async () => { const p = await pair(); row(p.accessToken).createdAt = new Date(start).toISOString(); return p; };
+  const useUntil = async (token: string, from: number, to: number, step: number) => {
+    let last: any;
+    for (let d = from; d <= to; d += step) {
+      onDay(d); last = await refresh(token);
+      if (last.status !== 200) throw new Error(`refused on day ${d}`);
+      token = last.body.refresh_token;
+    }
+    return last.body;
+  };
+
+  test('used every 20 days, it still works on day 100', async () => {
+    const p = await signIn();
+    const now = await useUntil(p.refreshToken, 20, 100, 20);
+    expect(now.expires_in).toBe(3600);
+    expect(await service.validateAccessToken(now.access_token)).not.toBeNull();
+  });
+  test('unused for 30 days, it stops, also after an earlier extension', async () => {
+    const first = await signIn();
+    onDay(30); expect((await refresh(first.refreshToken)).status).toBe(400);
+    onDay(0); const p = await signIn();
+    const used = await useUntil(p.refreshToken, 20, 20, 1);
+    onDay(50); expect((await refresh(used.refresh_token)).status).toBe(400);
+  });
+  test('used every 20 days, it stops one year after sign-in', async () => {
+    const p = await signIn();
+    const last = await useUntil(p.refreshToken, 20, 360, 20);
+    expect(row(last.access_token).refreshExpiresAt).toBe(Math.floor(start / 1000) + 365 * DAY);
+    onDay(365);
+    expect((await refresh(last.refresh_token)).status).toBe(400);
+    expect(await service.validateAccessToken(last.access_token)).toBeNull();
+  });
+  test.each([25, 41])('an already used token sent again on day %p ends the whole connection', async day => {
+    const p = await signIn(); const second = await useUntil(p.refreshToken, 1, 1, 1);
+    const current = await useUntil(second.refresh_token, 20, day - 1, 20);
+    onDay(day); expect((await refresh(second.refresh_token)).status).toBe(400);
+    expect((await refresh(current.refresh_token)).status).toBe(400);
+  });
+  test('a revoked connection is not extended', async () => {
+    const p = await signIn(); const next = await useUntil(p.refreshToken, 1, 1, 1);
+    const root = row(p.accessToken); root.familyRevoked = true; const before = root.refreshExpiresAt;
+    onDay(10); expect((await refresh(next.refresh_token)).status).toBe(400);
+    expect(row(p.accessToken).refreshExpiresAt).toBe(before);
+  });
+  test('a repeated request within the grace minute gets the extended deadline too', async () => {
+    const p = await signIn(); const next = await useUntil(p.refreshToken, 1, 1, 1);
+    onDay(29); expect((await refresh(next.refresh_token)).status).toBe(200);
+    const again = await refresh(next.refresh_token); expect(again.status).toBe(200);
+    expect(row(again.body.access_token).refreshExpiresAt).toBe(Math.floor(start / 1000) + 59 * DAY);
+  });
+  test('a sign-in whose date cannot be read keeps the deadline it has', async () => {
+    const p = await signIn(); const before = row(p.accessToken).refreshExpiresAt; row(p.accessToken).createdAt = 'unknown';
+    const next = await useUntil(p.refreshToken, 20, 20, 1);
+    expect(row(next.access_token).refreshExpiresAt).toBe(before);
+  });
 });
