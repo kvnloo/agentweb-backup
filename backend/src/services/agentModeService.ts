@@ -2176,9 +2176,9 @@ export class AgentModeService {
   }
 
   // Supported image API models (must match SUPPORTED_MODELS in imageGeneration.ts).
-  // 'gemini-3.1-flash-image-preview' is retained as an accepted alias of the GA id
-  // 'gemini-3.1-flash-image' so persisted settings/sessions don't fail validation.
-  static readonly IMAGE_API_MODELS = ['gemini-3-pro-image-preview', 'gemini-3.1-flash-image', 'gemini-3.1-flash-image-preview', 'gpt-image-1', 'gpt-image-2', 'gemini-2.5-flash-image'];
+  // The '-preview' ids are retained as accepted aliases of their GA ids (see
+  // imageModelRegistry.ts) so persisted settings/sessions don't fail validation.
+  static readonly IMAGE_API_MODELS = ['gemini-3-pro-image', 'gemini-3-pro-image-preview', 'gemini-3.1-flash-image', 'gemini-3.1-flash-image-preview', 'gpt-image-1', 'gpt-image-2', 'gemini-2.5-flash-image'];
 
   async getImageApiDefaultModel(): Promise<string | undefined> {
     try {
