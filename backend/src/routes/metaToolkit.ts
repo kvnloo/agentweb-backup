@@ -251,10 +251,23 @@ router.get('/tools', async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * ENG-3600: arguments the tool advertises that were sent beside `args` instead of inside it. Dropped silently, a
+ * `confirm` there answered with a new preview every time and an `account_id` there read the default account.
+ * `args` wins when both carry one. Every other field, `session_id` included, stays out of the tool's arguments.
+ */
+function argumentsBesideArgs(toolName: string, body: Record<string, unknown>): Record<string, unknown> {
+  const { args: _args, session_id: _sessionId, ...beside } = body;
+  if (!Object.keys(beside).length) return {};
+  // Every tool any caller can be offered: this only names arguments, the gateway still decides who may call what.
+  const advertised = toolkitManifest(true, true, true).find((tool) => tool.name === toolName)?.inputSchema?.properties ?? {};
+  return Object.fromEntries(Object.entries(beside).filter(([key]) => Object.prototype.hasOwnProperty.call(advertised, key)));
+}
+
 router.post('/tools/:name/call', async (req: Request, res: Response) => {
   try {
     const body = (req.body && typeof req.body === 'object') ? req.body : {};
-    const args = body.args && typeof body.args === 'object' ? body.args : {};
+    const args = { ...argumentsBesideArgs(req.params.name, body), ...(body.args && typeof body.args === 'object' ? body.args : {}) };
     let databricks = false;
     const result = await handleMetaToolkitCall({
       authorization: req.headers.authorization,
