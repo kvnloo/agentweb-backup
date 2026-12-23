@@ -98,6 +98,13 @@ export function xAdsRows(body: any): any[] {
   return body.data;
 }
 
+/** ENG-3566: the object in an X single-object answer. Without one the read failed; it does not mean "not found". */
+export function xAdsObject(body: any): any {
+  const row = body?.data;
+  if (!row || typeof row !== 'object' || Array.isArray(row)) throw new XAdsApiError('X Ads API 200: the answer has no object', 200);
+  return row;
+}
+
 /** Follow `next_cursor` up to `maxPages` (X caps count at 1000 per page). */
 export async function xAdsListAll(opts: XAdsRequestOptions, maxPages = 5): Promise<any[]> {
   const rows: any[] = [];
