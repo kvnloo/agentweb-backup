@@ -1,3 +1,15 @@
+## ENG-3564: A stopped Zoma report email stays stopped, and an empty account_id is refused (2026-12-23)
+
+- The hourly report job set schedules without spend to `dormant` without checking that they were still active. A pause, stop or unsubscribe made during the job's Meta call was lost, and the next launch turned the emails back on. The write now only applies to an active schedule (`markDormant`).
+- `zoma_report_schedule` with `account_id: ""` or `"act_"` changed every schedule. It is now refused. Leaving `account_id` out still means every schedule.
+- Code: `backend/src/mcp/zomaReportSchedule.ts`. Measurement reports stay behind `ZOMA_MEASUREMENT_REPORTS_ENABLED` or the allowlist.
+
+## ENG-3571: A Meta video that is not ready gets its own next step again (2026-12-22)
+
+After ENG-3565, a video Meta was still processing (or could not process) came with "re-read the object before retrying". `videoResult` in
+`backend/src/mcp/metaToolkitCreatives.ts` now sets `next_step` to the instruction already in its message: re-check with the video id, or
+check the file and upload it again.
+
 ## ENG-3566: An X Ads change doesn't say "was not found" when X's answer has no data (2026-12-22)
 
 Before an X Ads change, Zoma reads the campaign, line item or media item. An answer without that object is now a failed
