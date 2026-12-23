@@ -37,9 +37,5 @@ RUN cp -r src/templates dist/templates 2>/dev/null || true
 # Copy user-data script (needed by devEnvService to launch EC2 instances)
 COPY test-env/user-data-dev-auto.sh ./dist/user-data-dev-auto.sh
 
-# Record agent runs in test environments, so /api/admin/agent-runs has rows. Opslane builds this file
-# but does not pick up the same setting from opslane.yml (ENG-3585). Production doesn't use this file.
-ENV AGENT_RUNTIME_SPINE_ENABLED=true
-
 EXPOSE 3001
 CMD ["node", "dist/server.js"]

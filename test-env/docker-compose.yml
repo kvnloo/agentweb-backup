@@ -16,7 +16,7 @@ services:
       # smartlead-stub profile to test the Smartlead key flow without a real key (ENG-673).
       - SMARTLEAD_API_BASE_URL=${SMARTLEAD_API_BASE_URL:-}
       # Off by default: this environment uses production's AWS account, so recorded agent runs would land in the
-      # Dev-AW-LoopEvents table production reads. Dockerfile.backend turns the recorder on for Opslane (ENG-3589).
+      # Dev-AW-LoopEvents table production reads (ENG-3589).
       - AGENT_RUNTIME_SPINE_ENABLED=${AGENT_RUNTIME_SPINE_ENABLED:-false}
       # BACKEND_URL is intentionally omitted here — read from .env.test-env (contains the ngrok HTTPS URL)
     restart: unless-stopped
