@@ -2,6 +2,7 @@
  * ENG-3574: a call the tool cannot take (an action it does not have, or confirm / preview_token on a tool without a
  * preview) gets the general next step. It used to get "get a fresh PREVIEW, show it to the user, confirm".
  */
+import { assertLinkedInAdsToolkitCall } from '../mcp/linkedInAdsToolkitManifest';
 import { zomaErrorNextStep } from '../mcp/zomaNextStep';
 import { resolveSplitAdsToolCall } from '../mcp/zomaSplitAdsTools';
 
@@ -35,6 +36,17 @@ describe('ENG-3574 zomaErrorNextStep', () => {
 
   it.each(['meta_ads_read', 'google_ads_read', 'zoma_audiences_read'])('%s with a preview_token', (name) => {
     expect(zomaErrorNextStep(refusal(name, { action: 'LIST', confirm: true, preview_token: 't' }))).toBe(GENERAL);
+  });
+
+  it('linkedin_ads_read with a preview_token', () => {
+    let message = '';
+    try {
+      assertLinkedInAdsToolkitCall('linkedin_ads_read', { action: 'LIST_ACCOUNTS', preview_token: 't' });
+    } catch (e: any) {
+      message = e.message;
+    }
+    expect(message).toBe('linkedin_ads_read does not accept: preview_token.');
+    expect(zomaErrorNextStep(message)).toBe(GENERAL);
   });
 
   it('a catalog tool without a preview, called with confirm', () => {

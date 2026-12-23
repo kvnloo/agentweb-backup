@@ -97,7 +97,7 @@ const META_BILLING_NEXT =
  * ENG-3574: a call the tool cannot take: an action it does not have (the list can name PREVIEW, the ad preview read)
  * or confirm / preview_token on a tool without a preview. A fresh change preview fixes neither.
  */
-const WRONG_CALL = /\baction must be one of\b|\bis read-only and does not take\b|\btakes no confirm\b/i;
+const WRONG_CALL = /\baction must be one of\b|\bis read-only and does not take\b|\btakes no confirm\b|\bdoes not accept: /i;
 
 /** Next step after a refused / failed call, from its message. */
 export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions = {}): string {
