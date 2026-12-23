@@ -455,7 +455,7 @@ CRITICAL REQUIREMENT: The article content must be approximately ${finalTargetWor
       // same bug as restyleContent/wasStepRemovalUserAuthorized below, found by a
       // round-4 PR review — missed here because llmService.ts's compatibility
       // wrapper makes the gateway routing non-obvious from this call site alone.
-      userId: currentRunFunding()?.ownerUserId,
+      userId: currentRunFunding()?.ownerUserId ?? userId,
     });
 
     // Validate the response structure
@@ -611,7 +611,7 @@ OUTPUT FORMAT (STRICT JSON):
         // absent (ENG-1858). Passing ownerUserId here would re-suppress that
         // resolution for org members — the exact ENG-1217 bug — for zero benefit,
         // since nothing reads RunFunding's billingUserId today.
-        userId: currentRunFunding()?.ownerUserId,
+        userId: currentRunFunding()?.ownerUserId ?? userId,
       },
       taskClass: 'content_generation',
     });

@@ -52,6 +52,10 @@ process.env.GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || 'test-goo
 // Set JWT_SECRET for modules that require it during import (e.g., OAuth state verification)
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret';
 
+// Sign-up attribution talks to an outside service through a kit loaded at run time; no test should start it by accident. The flow's own
+// tests pass their own switch (signupAttribution.test.ts), so this default does not touch them.
+process.env.SIGNUP_ATTRIBUTION_ENABLED = process.env.SIGNUP_ATTRIBUTION_ENABLED || 'false';
+
 // Suppress console.log during tests unless explicitly needed
 const originalConsoleLog = console.log;
 console.log = (...args) => {

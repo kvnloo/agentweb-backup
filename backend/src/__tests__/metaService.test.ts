@@ -1848,6 +1848,26 @@ describe('MetaService', () => {
                 expect(connect.pagesError).toMatch(/> 50/);
             });
 
+            it('ENG-3244 getGrantedPages: no 50-Page cap, reads up to maxReads, never returns Page tokens', async () => {
+                const ids = Array.from({ length: 60 }, (_, n) => String(n + 1));
+                mockFetch.mockImplementation(async (url: any) => {
+                    const u = String(url);
+                    if (u.includes('/debug_token')) return { json: async () => ({ data: { granular_scopes: [{ scope: 'pages_show_list', target_ids: ids }] } }) } as any;
+                    const id = u.split('graph.facebook.com/v25.0/')[1].split('?')[0];
+                    return { json: async () => ({ id, name: 'P' + id, access_token: 'PAGE_TOKEN_' + id }) } as any;
+                });
+                const r = await service.getGrantedPages(mockAccessToken, { maxReads: 55 });
+                expect(r.total).toBe(60);
+                expect(r.pages).toHaveLength(55);
+                expect(r.incomplete).toBe(false);
+                expect(JSON.stringify(r)).not.toContain('PAGE_TOKEN');
+            });
+
+            it('ENG-3244 getGrantedPages throws when debug_token fails (never a confirmed zero)', async () => {
+                mockFetch.mockResolvedValueOnce({ json: jest.fn().mockResolvedValue({ error: { message: 'Invalid OAuth access token' } }) } as any);
+                await expect(service.getGrantedPages(mockAccessToken)).rejects.toThrow(/Invalid OAuth/);
+            });
+
             it('getPages (sweep) never truncates the granular list', async () => {
                 const ids = Array.from({ length: 51 }, (_, n) => String(n + 1));
                 mockFetch.mockImplementation(async (url: any) => {

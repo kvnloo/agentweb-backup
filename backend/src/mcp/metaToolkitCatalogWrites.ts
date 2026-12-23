@@ -33,6 +33,7 @@ import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
   rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
 } from './zomaWriteGuard';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 
 export const META_CATALOG_WRITE_TOOL_NAMES = [
   'meta_product_create', 'meta_update_product', 'meta_delete_product', 'meta_get_suggested_filter',
@@ -173,6 +174,32 @@ export interface MetaCatalogWriteDeps {
   now: () => number;
   consumedTokens: ConsumedTokens;
   tokenOutcomes: Map<string, { exp: number; outcome: any }>;
+  /** ENG-3268: shadow-only risk telemetry on delete PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
+}
+
+/**
+ * ENG-3268 (child of ENG-1970): map a Meta catalog delete to a risk-policy change. Deletes are
+ * irreversible; a product-set delete also stops any ad set promoting it. Shadow/telemetry only.
+ */
+export function metaCatalogDeleteToCampaignChange(
+  userId: string, accountId: string, isSet: boolean, id: string, catalogId: string,
+  inUse: string[] = [], inUseUnknown = false,
+): CampaignChange {
+  const accountNum = String(accountId).replace(/^act_/, '');
+  return {
+    orgId: userId, provider: 'meta_ads', objectId: `${accountNum}:${isSet ? 'product_set' : 'product'}:${id}`,
+    kind: 'delete', field: isSet ? 'product_set' : 'product',
+    value: isSet ? { catalog_id: catalogId, in_use_adset_ids: inUse, in_use_unknown: inUseUnknown } : { catalog_id: catalogId },
+    reversible: false,
+  };
+}
+
+function defaultMetaCatalogShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
 }
 
 const ams = async () => (await import('../services/agentModeService')).agentModeService;
@@ -519,7 +546,17 @@ export async function runMetaCatalogWriteTool(
       ].filter(Boolean).join('\n');
       const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText });
 
-      if (confirm !== true) return freshPreview();
+      if (confirm !== true) {
+        // Shadow mode (ENG-3268): no standing authorization is passed; classification is telemetry only.
+        try {
+          const change = metaCatalogDeleteToCampaignChange(userId, accountId, isSet, id, catalogId, inUse.map((a) => a.id), inUseUnknown);
+          const pending = (deps.shadowClassify ?? defaultMetaCatalogShadowClassify)(change, classifyCampaignChange(change, null));
+          if (pending) pending.catch(() => undefined);
+        } catch {
+          /* telemetry must never break a preview */
+        }
+        return freshPreview();
+      }
       if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
         return {
           ...freshPreview(),

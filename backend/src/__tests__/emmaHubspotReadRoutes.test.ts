@@ -20,6 +20,8 @@ jest.mock('../services/evaluationPolicy', () => {
   const actual = jest.requireActual('../services/evaluationPolicy');
   return { ...actual, enforceEvaluationTool: jest.fn(async () => undefined) };
 });
+const mockActivityView = jest.fn();
+jest.mock('../services/hubspotActivitySync', () => ({ getHubSpotActivityView: (...a: any[]) => mockActivityView(...a) }));
 const mockHandle = jest.fn();
 jest.mock('../emma/impl/adsCrmApis', () => {
   const actual = jest.requireActual('../emma/impl/adsCrmApis');
@@ -133,6 +135,44 @@ describe('refused by the route itself (400), the handler never called', () => {
     const res = await request(appFor(null)).post('/api/emma/hubspot-read').send({ entity_type: 'WORKFLOW', action: 'LIST' });
     expect(res.status).toBe(401);
     expect(mockHandle).not.toHaveBeenCalled();
+  });
+});
+
+describe('ACTIVITY_SYNC GET_STATUS (Opslane P2: the read allow-list refused it, so the status handler was never reached)', () => {
+  it('reaches Emma\'s real status handler as the caller and answers the status, with no HubSpot call', async () => {
+    mockActivityView.mockResolvedValue({ enabled: true, hubspot_account_id: '244540068', mapping: [], create_missing_contacts: false });
+    const res = await post({ entity_type: 'ACTIVITY_SYNC', action: 'GET_STATUS' });
+    expect(res.status).toBe(200);
+    expect(mockHandle).toHaveBeenCalledWith('caller-1', { entity_type: 'ACTIVITY_SYNC', action: 'GET_STATUS' }, expect.any(Object));
+    expect(mockActivityView).toHaveBeenCalledWith('caller-1');
+    expect(res.body).toEqual({
+      success: true, account: null, entity_type: 'ACTIVITY_SYNC', action: 'GET_STATUS',
+      result: { entity_type: 'ACTIVITY_SYNC', enabled: true, hubspot_account_id: '244540068', mapping: [], create_missing_contacts: false },
+    });
+    expect(mockCreate).not.toHaveBeenCalled();
+  });
+
+  it('any other ACTIVITY_SYNC action, account_id or another input is a 400 and nothing is called', async () => {
+    for (const body of [
+      { entity_type: 'ACTIVITY_SYNC', action: 'UPDATE' },
+      { entity_type: 'ACTIVITY_SYNC', action: 'SET', enabled: true },
+      { entity_type: 'ACTIVITY_SYNC', action: 'PUT' },
+      { entity_type: 'ACTIVITY_SYNC', action: 'get_status' },
+      { entity_type: 'ACTIVITY_SYNC', action: 'GET_STATUS', account_id: '4242' },
+      { entity_type: 'ACTIVITY_SYNC', action: 'GET_STATUS', cursor: 'MTAw' },
+    ]) {
+      const res = await post(body);
+      expect(res.status).toBe(400);
+    }
+    expect(mockHandle).not.toHaveBeenCalled();
+    expect(mockActivityView).not.toHaveBeenCalled();
+    expect(mockCreate).not.toHaveBeenCalled();
+  });
+
+  it('a status read that fails answers the fixed failure text', async () => {
+    mockActivityView.mockRejectedValue(Object.assign(new Error('ddb down token=abc'), { name: 'ResourceNotFoundException' }));
+    const res = await post({ entity_type: 'ACTIVITY_SYNC', action: 'GET_STATUS' });
+    expect(res.body).toEqual({ success: false, message: 'The HubSpot read failed. Try again later.' });
   });
 });
 

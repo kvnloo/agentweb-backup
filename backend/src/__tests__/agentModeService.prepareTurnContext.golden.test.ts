@@ -32,6 +32,10 @@ jest.mock('../services/subscriptionService', () => ({
   filterFunctionCalls: jest.fn().mockImplementation((tools: any) => tools),
 }));
 
+// The recording was made with the Lemlist integration off (its tools are offered to the model only while LEMLIST_INTEGRATION_ENABLED is on): a flag set in a
+// developer's shell must not fail it.
+beforeAll(() => { process.env.LEMLIST_INTEGRATION_ENABLED = ''; }); // '' and not delete: a later dotenv.config() refills a deleted key (setup.ts)
+
 const GOLDEN_PATH = join(__dirname, '__golden__', 'prepareTurnContext.golden.json');
 const FROZEN_NOW = new Date('2026-10-25T12:00:00.000Z');
 const SCHEDULE_ID = 'aaaa1111-bbbb-2222-cccc-333344445555';

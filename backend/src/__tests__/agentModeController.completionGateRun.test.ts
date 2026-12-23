@@ -182,7 +182,27 @@ describe('runScheduledChat — deterministic completion gate', () => {
     });
     const result = await runScheduledChat(leadEngSchedule, 'test-user-123', true);
     expect(mockWorker.runInWorker).toHaveBeenCalledTimes(1);
-    expect(result.status).not.toBe('success');
+    // ENG-3254 (after ENG-2854): a capped run with nothing missing counts as delivered, but the
+    // cap stays visible on the stored run record.
+    expect(result.status).toBe('success');
+    expect(mockScheduleDb.addRunResult).toHaveBeenCalledWith(
+      leadEngSchedule.scheduleId,
+      expect.objectContaining({ status: 'success', terminationReason: 'iteration_limit' }),
+    );
+  });
+
+  it('ENG-2854: step-budget exhaustion with an unmet requirement stays a failure and is not retried', async () => {
+    mockWorker.runInWorker.mockResolvedValue({
+      ...workerResult('Iteration limit reached. LP lp-flatfee on draft/flatfee needs review by Yugo / engineering.'),
+      truncatedByStepBudget: true,
+    });
+    const result = await runScheduledChat({ ...leadEngSchedule, keywords: ['Consolidated report'] }, 'test-user-123', true);
+    expect(mockWorker.runInWorker).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe('failure');
+    expect(mockScheduleDb.addRunResult).toHaveBeenCalledWith(
+      leadEngSchedule.scheduleId,
+      expect.objectContaining({ status: 'failure', terminationReason: 'iteration_limit' }),
+    );
   });
 
   it('ENG-2854: a completion-gate continuation that exhausts its steps is not retried', async () => {
@@ -190,9 +210,10 @@ describe('runScheduledChat — deterministic completion gate', () => {
     mockWorker.runInWorker.mockImplementation(async () => ++call === 1
       ? workerResult('Event 1 done. I did not complete Step 3 for Events 2 and 3.')
       : { ...workerResult('Iteration limit reached. Review draft/flatfee with Yugo / engineering.'), truncatedByStepBudget: true });
-    const result = await runScheduledChat(leadEngSchedule, 'test-user-123', true);
+    const result = await runScheduledChat({ ...leadEngSchedule, keywords: ['Consolidated report'] }, 'test-user-123', true);
+    // Exactly the first turn plus the one continuation: exhaustion never triggers another attempt.
     expect(mockWorker.runInWorker).toHaveBeenCalledTimes(2);
-    expect(result.status).not.toBe('success');
+    expect(result.status).toBe('failure');
   });
 
   // Wall-clock continuation remains supported; iteration exhaustion now requires review.

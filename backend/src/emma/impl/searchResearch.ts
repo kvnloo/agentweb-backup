@@ -148,6 +148,7 @@ import {
   fetchCallerUrlBuffer,
 } from '../../utils/callerUrlFetch';
 import { meterUsageFromResponse } from '../../utils/llmClients';
+import { rethrowWithoutRequest } from '../../utils/scrubHttpError';
 import {
   parseCsvProvenance,
   findCsvIdNameCollisions,
@@ -844,7 +845,7 @@ async function performDataAnalysisUnclassified(fileUrls: string[], analysisInstr
         },
         timeout: requestTimeoutMs, // 20 minutes unless the caller asked for less — code execution can be slow but must not hang indefinitely
       }
-    );
+    ).catch(rethrowWithoutRequest);
 
     // Usage metering (Ship 1): direct REST call — meter off the resolved response
     // via the shared hook. Charges the user's cap (all-cost-to-user policy), fail-open.

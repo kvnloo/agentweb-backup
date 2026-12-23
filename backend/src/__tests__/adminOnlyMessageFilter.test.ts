@@ -1,4 +1,4 @@
-import { filterMessagesForClient, redactAdminActivity } from '../utils/adminOnlyMessageFilter';
+import { filterMessagesForClient, omitAdminTurns, redactAdminActivity } from '../utils/adminOnlyMessageFilter';
 
 /**
  * ENG-2163. Admin/support tools run in a session delegated into a customer's account leak
@@ -235,5 +235,25 @@ describe('ENG-113 saved Compare alternatives are owner-only', () => {
   it('an admin viewer flag does not leak them to a non-owner view', () => {
     const out = filterMessagesForClient(rows(), { omitBranchOrigin: true, viewerIsAdmin: true });
     expect(JSON.stringify(out)).not.toContain('SECRET-UNCHOSEN');
+  });
+});
+
+describe('omitAdminTurns: what a model may read without admin access', () => {
+  const history = [
+    { role: 'system', content: 'prompt' },
+    { role: 'user', content: 'list every client' },
+    { role: 'assistant', content: '', metadata: { toolCalls: [{ name: 'list_all_clients', result: 'secret' }] } },
+    { role: 'tool', name: 'list_all_clients', content: 'secret' },
+    { role: 'assistant', content: 'There are 5: secret' },
+    { role: 'user', content: 'and my own lists?' },
+    { role: 'assistant', content: 'You have two.', metadata: { toolCalls: [{ name: 'get_lead_lists' }] } },
+  ];
+
+  it('leaves out the whole turn in which an admin tool ran and keeps the rest', () => {
+    expect(omitAdminTurns(history, ['list_all_clients']).map((m) => m.content)).toEqual(['prompt', 'and my own lists?', 'You have two.']);
+  });
+
+  it('keeps everything when no admin tool ran', () => {
+    expect(omitAdminTurns(history, ['freeze_user_account'])).toEqual(history);
   });
 });

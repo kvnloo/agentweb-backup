@@ -11,7 +11,7 @@ import {
 } from "../services/v0Service";
 import { OWNED_FEATURES, OwnedFeature } from "../services/orgShareService";
 import { can, roleOf } from "../services/orgAuthz";
-import { billingRootMayDepart, reassignBillingRootOnDeparture } from "./org";
+import { billingRootMayDepart, carryOrgPauseOrRefuse, reassignBillingRootOnDeparture } from "./org";
 
 const router = express.Router();
 
@@ -206,6 +206,10 @@ router.post("/:userId/remove", async (req, res) => {
         return res.status(400).json({ error: "BULK_UPDATE_TOO_LARGE", feature: f, count: items.length });
       }
     }
+
+    // ENG-3401: removal never resumes outreach: an active org pause goes onto the person's own row. After every refusal and before any asset work, so
+    // a 503 here leaves the person a member with all their work (the billing pointer already moved is consistent, as above).
+    if (!(await carryOrgPauseOrRefuse(req as any, res as any, caller.orgId, [target.userId], "removed"))) return;
 
     const summary: Record<string, { updated: number; deleted: number; errors: string[] }> = {};
 

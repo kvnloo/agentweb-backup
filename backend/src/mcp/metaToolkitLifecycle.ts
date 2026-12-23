@@ -22,10 +22,12 @@
 import { getJwtSecret } from '../config/jwt';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import type { LifecycleEntity, MetaCopyOptions, MetaGraphContext, MetaNodeState } from '../services/agentMode/metaToolkitLifecycleGraph';
+import { isMetaOutcomeUnknown } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { assertAdsManagementGranted } from './metaToolkitWrites';
 import { LIFECYCLE_WRITE_ACTIONS } from './metaToolkitWriteSurface';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
   consumePreviewToken, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
 } from './zomaWriteGuard';
@@ -45,6 +47,34 @@ export interface MetaToolkitLifecycleDeps {
   secret: () => string;
   now: () => number;
   consumedTokens: Map<string, number>;
+  /** ENG-3262: shadow-only risk telemetry on PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void;
+}
+
+/**
+ * ENG-3262 (child of ENG-1970): map a lifecycle action to the risk-policy change shape.
+ * COPY creates a new PAUSED object rather than mutating an existing one, so it has no kind.
+ */
+export function lifecycleActionToCampaignChange(
+  userId: string, accountId: string, entity: string, action: string, id: string,
+): CampaignChange | null {
+  if (action !== 'ARCHIVE' && action !== 'DELETE') return null;
+  return {
+    orgId: userId,
+    provider: 'meta',
+    objectId: `${accountId}:${entity}:${id}`,
+    kind: action === 'ARCHIVE' ? 'archive' : 'delete',
+    field: 'status',
+    value: action === 'ARCHIVE' ? 'ARCHIVED' : 'DELETED',
+    reversible: false,
+  };
+}
+
+function defaultShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
 }
 
 // Loaded lazily: the agentMode monolith and Meta SDK are not imported unless a write runs.
@@ -203,7 +233,18 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
   ].filter(Boolean).join('\n');
   const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText });
 
-  if (confirm !== true) return freshPreview();
+  if (confirm !== true) {
+    // Shadow mode: no standing authorization is passed, so the decision is advisory telemetry only.
+    const change = lifecycleActionToCampaignChange(userId, accountId, entity, action, id);
+    if (change) {
+      try {
+        (deps.shadowClassify ?? defaultShadowClassify)(change, classifyCampaignChange(change, null));
+      } catch {
+        /* telemetry must never break a preview */
+      }
+    }
+    return freshPreview();
+  }
 
   if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
     return {
@@ -218,7 +259,7 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
 
   // A thrown write may still have applied (timeout, network), so the read-back decides.
   let applyError: string | undefined;
-  let metaAnswered = false;
+  let metaRefused = false;
   let copied: { copiedId?: string; childIds: string[] } = { childIds: [] };
   try {
     if (action === 'ARCHIVE') await deps.archive(userId, accountId, entity, id);
@@ -226,7 +267,8 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
     else copied = await deps.copy(userId, accountId, entity, id, opts);
   } catch (error) {
     applyError = error instanceof Error ? error.message : String(error);
-    metaAnswered = !!(error as any)?.response;
+    // A 5xx or 408 is not a refusal: the copy may exist, and a retry would make a second one (ENG-3515).
+    metaRefused = !isMetaOutcomeUnknown(error);
   }
 
   const readId = action === 'COPY' ? copied.copiedId : id;
@@ -239,8 +281,8 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
       readFailed = true;
     }
   }
-  // Meta answered with an error and the read-back shows nothing changed: a definite failure.
-  const unchanged = action === 'COPY' ? !readId && metaAnswered : !!readBack && readBack.status === node.status;
+  // Meta refused it, or the read-back shows nothing changed: a definite failure.
+  const unchanged = action === 'COPY' ? !readId && metaRefused : !!readBack && readBack.status === node.status;
   if (applyError && unchanged) {
     return { status: 'FAILED', success: false, message: `Meta refused the ${action}: ${applyError}. Nothing was changed.` };
   }

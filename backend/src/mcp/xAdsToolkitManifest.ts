@@ -7,12 +7,15 @@
  *     LIST_LINE_ITEMS, LIST_PROMOTED_TWEETS, GET_STATS (synchronous stats, chunked into
  *     <=7-day windows — X's sync limit — and merged).
  *   - x_ads_write (guarded, xAdsToolkitWrites.ts): CAMPAIGN CREATE/UPDATE/PAUSE/ACTIVATE,
- *     LINE_ITEM CREATE/UPDATE/PAUSE/ACTIVATE, PROMOTED_TWEET CREATE.
+ *     LINE_ITEM CREATE/UPDATE/PAUSE/ACTIVATE, PROMOTED_TWEET CREATE, and (ENG-3231) MEDIA UPLOAD
+ *     (image/video → account media library, cannot spend) + AD_POST CREATE (promoted-only post
+ *     from uploaded media, guarded preview; spends nothing until promoted on an ACTIVE line item).
  * Everything else is refused before any account or X call.
  */
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { xAdsMediaEnabled } from './zomaToolDefinitions';
 import { withUseWhen } from './zomaUseWhen';
-import { xAdsListAll, xAdsRequest, type XFetch } from '../services/xAdsClient';
+import { xAdsListAll, xAdsRequest, xAdsRows, type XFetch } from '../services/xAdsClient';
 import type { OAuth1Credentials } from '../utils/oauth1';
 
 export const X_ADS_READ_TOOL = 'x_ads_read';
@@ -28,7 +31,18 @@ export const X_ADS_WRITES: Record<string, readonly string[]> = {
   CAMPAIGN: ['CREATE', 'UPDATE', 'PAUSE', 'ACTIVATE'],
   LINE_ITEM: ['CREATE', 'UPDATE', 'PAUSE', 'ACTIVATE'],
   PROMOTED_TWEET: ['CREATE'],
+  MEDIA: ['UPLOAD'],
+  AD_POST: ['CREATE'],
 };
+
+/** ENG-3231: the writes behind ZOMA_X_ADS_MEDIA_ENABLED (ads from the user's own creative). */
+const X_ADS_MEDIA_ENTITIES = ['MEDIA', 'AD_POST'];
+/** The write surface right now: MEDIA and AD_POST only while the media flag is on. */
+export function xAdsWriteSurface(media: boolean = xAdsMediaEnabled()): Record<string, readonly string[]> {
+  return media ? X_ADS_WRITES : Object.fromEntries(Object.entries(X_ADS_WRITES).filter(([e]) => !X_ADS_MEDIA_ENTITIES.includes(e)));
+}
+
+export const X_ADS_MEDIA_TYPES = ['IMAGE', 'VIDEO'] as const;
 
 export const X_ADS_LINE_ITEM_OBJECTIVES = [
   'ENGAGEMENTS', 'WEBSITE_CLICKS', 'REACH', 'FOLLOWERS', 'VIDEO_VIEWS', 'APP_INSTALLS', 'APP_ENGAGEMENTS', 'PREROLL_VIEWS',
@@ -57,7 +71,7 @@ export function isXAdsToolkitWrite(name: string): boolean {
 }
 
 /** Throws MetaToolkitRefusal (the toolkit's tool-level refusal) when outside the surface. */
-export function assertXAdsToolkitCall(name: string, args: any): void {
+export function assertXAdsToolkitCall(name: string, args: any, media: boolean = xAdsMediaEnabled()): void {
   if (!isXAdsToolkitTool(name)) throw new MetaToolkitRefusal(`Tool ${name} is not part of the X Ads toolkit.`);
   if (name === X_ADS_READ_TOOL) {
     if (!(X_ADS_READ_ACTIONS as readonly string[]).includes(String(args?.action))) {
@@ -67,15 +81,23 @@ export function assertXAdsToolkitCall(name: string, args: any): void {
   }
   const entity = String(args?.entity_type ?? '');
   const action = String(args?.action ?? '');
-  if (!(X_ADS_WRITES[entity] ?? []).includes(action)) {
-    throw new MetaToolkitRefusal(`${entity} ${action} is not part of the X Ads toolkit surface.`);
+  // Own keys only: an inherited key ("constructor", "__proto__") is not an entity and must be refused, not crash.
+  const actionsOf = (surface: Record<string, readonly string[]>): readonly string[] => (Object.prototype.hasOwnProperty.call(surface, entity) ? surface[entity] : []);
+  if (!actionsOf(xAdsWriteSurface(media)).includes(action)) {
+    throw new MetaToolkitRefusal(actionsOf(X_ADS_WRITES).includes(action)
+      ? `${entity} ${action} is not enabled for X Ads yet.`
+      : `${entity} ${action} is not part of the X Ads toolkit surface.`);
   }
 }
 
 const ACCOUNT_ID = { type: 'string', description: 'X Ads account id; needed only when more than one is connected.' };
 
-export function getXAdsToolkitManifest() {
-  return withUseWhen([
+/** inputSchema properties that only MEDIA UPLOAD / AD_POST CREATE take. */
+const X_ADS_MEDIA_PROPERTIES = ['media_type', 'media_url', 'media_key', 'as_user_id', 'text', 'media_keys', 'website_url', 'headline'];
+
+export function getXAdsToolkitManifest(media: boolean = xAdsMediaEnabled()) {
+  const surface = xAdsWriteSurface(media);
+  const tools = withUseWhen([
     {
       name: X_ADS_READ_TOOL,
       description:
@@ -112,7 +134,15 @@ export function getXAdsToolkitManifest() {
         'UPDATE (campaign_id, name?; daily_budget?/total_budget? only for a legacy campaign that already has a campaign budget); ' +
         'LINE_ITEM CREATE (campaign_id, name, objective, daily_budget, total_budget?, bid_amount? — omit for automatic bidding, placements? default ALL_ON_TWITTER, ' +
         'targeting? {locations: X location targeting_values, keywords: broad keywords, follower_lookalike_user_ids: X user ids}) / UPDATE (line_item_id, name? bid_amount? daily_budget? total_budget?); ' +
-        'PROMOTED_TWEET CREATE (line_item_id, tweet_ids 1-50 of existing posts); PAUSE / ACTIVATE (CAMPAIGN campaign_id | LINE_ITEM line_item_id). ' +
+        `PROMOTED_TWEET CREATE (line_item_id, tweet_ids 1-50${media ? ': existing posts or the post_id from AD_POST CREATE' : ' of existing posts'}); PAUSE / ACTIVATE (CAMPAIGN campaign_id | LINE_ITEM line_item_id). ` +
+        (media
+          ? 'Ads from your own creative: MEDIA UPLOAD (media_type IMAGE|VIDEO, media_url = public https file URL or zoma_prepare_upload file_url, name? up to 100 characters, ' +
+            'as_user_id? = the promotable X user who will post it, default the account\'s full promotable user) uploads it to X and adds it to the ' +
+            'account media library, returning media_key; it cannot spend, so it runs without a preview but is read back (a video still processing returns status PROCESSING: ' +
+            'call again with media_type and media_key, without media_url, to re-check). Then AD_POST CREATE (text, media_keys 1-4 images or 1 video, as_user_id?, website_url? + headline? for a website card with one media: ' +
+            'a card image must be JPG, PNG or BMP, at most 3 MB and at least 800 px wide) ' +
+            'creates a promoted-only (nullcast) post via the usual preview and approval, and returns post_id for PROMOTED_TWEET CREATE. '
+          : '') +
         'Budgets and bids are MAJOR units of the account currency (daily_budget: 50 = 50.00/day); the preview echoes the micros. ' +
         'New campaigns and line items are always created PAUSED; activating is its own ACTIVATE preview and approval ' +
         '(activating a campaign can spend up to the sum of its line items\' daily budgets). ' +
@@ -120,13 +150,33 @@ export function getXAdsToolkitManifest() {
       inputSchema: {
         type: 'object',
         properties: {
-          entity_type: { type: 'string', enum: Object.keys(X_ADS_WRITES), description: 'What the write changes: CAMPAIGN, LINE_ITEM (an ad group) or PROMOTED_TWEET.' },
-          action: { type: 'string', enum: ['CREATE', 'UPDATE', 'PAUSE', 'ACTIVATE'], description: 'CREATE, UPDATE, PAUSE or ACTIVATE (turn on). PROMOTED_TWEET supports CREATE only.' },
+          entity_type: {
+            type: 'string',
+            enum: Object.keys(surface),
+            description: media
+              ? 'What the write changes: CAMPAIGN, LINE_ITEM (an ad group), PROMOTED_TWEET, MEDIA (upload an image or video) or AD_POST (a promoted-only post).'
+              : 'What the write changes: CAMPAIGN, LINE_ITEM (an ad group) or PROMOTED_TWEET.',
+          },
+          action: {
+            type: 'string',
+            enum: [...new Set(Object.values(surface).flat())],
+            description: media
+              ? 'CREATE, UPDATE, PAUSE or ACTIVATE (turn on). PROMOTED_TWEET and AD_POST support CREATE only; MEDIA supports UPLOAD only.'
+              : 'CREATE, UPDATE, PAUSE or ACTIVATE (turn on). PROMOTED_TWEET supports CREATE only.',
+          },
           account_id: ACCOUNT_ID,
           campaign_id: { type: 'string', description: 'X campaign ID: the campaign to UPDATE, PAUSE or ACTIVATE, or the parent campaign for LINE_ITEM CREATE.' },
           line_item_id: { type: 'string', description: 'X line item ID: the line item to UPDATE, PAUSE or ACTIVATE, or the parent line item for PROMOTED_TWEET CREATE.' },
           funding_instrument_id: { type: 'string', description: 'CAMPAIGN CREATE: an ACTIVE one from LIST_FUNDING_INSTRUMENTS (none → add a payment method at ads.x.com Billing).' },
-          name: { type: 'string', description: 'Campaign or line item name, 1 to 255 characters. Required on CREATE; on UPDATE, the new name.' },
+          name: { type: 'string', description: `Campaign or line item name, 1 to 255 characters. Required on CREATE; on UPDATE, the new name.${media ? ' MEDIA UPLOAD: optional media library name, 1 to 100 characters.' : ''}` },
+          media_type: { type: 'string', enum: [...X_ADS_MEDIA_TYPES], description: 'MEDIA UPLOAD: IMAGE (jpg, png or webp up to 5 MB; gif up to 15 MB) or VIDEO (mp4 or mov, up to 512 MB).' },
+          media_url: { type: 'string', description: 'MEDIA UPLOAD: public https URL of the image or video file, or the file_url from zoma_prepare_upload for a file on the user\'s computer.' },
+          media_key: { type: 'string', description: 'MEDIA UPLOAD: instead of media_url, the media_key of an upload that was still PROCESSING, to re-check it (send media_type with it).' },
+          as_user_id: { type: 'string', description: 'MEDIA UPLOAD / AD_POST CREATE: optional numeric id of a FULL promotable user of this X Ads account to own the media / post as. Default: the account\'s full promotable user.' },
+          text: { type: 'string', description: 'AD_POST CREATE: the post text, 1 to 280 characters.' },
+          media_keys: { type: 'array', items: { type: 'string' }, description: 'AD_POST CREATE: media_key values from MEDIA UPLOAD: 1-4 images, or 1 video (exactly 1 with a website card).' },
+          website_url: { type: 'string', description: 'AD_POST CREATE: optional https landing page; makes the post a website card (needs headline and exactly one media_key).' },
+          headline: { type: 'string', description: 'AD_POST CREATE: website card headline, 1 to 70 characters (with website_url only).' },
           daily_budget: { type: 'number', description: 'LINE_ITEM CREATE (required) / UPDATE: daily budget in MAJOR currency units. Not accepted on CAMPAIGN CREATE; on CAMPAIGN UPDATE only for a legacy campaign with its own budget.' },
           total_budget: { type: 'number', description: 'LINE_ITEM CREATE / UPDATE: optional lifetime budget in MAJOR currency units. Not accepted on CAMPAIGN CREATE.' },
           start_time: { type: 'string', description: 'CAMPAIGN / LINE_ITEM CREATE: optional ISO 8601 start (line items default to now).' },
@@ -152,7 +202,12 @@ export function getXAdsToolkitManifest() {
         additionalProperties: false,
       },
     },
-  ]);
+  ], { xMedia: media });
+  if (!media) {
+    const props = (tools[1] as any).inputSchema.properties;
+    for (const key of X_ADS_MEDIA_PROPERTIES) delete props[key];
+  }
+  return tools;
 }
 
 // ── Reads ──────────────────────────────────────────────────────────────────────
@@ -194,18 +249,48 @@ export function chunkDateRange(startDate: string, endDate: string, maxDays = X_A
   return windows;
 }
 
+type StatsSeries = Array<number | null>;
+type StatsSeriesGroup = Record<string, StatsSeries>;
+type StatsTotal = number | null;
+
+const isSeriesGroup = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const sumSeries = (series: StatsSeries): StatsTotal => {
+  const nums = series.filter((v): v is number => typeof v === 'number');
+  return nums.length ? nums.reduce((a, b) => a + b, 0) : null;
+};
+
 /**
  * Merge per-window stats responses: per entity id, each metric's series is concatenated in
  * window order (DAY), or summed to one value (TOTAL). A metric null in every window stays null.
+ *
+ * ENG-3483: X's WEB_CONVERSION metrics are an object of series (conversion_purchases: { metric,
+ * sale_amount, order_quantity }). Each inner series is merged the same way and the object shape is
+ * kept. A window where such a metric is null adds one null to each inner series, as it does for a
+ * bare series.
  */
-export function mergeStatsWindows(responses: any[], granularity: 'DAY' | 'TOTAL'): Array<{ id: string; metrics: Record<string, Array<number | null> | number | null> }> {
-  const byId = new Map<string, Record<string, Array<number | null>>>();
+export function mergeStatsWindows(responses: any[], granularity: 'DAY' | 'TOTAL'): Array<{ id: string; metrics: Record<string, StatsSeries | StatsSeriesGroup | StatsTotal | Record<string, StatsTotal>> }> {
+  const byId = new Map<string, Record<string, StatsSeries | StatsSeriesGroup>>();
   for (const body of responses) {
-    for (const row of Array.isArray(body?.data) ? body.data : []) {
+    for (const row of xAdsRows(body)) {
       const merged = byId.get(row.id) ?? {};
       const metrics = row?.id_data?.[0]?.metrics ?? {};
-      for (const [key, series] of Object.entries(metrics)) {
-        merged[key] = [...(merged[key] ?? []), ...(Array.isArray(series) ? series as Array<number | null> : [null])];
+      for (const [key, value] of Object.entries(metrics)) {
+        const prior = merged[key];
+        if (isSeriesGroup(value)) {
+          // Nulls collected before the first object window become the head of every inner series.
+          const head = Array.isArray(prior) ? prior : [];
+          const group: StatsSeriesGroup = Array.isArray(prior) || !prior ? {} : prior;
+          const length = Math.max(0, ...Object.values(group).map((inner) => inner.length));
+          for (const [innerKey, inner] of Object.entries(value)) {
+            const before = group[innerKey] ?? (Array.isArray(prior) ? head : Array<null>(length).fill(null));
+            group[innerKey] = [...before, ...(Array.isArray(inner) ? inner as StatsSeries : [null])];
+          }
+          merged[key] = group;
+        } else if (prior && !Array.isArray(prior)) {
+          for (const innerKey of Object.keys(prior)) prior[innerKey] = [...prior[innerKey], null];
+        } else {
+          merged[key] = [...(prior ?? []), ...(Array.isArray(value) ? value as StatsSeries : [null])];
+        }
       }
       byId.set(row.id, merged);
     }
@@ -214,10 +299,12 @@ export function mergeStatsWindows(responses: any[], granularity: 'DAY' | 'TOTAL'
     id,
     metrics: granularity === 'DAY'
       ? metrics
-      : Object.fromEntries(Object.entries(metrics).map(([k, series]) => {
-        const nums = series.filter((v): v is number => typeof v === 'number');
-        return [k, nums.length ? nums.reduce((a, b) => a + b, 0) : null];
-      })),
+      : Object.fromEntries(Object.entries(metrics).map(([k, series]) => [
+        k,
+        Array.isArray(series)
+          ? sumSeries(series)
+          : Object.fromEntries(Object.entries(series).map(([innerKey, inner]) => [innerKey, sumSeries(inner)])),
+      ])),
   }));
 }
 

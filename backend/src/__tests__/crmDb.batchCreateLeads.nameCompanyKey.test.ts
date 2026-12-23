@@ -259,3 +259,21 @@ it('notifies only persisted batch rows, leaving DynamoDB unprocessed rows resuma
   expect(dispatchLeadsCreated).toHaveBeenCalledTimes(1);
   expect(dispatchLeadsCreated).toHaveBeenCalledWith('list-1', [result.created[0].leadId], undefined);
 });
+
+// ENG-3401: the email validation result is the validator's alone; an import cannot plant one on a new lead.
+describe('crmDb.batchCreateLeads — email validation result (new-lead path)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    queryPromiseMock.mockResolvedValue({ Items: [] });
+    getPromiseMock.mockResolvedValue({ Item: { listId: 'list-1', userId: 'user-1' } });
+    batchWritePromiseMock.mockResolvedValue({});
+  });
+
+  it('stores no email_validation a row brought along, and keeps the rest of its custom fields', async () => {
+    await crmDb.batchCreateLeads('list-1', [
+      { email: 'imp@example.com', customFields: { email_validation: { status: 'deliverable' }, dinner: 'yes' } },
+    ] as any);
+    const lead = batchedItems().find((i) => i.email === 'imp@example.com');
+    expect(lead.customFields).toEqual({ dinner: 'yes' });
+  });
+});

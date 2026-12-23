@@ -165,7 +165,7 @@ describe('ENG-2932 Zoma first-ad journey (mocked Meta Graph)', () => {
     const metaError = 'Invalid parameter: The creative is not approved for this ad account.';
     graph.rejectCreate.set('AD', metaError);
     const { ad } = await createPausedAd(deps);
-    expect(ad).toEqual({ status: 'FAILED', success: false, message: metaError });
+    expect(ad).toEqual({ status: 'FAILED', success: false, failed_step: 'CREATE AD', message: metaError });
     expect(ad.id).toBeUndefined();
     expect([...graph.objects.values()].filter((o) => o.entity === 'AD')).toHaveLength(0);
     expect([...graph.objects.values()].every((o) => o.status === 'PAUSED')).toBe(true);
@@ -180,7 +180,7 @@ describe('ENG-2932 Zoma first-ad journey (mocked Meta Graph)', () => {
     expect(ad).toMatchObject({ success: true, verification: 'CONFIRMED', status: 'PAUSED' });
 
     const launch = await approve(deps, activate('AD', { campaign: campaign.id, adSet: adSet.id, ad: ad.id }));
-    expect(launch).toEqual({ status: 'FAILED', success: false, message: metaError });
+    expect(launch).toEqual({ status: 'FAILED', success: false, failed_step: 'UPDATE AD', message: metaError });
     expect(graph.objects.get(ad.id)!.status).toBe('PAUSED');
     expect(graph.objects.get(ad.id)!.effective_status).toBe('PAUSED');
   });

@@ -70,12 +70,14 @@ function baseSequence(overrides: Record<string, any> = {}) {
 }
 
 let storedSequence: any;
+let mailingAddressMissing = false;
 let putCalls: any[];
 let postCalls: any[];
 
 function installFetch() {
   mockFetch.mockImplementation(async (opts: any) => {
-    if (opts.method === "GET" && opts.path === "/api/crm/sequences/seq-1") return { sequence: storedSequence };
+    if (opts.method === "GET" && opts.path === "/api/crm/sequences/seq-1") return { sequence: storedSequence, ...(mailingAddressMissing ? { mailingAddressMissing: true } : {}) };
+    if (opts.method === "GET" && opts.path === "/api/crm/sequences") return { sequences: [storedSequence], ...(mailingAddressMissing ? { mailingAddressMissing: true } : {}) };
     if (opts.method === "PUT" && opts.path === "/api/crm/sequences/seq-1") {
       putCalls.push(opts.body);
       // Mirror the route's atomic guards (dripSequenceDb.updateSequence ConditionExpression).
@@ -146,6 +148,7 @@ beforeEach(() => {
   mockGetSession.mockReset();
   mockGetMessages.mockReset();
   storedSequence = baseSequence();
+  mailingAddressMissing = false;
   putCalls = [];
   postCalls = [];
   installFetch();
@@ -379,6 +382,47 @@ describe("manage_crm_sequence (ENG-964)", () => {
       );
       expect(result.success).toBe(true);
       expect(putCalls).toEqual([{ status: "paused" }]);
+    });
+  });
+
+  describe("CAN-SPAM: the company mailing address", () => {
+    it("missing: preview_activation is refused before any approval card, naming where to set it", async () => {
+      mailingAddressMissing = true;
+      const result = parse(await mcpToolRegistry.execute("manage_crm_sequence", { action: "preview_activation", sequence_id: "seq-1" }, attendedCtx));
+      expect(result).toMatchObject({ success: false, blocked: true, code: "mailing_address_required" });
+      expect(result.error).toMatch(/click the Senders button with the envelope icon, then Company mailing address/);
+      expect(result.error).not.toMatch(/Configure Email Senders/);
+      expect(result.questionDeckPayload).toBeUndefined();
+    });
+
+    it("missing: activate and external_activation_preview are refused too; nothing is written", async () => {
+      mailingAddressMissing = true;
+      expect((await activate({ confirm: true })).code).toBe("mailing_address_required");
+      const ext = parse(await mcpToolRegistry.execute("manage_crm_sequence", { action: "external_activation_preview", sequence_id: "seq-1", approver: "pat@acme.test" }, { userId: USER_ID, externalMcp: true }));
+      expect(ext.code).toBe("mailing_address_required");
+      expect(wroteActive()).toBe(false);
+    });
+
+    it("missing on a LinkedIn-only sequence: no refusal (it sends no email)", async () => {
+      mailingAddressMissing = true;
+      storedSequence = baseSequence({ steps: [{ stepId: "s_l", stepNumber: 1, name: "Invite", delayDays: 0, channel: "linkedin", linkedInAction: "invite" }] });
+      await preview();
+    });
+
+    it("pausing is never refused for it", async () => {
+      mailingAddressMissing = true;
+      storedSequence = baseSequence({ status: "active" });
+      const result = parse(await mcpToolRegistry.execute("manage_crm_sequence", { action: "pause", sequence_id: "seq-1" }, attendedCtx));
+      expect(result.success).toBe(true);
+    });
+
+    it("list_crm_sequences says it is missing (and says nothing when it is set)", async () => {
+      mailingAddressMissing = true;
+      const listed = parse(await mcpToolRegistry.execute("list_crm_sequences", {}, attendedCtx));
+      expect(listed).toMatchObject({ mailing_address_missing: true, mailing_address_note: expect.stringContaining("CAN-SPAM") });
+      mailingAddressMissing = false;
+      const fine = parse(await mcpToolRegistry.execute("list_crm_sequences", {}, attendedCtx));
+      expect(fine.mailing_address_missing).toBeUndefined();
     });
   });
 

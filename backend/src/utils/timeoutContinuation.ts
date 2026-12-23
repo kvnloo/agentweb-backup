@@ -304,7 +304,11 @@ const MAX_LISTED_TOOLS = 6;
  * Returns null when the turn persisted nothing — a genuinely empty timeout keeps the 504
  * rather than being dressed up as a partial success.
  */
-export function buildTimeoutPartialWorkMessage(work: SalvagedTurnWork | undefined | null): string | null {
+export function buildTimeoutPartialWorkMessage(
+  work: SalvagedTurnWork | undefined | null,
+  /** ENG-3394: an armed chain decides later; do not promise continuation in this reply. */
+  opts: { autoContinue?: boolean } = {},
+): string | null {
   if (!work) return null;
   const { narrationCount, toolNames } = work;
   if (narrationCount < 1 && toolNames.length < 1) return null;
@@ -319,7 +323,9 @@ export function buildTimeoutPartialWorkMessage(work: SalvagedTurnWork | undefine
   return (
     `⚠️ **Partial results — I hit the time limit for this request before I could write the final answer.**\n\n` +
     `What I did finish is saved in this conversation and is not lost.${toolSentence}\n\n` +
-    `Reply "continue" and I'll pick up from there and produce the parts that are still ` +
-    `missing — I won't redo the research that's already done.`
+    (opts.autoContinue
+      ? `Some parts are still unfinished.`
+      : `Reply "continue" and I'll pick up from there and produce the parts that are still ` +
+        `missing — I won't redo the research that's already done.`)
   );
 }
