@@ -6,6 +6,7 @@ import app from './app';
 import { isCronEnabled, disableCron, shouldBootstrapBackgroundJobs } from './utils/instanceState';
 import { cronJobRegistry } from './utils/cronJobRegistry';
 import { DRAIN_CEILING_MS } from './utils/shutdownConstants';
+import { allowSlowConnects } from './utils/outboundConnectTimeout';
 import { agentModeService } from './services/agentModeService';
 import { generateMarketingResponseWorkerService } from './services/generateMarketingResponseWorkerService';
 import dotenv from 'dotenv';
@@ -43,6 +44,7 @@ import { createFathomLinearPort } from './services/fathomLinearProductionPort';
 import { registerFathomLinearPort } from './services/fathomLinearPortRegistry';
 
 dotenv.config();
+allowSlowConnects();
 
 // Production composition root for the Fathom → Linear router. The adapter is
 // inert until a signed recording.ready webhook reaches the router; credentials
