@@ -48,7 +48,7 @@
  */
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
-import { xAdsListAll, xAdsRequest, xAdsRows, XAdsApiError, type XAdsRequestOptions } from '../services/xAdsClient';
+import { xAdsListAll, xAdsObject, xAdsRequest, xAdsRows, XAdsApiError, type XAdsRequestOptions } from '../services/xAdsClient';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { formatMicros, googleSpendCeilingPolicyFromEnv, majorToMicros, spendCeilingRefusalMessage } from './googleToolkitWrites';
 import { X_MEDIA_MAX_GIF_BYTES, X_MEDIA_MAX_IMAGE_BYTES, X_MEDIA_MAX_VIDEO_BYTES, xAdsMediaEnabled, xAdsMediaEnabledForUser } from './zomaToolDefinitions';
@@ -478,9 +478,8 @@ export async function executeXAdsWrite(
 
   const read = async (kind: 'funding_instrument' | 'campaign' | 'line_item', id: string) => {
     try {
-      const body = await call({ path: `/accounts/${acct}/${PATH[kind]}/${encodeURIComponent(id)}` });
-      const row = body?.data;
-      return row && !row.deleted ? row : null;
+      const row = xAdsObject(await call({ path: `/accounts/${acct}/${PATH[kind]}/${encodeURIComponent(id)}` }));
+      return row.deleted ? null : row;
     } catch (error) {
       if (error instanceof XAdsApiError && error.status === 404) return null;
       throw error;
@@ -495,8 +494,8 @@ export async function executeXAdsWrite(
   /** A media library entry, or null when this account's library does not have it. */
   const readMedia = async (key: string) => {
     try {
-      const row = (await call({ path: `/accounts/${acct}/media_library/${encodeURIComponent(key)}` }))?.data;
-      return row && !row.deleted ? row : null;
+      const row = xAdsObject(await call({ path: `/accounts/${acct}/media_library/${encodeURIComponent(key)}` }));
+      return row.deleted ? null : row;
     } catch (error) {
       if (error instanceof XAdsApiError && error.status === 404) return null;
       throw error;
@@ -775,6 +774,8 @@ export async function executeXAdsWrite(
 
   // Independent read-back.
   const result: Record<string, unknown> = { success: false, op: v.op };
+  // Set before the read-back, which can fail: X already refused the targeting.
+  if (targetingRejected) result.targeting_error = `The line item was created PAUSED but its targeting was not set: ${targetingError}`;
   let verification: WriteVerification = 'UNCONFIRMED';
   try {
     if (v.op === 'PROMOTED_TWEET CREATE') {
@@ -825,7 +826,6 @@ export async function executeXAdsWrite(
       if (v.op === 'LINE_ITEM CREATE' && v.targeting.length && id) {
         if (targetingRejected) {
           verification = 'MISMATCH';
-          result.targeting_error = `The line item was created PAUSED but its targeting was not set: ${targetingError}`;
         } else {
           const criteria = await deps.listAll({ credentials: session.credentials, fetchImpl: session.fetchImpl, path: `/accounts/${acct}/targeting_criteria`, query: { line_item_ids: id } });
           const have = new Set(criteria.filter((c) => !c.deleted).map((c) => `${c.targeting_type}:${String(c.targeting_value).toLowerCase()}`));
