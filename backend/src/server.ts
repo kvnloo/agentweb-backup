@@ -164,7 +164,7 @@ io.use(async (socket, next) => {
       // not be rejected just because the GSI replica still holds the old value.
       if (decoded.userId && !decoded.delegateAccess && !decoded._svc) {
         const user = await userDb.getUserById(decoded.userId);
-        if (!user || (decoded.sv ?? 0) < (user.sessionVersion ?? 0)) {
+        if (!user || user.isActive === false || (decoded.sv ?? 0) < (user.sessionVersion ?? 0)) {
           return next(new Error('Authentication error'));
         }
       }
