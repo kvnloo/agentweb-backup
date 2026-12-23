@@ -23,6 +23,9 @@ const CONTROL_TYPES = new Set([
 /** Arguments that hold the list of fields. Only here, and at the top level, do the keys above describe a field. */
 const FIELD_LISTS = new Set(['fields', 'elements']);
 
+/** Text meant as JSON, as opposed to a sentence that starts with a bracket: `[Draft] Hello`. */
+const LOOKS_LIKE_JSON = /^\s*(?:[[{]\s*[[{"']|\{\s*[\w$-]+\s*:)/;
+
 const MASK = '[redacted]';
 
 export interface MaskedBrowserArgs {
@@ -35,6 +38,7 @@ export function maskBrowserTypedValues(toolName: string, args: unknown): MaskedB
   if (!TYPING_TOOL.test(toolName)) return { args, maskText: (text) => text };
   if (args === null || args === undefined) return { args, maskText: maskParserQuote };
   const typed = new Set<string>();
+  let hasBrokenJson = false;
   const seen = new WeakSet<object>();
   const descriptions: Array<{ holder: Record<string, unknown>; key: string; text: string }> = [];
 
@@ -73,16 +77,27 @@ export function maskBrowserTypedValues(toolName: string, args: unknown): MaskedB
     if (parsed && describesField && (!key || FIELD_LISTS.has(key))) return mask(parsed, true);
     // Typed text that is JSON: an error message may quote only a part of it.
     if (parsed) mask(parsed, false);
+    else if (LOOKS_LIKE_JSON.test(text)) {
+      hasBrokenJson = true;
+      for (const word of jsonWords(text)) typed.add(word);
+    }
     // A checkbox state is not typed text, and "true" would be masked all over an error message.
     if (text.trim() && !(isChoice && /^(?:true|false)$/i.test(text.trim()))) typed.add(text);
     return MASK;
   };
 
   const masked = mask(args, true);
-  const maskText = typedValuesMasker(typed);
+  const maskTyped = typedValuesMasker(typed);
+  // The parser can cut its quote in the middle of a word, so that quote goes first and whole.
+  const maskText = hasBrokenJson ? (text: string) => maskTyped(maskParserQuote(text)) : maskTyped;
   // Models also repeat the typed text in the description: "Password field, type hunter2".
   for (const { holder, key, text } of descriptions) holder[key] = maskText(text);
   return { args: masked, maskText };
+}
+
+/** The words of JSON that does not parse, without the keys that describe a field. */
+function jsonWords(text: string): string[] {
+  return text.split(/[\s"'`{}[\],:\\]+/).filter((word) => word && !DESCRIPTIVE_KEYS.has(word) && !/^(?:true|false|null)$/.test(word));
 }
 
 /** Arguments that are not valid JSON never become an object, but the parser's message quotes a part of them. */

@@ -88,6 +88,32 @@ describe('typed browser values never reach the failed-call row', () => {
     expect(row).toContain('Cannot use [redacted] here');
   });
 
+  it.each([
+    ['typed text', TYPE, { ref: 'e1', text: '{"user":"ada","pass":"hunter22"' }],
+    ['typed text with an unquoted value', TYPE, { ref: 'e1', text: '{pass: hunter22}' }],
+    ['a field value', FILL, { fields: [{ name: 'Config', ref: 'e1', value: '[{"pass":"hunter22"]' }] }],
+    ['a field list sent as text', FILL, { fields: '[{"name":"Password","ref":"e1","value":"hunter22"}' }],
+  ])('masks broken JSON the agent typed, also where the error quotes a part of it: %s', async (_label, tool, input) => {
+    const { row } = await recordFailure(tool, input, new Error('Cannot use hunter22 here'));
+    expect(row).not.toContain('hunter22');
+    expect(row).toContain('Cannot use [redacted] here');
+  });
+
+  it('masks a parser quote that is cut in the middle of the typed text', async () => {
+    const text = '{"pass":Made-up-pass-1234567890}';
+    let message = '';
+    try { JSON.parse(text); } catch (error) { message = (error as Error).message; }
+    expect(message).toContain('Made-');
+    const { dimensions } = await recordFailure(TYPE, { ref: 'e1', text }, new Error(message));
+    expect(dimensions.errorMessage).not.toContain('Made-');
+    expect(dimensions.errorMessage).toContain('is not valid JSON');
+  });
+
+  it('a typed sentence that starts with a bracket does not blank its words in the message', async () => {
+    const { dimensions } = await recordFailure(TYPE, { ref: 'e1', text: '[Draft] Waiting for the team' }, 'Timeout waiting for the field');
+    expect(dimensions.errorMessage).toBe('Timeout waiting for the field');
+  });
+
   it('keeps the field names when the fields are sent as an object', async () => {
     const { args } = await recordFailure(FILL, { fields: { Password: PASSWORD } });
     expect(args).toEqual({ fields: { Password: '[redacted]' } });
