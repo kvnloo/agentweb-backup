@@ -207,7 +207,7 @@ export interface MetaToolkitGatewayDeps {
   getStoredIndustry?: (userId: string, adAccountId: string) => Promise<string | null>;
 }
 
-/** Per-credential ceiling, so one key/token cannot exceed its limit by spreading calls across IPs. */
+/** Per-credential ceiling for each bucket, so one key/token cannot exceed its limit by spreading calls across IPs. */
 function enforceCredentialLimit(deps: MetaToolkitGatewayDeps, key: string, limit: number) {
   const result = (deps.rateLimiter ?? credentialRateLimiter).check(`meta-toolkit:${key}`, limit);
   if (!result.allowed) {
@@ -238,6 +238,8 @@ function bearerToken(authorization: string | undefined | null): string | null {
 export async function authenticateMetaToolkitCaller(
   authorization: string | undefined | null,
   deps: MetaToolkitGatewayDeps = defaultDeps,
+  /** ENG-3610: tool calls count in their own bucket, so opening many sessions (initialize, tools/list) can't use up a credential's calls. */
+  bucket: 'connect' | 'call' = 'connect',
 ): Promise<MetaToolkitCaller> {
   const token = bearerToken(authorization);
   if (!token) throw new MetaToolkitAuthError('Missing access token.', 401);
@@ -248,20 +250,20 @@ export async function authenticateMetaToolkitCaller(
     if (key.expiresAt && Date.parse(key.expiresAt) <= deps.now()) {
       throw new MetaToolkitAuthError('API key has expired.', 401);
     }
-    enforceCredentialLimit(deps, `key:${key.keyId}`, key.rateLimitPerMin ?? META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
+    enforceCredentialLimit(deps, `${bucket}:key:${key.keyId}`, key.rateLimitPerMin ?? META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
     return { userId: key.userId, authMethod: 'api_key', apiKeyId: key.keyId, apiKeyScopes: effectiveApiKeyScopes(key.scopes) };
   }
 
   if (token.startsWith(ZOMA_TOKEN_PREFIX)) {
     const zoma = await (deps.validateZomaToken ?? ((raw: string) => validateZomaToken(raw)))(token);
     if (!zoma?.userId) throw new MetaToolkitAuthError('Invalid or revoked Zoma token.', 401);
-    enforceCredentialLimit(deps, `zoma:${zoma.tokenId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
+    enforceCredentialLimit(deps, `${bucket}:zoma:${zoma.tokenId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
     return { userId: zoma.userId, authMethod: 'zoma_token', zomaTokenId: zoma.tokenId };
   }
 
   const oauth = await deps.validateOAuthToken(token);
   if (!oauth?.userId) throw new MetaToolkitAuthError('Invalid access token.', 401);
-  enforceCredentialLimit(deps, `oauth:${oauth.userId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
+  enforceCredentialLimit(deps, `${bucket}:oauth:${oauth.userId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
   // ENG-2747: a client registered from a Databricks workspace; its spend-raising changes need the user's approval (zomaDatabricksApproval.ts).
   // Fail closed: if the client lookup fails, the call is refused (retryable), never let through.
   let origin: OAuthClientOrigin;
@@ -549,7 +551,7 @@ const defaultCatalogReconnectLink = async (userId: string) =>
  * A refused or failed call is not metered.
  */
 export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, deps: MetaToolkitGatewayDeps = defaultDeps) {
-  const caller = await authenticateMetaToolkitCaller(request.authorization, deps);
+  const caller = await authenticateMetaToolkitCaller(request.authorization, deps, 'call');
   request.onCaller?.(caller);
   return handleAuthenticatedMetaToolkitCall(caller, request, deps);
 }
