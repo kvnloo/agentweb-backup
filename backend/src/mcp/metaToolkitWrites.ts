@@ -88,6 +88,8 @@ export interface MetaToolkitWriteDeps {
   ) => Promise<any>;
   dispatch: (userId: string, dispatch: any) => Promise<{ result: any; createdId?: string }>;
   readBack: (userId: string, accountId: string, entity: string, id: string) => Promise<Record<string, any> | null>;
+  /** ENG-3606: every ad set of a campaign (status and budgets), for the spend limit when the campaign is turned on. */
+  listAdSets?: (userId: string, accountId: string, campaignId: string) => Promise<{ adSets: Array<Record<string, any>>; truncated: boolean }>;
   /** ENG-2913: throws unless the creative belongs to the selected ad account (creative ids are global). */
   assertCreativeOwned: (userId: string, accountId: string, creativeId: string) => Promise<void>;
   /** ENG-3129: one-click Meta reconnect link for the Page-access refusal. */
@@ -179,6 +181,11 @@ const defaultDeps: MetaToolkitWriteDeps = {
   preview: async (...a) => (await ams()).previewToolkitMetaWrite(...a),
   dispatch: async (userId, d) => (await ams()).dispatchToolkitConfirmedMetaWrite(userId, d),
   readBack: async (userId, accountId, entity, id) => (await ams()).readBackMetaWriteTarget(userId, accountId, entity, id),
+  listAdSets: async (userId, accountId, campaignId) => {
+    const { accountId: account, accessToken } = await (await ams()).getToolkitMetaGraphCredentials(userId, accountId);
+    const { metaService } = await import('../services/metaService');
+    return metaService.listAdSets(account, accessToken, campaignId, { fields: ['id', 'name', 'status', 'daily_budget'] });
+  },
   assertCreativeOwned: async (userId, accountId, creativeId) => (await ams()).assertToolkitMetaCreativeOwned(userId, accountId, creativeId),
   conversionLookup: async (userId, accountId) => (await ams()).toolkitMetaConversionLookup(userId, accountId),
   trackingCheck: async (userId, d) => (await ams()).toolkitMetaTrackingCheck(userId, d),
@@ -379,6 +386,37 @@ export async function assertMetaPageAccessForCreate(
   throw new MetaToolkitRefusal(metaPageAccessRefusalText(config, { pageId: blocked, link }));
 }
 
+/**
+ * ENG-3606: turning a campaign on starts spend at its own daily budget or, without one, at the daily budget of each
+ * ACTIVE ad set in it. Each budget is checked on its own, as when an ad set is turned on. A budget that could not be
+ * read refuses; a lifetime-only budget has no daily amount to check and is let through.
+ * Returns the budgets it checked, so a change after the preview voids the approval.
+ */
+async function assertCampaignEnableWithinLimit(
+  userId: string, accountId: string, campaignId: string, policy: MetaSpendCeilingPolicy,
+  deps: Pick<MetaToolkitWriteDeps, 'readBack' | 'listAdSets'>,
+): Promise<Record<string, any>> {
+  const hasBudget = (v: unknown) => v != null && Number(v) !== 0;
+  const check = (what: string, proposed: unknown) => {
+    const verdict = evaluateMetaSpendCeiling(policy, { field: 'daily_budget', proposed });
+    if (!verdict.allowed) throw new MetaToolkitRefusal(`Enabling this campaign would start spend at ${what}. ${verdict.message}`);
+  };
+  const campaign = await deps.readBack(userId, accountId, 'CAMPAIGN', campaignId).catch(() => null);
+  if (!campaign) check('its budget', undefined);
+  const own = { daily_budget: campaign?.daily_budget, lifetime_budget: campaign?.lifetime_budget };
+  if (hasBudget(own.daily_budget)) {
+    check('its budget', own.daily_budget);
+    return { campaign: own };
+  }
+  if (hasBudget(own.lifetime_budget) || !deps.listAdSets) return { campaign: own };
+  const listed = await deps.listAdSets(userId, accountId, campaignId).catch(() => null);
+  if (!listed || listed.truncated) check('the budgets of its ad sets', undefined);
+  const adSets = listed!.adSets.filter((s) => s.status === 'ACTIVE' && hasBudget(s.daily_budget))
+    .map((s) => ({ id: String(s.id), daily_budget: s.daily_budget, name: s.name }));
+  for (const s of adSets) check(`the budget of its ad set ${s.name ? `"${s.name}" ` : ''}(${s.id})`, s.daily_budget);
+  return { campaign: own, adSets: adSets.map(({ id, daily_budget }) => ({ id, daily_budget })) };
+}
+
 function errorText(result: any): string {
   return String(result?.error || result?.message || 'The change could not be prepared.');
 }
@@ -454,6 +492,9 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     enableBudgetState = { adSet, budget };
     const verdict = evaluateMetaSpendCeiling(policy, { field: 'daily_budget', proposed: budget?.daily_budget });
     if (!verdict.allowed) throw new MetaToolkitRefusal(`Enabling this ad set would start spend at its budget. ${verdict.message}`);
+  }
+  if (entity === 'CAMPAIGN' && action === 'UPDATE' && params.status === 'ACTIVE' && policy) {
+    enableBudgetState = await assertCampaignEnableWithinLimit(userId, accountId, targetId(entity, args)!, policy, deps);
   }
   const priorId = targetId(entity, args);
   const prior = action === 'UPDATE' && priorId ? await deps.readBack(userId, accountId, entity, priorId).catch(() => null) : null;
