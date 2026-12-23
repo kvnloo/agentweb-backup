@@ -192,10 +192,12 @@ function withoutTypedText(event: AgentRunEventRow): AgentRunEventRow {
   let shownMessage = REDACTED;
   try {
     const { args, maskText } = maskBrowserTypedValues(toolName, argsJson ? JSON.parse(argsJson) : undefined);
-    const masked = maskText(message ?? '', (message?.length ?? 0) >= STORED_ERROR_CHARS);
+    const isCut = (message?.length ?? 0) >= STORED_ERROR_CHARS;
+    const masked = maskText(message ?? '', isCut);
     shownArgs = JSON.stringify(args) ?? REDACTED;
     // Without arguments only the parser's quote can be found, so any other message stays hidden.
-    if (argsJson || masked.includes(REDACTED)) shownMessage = masked;
+    // The last word of a cut message can be typed text in another form (other case, URL-encoded), so it is hidden too.
+    if (argsJson || masked.includes(REDACTED)) shownMessage = isCut && !masked.endsWith(REDACTED) ? masked.replace(/\S+\s*$/, '…') : masked;
   } catch {
     // Cut, or nested too deeply to mask: both stay hidden.
   }

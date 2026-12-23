@@ -141,8 +141,23 @@ describe('Diagnostics, for rows saved before typed text was masked', () => {
       expect(shown('blue \uD83D', 'blue \u{1F600} sky')).toMatch(/ fill with \[redacted\]$/);
     });
 
-    it('keeps the end of a message that was cut somewhere else', () => {
-      expect(shown('a locator')).toMatch(/ fill with a locator$/);
+    // The end can also hold typed text in a form the masker does not know.
+    it.each([
+      ['in another case', 'hunter22x', 'Hunter22x'],
+      ['URL-encoded', 'hunter22x%40acme.com', 'hunter22x@acme.com'],
+    ])('hides the last word when it is the typed text %s', (_label, kept, typed) => {
+      expect(shown(kept, typed)).toMatch(/ fill with …$/);
+    });
+
+    it('hides the last word when the typed text was saved only as the label of the field', () => {
+      const errorMessage = `${'x '.repeat(145)} hunter22x`;
+      expect(errorMessage).toHaveLength(300);
+      const run = failed({ failedArgsJson: JSON.stringify({ fields: [{ label: 'hunter22x', ref: 'e1' }] }), errorMessage });
+      expect(run.outcomes[0].errorMessage).toMatch(/ x {2}…$/);
+    });
+
+    it('keeps a message that was cut somewhere else, up to its last word', () => {
+      expect(shown('a locator')).toMatch(/ fill with a …$/);
     });
 
     it('leaves a shorter message as it is', () => {
