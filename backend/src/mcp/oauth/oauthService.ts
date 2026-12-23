@@ -541,11 +541,10 @@ export class McpOAuthService {
       Number.isFinite(root.refreshExpiresAt) && root.refreshExpiresAt > Math.floor(Date.now() / 1000) ? root : null;
   }
 
-  /** Each refresh moves the family deadline to 30 days from now, but never past one year from sign-in. */
-  private extendedFamilyExpiry(root: OAuthTokenRecord, now: number): number {
+  /** The latest a family can last: one year from sign-in, or the deadline it has when its age can't be read. */
+  private familyLimit(root: OAuthTokenRecord): number {
     const signedInAt = Math.floor(Date.parse(root.createdAt) / 1000);
-    if (!Number.isFinite(signedInAt)) return root.refreshExpiresAt; // unknown age: keep the deadline it has
-    return Math.max(root.refreshExpiresAt, Math.min(now + REFRESH_TOKEN_TTL_SEC, signedInAt + FAMILY_MAX_AGE_SEC));
+    return Number.isFinite(signedInAt) ? Math.max(root.refreshExpiresAt, signedInAt + FAMILY_MAX_AGE_SEC) : root.refreshExpiresAt;
   }
 
   private async retryTransactionConflict<T>(operation: () => Promise<T>): Promise<T> {
@@ -635,15 +634,18 @@ export class McpOAuthService {
     const root = await this.activeFamily(record);
     if (!root) return null;
     const familyId = root.tokenHash;
-    const familyExpiresAt = this.extendedFamilyExpiry(root, now);
+    const familyLimit = this.familyLimit(root);
+    // Each refresh moves the family deadline to 30 days from now, within that limit.
+    const familyExpiresAt = Math.min(Math.max(root.refreshExpiresAt, now + REFRESH_TOKEN_TTL_SEC), familyLimit);
     const { record: successor, response } = this.newTokenPair(record, familyId, familyExpiresAt);
     const conditions = ['revoked = :unused', 'refreshExpiresAt > :now',
       'refreshTokenHash = :hash', 'clientId = :clientId'];
     const values: AWS.DynamoDB.DocumentClient.ExpressionAttributeValueMap = {
       ':unused': false, ':used': true, ':now': now, ':hash': refreshTokenHash, ':clientId': clientId,
+      ':familyLimit': familyLimit,
     };
     // The root carries the family deadline, so it moves in the same transaction as the rotation.
-    const extendRoot = 'refreshExpiresAt = :familyExpiresAt, expiresAt = :familyExpiresAt';
+    const extendRoot = 'refreshExpiresAt = :familyExpiresAt';
     const isRoot = familyId === record.tokenHash;
     if (isRoot) {
       conditions.push('familyRevoked = :unused');
@@ -651,7 +653,8 @@ export class McpOAuthService {
     }
     const TransactItems: AWS.DynamoDB.DocumentClient.TransactWriteItemList = [
       { Update: { TableName: this.tokensTable, Key: { tokenHash: record.tokenHash },
-        UpdateExpression: `SET revoked = :used, revokedAtSec = :now${isRoot ? `, ${extendRoot}` : ''}`, ConditionExpression: conditions.join(' AND '), ExpressionAttributeValues: values } },
+        // Keep the consumed row (TTL) as long as the family can last, or a late replay would go unnoticed.
+        UpdateExpression: `SET revoked = :used, revokedAtSec = :now, expiresAt = :familyLimit${isRoot ? `, ${extendRoot}` : ''}`, ConditionExpression: conditions.join(' AND '), ExpressionAttributeValues: values } },
       { Put: { TableName: this.tokensTable, Item: successor, ConditionExpression: 'attribute_not_exists(tokenHash)' } },
     ];
     if (!isRoot) {

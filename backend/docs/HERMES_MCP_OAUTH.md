@@ -65,7 +65,8 @@ Existing token items gain `familyId`, root-only `familyRevoked`, and
 `accessExpiresAt`. `expiresAt` remains DynamoDB's TTL attribute but now retains
 all family records through the refresh expiry; access remains valid
 for at most one hour. Each refresh moves the family deadline, stored on the root,
-to 30 days from that refresh, but never past one year from sign-in (ENG-3614). DynamoDB
+to 30 days from that refresh, but never past one year from sign-in (ENG-3614).
+Consumed records are kept until that one-year limit, so a late replay is still seen. DynamoDB
 transactions and consistent reads increase per-request storage work, and replay
 records remain longer than the former one-hour TTL.
 

@@ -312,6 +312,11 @@ describe('how long a connection lasts (ENG-3614)', () => {
     onDay(day); expect((await refresh(second.refresh_token)).status).toBe(400);
     expect((await refresh(current.refresh_token)).status).toBe(400);
   });
+  test('used tokens are kept for as long as the connection can last, so a late replay is still seen', async () => {
+    const p = await signIn(); const second = await useUntil(p.refreshToken, 1, 1, 1);
+    await useUntil(second.refresh_token, 20, 20, 1);
+    for (const t of [p.accessToken, second.access_token]) expect(row(t).expiresAt).toBe(Math.floor(start / 1000) + 365 * DAY);
+  });
   test('a revoked connection is not extended', async () => {
     const p = await signIn(); const next = await useUntil(p.refreshToken, 1, 1, 1);
     const root = row(p.accessToken); root.familyRevoked = true; const before = root.refreshExpiresAt;
