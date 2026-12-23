@@ -163,7 +163,7 @@ async function runSignalsRead(
     if (pages >= 50) throw new MetaToolkitRefusal('That pixel is not in the selected ad account.');
     const owned = await get(`${account}/adspixels`, { fields: 'id', limit: 100, ...(after ? { after } : {}) });
     // ENG-3607: an answer without a list is a failed read, not proof that the pixel is missing.
-    if (!Array.isArray(owned?.data)) return signalsReadFailure(undefined);
+    if (!Array.isArray(owned?.data)) return signalsReadFailure({ response: { data: owned } });
     // An entry that is not an object is "not this pixel", never a TypeError (which would surface as a 500).
     if (owned.data.some((p: any) => String(p?.id) === args.pixel_id)) break;
     const next = owned?.paging?.next ? owned?.paging?.cursors?.after : undefined;

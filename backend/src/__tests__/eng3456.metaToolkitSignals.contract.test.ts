@@ -404,6 +404,17 @@ describe('executeSignalsRead: the pixel must be in the selected ad account', () 
       }
     });
 
+    // Meta can answer 200 with an error body; its code then decides the advice, as for an HTTP error.
+    it.each([
+      [1, { errorType: 'transient', message: 'Down. Meta is temporarily unavailable or throttling; try again shortly.' }],
+      [190, { errorType: 'configuration', error: 'Down.' }],
+      [100, { errorType: 'handler', message: 'Down.' }],
+    ])('an error body with code %d keeps Meta\'s message and code', async (code, expected) => {
+      const graph = graphOf({ error: { code, message: 'Down.' } });
+      await expect(run('ads_get_dataset_details', { pixel_id: '456' }, graph)).resolves.toMatchObject({ success: false, metaErrorCode: code, ...expected });
+      expect(graph.get).toHaveBeenCalledTimes(1);
+    });
+
     it('also on a later page', async () => {
       const graph = graphOf(pageOf(['1'], 'P2'), {});
       await expect(run('ads_get_dataset_details', { pixel_id: '456' }, graph)).resolves.toMatchObject(FAILED);
