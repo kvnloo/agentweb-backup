@@ -10,6 +10,7 @@ import { accountToRead, findLinkedInReply, type LinkedInReply } from './dripLink
 import { backingOffMs, newMemberIdCache, type MemberIdCache } from './dripLinkedInReads';
 import { linkedInOutreachService } from './linkedInOutreachService';
 import { settingsService } from './settingsService';
+import { replyExitCause } from './dripEngagementExit';
 
 export const LINKEDIN_REPLY_WATCH_SETTING = 'linkedin_reply_watch_mode';
 /** Conversations that moved in the last day are looked at; a run comes every 15 minutes, so a day covers any outage we would not notice. */
@@ -84,7 +85,7 @@ async function handleReply(enrollment: SequenceEnrollment, sequence: DripSequenc
   // The reply came after the person had been through every step: the alert says they finished it. Any other end (a reply, an opt-out, a bounce, removed
   // by hand) reads "stopped". Judged before this run changes anything.
   const sequenceEnded = current?.status === 'completed';
-  if (current?.status === 'active') await dripSequenceDb.exitEnrollment(enrollmentId, 'engagement');
+  if (current?.status === 'active') await dripSequenceDb.exitEnrollment(enrollmentId, 'engagement', undefined, undefined, replyExitCause({ channel: 'linkedin' })); // a reply, recorded as one
 
   const { crmDb } = await import('./db');
   const [list, lead] = await Promise.all([crmDb.getLeadListById(listId), crmDb.getLeadById(listId, leadId, { consistentRead: true })]) as [any, any];

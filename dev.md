@@ -1,3 +1,50 @@
+## ENG-3605: Turning on an X campaign is refused when a running line item has no daily budget (2026-12-23)
+
+- An X line item can have only a total budget. X then spreads it over the flight, so its daily spend is unknown. Zoma counted it as 0 when a campaign was turned on, so the spend limit passed and the preview could say "up to 0.00 USD/day".
+- `CAMPAIGN ACTIVATE` in `backend/src/mcp/xAdsToolkitWrites.ts` now leaves the unlocked spend undefined in that case, and `evaluateMetaSpendCeiling` refuses an undefined amount. In a spend check, never turn a missing budget into 0.
+
+## ENG-3604: A commit Opslane skipped no longer hides its earlier failure (2026-12-23)
+
+- `merge-evidence.sh` ignored an Opslane run that never happened ("Opslane didn't verify this commit"), so a PR it had failed could pass after one more push (#4768). The gate now also reads Opslane's last comment on the PR. A failure there stops the merge until Opslane passes a newer commit or a human adds `opslane:merge-anyway`.
+- Opslane rewrites its check on older commits to neutral "Superseded" after a push, so an old failure can't be found in the checks. Only the comment keeps it.
+
+## ENG-3602: Deleting a Meta audience sees ad sets that use it through flexible targeting (2026-12-23)
+
+- Meta keeps an ad set's audiences in four places: `custom_audiences`, `excluded_custom_audiences`, `flexible_spec[]` and `exclusions`. Zoma's audience tool read only the first two, so it could say "No ad sets in this account use it." about an audience that an active ad set targets.
+- `DELETE`, `LIST_AD_SETS` and `EXCLUDE_CUSTOMERS` now read all four. Use `targetedAudienceIds` and `excludedAudienceIds` in `backend/src/mcp/metaToolkitAudiences.ts` for a new check of this kind.
+
+## ENG-3600: Zoma over HTTPS uses arguments sent beside `args` (2026-12-23)
+
+`POST /api/meta-toolkit/tools/<name>/call` read tool arguments only from `args` and dropped anything beside it without saying so. A `confirm` there answered with a new preview every time, and an `account_id` there could read the default account. The route now uses a field beside `args` when the tool advertises an argument of that name. `args` wins when both carry it. MCP is unchanged.
+
+## ENG-3596: Zoma's A/B test checks read every study and check a new start time (2026-12-23)
+
+- The "campaign is already in a study" check read only the ad account's first 100 studies, so a running study further down was missed. It now reads every page.
+- An A/B test update with only a new start time is now held to the 4 to 90 day rule, like one with only a new end time.
+- Code: `backend/src/mcp/metaToolkitExperimentWrites.ts`.
+
+## ENG-3585: the agent run recorder is on when the app uses a local DynamoDB (2026-12-23)
+
+Opslane found no agent run records on #4744. Its run 3482 looked inside the container: `AGENT_RUNTIME_SPINE_ENABLED` is not in
+the app's environment, although `opslane.yml` sets it, and `/opslane/aws-local.cjs` is Opslane's own copy, not the file in our repo.
+`DYNAMODB_ENDPOINT` is there. So `isAgentRuntimeSpineEnabled()` now also returns true when `DYNAMODB_ENDPOINT` is set and
+`AGENT_RUNTIME_SPINE_ENABLED` is not. An explicit value wins, so `test-env/docker-compose.yml` still turns the recorder off (ENG-3589).
+Production has no `DYNAMODB_ENDPOINT`, so nothing changes there. The Dockerfile line from #4754 did not help and is removed.
+
+## ENG-3576: the admin agent run page no longer shows passwords the agent typed into a web form (2026-12-23)
+
+`backend/src/services/agentRunTrace.ts` builds the page, and the text for the task success judge, from chat history. It masked arguments by key name only, and a form field arrives as `{ name, ref, value }`. It now uses `maskBrowserTypedValues` (ENG-3533), so the typed text is `[redacted]` in the call's arguments, result and error. The result matters because Playwright's answer repeats the code it ran, typed text included.
+
+Chat history itself is unchanged. A later page snapshot, or the agent's own message, can still repeat the typed text.
+
+The Diagnostics panel reads the run events instead, and rows saved before ENG-3533 still hold typed text. `agentRunInspectorService.ts` now masks failed calls and argument previews when it reads them. If a row doesn't show what was typed (arguments missing, cut or nested too deeply), the whole message is hidden. The stored rows are unchanged.
+
+## ENG-3533: text the agent types into a web page is masked in run telemetry (2026-12-23)
+
+`Dev-AW-LoopEvents` stored what the agent typed with `playwright_browser_fill_form` and `playwright_browser_type`, passwords included. The recorder masked by key name, and a form field arrives as `{ name, ref, value }`. Two rows held it: `agent_tool_failed` (`failedArgsJson`, sometimes `errorMessage`) and `agent_decision` (`toolArgsPreview`), which is written for successful calls too.
+
+`backend/src/utils/browserTypedValues.ts` now masks both. It keeps the keys that describe a field and masks everything else, because models invent argument names. Typed text repeated in a field's description is masked too. When the arguments are not valid JSON, the part of them that the parser quotes in its message is dropped. The same applies to `playwright_browser_press_key` (named keys such as `Enter` stay readable), `playwright_browser_select_option` and the prompt answer of `playwright_browser_handle_dialog`. Rows written before this change are not altered. Code passed to `playwright_browser_run_code` or `playwright_browser_evaluate` is still stored as sent.
+
 ## ENG-3591: google_ads_write refuses changes to removed Google Ads objects before the preview (2026-12-23)
 
 - Google still returns a removed campaign, ad group, ad, keyword, asset group or budget when it is read by resource name, with status `REMOVED`, but refuses every change to it. `google_ads_write` previewed such a change as normal, so the user approved something that could only fail. It is now refused first, with the sentence `youtube_ads_write` already used.
