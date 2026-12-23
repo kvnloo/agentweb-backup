@@ -349,6 +349,10 @@ const corsOptions = {
 
 // CORS middleware with exception for public subscriber join endpoint
 app.use((req, res, next) => {
+  // Only zomamcp.com's own pages report an ad visit; no other site, and no cookies.
+  if (req.path === '/api/zoma/attribution') {
+    return cors({ origin: 'https://www.zomamcp.com', methods: ['POST'], allowedHeaders: ['Content-Type'], maxAge: 86400 })(req, res, next);
+  }
   // Check if this is a public endpoint that needs open CORS
   if (req.path.match(/^\/api\/tasks\/[^\/]+\/subscribers\/join$/) ||
       // ENG-2991: the confirmation page's button is a plain form post. The signed link in the email is the credential (no cookie is sent), so
@@ -412,6 +416,7 @@ app.use("/api/webhooks/unipile", express.json({ type: () => true, limit: "1mb" }
 // ENG-2315: public tracker ingest. Its own 16kb parser must run before the global 50mb one below
 // (body-parser skips a request whose body is already parsed).
 app.use("/api/track/event", ...trackBodyParser);
+app.use("/api/zoma/attribution", express.json({ limit: "8kb" })); // public and small, for the same reason
 // ENG-2271: Twilio voice callbacks are small flat forms; parse them with a narrow limit first (body-parser
 // skips a body that is already parsed), so the global 50mb extended parser below never sees them.
 app.use("/api/webhooks/twilio-voice", twilioVoiceBodyParser);

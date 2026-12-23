@@ -1,7 +1,8 @@
 import { recordSignupAttribution } from '../services/signupAttributionService';
 import { TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import { Request, Response } from "express";
-import { hasValidZomaSignupIntent, isDatabricksSignupIntent, parseGoogleOAuthState } from '../services/zomaSignupIntent';
+import { hasValidZomaSignupIntent, isDatabricksSignupIntent, parseGoogleOAuthState, signupIntentAdVisitId } from '../services/zomaSignupIntent';
+import { onZomaAccountCreated } from '../services/zomaAdEvents';
 import { admitZomaSignup, zomaAdmissionEnabled, waitlistedResponse } from '../services/zomaAdmission';
 import { isConditionalCheckFailed, mapCreateUserError } from "../utils/createUserError";
 import bcrypt from "bcryptjs";
@@ -174,6 +175,7 @@ export const register = async (req: Request, res: Response) => {
     const databricksIntent = isDatabricksSignupIntent(req.body.signupIntent);
     const validIntent = databricksIntent || hasValidZomaSignupIntent(req.body.signupIntent);
     const zomaSignup = req.body.signupProduct === 'zoma' || validIntent;
+    const adVisitId = validIntent ? signupIntentAdVisitId(req.body.signupIntent) : undefined;
 
     // ENG-3226: a sign-up link (intent) lasts an hour. An expired or invalid one is refused here,
     // before the company-email check, so the person is told to restart from their app rather than
@@ -287,6 +289,7 @@ export const register = async (req: Request, res: Response) => {
     }
 
     if (zomaSignup) void recordSignupAttribution({ accountId: newUser.userId, zoma: true, isNew: true, code: req.body?.[TRACKING_CODE_PARAM], cookies: req.headers?.cookie, path: req.body?.signupSource === MCP_CONSENT_SIGNUP_SOURCE ? 'mcp' : 'web' });
+    if (adVisitId) void onZomaAccountCreated({ userId: newUser.userId, email, vid: adVisitId });
 
     // Set Free tier defaults for new registrations (subscription upgrades happen via Stripe checkout)
     const freeTierConfig = await getTierConfig("Free");
@@ -369,7 +372,8 @@ export const register = async (req: Request, res: Response) => {
     // call the client fires right after this response. Fire-and-forget — a Meta-side failure
     // must never affect the registration response the user is waiting on.
     const metaEventId = crypto.randomUUID();
-    sendCompleteRegistrationCapiEvent(metaEventId, email).catch(() => {});
+    // A ZOMA signup is reported only by zomaAdEvents.ts, which keeps to US visitors without Global Privacy Control.
+    if (!zomaSignup) sendCompleteRegistrationCapiEvent(metaEventId, email).catch(() => {});
     // ENG-2687: stitch the browser's anonymous visitorId to the new account, then
     // ENG-2738: the hireemma.ai registration signal. Both fire-and-forget and never affect the
     // response. Serialized, as on login, so the registration write always lands last on the
@@ -533,7 +537,7 @@ export const googleCallback = async (
 
     // ENG-3124: state is `<portal>` or `customer~<signed Zoma intent>` (Google sign-in started
     // on the MCP consent page). A Zoma signup returns to the consent/device flow, never Emma.
-    const { portal: portalOrigin, zomaSignup, databricksSignup } = parseGoogleOAuthState(req.query.state);
+    const { portal: portalOrigin, zomaSignup, databricksSignup, adVisitId } = parseGoogleOAuthState(req.query.state);
 
     // Block new registrations from personal email domains on the customer portal, unless the
     // signup carries a valid Zoma intent. Existing users are allowed through regardless of domain.
@@ -661,6 +665,7 @@ export const googleCallback = async (
 
         // Same rule as the signupSource stamped on this account just below: a Zoma sign-up here came through an MCP client's connect page.
         if (zomaSignup) void recordSignupAttribution({ accountId: user.userId, zoma: true, isNew: true, code: parseGoogleOAuthState(req.query.state).trackingCode, path: 'mcp' });
+        if (adVisitId) void onZomaAccountCreated({ userId: user.userId, email, vid: adVisitId });
 
         // Set Free tier defaults for OAuth registrations. A Zoma signup is stamped like an
         // MCP-consent email signup so the consent decision attributes it to Zoma (ENG-2906).
