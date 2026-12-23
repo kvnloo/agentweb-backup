@@ -12,11 +12,13 @@
  */
 
 const mockAddCustomDomain = jest.fn();
+const mockIsDomainHeldByAnotherAccount = jest.fn();
 // ENG-2840 (W2-8): the cron now also imports isReservedPlatformDomain; it stays the REAL one (loaded lazily, with the Vercel
 // token helper stubbed) so the reserved-host cases below pin the actual list, not a copy of it.
 jest.mock("../utils/secretsManager", () => ({ getVercelToken: jest.fn() }));
 jest.mock("../services/customDomainService", () => ({
   addCustomDomain: (...a: unknown[]) => mockAddCustomDomain(...a),
+  isDomainHeldByAnotherAccount: (...a: unknown[]) => mockIsDomainHeldByAnotherAccount(...a),
   isReservedPlatformDomain: (host: string) =>
     jest.requireActual("../services/customDomainService").isReservedPlatformDomain(host),
   SUBDOMAIN_BASE: "agentwebforms.com",
@@ -51,6 +53,8 @@ const page = (over: Record<string, any> = {}) => ({
 
 describe("reconcileUnregisteredDomains", () => {
   beforeEach(() => {
+    mockIsDomainHeldByAnotherAccount.mockReset();
+    mockIsDomainHeldByAnotherAccount.mockResolvedValue(false);
     mockAddCustomDomain.mockReset();
     mockAddCustomDomain.mockResolvedValue({ id: "new-dom", domain: "campaign.acme.com" });
     mockPut.mockReset();
@@ -153,6 +157,8 @@ describe("reconcileUnregisteredDomains", () => {
 
 describe("reconcileUnregisteredDomains — cross-instance race (review finding)", () => {
   beforeEach(() => {
+    mockIsDomainHeldByAnotherAccount.mockReset();
+    mockIsDomainHeldByAnotherAccount.mockResolvedValue(false);
     mockAddCustomDomain.mockReset();
     mockAddCustomDomain.mockResolvedValue({ id: "new-dom", domain: "campaign.acme.com" });
     mockPut.mockReset();
@@ -213,6 +219,8 @@ describe("reconcileUnregisteredDomains — cross-instance race (review finding)"
 // every sweep leaves a phantom pending_verification record for a host that can never be registered.
 describe("reconcileUnregisteredDomains — AgentWeb's own domains (ENG-2840)", () => {
   beforeEach(() => {
+    mockIsDomainHeldByAnotherAccount.mockReset();
+    mockIsDomainHeldByAnotherAccount.mockResolvedValue(false);
     mockAddCustomDomain.mockReset();
     mockAddCustomDomain.mockResolvedValue({ id: "new-dom", domain: "campaign.acme.com" });
     mockPut.mockReset();
@@ -259,4 +267,46 @@ describe("reconcileUnregisteredDomains — AgentWeb's own domains (ENG-2840)", (
       expect(result.reconciled).toBe(1);
     }
   );
+});
+
+describe("reconcileUnregisteredDomains — a domain another account uses (ENG-2840)", () => {
+  beforeEach(() => {
+    mockIsDomainHeldByAnotherAccount.mockReset();
+    mockIsDomainHeldByAnotherAccount.mockResolvedValue(false);
+    mockAddCustomDomain.mockReset();
+    mockAddCustomDomain.mockResolvedValue({ id: "new-dom", domain: "campaign.acme.com" });
+    mockPut.mockReset();
+    mockPut.mockReturnValue({ promise: () => Promise.resolve({}) });
+  });
+
+  it("leaves no claim row behind and does not register it", async () => {
+    mockIsDomainHeldByAnotherAccount.mockResolvedValue(true);
+
+    const result = await reconcileUnregisteredDomains([], [page()]);
+
+    expect(mockIsDomainHeldByAnotherAccount).toHaveBeenCalledWith("user-1", "campaign.acme.com", "proj-1");
+    expect(mockPut).not.toHaveBeenCalled();
+    expect(mockAddCustomDomain).not.toHaveBeenCalled();
+    expect(result.reconciled).toBe(0);
+  });
+
+  it("marks its claim row as unconfirmed, so a registration that fails holds nothing", async () => {
+    await reconcileUnregisteredDomains([], [page()]);
+
+    expect(mockPut.mock.calls[0][0].Item.unconfirmed).toBe(true);
+  });
+
+  it("claims nothing when the check fails, and still handles the next page", async () => {
+    mockIsDomainHeldByAnotherAccount.mockRejectedValueOnce(new Error("table unavailable"));
+
+    const result = await reconcileUnregisteredDomains(
+      [],
+      [page(), page({ id: "page-2", customDomainUrl: "https://campaign.other.com" })]
+    );
+
+    expect(mockPut).toHaveBeenCalledTimes(1);
+    expect(mockAddCustomDomain).toHaveBeenCalledTimes(1);
+    expect(mockAddCustomDomain).toHaveBeenCalledWith("user-1", "proj-1", "campaign.other.com");
+    expect(result.errors).toBe(1);
+  });
 });

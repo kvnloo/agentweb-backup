@@ -148,6 +148,7 @@ describe('POST /compare issues alternativesToken', () => {
       checkUsage: async () => ({ allowed: true }),
       buildUsageBlock: () => ({ message: 'paused' }),
       normalizeModelId: (m) => m,
+      adminToolNames: () => [],
       resolveModel: async ({ requestedModel }) => ({ effectiveModel: requestedModel, modelSelection: 'honored' }),
       getModelInfo: (m) => REGISTRY[m] ?? null,
       isPriced: () => true,

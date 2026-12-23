@@ -20,6 +20,8 @@
 
 // ─── Mocks ───────────────────────────────────────────────────────────────────
 
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null), carryOrgPauseToMembers: jest.fn(async () => []) }));
 jest.mock('../server', () => ({
   io: { to: jest.fn().mockReturnValue({ emit: jest.fn() }), emit: jest.fn() },
   app: {},
@@ -159,6 +161,10 @@ describe('POST /api/crm/lists/:listId/leads/:leadId/send-linkedin-invite', () =>
   beforeEach(() => {
     mockResolveLinkedInAccountForWrite.mockResolvedValue({ ownerUserId: 'test-user-id' });
     jest.clearAllMocks();
+    // ENG-2840: the list owner holds the account assigned to the list.
+    mockGetUserById.mockImplementation(async (userId: string) => (
+      { userId, connected_accounts: [{ platform: 'unipile', account_id: 'list-acct-9', config: {} }] }
+    ));
     mockGetLeadListById.mockResolvedValue(OWNED_LIST);
     mockGetLeadById.mockResolvedValue(LEAD_WITH_LINKEDIN);
     mockResolveUserOwnedAccountId.mockResolvedValue('user-own-acct');
@@ -257,6 +263,18 @@ describe('POST /api/crm/lists/:listId/leads/:leadId/send-linkedin-invite', () =>
     const res = makeRes();
     await handler!({ user: { userId: 'test-user-id' }, params: { listId: 'list-123', leadId: 'lead-456' }, body: { accountId: 'caller-acct-1' } } as any, res as any);
     expect(mockResolveLinkedInAccountForWrite).toHaveBeenCalledWith('test-user-id', 'caller-acct-1');
+  });
+
+  it.each([[423, 'outreach_paused'], [503, 'outreach_pause_unverified']] as const)('ENG-3401: refuses with %s (%s) and sends nothing while outreach is paused for the account', async (status, code) => {
+    const pause = jest.requireMock('../services/outreachPause');
+    pause.outreachPauseRefusal.mockResolvedValueOnce({ status, code, message: `pause ${code}` });
+    const res = makeRes();
+    await handler!({ user: { userId: 'test-user-id' }, params: { listId: 'list-123', leadId: 'lead-456' }, body: {} } as any, res as any);
+    expect(pause.outreachPauseRefusal).toHaveBeenLastCalledWith(['test-user-id', expect.any(String)]); // the caller and the list's owner
+    expect(res.status).toHaveBeenCalledWith(status);
+    expect(res.json).toHaveBeenCalledWith({ message: `pause ${code}`, code });
+    expect(mockSendInvitation).not.toHaveBeenCalled();
+    expect(mockPaceLinkedInWrite).not.toHaveBeenCalled();
   });
 
   it('refuses with 403 and sends nothing when the caller-specified account is not theirs', async () => {

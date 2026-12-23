@@ -1,8 +1,7 @@
-import { isEvaluationUser, requireActiveEvaluation } from '../services/evaluationPolicy';
+import { EvaluationDenied, isEvaluationUser, requireActiveEvaluation } from '../services/evaluationPolicy';
 import { Request, Response, NextFunction } from 'express';
-import jwt from 'jsonwebtoken';
 import { userDb } from '../services/db';
-import { getJwtSecret } from '../config/jwt';
+import { verifyLoginToken } from '../utils/loginToken';
 import { normalizeRestrictionClaim, type RestrictionProfileId } from '../services/toolRestrictionProfiles';
 
 export interface AuthenticatedRequest extends Request {
@@ -17,6 +16,12 @@ export interface AuthenticatedRequest extends Request {
     adminEmail: string;
     isDelegated: boolean;
     isContractor?: boolean;
+    /**
+     * True only when the verified delegate token carries `delegateAccess.via = 'staff_portal'` (minted by the admin route's browser flow,
+     * mintStaffPortalDelegateToken) AND the delegator is still an admin and not a contractor (read on this request). Agents' `client_id`
+     * tokens, contractor tokens, evaluation tokens and older tokens never have it.
+     */
+    viaStaffPortal?: boolean;
   };
   /**
    * ENG-2962: true when the login token is a self-call token (`_svc`), which only mcpFetch mints: the request was made by an MCP
@@ -30,6 +35,16 @@ export interface AuthenticatedRequest extends Request {
    * is a visitor's write.
    */
   restrictionProfile?: RestrictionProfileId;
+  /**
+   * ENG-2840: the id of the outside caller's API key when this is a self-call made while it publishes or rolls a publish back (the `_opk`
+   * claim). Set ONLY from a verified `_svc` token. The route reads the key again immediately before it changes anything live.
+   */
+  outsidePublishKeyId?: string;
+  /**
+   * ENG-2840: true when this is a self-call made for an outside agent (the `_ext` claim). Set ONLY from a verified `_svc` token.
+   * Page creation uses it to refuse building over a page that may be live.
+   */
+  isOutsideAgentCall?: boolean;
 }
 
 export interface UserPayload {
@@ -47,9 +62,15 @@ export interface UserPayload {
   _svc?: boolean;
   /** ENG-2816 (step 3): the restriction profile the self-call acts under. Only meaningful on a `_svc` token; see `restrictionProfileOfToken`. */
   _rp?: unknown;
+  /** ENG-2840: API key id of an outside publish. Only meaningful on a `_svc` token; see `outsidePublishKeyOfToken`. */
+  _opk?: unknown;
+  /** ENG-2840: the self-call is made for an outside agent. Only meaningful on a `_svc` token; see `isOutsideAgentToken`. */
+  _ext?: unknown;
   // Delegation fields
   delegateAccess?: {
     scope?: 'evaluation';
+    /** Set only by mintStaffPortalDelegateToken (admin route, staff browser flow). */
+    via?: 'staff_portal';
     adminUserId: string;
     adminEmail: string;
     targetUserId: string;
@@ -66,10 +87,11 @@ export interface UserPayload {
 
 // Common function to extract user from request token (returns null if no token or invalid)
 // Also returns the decoded payload for delegate info if needed
-export async function getUserFromToken(req: Request): Promise<{
+// `rethrowErrors` is for a caller that must tell a refusal from a failure: whatever threw reaches it instead of reading as "no user".
+export async function getUserFromToken(req: Request, { rethrowErrors = false }: { rethrowErrors?: boolean } = {}): Promise<{
   user: { userId: string; email: string; isAdmin: boolean; roles?: ('partner' | 'customer' | 'free')[] } | null;
   decoded?: UserPayload;
-  adminUser?: { userId: string; email: string; isContractor?: boolean };
+  adminUser?: { userId: string; email: string; isContractor?: boolean; isAdmin?: boolean };
 }> {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
@@ -79,10 +101,7 @@ export async function getUserFromToken(req: Request): Promise<{
   }
 
   try {
-    const decoded = jwt.verify(
-      token,
-      getJwtSecret()
-    ) as UserPayload;
+    const decoded = verifyLoginToken<UserPayload>(token);
 
     // Evaluation Access Portal delegation stays a candidate principal; generic delegation remains denied.
     if (isEvaluationUser(decoded.userId) || isEvaluationUser(decoded.delegateAccess?.targetUserId) || isEvaluationUser(decoded.delegateAccess?.adminUserId)) {
@@ -165,6 +184,7 @@ export async function getUserFromToken(req: Request): Promise<{
           userId: adminUser.userId,
           email: adminUser.email,
           isContractor: !!isContractor && !isAdmin,
+          isAdmin: isAdmin === true,
         }
       };
     } else if (decoded._svc) {
@@ -218,8 +238,43 @@ export async function getUserFromToken(req: Request): Promise<{
       };
     }
   } catch (error) {
+    if (rethrowErrors) throw error;
     return { user: null };
   }
+}
+
+/**
+ * `refused` is a definite no: the token is not a good login (expired included), or the accounts were read and say no. `unchecked` means they
+ * could not be read: nothing may be done on the token's authority then, but nothing has refused it either.
+ */
+export type DelegateStanding = 'stands' | 'refused' | 'unchecked';
+
+/**
+ * Where a delegate token stands by the account checks HTTP makes on every request (the delegator is still an admin, or a contractor
+ * assigned to the target; neither a revoke nor the target's password change has happened since it was issued). Sockets use it too.
+ */
+export async function delegateTokenStanding(token: string): Promise<DelegateStanding> {
+  try {
+    const req = { headers: { authorization: `Bearer ${token}` } } as unknown as Request;
+    return (await getUserFromToken(req, { rethrowErrors: true })).user ? 'stands' : 'refused';
+  } catch (error) {
+    if (error instanceof EvaluationDenied || !isLoginToken(token)) return 'refused';
+    console.warn('[auth] a delegate token could not be checked:', (error as Error)?.message);
+    return 'unchecked';
+  }
+}
+
+function isLoginToken(token: string): boolean {
+  try {
+    verifyLoginToken(token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function delegateTokenStillStands(token: string): Promise<boolean> {
+  return (await delegateTokenStanding(token)) === 'stands';
 }
 
 /**
@@ -232,6 +287,17 @@ export async function getUserFromToken(req: Request): Promise<{
 export function restrictionProfileOfToken(decoded: UserPayload | undefined): RestrictionProfileId | undefined {
   if (!decoded || decoded._svc !== true || decoded.delegateAccess) return undefined;
   return normalizeRestrictionClaim(decoded._rp);
+}
+
+/** ENG-2840: the outside publishing key a verified self-call token names, or undefined. Trusted only on `_svc`, like `_rp` above. */
+export function outsidePublishKeyOfToken(decoded: UserPayload | undefined): string | undefined {
+  if (!decoded || decoded._svc !== true || decoded.delegateAccess) return undefined;
+  return typeof decoded._opk === 'string' && decoded._opk ? decoded._opk : undefined;
+}
+
+/** ENG-2840: whether a verified self-call token was minted for an outside agent. Trusted only on `_svc`, like `_rp` above. */
+export function isOutsideAgentToken(decoded: UserPayload | undefined): boolean {
+  return !!decoded && decoded._svc === true && !decoded.delegateAccess && decoded._ext === true;
 }
 
 export async function authenticateToken(req: Request, res: Response, next: NextFunction) {
@@ -256,6 +322,8 @@ export async function authenticateToken(req: Request, res: Response, next: NextF
   authReq.user = result.user;
   authReq.isSelfCall = result.decoded?._svc === true;
   authReq.restrictionProfile = restrictionProfileOfToken(result.decoded);
+  authReq.outsidePublishKeyId = outsidePublishKeyOfToken(result.decoded);
+  authReq.isOutsideAgentCall = isOutsideAgentToken(result.decoded);
 
   // Handle delegate info if needed (for backward compatibility)
   if (result.decoded?.delegateAccess && result.adminUser) {
@@ -264,6 +332,7 @@ export async function authenticateToken(req: Request, res: Response, next: NextF
       adminEmail: result.adminUser.email,
       isDelegated: true,
       isContractor: result.adminUser.isContractor,
+      viaStaffPortal: result.decoded.delegateAccess.via === 'staff_portal' && result.adminUser.isAdmin === true && result.adminUser.isContractor !== true,
     };
   }
 
@@ -282,6 +351,21 @@ export function isRealAdmin(req: Request): boolean {
   // Delegated sessions must not get admin powers, even if target is also an admin
   if (authReq.delegateInfo?.isDelegated) return false;
   return true;
+}
+
+/**
+ * ENG-3401 (design v2.4, section 1.3): true only when a person made this request in the app, signed in as themselves: their own login token, not a self-call
+ * an MCP tool made for an agent, a schedule or a share-link visitor (`_svc`, with or without a restriction), not an outside agent's call, and not staff signed
+ * in as the customer (delegate access). REST actions that only the account's own person may take (continuing a held lead, and later resume and bring-back)
+ * check it.
+ */
+export function personRequest(req: Request): boolean {
+  const authReq = req as AuthenticatedRequest;
+  return !!authReq.user?.userId
+    && authReq.isSelfCall !== true
+    && !authReq.delegateInfo?.isDelegated
+    && !authReq.restrictionProfile
+    && authReq.isOutsideAgentCall !== true;
 }
 
 export function requireAdmin(req: Request, res: Response, next: NextFunction) {

@@ -1,4 +1,6 @@
 import { toolResultError, ToolResultPolicyBlockedError } from '../utils/toolResultError';
+import { classifyToolErrorClass } from '../utils/toolErrorClassifier';
+import { retryabilityLine } from '../services/agentMode/core/errorRetryability';
 
 /**
  * ENG-3148: set_work_plan_status's gates return a generic `message` plus a
@@ -35,5 +37,16 @@ describe('toolResultError — policy-block detail (ENG-3148)', () => {
     const err = toolResultError({ success: false, message: 'boom', formattedContent: 'extra' });
     expect(err).not.toBeInstanceOf(ToolResultPolicyBlockedError);
     expect(err!.message).toBe('boom');
+  });
+});
+
+describe('toolResultError — arguments refused before writing', () => {
+  const err = toolResultError({ success: false, refusedBeforeWrite: true, error: 'invalid_update: give both.' });
+
+  it('is a deliberate refusal the model should correct and retry, not a policy to give up on', () => {
+    expect(err).toBeInstanceOf(ToolResultPolicyBlockedError);
+    expect(err!.message).toBe('invalid_update: give both.');
+    expect(classifyToolErrorClass(err)).toBe('invalid_args');
+    expect(retryabilityLine(classifyToolErrorClass(err))).toContain('fix the arguments');
   });
 });

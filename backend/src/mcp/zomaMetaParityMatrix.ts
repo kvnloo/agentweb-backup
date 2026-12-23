@@ -10,6 +10,9 @@
  * `__tests__/__fixtures__/officialMetaAdsMcpTools.json`. The exact-set test
  * rejects missing names and abbreviated catalog aliases.
  *
+ * `covered` means the tool works where it is offered. The catalog tools and ads_get_pages_for_business
+ * are offered only where zomaCatalogAccess.ts allows (AgentWeb admins, until Meta App Review).
+ *
  * Pure data. No provider calls, no persistence, no change to tool behavior or scopes.
  */
 
@@ -59,6 +62,10 @@ const NO_PUBLIC_INSIGHTS_ENDPOINT =
 const NO_PUBLIC_PIXEL_RULE_WRITE =
   'No public Graph write: the Ads Pixel event_rules and extractors edge references each state that creating, updating and deleting cannot be performed on the endpoint, the Ad Pixel reference lists no other rule edge, and the rule nodes (CalibratorExistingRule, SignalsIWLExtractor) have no reference page, checked 2026-11-16.';
 
+/** ENG-3291: the tool exists, but it is hidden and refused for every caller (zomaUnavailableTools.ts). */
+const AD_LIBRARY_NOT_CALLABLE =
+  'No customer can use it: Meta refuses the Ad Library API unless the caller has a role on the Meta app (code 10, subcode 2332004), and it only returns political/issue ads and ads delivered to the UK/EU.';
+
 const EDITS = 'Campaign management';
 const AUDS = 'Audiences';
 const CRE = 'Creatives';
@@ -101,7 +108,7 @@ export const ZOMA_META_PARITY_MATRIX: readonly ParityRow[] = [
   gap(CRE, 'ENG-2915', 'ads_get_ad_videos'),
 
   // ENG-2916
-  gap(REP, 'ENG-2916', 'ads_get_opportunity_score'),
+  same(REP, 'ENG-3030', 'ads_get_opportunity_score'),
   // ENG-3031: these three are computed inside Meta's own MCP server. No public Marketing API
   // endpoint or field was found for them, and a substitute score of our own is out of scope.
   notApplicable(REP, 'ENG-3031', 'ads_insights_advertiser_context', NO_PUBLIC_INSIGHTS_ENDPOINT),
@@ -112,7 +119,9 @@ export const ZOMA_META_PARITY_MATRIX: readonly ParityRow[] = [
   covered(REP, 'ENG-3031', 'ads_insights_auction_ranking_benchmarks', { tool: 'call_meta_ads_insights_api' }),
   notApplicable(REP, 'ENG-3031', 'ads_insights_industry_benchmark', NO_PUBLIC_INSIGHTS_ENDPOINT),
   covered(REP, 'ENG-2916', 'ads_insights_performance_trend', { tool: 'call_meta_ads_insights_api' }),
-  gap(REP, 'ENG-2916', 'ads_get_ad_entities'),
+  // ENG-3030: no new tool. LIST on CAMPAIGN / AD_SET / AD already returns each entity with
+  // status + effective_status (eng3030 test pins all three entity types to the manifest).
+  covered(REP, 'ENG-3030', 'ads_get_ad_entities', { tool: MREAD, action: 'LIST' }),
 
   // ENG-2917
   same(SIG, 'ENG-2917', 'ads_get_datasets'),
@@ -178,7 +187,7 @@ export const ZOMA_META_PARITY_MATRIX: readonly ParityRow[] = [
   same(PG, 'ENG-2920', 'ads_get_ig_accounts'),
   same(PG, 'ENG-2920', 'ads_get_ig_media'),
   same(PG, 'ENG-3033', 'ads_boost_ig_post'),
-  same(PG, 'ENG-2920', 'ads_library_search'),
+  notApplicable(PG, 'ENG-2920', 'ads_library_search', AD_LIBRARY_NOT_CALLABLE),
 
   // ENG-2921
   same(DIA, 'ENG-2921', 'ads_account_get_activity_logs'),

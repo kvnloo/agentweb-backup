@@ -1,8 +1,12 @@
 import {
   createSerialReadState,
   recordSerialReadStep,
+  serialReadNudgeMessage,
+  SERIAL_READ_BATCH_MESSAGE,
+  SERIAL_READ_MAX_NUDGES,
   SERIAL_READ_THRESHOLD,
 } from '../serialReadSpiral';
+import { requiredToolsBudgetNote } from '../stepBudgetRequiredTools';
 import { buildIterationLimitReport } from '../iterationLimitReport';
 import { isWriteToolCall } from '../../../../utils/toolWriteClassification';
 
@@ -48,6 +52,38 @@ describe('serial-read spiral (ENG-2863)', () => {
     for (let i = 0; i < SERIAL_READ_THRESHOLD - 1; i++) recordSerialReadStep(state, [tc('get_leads', { cursor: `${i}` })]);
     recordSerialReadStep(state, [tc('add_leads_to_list', { list_id: LIST })]);
     expect(recordSerialReadStep(state, [tc('get_leads', { cursor: 'z' })])).toBe(false);
+  });
+});
+
+describe('serial-read re-nudge (ENG-3285)', () => {
+  // Prod session 022db146: 30 consecutive one-search steps after the first nudge.
+  const search = (i: number) => [tc('you_search_web', { query: `legal tech investor ${i}` })];
+
+  it('re-fires escalated every threshold steps, capped per turn, naming uncalled required tools', () => {
+    const state = createSerialReadState();
+    const firedAt: number[] = [];
+    const messages: string[] = [];
+    const note = requiredToolsBudgetNote(['update_lead_status']);
+    for (let i = 0; i < 30; i++) {
+      if (recordSerialReadStep(state, search(i))) {
+        firedAt.push(i + 1);
+        messages.push(serialReadNudgeMessage(state, note));
+      }
+    }
+    expect(firedAt).toEqual([1, 2, 3].map((k) => k * SERIAL_READ_THRESHOLD).slice(0, SERIAL_READ_MAX_NUDGES));
+    expect(messages[0]).toBe(SERIAL_READ_BATCH_MESSAGE);
+    expect(messages[1]).toContain('Stop researching now');
+    expect(messages[1]).toContain('update_lead_status');
+  });
+
+  it('a batched or write step resets the streak but not the per-turn cap', () => {
+    const state = createSerialReadState();
+    let fired = 0;
+    for (let round = 0; round < 5; round++) {
+      for (let i = 0; i < SERIAL_READ_THRESHOLD; i++) if (recordSerialReadStep(state, search(i))) fired++;
+      recordSerialReadStep(state, [tc('update_lead_status', { lead_id: 'x', status: 'qualified' })]);
+    }
+    expect(fired).toBe(SERIAL_READ_MAX_NUDGES);
   });
 });
 

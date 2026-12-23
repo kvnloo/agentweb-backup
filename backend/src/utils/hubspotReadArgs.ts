@@ -51,6 +51,8 @@ interface PairSpec {
   /** Inputs this pair reads (besides entity_type, action and account_id). Any other input is refused. */
   params: readonly string[];
   required?: readonly string[];
+  /** The pair reads AgentWeb's own setting, not a HubSpot portal: account_id is refused rather than silently ignored. */
+  noAccount?: boolean;
 }
 
 /** Every (entity_type, action) the outside tool may call. Each is a pure read in Emma's handler and HubSpotService (GET, or a POST search). */
@@ -102,6 +104,11 @@ export const HUBSPOT_READ_PAIRS: Readonly<Record<string, Readonly<Record<string,
   SOCIAL: {
     LIST_CHANNELS: { params: [] },
     LIST_BROADCASTS: { params: [] },
+  },
+  // AgentWeb's own HubSpot activity sync status (Emma's handler answers it from AW-Settings and makes no HubSpot call). GET_STATUS only:
+  // the sync's settings are changed by AgentWeb staff through the admin route, never through this tool.
+  ACTIVITY_SYNC: {
+    GET_STATUS: { params: [], noAccount: true },
   },
 };
 
@@ -278,7 +285,10 @@ export function validateHubspotReadArgs(raw: unknown): HubspotReadArgs {
   const spec = actions[action as string];
 
   const out: HubspotReadArgs = { entity_type: entity as string, action: action as string };
-  if (present(args.account_id)) out.account_id = idArg('account_id', args.account_id);
+  if (present(args.account_id)) {
+    if (spec.noAccount) refuse(`account_id is not used by ${entity} ${action}: it reads this AgentWeb account's setting, not a HubSpot portal.`);
+    out.account_id = idArg('account_id', args.account_id);
+  }
 
   for (const name of PAIR_PARAMS) {
     if (!present(args[name])) continue;

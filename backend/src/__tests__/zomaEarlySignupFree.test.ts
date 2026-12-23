@@ -147,7 +147,7 @@ describe('early-signup free period', () => {
     setEarly({ ZOMA_EARLY_SIGNUP_FROM: undefined, ZOMA_EARLY_SIGNUP_UNTIL: undefined, ZOMA_EARLY_SIGNUP_FREE_UNTIL: undefined });
     const cfg = getZomaEarlySignupConfig()!;
     expect(cfg.from).toBe(Date.parse('2026-11-13T08:00:00Z'));
-    expect(cfg.until).toBe(Date.parse('2026-12-04T07:59:59Z'));
+    expect(cfg.until).toBe(Date.parse('2026-12-01T21:00:00Z'));
     expect(cfg.freeUntil).toBe(FREE_END);
     await expect(publish(deps(IN_WINDOW))).resolves.toBeUndefined();
     await expect(publish(deps(BEFORE_WINDOW))).rejects.toBeInstanceOf(ZomaPaywallError);
@@ -157,7 +157,7 @@ describe('early-signup free period', () => {
   it('blank date env falls back to the default; a set env value overrides it', () => {
     setEarly({ ZOMA_EARLY_SIGNUP_UNTIL: '  ', ZOMA_EARLY_SIGNUP_FREE_UNTIL: '2027-02-01T00:00:00-08:00' });
     const cfg = getZomaEarlySignupConfig()!;
-    expect(cfg.until).toBe(Date.parse('2026-12-04T07:59:59Z'));
+    expect(cfg.until).toBe(Date.parse('2026-12-01T21:00:00Z'));
     expect(cfg.freeUntil).toBe(Date.parse('2027-02-01T08:00:00Z'));
     expect(cfg.freeUntilRaw).toBe('2027-02-01T00:00:00-08:00');
   });

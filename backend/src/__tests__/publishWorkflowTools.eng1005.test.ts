@@ -259,6 +259,14 @@ describe('blog REST adapters (invoke handlers directly; no server)', () => {
     expect(mockPublishBlog).toHaveBeenCalledWith('Launch', 'News', 'https://example.com/hero.png', 'https://example.com/article.html', 'owner-1', 'session-1', 'published', undefined, ['News'], check);
   });
 
+  it("asks for the account's own CMS only when an outside agent publishes (ENG-2840)", async () => {
+    jest.spyOn(consentGuard, 'publishRevalidationForForwardedRun').mockReturnValue({ assertPublishStillAuthorized: async () => null });
+    mockPublishBlog.mockResolvedValueOnce({ success: true });
+    const body = { title: 'Launch', description: 'News', hero_image_url: 'https://example.com/hero.png', blog_html_url: 'https://example.com/article.html', status: 'published' };
+    await handler('/publish-blog-article')({ ...request(body), outsidePublishKeyId: 'key-1' }, response());
+    expect(mockPublishBlog.mock.calls[0][10]).toBe(true);
+  });
+
   it('refuses the REST publish before the service when consent was withdrawn', async () => {
     const refusal = { success: false, blocked: true, reason: 'publish_consent', error: 'Withdrawn' };
     jest.spyOn(consentGuard, 'publishRevalidationForForwardedRun').mockReturnValue({ assertPublishStillAuthorized: async () => refusal });

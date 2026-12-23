@@ -1,4 +1,6 @@
 import { Router, Request, Response } from "express";
+import { describeMetaAdsConnectionStatus } from "../utils/metaAdsConnectionStatus";
+import { describeDeadLogin } from "../utils/deadLoginStatus";
 import { authenticateToken, AuthenticatedRequest } from "../middleware/auth";
 import { userDb, orgDb, Organization } from "../services/db";
 import { defaultShareSettings } from "../services/orgShareService";
@@ -227,6 +229,26 @@ function hasLiveSubscription(u: { subscription_status?: string } | null | undefi
  *
  * Free orgs hop freely. Paying orgs stop and say so.
  */
+/** ENG-3401: said when an org's outreach pause could not be carried onto a departing person, so the membership was not changed. */
+export const ORG_PAUSE_CARRY_FAILED_MESSAGE =
+  "Could not check whether outreach is paused for this organization, so nothing was changed. Try again shortly.";
+
+/**
+ * ENG-3401: before people stop being members (leave, removal, org deletion), an active org outreach pause is copied onto each one's own row, so a
+ * membership change never resumes anybody. Answers 503 and returns false when that could not be done: the caller must then change nothing.
+ */
+export async function carryOrgPauseOrRefuse(req: Request, res: Response, orgId: string, userIds: string[], why: "left" | "removed" | "org_deleted"): Promise<boolean> {
+  try {
+    const { carryOrgPauseToMembers, actorFromRequest } = await import("../services/outreachPause");
+    await carryOrgPauseToMembers(orgId, userIds, actorFromRequest(req as any), why);
+    return true;
+  } catch (err) {
+    console.error(`[org] could not carry the outreach pause of organization ${orgId}; membership not changed:`, (err as Error)?.message);
+    res.status(503).json({ error: ORG_PAUSE_CARRY_FAILED_MESSAGE, code: "outreach_pause_unverified" });
+    return false;
+  }
+}
+
 export async function billingRootMayDepart(
   org: Organization,
   departingUserId: string,
@@ -298,6 +320,25 @@ function respondIfSeatLimitReached(error: unknown, res: Response): Response | nu
     return res.status(409).json({ error: error.message, code: SEAT_LIMIT_REACHED });
   }
   return null;
+}
+
+/**
+ * ENG-3245: the same Meta capability annotation, status and message the
+ * personal connected-accounts list returns, so an org owner never sees a
+ * teammate's refused ad account as "Active · Connected". ENG-3506: the same goes
+ * for a login the platform revoked. Empty for every row neither one decides.
+ */
+function orgConnectedAccountStatus(account: any): Record<string, unknown> {
+  const deadLogin = describeDeadLogin(account);
+  if (deadLogin) return deadLogin;
+  const meta = describeMetaAdsConnectionStatus(account);
+  if (!meta.override) return { ...meta.capability };
+  return {
+    ...meta.capability,
+    status: meta.override.status,
+    expiry_message: meta.override.expiry_message,
+    ...(meta.override.ad_account_access_needed ? { ad_account_access_needed: true } : {}),
+  };
 }
 
 function sanitizeConnectedAccountForOrgResponse(account: any): any {
@@ -1108,6 +1149,9 @@ router.delete("/:orgId/members/:memberId", async (req: Request, res: Response) =
         error: "Cannot remove the only owner. Promote another member to owner first.",
       });
     }
+    // ENG-3401: removal never resumes outreach. After every refusal (so a refused removal pauses nobody's own row), right before the membership is
+    // cleared; a 503 here leaves the person a member (a billing pointer already moved to another owner is consistent, as above).
+    if (!(await carryOrgPauseOrRefuse(req, res, orgId, [memberId], "removed"))) return;
     await userDb.clearOrgMembership(memberId);
     return res.json({ success: true, message: "Member removed" });
   } catch (error) {
@@ -1155,6 +1199,8 @@ router.post("/:orgId/leave", async (req: Request, res: Response) => {
         error: "You are the only owner. Promote another member to owner before leaving.",
       });
     }
+    // ENG-3401: leaving never resumes outreach. After every refusal, right before the membership is cleared; a 503 here leaves the person a member.
+    if (!(await carryOrgPauseOrRefuse(req, res, orgId, [userId], "left"))) return;
     await userDb.clearOrgMembership(userId);
     return res.json({ success: true, message: "Left the organization" });
   } catch (error) {
@@ -1180,12 +1226,21 @@ router.delete("/:orgId", async (req: Request, res: Response) => {
 
     // Remove all members from the org
     const members = await orgDb.getOrgMembers(orgId);
+    // ENG-3401: deleting the organization resumes nobody: its active outreach pause goes onto every member's own row first.
+    if (!(await carryOrgPauseOrRefuse(req, res, orgId, members.map((m: any) => m.userId), "org_deleted"))) return;
     for (const member of members) {
       await userDb.updateUser(member.userId, { orgId: null as any, orgRole: null as any });
     }
 
     // Delete the org
     await orgDb.deleteOrg(orgId);
+    // ENG-3401: the organisation's "replied to outreach" stop rows go with it. Best effort: logged when it fails.
+    try {
+      const { deleteScopeStops } = await import("../services/outreachStopStore");
+      await deleteScopeStops(`org:${orgId}`);
+    } catch (err) {
+      console.error(`[org] could not delete the outreach stop rows of deleted organization ${orgId}:`, (err as Error)?.name);
+    }
     // Loaded here, not at the top: the number provisioning chain reaches the Twilio and Secrets Manager clients, which the
     // org routes (and every test that mounts them) should not load unless an organization is actually deleted.
     const { releaseNumberOfDeletedOrg } = await import("../services/voice/numberProvisioning");
@@ -1303,6 +1358,7 @@ router.get("/:orgId/connected-accounts", async (req: Request, res: Response) => 
       for (const account of org.connected_accounts) {
         allAccounts.push({
           ...sanitizeConnectedAccountForOrgResponse(account),
+          ...orgConnectedAccountStatus(account),
           addedBy: "organization",
           addedByName: org.name,
           isOrgLevel: true,
@@ -1321,6 +1377,7 @@ router.get("/:orgId/connected-accounts", async (req: Request, res: Response) => 
           if (!account.sharedWithOrg && !ownerCanManageOrgAccounts) continue;
           allAccounts.push({
             ...sanitizeConnectedAccountForOrgResponse(account),
+            ...orgConnectedAccountStatus(account),
             addedBy: member.userId,
             addedByName: member.displayName || member.email,
             isOrgLevel: false,

@@ -34,21 +34,26 @@ const router = express.Router();
 
 const CUSTOMER_FRONTEND_URL = process.env.CUSTOMER_FRONTEND_URL || 'http://localhost:5174';
 
+/** The login secret signs other connect links too, and each names a user: a state counts here only if this flow issued it. */
+const STATE_INTEGRATION = 'stripe-connect';
+
 interface StatePayload {
   userId: string;
   nonce: string;
+  integration: typeof STATE_INTEGRATION;
 }
 
 function signState(userId: string): string {
   const nonce = crypto.randomBytes(16).toString('hex');
-  return jwt.sign({ userId, nonce } satisfies StatePayload, getJwtSecret(), {
+  return jwt.sign({ userId, nonce, integration: STATE_INTEGRATION } satisfies StatePayload, getJwtSecret(), {
     expiresIn: '15m',
   });
 }
 
 function verifyState(state: string): StatePayload | null {
   try {
-    return jwt.verify(state, getJwtSecret()) as StatePayload;
+    const claims = jwt.verify(state, getJwtSecret()) as StatePayload;
+    return claims.integration === STATE_INTEGRATION && claims.userId ? claims : null;
   } catch {
     return null;
   }

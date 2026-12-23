@@ -252,10 +252,15 @@ describe('callLinkedInMarketingApi — AD_ACCOUNT', () => {
     expect(result.adAccounts).toBeDefined();
   });
 
-  it('throws on unknown action', async () => {
-    await expect(
-      service.callLinkedInMarketingApi(USER_ID, 'AD_ACCOUNT', 'CREATE', ACCOUNT_ID)
-    ).rejects.toThrow('Unknown action');
+  it('returns a structured error listing valid actions on unknown action', async () => {
+    const result = await service.callLinkedInMarketingApi(USER_ID, 'AD_ACCOUNT', 'CREATE', ACCOUNT_ID);
+    expect(result).toEqual({ success: false, error: 'Unknown action "CREATE" for AD_ACCOUNT. Valid: LIST.' });
+  });
+
+  // ENG-3223: production cluster — the model sent GET for INMAIL and the handler threw (scored as a tool bug).
+  it('INMAIL GET returns a self-correctable error instead of throwing', async () => {
+    const result = await service.callLinkedInMarketingApi(USER_ID, 'INMAIL', 'GET', ACCOUNT_ID);
+    expect(result).toEqual({ success: false, error: 'Unknown action "GET" for INMAIL. Valid: CREATE_CONTENT, SEND_TEST.' });
   });
 });
 
@@ -693,10 +698,10 @@ describe('callLinkedInMarketingApi — INMAIL', () => {
     ).rejects.toThrow('recipient_email');
   });
 
-  it('throws on unknown INMAIL action', async () => {
+  it('returns a structured error on unknown INMAIL action', async () => {
     await expect(
       service.callLinkedInMarketingApi(USER_ID, 'INMAIL', 'UNKNOWN_ACTION', ACCOUNT_ID, {})
-    ).rejects.toThrow('INMAIL');
+    ).resolves.toMatchObject({ success: false, error: expect.stringContaining('INMAIL') });
   });
 });
 
@@ -908,10 +913,10 @@ describe('callLinkedInMarketingApi — CONVERSATION_AD', () => {
     ).rejects.toThrow('first_content_urn');
   });
 
-  it('throws on unknown CONVERSATION_AD action', async () => {
+  it('returns a structured error on unknown CONVERSATION_AD action', async () => {
     await expect(
       (service as any).callLinkedInMarketingApi(USER_ID, 'CONVERSATION_AD', 'UNKNOWN', ACCOUNT_ID, {})
-    ).rejects.toThrow('CONVERSATION_AD');
+    ).resolves.toMatchObject({ success: false, error: expect.stringContaining('CONVERSATION_AD') });
   });
 });
 

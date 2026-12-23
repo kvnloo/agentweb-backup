@@ -24,6 +24,7 @@ import type { EnrichSoEndpoint } from './enrichSoCacheKeys';
 import { crmDb } from './db';
 import { getEnrichSoApiKey } from '../utils/secretsManager';
 import { recordVendorUsage } from './usageRecorderService';
+import { installVendorCreditInterceptor } from './vendorCreditMonitor';
 
 // ─── Vendor $ ledger mirroring (ENG-696) ───────────────────────────────────
 //
@@ -70,6 +71,8 @@ function buildHttpClient(apiKey: string): EnrichSoHttpClient {
     headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
     timeout: 30_000,
   });
+  // ENG-3401: page the on-call when enrich.so refuses us for credits (it was silently dead from Sep 16 to Dec 16).
+  installVendorCreditInterceptor(client, 'enrich.so');
 
   return {
     async validateEmail(email, userId) {

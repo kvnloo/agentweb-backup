@@ -78,7 +78,22 @@ export function toolResultError(result: unknown): Error | null {
   if (!result || typeof result !== 'object') return null;
   const obj = result as Record<string, any>;
 
+  // A tool that turned its own arguments down before writing anything. Like a policy gate it is not a
+  // malfunction, so it must not count toward the repeated-failure breaker. Unlike one, the model
+  // should correct the call and retry, and there is nothing to show as "blocked" (hence its own flag).
+  const refusedBeforeWrite = () => {
+    if (obj.refusedBeforeWrite !== true) return null;
+    const refusal = new ToolResultPolicyBlockedError(
+      extractToolResultMessage(obj) || 'The tool refused these arguments before writing anything.',
+      'refused_before_write',
+    );
+    (refusal as { toolErrorClass?: string }).toolErrorClass = 'invalid_args';
+    return refusal;
+  };
+
   const policyBlock = () => {
+    const refused = refusedBeforeWrite();
+    if (refused) return refused;
     if (obj.blocked !== true || typeof obj.reason !== 'string' || !obj.reason.trim()) return null;
     const base = extractToolResultMessage(obj) || `Tool was blocked by policy: ${obj.reason}`;
     // ENG-3148: a policy gate's generic `message` ("Required function calls have

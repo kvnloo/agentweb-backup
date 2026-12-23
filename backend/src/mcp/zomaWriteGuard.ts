@@ -10,6 +10,7 @@
  * verifies and consumes tokens only.
  */
 import crypto from 'crypto';
+import { reviewFromPreviewLines, type ChangeReview } from './zomaChangeReview';
 
 export const PREVIEW_TOKEN_TTL_MS = 15 * 60 * 1000;
 
@@ -89,6 +90,12 @@ export async function consumeToken(store: ConsumedTokens, token: string, now: nu
 }
 
 /**
+ * ENG-3505: Meta's SDK runs JSON.parse on a text error body (an HTML or plain-text 5xx), which throws
+ * and loses the HTTP status, so the parser's own message is all that is left. These are its wordings.
+ */
+const UNREADABLE_ANSWER = /is not valid JSON|unexpected end of JSON input|(?:in|after) JSON at position/i;
+
+/**
  * ENG-2931: a provider wrapper that caught a transport failure (no response, timeout,
  * connection reset, 5xx/408) returns a plain failure, but the write may still have been
  * applied. Those are outcome-unknown, never a definite "did not apply".
@@ -98,7 +105,8 @@ export function isOutcomeUnknownFailure(result: any): boolean {
   const code = Number(result.code ?? result.status_code);
   if (Number.isFinite(code) && code > 0) return code >= 500 || code === 408;
   const text = `${result.error ?? ''} ${result.message ?? ''}`;
-  return /no response was received|timed? ?out|ETIMEDOUT|ECONNRESET|ECONNABORTED|socket hang up|network error|EPIPE|EAI_AGAIN/i.test(text);
+  return /no response was received|timed? ?out|ETIMEDOUT|ECONNRESET|ECONNABORTED|socket hang up|\baborted\b|network error|EPIPE|EAI_AGAIN/i.test(text)
+    || UNREADABLE_ANSWER.test(text);
 }
 
 /**
@@ -118,12 +126,20 @@ export function replayTokenOutcome(outcomes: Map<string, { exp: number; outcome:
 }
 
 /** The PREVIEW response every provider returns for an unconfirmed call. */
-export function previewResponse(params: { secret: string; userId: string; now: number; fingerprint: string; preview: string }) {
+export function previewResponse(params: {
+  secret: string; userId: string; now: number; fingerprint: string; preview: string; review?: ChangeReview;
+  /** The tool proved at preview time that this change cannot raise spend (zomaDatabricksApproval spendCannotRise). */
+  spendCannotRise?: boolean;
+}) {
   const exp = params.now + PREVIEW_TOKEN_TTL_MS;
   return {
     status: 'PREVIEW',
     success: false,
     preview: params.preview,
+    // For the approval page only (zomaChangeReview.ts); the gateway strips it from what an agent receives.
+    review: params.review ?? reviewFromPreviewLines(params.preview.split('\n')),
+    // Internal, like review: read by the gateway (Databricks approval) and stripped before any agent sees it.
+    ...(params.spendCannotRise === true ? { spend_cannot_rise: true as const } : {}),
     preview_token: signPreviewToken(params.secret, params.userId, exp, params.fingerprint),
     expires_at: new Date(exp).toISOString(),
     next_step: 'Show this preview to the user. Only after they explicitly approve it, repeat this exact call with confirm=true and this preview_token (single use, 15 minutes).',

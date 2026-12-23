@@ -2,6 +2,7 @@ import request from 'supertest';
 import express from 'express';
 import linkedInOutreachAuthRouter from '../routes/linkedInOutreachAuth';
 import { linkedInOutreachService } from '../services/linkedInOutreachService';
+import * as connectedAccountsDb from '../services/connectedAccountsDb';
 
 // ENG-2175 / ENG-2180: Unipile's own gateway returns an HTML "502 Bad Gateway" page
 // (surfaced by their SDK as a Blob with type text/html, no HTTP status attached) during
@@ -187,6 +188,10 @@ describe('GET /api/oauth/linkedin-outreach/init', () => {
 describe('POST /api/oauth/linkedin-outreach/reconnect', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    // ENG-2840: a reconnect link is issued only for an account on the caller's own record.
+    (connectedAccountsDb.getAccountsByUserId as jest.Mock).mockResolvedValue([
+      { platform: 'unipile', account_id: 'acc-1', config: {} },
+    ]);
   });
 
   it('retries through a transient Unipile gateway error and succeeds', async () => {

@@ -24,6 +24,10 @@ const app = express();
 app.use(express.json());
 app.use('/api/oauth/linkedin-outreach', linkedInOutreachAuthRouter);
 
+// ENG-2840: these users hold no account yet, so what is added has to be a record the provider
+// created just now (real records always carry `created_at`).
+const justNow = () => new Date().toISOString();
+
 const mockAccount = {
   account_id: 'acc-new-1',
   account_name: 'Test User',
@@ -47,6 +51,7 @@ describe('POST /api/oauth/linkedin-outreach/save-account', () => {
   it('saves account when getAccount succeeds immediately', async () => {
     (linkedInOutreachService.getAccount as jest.Mock).mockResolvedValue({
       type: 'LINKEDIN',
+      created_at: justNow(),
       name: 'Test User',
       connection_params: { im: { username: 'testuser' } },
     });
@@ -69,7 +74,10 @@ describe('POST /api/oauth/linkedin-outreach/save-account', () => {
 
   it('saves account with fallback name when getAccount fails on all retries', async () => {
     jest.spyOn(global, 'setTimeout').mockImplementation((fn: any) => { fn(); return 0 as any; });
-    (linkedInOutreachService.getAccount as jest.Mock).mockRejectedValue(new Error('Not provisioned yet'));
+    // ENG-2840: the placeholder is for "not found"; a failure that proves nothing is refused.
+    (linkedInOutreachService.getAccount as jest.Mock).mockRejectedValue(
+      Object.assign(new Error('Not provisioned yet'), { structuredError: { status: 404 } }),
+    );
     (connectedAccountsDb.createAccount as jest.Mock).mockResolvedValue({
       ...mockAccount,
       account_name: 'LinkedIn Account',
@@ -99,6 +107,7 @@ describe('POST /api/oauth/linkedin-outreach/save-account', () => {
       .mockRejectedValueOnce(new Error('transient'))
       .mockResolvedValue({
         type: 'LINKEDIN',
+        created_at: justNow(),
         name: 'Shawn Zulfiqar',
         connection_params: { im: { username: 'shawnz' } },
       });
@@ -127,7 +136,7 @@ describe('POST /api/oauth/linkedin-outreach/save-account', () => {
     jest.spyOn(global, 'setTimeout').mockImplementation((fn: any) => { fn(); return 0 as any; });
     (linkedInOutreachService.getAccount as jest.Mock)
       .mockResolvedValueOnce({ type: 'CONNECTING', name: '' })
-      .mockResolvedValue({ type: 'LINKEDIN', name: 'Jane Doe', connection_params: { im: { username: 'jane' } } });
+      .mockResolvedValue({ type: 'LINKEDIN', created_at: justNow(), name: 'Jane Doe', connection_params: { im: { username: 'jane' } } });
     (connectedAccountsDb.createAccount as jest.Mock).mockResolvedValue(mockAccount);
 
     const res = await request(app)
@@ -157,6 +166,7 @@ describe('POST /api/oauth/linkedin-outreach/save-account', () => {
   it('returns 500 when createAccount throws', async () => {
     (linkedInOutreachService.getAccount as jest.Mock).mockResolvedValue({
       type: 'LINKEDIN',
+      created_at: justNow(),
       name: 'Test',
       connection_params: {},
     });
@@ -173,6 +183,7 @@ describe('POST /api/oauth/linkedin-outreach/save-account', () => {
   it('clears status cache after successful save', async () => {
     (linkedInOutreachService.getAccount as jest.Mock).mockResolvedValue({
       type: 'LINKEDIN',
+      created_at: justNow(),
       name: 'Test',
       connection_params: {},
     });

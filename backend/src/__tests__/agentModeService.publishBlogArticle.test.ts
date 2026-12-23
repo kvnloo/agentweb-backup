@@ -114,6 +114,25 @@ describe('AgentModeService - publish_blog_article function', () => {
     expect(classifyToolFailureType(classifyToolErrorClass(classified))).toBe('config');
   };
 
+  // ENG-2840: the flag has to travel from the service through the impl to the choice of publisher.
+  describe("an outside agent's publish", () => {
+    it("asks only for the account's own CMS, even when AgentWeb's blog is configured", async () => {
+      mockGetSecret.mockResolvedValue(JSON.stringify({ PAYLOAD_PUBLISH_SECRET: 'placeholder' }));
+      mockGetUserById.mockResolvedValue({ userId: mockUserId, cmsType: 'Webflow' });
+      mockGetWebflowConfig.mockResolvedValue(mockWebflowConfig);
+      mockAxiosGet.mockResolvedValue({ data: mockHtmlContent });
+      mockAxiosPost.mockResolvedValueOnce(mockWebflowResponse as any);
+
+      const result = await (agentModeService as any).publishBlogArticle(
+        'Test Blog Title', 'Test description', mockHeroImageUrl, mockBlogHtmlUrl, mockUserId, mockSessionId,
+        'draft', undefined, undefined, undefined, true
+      );
+
+      expect(result.data.cmsType).toBe('Webflow');
+      expect(mockGetWebflowConfig).toHaveBeenCalledWith(mockUserId, { ownOnly: true });
+    });
+  });
+
   describe('Webflow publishing with per-user config', () => {
     it('should use per-user Webflow config when userId is provided', async () => {
       mockGetUserById.mockResolvedValue({

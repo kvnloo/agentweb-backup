@@ -29,6 +29,8 @@ import {
   previewTokenMatches, rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
 } from './zomaWriteGuard';
 
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
+
 export const META_BOOST_TOOL_NAMES = ['ads_boost_ig_post'] as const;
 export type MetaBoostToolName = (typeof META_BOOST_TOOL_NAMES)[number];
 
@@ -90,6 +92,28 @@ export interface MetaBoostDeps {
   now: () => number;
   consumedTokens: ConsumedTokens;
   tokenOutcomes: Map<string, { exp: number; outcome: any }>;
+  /** ENG-3271: shadow-only risk telemetry on PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
+}
+
+/**
+ * ENG-3271 (child of ENG-1970): map an IG boost to risk-policy changes. A boost is a new daily
+ * spend commitment (from zero) plus a new audience; everything is created PAUSED, so reversible.
+ * The audience itself is not logged. Shadow/telemetry only.
+ */
+export function metaBoostToCampaignChanges(userId: string, accountId: string, igMediaId: string, dailyBudgetMinor: unknown): CampaignChange[] {
+  const base = { orgId: userId, provider: 'meta_ads', objectId: `${String(accountId).replace(/^act_/, '')}:boost:${igMediaId}`, reversible: true };
+  return [
+    { ...base, kind: 'budget_increase', field: 'daily_budget', value: dailyBudgetMinor },
+    { ...base, kind: 'targeting', field: 'targeting', value: null },
+  ];
+}
+
+function defaultMetaBoostShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
 }
 
 // agentModeService is loaded lazily: it is the monolith and the toolkit's tests must not import it.
@@ -111,6 +135,8 @@ const defaultDeps: MetaBoostDeps = {
   tokenOutcomes: new Map(),
 };
 
+/** The step a stopped boost names in `failed_step`, in the same form as meta_ads_write's `CREATE AD_SET`. */
+const BOOST_STEPS = { campaign: 'CREATE CAMPAIGN', 'ad set': 'CREATE AD_SET', creative: 'CREATE AD_CREATIVE', ad: 'CREATE AD' } as const;
 const ALLOWED_ARGS = ['account_id', 'ig_account_id', 'ig_media_id', 'page_id', 'daily_budget', 'countries', 'age_min', 'age_max', 'duration_days', 'name'];
 const numericId = (v: unknown): v is string => typeof v === 'string' && /^\d+$/.test(v);
 const rows = (res: any): any[] => (Array.isArray(res?.data) ? res.data : []);
@@ -246,7 +272,22 @@ export async function runMetaBoostTool(
   ].join('\n');
   const freshPreview = () => ({ ...previewResponse({ secret, userId, now: nowMs, fingerprint, preview: previewText }), boost_spec: spec });
 
-  if (confirm !== true) return freshPreview();
+  if (confirm !== true) {
+    // Shadow mode (ENG-3271): no standing authorization is passed; classification is telemetry only.
+    try {
+      for (const change of metaBoostToCampaignChanges(userId, accountId, spec.ig_media_id, money.params.daily_budget)) {
+        try {
+          const pending = (deps.shadowClassify ?? defaultMetaBoostShadowClassify)(change, classifyCampaignChange(change, null));
+          if (pending) pending.catch(() => undefined);
+        } catch {
+          /* telemetry must never break a preview */
+        }
+      }
+    } catch {
+      /* telemetry must never break a preview */
+    }
+    return freshPreview();
+  }
   if (!previewTokenMatches(previewToken, secret, userId, fingerprint, nowMs)) {
     return {
       ...freshPreview(),
@@ -269,21 +310,22 @@ export async function runMetaBoostTool(
         : ' Nothing was created.';
     };
     /** A step that stopped the boost. Unknown outcomes and partial boosts are never reported as done. */
-    const stopped = (what: string, reason: string, unknown: boolean) => {
+    const stopped = (what: keyof typeof BOOST_STEPS, reason: string, unknown: boolean) => {
+      const failed_step = BOOST_STEPS[what];
       if (unknown) {
         return {
           success: false, verification: 'UNCONFIRMED' as WriteVerification, id: created.campaign_id ?? null, created,
           message: `UNCONFIRMED: the ${what} request failed without a definite answer from Meta (${reason}), so it may or may not exist. Do not retry blindly; check the ad account first.${leftovers()}`,
         };
       }
-      if (!created.campaign_id) return { status: 'FAILED', success: false, id: null, created, message: `The ${what} was refused (${reason}).${leftovers()}` };
+      if (!created.campaign_id) return { status: 'FAILED', success: false, failed_step, id: null, created, message: `The ${what} was refused (${reason}).${leftovers()}` };
       return {
-        status: 'PARTIAL', success: false, verification: 'UNCONFIRMED' as WriteVerification, id: created.campaign_id, created,
+        status: 'PARTIAL', success: false, failed_step, verification: 'UNCONFIRMED' as WriteVerification, id: created.campaign_id, created,
         message: `The boost is incomplete: the ${what} was refused (${reason}).${leftovers()}`,
       };
     };
     /** Dispatch one prepared CREATE. Returns the new id, or the outcome that ends the boost. */
-    const create = async (what: string, dispatch: any): Promise<{ id: string } | { stop: any }> => {
+    const create = async (what: keyof typeof BOOST_STEPS, dispatch: any): Promise<{ id: string } | { stop: any }> => {
       let dispatched: { result: any; createdId?: string | null };
       try {
         dispatched = await deps.dispatch(userId, dispatch);

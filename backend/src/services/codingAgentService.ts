@@ -12,6 +12,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import axios from 'axios';
 import { checkCodingAgentSyntax } from './codingAgentSyntax';
 import { mcpFetch } from '../mcp/server/httpClient';
+import { isSafeRepoFilePath, REPO_FILE_PATH_RULE } from '../utils/repoFilePath';
 import { agentModeService } from './agentModeService';
 import { getGitHubOrgToken, getSecret } from '../utils/secretsManager';
 import { recordUsage, computeCostMicroUsd } from './usageRecorderService';
@@ -1121,7 +1122,7 @@ async function readWorkingFile(
   if (staged) return staged.content!;
   const data = await mcpFetch({
     method: 'GET', path: `${basePath}/file-content`,
-    queryParams: { path: filePath, ...branchQuery }, context: { userId: context.userId },
+    queryParams: { path: normalizeRepoPath(filePath), ...branchQuery }, context: { userId: context.userId },
   });
   if (typeof data?.content !== 'string') throw new Error(`Invalid file content returned for ${filePath}`);
   workspace.originals.set(normalizeRepoPath(filePath), data.content);
@@ -1377,6 +1378,8 @@ async function executeTool(
           return 'Error: each file requires a file_path.';
         }
         if (f.deleted) {
+          // A delete is not read first, so its path is checked here: staged, a path the commit route refuses would block every later commit.
+          if (!isSafeRepoFilePath(normalizeRepoPath(f.file_path))) return `Error: ${f.file_path}: ${REPO_FILE_PATH_RULE}`;
           filesToCommit.push({ file_path: f.file_path, deleted: true });
           continue;
         }
@@ -1431,7 +1434,7 @@ async function executeTool(
       const oldFileData = await mcpFetch({
         method: 'GET',
         path: `${basePath}/file-at-commit`,
-        queryParams: { path: args.file_path, ref: args.commit_sha },
+        queryParams: { path: normalizeRepoPath(args.file_path), ref: args.commit_sha },
         context: { userId: context.userId }
       });
 

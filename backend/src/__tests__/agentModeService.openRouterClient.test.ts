@@ -738,6 +738,12 @@ describe('AgentModeService.getClientForModel — openrouter/* routing (ENG-9)', 
       expect(create).toHaveBeenCalledTimes(2);
     });
 
+    it('sends once for a caller that has no time for a retry (ENG-3229)', async () => {
+      const create = jest.fn().mockResolvedValue(empty);
+      await expect(callWith(create, { requireContent: true, singleAttempt: true })).rejects.toThrow(/MALFORMED_OPENROUTER_RESPONSE/);
+      expect(create).toHaveBeenCalledTimes(1);
+    });
+
     it('leaves other callers unchanged', async () => {
       const create = jest.fn().mockResolvedValue(empty);
       await callWith(create, {});
@@ -1440,6 +1446,19 @@ describe('callLLM insufficient-credits retry (ENG-2185)', () => {
     // snapshot that can shift slightly before the retry lands.
     expect(seenMaxTokens).toEqual([32000, 24320]);
     expect((result.choices as Array<{ message: { content: string } }>)[0].message.content).toBe('ok');
+  });
+
+  it('does not announce a retry it will not make for a single-send caller (ENG-3229)', async () => {
+    const service = new AgentModeService();
+    const create = jest.fn().mockRejectedValue(creditError(32000, 24420));
+    jest.spyOn(service, 'getOpenRouterClient').mockResolvedValue({ chat: { completions: { create } } } as unknown as OpenAI);
+    const warn = jest.spyOn(console, 'warn');
+
+    await expect(service.callLLM('gpt-5.4', [{ role: 'user', content: 'Hello' }], { max_completion_tokens: 32000, singleAttempt: true }))
+      .rejects.toThrow(/can only afford/);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls.some((c) => String(c[0]).includes('retrying with max_tokens reduced'))).toBe(false);
+    warn.mockRestore();
   });
 
   it('does not treat a same-or-larger affordable amount as a reason to retry', async () => {

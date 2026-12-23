@@ -12,12 +12,20 @@ import { carryStoredStepModels } from '../../services/agentMode/workPlanStepMode
  */
 
 import { createHash } from 'node:crypto';
+import { describeSendWindow, parseSendWindowToolInput, sendWindowForTool, type SequenceSendWindow } from '../../services/dripSendWindowSetting';
 import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
+import { KB_WRITE_REQUEST_REF_MAX_CHARS, runGatedKbWrite } from './kbWriteGate';
+import { API_KEY_SCOPE_KNOWLEDGE_DELETE, API_KEY_SCOPE_KNOWLEDGE_WRITE, KNOWLEDGE_API_KEY_SCOPES } from './apiKeyScopes';
+import { sendEmmaTurn } from './emmaTurnCall';
+import { sessionForExternalAgent } from './sessionForAgent';
 import './adminLookupTools';
 import './readEmailTool';
 // Smartlead for outside agents (aw_ keys with smartlead:read / smartlead:control only).
 import './smartleadTools';
+import './stackadaptReportingTool';
+// Lemlist for outside agents (aw_ keys with lemlist:read only; read tools only).
+import './lemlistTools';
 import './conversionSummaryTool';
 import './memoryTools';
 import './gtmTools';
@@ -50,7 +58,7 @@ import { SCHEDULED_CHATS_DEFAULT_LIMIT, SCHEDULED_CHATS_MAX_LIMIT } from '../../
 import { omitBranchedFrom } from '../../utils/adminOnlyMessageFilter';
 import { branchOwnMessages } from '../../services/agentMode/chatBranching';
 import { omitActiveRun } from '../../services/agentMode/sessionActiveRunGuard';
-import { ctx, jsonResult, CLIENT_ID_SCHEMA_PROPERTY } from './toolHelpers';
+import { ctx, jsonResult, pageBuildCtx, CLIENT_ID_SCHEMA_PROPERTY } from './toolHelpers';
 import { publishWithdrawnMidFlight } from '../../utils/scheduledPublishConsentGuard';
 import { resolveClientScopedContext } from './adminClientScope';
 import { executeCrossAccountLeadAdd, normalizeAddLeadPayload, previewLeadAdd, resolveDryRunFlag } from './manageLeadsCrossAccountAdd';
@@ -221,7 +229,7 @@ mcpToolRegistry.register({
   name: 'emma_send_message',
   definition: {
     name: 'emma_send_message',
-    description: 'Send a message to an Emma chat session and get a response. Use this to delegate any marketing or growth request in natural language; Emma plans and executes it end to end with capabilities well beyond the tools listed here. Do not pre-judge from the visible tool set whether something is supported — hand the request to Emma. If a task genuinely cannot be done or needs a prerequisite (e.g. a connected account), Emma says so and explains what is needed; relay her response rather than declaring the capability unavailable yourself. If the response (or emma_get_session) shows an awaiting pendingUserQuestion (a blocking legacy AskUserQuestion card) or an awaiting pendingApprovalDeck (a blocking question/approval deck), do NOT answer it by sending a plain message here — that abandons the question instead of answering it. Use emma_answer_question for pendingUserQuestion, or emma_answer_question_deck for pendingApprovalDeck.',
+    description: 'Send a message to an Emma chat session and get a response. Use this to delegate any marketing or growth request in natural language; Emma plans and executes it end to end with capabilities well beyond the tools listed here. Do not pre-judge from the visible tool set whether something is supported — hand the request to Emma. If a task genuinely cannot be done or needs a prerequisite (e.g. a connected account), Emma says so and explains what is needed; relay her response rather than declaring the capability unavailable yourself. If the response (or emma_get_session) shows an awaiting pendingUserQuestion (a blocking legacy AskUserQuestion card) or an awaiting pendingApprovalDeck (a blocking question/approval deck), do NOT answer it by sending a plain message here — that abandons the question instead of answering it. Use emma_answer_question for pendingUserQuestion, or emma_answer_question_deck for pendingApprovalDeck. A turn longer than 5 minutes answers stillBuilding true while Emma may still be working: do not send the message again; follow it with emma_get_session.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -247,11 +255,7 @@ mcpToolRegistry.register({
         return { url, filename };
       });
     }
-    const data = await mcpFetch({
-      method: 'POST', path: '/api/agent-mode/generate', context: ctx(context),
-      body
-    });
-    return jsonResult(data);
+    return jsonResult(await sendEmmaTurn(ctx(context), body));
   }
 });
 
@@ -275,7 +279,7 @@ mcpToolRegistry.register({
   name: 'emma_answer_question_deck',
   definition: {
     name: 'emma_answer_question_deck',
-    description: 'Answer a blocking single-question deck card on an Emma session (see pendingApprovalDeck on emma_get_session, when it has exactly one item) — the sole MCP transport for ask_user_question and the Meta campaign-objective confirmation. Provide option_id for a direct pick, or delegate:true for "Let Emma decide" (takes the recommended option). A plain emma_send_message reply is NOT an answer — it abandons the open deck instead, same as typing past the card in the chat UI. Cards that need a person\'s approval (adding or releasing contacts in Smartlead, a hot-lead call, activating a CRM sequence, a paused Meta campaign bundle) cannot be approved this way: approving one returns an error with the link where the person approves it in AgentWeb; declining one works.',
+    description: 'Answer a blocking single-question deck card on an Emma session (see pendingApprovalDeck on emma_get_session, when it has exactly one item) — the sole MCP transport for ask_user_question and the Meta campaign-objective confirmation. Provide option_id for a direct pick, or delegate:true for "Let Emma decide" (takes the recommended option). A plain emma_send_message reply is NOT an answer — it abandons the open deck instead, same as typing past the card in the chat UI. Cards that need a person\'s approval (adding or releasing contacts in Smartlead, a hot-lead call, activating a CRM sequence, a paused Meta campaign bundle) cannot be approved this way: approving one returns an error with the link where the person approves it in AgentWeb; declining one works. A slow answer returns stillBuilding true: do not answer again; follow it with emma_get_session.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -298,20 +302,14 @@ mcpToolRegistry.register({
       ? args.label
       : delegate ? 'Let Emma decide' : args.option_id;
 
-    const data = await mcpFetch({
-      method: 'POST',
-      path: '/api/agent-mode/generate',
-      context: ctx(context),
-      body: {
-        sessionId: args.session_id,
-        userMessage: label,
-        deckAnswer: {
-          deckId: args.deck_id,
-          answers: [{ itemId: args.item_id, verdict: delegate ? '' : args.option_id, delegated: delegate }],
-        },
+    return jsonResult(await sendEmmaTurn(ctx(context), {
+      sessionId: args.session_id,
+      userMessage: label,
+      deckAnswer: {
+        deckId: args.deck_id,
+        answers: [{ itemId: args.item_id, verdict: delegate ? '' : args.option_id, delegated: delegate }],
       },
-    });
-    return jsonResult(data);
+    }));
   },
 });
 
@@ -353,7 +351,7 @@ mcpToolRegistry.register({
   name: 'emma_answer_work_plan_input',
   definition: {
     name: 'emma_answer_work_plan_input',
-    description: 'Answer a pending structured work-plan input request shown by emma_get_session. Values must be keyed by the field IDs in pendingWorkPlanInput. A plain emma_send_message does not submit these structured values.',
+    description: 'Answer a pending structured work-plan input request shown by emma_get_session. Values must be keyed by the field IDs in pendingWorkPlanInput. A plain emma_send_message does not submit these structured values. A slow answer returns stillBuilding true: do not answer again; follow it with emma_get_session.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -371,19 +369,13 @@ mcpToolRegistry.register({
     if (typeof requestId !== 'string' || requestId.trim() === '') {
       return jsonResult({ success: false, message: 'request_id (or work_plan_request_id) is required.' });
     }
-    const data = await mcpFetch({
-      method: 'POST',
-      path: '/api/agent-mode/generate',
-      context: ctx(context),
-      body: {
-        sessionId: args.session_id,
-        userMessage: typeof args.label === 'string' && args.label.trim() !== ''
-          ? args.label
-          : 'Submitted requested work plan details.',
-        workPlanInputAnswer: { requestId, values: args.values },
-      },
-    });
-    return jsonResult(data);
+    return jsonResult(await sendEmmaTurn(ctx(context), {
+      sessionId: args.session_id,
+      userMessage: typeof args.label === 'string' && args.label.trim() !== ''
+        ? args.label
+        : 'Submitted requested work plan details.',
+      workPlanInputAnswer: { requestId, values: args.values },
+    }));
   },
 });
 
@@ -391,7 +383,7 @@ mcpToolRegistry.register({
   name: 'emma_get_session',
   definition: {
     name: 'emma_get_session',
-    description: 'Get details of an Emma chat session by ID, including the active workPlan summary and pendingWorkPlanInput when structured details are awaiting an answer, and pendingApprovalDeck when a blocking question/approval deck is awaiting (a single-item deck is the deck-of-one that ask_user_question and the Meta objective confirmation use). Pass run_id to check durable terminal status: completion_confirmed means the run ended, not that it succeeded. Missing records and detached handoffs remain unconfirmed. Check status before assuming a run has completed; resolve an "awaiting" pendingApprovalDeck with emma_answer_question_deck and pendingWorkPlanInput with emma_answer_work_plan_input, never with a plain emma_send_message reply. pendingUserQuestion may still appear on a session that predates this mechanism, but nothing produces a new one — always resolve via pendingApprovalDeck.',
+    description: 'Get details of an Emma chat session by ID, including the active workPlan summary and pendingWorkPlanInput when structured details are awaiting an answer, and pendingApprovalDeck when a blocking question/approval deck is awaiting (a single-item deck is the deck-of-one that ask_user_question and the Meta objective confirmation use). isGenerating true means Emma is working on a turn in the session; false does not by itself mean earlier work finished, so look for her reply. A session too big for one answer keeps the text of its newest messages: detailsOmitted marks a message whose details were left off, and omittedEarlierMessages counts older ones left out. Pass run_id to check durable terminal status: completion_confirmed means the run ended, not that it succeeded. Missing records and detached handoffs remain unconfirmed. Check status before assuming a run has completed; resolve an "awaiting" pendingApprovalDeck with emma_answer_question_deck and pendingWorkPlanInput with emma_answer_work_plan_input, never with a plain emma_send_message reply. pendingUserQuestion may still appear on a session that predates this mechanism, but nothing produces a new one — always resolve via pendingApprovalDeck.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -420,7 +412,7 @@ mcpToolRegistry.register({
         // A refusal, missing record or operational failure is never completion evidence.
       }
     }
-    return jsonResult({
+    const answer = {
       // ENG-112: branch-family linkage is portal-only; MCP clients never see it.
       // ENG-110: the cross-instance run marker (runId/instanceId) is internal; MCP clients never see it.
       ...omitActiveRun(omitBranchedFrom(data)),
@@ -429,7 +421,8 @@ mcpToolRegistry.register({
       completion_confirmed: run !== null && run.status !== 'running' &&
         !['detached_still_building', 'timeout_partial_media', 'timeout_partial_work'].includes(run.finishReason ?? '') &&
         data?.pendingUserQuestion?.status !== 'awaiting' && data?.pendingWorkPlanInput?.status !== 'awaiting',
-    });
+    };
+    return jsonResult(context?.externalMcp ? sessionForExternalAgent(answer) : answer);
   }
 });
 
@@ -1253,6 +1246,8 @@ mcpToolRegistry.register({
 
 Use this to answer "are any email campaigns running for our CRM leads?". Each entry reports \`name\`, \`status\` (draft | active | paused | archived), \`audience\` (who the drip worker actually enrolls — auto-enroll lists, never the aspirational trigger), \`step_count\`, \`is_sending\` (true ONLY for \`active\` sequences, because the drip worker mails nothing for a draft/paused/archived sequence), and \`enrollment_count\` when a single sequence is inspected.
 
+\`mailing_address_missing: true\` means the account has no company mailing address: tell the user that emails from active sequences go out without the postal address US law (CAN-SPAM) requires, and that they set it themselves: in CRM, click Add mailing address on the Sequences tab, or open any lead list and click the Senders button with the envelope icon, then Company mailing address.
+
 An account with no sequences returns \`{ total: 0, sequences: [] }\` with a summary line. That is a valid answer meaning "no campaigns exist", not an error — report it as such instead of retrying or guessing.`,
     inputSchema: {
       type: 'object',
@@ -1305,6 +1300,7 @@ An account with no sequences returns \`{ total: 0, sequences: [] }\` with a summ
         }
         return jsonResult({
           ...summarizeSequence(sequence),
+          ...(data?.mailingAddressMissing === true ? { mailing_address_missing: true, mailing_address_note: (await import('../../services/mailingAddress')).MAILING_ADDRESS_MISSING_SEQUENCE_NOTE } : {}),
           enrollment_count,
           ...(enrollment_error ? { enrollment_error } : {}),
         });
@@ -1322,10 +1318,12 @@ An account with no sequences returns \`{ total: 0, sequences: [] }\` with a summ
       const sequences = filtered.map(summarizeSequence);
       const activeCount = sequences.filter((s: any) => s.is_sending).length;
 
+      const mailingAddressNote = data?.mailingAddressMissing === true ? (await import('../../services/mailingAddress')).MAILING_ADDRESS_MISSING_SEQUENCE_NOTE : null;
       return jsonResult({
         total: sequences.length,
         active_count: activeCount,
         sequences,
+        ...(mailingAddressNote ? { mailing_address_missing: true, mailing_address_note: mailingAddressNote } : {}),
         summary:
           sequences.length === 0
             ? typeof args?.status === 'string'
@@ -1353,14 +1351,15 @@ function mapSequenceSteps(steps: unknown): { steps?: any[]; error?: string } {
   if (!Array.isArray(steps) || steps.length === 0) return { error: 'steps must be a non-empty array' };
   const mapped: any[] = [];
   for (const [i, raw] of steps.entries()) {
-    const s: any = raw ?? {};
+    // Model-built clients often send null or '' for options they do not use: not set, so left out (the route takes the default).
+    const s: any = Object.fromEntries(Object.entries(raw && typeof raw === 'object' ? raw : {}).filter(([, v]) => !(v === null || (typeof v === 'string' && v.trim() === ''))));
     const channel = s.channel ?? 'email';
     const delayDays = Number(s.delay_days ?? 0);
     if (!Number.isFinite(delayDays) || delayDays < 0) return { error: `steps[${i}].delay_days must be a non-negative number` };
     if (channel === 'email' && (!s.subject || !s.body_html)) {
       return { error: `steps[${i}] is an email step and needs both subject and body_html` };
     }
-    if (channel === 'linkedin' && !s.message_text) return { error: `steps[${i}] is a LinkedIn step and needs message_text` };
+    if (channel === 'linkedin' && s.linkedin_action !== 'invite' && !s.message_text) return { error: `steps[${i}] is a LinkedIn step and needs message_text` };
     if (channel !== 'email' && channel !== 'linkedin') return { error: `steps[${i}].channel must be "email" or "linkedin"` };
     mapped.push({
       name: typeof s.name === 'string' && s.name.trim() ? s.name.trim() : `Step ${i + 1}`,
@@ -1370,6 +1369,9 @@ function mapSequenceSteps(steps: unknown): { steps?: any[]; error?: string } {
       ...(s.body_html !== undefined ? { bodyHtml: s.body_html } : {}),
       ...(s.message_text !== undefined ? { messageText: s.message_text } : {}),
       ...(s.sender_id !== undefined ? { senderId: s.sender_id } : {}),
+      // Judged by the route (utils/linkedInStep.ts), which refuses any value it does not know.
+      ...(s.linkedin_action !== undefined ? { linkedInAction: s.linkedin_action } : {}),
+      ...(s.on_note_refused !== undefined ? { onNoteRefused: s.on_note_refused } : {}),
     });
   }
   return { steps: mapped };
@@ -1383,6 +1385,57 @@ function mapAudienceListIds(ids: unknown): { ids?: string[]; error?: string } {
   return { ids: ids.map((id: string) => id.trim()) };
 }
 
+// ENG-3261: MCP-created sequences got only onUnsubscribe, so a reply never
+// stopped them. Create defaults to exiting on email reply; update only changes
+// what the caller sends.
+const EMAIL_ENGAGEMENT_EVENTS = ['opened', 'clicked', 'replied'] as const;
+export function mapExitConditions(raw: unknown, isCreate: boolean): {
+  exitConditions?: { onEmailEngagement?: string[]; onLinkedInReply?: boolean };
+  error?: string;
+} {
+  // Model-built clients often send null/'' for unused options or the object as JSON text.
+  const isUnset = (v: unknown) => v === undefined || v === null || (typeof v === 'string' && v.trim() === '');
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return { error: 'exit_conditions must be an object' };
+    }
+  }
+  if (isUnset(raw)) {
+    return isCreate ? { exitConditions: { onEmailEngagement: ['replied'] } } : {};
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) return { error: 'exit_conditions must be an object' };
+  const input = raw as Record<string, unknown>;
+  const out: { onEmailEngagement?: string[]; onLinkedInReply?: boolean } = {};
+  if (!isUnset(input.on_email_engagement)) {
+    const events = input.on_email_engagement;
+    if (!Array.isArray(events) || events.some((e) => !EMAIL_ENGAGEMENT_EVENTS.includes(e as any))) {
+      return { error: `exit_conditions.on_email_engagement must be an array of: ${EMAIL_ENGAGEMENT_EVENTS.join(', ')}` };
+    }
+    out.onEmailEngagement = Array.from(new Set(events as string[]));
+  } else if (isCreate) {
+    out.onEmailEngagement = ['replied'];
+  }
+  if (!isUnset(input.on_linkedin_reply)) {
+    if (typeof input.on_linkedin_reply !== 'boolean') return { error: 'exit_conditions.on_linkedin_reply must be a boolean' };
+    out.onLinkedInReply = input.on_linkedin_reply;
+  }
+  return Object.keys(out).length ? { exitConditions: out } : {};
+}
+
+/**
+ * The tool's send_window: undefined (not given: create has no window, update leaves it), null (none: email steps go out at any hour, unpaced), or a
+ * validated window in the API shape; on update, fields left out keep the stored window's values. Validated here so the model reads a precise error; the
+ * route validates again.
+ */
+export function mapSendWindowArg(raw: unknown, current?: SequenceSendWindow | null): { sendWindow?: SequenceSendWindow | null; error?: string } {
+  if (raw === undefined) return {};
+  if (raw === null || raw === 'none' || raw === 'null') return { sendWindow: null };
+  const parsed = parseSendWindowToolInput(raw, current);
+  return parsed.ok ? { sendWindow: parsed.value } : { error: parsed.error };
+}
+
 mcpToolRegistry.register({
   name: 'manage_crm_sequence',
   definition: {
@@ -1394,9 +1447,10 @@ mcpToolRegistry.register({
 - "preview_activation": shows the user the exact steps, audience and timing and asks them to approve. Always do this before "activate".
 - "activate": starts sending. Only works in a live chat, after "preview_activation", once the user has picked "Activate" on the approval card, and only if the sequence has not changed since the preview. Never call it in the same turn as the preview — wait for the user's choice.
 - "pause": stops sending. Always allowed.
+- Send window (create/update, \`send_window\`): email steps go out only on these weekdays and local hours, and each mailbox's daily limit is spread across the window (one email every window length / daily limit, a little jitter; a mailbox with no limit is paced as 50 a day) instead of all at once; a backlog trickles out at that pace. Without one (the default, and every older sequence) emails go out at any hour as soon as due, unpaced: right for onboarding, welcome and conversion mail. For cold outreach to prospects, PROPOSE a window to the user (usually business hours: days [1,2,3,4,5], 9 to 17, timezone_mode recipient, timezone = the user's zone) and, whenever you set or change one, tell the user the window in plain words (the result's send_window.summary).
 - "external_activation_preview" / "external_activate_confirm" (external MCP callers only, e.g. an aw_ key acting on a human's out-of-chat approval): preview returns a digest bound to the current sequence version and the named \`approver\`, with no side effects; confirm activates only if the digest, approver and sequence are all unchanged since that preview.
 
-Use list_crm_sequences to find sequence ids.`,
+Use list_crm_sequences to find sequence ids. Activating a sequence with an email step needs the account's company mailing address (US law, CAN-SPAM; added to each email's footer): without it preview and activation are refused, and only the user can set it (in CRM, click Add mailing address on the Sequences tab, or open any lead list and click the Senders button with the envelope icon, then Company mailing address).`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -1421,9 +1475,30 @@ Use list_crm_sequences to find sequence ids.`,
               channel: { type: 'string', enum: ['email', 'linkedin'] },
               subject: { type: 'string' },
               body_html: { type: 'string' },
-              message_text: { type: 'string', description: 'LinkedIn steps only.' },
+              message_text: { type: 'string', description: 'LinkedIn steps only. For a connection request: the note, optional, at most 200 characters (300 with LinkedIn Premium).' },
+              linkedin_action: { type: 'string', enum: ['message', 'invite'], description: 'LinkedIn steps only. "message" (default) reaches existing connections only; "invite" sends a connection request.' },
+              on_note_refused: { type: 'string', enum: ['skip', 'send_without_note'], description: 'invite only: what to do when LinkedIn does not accept the note (free accounts get a few noted requests a month). Default skip: no request to that lead.' },
               sender_id: { type: 'string' },
             },
+          },
+        },
+        exit_conditions: {
+          type: 'object',
+          description: 'create/update: when an enrolled lead leaves the sequence. On create, defaults to exiting on email reply. Unsubscribe always exits.',
+          properties: {
+            on_email_engagement: { type: 'array', items: { type: 'string', enum: ['opened', 'clicked', 'replied'] } },
+            on_linkedin_reply: { type: 'boolean', description: 'Exit when the lead replies on LinkedIn. Defaults to true when a connection-request step is added.' },
+          },
+        },
+        send_window: {
+          type: ['object', 'null'],
+          description: 'create/update: when email steps may go out. Omit on create for no window (any hour, unpaced); propose business hours for cold outreach. On update omit to keep it, send only the fields to change (the rest keep their stored values), or null to remove it.',
+          properties: {
+            days: { type: 'array', items: { type: ['integer', 'string'] }, description: 'Weekdays allowed: 0=Sunday..6=Saturday, or names such as "mon".' },
+            start_hour: { type: 'integer', minimum: 0, maximum: 23, description: 'Local hour the window opens (inclusive).' },
+            end_hour: { type: 'integer', minimum: 1, maximum: 24, description: 'Local hour it closes (exclusive), after start_hour; 24 = midnight.' },
+            timezone: { type: 'string', description: 'IANA zone, e.g. America/Chicago: the sequence\'s zone, and the fallback when a lead\'s own zone is unknown.' },
+            timezone_mode: { type: 'string', enum: ['recipient', 'sequence'], description: '"recipient" (default): each lead\'s own zone when known; "sequence": always timezone.' },
           },
         },
         preview_token: { type: 'string', description: 'activate only: the preview_token returned by preview_activation.' },
@@ -1441,10 +1516,18 @@ Use list_crm_sequences to find sequence ids.`,
     const refuse = (code: string, error: string) => ({ success: false, blocked: true, code, error });
     const isSequenceConflict = (err: any) => /API error \(409\)/.test(String(err?.message ?? ''));
     const path = `/api/crm/sequences/${encodeURIComponent(sequenceId)}`;
+    let mailingAddressMissing = false; // from the last loadSequence: the account has no company mailing address (CAN-SPAM)
     const loadSequence = async () => {
       const data = await mcpFetch({ method: 'GET', path, context: ctx(context) });
       if (!data?.sequence) throw new Error(`Sequence not found: ${sequenceId}`);
+      mailingAddressMissing = data.mailingAddressMissing === true;
       return data.sequence;
+    };
+    /** Refused before any preview: an email sequence is not started without the company mailing address (the route refuses the activation too). */
+    const mailingAddressBlock = async (sequence: any) => {
+      if (!mailingAddressMissing) return null;
+      const { sequenceHasEmailStep, mailingAddressRequiredMessage } = await import('../../services/mailingAddress');
+      return sequenceHasEmailStep(sequence?.steps) ? refuse('mailing_address_required', `${mailingAddressRequiredMessage('activate this sequence')} Nothing was previewed or activated. Only the user can set it.`) : null;
     };
 
     try {
@@ -1458,13 +1541,20 @@ Use list_crm_sequences to find sequence ids.`,
           if (steps.error) return { success: false, error: steps.error };
           const audience = mapAudienceListIds(args?.audience_list_ids);
           if (audience.error) return { success: false, error: audience.error };
+          const exits = mapExitConditions(args?.exit_conditions, true);
+          if (exits.error) return { success: false, error: exits.error };
+          const window = mapSendWindowArg(args?.send_window);
+          if (window.error) return { success: false, error: window.error };
           // No status, no enrollmentTrigger: the route defaults to draft, and the
           // drip worker enrolls from autoEnrollListIds, not the trigger.
           const created = await mcpFetch({
             method: 'POST',
             path: '/api/crm/sequences',
             context: ctx(context),
-            body: { name, description: args?.description, campaignType: args?.campaign_type, steps: steps.steps },
+            body: {
+              name, description: args?.description, campaignType: args?.campaign_type, steps: steps.steps, exitConditions: exits.exitConditions,
+              ...(window.sendWindow !== undefined ? { sendWindow: window.sendWindow } : {}),
+            },
           });
           let sequence = created?.sequence;
           if (!sequence?.sequenceId) return { success: false, error: 'Sequence creation returned no sequence' };
@@ -1486,7 +1576,7 @@ Use list_crm_sequences to find sequence ids.`,
               };
             }
           }
-          return { success: true, sequence_id: sequence.sequenceId, status: sequence.status, audience: describeSequenceAudience(sequence) };
+          return { success: true, sequence_id: sequence.sequenceId, status: sequence.status, audience: describeSequenceAudience(sequence), send_window: sendWindowForTool(sequence.sendWindow) ?? describeSendWindow(null) };
         }
 
         case 'update': {
@@ -1504,6 +1594,12 @@ Use list_crm_sequences to find sequence ids.`,
           if (args?.campaign_type !== undefined) body.campaignType = args.campaign_type;
           if (steps.steps) body.steps = steps.steps;
           if (audience.ids) body.autoEnrollListIds = audience.ids;
+          const exits = mapExitConditions(args?.exit_conditions, false);
+          if (exits.error) return { success: false, error: exits.error };
+          if (exits.exitConditions) body.exitConditions = exits.exitConditions;
+          const window = mapSendWindowArg(args?.send_window, existing.sendWindow); // a partial window keeps the stored values of the fields it leaves out
+          if (window.error) return { success: false, error: window.error };
+          if (window.sendWindow !== undefined) body.sendWindow = window.sendWindow;
           if (Object.keys(body).length === 0) return { success: false, error: 'Nothing to update' };
           // Atomic: the route refuses (409) if the sequence went active after the check above.
           body.requireStatusNot = 'active';
@@ -1514,7 +1610,10 @@ Use list_crm_sequences to find sequence ids.`,
             if (isSequenceConflict(err)) return refuse('active_sequence', 'This sequence became active while editing. Pause it before editing, then preview and activate it again.');
             throw err;
           }
-          return { success: true, sequence_id: sequenceId, status: data?.sequence?.status, audience: describeSequenceAudience(data?.sequence ?? {}) };
+          return {
+            success: true, sequence_id: sequenceId, status: data?.sequence?.status, audience: describeSequenceAudience(data?.sequence ?? {}),
+            send_window: sendWindowForTool(data?.sequence?.sendWindow) ?? describeSendWindow(null),
+          };
         }
 
         case 'pause': {
@@ -1543,6 +1642,8 @@ Use list_crm_sequences to find sequence ids.`,
           if (!Array.isArray(sequence.steps) || sequence.steps.length === 0) {
             return { success: false, error: 'This sequence has no steps, so there is nothing to send.' };
           }
+          const noAddressExternal = await mailingAddressBlock(sequence);
+          if (noAddressExternal) return noAddressExternal;
 
           if (action === 'external_activation_preview') {
             const digest = ext.buildExternalActivationPreview(sequence, { approverPrincipal: approver });
@@ -1553,6 +1654,7 @@ Use list_crm_sequences to find sequence ids.`,
                 sequence_id: sequenceId,
                 name: sequence.name,
                 audience: describeSequenceAudience(sequence),
+                send_window: sendWindowForTool(sequence.sendWindow) ?? describeSendWindow(null),
                 steps: sequence.steps.map((s: any) => ({
                   name: s.name,
                   delay_days: s.delayDays,
@@ -1560,6 +1662,8 @@ Use list_crm_sequences to find sequence ids.`,
                   subject: s.subject,
                   body_html: s.bodyHtml,
                   message_text: s.messageText,
+                  linkedin_action: s.linkedInAction,
+                  on_note_refused: s.onNoteRefused,
                 })),
               },
               message: 'Nothing was activated. Pass `digest` unchanged with the same approver to external_activate_confirm.',
@@ -1615,11 +1719,15 @@ Use list_crm_sequences to find sequence ids.`,
           if (!Array.isArray(sequence.steps) || sequence.steps.length === 0) {
             return { success: false, error: 'This sequence has no steps, so there is nothing to send.' };
           }
+          const noAddress = await mailingAddressBlock(sequence);
+          if (noAddress) return noAddress;
           const token = gate.computeSequencePreviewToken(sequence);
 
           if (action === 'preview_activation') {
             const audience = describeSequenceAudience(sequence);
-            const question = gate.buildActivationQuestion(sequence, token, audience);
+            const { inviteBacklogWarning } = await import('../../services/dripLinkedInInvite');
+            const inviteWarning = await inviteBacklogWarning(sequence).catch(() => null);
+            const question = gate.buildActivationQuestion(sequence, token, audience, inviteWarning);
             return {
               success: true,
               awaitingUserConfirmation: true,
@@ -1633,6 +1741,7 @@ Use list_crm_sequences to find sequence ids.`,
                 sequence_id: sequenceId,
                 name: sequence.name,
                 audience,
+                send_window: sendWindowForTool(sequence.sendWindow) ?? describeSendWindow(null),
                 steps: sequence.steps.map((s: any) => ({
                   name: s.name,
                   delay_days: s.delayDays,
@@ -1640,6 +1749,8 @@ Use list_crm_sequences to find sequence ids.`,
                   subject: s.subject,
                   body_html: s.bodyHtml,
                   message_text: s.messageText,
+                  linkedin_action: s.linkedInAction,
+                  on_note_refused: s.onNoteRefused,
                 })),
               },
               message: 'The run halts here until the user picks an option. Do NOT call activate yourself in this turn.',
@@ -1830,8 +1941,49 @@ mcpToolRegistry.register({
 
 // ─── Knowledge Base ─────────────────────────────────────────────────────────
 
+/**
+ * ENG-3250: an aw_ key that reaches list_knowledge_bases without tools:execute holds only a knowledge scope (registry narrowScope). It
+ * lists only its own user's private platform knowledge bases, nothing more: not what the org shares, public ones, or connected Google
+ * Drive, ClickUp or Foreplay sources. Writes are checked by owner, not type, so the key may also write its own public knowledge bases
+ * by kb_id; they just aren't listed here. Scopes missing on an api_key context fail closed (narrow); a key stored without
+ * scopes already carries the defaults (tools:execute) from mcpServer.ts.
+ */
+function isNarrowKnowledgeKey(context: any): boolean {
+  if (context?.externalMcp !== true || context?.authMethod !== 'api_key') return false;
+  const scopes: unknown = context?.apiKeyScopes;
+  return !(Array.isArray(scopes) && scopes.includes('tools:execute'));
+}
+
+async function listOwnPrivateKnowledgeBases(userId: unknown) {
+  if (typeof userId !== 'string' || !userId) return { success: false, error: 'This API key is not tied to an account' };
+  const { taskDb } = await import('../../services/db');
+  const tasks = await taskDb.getTasksWithKnowledgeBase(userId);
+  const knowledgeBases = (tasks || [])
+    .filter((task: any) => (task.knowledgeBaseType || 'private') === 'private')
+    .map((task: any) => ({
+      identifier: task.taskId,
+      name: task.name,
+      type: 'private',
+      updatedAt: task.knowledgeBaseUpdatedAt || task.updatedAt || task.createdAt,
+      files: [
+        { fileName: KB_MAIN_FILE, fileSize: task.knowledgeBaseSize || 0 },
+        ...(task.knowledgeBaseFiles || []).map((f: any) => ({ fileName: f.filename, fileSize: f.size || 0 })),
+      ],
+    }));
+  return {
+    success: true,
+    scope: 'own_private',
+    message: 'This key lists only your own private knowledge bases.',
+    knowledge_bases: knowledgeBases,
+    totalKnowledgeBases: knowledgeBases.length,
+    totalFiles: knowledgeBases.reduce((sum: number, kb: any) => sum + kb.files.length, 0),
+  };
+}
+
 mcpToolRegistry.register({
   name: 'list_knowledge_bases',
+  // ENG-3250: a knowledge key finds its kb_id here (its own private knowledge bases only, isNarrowKnowledgeKey).
+  narrowScope: KNOWLEDGE_API_KEY_SCOPES,
   definition: {
     name: 'list_knowledge_bases',
     description: 'List knowledge base files for the authenticated user: the platform knowledge bases (yours, those your organisation shares with you, and public ones) and your connected Google Drive folders, ClickUp docs and Foreplay boards. '
@@ -1851,6 +2003,7 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    if (isNarrowKnowledgeKey(context)) return jsonResult(await listOwnPrivateKnowledgeBases(context.userId));
     const data = await mcpFetch({ method: 'GET', path: '/api/emma/knowledge-bases', context: ctx(context), queryParams: buildKbListQuery(args) });
     // No year-2500 signed file links (knowledgeBaseParams.ts): read a file with read_knowledge_base_files.
     return jsonResult(withoutSignedStorageLinks(data));
@@ -1893,6 +2046,17 @@ mcpToolRegistry.register({
 // foreign KB/file exactly like a missing one so existence never leaks. There
 // is no client_id/user override. Every write is read back from the task record
 // before the tool reports success.
+//
+// ENG-3250: callable exactly as before (tools:execute keys, OAuth, in process).
+// knowledge:write (create, update) and knowledge:delete (delete) are an extra,
+// narrow way in for a key without tools:execute; such a key must also name a
+// request_ref. Every call writes an audit line (kbWriteGate.ts).
+
+const KB_REQUEST_REF_PROPERTY = {
+  type: 'string',
+  maxLength: KB_WRITE_REQUEST_REF_MAX_CHARS,
+  description: `The request this write answers (a ticket id or a link), at most ${KB_WRITE_REQUEST_REF_MAX_CHARS} characters. Logged with the write. Required for a key that holds only knowledge:write or knowledge:delete.`,
+};
 
 export const KB_TEXT_FILE_MAX_BYTES = 1024 * 1024;
 const KB_MAIN_FILE = 'knowledge-base.txt';
@@ -1949,7 +2113,7 @@ async function verifiedKbWrite(kbId: string, fileName: string, content: string, 
   const expected = Buffer.byteLength(content, 'utf8');
   const stored = await readBackKbFile(kbId, fileName, context);
   if (!stored || stored.size_bytes !== expected) {
-    return jsonResult({ success: false, error: 'Write could not be verified on read-back', kb_id: kbId, file_name: fileName });
+    return jsonResult({ success: false, unverified: true, error: 'Write could not be verified on read-back', kb_id: kbId, file_name: fileName });
   }
   return jsonResult({
     success: true,
@@ -1967,6 +2131,7 @@ function routeFailure(data: any) {
 
 mcpToolRegistry.register({
   name: 'create_knowledge_base_file',
+  narrowScope: API_KEY_SCOPE_KNOWLEDGE_WRITE,
   definition: {
     name: 'create_knowledge_base_file',
     description: `Create a plain-text or markdown file in one of your own knowledge bases (max ${KB_TEXT_FILE_MAX_BYTES} bytes, no binary). With kb_id, adds file_name to that knowledge base; without kb_id, creates a new private knowledge base named kb_name whose main file (${KB_MAIN_FILE}) holds the content. Returns the stored file key, size and sha256.`,
@@ -1976,53 +2141,57 @@ mcpToolRegistry.register({
         kb_id: { type: 'string', description: 'Your knowledge base ID (from list_knowledge_bases). Omit to create a new knowledge base.' },
         kb_name: { type: 'string', description: 'Name for the new knowledge base (only when kb_id is omitted)' },
         file_name: { type: 'string', description: 'File name ending in .txt, .md or .markdown (required with kb_id)' },
-        content: { type: 'string', description: 'File text' }
+        content: { type: 'string', description: 'File text' },
+        request_ref: KB_REQUEST_REF_PROPERTY
       },
       required: ['content']
     }
   },
-  execute: async (args: any, context: any) => {
-    const contentError = kbTextContentError(args?.content);
-    if (contentError) return jsonResult({ success: false, error: contentError });
-    const content: string = args.content;
-    const kbId = kbArg(args?.kb_id);
-
-    if (!kbId) {
-      const kbName = kbArg(args?.kb_name);
-      if (!kbName) return jsonResult({ success: false, error: 'kb_name is required when kb_id is omitted' });
-      const data = await mcpFetch({
-        method: 'POST', path: '/api/emma/create-knowledge-base', context: ctx(context),
-        body: { name: kbName, content, knowledge_base_type: 'private' }
-      });
-      if (!data?.success || !data.taskId) return routeFailure(data);
-      return verifiedKbWrite(data.taskId, KB_MAIN_FILE, content, context);
-    }
-
-    const fileName = kbArg(args?.file_name);
-    const nameError = kbFileNameError(fileName);
-    if (nameError) return jsonResult({ success: false, error: nameError });
-    const task = await loadOwnKnowledgeBase(kbId, context);
-    if (!task) return jsonResult({ success: false, error: KB_NOT_FOUND });
-    const lowered = fileName.toLowerCase();
-    const existingName = lowered === KB_MAIN_FILE
-      // An attachment stored under this exact case-variant name wins over the main file.
-      ? (fileName !== KB_MAIN_FILE && (task.knowledgeBaseFiles || []).find((f: any) => f?.filename === fileName)?.filename) || KB_MAIN_FILE
-      : (task.knowledgeBaseFiles || []).find((f: any) => String(f?.filename ?? '').toLowerCase() === lowered)?.filename;
-    if (existingName) {
-      // Report the stored name: update_knowledge_base_file_content matches names exactly.
-      return jsonResult({ success: false, error: `"${existingName}" already exists; use update_knowledge_base_file_content with file_name "${existingName}" to change it` });
-    }
-    const data = await mcpFetch({
-      method: 'POST', path: '/api/emma/attach-knowledge-base-files', context: ctx(context),
-      body: { task_id: task.taskId, files: [{ name: fileName, content }] }
-    });
-    if (!data?.success) return routeFailure(data);
-    return verifiedKbWrite(task.taskId, fileName, content, context);
-  }
+  execute: (args: any, context: any) => runGatedKbWrite('create_knowledge_base_file', args, context, () => createKbFile(args, context)),
 });
+
+async function createKbFile(args: any, context: any) {
+  const contentError = kbTextContentError(args?.content);
+  if (contentError) return jsonResult({ success: false, error: contentError });
+  const content: string = args.content;
+  const kbId = kbArg(args?.kb_id);
+
+  if (!kbId) {
+    const kbName = kbArg(args?.kb_name);
+    if (!kbName) return jsonResult({ success: false, error: 'kb_name is required when kb_id is omitted' });
+    const data = await mcpFetch({
+      method: 'POST', path: '/api/emma/create-knowledge-base', context: ctx(context),
+      body: { name: kbName, content, knowledge_base_type: 'private' }
+    });
+    if (!data?.success || !data.taskId) return routeFailure(data);
+    return verifiedKbWrite(data.taskId, KB_MAIN_FILE, content, context);
+  }
+
+  const fileName = kbArg(args?.file_name);
+  const nameError = kbFileNameError(fileName);
+  if (nameError) return jsonResult({ success: false, error: nameError });
+  const task = await loadOwnKnowledgeBase(kbId, context);
+  if (!task) return jsonResult({ success: false, error: KB_NOT_FOUND });
+  const lowered = fileName.toLowerCase();
+  const existingName = lowered === KB_MAIN_FILE
+    // An attachment stored under this exact case-variant name wins over the main file.
+    ? (fileName !== KB_MAIN_FILE && (task.knowledgeBaseFiles || []).find((f: any) => f?.filename === fileName)?.filename) || KB_MAIN_FILE
+    : (task.knowledgeBaseFiles || []).find((f: any) => String(f?.filename ?? '').toLowerCase() === lowered)?.filename;
+  if (existingName) {
+    // Report the stored name: update_knowledge_base_file_content matches names exactly.
+    return jsonResult({ success: false, error: `"${existingName}" already exists; use update_knowledge_base_file_content with file_name "${existingName}" to change it` });
+  }
+  const data = await mcpFetch({
+    method: 'POST', path: '/api/emma/attach-knowledge-base-files', context: ctx(context),
+    body: { task_id: task.taskId, files: [{ name: fileName, content }] }
+  });
+  if (!data?.success) return routeFailure(data);
+  return verifiedKbWrite(task.taskId, fileName, content, context);
+}
 
 mcpToolRegistry.register({
   name: 'update_knowledge_base_file_content',
+  narrowScope: API_KEY_SCOPE_KNOWLEDGE_WRITE,
   definition: {
     name: 'update_knowledge_base_file_content',
     description: `Replace the full content of an existing text or markdown file in one of your own knowledge bases (max ${KB_TEXT_FILE_MAX_BYTES} bytes, no binary). Returns the stored file key, size and sha256.`,
@@ -2031,32 +2200,36 @@ mcpToolRegistry.register({
       properties: {
         kb_id: { type: 'string', description: 'Your knowledge base ID (from list_knowledge_bases)' },
         file_name: { type: 'string', description: `Existing file name (e.g. ${KB_MAIN_FILE})` },
-        content: { type: 'string', description: 'New file text (replaces the old content)' }
+        content: { type: 'string', description: 'New file text (replaces the old content)' },
+        request_ref: KB_REQUEST_REF_PROPERTY
       },
       required: ['kb_id', 'file_name', 'content']
     }
   },
-  execute: async (args: any, context: any) => {
-    const contentError = kbTextContentError(args?.content);
-    if (contentError) return jsonResult({ success: false, error: contentError });
-    const content: string = args.content;
-    const fileName = kbArg(args?.file_name);
-    const nameError = kbFileNameError(fileName);
-    if (nameError) return jsonResult({ success: false, error: nameError });
-    const task = await loadOwnKnowledgeBase(kbArg(args?.kb_id), context);
-    const exists = fileName === KB_MAIN_FILE || (task?.knowledgeBaseFiles || []).some((f: any) => f?.filename === fileName);
-    if (!task || !exists) return jsonResult({ success: false, error: KB_NOT_FOUND });
-    const data = await mcpFetch({
-      method: 'POST', path: '/api/emma/update-knowledge-base-file', context: ctx(context),
-      body: { task_id: task.taskId, file_name: fileName, content, mode: 'replace' }
-    });
-    if (!data?.success) return routeFailure(data);
-    return verifiedKbWrite(task.taskId, fileName, content, context);
-  }
+  execute: (args: any, context: any) => runGatedKbWrite('update_knowledge_base_file_content', args, context, () => updateKbFile(args, context)),
 });
+
+async function updateKbFile(args: any, context: any) {
+  const contentError = kbTextContentError(args?.content);
+  if (contentError) return jsonResult({ success: false, error: contentError });
+  const content: string = args.content;
+  const fileName = kbArg(args?.file_name);
+  const nameError = kbFileNameError(fileName);
+  if (nameError) return jsonResult({ success: false, error: nameError });
+  const task = await loadOwnKnowledgeBase(kbArg(args?.kb_id), context);
+  const exists = fileName === KB_MAIN_FILE || (task?.knowledgeBaseFiles || []).some((f: any) => f?.filename === fileName);
+  if (!task || !exists) return jsonResult({ success: false, error: KB_NOT_FOUND });
+  const data = await mcpFetch({
+    method: 'POST', path: '/api/emma/update-knowledge-base-file', context: ctx(context),
+    body: { task_id: task.taskId, file_name: fileName, content, mode: 'replace' }
+  });
+  if (!data?.success) return routeFailure(data);
+  return verifiedKbWrite(task.taskId, fileName, content, context);
+}
 
 mcpToolRegistry.register({
   name: 'delete_knowledge_base_file',
+  narrowScope: API_KEY_SCOPE_KNOWLEDGE_DELETE,
   definition: {
     name: 'delete_knowledge_base_file',
     description: `Delete one uploaded or attached file from one of your own knowledge bases. The main ${KB_MAIN_FILE} file cannot be deleted. Pass file_key when two files share a name. Returns confirmation that the file is gone.`,
@@ -2065,37 +2238,40 @@ mcpToolRegistry.register({
       properties: {
         kb_id: { type: 'string', description: 'Your knowledge base ID (from list_knowledge_bases)' },
         file_name: { type: 'string', description: 'File name to delete' },
-        file_key: { type: 'string', description: 'Stored file key (optional; disambiguates duplicate names)' }
+        file_key: { type: 'string', description: 'Stored file key (optional; disambiguates duplicate names)' },
+        request_ref: KB_REQUEST_REF_PROPERTY
       },
       required: ['kb_id', 'file_name']
     }
   },
-  execute: async (args: any, context: any) => {
-    const fileName = kbArg(args?.file_name);
-    const fileKey = kbArg(args?.file_key);
-    if (!fileName) return jsonResult({ success: false, error: 'file_name is required' });
-    if (fileName === KB_MAIN_FILE) return jsonResult({ success: false, error: `The main ${KB_MAIN_FILE} file cannot be deleted` });
-    const task = await loadOwnKnowledgeBase(kbArg(args?.kb_id), context);
-    // Only keys recorded on the caller's own task are ever sent to the delete route.
-    const matches = (task?.knowledgeBaseFiles || []).filter(
-      (f: any) => f?.filename === fileName && typeof f?.key === 'string' && (!fileKey || f.key === fileKey)
-    );
-    if (!task || matches.length === 0) return jsonResult({ success: false, error: KB_NOT_FOUND });
-    if (matches.length > 1) {
-      return jsonResult({ success: false, error: `${matches.length} files are named "${fileName}"; pass file_key`, file_keys: matches.map((f: any) => f.key) });
-    }
-    const key: string = matches[0].key;
-    await mcpFetch({
-      method: 'DELETE',
-      path: `/api/tasks/${encodeURIComponent(task.taskId)}/knowledge-base/files/${encodeURIComponent(key)}`,
-      context: ctx(context)
-    });
-    const after = await loadOwnKnowledgeBase(task.taskId, context);
-    const stillPresent = !after || (after.knowledgeBaseFiles || []).some((f: any) => f?.key === key);
-    if (stillPresent) return jsonResult({ success: false, error: 'Delete could not be confirmed on read-back', kb_id: task.taskId, file_key: key });
-    return jsonResult({ success: true, deleted: true, kb_id: task.taskId, file_name: fileName, file_key: key });
-  }
+  execute: (args: any, context: any) => runGatedKbWrite('delete_knowledge_base_file', args, context, () => deleteKbFile(args, context)),
 });
+
+async function deleteKbFile(args: any, context: any) {
+  const fileName = kbArg(args?.file_name);
+  const fileKey = kbArg(args?.file_key);
+  if (!fileName) return jsonResult({ success: false, error: 'file_name is required' });
+  if (fileName === KB_MAIN_FILE) return jsonResult({ success: false, error: `The main ${KB_MAIN_FILE} file cannot be deleted` });
+  const task = await loadOwnKnowledgeBase(kbArg(args?.kb_id), context);
+  // Only keys recorded on the caller's own task are ever sent to the delete route.
+  const matches = (task?.knowledgeBaseFiles || []).filter(
+    (f: any) => f?.filename === fileName && typeof f?.key === 'string' && (!fileKey || f.key === fileKey)
+  );
+  if (!task || matches.length === 0) return jsonResult({ success: false, error: KB_NOT_FOUND });
+  if (matches.length > 1) {
+    return jsonResult({ success: false, error: `${matches.length} files are named "${fileName}"; pass file_key`, file_keys: matches.map((f: any) => f.key) });
+  }
+  const key: string = matches[0].key;
+  await mcpFetch({
+    method: 'DELETE',
+    path: `/api/tasks/${encodeURIComponent(task.taskId)}/knowledge-base/files/${encodeURIComponent(key)}`,
+    context: ctx(context)
+  });
+  const after = await loadOwnKnowledgeBase(task.taskId, context);
+  const stillPresent = !after || (after.knowledgeBaseFiles || []).some((f: any) => f?.key === key);
+  if (stillPresent) return jsonResult({ success: false, unverified: true, error: 'Delete could not be confirmed on read-back', kb_id: task.taskId, file_key: key });
+  return jsonResult({ success: true, deleted: true, kb_id: task.taskId, file_name: fileName, file_key: key });
+}
 
 // ─── Brand & Strategy ───────────────────────────────────────────────────────
 
@@ -2513,8 +2689,9 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    // The route names a page without a name after the start of its prompt.
     const data = await mcpFetch({
-      method: 'POST', path: '/api/landing-pages/v0/generate', context: ctx(context),
+      method: 'POST', path: '/api/landing-pages/v0/generate', context: pageBuildCtx(context),
       body: { prompt: args.prompt, name: args.name, lead_list_id: args.lead_list_id, template_id: args.template_id, site_id: args.site_id, mode: args.mode, originating_session_id: context?.sessionId },
       timeoutMs: 25 * 60 * 1000, // 25 minutes — v0 generation + GitHub + Vercel deploy (extra headroom vs 15 min default)
     });
@@ -2611,7 +2788,7 @@ mcpToolRegistry.register({
   name: 'delete_landing_page',
   definition: {
     name: 'delete_landing_page',
-    description: 'Delete a generated landing page record.',
+    description: 'Delete a generated landing page record. A page that is a path under a live site is also removed from that site. An outside agent needs an API key with the content:publish scope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2621,6 +2798,8 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    const withdrawn = await publishWithdrawnMidFlight(context);
+    if (withdrawn) return jsonResult({ success: false, message: withdrawn.error });
     const data = await mcpFetch({ method: 'DELETE', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}`, context: ctx(context) });
     return jsonResult(data);
   }
@@ -2712,7 +2891,7 @@ mcpToolRegistry.register({
   },
   execute: async (args: any, context: any) => {
     const data = await mcpFetch({
-      method: 'POST', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/duplicate`, context: ctx(context),
+      method: 'POST', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/duplicate`, context: pageBuildCtx(context),
       body: { name: args.name }
     });
     return jsonResult(data);
@@ -2746,7 +2925,7 @@ mcpToolRegistry.register({
   name: 'enable_session_tracking',
   definition: {
     name: 'enable_session_tracking',
-    description: 'Turn on organic and paid visitor SESSION tracking for a landing page: creates (or reuses) a session list named "LP Sessions - {page name}" and adds the AgentWeb tracking tag to the page\'s own repo in one commit (the site redeploys in about a minute). Safe to call again: it never duplicates the tag or the list. Use it for a deployed landing page that has no session tracking yet, or after the page gains a new domain (re-running adds the new address to the list). Returns listId, embedSnippet, installed and alreadyInstalled. If the page already has its own tracker the tool refuses with an explanation instead of double-counting visits; report that to the user rather than retrying.',
+    description: 'Turn on organic and paid visitor SESSION tracking for a landing page: creates (or reuses) a session list named "LP Sessions - {page name}" and adds the AgentWeb tracking tag to the page\'s own repo in one commit (the site redeploys in about a minute). Safe to call again: it never duplicates the tag or the list. Use it for a deployed landing page that has no session tracking yet, or after the page gains a new domain (re-running adds the new address to the list). Returns listId, embedSnippet, installed and alreadyInstalled. If the page already has its own tracker the tool refuses with an explanation instead of double-counting visits; report that to the user rather than retrying. An outside agent needs an API key with the content:publish scope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2793,6 +2972,10 @@ mcpToolRegistry.register({
   }
 });
 
+/** The file routes accept only plain repository paths. "./x", "/x" and "a\\b" are other spellings of one; the routes judge the result. */
+const plainFilePath = (filePath: unknown) =>
+  (typeof filePath === 'string' ? filePath.replace(/\\/g, '/').replace(/^(?:\.?\/)+/, '') : filePath) as string;
+
 mcpToolRegistry.register({
   name: 'edit_landing_page_file',
   definition: {
@@ -2805,15 +2988,20 @@ mcpToolRegistry.register({
         file_path: { type: 'string', description: 'Path to the file in the repo (e.g., "src/app/page.tsx")' },
         content: { type: 'string', description: 'The new file content' },
         commit_message: { type: 'string', description: 'Git commit message (optional)' },
-        branch: { type: 'string', description: 'Target branch for staging. Use "draft/agentweb-preview". Defaults to "main" for backward compatibility.' }
+        branch: { type: 'string', description: 'Target branch for staging. Use "draft/agentweb-preview". Defaults to "main" for backward compatibility. An outside agent must pass the draft branch; it cannot write "main".' }
       },
       required: ['page_id', 'file_path', 'content']
     }
   },
   execute: async (args: any, context: any) => {
+    // ENG-2840: a direct commit to "main" (also the route's default) goes live at once, past the publish checks, and no rollback records it.
+    // An outside caller stages on the draft branch and publishes, which needs the content:publish scope.
+    if (context?.externalMcp === true && args.branch !== LANDING_PAGE_DRAFT_BRANCH) {
+      throw new Error(`edit_landing_page_file was not run: an outside agent cannot write to the live branch. Pass branch "${LANDING_PAGE_DRAFT_BRANCH}", then publish with publish_landing_page_changes. Nothing was changed.`);
+    }
     const data = await mcpFetch({
       method: 'PUT', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/github-edit`, context: ctx(context),
-      body: { file_path: args.file_path, content: args.content, commit_message: args.commit_message, branch: args.branch }
+      body: { file_path: plainFilePath(args.file_path), content: args.content, commit_message: args.commit_message, branch: args.branch }
     });
     return jsonResult(data);
   }
@@ -2871,7 +3059,7 @@ mcpToolRegistry.register({
     const data: any = await mcpFetch({
       method: 'PUT', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/update-files`, context: ctx(context),
       body: {
-        files: files.map((f: any) => ({ file_path: f.path, content: f.content })),
+        files: files.map((f: any) => ({ file_path: plainFilePath(f.path), content: f.content })),
         commit_message: args.commit_message || `Update ${files.length} file(s) via update_landing_page_files`,
         branch,
         ...(args.expected_base_sha ? { expected_base_sha: args.expected_base_sha } : {})
@@ -2886,7 +3074,7 @@ mcpToolRegistry.register({
   name: 'list_landing_page_files',
   definition: {
     name: 'list_landing_page_files',
-    description: 'List all files in a deployed landing page\'s GitHub repository. Use this to see what files exist. Note: for code edits, prefer using coding_agent which handles file listing internally.',
+    description: 'List all files in a deployed landing page\'s GitHub repository. Use this to see what files exist. Note: if you have the coding_agent tool, prefer it for code edits; it handles file listing internally.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2908,7 +3096,7 @@ mcpToolRegistry.register({
   name: 'read_landing_page_file',
   definition: {
     name: 'read_landing_page_file',
-    description: 'Read the contents of a specific file in a deployed landing page\'s GitHub repository. Note: for code edits, prefer using coding_agent which handles file reading and editing internally.',
+    description: 'Read the contents of a specific file in a deployed landing page\'s GitHub repository. Note: if you have the coding_agent tool, prefer it for code edits; it handles file reading and editing internally.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -2921,7 +3109,7 @@ mcpToolRegistry.register({
   },
   execute: async (args: any, context: any) => {
     const data = await mcpFetch({
-      method: 'GET', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/file-content?path=${encodeURIComponent(args.file_path)}${args.branch ? `&branch=${encodeURIComponent(args.branch)}` : ''}`, context: ctx(context)
+      method: 'GET', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/file-content?path=${encodeURIComponent(plainFilePath(args.file_path))}${args.branch ? `&branch=${encodeURIComponent(args.branch)}` : ''}`, context: ctx(context)
     });
     return jsonResult(data);
   }
@@ -2977,7 +3165,7 @@ mcpToolRegistry.register({
   name: 'publish_landing_page_changes',
   definition: {
     name: 'publish_landing_page_changes',
-    description: 'Merge the reusable draft branch into main to make landing page changes live. Use this after the user has reviewed the preview and approved the changes. This merges the draft branch, triggers a production deployment, and deletes the draft branch.',
+    description: 'Merge the reusable draft branch into main to make landing page changes live. Use this after the user has reviewed the preview and approved the changes. This merges the draft branch, triggers a production deployment, and deletes the draft branch. An outside agent needs an API key with the content:publish scope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -3005,7 +3193,7 @@ mcpToolRegistry.register({
   name: 'revert_landing_page_publish',
   definition: {
     name: 'revert_landing_page_publish',
-    description: 'Undo the most recent publish of a landing page, rolling the live site back to exactly how it was before that publish. Use this when the user wants to revert or undo published landing page changes. This restores the previous state and triggers a production redeploy. Only the most recent publish can be reverted, and only once. If nothing has been published, or main has changed since (newer changes were published), the revert is refused with an explanation.',
+    description: 'Undo the most recent publish of a landing page, rolling the live site back to exactly how it was before that publish. Use this when the user wants to revert or undo published landing page changes. This restores the previous state and triggers a production redeploy. Only the most recent publish can be reverted, and only once. If nothing has been published, or main has changed since (newer changes were published), the revert is refused with an explanation. An outside agent needs an API key with the content:publish scope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -3015,6 +3203,8 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    const withdrawn = await publishWithdrawnMidFlight(context);
+    if (withdrawn) return jsonResult({ success: false, message: withdrawn.error });
     const data = await mcpFetch({
       method: 'POST',
       path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/revert-publish`,
@@ -3222,7 +3412,8 @@ mcpToolRegistry.register({
         cc: { type: ['string', 'array'], description: 'CC recipients (send action)' },
         bcc: { type: ['string', 'array'], description: 'BCC recipients (send action)' },
         reply_to_message_id: { type: 'string', description: 'Message ID to reply to (send action)' },
-        is_html: { type: 'boolean', description: 'Body is HTML (send action)', default: false }
+        is_html: { type: 'boolean', description: 'Body is HTML (send action)', default: false },
+        acknowledge_unverified: { type: 'boolean', description: 'send action only: set true ONLY after the user has said, in their own message, that they want to send to recipients whose email addresses are not verified (or from a young sending domain with no warm-up). A send that needs this is refused with the numbers to show the user (HTTP 428); an address email validation found undeliverable is refused outright (409) and this does not override it.' }
       },
       required: ['account_id', 'action']
     }
@@ -4271,7 +4462,7 @@ mcpToolRegistry.register({
     name: 'read_client_meta_budgets',
     description: `Read one managed client's Meta ad budgets and spend for an exact date window. Admin-only, read-only; never changes a budget.
 
-Resolves the client (exact email, or a name that matches exactly one client) to the same Meta ad account and token assess_client_health reads. Returns the ad account id read, account spend for the window, and per campaign and per ad set: status, current daily or lifetime budget (minor currency units, as Meta returns them), and spend for the window.
+Resolves the client (exact email, or a name that matches exactly one client) to the same Meta ad account and token assess_client_health reads. Returns the ad account id read, account spend for the window, and per campaign and per ad set: status, current daily or lifetime budget (minor currency units, as Meta returns them), and spend for the window. Omit since/until to read the last 7 days through today (UTC); the result echoes the window read and window_defaulted.
 
 Refuses instead of guessing, with a reason: ambiguous_client (several clients match; ask with the email), client_not_found, no_meta_connection, credential_pair_mismatch, invalid_window, and meta_read_failed (a Meta read failed; no numbers are reported, which is not the same as zero spend).`,
     inputSchema: {
@@ -4281,14 +4472,17 @@ Refuses instead of guessing, with a reason: ambiguous_client (several clients ma
           type: 'string',
           description: 'The client\'s email address, or a display name that matches exactly one client.'
         },
-        since: { type: 'string', description: 'First day of the window, YYYY-MM-DD (inclusive).' },
-        until: { type: 'string', description: 'Last day of the window, YYYY-MM-DD (inclusive).' }
+        since: { type: 'string', description: 'First day of the window, YYYY-MM-DD (inclusive). Optional: defaults to 7 days ending at until.' },
+        until: { type: 'string', description: 'Last day of the window, YYYY-MM-DD (inclusive). Optional: defaults to today (UTC).' }
       },
-      required: ['client_name_or_email', 'since', 'until']
+      required: ['client_name_or_email']
     }
   },
   execute: async (args: any, context: any) => {
-    const qs = new URLSearchParams({ since: String(args.since ?? ''), until: String(args.until ?? '') });
+    const qs = new URLSearchParams();
+    for (const key of ['since', 'until']) {
+      if (args[key] !== undefined && args[key] !== null && String(args[key]).trim() !== '') qs.set(key, String(args[key]));
+    }
     const data = await mcpFetch({
       method: 'GET',
       path: `/api/client-health/${encodeURIComponent(args.client_name_or_email)}/meta-budgets?${qs.toString()}`,
@@ -4655,6 +4849,119 @@ Typical prompts this answers:
   },
 });
 
+/**
+ * ENG-3189: accept the shapes models actually send for `emails` — an array,
+ * a JSON-encoded array string, or a comma/semicolon/whitespace-separated
+ * string — and return trimmed, non-empty strings.
+ */
+// Unicode letters/digits allowed so internationalized addresses (e.g. a
+// non-ASCII domain) are looked up rather than skipped.
+const REGISTRATION_EMAIL_PATTERN = /[\p{L}\p{N}.!#$%&'*+/=?^_`{|}~-]+@[\p{L}\p{N}.-]+\.(?:xn--[A-Za-z0-9-]+|\p{L}{2,})/gu;
+const REGISTRATION_EMAIL_PIECE_MAX = 512;
+// Bound total extractor work: the route accepts at most 1000 emails, so pieces
+// beyond this are reported (truncated) instead of scanned.
+const REGISTRATION_EMAIL_MAX_PIECES = 2000;
+
+/**
+ * ENG-3189: models pass `emails` as an array, a comma/space-separated string,
+ * a JSON-encoded array, display-name contacts ("Jane <jane@acme.com>"), or
+ * objects with an `email` field. Pull every address out of whatever shape
+ * arrived, and report entries that held no address instead of dropping them.
+ */
+export function extractRegistrationStatusEmails(raw: unknown): { emails: string[]; skipped: unknown[] } {
+  const emails: string[] = [];
+  const skipped: unknown[] = [];
+  let pieceCount = 0;
+  let truncated = false;
+  const visit = (value: unknown, depth: number): void => {
+    if (Array.isArray(value) && depth < 3) {
+      value.forEach((v) => visit(v, depth + 1));
+      return;
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed.startsWith('[') && depth < 3) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (Array.isArray(parsed)) {
+            visit(parsed, depth + 1);
+            return;
+          }
+        } catch {
+          // fall through to address extraction
+        }
+      }
+      // Split list separators first so a piece with no address
+      // ("a@x.com, not-an-email") is reported in `skipped`, not dropped.
+      const pieces: string[] = [];
+      // Quote-aware: separators inside a quoted display name ("Doe, Jane"
+      // <jane@acme.com>) belong to that contact, not the list.
+      const rawPieces: string[] = [];
+      let buf = '';
+      let inQuote = false;
+      for (const ch of trimmed) {
+        if (ch === '"') inQuote = !inQuote;
+        if (!inQuote && (ch === ',' || ch === ';' || ch === '\n')) {
+          rawPieces.push(buf);
+          buf = '';
+        } else {
+          buf += ch;
+        }
+      }
+      rawPieces.push(buf);
+      // An unbalanced quote would swallow the rest of the list; split plainly.
+      if (inQuote) rawPieces.splice(0, rawPieces.length, ...trimmed.split(/[,;\n]+/));
+      // "Last, First <addr>": a bare name before a display-name contact is part
+      // of that contact, not a separate entry with no address.
+      for (let i = 0; i < rawPieces.length - 1; i++) {
+        const cur = rawPieces[i].trim();
+        if (cur && !cur.includes('@') && /^[\p{L}][\p{L}\s.'-]{0,80}$/u.test(cur) && /^\s*[^<@,]{0,80}<[^>]*@/.test(rawPieces[i + 1])) {
+          rawPieces[i + 1] = `${cur} ${rawPieces[i + 1].trim()}`;
+          rawPieces[i] = '';
+        }
+      }
+      for (const piece of rawPieces) {
+        const part = piece.trim();
+        if (!part) continue;
+        // A long whitespace-separated list ("a@x.com b@y.com ...") arrives as one
+        // piece; split it on whitespace instead of rejecting it as oversized.
+        if (part.length > REGISTRATION_EMAIL_PIECE_MAX) pieces.push(...part.split(/\s+/));
+        else pieces.push(part);
+      }
+      for (const part of pieces) {
+        if (!part) continue;
+        if (pieceCount >= REGISTRATION_EMAIL_MAX_PIECES) {
+          if (!truncated) skipped.push('[truncated: too many entries]');
+          truncated = true;
+          return;
+        }
+        pieceCount += 1;
+        // Bound regex input: an address is <=254 chars; a display-name
+        // contact fits well under this. Oversized pieces are reported, not scanned.
+        if (part.length > REGISTRATION_EMAIL_PIECE_MAX) {
+          skipped.push(part.slice(0, 80));
+          continue;
+        }
+        const found = part.match(REGISTRATION_EMAIL_PATTERN);
+        if (found && found.length > 0) emails.push(...found);
+        else skipped.push(part);
+      }
+      return;
+    }
+    if (value && typeof value === 'object' && typeof (value as any).email === 'string') {
+      visit((value as any).email, depth + 1);
+      return;
+    }
+    if (value !== undefined && value !== null) skipped.push(value);
+  };
+  visit(raw, 0);
+  return { emails, skipped };
+}
+
+export function normalizeRegistrationStatusEmails(raw: unknown): string[] {
+  return extractRegistrationStatusEmails(raw).emails;
+}
+
 mcpToolRegistry.register({
   name: 'get_registration_status',
   definition: {
@@ -4691,19 +4998,34 @@ Example:
     },
   },
   execute: async (args: any, context: any) => {
-    const emails = Array.isArray(args?.emails)
-      ? args.emails
-          .filter((e: unknown) => typeof e === 'string')
-          .map((e: string) => e.trim())
-          .filter((e: string) => e.length > 0)
-      : [];
+    // ENG-3189: 44% of calls failed with the route's 400 "emails (non-empty
+    // array of strings)" because the model passed a comma-separated string, a
+    // JSON-encoded array, or an empty list. Coerce the recoverable shapes and
+    // answer the unrecoverable one locally with an actionable message instead
+    // of a round-trip that throws.
+    const { emails, skipped } = extractRegistrationStatusEmails(args?.emails ?? args?.email);
+    const emptyMessage =
+      'get_registration_status needs at least one email. Pass `emails` as an array of email strings, e.g. { "emails": ["lead1@acme.com", "lead2@acme.com"] }. If you have no lead emails yet, fetch them first (e.g. from the CRM leads list) instead of calling this tool.';
 
-    const data = await mcpFetch({
-      method: 'POST',
-      path: '/api/crm/registration-status',
-      context: ctx(context),
-      body: { emails, includeChatSessionCount: args?.include_chat_session_count === true },
-    });
+    let data: any;
+    try {
+      // The empty case still goes to the route so its admin check answers first
+      // (non-admins get the 403, not an add-emails hint).
+      data = await mcpFetch({
+        method: 'POST',
+        path: '/api/crm/registration-status',
+        context: ctx(context),
+        body: { emails, includeChatSessionCount: args?.include_chat_session_count === true },
+      });
+    } catch (err: any) {
+      if (emails.length === 0 && /\(400\)/.test(String(err?.message ?? ''))) {
+        return { ...jsonResult({ error: emptyMessage, ...(skipped.length ? { skipped } : {}) }), isError: true };
+      }
+      throw err;
+    }
+    if (skipped.length > 0 && data && typeof data === 'object' && !Array.isArray(data)) {
+      data = { ...data, skipped, skippedNote: 'These entries held no email address and were not checked.' };
+    }
     return jsonResult(data);
   },
 });

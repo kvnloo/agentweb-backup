@@ -36,6 +36,9 @@ import { isMetaAdAccount } from '../services/metaTokenRefresh';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { metaChangeReview } from './zomaChangeReview';
+import { spendCannotRise } from './zomaSpendDirection';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import { flattenNestedCampaignCreate } from '../services/agentMode/metaCampaignCreateParams';
 import { metaPageAccessRefusalText } from './metaPageAccessRefusal';
 import { getAccessiblePageIds, getMetaPagesAccessState } from '../utils/metaAdsScope';
@@ -98,6 +101,56 @@ export interface MetaToolkitWriteDeps {
   /** ENG-2931: outcome per consumed preview token, replayed on a repeat confirm. */
   /** requestKey binds a recorded CREATE outcome to its exact request (see createRequestKey). */
   tokenOutcomes?: Map<string, { exp: number; outcome: any; requestKey?: string }>;
+  /**
+   * ENG-3358: the tracking pre-flight this write would hit, decided at preview time (no ledger
+   * row, nothing sent). Absent → the preview says nothing about tracking, and the dispatch runs
+   * the gate with no waiver, so a block still stops the launch.
+   */
+  trackingCheck?: (userId: string, dispatch: any) => Promise<{ gated: boolean; proceed: boolean; reason?: string; notes: string[] }>;
+  /** ENG-3267: shadow-only risk telemetry on PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
+}
+
+/**
+ * ENG-3267 (child of ENG-1970): map a Meta UPDATE to risk-policy changes. CREATE (always PAUSED)
+ * is not classified. `params` are the minor-unit params; `prior` is the read-back (may be null).
+ */
+export function metaWriteToCampaignChanges(
+  userId: string, accountId: string, entity: string, action: string, id: string | undefined,
+  params: Record<string, any>, prior: Record<string, any> | null,
+): CampaignChange[] {
+  if (action !== 'UPDATE' || !id) return [];
+  const base = { orgId: userId, provider: 'meta', objectId: `${accountId}:${entity}:${id}` };
+  const out: CampaignChange[] = [];
+  if (params.status === 'PAUSED') out.push({ ...base, kind: 'pause', field: 'status', value: 'PAUSED', reversible: true });
+  if (params.status === 'ACTIVE') out.push({ ...base, kind: 'activation', field: 'status', value: 'ACTIVE', reversible: true });
+  for (const field of ['daily_budget', 'lifetime_budget', 'spend_cap']) {
+    if (params[field] === undefined) continue;
+    const proposed = Number(params[field]);
+    const was = prior?.[field] == null ? NaN : Number(prior[field]);
+    // Unreadable prior counts as an increase (conservative).
+    const decrease = Number.isFinite(proposed) && Number.isFinite(was) && proposed <= was;
+    out.push({ ...base, kind: decrease ? 'budget_decrease' : 'budget_increase', field, value: params[field], reversible: true });
+  }
+  for (const field of ['bid_amount', 'bid_strategy']) {
+    if (params[field] !== undefined) out.push({ ...base, kind: 'bid_adjustment', field, value: params[field], reversible: true });
+  }
+  if (params.targeting !== undefined) out.push({ ...base, kind: 'targeting', field: 'targeting', value: null, reversible: true });
+  for (const field of ['creative_id', 'name']) {
+    if (params[field] !== undefined) out.push({ ...base, kind: 'creative_copy_edit', field, value: null, reversible: true });
+  }
+  // A schedule change can start or extend delivery.
+  for (const field of TIME_FIELDS) {
+    if (params[field] !== undefined) out.push({ ...base, kind: 'activation', field, value: params[field], reversible: true });
+  }
+  return out;
+}
+
+function defaultMetaShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
 }
 
 /**
@@ -128,9 +181,10 @@ const defaultDeps: MetaToolkitWriteDeps = {
   readBack: async (userId, accountId, entity, id) => (await ams()).readBackMetaWriteTarget(userId, accountId, entity, id),
   assertCreativeOwned: async (userId, accountId, creativeId) => (await ams()).assertToolkitMetaCreativeOwned(userId, accountId, creativeId),
   conversionLookup: async (userId, accountId) => (await ams()).toolkitMetaConversionLookup(userId, accountId),
+  trackingCheck: async (userId, d) => (await ams()).toolkitMetaTrackingCheck(userId, d),
   // Zoma-token callers: the zoma state claim routes the Meta callback back to Zoma's pages.
   connectLink: async (userId) =>
-    (await import('../services/metaConnectUrl')).buildMetaConnectUrl(userId, 'marketing', { zoma: (await import('./zomaSetupLinks')).ZOMA_MCP_SETUP }),
+    (await import('../services/metaConnectUrl')).buildMetaConnectUrl(userId, 'marketing', (await import('./zomaSetupLinks')).zomaMcpStateClaims('meta')),
   spendCeilingPolicy: () => spendCeilingPolicyFromEnv(),
   secret: () => getJwtSecret(),
   now: () => Date.now(),
@@ -377,7 +431,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   }
 
   // Currency echo + minor units, via the same normalizer the writers use.
-  let money: { params: any; confirmation: string } = { params, confirmation: '' };
+  let money: { params: any; currency?: string; confirmation: string } = { params, confirmation: '' };
   if (MONEY_FIELDS.some((f) => params[f] !== undefined)) {
     try {
       money = await deps.previewMoney(userId, accountId, params);
@@ -476,6 +530,38 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${errorText(preview)}`);
   }
 
+  /*
+   * ENG-3358: run the launch's tracking check now, so the preview states its outcome. A blocked
+   * launch is previewed as WAIVED, with the reason; approving that preview is the waiver. It is
+   * bound into the fingerprint, so a confirm whose fresh check differs from what was previewed
+   * (a waiver that was not shown, or one that no longer applies) gets PREVIEW_MISMATCH. The
+   * waiver never comes from caller params: those flags stay forbidden above.
+   */
+  let tracking: { waived: true; reason: string } | { notes: string[] } | undefined;
+  const dispatchCall = preview.metaWriteDispatch;
+  // trackingCheck itself reports `gated: false` (no I/O) for a write that starts no delivery.
+  if (deps.trackingCheck) {
+    let check: Awaited<ReturnType<NonNullable<MetaToolkitWriteDeps['trackingCheck']>>>;
+    try {
+      check = await deps.trackingCheck(userId, dispatchCall);
+    } catch (error) {
+      throw new MetaToolkitRefusal(`Could not run the Meta tracking check, so nothing was prepared or sent: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (check.gated) {
+      tracking = check.proceed
+        ? { notes: check.notes ?? [] }
+        : { waived: true, reason: check.reason || 'The tracking pre-flight blocked this launch.' };
+    }
+  }
+  const trackingLines = !tracking ? [] : 'waived' in tracking
+    ? [
+      'TRACKING CHECK WILL BE WAIVED: the Meta tracking pre-flight blocks this launch. Approving this preview launches it ' +
+        'anyway without that check, so Meta may not be able to measure conversions from it. Approving it is the ' +
+        'tracking-check override the reason below may mention; nothing else is needed. Why the check blocks it:',
+      tracking.reason,
+    ]
+    : tracking.notes;
+
   const fingerprint = previewFingerprint({
     userId, entity, action, accountId,
     campaign_id: args.campaign_id, ad_set_id: args.ad_set_id, ad_id: args.ad_id, params,
@@ -488,6 +574,9 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     // Bind the entity's configured state (not delivery state), so an approval does not apply
     // to an ad set someone else changed after the preview (targeting, status, bidding, …).
     ...(action === 'UPDATE' ? { priorState: priorStateForBinding(prior) } : {}),
+    // ENG-3358: a waiver is approved only if the previewed call carried it (the reason text can
+    // vary between fetches, so the fact of the waiver is bound, not its wording).
+    ...(tracking ? { tracking: 'waived' in tracking ? { waived: true } : { notes: tracking.notes } } : {}),
   });
   const now = deps.now();
   const secret = deps.secret();
@@ -499,11 +588,46 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     diff.length ? `Changes (current → proposed):\n${diff.join('\n')}` : '',
     params.targeting !== undefined ? 'Targeting is replaced as a whole by the proposed spec; anything not in it is removed.' : '',
     scheduleChange && prior?.status === 'ACTIVE' ? 'This ad set is ACTIVE: the new schedule can start or extend delivery (and spend) as soon as it is applied.' : '',
+    ...trackingLines,
     statusLine(action, params),
   ].filter(Boolean).join('\n');
-  const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText });
+  const review = metaChangeReview({
+    entity, action, accountId,
+    accountName: (findMetaAdAccount(accounts, accountId) as any)?.account_name,
+    params, minorParams: money.params, currency: money.currency, prior,
+    addedBidStrategy: action === 'UPDATE' && entity === 'CAMPAIGN' ? campaignBidStrategyDefault(params, prior) || undefined : undefined,
+    notes: [
+      params.targeting !== undefined ? 'The new targeting replaces the current targeting completely; anything not in it is removed.' : '',
+      scheduleChange && prior?.status === 'ACTIVE' ? 'This ad set is running: the new schedule can start or extend delivery, and spending, as soon as it is applied.' : '',
+      tracking && 'waived' in tracking ? 'Meta\'s tracking check blocks this launch. Approving launches it anyway, so Meta may not be able to measure conversions from it.' : '',
+    ],
+  });
+  // A proven cut needs no browser approval on Databricks (zomaDatabricksApproval spendCannotRise). Same classification
+  // as the shadow risk policy below; any failure to classify means it can raise spend.
+  let cannotRise = false;
+  try {
+    cannotRise = spendCannotRise(metaWriteToCampaignChanges(userId, accountId, entity, action, priorId, money.params, prior), Object.keys(params));
+  } catch {
+    cannotRise = false;
+  }
+  const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText, review, spendCannotRise: cannotRise });
 
-  if (confirm !== true) return freshPreview();
+  if (confirm !== true) {
+    // Shadow mode (ENG-3267): no standing authorization is passed; classification is telemetry only.
+    try {
+      for (const change of metaWriteToCampaignChanges(userId, accountId, entity, action, priorId, money.params, prior)) {
+        try {
+          const pending = (deps.shadowClassify ?? defaultMetaShadowClassify)(change, classifyCampaignChange(change, null));
+          if (pending) pending.catch(() => undefined);
+        } catch {
+          /* telemetry must never break a preview */
+        }
+      }
+    } catch {
+      /* telemetry must never break a preview */
+    }
+    return freshPreview();
+  }
 
   if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
     return {
@@ -524,7 +648,13 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     // Meta may have applied it, so it is UNCONFIRMED, never success and never "did not apply".
     let dispatched: { result: any; createdId?: string | null };
     try {
-      dispatched = await deps.dispatch(userId, preview.metaWriteDispatch);
+      // ENG-3358: the waiver token is minted only here — after the confirm matched a preview that
+      // stated the waiver — and the dispatcher re-verifies it against this exact write.
+      // metaLaunchGate is loaded lazily for the same reason agentModeService is (see ams above).
+      const waiverToken = tracking && 'waived' in tracking
+        ? (await import('../services/metaLaunchGate')).computeToolkitTrackingWaiverDigest(secret, dispatchCall)
+        : undefined;
+      dispatched = await deps.dispatch(userId, waiverToken ? { ...dispatchCall, tracking_waiver_token: waiverToken } : dispatchCall);
     } catch (error: unknown) {
       return {
         success: false,
@@ -552,14 +682,21 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     }
     if (!result?.success || result?.blocked || result?.throttled) {
       return {
-        status: 'FAILED', success: false, message: errorText(result),
+        status: 'FAILED', success: false, failed_step: `${action} ${entity}`, message: errorText(result),
         ...(result?.retryAfterMs ? { retry_after_ms: result.retryAfterMs } : {}),
       };
     }
 
     const id = action === 'CREATE' ? createdId : targetId(entity, args);
-    const readBack = id ? await deps.readBack(userId, accountId, entity, id).catch(() => null) : null;
-    const verification = verify(action, params, money.params, readBack);
+    let readError: string | null = id ? null : 'Meta returned no id to read back';
+    const readBack = id
+      ? await deps.readBack(userId, accountId, entity, id).catch((error: unknown) => {
+        readError = `read-back failed: ${error instanceof Error ? error.message : String(error)}`;
+        return null;
+      })
+      : null;
+    // ENG-3337: MISMATCH carries the diverging field; UNCONFIRMED carries why the read could not confirm.
+    const { verification, delta, reason } = verify(action, params, money.params, readBack);
     const base = {
       success: verification === 'CONFIRMED',
       verification,
@@ -567,6 +704,8 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
       status: readBack?.status ?? null,
       effective_status: readBack?.effective_status ?? null,
       meta_message: String(result.message ?? ''),
+      ...(delta ? { mismatch: delta } : {}),
+      ...(verification === 'UNCONFIRMED' ? { read_back_error: readError ?? reason } : {}),
     };
     if (verification === 'CONFIRMED') {
       return { ...base, message: `${action} ${entity} confirmed by read-back: id ${id}, status ${readBack!.status}${readBack!.effective_status ? ` (effective ${readBack!.effective_status})` : ''}.` };
@@ -585,38 +724,52 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   return outcome;
 }
 
-function verify(action: string, params: any, minor: any, readBack: Record<string, any> | null): WriteVerification {
-  if (!readBack) return 'UNCONFIRMED';
+interface ReadBackVerdict {
+  verification: WriteVerification;
+  delta?: { field: string; requested: unknown; actual: unknown };
+  reason?: string;
+}
+
+function verify(action: string, params: any, minor: any, readBack: Record<string, any> | null): ReadBackVerdict {
+  const unconfirmed = (reason: string): ReadBackVerdict => ({ verification: 'UNCONFIRMED', reason });
+  const mismatch = (field: string, requested: unknown, actual: unknown): ReadBackVerdict =>
+    ({ verification: 'MISMATCH', delta: { field, requested, actual } });
+  const absent = (field: string) => unconfirmed(`${field} was absent on read-back`);
+  if (!readBack) return unconfirmed('read-back returned no object');
   const expectedStatus = action === 'CREATE' ? 'PAUSED' : params.status;
-  if (expectedStatus !== undefined && readBack.status !== expectedStatus) return 'MISMATCH';
+  // ENG-3305: an unreadable status is unverified, not a divergence.
+  if (expectedStatus !== undefined && (readBack.status === undefined || readBack.status === null)) return absent('status');
+  if (expectedStatus !== undefined && readBack.status !== expectedStatus) return mismatch('status', expectedStatus, readBack.status);
   for (const field of ['daily_budget', 'lifetime_budget', 'bid_amount', 'spend_cap'] as const) {
     if (minor?.[field] === undefined) continue;
-    if (readBack[field] === undefined || readBack[field] === null) return 'UNCONFIRMED';
-    if (Number(readBack[field]) !== Number(minor[field])) return 'MISMATCH';
+    if (readBack[field] === undefined || readBack[field] === null) return absent(field);
+    if (Number(readBack[field]) !== Number(minor[field])) return mismatch(field, minor[field], readBack[field]);
   }
-  if (action !== 'UPDATE') return 'CONFIRMED';
+  if (action !== 'UPDATE') return { verification: 'CONFIRMED' };
   for (const field of ['bid_strategy', 'name', 'creative_id'] as const) {
     if (params[field] === undefined) continue;
-    if (readBack[field] === undefined || readBack[field] === null) return 'UNCONFIRMED';
-    if (String(readBack[field]) !== String(params[field])) return 'MISMATCH';
+    if (readBack[field] === undefined || readBack[field] === null) return absent(field);
+    if (String(readBack[field]) !== String(params[field])) return mismatch(field, params[field], readBack[field]);
   }
   for (const field of TIME_FIELDS) {
     if (params[field] === undefined) continue;
-    if (!readBack[field]) return 'UNCONFIRMED';
+    if (!readBack[field]) return absent(field);
     const got = Date.parse(readBack[field]);
     const want = Date.parse(params[field]);
-    if (Number.isNaN(got) || Number.isNaN(want)) return 'UNCONFIRMED';
-    if (got !== want) return 'MISMATCH';
+    if (Number.isNaN(got) || Number.isNaN(want)) return unconfirmed(`${field} could not be parsed on read-back`);
+    if (got !== want) return mismatch(field, params[field], readBack[field]);
   }
   if (params.targeting !== undefined) {
-    if (!readBack.targeting || typeof readBack.targeting !== 'object') return 'UNCONFIRMED';
-    if (!targetingApplied(params.targeting, readBack.targeting)) return 'MISMATCH';
+    if (!readBack.targeting || typeof readBack.targeting !== 'object') return absent('targeting');
+    if (!targetingApplied(params.targeting, readBack.targeting)) return mismatch('targeting', params.targeting, readBack.targeting);
     // A full replacement that leaves out a list (e.g. drops all exclusions) must remove it.
     for (const key of REMOVABLE_TARGETING_LISTS) {
-      if (params.targeting[key] === undefined && Array.isArray(readBack.targeting[key]) && readBack.targeting[key].length) return 'MISMATCH';
+      if (params.targeting[key] === undefined && Array.isArray(readBack.targeting[key]) && readBack.targeting[key].length) {
+        return mismatch(`targeting.${key}`, null, readBack.targeting[key]);
+      }
     }
   }
-  return 'CONFIRMED';
+  return { verification: 'CONFIRMED' };
 }
 
 /**

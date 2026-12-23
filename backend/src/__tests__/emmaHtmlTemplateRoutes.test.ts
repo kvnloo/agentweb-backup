@@ -179,3 +179,95 @@ describe('running Emma', () => {
     expect(res.body.message).toBe('The template could not be saved. Try again later.');
   });
 });
+
+describe('public template names', () => {
+  const lists = (own: unknown, shared: unknown) => mockGetSetting.mockImplementation(async (name: string) => {
+    const value = name === 'templates_public' ? shared : own;
+    return value === null ? null : { settingName: name, settingValue: typeof value === 'string' ? value : JSON.stringify(value) };
+  });
+
+  it.each(['multi_campaign_performance_report', 'MULTI_CAMPAIGN_PERFORMANCE_REPORT'])('refuses %s with 409 before any model call', async (template_name) => {
+    lists(null, [{ template_id: 'public-1', template_name: ' Multi_Campaign_Performance_Report ' }]);
+    const res = await post({ ...VALID, template_name });
+    expect(res.status).toBe(409);
+    expect(res.body.message).toBe(`AgentWeb already provides a template named "${template_name}". Choose another name.`);
+    expect(mockExecute).not.toHaveBeenCalled();
+  });
+
+  const at = (...codes: number[]) => String.fromCodePoint(...codes);
+  it.each([
+    ['a word joiner after it', `Weekly Report${at(0x2060)}`],
+    ['a soft hyphen inside it', `Week${at(0xad)}ly Report`],
+    ['an emoji selector and a tag character', `Weekly Report${at(0xfe0f, 0xe0041)}`],
+    ['a Hangul filler', `Weekly${at(0x3164)} Report`],
+    ['a non-breaking space', `Weekly${at(0xa0)}Report`],
+    ['a wide space', `Weekly${at(0x2003)}Report`],
+    ['two spaces', 'Weekly  Report'],
+    ['a full-width first letter', `${at(0xff37)}eekly Report`],
+  ])('refuses a public name written with %s', async (_label, template_name) => {
+    lists(null, [{ template_id: 'public-2', template_name: 'Weekly Report' }]);
+    const res = await post({ ...VALID, template_name });
+    expect(res.status).toBe(409);
+    expect(res.body.message).toMatch(/^AgentWeb already provides a template named/);
+    expect(mockExecute).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['an accent split off by a word joiner', `Cafe${String.fromCodePoint(0x2060, 0x301)} menu`],
+    ['a blank braille pattern for the space', `Caf${String.fromCodePoint(0xe9)}${String.fromCodePoint(0x2800)}menu`],
+    ['a blank braille pattern after it', `Caf${String.fromCodePoint(0xe9)} menu${String.fromCodePoint(0x2800)}`],
+  ])('refuses an accented public name written with %s', async (_label, template_name) => {
+    lists(null, [{ template_id: 'public-3', template_name: `Caf${String.fromCodePoint(0xe9)} menu` }]);
+    const res = await post({ ...VALID, template_name });
+    expect(res.status).toBe(409);
+    expect(mockExecute).not.toHaveBeenCalled();
+  });
+
+  it('compares the caller\'s own names the same way', async () => {
+    lists([{ template_id: 'mine', template_name: 'Welcome email' }], null);
+    const res = await post({ ...VALID, template_name: `Welcome${String.fromCodePoint(0xa0)}email` });
+    expect(res.status).toBe(409);
+    expect(res.body.message).toMatch(/already exists/);
+    expect(mockExecute).not.toHaveBeenCalled();
+  });
+
+  it('lets another name through', async () => {
+    lists([], [{ template_id: 'public-1', template_name: 'multi_campaign_performance_report' }]);
+    mockExecute.mockResolvedValue(OK_RESULT);
+    expect((await post(VALID)).status).toBe(200);
+    expect(mockExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['not json', '{"a":1}'])('saves when the public setting is not a list (%s): it shows no public templates', async (shared) => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    lists([], shared);
+    mockExecute.mockResolvedValue(OK_RESULT);
+    expect((await post(VALID)).status).toBe(200);
+    expect(warn).toHaveBeenCalledWith('[emma new-html-template] templates_public is not a list: no public names compared');
+    warn.mockRestore();
+  });
+
+  it('fails when the public setting cannot be read, and runs nothing', async () => {
+    const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+    mockGetSetting.mockImplementation(async (name: string) => {
+      if (name === 'templates_public') throw new Error('read failed');
+      return null;
+    });
+    const res = await post(VALID);
+    expect(res.status).toBe(500);
+    expect(res.body.message).toBe('The template could not be saved. Try again later.');
+    expect(mockExecute).not.toHaveBeenCalled();
+    error.mockRestore();
+  });
+
+  it.each([
+    ['a dotted capital I against a plain i', `${String.fromCodePoint(0x130)}stanbul Report`, 'istanbul Report'],
+    ['a plain i with a dot written above it', 'multi_report', `mult${'i'}${String.fromCodePoint(0x307)}_report`],
+    ['a j with a dot written above it', 'project report', `proj${String.fromCodePoint(0x307)}ect report`],
+  ])('refuses %s', async (_label, publicName, template_name) => {
+    lists(null, [{ template_id: 'public-4', template_name: publicName }]);
+    const res = await post({ ...VALID, template_name });
+    expect(res.status).toBe(409);
+    expect(mockExecute).not.toHaveBeenCalled();
+  });
+});

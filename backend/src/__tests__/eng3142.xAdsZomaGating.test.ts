@@ -116,7 +116,7 @@ describe('ENG-3142 gateway (flag on)', () => {
   });
 
   it('two connected X accounts without account_id is ambiguous', () => {
-    expect(resolveProviderAccount(X_ADS_PROVIDER, [xAccount('a1'), xAccount('a2')] as any, undefined, NOW))
+    expect(resolveProviderAccount(X_ADS_PROVIDER, [xAccount('a1'), xAccount('a2')] as any, undefined, NOW, 'u1'))
       .toMatchObject({ ok: false, kind: 'ambiguous', message: 'Multiple X Ads accounts are connected; pass account_id.' });
   });
 

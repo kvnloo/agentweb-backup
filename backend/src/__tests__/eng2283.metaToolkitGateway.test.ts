@@ -57,6 +57,15 @@ const call = (deps: MetaToolkitGatewayDeps, extra: Record<string, unknown> = {})
   handleMetaToolkitCall({ authorization: 'Bearer aw_good', toolName: 'list_meta_ads_campaigns', args: {}, ...extra }, deps);
 
 describe('ENG-2283 Meta Toolkit gateway', () => {
+  it.each(['call_meta_marketing_api', 'meta_ads_read', 'zoma_audiences_write'])('ENG-3463 non-text action on %s is a refusal, not a TypeError', async toolName => {
+    const deps = makeDeps();
+    const err = await call(deps, { toolName, args: { entity_type: 'CAMPAIGN', action: { toString: 1 } } }).catch(e => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(TypeError);
+    expect(err.message).toContain('action must be a string');
+    expect(deps.execute).not.toHaveBeenCalled();
+    expect(deps.recordUsage).not.toHaveBeenCalled();
+  });
   it.each(['passthrough', 'retry', 'cap', 'write'])('ENG-2977 gateway bounded BUC: %s', async mode => {
     const original = global.fetch;
     const mocked = jest.fn().mockImplementation(async () => {

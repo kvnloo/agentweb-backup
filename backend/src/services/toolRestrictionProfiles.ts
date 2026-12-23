@@ -36,6 +36,8 @@ export const SHARE_VISITOR_BLOCKED_TOOLS: ReadonlySet<string> = new Set([
   'release_hot_lead_call_number',
   'start_hot_lead_call_verification',
   'confirm_hot_lead_call_verification',
+  // ENG-3401: the outreach pause acts on the owner's whole account; a visitor is not acting for the owner.
+  'pause_outreach',
   'list_smartlead_campaigns',
   'get_smartlead_campaign_stats',
   'preview_smartlead_push',
@@ -45,10 +47,21 @@ export const SHARE_VISITOR_BLOCKED_TOOLS: ReadonlySet<string> = new Set([
   'resume_smartlead_push',
   'cancel_smartlead_push',
   'release_leads_from_smartlead',
+  // Lemlist: the owner's own Lemlist account (a visitor runs as the owner); adding contacts and changing a campaign are approval-card gated too.
+  'list_lemlist_campaigns',
+  'get_lemlist_campaign_sequence',
+  'list_lemlist_senders',
+  'get_lemlist_campaign_stats',
+  'get_lemlist_campaign_reply_settings',
+  'update_lemlist_campaign_reply_settings',
+  'preview_lemlist_push',
+  'start_lemlist_push',
   // A Luma key can be shared with the whole org (ENG-2737). A share-link visitor runs as the link's owner, so these would reach
   // every org-shared key, guests' registration answers and phone numbers included.
   'luma_list_events',
   'luma_get_guests',
+  // ENG-2491: the StackAdapt token is org-shared, so a visitor running as the owner would read the org's ad account.
+  'call_stackadapt_reporting_api',
   'save_org_memory',
   'delete_org_memory',
   'save_memory',
@@ -135,6 +148,7 @@ export const SHARE_VISITOR_SENSITIVE_TOOLS: ReadonlySet<string> = new Set<string
   'report_product_issues', // a feature request becomes a PUBLIC Featurebase post authored as the owner (a duplicate votes and comments as the owner); also emails AgentWeb's founders
   'write_clickup_doc', // a doc or page in the owner's ClickUp workspace, as the owner
   'create_clickup_task', // a task in any list of the owner's ClickUp, with assignees
+  'update_clickup_task', // edits/moves any existing task in the owner's ClickUp (ENG-3230)
   'coding_agent', // pushes code to the owner's PUBLIC preview branch, which the owner's next publish ships
   'generate_landing_page', // deploys a LIVE page (onto the owner's existing site by default), can open a lead list to public submissions and locks the owner's site mode
   'duplicate_landing_page', // regenerates and deploys a live copy

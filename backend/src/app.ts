@@ -3,6 +3,7 @@ import { registerHotLeadCallProcessor } from './services/hotLeadCallService';
 import { evaluationAdminRoutes } from './routes/evaluation';
 import { evaluationHttpBoundary } from './middleware/evaluation';
 import express from "express";
+import { createOpenAiAppsChallengeRouter } from "./routes/openaiAppsChallenge";
 import nodePath from "path";
 import cors from "cors";
 import passport from "passport";
@@ -14,10 +15,13 @@ import adminRoutes from "./routes/admin";
 import adminUsageRoutes from "./routes/adminUsage";
 import adminZomaScoreboardRoutes from "./routes/adminZomaScoreboard";
 import adminZomaReferralsRoutes from "./routes/adminZomaReferrals";
+import adminHubspotActivityRoutes from "./routes/adminHubspotActivitySync";
+import adminKnowledgeApiKeysRoutes from "./routes/adminKnowledgeApiKeys";
 import mcpUsageAdminRoutes from "./routes/mcpUsageAdmin";
 import adminV0CreditsRoutes from "./routes/adminV0Credits";
 import adminVendorRatesRoutes from "./routes/adminVendorRates";
 import adminCustomSubscriptionLinksRoutes from "./routes/adminCustomSubscriptionLinks";
+import clientAllowanceAdminRoutes from "./routes/clientAllowanceAdmin";
 import internalUsageRoutes from "./routes/internalUsage";
 import configRouter from "./routes/config";
 import browserCookiesRouter from "./routes/browserCookies";
@@ -30,6 +34,7 @@ import stripeConnectRoutes from "./routes/stripeConnect";
 import brandRoutes from "./routes/brand";
 import marketStrategyRoutes from "./routes/marketStrategy";
 import slackRoutes from "./routes/slack";
+import agentSuiteClaimRoutes from "./routes/agentSuiteClaim";
 import teamsRoutes from "./routes/teamsMessages";
 import approvalDeskRoutes from "./routes/approvalDesk";
 import metaRoutes from "./routes/meta";
@@ -48,6 +53,7 @@ import gtmPlanRoutes from "./routes/gtmPlan";
 import crmRoutes from "./routes/crm";
 import crmCompaniesRoutes from "./routes/crmCompanies";
 import sequenceRoutes from "./routes/sequences";
+import callListExportRoutes from "./routes/callListExport";
 import crmPublicRoutes from "./routes/crmPublic";
 import subscriptionRoutes from "./routes/subscription";
 import booksRoutes from "./routes/books";
@@ -57,8 +63,13 @@ import outlookAuthRoutes from "./routes/outlookAuth";
 import calendlyAuthRoutes from "./routes/calendlyAuth";
 import lumaAuthRoutes from "./routes/lumaAuth";
 import smartleadAuthRoutes from "./routes/smartleadAuth";
+import stackadaptAuthRoutes from "./routes/stackadaptAuth";
 import smartleadPushRoutes from "./routes/smartleadPush";
+import outreachPauseRoutes from "./routes/outreachPause";
 import smartleadWebhookRoutes, { smartleadWebhookPreParse } from "./routes/smartleadWebhook";
+import lemlistAuthRoutes from "./routes/lemlistAuth";
+import lemlistRoutes from "./routes/lemlist";
+import lemlistWebhookRoutes, { lemlistWebhookPreParse } from "./routes/lemlistWebhook";
 import googleDriveAuthRoutes from "./routes/googleDriveAuth";
 import twitterAuthRoutes from "./routes/twitterAuth";
 import metaAuthRoutes from "./routes/metaAuth";
@@ -87,6 +98,7 @@ import hubspotAuthRoutes from "./routes/hubspotAuth";
 import attioAuthRoutes from "./routes/attioAuth";
 import crmSyncRoutes from "./routes/crmSync";
 import adsThresholdsRoutes from "./routes/adsThresholds";
+import paidAdsDashboardRoutes from "./routes/paidAdsDashboard";
 import outcomeLedgerRoutes from "./routes/outcomeLedger";
 import crmWebhookRoutes from "./routes/crmWebhook";
 import mcpServersRoutes, { mcpOAuthPublicRouter } from "./routes/mcpServers";
@@ -234,6 +246,9 @@ app.use((req, res, next) => {
   next();
 });
 
+// OpenAI plugin directory domain verification (public token, plain text, no auth)
+app.use(createOpenAiAppsChallengeRouter());
+
 // Initialize MCP Server routes BEFORE global body parsers
 setupMcpServer(app);
 
@@ -375,6 +390,7 @@ app.use("/api/stripe/connect/webhook", express.raw({ type: "application/json" })
 app.use("/api/webhooks/hubspot", express.raw({ type: "application/json" }));
 app.use("/api/webhooks/calendly", express.raw({ type: "application/json" })); // raw body needed for HMAC signature verification
 app.use("/api/webhooks/smartlead", ...smartleadWebhookPreParse); // ENG-673: token check first, then the capped raw body (see the route for why the order matters)
+app.use("/api/webhooks/lemlist", ...lemlistWebhookPreParse); // Lemlist: token check first, then the capped raw body (same reason as Smartlead)
 app.use("/api/webhooks/attio", express.raw({ type: "application/json" })); // raw body needed for Attio-Signature HMAC verification
 // Linear webhook (bug-resolve bridge) needs raw body for HMAC signature verification — before express.json().
 app.use("/api/integrations/linear/webhook", express.raw({ type: "application/json" }));
@@ -460,12 +476,15 @@ app.use("/api/schedules", scheduleRoutes);
 app.use("/api/admin/agent-runs", authenticateAgentRunsSecretOrAdmin(agentRunsRoutes));
 app.use("/api/admin", adminZomaScoreboardRoutes);
 app.use("/api/admin", adminZomaReferralsRoutes);
+app.use("/api/admin", adminHubspotActivityRoutes); // HubSpot activity sync: per-account settings, status, kill switch (authenticateToken + isAdmin inside)
+app.use("/api/admin", adminKnowledgeApiKeysRoutes); // ENG-3250: admin-minted knowledge keys (authenticateToken + isAdmin inside)
 app.use("/api/admin", adminRoutes);
 app.use("/api/admin", adminUsageRoutes);
 app.use("/api/admin", mcpUsageAdminRoutes);
 app.use("/api/admin", adminV0CreditsRoutes);
 app.use("/api/admin", adminVendorRatesRoutes);
 app.use("/api/admin", adminCustomSubscriptionLinksRoutes);
+app.use("/api/admin", clientAllowanceAdminRoutes); // ENG-528: read-only (GET) allowance inspection
 app.use("/api/internal", internalUsageRoutes);
 // ENG-2109: MCP endpoint for claude -p sessions this backend spawned. Local-only; see routes/toolBridge.ts.
 app.use("/internal/tool-bridge", createToolBridgeRouter(toolBridgeMcp));
@@ -493,6 +512,8 @@ app.use("/api/html-templates", authenticateToken, htmlTemplatesRoutes);
 app.use("/api/domains", domainRoutes);
 app.use("/api/market-strategy", marketStrategyRoutes);
 app.use("/api/slack", slackRoutes);
+// ENG-3295: AgentSuite agent reply claim lock (service secret, dark behind SLACK_START_PROVISION_ENABLED).
+app.use("/api/agentsuite", agentSuiteClaimRoutes);
 // ENG-272: Teams' Bot Framework endpoint authenticates with a bearer JWT, not an HMAC over the
 // raw bytes, and CloudAdapter reads the parsed body — so this belongs here, after
 // express.json(), and NOT in the raw-body block above with Slack and WhatsApp.
@@ -514,6 +535,7 @@ app.use("/api/messaging-channels", messagingChannelsRoutes);
 app.use("/api/approval-requests", approvalRequestsRoutes);
 app.use("/api/webhooks/calendly", calendlyWebhookRoutes);
 app.use("/api/webhooks/smartlead", smartleadWebhookRoutes); // ENG-673: no user auth; the URL token proves the caller (see the route)
+app.use("/api/webhooks/lemlist", lemlistWebhookRoutes); // Lemlist: no user auth; the URL token proves the caller (see the route)
 app.use("/api/webhooks/unipile", unipileWebhookRoutes);
 registerConversionRelayProcessor();
 registerLeadNotificationProcessor();
@@ -529,8 +551,10 @@ app.use("/api/crm", crmWebhookRoutes);  // per-list webhook URLs — must be aft
 // mounted BEFORE crmRoutes which applies authenticateToken to everything.
 import apolloWebhookRoutes from "./routes/apolloWebhook";
 app.use("/api/crm/webhooks/apollo", apolloWebhookRoutes);
+app.use("/api/outreach-pause", outreachPauseRoutes); // ENG-3401: account-level outreach pause (agents may pause; only an owner or admin resumes)
 app.use("/api/crm/smartlead-push", smartleadPushRoutes);  // before the main crm routes
 app.use("/api/crm/sequences", sequenceRoutes);
+app.use("/api/crm/call-list", callListExportRoutes); // call list export (sequence or lists, with outreach status); before the main crm routes
 app.use("/api/crm/companies", crmCompaniesRoutes);
 app.use("/api/crm", crmRoutes);
 // ENG-1100 — caller-scoped, Super Premium-gated recap read paths (ENG-711 consumer).
@@ -539,6 +563,7 @@ app.use("/api/recap", recapRoutes);
 // ENG-918 — per-account ads-detection thresholds. Every route authenticates and re-derives
 // ad-account ownership from the caller's own connected accounts; see the route file's header.
 app.use("/api/ads-thresholds", adsThresholdsRoutes);
+app.use("/api/ads/dashboard", paidAdsDashboardRoutes);
 // ENG-1550 — outcome ledger. Read is owner-scoped like ads-thresholds; record/score are
 // admin-only — a recommendation is the agent's own prediction, not a customer-set value. See the
 // route file's header.
@@ -553,6 +578,9 @@ app.use("/api/oauth/outlook", outlookAuthRoutes);
 app.use("/api/oauth/calendly", calendlyAuthRoutes);
 app.use("/api/oauth/luma", lumaAuthRoutes);
 app.use("/api/oauth/smartlead", smartleadAuthRoutes);
+app.use("/api/oauth/stackadapt", stackadaptAuthRoutes); // ENG-2491: connect/validate/disconnect for read-only reporting
+app.use("/api/oauth/lemlist", lemlistAuthRoutes); // Lemlist integration (off unless LEMLIST_INTEGRATION_ENABLED=true)
+app.use("/api/lemlist", lemlistRoutes);
 app.use("/api/oauth/google-drive", googleDriveAuthRoutes);
 app.use("/api/oauth/twitter", twitterAuthRoutes);
 app.use("/api/oauth/meta", metaAuthRoutes);

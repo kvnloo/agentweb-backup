@@ -7,8 +7,10 @@ import { refreshCalendlyAccessToken } from './calendlyAuth';
 import { registerProcessor, updateJobPayload } from '../services/asyncJobQueue';
 import { CALENDLY_WEBHOOK_CLEANUP_SOURCE, CalendlyWebhookCleanupPayload, queueCalendlyWebhookCleanup, getOrphanedCalendlyWebhook, recordOrphanedCalendlyWebhook } from '../services/calendlyWebhookCleanupQueue';
 import { getTokenStatus, formatExpiryMessage } from '../utils/tokenUtils';
-import { describeMetaAdsCapability } from '../utils/metaAdsScope';
+import { describeMetaAdsConnectionStatus } from '../utils/metaAdsConnectionStatus';
+import { describeDeadLogin } from '../utils/deadLoginStatus';
 import { linkedInOutreachService } from '../services/linkedInOutreachService';
+import { findOwnUnipileAccount, planUnipileDisconnect } from '../services/unipileAccountOwnership';
 import { FathomApiService } from '../services/fathomApiService';
 import { getAllowedConnectedAccounts } from '../services/subscriptionService';
 import { withConnectedPlatforms } from '../utils/visibleConnectedPlatforms';
@@ -41,10 +43,14 @@ export async function canCallerDisconnectAccount(userId: string, platform: strin
     return { allowed: true };
   }
 
-  const matchingAccounts = (user.connected_accounts || []).filter((account: any) => {
-    if (account.platform !== platform) return false;
-    return accountId ? account.account_id === accountId : true;
-  });
+  // ENG-2840: revoking at Unipile cuts off every row that names the account, so a disconnect
+  // of one row is judged on all of them.
+  const matchingAccounts: any[] = platform === 'unipile' && accountId
+    ? planUnipileDisconnect(user.connected_accounts || [], accountId).affected
+    : (user.connected_accounts || []).filter((account: any) => {
+      if (account.platform !== platform) return false;
+      return accountId ? account.account_id === accountId : true;
+    });
 
   const hasOrgSharedAccount = matchingAccounts.some((account: any) => account.sharedWithOrg === true);
   if (!hasOrgSharedAccount) {
@@ -305,11 +311,14 @@ router.get('/connected-accounts', authenticateToken, async (req: any, res) => {
     const accountsWithStatus = accounts.map(acc => {
       let status: string;
       let expiryMessage: string;
+      let adAccountAccessNeeded = false;
 
       // Meta ad accounts only, and only when we can prove the answer — the same
       // annotation the agent's list_connected_accounts tool reports, so the model
       // and the account owner can never be told two different things (ENG-1158).
-      const adsCapability = describeMetaAdsCapability(acc as any);
+      const metaStatus = describeMetaAdsConnectionStatus(acc as any);
+      const deadLogin = describeDeadLogin(acc);
+      const adsCapability = metaStatus.capability;
 
       if (acc.platform === 'unipile') {
         // Unipile manages credentials; use the real status from their API
@@ -324,48 +333,17 @@ router.get('/connected-accounts', authenticateToken, async (req: any, res) => {
         const isDisconnected = liveStatus === false;
         status = isDisconnected ? 'disconnected' : 'active';
         expiryMessage = isDisconnected ? 'Disconnected — please reconnect' : 'Connected';
-      } else if (acc.platform === 'twitter' && (acc.config as any).needs_reconnect) {
-        // Refresh token was revoked or permanently expired on X's side — the user
-        // must re-authorise via OAuth. Treat as disconnected so the UI shows the
-        // reconnect prompt instead of a misleading "Connected" badge.
-        status = 'disconnected';
-        expiryMessage = 'Reconnect required — X revoked the token';
-      } else if (acc.platform === 'hubspot' && (acc.config as any).needs_reconnect) {
-        // Same as X above: HubSpot rejected the refresh token, so the stored grant is
-        // dead. Without this branch the row falls through to the generic
-        // `hasRefreshToken ? 'active'` case and reports "Connected" forever, because
-        // holding a refresh_token is all that case checks — it never learns the token
-        // stopped working. That is exactly how one portal read "Active · Connected"
-        // for 97 days while every CRM sync against it returned 401.
-        status = 'disconnected';
-        expiryMessage = 'Reconnect required — HubSpot revoked the token';
-      } else if (acc.platform === 'luma' && (acc.config as any).needs_reconnect) {
-        // Luma rejected the calendar API key (revoked, or the Plus plan lapsed) — see
-        // emma/lumaTools.ts, which sets this flag when a call comes back 401.
-        status = 'disconnected';
-        expiryMessage = 'Reconnect required — Luma rejected the API key';
-      } else if (acc.platform === 'smartlead' && (acc.config as any).needs_reconnect) {
-        // Smartlead rejected the API key (revoked, or the plan lapsed below Pro) — see
-        // services/smartleadConnection.ts, which sets this flag after a probe confirms it.
-        status = 'disconnected';
-        expiryMessage = 'Reconnect required — Smartlead rejected the API key';
-      } else if (adsCapability.ads_capable === false) {
-        // The token is valid and unexpired, but the Meta account never granted (or
-        // has since lost) ads_read/ads_management, so this ad account cannot serve
-        // the only thing it exists for. Reporting it as "Connected" is what let a
-        // multi-day zero-data reporting outage go unnoticed (ENG-1158) — surface it
-        // as needing reconnection so the row shows the Reconnect action.
-        status = 'disconnected';
-        expiryMessage = 'Reconnect required — Meta Ads permission not granted';
-      } else if (
-        adsCapability.can_create_ads === false &&
-        ((acc.config as any).refresh_token || getTokenStatus(acc.config.token_expires_at) !== 'expired')
-      ) {
-        // ENG-2822: Page access is missing, which blocks only ad CREATION. Reads and
-        // reporting still work, so a live token stays connected but carries the reason.
-        // An expired token falls through so it still reports as expired.
-        status = 'active';
-        expiryMessage = adsCapability.capability_warning || 'Connected — Facebook Page access needed to create ads';
+      } else if (deadLogin) {
+        // The platform refused the stored login. Without this the row falls through to the
+        // `hasRefreshToken ? 'active'` case below and reads "Connected" forever: that is how one
+        // HubSpot portal read "Active · Connected" for 97 days while every sync returned 401.
+        status = deadLogin.status;
+        expiryMessage = deadLogin.expiry_message;
+      } else if (metaStatus.override) {
+        // ENG-1158 / ENG-2822 / ENG-3241 — shared with the org list (ENG-3245).
+        status = metaStatus.override.status;
+        expiryMessage = metaStatus.override.expiry_message;
+        adAccountAccessNeeded = metaStatus.override.ad_account_access_needed;
       } else {
         // Accounts with a refresh token (e.g. Gmail) auto-renew — don't show the
         // short-lived access token expiry; just show them as permanently connected.
@@ -409,6 +387,9 @@ router.get('/connected-accounts', authenticateToken, async (req: any, res) => {
         // data, plus the actionable reason when it cannot. Absent entirely for
         // every other account, and for Meta records whose grant we cannot prove.
         ...adsCapability,
+        // ENG-3241: present only on a row labelled "Ad account access needed", so the
+        // portal can word its badge and hints to match without comparing sentences.
+        ...(adAccountAccessNeeded ? { ad_account_access_needed: true } : {}),
         /*
          * Google Ads only (ENG-1362). Whether this account can spend real money.
          *
@@ -512,6 +493,10 @@ router.delete('/connected-accounts/:platform', authenticateToken, async (req: an
 
     // ENG-673: take AgentWeb's event webhook off the customer's Smartlead campaigns, with the key found while it is still stored. Best effort, never blocks the removal.
     const smartleadCleanup = platform === 'smartlead' ? await prepareSmartleadEventCleanup(userId, `smartlead-${userId}`) : null;
+    // Lemlist: take AgentWeb's webhooks off the customer's Lemlist team, with the key read while it is still stored. Best effort.
+    // lemlistRuntime pulls in the CRM, alert and e-mail services, so it is loaded only when a Lemlist connection is removed.
+    // The webhooks come off first (waited for, at most 10 seconds in all, key read before the record is deleted); the record is removed whatever happens there.
+    if (platform === 'lemlist') await (await import('../services/lemlistRuntime')).removeLemlistWebhooksBeforeDisconnect(userId, `lemlist-${userId}`);
 
     await deleteAccount(userId, platform);
     if (smartleadCleanup) void cronJobRegistry.track('SmartleadEventCleanup', smartleadCleanup.run());
@@ -528,20 +513,33 @@ router.delete('/connected-accounts/:platform/:accountId', authenticateToken, asy
   const { platform, accountId } = req.params;
 
   try {
-    const disconnectGuard = await canCallerDisconnectAccount(userId, platform, accountId);
+    // ENG-2840: the Unipile delete below runs under the platform key, so only an account on
+    // the caller's own record may be named. A legacy row answers to either of its ids.
+    const unipileRow = platform === 'unipile' ? await findOwnUnipileAccount(userId, accountId) : undefined;
+    if (platform === 'unipile' && !unipileRow) {
+      return res.status(404).json({ error: 'LinkedIn account not found on your profile' });
+    }
+    const storedAccountId: string = unipileRow ? unipileRow.account_id : accountId;
+
+    const disconnectGuard = await canCallerDisconnectAccount(userId, platform, storedAccountId);
     if (!disconnectGuard.allowed) {
       return res.status(403).json({ error: disconnectGuard.error });
     }
 
     // For LinkedIn Outreach accounts, also delete from Unipile so the
     // connection is fully revoked — not just removed from our DB.
-    if (platform === 'unipile') {
-      try {
-        await linkedInOutreachService.deleteAccount(accountId);
-        console.log(`[LinkedIn Outreach] Deleted Unipile account ${accountId} for user ${userId}`);
-      } catch (unipileErr: any) {
-        // Non-fatal: log and continue with DB deletion so the user isn't stuck
-        console.warn(`[LinkedIn Outreach] Failed to delete Unipile account ${accountId}:`, unipileErr?.message);
+    if (unipileRow) {
+      // A legacy row can sit next to a later row for the same Unipile account (a reconnect
+      // adds one). Removing the old row must not revoke what the other one still uses.
+      const { providerAccountId } = planUnipileDisconnect(await getAccountsByUserId(userId), storedAccountId);
+      if (providerAccountId) {
+        try {
+          await linkedInOutreachService.deleteAccount(providerAccountId);
+          console.log(`[LinkedIn Outreach] Deleted Unipile account ${providerAccountId} for user ${userId}`);
+        } catch (unipileErr: any) {
+          // Non-fatal: log and continue with DB deletion so the user isn't stuck
+          console.warn(`[LinkedIn Outreach] Failed to delete Unipile account ${providerAccountId}:`, unipileErr?.message);
+        }
       }
     }
 
@@ -552,8 +550,10 @@ router.delete('/connected-accounts/:platform/:accountId', authenticateToken, asy
     // ENG-673: only the caller's OWN Smartlead connection (id smartlead-<userId>): an admin whose delete of a teammate's id removes nothing must not
     // strip that teammate's webhooks. Best effort, never blocks the removal.
     const smartleadCleanup = platform === 'smartlead' && accountId === `smartlead-${userId}` ? await prepareSmartleadEventCleanup(userId, accountId) : null;
+    // Same for Lemlist: only the caller's OWN connection, and the Lemlist code is loaded only then.
+    if (platform === 'lemlist' && accountId === `lemlist-${userId}`) await (await import('../services/lemlistRuntime')).removeLemlistWebhooksBeforeDisconnect(userId, accountId);
 
-    await deleteAccountById(userId, platform, accountId);
+    await deleteAccountById(userId, platform, storedAccountId);
     if (smartleadCleanup) void cronJobRegistry.track('SmartleadEventCleanup', smartleadCleanup.run());
     res.json({ success: true, message: `${platform} account ${accountId} disconnected` });
   } catch (error) {

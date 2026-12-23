@@ -72,3 +72,9 @@ export function describeMetaError(error: unknown, fallback = 'Meta request faile
   ].filter(Boolean).join(', ');
   return `${head}${user ? ` — ${user}` : ''}${ids ? ` (${ids})` : ''}`;
 }
+
+/** True when a failed Graph call has no definite answer (no response, 5xx, 408): a write may still have applied. */
+export function isMetaOutcomeUnknown(error: any): boolean {
+  const status = Number(error?.response?.status);
+  return !error?.response || status >= 500 || status === 408;
+}

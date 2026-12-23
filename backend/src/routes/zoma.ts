@@ -4,6 +4,8 @@
  *
  *   POST /api/zoma/setup              (unauthenticated) start; RFC 8628 device authorization response
  *                                     optional `ref` (body or query, /^[a-z0-9_-]{1,64}$/) for attribution
+ *                                     optional `chose` (user_named|searched|memory|in_project|unsure): how the assistant picked Zoma
+ *                                     optional TRACKING_CODE_PARAM (body or query): signup tracking code, carried unchanged into sign-up
  *   POST /api/zoma/setup/poll         {device_code[, ads_experience]} -> RFC errors, then next_step + link, then the token once
  *   POST /api/zoma/ads-experience     ENG-3128 "How familiar are you with ads?" form submit
  *   GET  /api/zoma/activate           verification page; ?user_code= -> AgentWeb sign-in + consent
@@ -19,12 +21,19 @@
  *   POST /api/zoma/token/revoke       Authorization: Bearer zoma_... -> revoked (idempotent)
  *   GET  /api/zoma/billing/checkout/:id  ENG-3131 pay link: records checkout_started, then -> Stripe Checkout
  *   GET  /api/zoma/billing/done       Stripe Checkout return for the $1 trial -> plain result page
+ *   GET  /api/zoma/plan/start         "Start your plan" on zomamcp.com -> Zoma sign-in (mcp/zomaPlanStart.ts)
+ *   GET  /api/zoma/plan/callback      sign-in result -> the same Stripe Checkout, or a page saying no plan is needed
+ *   GET  /api/zoma/approve            Databricks change-approval link -> Zoma sign-in (mcp/zomaDatabricksApproval.ts)
+ *   GET  /api/zoma/approve/callback   sign-in result -> the change to approve (the signed-in user must own it)
+ *   POST /api/zoma/approve/decision   Approve -> makes the change (or the approval code); Reject -> nothing changed
  *
  * None of these read the browser's AgentWeb session: the setup's user always comes from the
  * device item (bound at approval), named by a signed state/link.
  */
+import { zomaMessageParts, zomaPageDocument, type ZomaResultIcon } from '../services/zomaBrandKit';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { rateLimiter } from '../middleware/rateLimiter';
+import { safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import {
   answerAdsExperience,
   beginVerification,
@@ -46,6 +55,28 @@ import { completeLinkedInAdsConnect, defaultZomaLinkedInAdsDeps, selectLinkedInA
 import { logZomaSetup } from '../mcp/zomaSetupLog';
 import { linkedInAdsToolkitEnabled } from '../mcp/zomaToolDefinitions';
 import { openZomaCheckout, recordZomaCheckoutCanceled } from '../mcp/zomaBilling';
+import {
+  beginApproval,
+  completeApprovalSignIn,
+  defaultApprovalPageDeps,
+  readCookie,
+  zomaApprovalCookie,
+  ZOMA_APPROVAL_REQUEST_COOKIE,
+  ZOMA_APPROVAL_STATE_COOKIE,
+  ZOMA_APPROVAL_STATE_TTL_SEC,
+  type ApprovalPageDeps,
+  type ApprovalPageResult,
+} from '../mcp/zomaDatabricksApproval';
+import { approveAndMakeChange, defaultApprovalExecutionDeps, type ApprovalExecutionDeps } from '../mcp/zomaApprovalExecution';
+import {
+  beginZomaPlanStart,
+  completeZomaPlanStart,
+  defaultZomaPlanStartDeps,
+  readZomaPlanCookie,
+  ZOMA_PLAN_STATE_TTL_SEC,
+  zomaPlanCookie,
+  type ZomaPlanStartDeps,
+} from '../mcp/zomaPlanStart';
 import { recordWeeklyReportOptOut, verifyUnsubscribeToken } from '../mcp/zomaWeeklyReport';
 import { MEASUREMENT_UNSUBSCRIBE_CONTEXT, stopAllReportSchedules } from '../mcp/zomaReportSchedule';
 
@@ -83,27 +114,7 @@ export function linkifyHttps(text: string): string {
 // submit continues on to Stripe Checkout (or back to Meta), so that page allows those hops.
 const PICKER_FORM_ACTION = "'self' https://checkout.stripe.com https://www.facebook.com";
 
-// One stylesheet for every Zoma browser step (code entry, the ads question, account pickers, result pages).
-// Inline only: the CSP below allows inline styles and nothing external. Palette matches the Zoma weekly email.
-const ZOMA_PAGE_CSS =
-  `*{box-sizing:border-box}` +
-  `body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:1.25rem;background:#f6f8fa;color:#202124;font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;line-height:1.55}` +
-  `main{width:100%;max-width:30rem;background:#fff;border:1px solid #dadce0;border-radius:12px;padding:2rem 1.75rem;box-shadow:0 1px 3px rgba(60,64,67,.1)}` +
-  `.brand{margin:0 0 1.25rem;font-size:.8rem;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:#5f6368}` +
-  `h1{margin:0 0 .5rem;font-size:1.45rem;line-height:1.25}p{margin:.5rem 0;color:#3c4043}small{color:#5f6368}a{color:#1a73e8}` +
-  `ol{padding-left:1.25rem;color:#3c4043}li{margin:.35rem 0}form{margin:1rem 0 0}` +
-  `label{display:flex;align-items:flex-start;gap:.7rem;margin:.55rem 0;padding:.8rem .9rem;border:1px solid #dadce0;border-radius:8px;cursor:pointer}` +
-  `label:hover{border-color:#80868b}label:focus-within{outline:2px solid #1a73e8;outline-offset:1px}` +
-  `input[type=checkbox]{flex:none;width:1.1rem;height:1.1rem;margin:.2rem 0 0;accent-color:#202124}` +
-  `input.code{display:block;width:100%;margin:0 0 .75rem;padding:.65rem .75rem;border:1px solid #dadce0;border-radius:8px;font:inherit;font-size:1.25rem;letter-spacing:.15em;text-transform:uppercase}` +
-  `input.code:focus{outline:2px solid #1a73e8;border-color:transparent}` +
-  `button,a.button{display:inline-block;padding:.65rem 1.25rem;border:0;border-radius:8px;background:#202124;color:#fff;font:inherit;font-weight:600;text-decoration:none;cursor:pointer}` +
-  `button:hover,a.button:hover{background:#3c4043}a.button{margin-top:.5rem}` +
-  `button.choice{display:block;width:100%;margin:.55rem 0;padding:.9rem 1rem;border:1px solid #dadce0;background:#fff;color:#202124;font-weight:500;text-align:left}` +
-  `button.choice:hover{border-color:#202124;background:#f6f8fa}` +
-  `@media(max-width:30rem){main{padding:1.5rem 1.25rem}}`;
-
-function page(res: Response, status: number, title: string, body: string, formAction = "'self'") {
+function page(res: Response, status: number, title: string, body: string, formAction = "'self'", icon?: ZomaResultIcon) {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Security-Policy', `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}`);
   // Not no-referrer: under that policy browsers send `Origin: null` on the picker's form POST, and
@@ -113,16 +124,33 @@ function page(res: Response, status: number, title: string, body: string, formAc
   return res
     .status(status)
     .type('html')
-    .send(
-      `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
-        `<title>${escapeHtml(title)}</title><style>${ZOMA_PAGE_CSS}</style></head>` +
-        `<body><main><p class="brand">Zoma</p><h1>${escapeHtml(title)}</h1>${body}</main></body></html>`,
-    );
+    .send(zomaPageDocument(title, body, icon));
+}
+
+// Meta ad account status, labelled and coloured as Emma's portal picker does (MetaAdAccountModal):
+// active is good, disabled and closed are bad, everything else (including unknown codes) is a caution.
+const META_ACCOUNT_STATUS_LABELS: Record<number, string> = {
+  1: 'Active',
+  2: 'Disabled',
+  3: 'Unsettled',
+  7: 'Pending Review',
+  8: 'Pending Settlement',
+  9: 'In Grace Period',
+  100: 'Pending Closure',
+  101: 'Closed',
+};
+const META_ACCOUNT_ACTIVE = 1;
+
+function accountStatusHtml(status: number | undefined): string {
+  if (typeof status !== 'number') return '';
+  const label = META_ACCOUNT_STATUS_LABELS[status] ?? 'Unknown';
+  const tone = status === META_ACCOUNT_ACTIVE ? 'good' : status === 2 || status === 101 ? 'bad' : 'other';
+  return ` · <span class="status status-${tone}">${escapeHtml(label)}</span>`;
 }
 
 function codeForm(message?: string) {
   return (
-    (message ? `<p>${escapeHtml(message)}</p>` : '<p>Enter the code your agent showed you to connect Zoma to your AgentWeb account.</p>') +
+    (message ? `<p>${escapeHtml(message)}</p>` : '<p>Enter the code your agent showed you to connect Zoma to your account.</p>') +
     `<form method="get" action="activate"><input class="code" name="user_code" placeholder="XXXX-XXXX" autocomplete="off" autofocus required><button type="submit">Continue</button></form>`
   );
 }
@@ -145,26 +173,38 @@ function renderStep(res: Response, step: BrowserStep, req?: Request) {
     );
   }
   if (step.kind === 'pick_account') {
+    // Pre-check the first active account so a disabled or closed one is never picked by default;
+    // with none active, the first account as before. Every account stays selectable.
+    const preChecked = Math.max(0, step.accounts.findIndex((a) => a.account_status === META_ACCOUNT_ACTIVE));
     const options = step.accounts
       .map(
         (a, i) =>
-          `<label><input type="checkbox" name="account_id" value="${escapeHtml(a.account_id)}"${i === 0 ? ' checked' : ''}> ` +
-          `<span>${escapeHtml(a.name || a.account_id)} <small>(${escapeHtml(a.account_id)}${a.currency ? `, ${escapeHtml(a.currency)}` : ''})</small></span></label>`,
+          `<label><input type="checkbox" name="account_id" value="${escapeHtml(a.account_id)}"${i === preChecked ? ' checked' : ''}> ` +
+          `<span>${escapeHtml(a.name || a.account_id)} <small>(${escapeHtml(a.account_id)}${a.currency ? `, ${escapeHtml(a.currency)}` : ''})${accountStatusHtml(a.account_status)}</small></span></label>`,
       )
       .join('');
+    const lead = step.message ?? (step.confirm ? '' : 'Pick the Meta ad account(s) Zoma should manage.');
+    // A page that connects into a named Zoma account shows the name on its own, then the warning, then the list.
+    const confirm = step.confirm
+      ? `<p>To this Zoma account</p><p class="account">${escapeHtml(step.confirm.zomaAccount)}</p>` +
+        `<p class="warn">${escapeHtml(step.confirm.warning)}</p><p class="group">Ad accounts to connect</p>`
+      : '';
     return page(
       res,
       200,
-      'Choose your ad account',
-      (step.message ? `<p><strong>${escapeHtml(step.message)}</strong></p>` : '<p>Pick the Meta ad account(s) Zoma should manage.</p>') +
+      step.title ?? 'Choose your ad account',
+      (lead ? `<p${step.alert ? ' class="alert"' : ''}>${escapeHtml(lead)}</p>` : '') +
+        confirm +
         `<form method="post" action="${escapeHtml(step.action)}"><input type="hidden" name="t" value="${escapeHtml(step.token)}">${options}` +
-        `<p><button type="submit">${escapeHtml(step.submitLabel ?? 'Continue')}</button></p></form>`,
+        `<p><button type="submit">${escapeHtml(step.submitLabel ?? 'Continue')}</button></p></form>` +
+        (step.note ? `<p class="fine">${escapeHtml(step.note)}</p>` : ''),
       PICKER_FORM_ACTION,
     );
   }
+  const { body, next } = zomaMessageParts(step.message);
   const retry = step.retryUrl ? `<p><a class="button" href="${escapeHtml(step.retryUrl)}">${escapeHtml(step.retryLabel ?? 'Try again')}</a></p>` : '';
   const steps = step.steps?.length ? `<ol>${step.steps.map((s) => `<li>${linkifyHttps(s)}</li>`).join('')}</ol>` : '';
-  return page(res, step.status, step.title, `<p>${escapeHtml(step.message)}</p>${steps}${retry}`);
+  return page(res, step.status, step.title, `${body}${steps}${retry}${next}`);
 }
 
 function failPage(res: Response, step: string, error: unknown) {
@@ -177,6 +217,9 @@ export function createZomaRouter(
   googleDeps: ZomaGoogleDeps = defaultZomaGoogleDeps,
   billingDeps?: Parameters<typeof openZomaCheckout>[1],
   linkedInDeps: ZomaLinkedInAdsDeps = defaultZomaLinkedInAdsDeps,
+  planDeps: ZomaPlanStartDeps = defaultZomaPlanStartDeps,
+  approvalDeps: ApprovalPageDeps = defaultApprovalPageDeps,
+  approvalExecutionDeps: ApprovalExecutionDeps = { ...defaultApprovalExecutionDeps, now: approvalDeps.now, secret: approvalDeps.secret },
 ): Router {
   const router = Router();
 
@@ -184,7 +227,13 @@ export function createZomaRouter(
     try {
       res.setHeader('Cache-Control', 'no-store');
       // ENG-2906: optional attribution ref (body or ?ref=); invalid values are dropped, never rejected.
-      return res.json(await startSetup(deps, { ref: req.body?.ref ?? req.query.ref }));
+      // The tracking code (signupTrackingCode.ts) is shape-checked and dropped when malformed; it never rejects setup.
+      return res.json(await startSetup(deps, {
+        ref: req.body?.ref ?? req.query.ref,
+        chose: req.body?.chose ?? req.query.chose,
+        // ENG-3489: a blank or malformed body code must not hide the one the MCP link put on this URL.
+        trackingCode: safeTrackingCode(req.body?.[TRACKING_CODE_PARAM]) ?? req.query[TRACKING_CODE_PARAM],
+      }));
     } catch (error) {
       logZomaSetup({ step: 'setup_started', outcome: 'error', reason: error });
       return res.status(500).json({ error: 'server_error', error_description: 'Could not start Zoma setup.' });
@@ -320,11 +369,138 @@ export function createZomaRouter(
 
   router.get('/billing/done', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
     if (req.query.result === 'paid') {
-      return page(res, 200, "You're on the Zoma plan", '<p>Your trial has started: $1 was charged today. After 7 days your card is charged $50/month automatically unless you cancel before then. Go back to your agent and ask it to try the launch again.</p>');
+      return page(res, 200, "You're on the Zoma plan", '<p>Thank you. Your trial has started: $1 was charged today. After 7 days your card is charged $50/month automatically unless you cancel before then.</p><p class="next">You can now go back to your agent and ask it to try the launch again.</p>');
     }
     // Funnel only (ENG-3131 R5): a failed write must never change what the user sees.
     await recordZomaCheckoutCanceled(req.query, billingDeps).catch((e) => console.error('[zoma-billing] cancel record failed:', e));
     return page(res, 200, 'Zoma plan', '<p>Checkout was canceled and nothing was charged. Reads and drafts still work. Ask your agent for the link again whenever you want to go live.</p>');
+  });
+
+  // Start a plan from the website (ChatGPT callers get no checkout link in the chat).
+  router.get('/plan/start', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (_req: Request, res: Response) => {
+    try {
+      const { redirect, state } = await beginZomaPlanStart(planDeps);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Set-Cookie', zomaPlanCookie(state, ZOMA_PLAN_STATE_TTL_SEC, planDeps));
+      return res.redirect(302, redirect);
+    } catch (error) {
+      return failPage(res, 'plan_start', error);
+    }
+  });
+
+  router.get('/plan/callback', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
+    try {
+      const q = req.query;
+      const result = await completeZomaPlanStart(
+        { code: q.code, state: q.state, error: q.error, cookieState: readZomaPlanCookie(req.headers.cookie) },
+        planDeps,
+      );
+      // One use per sign-in: the state cookie is cleared whatever the outcome.
+      res.setHeader('Set-Cookie', zomaPlanCookie('', 0, planDeps));
+      if (result.kind === 'redirect') {
+        res.setHeader('Cache-Control', 'no-store');
+        return res.redirect(302, result.url);
+      }
+      return page(res, result.status, result.title, `<p>${linkifyHttps(result.text)}</p>`);
+    } catch (error) {
+      return failPage(res, 'plan_callback', error);
+    }
+  });
+
+  // Databricks stage 2: a change that can raise spend, previewed from Databricks, is approved here by the signed-in
+  // user (zomaDatabricksApproval.ts). GET checks the link and starts the Zoma sign-in; the callback shows the change;
+  // the POST makes the change on Approve (zomaApprovalExecution.ts), or shows the approval code when the preview was not kept.
+  const approvalPage = (res: Response, result: ApprovalPageResult) => {
+    const title = 'Approve a change to your ads';
+    if (result.kind === 'page') return page(res, result.status, result.title, `<p>${escapeHtml(result.text)}</p>`);
+    if (result.kind === 'review') {
+      const change = result.review
+        ? `<section class="change"><h2>${escapeHtml(result.review.title)}</h2>` +
+          (result.review.rows.length
+            ? `<dl>${result.review.rows.map((r) => `<dt>${escapeHtml(r.label)}</dt><dd>${escapeHtml(r.value)}</dd>`).join('')}</dl>`
+            : '') +
+          '</section>' +
+          result.review.notes.map((n) => `<p class="warn">${escapeHtml(n)}</p>`).join('')
+        : `<section class="change"><p class="text">${escapeHtml(result.preview)}</p></section>`;
+      return page(res, 200, title,
+        '<p>Your assistant on Databricks wants to make this change. It can raise what you spend, so it needs your OK first.</p>' +
+        change +
+        `<form method="post" action="/api/zoma/approve/decision"><input type="hidden" name="d" value="${escapeHtml(result.sealed)}">` +
+        `<input type="hidden" name="s" value="${escapeHtml(result.session)}">` +
+        `<button type="submit" name="decision" value="approve">${result.executes ? 'Approve and make this change' : 'Approve'}</button>` +
+        '<button type="submit" class="choice center" name="decision" value="reject">Reject</button></form>' +
+        (result.executes
+          ? '<p class="fine">Approving makes this change right away. Nothing changes if you reject it or close this page.</p>'
+          : '<p class="fine">Nothing changes until your assistant uses the code you get after approving.</p>'));
+    }
+    if (result.kind === 'approved') {
+      return page(res, 200, 'Change approved',
+        '<p>Approved. Give your assistant this code:</p>' +
+        `<p style="font-size:1.6em;font-weight:600;letter-spacing:.08em">${escapeHtml(result.code)}</p>` +
+        '<p>Nothing has changed yet: your assistant makes the change after you give it the code. The code works once, for this change only, and expires 15 minutes after the preview.</p>');
+    }
+    if (result.kind === 'made') {
+      const change = result.review
+        ? `<section class="change"><h2>${escapeHtml(result.review.title)}</h2>` +
+          (result.review.rows.length ? `<dl>${result.review.rows.map((r) => `<dt>${escapeHtml(r.label)}</dt><dd>${escapeHtml(r.value)}</dd>`).join('')}</dl>` : '') +
+          '</section>'
+        : `<section class="change"><p class="text">${escapeHtml(result.preview)}</p></section>`;
+      return page(res, 200, result.unconfirmed ? 'Change not confirmed' : result.success ? 'Change made' : 'Change not made',
+        `<p>${escapeHtml(result.message)}</p>` + change +
+        '<p class="fine">You can close this page. Your assistant gets this result when it checks back.</p>',
+        undefined, result.unconfirmed ? 'other' : result.success ? 'good' : 'bad');
+    }
+    if (result.kind === 'rejected') {
+      return page(res, 200, 'Change rejected', '<p>Rejected. Nothing was changed. You can close this page and tell your assistant you said no.</p>');
+    }
+    return page(res, 500, title, '<p>Something went wrong, so nothing was changed. Open the approval link again.</p>');
+  };
+
+  router.get('/approve', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
+    try {
+      const result = await beginApproval(req.query.d, approvalDeps);
+      if (result.kind !== 'redirect') return approvalPage(res, result);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Set-Cookie', [
+        zomaApprovalCookie(ZOMA_APPROVAL_STATE_COOKIE, result.state, ZOMA_APPROVAL_STATE_TTL_SEC, approvalDeps),
+        zomaApprovalCookie(ZOMA_APPROVAL_REQUEST_COOKIE, result.sealed, ZOMA_APPROVAL_STATE_TTL_SEC, approvalDeps),
+      ]);
+      return res.redirect(302, result.url);
+    } catch (error) {
+      return failPage(res, 'change_approval_start', error);
+    }
+  });
+
+  router.get('/approve/callback', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
+    try {
+      const q = req.query;
+      const result = await completeApprovalSignIn(
+        {
+          code: q.code,
+          state: q.state,
+          error: q.error,
+          cookieState: readCookie(req.headers.cookie, ZOMA_APPROVAL_STATE_COOKIE),
+          cookieRequest: readCookie(req.headers.cookie, ZOMA_APPROVAL_REQUEST_COOKIE),
+        },
+        approvalDeps,
+      );
+      // One use per sign-in: both cookies are cleared whatever the outcome; the review form carries the request.
+      res.setHeader('Set-Cookie', [
+        zomaApprovalCookie(ZOMA_APPROVAL_STATE_COOKIE, '', 0, approvalDeps),
+        zomaApprovalCookie(ZOMA_APPROVAL_REQUEST_COOKIE, '', 0, approvalDeps),
+      ]);
+      return approvalPage(res, result);
+    } catch (error) {
+      return failPage(res, 'change_approval_callback', error);
+    }
+  });
+
+  router.post('/approve/decision', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
+    try {
+      return approvalPage(res, await approveAndMakeChange({ d: req.body?.d, s: req.body?.s, decision: req.body?.decision }, approvalExecutionDeps));
+    } catch (error) {
+      return failPage(res, 'change_approval_decision', error);
+    }
   });
 
   // ENG-3133: opt out of the weekly Zoma email. GET only shows a confirm button (a mail scanner that
