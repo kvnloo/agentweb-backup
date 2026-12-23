@@ -112,6 +112,22 @@ const WRONG_CALL = new RegExp(
   'i',
 );
 
+/**
+ * ENG-3594: the object (or the parent to create in) is deleted, archived, removed or has ended, so no retry can work.
+ * Matched up to the end of the message: object names come earlier in it and are the user's own text.
+ */
+const OBJECT_GONE = new RegExp(
+  [
+    'is deleted and cannot be (changed|copied|archived)\\.( Nothing was sent to Meta\\.)?', // metaToolkitWrites, metaToolkitLifecycle
+    'is archived\\. Meta only allows renaming or deleting it\\. Nothing was sent to Meta\\.',
+    'is removed in Google Ads and cannot be changed\\. Nothing was sent\\.', // googleToolkitWrites, youtubeAdsToolkitWrites
+    // linkedInAdsToolkitWrites TERMINAL
+    'is (ARCHIVED|CANCELED|COMPLETED|REMOVED|PENDING_DELETION)(, so no (campaign|creative) can be added to it| and cannot be (activated|paused|edited))\\. Nothing was sent\\.',
+  ].map((text) => `\\b${text}$`).join('|'),
+);
+const OBJECT_GONE_NEXT =
+  'Do not retry this change. Tell the user what the message above says, and offer to use a different one or create a new one.';
+
 /** Next step after a refused / failed call, from its message. */
 export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions = {}): string {
   const step = baseErrorNextStep(message, options);
@@ -119,6 +135,8 @@ export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions 
 }
 
 function baseErrorNextStep(message: string, options: ZomaNextStepOptions): string {
+  // First, because a name in the message ("PREVIEW", "Sign in") could match a pattern below.
+  if (OBJECT_GONE.test(message)) return OBJECT_GONE_NEXT;
   // ENG-3226: a tool no customer can use yet (zomaUnavailableTools.ts). Its message says "permission", which
   // would otherwise route to zoma_status + retry: a dead end, since nothing on the user's side can fix it.
   if (isZomaUnavailableRefusal(message)) return UNAVAILABLE_NEXT;
