@@ -1,3 +1,12 @@
+## ENG-3619: token signer list includes the reply digest stop link (2026-12-23)
+
+- `security.loginToken.test.ts` failed on main because `services/replyDigestStopLink.ts` wasn't on its lists. It signs with its own derived key, so it is listed there. Test only.
+
+## ENG-3616: failed Zoma calls are recorded with a reason (2026-12-23)
+
+- `recordMcpToolFailed` (`backend/src/services/mcpUsageEventsService.ts`) now saves the result's short error code (`errorCode`: from `errorClass`, `errorCode` or `errorType`, or `auth`) and HTTP status (`httpStatus`) on the `mcp_tool_failed` row. Error text and arguments are still never saved (ENG-3130).
+- Rows written before this have neither field. A result without a code or status still leaves a row without a reason.
+
 ## ENG-3613: outgoing calls get 2 s per address to connect, not 250 ms (2026-12-23)
 
 - Node gives each address of an IPv4 + IPv6 host 250 ms to connect. Our servers have no IPv6 route, so a short stall failed calls to hosts that were up. `allowSlowConnects()` in `backend/src/server.ts` sets 2 s for the whole process.
