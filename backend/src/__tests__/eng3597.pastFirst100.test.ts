@@ -82,6 +82,22 @@ describe('ENG-3597 what an ad account has past the first 100', () => {
     await expect(catalog('meta_list_catalogs', {}, read)).rejects.toThrow('Could not read catalogs from Meta: Meta request failed.');
   });
 
+  it('follows the next link when Meta sends no cursors, also after an empty first page', async () => {
+    const read = jest.fn(async (_u: string, _a: string, path: string, params: Record<string, string>) => {
+      if (path === 'act_123') return { business: { id: '42' } };
+      if (path !== '42/owned_product_catalogs') return { data: [] };
+      return params.after === 'p2' ? { data: [{ id: '501', name: 'Shoes' }] } : { data: [], paging: { next: 'https://graph.facebook.com/v25.0/42/owned_product_catalogs?limit=100&after=p2' } };
+    });
+    const res = await catalog('meta_list_catalogs', {}, read);
+    expect(res.catalogs).toEqual([expect.objectContaining({ catalog_id: '501' })]);
+    expect(res).not.toHaveProperty('truncated');
+  });
+
+  it('says the list is not complete when the next page cannot be read', async () => {
+    const read = jest.fn(async (_u: string, _a: string, path: string) => (path === 'act_123' ? { business: { id: '42' } } : { data: [], paging: { next: 'https://graph/next' } }));
+    await expect(catalog('meta_list_catalogs', {}, read)).resolves.toMatchObject({ catalogs: [], truncated: true, note: 'Only the first 0 rows were read.' });
+  });
+
   it('previews deleting a feed and a feed rule from page 2', async () => {
     await expect(feed('meta_product_feed_delete', { catalog_id: '501', feed_id: '601' }, graph())).resolves.toMatchObject({ status: 'PREVIEW' });
     await expect(feed('meta_feed_rule_delete', { catalog_id: '501', feed_id: '601', rule_id: '801' }, graph())).resolves.toMatchObject({ status: 'PREVIEW' });

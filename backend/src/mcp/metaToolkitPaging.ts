@@ -3,6 +3,11 @@ import { requireMetaRows } from './metaToolkitErrors';
 /** ENG-3597: a check that something belongs to an account must see all of them, not only Meta's first page. */
 const MAX_PAGES = 50;
 
+/** Meta may leave out `cursors` and send only the link to the next page, which has the cursor in it. */
+function cursorOf(next: unknown): string | null {
+  try { return new URL(String(next)).searchParams.get('after'); } catch { return null; }
+}
+
 /**
  * The first page's response with the rows of every later page added. `paging` is the last page's, so `paging.next` is
  * still set when not everything was read. A first page without a list is returned as it is, for the caller to judge.
@@ -16,7 +21,7 @@ export async function readAllPages(
   const seen = new Set<string>();
   let last = first;
   for (let page = 1; page < MAX_PAGES && last.paging?.next; page += 1) {
-    const after = last.paging.cursors?.after;
+    const after = last.paging.cursors?.after || cursorOf(last.paging.next);
     if (typeof after !== 'string' || !after || seen.has(after)) break;
     seen.add(after);
     last = await read(path, { ...params, after });
