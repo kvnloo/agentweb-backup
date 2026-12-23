@@ -29,6 +29,7 @@ describe('agent-mode loop wiring', () => {
   const OLD_FLAG = process.env.AGENT_MODE_LOOP_ENABLED;
   const OLD_SPINE_FLAG = process.env.AGENT_RUNTIME_SPINE_ENABLED;
   const OLD_GUARD_FLAG = process.env.AGENT_FINALIZE_GUARD;
+  const OLD_DYNAMODB_ENDPOINT = process.env.DYNAMODB_ENDPOINT;
 
   beforeEach(() => {
     _resetRegistryForTesting();
@@ -44,6 +45,8 @@ describe('agent-mode loop wiring', () => {
     else process.env.AGENT_RUNTIME_SPINE_ENABLED = OLD_SPINE_FLAG;
     if (OLD_GUARD_FLAG === undefined) delete process.env.AGENT_FINALIZE_GUARD;
     else process.env.AGENT_FINALIZE_GUARD = OLD_GUARD_FLAG;
+    if (OLD_DYNAMODB_ENDPOINT === undefined) delete process.env.DYNAMODB_ENDPOINT;
+    else process.env.DYNAMODB_ENDPOINT = OLD_DYNAMODB_ENDPOINT;
   });
 
   it('registers the agent-mode loop with durable learning + cooldown read-back', () => {
@@ -78,6 +81,20 @@ describe('agent-mode loop wiring', () => {
 
     process.env.AGENT_RUNTIME_SPINE_ENABLED = 'true';
     expect(getAgentRunRecorder()).toBeInstanceOf(AgentRunRecorder);
+  });
+
+  it('turns the recorder on with a local DynamoDB, unless the flag is set to something else (ENG-3585)', () => {
+    delete process.env.AGENT_MODE_LOOP_ENABLED;
+    delete process.env.AGENT_RUNTIME_SPINE_ENABLED;
+    process.env.DYNAMODB_ENDPOINT = 'http://dynamodb:8000';
+    expect(getAgentRunRecorder()).toBeInstanceOf(AgentRunRecorder);
+
+    process.env.AGENT_RUNTIME_SPINE_ENABLED = 'false';
+    expect(isAgentRuntimeSpineEnabled()).toBe(false);
+
+    delete process.env.AGENT_RUNTIME_SPINE_ENABLED;
+    delete process.env.DYNAMODB_ENDPOINT;
+    expect(isAgentRuntimeSpineEnabled()).toBe(false);
   });
 
   it('keeps AGENT_MODE_LOOP_ENABLED as a backwards-compatible recorder switch', () => {
