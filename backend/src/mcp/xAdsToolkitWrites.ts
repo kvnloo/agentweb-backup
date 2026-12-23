@@ -605,7 +605,10 @@ export async function executeXAdsWrite(
             })).filter((li) => !li.deleted);
             state = { ...state, line_items: items.map((li) => pick(li, STABLE.line_item)) };
             const sum = items.reduce((total, li) => total + (typeof li.daily_budget_amount_local_micro === 'number' ? li.daily_budget_amount_local_micro : 0), 0);
-            activateBudgetMicros = sum;
+            // ENG-3605: X spends a running line item without a daily budget from its total budget, so the daily spend is
+            // unknown, not 0. Left undefined, the spend limit below refuses it, as it does for that line item's own ACTIVATE.
+            const unbounded = items.some((li) => li.entity_status === 'ACTIVE' && typeof li.daily_budget_amount_local_micro !== 'number');
+            activateBudgetMicros = unbounded ? undefined : sum;
             const active = items.filter((li) => li.entity_status === 'ACTIVE').length;
             lines.push(items.length
               ? `It will start delivering and can spend up to ${money(sum)}/day: the sum of its ${items.length} line item daily budget(s) (${active} ACTIVE now; paused ones spend only after their own ACTIVATE).`
