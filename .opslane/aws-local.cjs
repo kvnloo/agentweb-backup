@@ -11,5 +11,8 @@ if (endpoint) {
     dynamodb.httpOptions = { agent: new (require("node:http").Agent)({ keepAlive: true }) };
   }
   AWS.config.update({ dynamodb });
+  // Record agent runs, so /api/admin/agent-runs has rows. The same setting in opslane.yml and in the Dockerfile did
+  // not produce any (ENG-3585). Safe here only: this branch runs when DynamoDB is the local one.
+  process.env.AGENT_RUNTIME_SPINE_ENABLED = "true";
   console.error(`[opslane-local] DynamoDB -> ${endpoint}`);
 }
