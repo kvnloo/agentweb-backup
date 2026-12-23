@@ -55,9 +55,16 @@ describe('ENG-3593 meta_ads_write UPDATE and objects that are gone in Meta', () 
 
   it.each([
     ...CHANGES.map(([entity, params]) => [entity, params, 'PAUSED'] as const),
-    ...CHANGES.map(([entity, params]) => [entity, params, 'unreadable'] as const),
+    ...CHANGES.filter(([, params]) => params.status !== 'ACTIVE').map(([entity, params]) => [entity, params, 'unreadable'] as const),
   ])('%s %j still previews when the current one is %s', async (entity, params, status) => {
     const current = status === 'unreadable' ? null : { id: '5', name: 'Spring sale', status };
     await expect(run(entity, params, current).result).resolves.toMatchObject({ status: 'PREVIEW', preview_token: expect.any(String) });
+  });
+
+  it.each(['CAMPAIGN', 'AD_SET', 'AD'])('activating a %s that Meta cannot read is refused before a preview', async (entity) => {
+    const { deps, result } = run(entity, { status: 'ACTIVE' }, null);
+    await expect(result).rejects.toThrow(`Could not read the current status of ${entity} 5, so it was not activated. Nothing was sent to Meta. Try again.`);
+    expect(deps.preview).not.toHaveBeenCalled();
+    expect(deps.dispatch).not.toHaveBeenCalled();
   });
 });

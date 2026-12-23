@@ -387,6 +387,10 @@ export async function assertMetaPageAccessForCreate(
 function refuseGoneObject(entity: string, id: string | undefined, prior: Record<string, any> | null, params: any): void {
   const what = `${entity} ${prior?.name ? `"${prior.name}" (${id})` : id}`;
   if (prior?.status === 'DELETED') throw new MetaToolkitRefusal(`${what} is deleted and cannot be changed. Nothing was sent to Meta.`);
+  // Only an activation: a user must still be able to pause a running ad while Meta's reads fail.
+  if (id && !prior && params.status === 'ACTIVE') {
+    throw new MetaToolkitRefusal(`Could not read the current status of ${what}, so it was not activated. Nothing was sent to Meta. Try again.`);
+  }
   const renameOnly = Object.keys(params).every((k) => k === 'name' || params[k] === undefined);
   if (prior?.status === 'ARCHIVED' && !renameOnly) {
     throw new MetaToolkitRefusal(`${what} is archived. Meta only allows renaming or deleting it. Nothing was sent to Meta.`);
