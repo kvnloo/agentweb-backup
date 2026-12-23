@@ -21,7 +21,7 @@
 import { ZOMA_BODY_FONT, ZOMA_COLORS, ZOMA_DISPLAY_FONT, ZOMA_MARK_SVG } from '../services/zomaBrandKit';
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
-import { kpiOfConversionEvent, runZomaAdsReport, type ZomaAdsReport, type ZomaAdsReportDeps } from './zomaAdsReport';
+import { kpiOfConversionEvent, optionalString, runZomaAdsReport, validDate, type ZomaAdsReport, type ZomaAdsReportDeps } from './zomaAdsReport';
 import { BENCHMARK_NA, type BenchmarkFigure, compareCpa } from './zomaIndustryBenchmark';
 import {
   BENCHMARK_INDUSTRIES,
@@ -142,7 +142,7 @@ export const ZOMA_MEASUREMENT_REPORT_DEFINITION = {
       since: { type: 'string', description: 'Start date YYYY-MM-DD (inclusive). Needs until.' },
       until: { type: 'string', description: 'End date YYYY-MM-DD (inclusive). Needs since.' },
       account_id: { type: 'string', description: 'Meta ad account id; needed only when more than one is connected.' },
-      industry: { type: 'string', enum: [...BENCHMARK_INDUSTRIES], description: "The user's industry, for the vs. industry CPA line. Omit to use the industry stored on the report schedule (zoma_report_schedule SET_INDUSTRY); with none stored the line is N/A and asks the user for it." },
+      industry: { type: 'string', enum: [...BENCHMARK_INDUSTRIES], description: "The user's industry, for the vs. industry CPA line. Omit to use the industry stored on the report schedule (zoma_report_schedule_write SET_INDUSTRY); with none stored the line is N/A and asks the user for it." },
     },
     additionalProperties: false,
   },
@@ -276,22 +276,20 @@ export const defaultMeasurementReportDeps = (): MeasurementReportDeps => ({
 // Args
 // ---------------------------------------------------------------------------------------------
 
-const DATE = /^\d{4}-\d{2}-\d{2}$/;
-const validDate = (v: string) => DATE.test(v) && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v);
 const isoDate = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
 export function measurementRange(args: any, nowMs: number): { since: string; until: string } {
   const a = args && typeof args === 'object' ? args : {};
   if (a.since !== undefined || a.until !== undefined) {
-    const since = String(a.since ?? '');
-    const until = String(a.until ?? '');
+    const since = optionalString(a, 'since') ?? '';
+    const until = optionalString(a, 'until') ?? '';
     if (!validDate(since) || !validDate(until)) throw new MetaToolkitRefusal('since and until must both be dates in YYYY-MM-DD form (or use date_preset).');
     if (since > until) throw new MetaToolkitRefusal('since must be on or before until.');
     const span = (Date.parse(`${until}T00:00:00Z`) - Date.parse(`${since}T00:00:00Z`)) / DAY_MS + 1;
     if (span > MAX_SPAN_DAYS) throw new MetaToolkitRefusal(`A measurement report covers at most ${MAX_SPAN_DAYS} days.`);
     return { since, until };
   }
-  const preset = a.date_preset === undefined ? 'last_30d' : String(a.date_preset);
+  const preset = optionalString(a, 'date_preset') ?? 'last_30d';
   if (!(preset in PRESET_DAYS)) throw new MetaToolkitRefusal(`date_preset must be one of: ${Object.keys(PRESET_DAYS).join(', ')}.`);
   const until = Date.parse(`${isoDate(nowMs)}T00:00:00Z`) - DAY_MS;
   return { since: isoDate(until - (PRESET_DAYS[preset as Preset] - 1) * DAY_MS), until: isoDate(until) };
@@ -311,6 +309,7 @@ const round = (v: number, places = 2) => Math.round(v * 10 ** places) / 10 ** pl
 
 /**
  * Findings, exclusions and caveats from campaign rows. Deterministic; facts only.
+ *  - excluded: a campaign whose objective and start date could not be read (it may be new, or not built for conversions).
  *  - excluded: OUTCOME_ENGAGEMENT / LINK_CLICKS campaigns with no destination URL (never a conversion failure).
  *  - new-delivery campaigns (or every campaign, on a new account) get the caveat and nothing else.
  *  - no_conversions: an established campaign that spent with zero of the report's conversion event.
@@ -318,7 +317,7 @@ const round = (v: number, places = 2) => Math.round(v * 10 ** places) / 10 ** pl
  */
 export function measurementFindings(
   campaigns: MeasurementCampaign[],
-  opts: { conversionEvent: string | null; newAccount: boolean; withDestination: Set<string> | null; currency?: string },
+  opts: { conversionEvent: string | null; newAccount: boolean; withDestination: Set<string> | null; withoutDetails?: Set<string>; currency?: string },
 ): { findings: MeasurementFinding[]; excluded: ExcludedCampaign[]; caveats: MeasurementCaveat[] } {
   const excluded: ExcludedCampaign[] = [];
   const caveats: MeasurementCaveat[] = [];
@@ -326,6 +325,14 @@ export function measurementFindings(
   if (opts.newAccount) caveats.push({ scope: 'account', text: NEW_DELIVERY_CAVEAT });
   const eligible: MeasurementCampaign[] = [];
   for (const c of campaigns) {
+    if (opts.withoutDetails?.has(c.campaign_id)) {
+      excluded.push({
+        campaign_id: c.campaign_id,
+        campaign_name: c.campaign_name,
+        reason: 'Its objective and start date could not be checked: not judged on conversions.',
+      });
+      continue;
+    }
     const objective = String(c.objective ?? '').toUpperCase();
     if (EXCLUSION_OBJECTIVES.has(objective) && !(opts.withDestination?.has(c.campaign_id))) {
       excluded.push({
@@ -472,17 +479,25 @@ const num = (v: unknown) => {
 const actionCount = (list: unknown, type: string | null) =>
   type && Array.isArray(list) ? list.filter((x: any) => x?.action_type === type).reduce((s: number, x: any) => s + num(x?.value), 0) : 0;
 
+async function graphRead(deps: ZomaAdsReportDeps, url: string): Promise<any> {
+  const res = await deps.fetch(url, { signal: AbortSignal.timeout(20000) });
+  const body = await res.json();
+  if (!res.ok || body?.error) throw new Error(`Meta read failed (${body?.error?.message ?? `HTTP ${res.status}`})`);
+  return body;
+}
+
+const graphUrl = (deps: ZomaAdsReportDeps, path: string, params: Record<string, string>, token: string) =>
+  `${deps.graphBaseUrl.replace(/\/+$/, '')}/${path}?${new URLSearchParams({ ...params, access_token: token }).toString()}`;
+
+/** Every page of a list. An answer without a list is a failed read, never an empty or complete one (ENG-3569). */
 async function graphAll(deps: ZomaAdsReportDeps, path: string, params: Record<string, string>, token: string): Promise<any[]> {
-  const qs = new URLSearchParams({ ...params, access_token: token });
-  let url: string | undefined = `${deps.graphBaseUrl.replace(/\/+$/, '')}/${path}?${qs.toString()}`;
+  let url: string | undefined = graphUrl(deps, path, params, token);
   const out: any[] = [];
   for (let page = 0; url; page++) {
     if (page >= MAX_PAGES) throw new Error(`more than ${MAX_PAGES} pages`);
-    const res = await deps.fetch(url, { signal: AbortSignal.timeout(20000) });
-    const body = await res.json();
-    if (!res.ok || body?.error) throw new Error(`Meta read failed (${body?.error?.message ?? `HTTP ${res.status}`})`);
-    if (Array.isArray(body?.data)) out.push(...body.data);
-    else return [body];
+    const body = await graphRead(deps, url);
+    if (!Array.isArray(body?.data)) throw new Error('Meta answered without a list');
+    out.push(...body.data.filter((r: unknown) => r !== null && typeof r === 'object'));
     url = typeof body?.paging?.next === 'string' ? body.paging.next : undefined;
   }
   return out;
@@ -538,7 +553,7 @@ export async function buildZomaMeasurementReport(
         limit: '500',
       }, token) as Promise<CampaignMeta[]>)
       : Promise.resolve([] as CampaignMeta[]),
-    optional('account details', () => graphAll(deps, `act_${accountId}`, { fields: 'created_time' }, token)),
+    optional('account details', () => graphRead(deps, graphUrl(deps, `act_${accountId}`, { fields: 'created_time' }, token))),
     ids.length
       ? optional('ad destinations', async () => {
         const rows = await graphAll(deps, `act_${accountId}/ads`, {
@@ -557,7 +572,7 @@ export async function buildZomaMeasurementReport(
   ]);
 
   const metaById = new Map((campaignMeta ?? []).map((c) => [String(c.id), c]));
-  const newAccount = startedRecently(accountMeta?.[0]?.created_time, nowMs);
+  const newAccount = startedRecently(accountMeta?.created_time, nowMs);
   const campaigns: MeasurementCampaign[] = spending.map((r) => {
     const meta = metaById.get(String(r.campaign_id));
     const startedAt = meta?.start_time ?? meta?.created_time;
@@ -583,6 +598,7 @@ export async function buildZomaMeasurementReport(
     conversionEvent: ads.conversion_event,
     newAccount,
     withDestination: destinations ?? null,
+    withoutDetails: new Set(campaigns.filter((c) => !c.objective || Number.isNaN(Date.parse(c.started_at ?? ''))).map((c) => c.campaign_id)),
     currency: ads.currency,
   });
 

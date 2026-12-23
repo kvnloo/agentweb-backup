@@ -13,6 +13,42 @@
       "costScoreSource": "AgentWeb blended rate (75% input / 25% output), computed live from the real per-token billing price table (llmPricing.ts MODEL_PRICING) — never a separately hand-typed number"
     },
     {
+      "id": "openrouter/anthropic/claude-fable-5.2",
+      "name": "Claude Fable 5.2",
+      "tier": "ultra_premium",
+      "qualityTier": "ultra_premium",
+      "description": "Auto-added from OpenRouter; benchmark score shown when available.",
+      "provider": "anthropic",
+      "qualityScore": 65,
+      "qualityScoreSource": "Artificial Analysis Intelligence Index v5, API v2, snapshot 2026-12-08, claude-fable-5-2 (https://artificialanalysis.ai/)",
+      "costScore": 76,
+      "costScoreSource": "AgentWeb blended rate (75% input / 25% output), computed live from the real per-token billing price table (llmPricing.ts MODEL_PRICING) — never a separately hand-typed number"
+    },
+    {
+      "id": "openrouter/google/gemini-4-carbon",
+      "name": "Gemini 4 Carbon",
+      "tier": "ultra_premium",
+      "qualityTier": "ultra_premium",
+      "description": "Auto-added from OpenRouter; benchmark score shown when available.",
+      "provider": "google",
+      "qualityScore": 60,
+      "qualityScoreSource": "Artificial Analysis Intelligence Index v5, API v2, snapshot 2026-12-08, gemini-4-carbon (https://artificialanalysis.ai/)",
+      "costScore": 67,
+      "costScoreSource": "AgentWeb blended rate (75% input / 25% output), computed live from the real per-token billing price table (llmPricing.ts MODEL_PRICING) — never a separately hand-typed number"
+    },
+    {
+      "id": "openrouter/google/gemini-4-neon",
+      "name": "Gemini 4 Neon",
+      "tier": "pro",
+      "qualityTier": "ultra_premium",
+      "description": "Auto-added from OpenRouter; benchmark score shown when available.",
+      "provider": "google",
+      "qualityScore": 62,
+      "qualityScoreSource": "Artificial Analysis Intelligence Index v5, API v2, snapshot 2026-12-08, gemini-4-neon (https://artificialanalysis.ai/)",
+      "costScore": 63,
+      "costScoreSource": "AgentWeb blended rate (75% input / 25% output), computed live from the real per-token billing price table (llmPricing.ts MODEL_PRICING) — never a separately hand-typed number"
+    },
+    {
       "id": "openrouter/anthropic/claude-haiku-5.5",
       "name": "Claude Haiku 5.5",
       "tier": "ultra_cheap",
@@ -231,6 +267,7 @@
       "qualityTier": "ultra_premium",
       "description": "Anthropic's top-ranked model for coding & agentic work",
       "provider": "anthropic",
+      "legacy": true,
       "qualityScore": 53.4,
       "qualityScoreSource": "Artificial Analysis Intelligence Index, API v2, snapshot 2026-10-07, claude-fable-5-1 (https://artificialanalysis.ai/)",
       "costScore": 79,

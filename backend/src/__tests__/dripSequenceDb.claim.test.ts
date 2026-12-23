@@ -76,13 +76,13 @@ describe('dripSequenceDb.claimEnrollment', () => {
 });
 
 describe('dripSequenceDb.releaseEnrollmentClaim', () => {
-  it('removes the claim', async () => {
+  it('removes the claim, and the hold for a sender (ENG-3401)', async () => {
     mockUpdate.mockReturnValue(ok());
 
     await dripSequenceDb.releaseEnrollmentClaim('enr-1');
 
     const params = mockUpdate.mock.calls[0][0];
-    expect(params.UpdateExpression).toBe('REMOVE claimedAt');
+    expect(params.UpdateExpression).toBe('REMOVE claimedAt, mailDeferredSince, mailDeferredAt, heldReason, heldAt, heldDetail, heldAccount, holdStartedAt, heldSend, busyCount'); // B2 (intended): a hold's send and busy count end with it
     expect(params.Key).toEqual({ enrollmentId: 'enr-1' });
   });
 

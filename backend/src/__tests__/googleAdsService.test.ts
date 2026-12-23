@@ -207,6 +207,22 @@ describe('listAccountHierarchy', () => {
     ]);
   });
 
+  it('offers a CLOSED child only when Google marks it as a test account', async () => {
+    mockAxiosGet.mockResolvedValueOnce({ data: { resourceNames: ['customers/999'] } });
+    mockAxiosPost
+      .mockResolvedValueOnce({ data: { results: [{ customer: { id: '999', descriptiveName: 'Test MCC', manager: true, testAccount: true } }] } })
+      .mockResolvedValueOnce({ data: { results: [
+        { customerClient: { id: '222', descriptiveName: 'Test client', manager: false, status: 'CLOSED', testAccount: true } },
+        { customerClient: { id: '333', descriptiveName: 'Closed billable', manager: false, status: 'CLOSED', testAccount: false } },
+        { customerClient: { id: '444', descriptiveName: 'Closed, flag absent', manager: false, status: 'CLOSED' } },
+      ] } });
+
+    const tree = await service.listAccountHierarchy('test-access-token');
+
+    expect(service.flattenConnectableLeaves(tree).map((leaf) => leaf.customerId)).toEqual(['222']);
+    expect(mockAxiosPost.mock.calls[1][1].query).toContain("customer_client.status IN ('ENABLED', 'CLOSED')");
+  });
+
   it('shows a manager with no enabled leaves as an empty manager node', async () => {
     mockAxiosGet.mockResolvedValueOnce({ data: { resourceNames: ['customers/9999999999'] } });
     mockAxiosPost
@@ -700,39 +716,81 @@ describe('listCampaigns', () => {
 });
 
 describe('createCampaign', () => {
-  it('creates a SEARCH campaign with MAXIMIZE_CONVERSIONS bidding', async () => {
-    // First call = campaign mutate, second call = location targeting mutate
-    mockAxiosPost
-      .mockResolvedValueOnce({ data: { results: [{ resourceName: 'customers/123/campaigns/2' }] } })
-      .mockResolvedValueOnce({ data: { results: [{}] } });
+  const location = (id: number) => ({
+    campaignCriterionOperation: {
+      create: { campaign: 'customers/1234567890/campaigns/-1', location: { geoTargetConstant: `geoTargetConstants/${id}` } },
+    },
+  });
+
+  it('creates a SEARCH campaign with MAXIMIZE_CONVERSIONS bidding, and its locations in the same request (ENG-3511)', async () => {
+    mockAxiosPost.mockResolvedValueOnce({
+      data: { mutateOperationResponses: [{ campaignResult: { resourceName: 'customers/123/campaigns/2' } }, { campaignCriterionResult: {} }, { campaignCriterionResult: {} }] },
+    });
     const campaign = await service.createCampaign('user-123', '1234567890', {
       name: 'Test Search',
       type: 'SEARCH',
       budgetResourceName: 'customers/123/campaignBudgets/456',
       biddingStrategy: 'MAXIMIZE_CONVERSIONS',
-      locationTargetIds: [2840],
+      locationTargetIds: [2840, 2124],
       status: 'PAUSED',
     });
     expect(campaign.resourceName).toBe('customers/123/campaigns/2');
-    const body = mockAxiosPost.mock.calls[0][1];
-    expect(body.operations[0].create.advertisingChannelType).toBe('SEARCH');
-    expect(body.operations[0].create.maximizeConversions).toBeDefined();
-    expect(body.operations[0].create.status).toBe('PAUSED');
+    expect(mockAxiosPost).toHaveBeenCalledTimes(1);
+    const [url, body] = mockAxiosPost.mock.calls[0];
+    expect(url).toMatch(/\/customers\/1234567890\/googleAds:mutate$/);
+    const [campaignOp, ...locationOps] = body.mutateOperations;
+    expect(campaignOp.campaignOperation.create).toMatchObject({
+      resourceName: 'customers/1234567890/campaigns/-1', advertisingChannelType: 'SEARCH', maximizeConversions: {}, status: 'PAUSED',
+    });
+    expect(locationOps).toEqual([location(2840), location(2124)]);
+    // Google's default is all-or-nothing; asking for partial failure would bring the leftover campaign back.
+    expect(body.partialFailure).toBeUndefined();
   });
 
-  it('creates a PERFORMANCE_MAX campaign', async () => {
-    mockAxiosPost
-      .mockResolvedValueOnce({ data: { results: [{ resourceName: 'customers/123/campaigns/3' }] } })
-      .mockResolvedValueOnce({ data: { results: [{}] } });
-    await service.createCampaign('user-123', '1234567890', {
+  it('ENG-3511: a refused location fails the one request, so no campaign was created on its own', async () => {
+    const refused = Object.assign(new Error('Request failed with status code 400'), {
+      response: { status: 400, data: { error: { status: 'INVALID_ARGUMENT', message: 'Invalid geo target' } } },
+    });
+    mockAxiosPost.mockRejectedValueOnce(refused);
+    await expect(service.createCampaign('user-123', '1234567890', {
+      name: 'Bad location', type: 'SEARCH', budgetResourceName: 'customers/123/campaignBudgets/456',
+      biddingStrategy: 'MAXIMIZE_CONVERSIONS', locationTargetIds: [999999999],
+    })).rejects.toBe(refused);
+    expect(mockAxiosPost).toHaveBeenCalledTimes(1);
+    expect(mockAxiosPost.mock.calls[0][1].mutateOperations).toHaveLength(2);
+  });
+
+  it('a campaign without locations is still one plain campaign request', async () => {
+    mockAxiosPost.mockResolvedValueOnce({ data: { results: [{ resourceName: 'customers/123/campaigns/4' }] } });
+    await expect(service.createCampaign('user-123', '1234567890', {
+      name: 'Everywhere', type: 'SEARCH', budgetResourceName: 'customers/123/campaignBudgets/456',
+      biddingStrategy: 'MAXIMIZE_CONVERSIONS', locationTargetIds: [],
+    })).resolves.toEqual({ resourceName: 'customers/123/campaigns/4' });
+    expect(mockAxiosPost).toHaveBeenCalledTimes(1);
+    expect(mockAxiosPost.mock.calls[0][0]).toMatch(/campaigns:mutate$/);
+  });
+
+  it('creates a PERFORMANCE_MAX campaign with its brand assets and locations in one request', async () => {
+    mockAxiosPost.mockResolvedValueOnce({
+      data: { mutateOperationResponses: [{ assetResult: {} }, { campaignResult: { resourceName: 'customers/123/campaigns/3' } }, {}, {}, {}] },
+    });
+    const campaign = await service.createCampaign('user-123', '1234567890', {
       name: 'PMax Campaign',
       type: 'PERFORMANCE_MAX',
       budgetResourceName: 'customers/123/campaignBudgets/456',
       biddingStrategy: 'MAXIMIZE_CONVERSION_VALUE',
       locationTargetIds: [2840],
+      brandBusinessName: 'Acme',
+      brandLogoAssetResourceName: 'customers/123/assets/9',
     });
-    const body = mockAxiosPost.mock.calls[0][1];
-    expect(body.operations[0].create.advertisingChannelType).toBe('PERFORMANCE_MAX');
+    expect(campaign.resourceName).toBe('customers/123/campaigns/3');
+    expect(mockAxiosPost).toHaveBeenCalledTimes(1);
+    const ops = mockAxiosPost.mock.calls[0][1].mutateOperations;
+    expect(ops.map((op: any) => Object.keys(op)[0])).toEqual([
+      'assetOperation', 'campaignOperation', 'campaignAssetOperation', 'campaignAssetOperation', 'campaignCriterionOperation',
+    ]);
+    expect(ops[1].campaignOperation.create.advertisingChannelType).toBe('PERFORMANCE_MAX');
+    expect(ops[4]).toEqual(location(2840));
   });
 });
 
@@ -1298,6 +1356,44 @@ describe('getQuickMetrics — with campaignIds filter', () => {
     const body = mockAxiosPost.mock.calls[0][1];
     expect(body.query).toContain('campaign.id IN (1,2)');
     expect(body.query).toContain('DURING LAST_7_DAYS');
+  });
+});
+
+describe('getQuickMetrics — presets GAQL has no literal for (ENG-3534)', () => {
+  // 03:00 UTC on 1 March is still 28 February in Los Angeles.
+  beforeEach(() => jest.useFakeTimers({ now: new Date('2026-03-01T03:00:00Z'), doNotFake: ['nextTick', 'setImmediate'] }));
+  afterEach(() => jest.useRealTimers());
+
+  const queryFor = async (datePreset: string, timeZone: string): Promise<string> => {
+    mockAxiosPost.mockResolvedValueOnce({ data: { results: [{ customer: { timeZone } }] } });
+    mockAxiosPost.mockResolvedValueOnce({ data: { results: [] } });
+    await service.getQuickMetrics('user-123', '1234567890', { datePreset });
+    return mockAxiosPost.mock.calls[1][1].query;
+  };
+
+  it('LAST_90_DAYS is the 90 days up to yesterday in the account time zone', async () => {
+    expect(await queryFor('LAST_90_DAYS', 'America/Los_Angeles')).toContain("segments.date BETWEEN '2025-11-30' AND '2026-02-27'");
+  });
+
+  it('uses the account date, not the server date', async () => {
+    expect(await queryFor('LAST_90_DAYS', 'UTC')).toContain("segments.date BETWEEN '2025-12-01' AND '2026-02-28'");
+  });
+
+  it('THIS_YEAR is 1 January up to today', async () => {
+    expect(await queryFor('THIS_YEAR', 'America/Los_Angeles')).toContain("segments.date BETWEEN '2026-01-01' AND '2026-02-28'");
+  });
+
+  it('fails instead of guessing when the time zone cannot be read', async () => {
+    mockAxiosPost.mockResolvedValueOnce({ data: { results: [] } });
+    await expect(service.getQuickMetrics('user-123', '1234567890', { datePreset: 'THIS_YEAR' })).rejects.toThrow('time zone');
+    expect(mockAxiosPost).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['TODAY', 'YESTERDAY', 'LAST_7_DAYS', 'LAST_30_DAYS', 'THIS_MONTH', 'LAST_MONTH'])('%s is still sent as a literal in one request', async (datePreset) => {
+    mockAxiosPost.mockResolvedValueOnce({ data: { results: [] } });
+    await service.getQuickMetrics('user-123', '1234567890', { datePreset });
+    expect(mockAxiosPost).toHaveBeenCalledTimes(1);
+    expect(mockAxiosPost.mock.calls[0][1].query).toContain(`segments.date DURING ${datePreset}`);
   });
 });
 

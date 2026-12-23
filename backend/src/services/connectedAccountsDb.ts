@@ -4,12 +4,13 @@ import { invalidateCachedPixels } from './metaPixelsCache';
 import { isEvaluationUser } from './evaluationPolicy';
 import type { DailyVolumeState } from './linkedInWritePacer';
 import { emitAppSignal } from './serverSignalEmitter';
+import { describeDeadLogin } from '../utils/deadLoginStatus';
 
 // ============================================
 // Type Definitions
 // ============================================
 
-export type PlatformType = 'linkedin' | 'unipile' | 'meta' | 'twitter' | 'instagram' | 'gmail' | 'outlook' | 'youtube' | 'fathom' | 'linkedin_ads' | 'hubspot' | 'attio' | 'google_ads' | 'google_drive' | 'calendly' | 'slack' | 'luma' | 'smartlead' | 'x_ads';
+export type PlatformType = 'linkedin' | 'unipile' | 'meta' | 'twitter' | 'instagram' | 'gmail' | 'outlook' | 'youtube' | 'fathom' | 'linkedin_ads' | 'hubspot' | 'attio' | 'google_ads' | 'google_drive' | 'calendly' | 'slack' | 'luma' | 'smartlead' | 'lemlist' | 'x_ads' | 'stackadapt';
 
 /**
  * ENG-1616 — the subset of `PlatformType` that `postOnConnectedAccount` treats as
@@ -309,11 +310,44 @@ export interface SmartleadConfig extends BaseOAuthConfig {
   needs_reconnect?: boolean;
 }
 
+/**
+ * A customer's own Lemlist API key (Lemlist integration MVP). Lemlist sends their cold email from their own mailboxes;
+ * AgentWeb only holds the key. Same storage as Smartlead: the key lives in `access_token` (encrypted, covered by the shared
+ * secret redaction), never expires, and a dead key is flagged with `needs_reconnect`. One connection per user.
+ */
+export interface LemlistConfig extends BaseOAuthConfig {
+  account_type: 'api_key';
+  /** The Lemlist team the key belongs to (from GET /team at connect). */
+  team_id: string;
+  /** Set when Lemlist rejected the key on a probe; cleared by a reconnect. See services/lemlistConnection.ts. */
+  needs_reconnect?: boolean;
+  /**
+   * The replies this connection has already settled, so a restart or another instance does not count an auto-reply or pause a resumed lead again
+   * (`k` the Lemlist activity id, `o` "done" or "ignored", `t` epoch ms). At most 300, none older than 72 hours. See services/lemlistSettledEvents.ts.
+   * Old records simply lack it.
+   */
+  recentEvents?: Array<{ k: string; o: 'done' | 'ignored'; t: number }>;
+}
+
+/**
+ * An org's StackAdapt GraphQL API token (ENG-2491), used only for read-only reporting. Like Smartlead the token
+ * lives in `access_token` (so the shared secret redaction covers it), encrypted, and never expires. When the
+ * connector has an org it is saved shared with that org and records it in `org_id`: one agency token serves every
+ * member of that org, and only while connector and caller are both still in it. Lookup:
+ * services/stackadapt/stackadaptConnection.ts.
+ */
+export interface StackAdaptConfig extends BaseOAuthConfig {
+  account_type: 'api_key';
+  advertiser_count: number;
+  org_id?: string;
+}
+
 export interface LinkedInAdsAdAccountConfig extends BaseOAuthConfig {
   account_type: 'ad_account';
   currency: string;
   status: string;
   scopes?: string[];
+  needs_reconnect?: boolean; // set when LinkedIn refuses the saved login (mcp/linkedInAdsToolkitGateway.ts); cleared on reconnect
 }
 
 export interface HubSpotConfig extends BaseOAuthConfig {
@@ -345,6 +379,7 @@ export interface GoogleAdsConfig extends BaseOAuthConfig {
   account_type: 'google_ads';
   customer_id: string;
   currency: string;
+  needs_reconnect?: boolean; // set when Google refuses the refresh token (mcp/googleAdsLogin.ts); cleared on reconnect
   /**
    * ENG-1362. Google's `test_account` flag, captured at connect time.
    *
@@ -453,7 +488,7 @@ export interface SlackConfig extends BaseOAuthConfig {
   team_id: string;
 }
 
-export type PlatformConfig = SlackConfig | LinkedInConfig | LinkedInOutreachConfig | MetaConfig | GmailConfig | OutlookConfig | YouTubeConfig | FathomConfig | LinkedInAdsAdAccountConfig | HubSpotConfig | AttioConfig | GoogleAdsConfig | GoogleDriveConfig | TwitterXConfig | CalendlyConfig | LumaConfig | SmartleadConfig | XAdsConfig;
+export type PlatformConfig = SlackConfig | LinkedInConfig | LinkedInOutreachConfig | MetaConfig | GmailConfig | OutlookConfig | YouTubeConfig | FathomConfig | LinkedInAdsAdAccountConfig | HubSpotConfig | AttioConfig | GoogleAdsConfig | GoogleDriveConfig | TwitterXConfig | CalendlyConfig | LumaConfig | SmartleadConfig | LemlistConfig | XAdsConfig | StackAdaptConfig;
 
 /**
  * Per-connection engagement memory: a persona profile generated from LinkedIn data
@@ -521,7 +556,8 @@ export const createAccount = async (
   // ID that getAccount refused); the row is still saved but no integration_connected
   // signal fires for an integration that never happened.
   // ENG-673: resetSharing makes a reconnect private again (a replaced API key must not stay org-shared).
-  opts: { providerVerified?: boolean; resetSharing?: boolean } = {}
+  // ENG-2491: shareWithOrg saves an org-level credential (StackAdapt) shared with the caller's org in the same write.
+  opts: { providerVerified?: boolean; resetSharing?: boolean; shareWithOrg?: boolean } = {}
 ): Promise<ConnectedAccount> => {
   const user = await userDb.getUserById(userId);
   if (!user) {
@@ -547,6 +583,7 @@ export const createAccount = async (
     account_name: input.account_name,
     config: input.config,
     ...(opts.resetSharing ? { sharedWithOrg: false } : {}),
+    ...(opts.shareWithOrg ? { sharedWithOrg: true } : {}),
     created_at: existingAccount?.created_at || now,
     updated_at: now,
   };
@@ -1082,6 +1119,14 @@ export const getAccountByIdConsistentOrThrow = async (
   return findAccountForUser(user as User | undefined, accountId, userId, platform);
 };
 
+/** Account and membership from ONE consistent base-table snapshot; used before dashboard cache/report reads. */
+export const getAccountWithOwnerConsistent = async (accountId: string, userId: string, platform: PlatformType) => {
+  const user = await userDb.getUserByIdConsistent(userId);
+  const account = findAccountForUser(user as User | undefined, accountId, userId, platform);
+  if (!user || !account) return null;
+  return { account, owner: { userId: user.userId as string, orgId: user.orgId as string | undefined, isActive: user.isActive as boolean | undefined } };
+};
+
 /**
  * Find the User ID that owns a specific HubSpot Portal.
  * Required for mapping HubSpot webhooks back to local users.
@@ -1307,25 +1352,6 @@ export const getAccountsByAttioWorkspaceId = async (
  * Check if an account token is still valid
  * First checks expiry timestamp, then verifies via API if not expired
  */
-/**
- * Platforms where `config.needs_reconnect` means THE CREDENTIAL IS DEAD.
- *
- * The key is not used consistently, so this cannot be a blanket check:
- *  - hubspot / twitter  — the refresh token was rejected; nothing works until re-OAuth.
- *    twitterService.getClient and HubSpotService.create both refuse outright.
- *  - attio              — set ONLY for a 403 registering the webhook, i.e. a missing
- *                         `webhook:read-write` scope (attioWebhookSubscription.ts:64).
- *                         The token is fine and CRM reads/writes still work; treating it
- *                         as dead would tell Emma a usable account is broken, which is
- *                         the same class of lie in the other direction.
- *  - calendarTools      — returns `needs_reconnect` on a TOOL RESULT, never writes it to
- *                         config, so it is irrelevant here.
- *
- * Attio would be better served by its own key (e.g. `webhook_scope_missing`); until then
- * the exception is explicit rather than implied.
- */
-const RECONNECT_MEANS_DEAD_CREDENTIAL = new Set(['hubspot', 'twitter', 'luma', 'smartlead']);
-
 export const isTokenValid = async (account: ConnectedAccount): Promise<boolean> => {
   const now = Date.now();
 
@@ -1334,7 +1360,7 @@ export const isTokenValid = async (account: ConnectedAccount): Promise<boolean> 
   // still handed to Emma as `is_active: true` — the assistant telling a customer their
   // integration is fine while the UI tells them it is broken. The Meta Ads branch of
   // routes/connectedAccounts.ts exists for exactly this consistency (ENG-1158).
-  if (RECONNECT_MEANS_DEAD_CREDENTIAL.has(account.platform) && (account.config as any)?.needs_reconnect) {
+  if (describeDeadLogin(account)) {
     return false;
   }
 

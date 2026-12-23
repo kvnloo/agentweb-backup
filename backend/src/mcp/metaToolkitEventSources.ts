@@ -17,8 +17,9 @@
  * read back from the catalog's external_event_sources edge; only CONFIRMED is success.
  */
 import { getJwtSecret } from '../config/jwt';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
+import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
   rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
@@ -99,6 +100,34 @@ export interface MetaEventSourceDeps {
   now: () => number;
   consumedTokens: ConsumedTokens;
   tokenOutcomes: Map<string, { exp: number; outcome: any }>;
+  /** ENG-3289: shadow-only risk telemetry on connect/disconnect PREVIEW. Never affects the response. */
+  shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
+}
+
+/**
+ * ENG-3289 (child of ENG-1970): map a pixel<->catalog connect/disconnect to a risk-policy change.
+ * Connecting or disconnecting an event source changes how catalog events are matched to products,
+ * so it is a conversion_definition change; the inverse tool undoes it, so it is reversible.
+ * Shadow/telemetry only; returns null for read tools.
+ */
+export function metaEventSourceChangeToCampaignChange(
+  name: MetaEventSourceToolName, userId: string, accountId: string, input: { catalogId: string; pixelId: string },
+): CampaignChange | null {
+  if (name !== 'meta_event_source_connect' && name !== 'meta_event_source_disconnect') return null;
+  const accountNum = String(accountId).replace(/^act_/, '');
+  return {
+    orgId: userId, provider: 'meta_ads', objectId: `${accountNum}:catalog:${input.catalogId}`,
+    kind: 'conversion_definition', field: 'event_source',
+    value: { action: name === 'meta_event_source_connect' ? 'connect' : 'disconnect', pixelId: input.pixelId },
+    reversible: true,
+  };
+}
+
+function defaultMetaEventSourceShadowClassify(change: CampaignChange, c: CampaignChangeClassification): void {
+  console.info(JSON.stringify({
+    event: 'campaign_change_risk_shadow', provider: change.provider, kind: change.kind,
+    objectId: change.objectId, risk: c.risk, decision: c.decision, reasons: c.reasons,
+  }));
 }
 
 const ams = async () => (await import('../services/agentModeService')).agentModeService;
@@ -114,7 +143,7 @@ const defaultDeps: MetaEventSourceDeps = {
 
 const metaMessage = (error: any) => String(error?.metaError?.message || error?.message || 'Meta request failed');
 const numericId = (v: unknown) => /^\d+$/.test(String(v ?? ''));
-const list = (res: any): any[] => (Array.isArray(res?.data) ? res.data : []);
+const list = (res: any): any[] => requireMetaRows(res, 'Could not read from Meta: Meta request failed. Nothing was changed.');
 
 function assertOnlyKeys(args: any, allowed: string[]) {
   const extra = Object.keys(args).filter((k) => args[k] !== undefined && !allowed.includes(k));
@@ -305,7 +334,7 @@ export async function runMetaEventSourceTool(
         const { state } = await pixelState(own, now);
         if (state !== 'ACTIVE') recommendations.push({ type: `PIXEL_${state}`, severity: 'MUST_FIX', pixel_id: s.id, message: `Connected pixel ${s.id} is ${state.toLowerCase().replace(/_/g, ' ')}; catalog events cannot match products.` });
       }
-      for (const d of list(diagnostics)) {
+      for (const d of Array.isArray(diagnostics?.data) ? diagnostics.data : []) { // optional: malformed diagnostics are ignored
         if (!/EVENT/i.test(String(d?.type ?? ''))) continue;
         recommendations.push({ type: String(d.type), severity: String(d?.severity ?? 'UNKNOWN'), message: String(d?.title ?? '') });
       }
@@ -335,7 +364,19 @@ export async function runMetaEventSourceTool(
       ].join('\n');
       const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText });
 
-      if (confirm !== true) return freshPreview();
+      if (confirm !== true) {
+        // Shadow mode (ENG-3289): no standing authorization is passed; classification is telemetry only.
+        try {
+          const change = metaEventSourceChangeToCampaignChange(name, userId, accountId, { catalogId, pixelId });
+          if (change) {
+            const pending = (deps.shadowClassify ?? defaultMetaEventSourceShadowClassify)(change, classifyCampaignChange(change, null));
+            if (pending) pending.catch(() => undefined);
+          }
+        } catch {
+          /* telemetry must never break a preview */
+        }
+        return freshPreview();
+      }
       if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
         return {
           ...freshPreview(),

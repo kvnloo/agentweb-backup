@@ -1,0 +1,50 @@
+{
+  "kit": "aim-thin",
+  "version": "0.1.21",
+  "files": [
+    {
+      "path": "aim/aim-carry.mjs",
+      "sha256": "fdfab05760972d55ac67a77d568d5d4e239cf36eee85597f4448cccdd2652fdf"
+    },
+    {
+      "path": "aim/clean.mjs",
+      "sha256": "bd09c282b98ce3580b2262df67bf5510e4349cf7fc9433cb1464fcac89dbac2f"
+    },
+    {
+      "path": "aim/codes.mjs",
+      "sha256": "443d449b5990875bbe53e9818d34fd9b5a2c4e3b02963709d7903e779245e2bc"
+    },
+    {
+      "path": "aim/index.mjs",
+      "sha256": "872c2ffb953cbadce09b42f4901c47f54f8ea8e114f824f806089a943c28bc0f"
+    },
+    {
+      "path": "aim/log.mjs",
+      "sha256": "b53fd73226e08a830a4687ecb1b3ab5e4451545fa14598241cc897bc4a68a655"
+    },
+    {
+      "path": "aim/mcp.mjs",
+      "sha256": "821d67f5a2242b346fed2d211e32e1f700ed0af0d2f71a5223e7e4aebe589c50"
+    },
+    {
+      "path": "aim/page.mjs",
+      "sha256": "c07c74a7efedfd95ff597871edf3eee86c3193a1a1f3b474eb57583db27d1288"
+    },
+    {
+      "path": "aim/push.mjs",
+      "sha256": "d4ff01a1092ad57eb5e6ff25f4608e13e79e8e5dfe20cb45f503539725c78444"
+    },
+    {
+      "path": "aim/safe.mjs",
+      "sha256": "cb3af37c069b74f61ddc4c7629867a3946bbec5d46059b4a01662eaacf759bee"
+    },
+    {
+      "path": "aim/setup-secrets.mjs",
+      "sha256": "b225932fa1e16458c79547c87364d8b11d19983483b2380d865e65b879826a5c"
+    },
+    {
+      "path": "aim/trail.mjs",
+      "sha256": "dfbf0986634be3296f922ecbce8cb95088095614529f3f5ac6947934a332795b"
+    }
+  ]
+}

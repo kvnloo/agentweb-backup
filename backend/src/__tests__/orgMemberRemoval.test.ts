@@ -17,6 +17,9 @@ const otherOrgUserId = "other-org-user-3";
 const orgId = "org-xyz";
 
 // ── Mock service fns ────────────────────────────────────────────────────────
+// ENG-3401: an org's active outreach pause is carried onto the person removed (the carry itself is tested in services/__tests__/outreachPause.test.ts).
+const mockCarryOrgPause = jest.fn(async (..._a: any[]) => [] as string[]);
+jest.mock("../services/outreachPause", () => ({ ...jest.requireActual("../services/outreachPause"), carryOrgPauseToMembers: (...a: any[]) => mockCarryOrgPause(...a) }));
 const mockGetUserById = jest.fn();
 const mockClearOrgMembership = jest.fn();
 const mockPruneEditorListsForUser = jest.fn();
@@ -528,6 +531,30 @@ describe("POST /api/orgs/me/members/:userId/remove", () => {
   });
 
   // 6. transfer decision sets new ownerId on items
+  it("ENG-3401: carries an active org outreach pause onto the person before any work moves; a refused request carries nothing", async () => {
+    mockCarryOrgPause.mockReset().mockResolvedValue([]);
+    const bad = await request(app).post(`/api/orgs/me/members/${targetUserId}/remove`).send({ confirm: true, decisions: { ...allTransfer, skills: "nope" } });
+    expect(bad.status).toBe(400);
+    expect(mockCarryOrgPause).not.toHaveBeenCalled();
+    const res = await request(app).post(`/api/orgs/me/members/${targetUserId}/remove`).send({ confirm: true, decisions: allTransfer });
+    expect(res.status).toBe(200);
+    expect(mockCarryOrgPause).toHaveBeenCalledWith(orgId, [targetUserId], expect.objectContaining({ userId: callerUserId, kind: "human" }), "removed");
+  });
+
+  it("ENG-3401: when the pause cannot be carried, 503: no work moved and the person stays a member", async () => {
+    mockCarryOrgPause.mockReset().mockRejectedValue(new Error("dynamo down"));
+    mockGetTasksByUserId.mockResolvedValue(makeTasks(2));
+    const error = jest.spyOn(console, "error").mockImplementation(() => undefined);
+    const res = await request(app).post(`/api/orgs/me/members/${targetUserId}/remove`).send({ confirm: true, decisions: allTransfer });
+    error.mockRestore();
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe("outreach_pause_unverified");
+    expect(mockUpdateTaskOwner).not.toHaveBeenCalled();
+    expect(mockTransferAllTemplates).not.toHaveBeenCalled();
+    expect(mockClearOrgMembership).not.toHaveBeenCalled();
+    mockCarryOrgPause.mockReset().mockResolvedValue([]);
+  });
+
   it("calls transferOwner helpers for all features when decision is transfer", async () => {
     const tasks = makeTasks(2);
     const templates = makeTemplates(1);

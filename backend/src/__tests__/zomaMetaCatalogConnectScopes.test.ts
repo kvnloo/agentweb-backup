@@ -33,6 +33,12 @@ describe('catalog permissions on the Meta connect link', () => {
     expect(scopes).toEqual(expect.arrayContaining(['ads_management', 'ads_read', 'business_management', 'catalog_management']));
   });
 
+  it('Zoma link, non-admin with zomaMetaCatalogs (App Review reviewer login): asks for both catalog permissions', async () => {
+    mockGetUser.mockResolvedValue({ userId: 'r', isAdmin: false, zomaMetaCatalogs: true });
+    const scopes = scopesOf(await buildMetaConnectUrl('r', 'marketing', zomaMcpStateClaims('meta')));
+    expect(scopes).toEqual(expect.arrayContaining(['ads_management', 'ads_read', 'business_management', 'catalog_management']));
+  });
+
   it('Zoma link, customer: unchanged', async () => {
     mockGetUser.mockResolvedValue({ userId: 'c', isAdmin: false });
     const scopes = scopesOf(await buildMetaConnectUrl('c', 'marketing', zomaMcpStateClaims('meta')));

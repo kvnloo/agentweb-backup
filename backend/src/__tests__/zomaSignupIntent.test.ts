@@ -34,7 +34,8 @@ describe('ENG-3124 Google OAuth state carries the Zoma intent', () => {
     expect(parseGoogleOAuthState('genius')).toEqual({ portal: 'genius', zomaSignup: false });
     expect(parseGoogleOAuthState(undefined)).toEqual({ portal: 'partner', zomaSignup: false });
     expect(parseGoogleOAuthState('customer~9999999999.forged')).toEqual({ portal: 'customer', zomaSignup: false });
-    expect(parseGoogleOAuthState(`customer~${mintZomaSignupIntent()}~x`).zomaSignup).toBe(false);
+    // trailing data that is not a safe token is not a state we produced (a safe token is read as a tracking code: signupTrackingCode.ts)
+    expect(parseGoogleOAuthState(`customer~${mintZomaSignupIntent()}~x y`).zomaSignup).toBe(false);
   });
 });
 
@@ -112,7 +113,7 @@ describe('ENG-2781 Databricks-origin signup intent', () => {
     expect(parseGoogleOAuthState(encodeGoogleOAuthState('customer', mintZomaSignupIntent()))).toEqual({ portal: 'customer', zomaSignup: true });
     expect(parseGoogleOAuthState(encodeGoogleOAuthState('customer', mintZomaSignupIntent())).databricksSignup).toBeUndefined();
     expect(parseGoogleOAuthState('customer~9999999999.db.forged').databricksSignup).toBeUndefined();
-    expect(parseGoogleOAuthState(`${state}~x`).databricksSignup).toBeUndefined();
+    expect(parseGoogleOAuthState(`${state}~x y`).databricksSignup).toBeUndefined();
     expect(encodeGoogleOAuthState('genius', mintZomaSignupIntent({ databricks: true }))).toBe('genius');
   });
 });

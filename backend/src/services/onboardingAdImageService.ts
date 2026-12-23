@@ -94,7 +94,7 @@ const FORMAT_PLACEMENT: Readonly<Record<AdImageFormat, PlacementId>> = {
 const PER_VARIANT_TIMEOUT_MS = 180_000;
 
 /** Default Gemini Pro image model — supports 1080x1080 + 1080x1350. */
-const DEFAULT_IMAGE_MODEL = "gemini-3-pro-image-preview";
+const DEFAULT_IMAGE_MODEL = "gemini-3-pro-image";
 
 /** Placeholder URL marker — frontend renders a CSS gradient when it sees this. */
 const PLACEHOLDER_URL = "placeholder://ad-image-failed";

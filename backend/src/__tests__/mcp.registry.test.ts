@@ -51,7 +51,7 @@ describe('McpToolRegistry', () => {
       expect(names).toContain('tool_two');
     });
 
-    it('should overwrite existing tool with same name', () => {
+    it('rejects duplicate registration without replacing the original tool', () => {
       const originalHandler: McpToolHandler = {
         name: 'duplicate_tool',
         definition: { name: 'duplicate_tool', description: 'Original' },
@@ -64,13 +64,13 @@ describe('McpToolRegistry', () => {
       };
 
       registry.register(originalHandler);
-      registry.register(newHandler);
+      expect(() => registry.register(newHandler)).toThrow(/duplicate/i);
 
       const names = registry.getToolNames();
       expect(names).toHaveLength(1);
       
       const definitions = registry.getToolDefinitions();
-      expect(definitions[0].description).toBe('New');
+      expect(definitions[0].description).toBe('Original');
     });
   });
 

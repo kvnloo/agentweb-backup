@@ -60,9 +60,9 @@ describe('price book version (ENG-1250 §5, ENG-1934)', () => {
 
   it('matches the prices it versions — bump LLM_PRICE_BOOK_VERSION and this pin together', () => {
     expect({ version: LLM_PRICE_BOOK_VERSION, fingerprint: fingerprint() }).toEqual({
-      version: '2026-12-08',
+      version: '2026-12-23',
       // Fable 5.2, Gemini 4 Neon and Gemini 4 Carbon list prices added (admin-only).
-      fingerprint: '1fe4bdc2accac629',
+      fingerprint: '9afa991269edc517',
     });
   });
 });
@@ -200,6 +200,8 @@ describe('llmPricing', () => {
     });
 
     it('prices the Pro image model above the flash tier', () => {
+      expect(IMAGE_GENERATION_PRICING_USD['gemini-3-pro-image']).toBe(0.134);
+      // Retired preview id stays priced for historical rows.
       expect(IMAGE_GENERATION_PRICING_USD['gemini-3-pro-image-preview']).toBe(0.134);
     });
 

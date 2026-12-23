@@ -9,7 +9,8 @@
  *   4. resolve the caller's LinkedIn Ads account (own or org-shared, the provider-neutral
  *      resolveProviderAccount): an account_id that is not connected is a tool error listing the
  *      connected ids; no usable connection is a 403;
- *   5. a fresh access token for that connection (single-flight refresh, saved before use);
+ *   5. a fresh access token for that connection (single-flight refresh, saved before use); when LinkedIn
+ *      says the login is gone, here or in step 6, every account saved from it is marked needs_reconnect (ENG-3517);
  *   6. reads → executeLinkedInAdsRead; writes → executeLinkedInAdsWrite (preview → confirm → apply → read-back);
  *   7. meter: one tool-use event per call, plus one write event per write that reached LinkedIn —
  *      both with platform 'linkedin_ads'.
@@ -19,13 +20,14 @@
  */
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import type { McpAuthMethod, recordMcpWriteExecuted } from '../services/mcpUsageEventsService';
-import { getFreshLinkedInAdsToken, LinkedInConnectionError } from '../services/linkedInAdsCredentials';
+import { getFreshLinkedInAdsToken, LinkedInConnectionError, renewLinkedInAdsToken } from '../services/linkedInAdsCredentials';
 import { rateLimiter } from '../middleware/rateLimiter';
+import { markRevokedLogin } from './adsLoginMark';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import {
   assertLinkedInAdsToolkitCall, executeLinkedInAdsRead, isLinkedInAdsToolkitTool, isLinkedInAdsToolkitWrite, LINKEDIN_ADS_WRITE_TOOL,
 } from './linkedInAdsToolkitManifest';
-import { LINKEDIN_WRITES_NOT_AVAILABLE, linkedInThrottledResult, type LinkedInAdsSession } from './linkedInAdsCall';
+import { LINKEDIN_WRITES_NOT_AVAILABLE, LinkedInReconnectRefusal, linkedInThrottledResult, type LinkedInAdsSession } from './linkedInAdsCall';
 import { LINKEDIN_ADS_PROVIDER, resolveProviderAccount } from './zomaProviders';
 import { linkedInAdsWritesEnabled } from './zomaToolDefinitions';
 
@@ -49,12 +51,13 @@ export interface LinkedInAdsToolkitGatewayDeps {
   meter: (result?: unknown) => Promise<unknown>;
   recordWrite: typeof recordMcpWriteExecuted;
   /** A foreign/unusable account (403); the gateway passes its MetaToolkitAuthError so HTTP maps it the same way. */
-  accessError: (message: string) => Error;
+  accessError: (message: string, recovery?: import('./zomaProviders').ConnectionRecovery) => Error;
   /** Defaults to full mode only (ZOMA_LINKEDIN_ADS_ENABLED=true). */
   writesEnabled?: () => boolean;
   /** Defaults to the shared in-process limiter. */
   throttle?: { check: (key: string, maxPerMinute: number) => { allowed: boolean; resetInMs: number } };
   getToken?: typeof getFreshLinkedInAdsToken;
+  renewToken?: typeof renewLinkedInAdsToken;
   executeRead?: typeof executeLinkedInAdsRead;
   executeWrite?: (userId: string, args: any, session: LinkedInAdsSession) => Promise<any>;
   sleep?: (ms: number) => Promise<void>;
@@ -97,7 +100,7 @@ export async function handleLinkedInAdsToolkitCall(
   }
 
   const accounts = await deps.listAccounts(caller.userId);
-  const resolved = resolveProviderAccount(LINKEDIN_ADS_PROVIDER, accounts, args.account_id, deps.now());
+  const resolved = resolveProviderAccount(LINKEDIN_ADS_PROVIDER, accounts, args.account_id, deps.now(), caller.userId);
   if (!resolved.ok) {
     if (resolved.kind === 'ambiguous') throw new MetaToolkitRefusal(resolved.message);
     // A wrong account_id is an argument mistake the model can fix, so it is a tool error naming the
@@ -107,17 +110,24 @@ export async function handleLinkedInAdsToolkitCall(
     if (requested && !connected.includes(requested)) {
       throw new MetaToolkitRefusal(`LinkedIn Ads account ${requested} isn't connected; connected: ${connected.length ? connected.join(', ') : 'none'}.`);
     }
-    throw deps.accessError(resolved.message);
+    throw deps.accessError(resolved.message, resolved.connectionRecovery);
   }
   const cfg: any = resolved.account.config;
   // An org-shared account belongs to a teammate: its tokens are refreshed and saved on the owner's record.
   const ownerUserId = String((resolved.account as { userId?: string }).userId ?? caller.userId);
 
+  const reconnect = async (message: string, loginGone: boolean) => {
+    if (loginGone) await markRevokedLogin(ownerUserId, LINKEDIN_ADS_PROVIDER, cfg.refresh_token ? 'refresh_token' : 'access_token', resolved.account);
+    return deps.accessError(message, { error: 'authorization_expired', platform: 'linkedin_ads' });
+  };
+
   let auth: Awaited<ReturnType<typeof getFreshLinkedInAdsToken>>;
   try {
     auth = await (deps.getToken ?? getFreshLinkedInAdsToken)(ownerUserId, resolved.account);
   } catch (error) {
-    if (error instanceof LinkedInConnectionError) throw deps.accessError(error.message);
+    if (error instanceof LinkedInConnectionError) {
+      throw error.kind === 'reconnect' ? await reconnect(error.message, error.loginGone) : deps.accessError(error.message);
+    }
     throw error;
   }
   const session: LinkedInAdsSession = {
@@ -125,16 +135,19 @@ export async function handleLinkedInAdsToolkitCall(
     accessToken: auth.accessToken,
     currency: typeof cfg?.currency === 'string' ? cfg.currency.trim().toUpperCase() : '',
     freshToken: auth.fresh,
+    renewToken: cfg?.refresh_token ? () => (deps.renewToken ?? renewLinkedInAdsToken)(ownerUserId, resolved.account) : undefined,
     connectedAccountIds: accounts.filter(LINKEDIN_ADS_PROVIDER.isAdAccount).flatMap(LINKEDIN_ADS_PROVIDER.accountIds),
     scopes: Array.isArray(cfg?.scopes) ? cfg.scopes.map(String) : undefined,
     sleep: deps.sleep,
   };
 
   let result: any;
-  if (write) {
-    result = await (deps.executeWrite ?? defaultWrite)(caller.userId, args, session);
-  } else {
-    result = await (deps.executeRead ?? executeLinkedInAdsRead)(args, session);
+  try {
+    result = write
+      ? await (deps.executeWrite ?? defaultWrite)(caller.userId, args, session)
+      : await (deps.executeRead ?? executeLinkedInAdsRead)(args, session);
+  } catch (error) {
+    throw error instanceof LinkedInReconnectRefusal ? await reconnect(error.message, error.loginGone) : error;
   }
 
   // Only a write with a read-back verdict reached LinkedIn (same rule as Meta/Google/X).

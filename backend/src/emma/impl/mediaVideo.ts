@@ -144,7 +144,7 @@
  * module scope — confirmed by reading the file directly, not assumed.
  * `brandLogo.ts`/`dataFabricationGuard.ts`/`generateImagePlacement.ts` have
  * zero imports of their own (or only a pure constants module), and
- * `modelRoles.ts`/`agentModeErrors.ts`/`ssrfGuard.ts`/`imageGeneration.ts`
+ * `modelRoles.ts`/`agentModeErrors.ts`/`ssrfGuard.ts`/`imageModelRegistry.ts`
  * (for `normalizeImageModel`) are already safe top-level imports elsewhere in
  * this series — all six are plain top-level imports here too.
  * `videoGenerationCostUsd`/`imageGenerationCostUsd` (from utils/llmPricing.ts,
@@ -177,7 +177,7 @@
  */
 
 import { videoGenerationCostUsd, imageGenerationCostUsd } from '../../utils/llmPricing';
-import { normalizeImageModel } from '../../services/imageGeneration';
+import { normalizeImageModel } from '../../services/imageModelRegistry';
 import { isTransientLLMError } from '../../utils/agentModeErrors';
 import { fetchBufferFollowingRedirects, DEFAULT_MAX_IMAGE_BYTES } from '../../utils/ssrfGuard';
 import {
@@ -424,7 +424,7 @@ export async function describeImage(
             maxContentLength: DEFAULT_MAX_IMAGE_BYTES,
             maxBodyLength: DEFAULT_MAX_IMAGE_BYTES,
           } as any);
-          contentType = (imgResp.headers['content-type'] || '').split(';')[0].trim();
+          contentType = String(imgResp.headers['content-type'] || '').split(';')[0].trim();
           imageBuffer = Buffer.from(imgResp.data as ArrayBuffer);
         } else {
           // describe_image is an agent-callable foundation tool fed image URLs
@@ -452,6 +452,21 @@ export async function describeImage(
           console.warn(
             `AgentMode: describeImage could not decode uploaded image (content-type "${contentType || 'none'}"); fast-failing with re-upload guidance`
           );
+          // ENG-3255: when the agent passed a web page / document URL (text/html,
+          // application/json, ...) instead of a direct image link, "re-upload the
+          // logo" is wrong guidance and invites retrying the same URL; say what to pass.
+          const baseType = contentType.toLowerCase();
+          if (!baseType.startsWith('image/') && (baseType.startsWith('text/') || /(html|json|xml|pdf)/.test(baseType))) {
+            return {
+              success: false,
+              retryable: false,
+              message:
+                `This URL returned a ${contentType} document, not an image file, so it cannot be analyzed as an image. ` +
+                'Do not retry the same URL. Pass a direct link to the image file itself (a URL that serves image/png, image/jpeg, image/webp or image/gif), ' +
+                'or use a page-reading or screenshot tool if you need to see the web page.',
+              error: 'URL is not an image',
+            };
+          }
           return {
             success: false,
             retryable: false,
@@ -691,7 +706,8 @@ export async function generateImage(
     };
 
     let result: any;
-    let imageModelUsed = resolvedImageModel || 'gemini-3-pro-image-preview';
+    // ENG-3568: the image service sends a retired preview id as its GA id, so record the GA id.
+    let imageModelUsed = normalizeImageModel(resolvedImageModel) || 'gemini-3-pro-image';
     let fallbackUsed = false;
     let primaryError: string | undefined;
 
