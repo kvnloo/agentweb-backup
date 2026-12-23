@@ -22,6 +22,24 @@ export interface EmailEvent {
   // otherwise be swallowed by the eventId dedup guard and the flag write never
   // retried. Cleared once handleHardBounceRecipients succeeds for this event.
   hardBounceFlagPending?: boolean;
+  /**
+   * ENG-3401 (AR), email.received only: what dripInboundReplyClassifier made of the message's headers, subject and text, written after the webhook was
+   * answered. Absent until then, and for good when the message could not be read: an event without it counts as a reply (dripEngagementExit).
+   */
+  replyClass?: 'human' | 'auto_reply' | 'bounce' | 'receipt' | 'unknown';
+  replySignals?: string[];
+  classifierVersion?: string;
+  /**
+   * ENG-3401 (AR), replyClass 'bounce' only: what the delivery report says about whom (Opslane run 3279 P2). `kind` as the connected-mailbox bounce
+   * reader reads it (hard, policy, soft, unknown); `recipients`: the addresses it names as failed (Final-Recipient, X-Failed-Recipients), lower-cased, at
+   * most 10, empty when it names none. Absent on a verdict written before this, or when the report could not be read: read as an unknown report.
+   */
+  replyBounce?: ReplyBounce;
+}
+
+export interface ReplyBounce {
+  kind: 'hard' | 'policy' | 'soft' | 'unknown';
+  recipients: string[];
 }
 
 class EmailEventsDb {
@@ -228,6 +246,24 @@ class EmailEventsDb {
     };
 
     await dynamodb.update(params).promise();
+  }
+
+  /** ENG-3401 (AR): store the reply classifier's verdict on a received email's event. Only an existing event is updated (never creates a row). */
+  async setReplyClass(
+    eventId: string,
+    verdict: { cls: NonNullable<EmailEvent['replyClass']>; signals: string[]; classifierVersion: string },
+    bounce?: ReplyBounce,
+  ): Promise<void> {
+    await dynamodb.update({
+      TableName: TABLE_NAME,
+      Key: { eventId },
+      UpdateExpression: `SET replyClass = :c, replySignals = :s, classifierVersion = :v${bounce ? ', replyBounce = :b' : ''}`,
+      ConditionExpression: 'attribute_exists(eventId)',
+      ExpressionAttributeValues: {
+        ':c': verdict.cls, ':s': verdict.signals.slice(0, 20), ':v': verdict.classifierVersion,
+        ...(bounce ? { ':b': { kind: bounce.kind, recipients: bounce.recipients.slice(0, 10) } } : {}),
+      },
+    }).promise();
   }
 
   async getEventsByEmailId(emailId: string): Promise<EmailEvent[]> {

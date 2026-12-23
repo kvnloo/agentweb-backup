@@ -40,7 +40,7 @@ interface ResolvedProfile {
    * both as "no email exists for this person", which is a different and much stronger
    * claim than "I did not have enough to search on".
    */
-  reason?: 'insufficient_input';
+  reason?: 'insufficient_input' | 'provider_unavailable';
   email?: string;
   firstName?: string;
   lastName?: string;
@@ -52,12 +52,43 @@ interface ResolvedProfile {
   headline?: string;
   confidence?: 'high' | 'medium' | 'low';
   fromCache?: boolean;
+  /**
+   * How a FOUND email was found, and what that does and does not prove (ENG-3401). Emma reported 41 addresses as "verified direct business emails"
+   * to a customer; most were pattern guesses nobody had checked, and 27 bounced. `verified` is true only when something confirmed the address can receive mail.
+   */
+  provider?: 'enrich.so' | 'apollo' | 'pattern';
+  tier?: 1 | 2 | 3 | 4;
+  emailStatus?: string;
+  verified?: boolean;
+  guessed?: boolean;
+  basis?: string;
+}
+
+/** What a waterfall hit says about itself, in words the agent can repeat without overclaiming. */
+export function describeFinding(r: { found?: boolean; provider?: string; confidence?: string; emailStatus?: string; pattern?: string }): Pick<ResolvedProfile, 'verified' | 'guessed' | 'basis'> {
+  if (!r.found) return {};
+  if (r.provider === 'pattern') {
+    const checked = r.confidence === 'medium'; // findEmailViaPatterns: 'deliverable' maps to medium, anything else to low
+    return {
+      guessed: true,
+      verified: checked,
+      basis: checked
+        ? `A guess from a common name pattern that email validation then found deliverable (it can receive mail; it may belong to someone else at this company).`
+        : `A guess from a common name pattern that email validation did NOT confirm. It may not exist: do not call it verified, and do not email it without the user's yes.`,
+    };
+  }
+  if (r.provider === 'apollo') {
+    const status = String(r.emailStatus ?? '').toLowerCase();
+    return status === 'verified'
+      ? { guessed: false, verified: true, basis: 'Apollo lists this address as verified (Apollo\'s own check, not ours): it can receive mail, but it may belong to someone else with a similar name at that company.' }
+      : { guessed: status === 'guessed' || status === 'extrapolated', verified: false, basis: (status ? `Apollo lists this address as "${status}": not verified. It may not exist.` : 'Apollo gave no status for this address: not verified. It may not exist.') };
+  }
+  return { guessed: false, verified: false, basis: `Found by ${r.provider ?? 'a provider'}'s finder; we have not checked that it can receive mail. The confidence is the provider's score, not a verification.` };
 }
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 async function resolveSingle(input: SingleInput, userId: string): Promise<{ input: SingleInput } & ResolvedProfile> {
-  const svc = getEnrichSoService();
 
   // Materialise inputs from leadId if provided (lookup wins over name+company).
   if (input.leadId && input.listId) {
@@ -89,11 +120,30 @@ async function resolveSingle(input: SingleInput, userId: string): Promise<{ inpu
     if (!EMAIL_REGEX.test(email) || email.length > 254) {
       return { input, found: false };
     }
-    const r = await svc.reverseLookup(email, { userId });
+    // Only the profile lookup by address needs enrich.so's own service; finding an address goes through the waterfall, which falls through the tiers that cannot run.
+    // (It used to be taken before any of that: on a server where enrich.so did not start every lookup failed, and Emma read the failure as "no email exists".)
+    let svc: ReturnType<typeof getEnrichSoService>;
+    try { svc = getEnrichSoService(); } catch {
+      // The profile lookup by address needs enrich.so's own service: not having it is "could not look", not "found nothing".
+      return { input, found: false, reason: 'provider_unavailable', error: 'enrich.so is not available on this server, so this lookup could not run: this is NOT evidence that no profile or email exists. Tell the user the lookup was incomplete.' } as any;
+    }
+    let r: Awaited<ReturnType<typeof svc.reverseLookup>>;
+    try {
+      r = await svc.reverseLookup(email, { userId });
+    } catch (e: any) {
+      // Out of credits or a rejected key (the service is up and every call fails) is "could not look", not "found nothing"; any other failure keeps its own error.
+      const status = Number(e?.response?.status ?? e?.status);
+      const { isVendorUnhealthy } = await import('../services/vendorCreditMonitor');
+      if (status === 401 || status === 402 || isVendorUnhealthy('enrich.so')) {
+        return { input, found: false, reason: 'provider_unavailable', error: 'enrich.so is out of credits or its key was rejected, so this lookup could not run: this is NOT evidence that no profile or email exists. Tell the user the lookup was incomplete.' } as any;
+      }
+      throw e;
+    }
     return {
       input,
       found: r.found,
       email,
+      ...(r.found ? { basis: 'This address was supplied or was already on the lead; only a profile lookup ran; THIS lookup did not check deliverability (the lead may carry a validation result of its own).' } : {}),
       firstName: r.firstName,
       lastName: r.lastName,
       displayName: r.displayName,
@@ -135,6 +185,20 @@ async function resolveSingle(input: SingleInput, userId: string): Promise<{ inpu
     },
     { userId },
   );
+  if (!r.found) {
+    // A miss only means "no email found" when the providers could actually search. On a server where enrich.so or Apollo did not start, the tiers that need them are
+    // skipped and the answer is a bare not-found: say that, or Emma reports "no email exists" for someone nobody searched for.
+    const down: string[] = [];
+    const { isVendorUnhealthy } = await import('../services/vendorCreditMonitor'); // out of credits or key rejected: the service starts fine and every call fails
+    try { getEnrichSoService(); if (isVendorUnhealthy('enrich.so')) down.push('enrich.so'); } catch { down.push('enrich.so'); }
+    try { if (!(await import('../services/apolloService')).isApolloServiceReady() || isVendorUnhealthy('apollo')) down.push('Apollo'); } catch { down.push('Apollo'); }
+    if (down.length > 0) {
+      return {
+        input, found: false, reason: 'provider_unavailable',
+        error: `${down.join(' and ')} ${down.length > 1 ? 'are' : 'is'} not available on this server (not started, out of credits or its key was rejected), so this search could not run fully: this is NOT evidence that no email exists. Tell the user the lookup was incomplete.`,
+      } as any;
+    }
+  }
   return {
     input,
     found: r.found,
@@ -144,6 +208,10 @@ async function resolveSingle(input: SingleInput, userId: string): Promise<{ inpu
     company: company || undefined,
     confidence: r.confidence,
     fromCache: r.fromCache,
+    provider: r.provider,
+    tier: r.tier,
+    emailStatus: r.emailStatus,
+    ...describeFinding(r),
   };
 }
 
@@ -156,7 +224,9 @@ emmaToolRegistry.register({
       'Pass any one of: (a) `email` to reverse-lookup, (b) `linkedin` URL to find an email via Apollo (linkedin alone is enough), ' +
       '(c) `firstName`+`lastName`+(`company` or `domain`) to find an email through the full waterfall, ' +
       'or (d) `leadId`+`listId` to resolve from a CRM lead automatically (pulls linkedin/name/company off the lead). ' +
-      'Use `bulk` for batch operations. Returns structured data — does NOT modify the CRM lead.',
+      'Use `bulk` for batch operations. Returns structured data — does NOT modify the CRM lead. ' +
+      'Every email it finds says how: `provider`, `guessed` (a pattern guess), `verified` (true ONLY when something confirmed the address can receive mail) and `basis` (what to say about it). ' +
+      'Never call an address "direct" or "domain matched", and never call it "verified" unless `verified` is true; `confidence` is the provider\'s score, not a verification, and `verified` means the address can receive mail, not that it belongs to that person. Repeat `basis` when you report an address, and tell the user how many of a batch are not verified.',
     inputSchema: {
       type: 'object',
       properties: {

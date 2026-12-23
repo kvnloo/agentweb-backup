@@ -96,6 +96,20 @@ jobs:
       - name: Production build
         working-directory: backend
         run: NODE_OPTIONS="--max-old-space-size=4096" npm run build
+      - name: MCP registry and public response contracts
+        working-directory: backend
+        run: >-
+          node --max-old-space-size=4096 node_modules/.bin/jest --runInBand --forceExit --runTestsByPath
+          src/__tests__/eng3393.contracts.test.ts
+          src/__tests__/mcp.registry.test.ts
+          src/__tests__/zomaUseWhen.test.ts
+          src/__tests__/zomaDirectoryListing.test.ts
+          src/__tests__/eng3467.unavailableToolsAnnotations.contract.test.ts
+          src/mcp/server/__tests__/publicResponseSanitizer.test.ts
+          src/services/__tests__/signupAttribution.boundary.test.ts
+      - name: Meta experiment contracts
+        working-directory: backend
+        run: node --max-old-space-size=4096 node_modules/.bin/jest --runInBand --forceExit --runTestsByPath src/__tests__/eng3392.contracts.test.ts
       - name: Agent Mode wiring invariant
         working-directory: backend
         run: node --max-old-space-size=4096 node_modules/.bin/jest --runInBand --forceExit src/__tests__/loops.agentModeWiring.test.ts

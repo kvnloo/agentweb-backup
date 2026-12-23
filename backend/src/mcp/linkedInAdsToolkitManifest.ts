@@ -86,7 +86,7 @@ const TARGETING_CLAUSE = {
 const READ_PROPERTIES: Record<string, any> = {
   action: { type: 'string', enum: [...LINKEDIN_ADS_READ_ACTIONS], description: 'What to read. The tool description lists the inputs each action takes.' },
   account_id: ACCOUNT_ID,
-  status: { type: 'array', items: { type: 'string', enum: [...LIST_STATUSES] }, description: 'LIST_CAMPAIGN_GROUPS / LIST_CAMPAIGNS: statuses to include (default ACTIVE, PAUSED, DRAFT, ARCHIVED). Ignored on LIST_CAMPAIGNS when campaign_group_id is given.' },
+  status: { type: 'array', items: { type: 'string', enum: [...LIST_STATUSES] }, description: 'LIST_CAMPAIGN_GROUPS / LIST_CAMPAIGNS: statuses to include (default ACTIVE, PAUSED, DRAFT, ARCHIVED). COMPLETED applies to campaigns only. Ignored on LIST_CAMPAIGNS when campaign_group_id is given.' },
   campaign_group_id: { type: 'string', description: 'LIST_CAMPAIGNS: only the campaigns of this campaign group (numeric id or urn:li:sponsoredCampaignGroup:...).' },
   campaign_id: { type: 'string', description: 'LIST_CREATIVES (required): the campaign whose creatives to list (numeric id or urn:li:sponsoredCampaign:...).' },
   facet_urn: { type: 'string', description: 'SEARCH_TARGETING_ENTITIES (required): a facet from LIST_TARGETING_FACETS, e.g. urn:li:adTargetingFacet:locations.' },
@@ -303,6 +303,12 @@ export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSess
     throw new MetaToolkitRefusal(`LinkedIn could not ${what}: ${redactLinkedInText(result.error || 'no details', [session.accessToken])}`);
   };
 
+  /** ENG-3552: a success without a list is a failed read. As an empty list it would tell the user they have no campaigns. */
+  const listStep = (what: string, endpoint: string, call: (token: string) => Promise<LinkedInCallResult>) => step(what, endpoint, async (t) => {
+    const answer = await call(t);
+    return answer.success && (answer.data?.unreadable || !Array.isArray(answer.data?.elements)) ? { success: false } : answer;
+  });
+
   const statuses = (): string | undefined => {
     if (args.status === undefined) return undefined;
     if (!Array.isArray(args.status) || args.status.length === 0 || !args.status.every((s: unknown) => (LIST_STATUSES as readonly string[]).includes(String(s)))) {
@@ -313,40 +319,43 @@ export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSess
 
   switch (args.action) {
     case 'LIST_ACCOUNTS': {
-      const r = await step('list ad accounts', 'ad accounts', (t) => api.listAdAccounts(t));
+      const r = await listStep('list ad accounts', 'ad accounts', (t) => api.listAdAccounts(t));
       if (!r.ok) return r.body;
       // Only the ad accounts this caller has connected: an org-shared connection's token also sees its owner's other accounts.
       const mine = new Set(session.connectedAccountIds ?? [session.accountId]);
-      const data = (r.result.data?.elements ?? []).filter((a: any) => mine.has(String(a?.id).replace(/^urn:li:sponsoredAccount:/, '')));
+      const data = r.result.data.elements.filter((a: any) => mine.has(String(a?.id).replace(/^urn:li:sponsoredAccount:/, '')));
       return { success: true, count: data.length, data };
     }
     case 'LIST_CAMPAIGN_GROUPS': {
-      const status = statuses();
-      const r = await step('list campaign groups', 'campaign groups', (t) => api.listCampaignGroups(t, session.accountId, status ? { status } : {}));
+      // COMPLETED is a campaign status only: LinkedIn rejects the whole group search when it is sent, and no group can match it.
+      const asked = statuses();
+      const status = asked?.split(',').filter((s) => s !== 'COMPLETED').join(',');
+      if (asked !== undefined && !status) return { ...account, count: 0, data: [], note: 'Campaign groups are never COMPLETED (that status applies to campaigns only).' };
+      const r = await listStep('list campaign groups', 'campaign groups', (t) => api.listCampaignGroups(t, session.accountId, status ? { status } : {}));
       if (!r.ok) return r.body;
-      const data = r.result.data?.elements ?? [];
+      const data = r.result.data.elements;
       return { ...account, count: data.length, data };
     }
     case 'LIST_CAMPAIGNS': {
       const status = statuses();
       const groupId = args.campaign_group_id === undefined ? undefined : linkedInId(args.campaign_group_id, 'group', 'campaign_group_id');
-      const r = await step('list campaigns', 'campaigns', (t) => api.listCampaigns(t, session.accountId, { ...(groupId ? { campaign_group_id: groupId } : {}), ...(status ? { status } : {}) }));
+      const r = await listStep('list campaigns', 'campaigns', (t) => api.listCampaigns(t, session.accountId, { ...(groupId ? { campaign_group_id: groupId } : {}), ...(status ? { status } : {}) }));
       if (!r.ok) return r.body;
-      const data = r.result.data?.elements ?? [];
+      const data = r.result.data.elements;
       return { ...account, count: data.length, data };
     }
     case 'LIST_CREATIVES': {
       if (args.campaign_id === undefined) throw new MetaToolkitRefusal('campaign_id is required for LIST_CREATIVES.');
       const campaignId = linkedInId(args.campaign_id, 'campaign', 'campaign_id');
-      const r = await step('list creatives', 'creatives', (t) => api.listCreatives(t, session.accountId, campaignId));
+      const r = await listStep('list creatives', 'creatives', (t) => api.listCreatives(t, session.accountId, campaignId));
       if (!r.ok) return r.body;
-      const data = r.result.data?.elements ?? [];
+      const data = r.result.data.elements;
       return { ...account, count: data.length, data };
     }
     case 'LIST_TARGETING_FACETS': {
-      const r = await step('list targeting facets', 'targeting facets', (t) => api.listTargetingFacets(t));
+      const r = await listStep('list targeting facets', 'targeting facets', (t) => api.listTargetingFacets(t));
       if (!r.ok) return r.body;
-      const data = r.result.data?.elements ?? [];
+      const data = r.result.data.elements;
       return { success: true, count: data.length, data };
     }
     case 'SEARCH_TARGETING_ENTITIES': {
@@ -354,11 +363,11 @@ export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSess
       if (args.query !== undefined && (typeof args.query !== 'string' || args.query.length > 100)) throw new MetaToolkitRefusal('query must be text of at most 100 characters.');
       if (args.locale_language !== undefined && !/^[a-z]{2}$/.test(String(args.locale_language))) throw new MetaToolkitRefusal('locale_language must be a two-letter code, e.g. en.');
       if (args.locale_country !== undefined && !/^[A-Z]{2}$/.test(String(args.locale_country))) throw new MetaToolkitRefusal('locale_country must be a two-letter code, e.g. US.');
-      const r = await step('search targeting entities', 'targeting entities', (t) => api.searchTargetingEntities(t, {
+      const r = await listStep('search targeting entities', 'targeting entities', (t) => api.searchTargetingEntities(t, {
         facet_urn: args.facet_urn, query: args.query, locale_language: args.locale_language, locale_country: args.locale_country,
       }));
       if (!r.ok) return r.body;
-      const data = r.result.data?.elements ?? [];
+      const data = r.result.data.elements;
       return { success: true, count: data.length, data };
     }
     case 'ESTIMATE_AUDIENCE': {
@@ -385,9 +394,9 @@ export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSess
         campaign_ids: idList(args.campaign_ids, 'campaign', 'campaign_ids'),
         creative_ids: idList(args.creative_ids, 'creative', 'creative_ids'),
       };
-      const r = await step('fetch analytics', 'analytics', (t) => api.getAdAnalytics(t, session.accountId, args.pivot, granularity, { start, end }, fields, filters));
+      const r = await listStep('fetch analytics', 'analytics', (t) => api.getAdAnalytics(t, session.accountId, args.pivot, granularity, { start, end }, fields, filters));
       if (!r.ok) return r.body;
-      const data = r.result.data?.elements ?? r.result.data;
+      const data = r.result.data.elements;
       return { ...account, pivot: args.pivot, time_granularity: granularity, start_date: args.start_date, end_date: args.end_date, data };
     }
     default:

@@ -26,6 +26,7 @@ import { anonymousUserIdForSession, isAnonymousDiscoveryEnabled, isAnonymouslyPe
 import { isCronEnabled } from '../../utils/instanceState';
 import { effectiveApiKeyScopes, findApiKeyOnlyToolCall, findApiKeyOnlyToolCallForNonKey, findScopeDenial } from './apiKeyScopes';
 import { auditKbWriteBoundaryRefusal } from './kbWriteGate';
+import { KB_TEXT_FILE_MAX_BYTES } from './apiTools';
 import { mcpToolRegistry } from './registry';
 
 // Rate limiter for MCP requests authenticated via aw_* API keys
@@ -48,6 +49,36 @@ export function chargeBatchMembers(limiterKey: string, maxPerMinute: number, fir
   for (let i = 0; i < extra; i++) last = mcpRateLimiter.check(limiterKey, maxPerMinute);
   return last;
 }
+
+/**
+ * ENG-3559: the most a signed-in caller may send in one POST /mcp. JSON can write one byte of file text as six (`\u0022`), so this fits the
+ * largest knowledge base file in any encoding, plus room for the rest of the call. A file over the tools' own limit is refused by the tool.
+ */
+export const MCP_MAX_BODY_BYTES = KB_TEXT_FILE_MAX_BYTES * 6 + 256 * 1024;
+
+const parseUnverifiedMcpBody = express.json(); // Express's default, 100 KB
+const parseVerifiedMcpBody = express.json({ limit: MCP_MAX_BODY_BYTES });
+
+/**
+ * Check the credential, then parse. A request without an Authorization header is parsed first, because anonymous discovery is decided on the
+ * method it names, and only with the small limit. A header alone buys nothing: a bad key is answered 401 before any of the body is parsed.
+ */
+const authenticateAndParseMcpBody: express.RequestHandler[] = [
+  (req, res, next) => (req.headers.authorization ? next() : parseUnverifiedMcpBody(req, res, next)),
+  validateMcpAccessToken,
+  // Skips a body the first step already parsed.
+  parseVerifiedMcpBody,
+];
+
+/** A body over the limit is the caller's to fix: say so as JSON-RPC, instead of the app-wide 500 that invites a retry. */
+const answerMcpBodyTooLarge: express.ErrorRequestHandler = (err, _req, res, next) => {
+  if (err?.type !== 'entity.too.large' || res.headersSent) return next(err);
+  res.status(413).json({
+    jsonrpc: '2.0',
+    error: { code: -32600, message: `Request is too large; the maximum is ${err.limit} bytes. Send less in one request.` },
+    id: null,
+  });
+};
 
 type McpRateLimitState = { key: string; max: number; first: RateLimitResult };
 
@@ -335,8 +366,8 @@ export function setupMcpServer(
   };
 
   // POST handler - handles all JSON-RPC messages including initialization
-  // Note: express.json() is added here because MCP routes are mounted before global body parser
-  app.post("/mcp", express.json(), validateMcpAccessToken, async (req: Request, res: Response) => {
+  // Note: the body is parsed here because MCP routes are mounted before global body parser
+  app.post("/mcp", authenticateAndParseMcpBody, answerMcpBodyTooLarge, async (req: Request, res: Response) => {
     const sessionId = req.headers['mcp-session-id'] as string | undefined;
 
     // A-019: once this instance starts draining, refuse NEW external tool work

@@ -2,7 +2,7 @@ import express from 'express';
 import request from 'supertest';
 
 const mockRecordZomaSignup = jest.fn();
-jest.mock('../services/signupAttributionService', () => ({ recordSignupAttribution: (...args: unknown[]) => mockRecordZomaSignup(...args) }), { virtual: true });
+jest.mock('../services/signupAttributionService', () => ({ recordSignupAttribution: (...args: unknown[]) => mockRecordZomaSignup(...args) }));
 
 const mockGetUserByEmail = jest.fn();
 const mockGetUserById = jest.fn();
@@ -108,17 +108,23 @@ beforeEach(() => {
 describe('C-suite account creation boundary', () => {
   it('reports persisted Zoma accounts without PII and never failed writes or existing users', async () => {
     expect((await registerRequest()).status).toBe(201);
-    expect(mockRecordZomaSignup).toHaveBeenCalledWith({ accountId: 'persisted-user', zoma: true, isNew: true, code: undefined, cookies: undefined });
+    expect(mockRecordZomaSignup).toHaveBeenCalledWith({ accountId: 'persisted-user', zoma: true, isNew: true, code: undefined, cookies: undefined, path: 'web' });
     mockRecordZomaSignup.mockClear();
     mockCreateUser.mockResolvedValue(undefined);
     expect((await registerRequest()).status).toBe(503);
     expect(mockRecordZomaSignup).not.toHaveBeenCalled();
   });
+  it('labels a sign-up from an MCP client\'s connect page "mcp", and any other Zoma sign-up "web"', async () => {
+    await request(app).post('/register').send({ email: 'ghost@unresolvable.test', password: 'ValidPass123!', signupProduct: 'zoma', signupSource: 'mcp' });
+    expect(mockRecordZomaSignup).toHaveBeenLastCalledWith(expect.objectContaining({ accountId: 'persisted-user', path: 'mcp' }));
+    await registerRequest();
+    expect(mockRecordZomaSignup).toHaveBeenLastCalledWith(expect.objectContaining({ accountId: 'persisted-user', path: 'web' }));
+  });
   it('reports only new Zoma Google accounts', async () => {
     const { mintZomaSignupIntent, encodeGoogleOAuthState } = require('../services/zomaSignupIntent');
     const state = encodeGoogleOAuthState('customer', mintZomaSignupIntent());
     await googleCallback({ query: { state } } as any, '', '', { emails: [{ value: 'ghost@unresolvable.test' }] } as any, jest.fn());
-    expect(mockRecordZomaSignup).toHaveBeenCalledWith(expect.objectContaining({ accountId: 'persisted-user', zoma: true, isNew: true }));
+    expect(mockRecordZomaSignup).toHaveBeenCalledWith(expect.objectContaining({ accountId: 'persisted-user', zoma: true, isNew: true, path: 'mcp' }));
     mockRecordZomaSignup.mockClear();
     mockGetUserByEmail.mockResolvedValue({ userId: 'existing', roles: ['customer'] });
     await googleCallback({ query: { state } } as any, '', '', { emails: [{ value: 'ghost@unresolvable.test' }] } as any, jest.fn());

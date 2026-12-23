@@ -89,6 +89,12 @@ export const ZOMA_DEVICE_OAUTH_CLIENT_ID = 'zoma-device-setup';
  */
 export const ZOMA_PLAN_OAUTH_CLIENT_ID = 'zoma-plan-start';
 
+/**
+ * Databricks stage 2: the first-party OAuth client of the change-approval page (zomaDatabricksApproval.ts).
+ * Its sign-in issues no token, so it is not an MCP connection.
+ */
+export const ZOMA_APPROVAL_OAUTH_CLIENT_ID = 'zoma-change-approval';
+
 export const REF_PATTERN = /^[a-z0-9_-]{1,64}$/;
 export const PRODUCT_TOUCH_THROTTLE_MS = 3600 * 1000;
 

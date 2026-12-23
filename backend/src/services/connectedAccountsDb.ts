@@ -4,6 +4,7 @@ import { invalidateCachedPixels } from './metaPixelsCache';
 import { isEvaluationUser } from './evaluationPolicy';
 import type { DailyVolumeState } from './linkedInWritePacer';
 import { emitAppSignal } from './serverSignalEmitter';
+import { describeDeadLogin } from '../utils/deadLoginStatus';
 
 // ============================================
 // Type Definitions
@@ -346,6 +347,7 @@ export interface LinkedInAdsAdAccountConfig extends BaseOAuthConfig {
   currency: string;
   status: string;
   scopes?: string[];
+  needs_reconnect?: boolean; // set when LinkedIn refuses the saved login (mcp/linkedInAdsToolkitGateway.ts); cleared on reconnect
 }
 
 export interface HubSpotConfig extends BaseOAuthConfig {
@@ -377,6 +379,7 @@ export interface GoogleAdsConfig extends BaseOAuthConfig {
   account_type: 'google_ads';
   customer_id: string;
   currency: string;
+  needs_reconnect?: boolean; // set when Google refuses the refresh token (mcp/googleAdsLogin.ts); cleared on reconnect
   /**
    * ENG-1362. Google's `test_account` flag, captured at connect time.
    *
@@ -1116,6 +1119,14 @@ export const getAccountByIdConsistentOrThrow = async (
   return findAccountForUser(user as User | undefined, accountId, userId, platform);
 };
 
+/** Account and membership from ONE consistent base-table snapshot; used before dashboard cache/report reads. */
+export const getAccountWithOwnerConsistent = async (accountId: string, userId: string, platform: PlatformType) => {
+  const user = await userDb.getUserByIdConsistent(userId);
+  const account = findAccountForUser(user as User | undefined, accountId, userId, platform);
+  if (!user || !account) return null;
+  return { account, owner: { userId: user.userId as string, orgId: user.orgId as string | undefined, isActive: user.isActive as boolean | undefined } };
+};
+
 /**
  * Find the User ID that owns a specific HubSpot Portal.
  * Required for mapping HubSpot webhooks back to local users.
@@ -1341,25 +1352,6 @@ export const getAccountsByAttioWorkspaceId = async (
  * Check if an account token is still valid
  * First checks expiry timestamp, then verifies via API if not expired
  */
-/**
- * Platforms where `config.needs_reconnect` means THE CREDENTIAL IS DEAD.
- *
- * The key is not used consistently, so this cannot be a blanket check:
- *  - hubspot / twitter  — the refresh token was rejected; nothing works until re-OAuth.
- *    twitterService.getClient and HubSpotService.create both refuse outright.
- *  - attio              — set ONLY for a 403 registering the webhook, i.e. a missing
- *                         `webhook:read-write` scope (attioWebhookSubscription.ts:64).
- *                         The token is fine and CRM reads/writes still work; treating it
- *                         as dead would tell Emma a usable account is broken, which is
- *                         the same class of lie in the other direction.
- *  - calendarTools      — returns `needs_reconnect` on a TOOL RESULT, never writes it to
- *                         config, so it is irrelevant here.
- *
- * Attio would be better served by its own key (e.g. `webhook_scope_missing`); until then
- * the exception is explicit rather than implied.
- */
-const RECONNECT_MEANS_DEAD_CREDENTIAL = new Set(['hubspot', 'twitter', 'luma', 'smartlead', 'lemlist']);
-
 export const isTokenValid = async (account: ConnectedAccount): Promise<boolean> => {
   const now = Date.now();
 
@@ -1368,7 +1360,7 @@ export const isTokenValid = async (account: ConnectedAccount): Promise<boolean> 
   // still handed to Emma as `is_active: true` — the assistant telling a customer their
   // integration is fine while the UI tells them it is broken. The Meta Ads branch of
   // routes/connectedAccounts.ts exists for exactly this consistency (ENG-1158).
-  if (RECONNECT_MEANS_DEAD_CREDENTIAL.has(account.platform) && (account.config as any)?.needs_reconnect) {
+  if (describeDeadLogin(account)) {
     return false;
   }
 

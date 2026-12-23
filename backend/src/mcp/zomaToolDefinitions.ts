@@ -10,6 +10,7 @@
  * docs — is Meta only. On: the Google Ads implementation is listed, routed and shown again.
  */
 import { ZOMA_INDUSTRY_BENCHMARK_DEFINITION } from './zomaIndustryBenchmark';
+import type { ZomaDirectoryClient } from './zomaDirectoryClients';
 
 export const ZOMA_GOOGLE_FLAG = 'ZOMA_GOOGLE_ENABLED';
 
@@ -95,6 +96,29 @@ export function linkedInAdsWritesEnabled(env: NodeJS.ProcessEnv = process.env): 
 }
 
 /**
+ * App directories whose review of Zoma is still open. A caller connected from one of them (zomaDirectoryClients.ts:
+ * claude.ai / Claude Desktop, or ChatGPT) is not offered LinkedIn Ads even while the flag is on: no LinkedIn tools in
+ * tools/list, no routing, no LinkedIn in the server instructions or in zoma_status. Each directory's reviewers then see
+ * the tool list they scanned at submission. Every other client (Claude Code, Cursor, Codex, Databricks, Zoma tokens)
+ * gets LinkedIn. Remove a directory from this set once its verdict is in.
+ * Claude directory: submitted 2026-12-14. ChatGPT app directory: submitted 2026-12-16.
+ */
+export const LINKEDIN_HIDDEN_DIRECTORY_CLIENTS: ReadonlySet<ZomaDirectoryClient> = new Set<ZomaDirectoryClient>(['claude', 'chatgpt']);
+
+/** LinkedIn Ads is held back from callers connected from this directory (see LINKEDIN_HIDDEN_DIRECTORY_CLIENTS). */
+export function linkedInAdsHiddenFrom(directoryClient: ZomaDirectoryClient | undefined): boolean {
+  return directoryClient !== undefined && LINKEDIN_HIDDEN_DIRECTORY_CLIENTS.has(directoryClient);
+}
+
+/** LinkedIn Ads is offered to this caller: the flag is read/true and the caller's directory is not holding it back. */
+export function linkedInAdsOfferedTo(
+  caller: { directoryClient?: ZomaDirectoryClient } | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return linkedInAdsToolkitEnabled(env) && !linkedInAdsHiddenFrom(caller?.directoryClient);
+}
+
+/**
  * Zoma's YouTube Ads switch. YouTube ads are Demand Gen and Video campaigns on the Google Ads connection the
  * user already has, so it adds no connection of its own and needs ZOMA_GOOGLE_ENABLED=true. One env var, three
  * states (strict, case-sensitive), a single variable on purpose because the production environment is near its
@@ -150,7 +174,7 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled(), xM
     {
       name: 'zoma_status',
       description:
-        "Checks the user's Zoma setup (Zoma login, how familiar they are with ads, connected Meta ad account, and a payment method only when one is required at setup) and returns the next step with a direct link. The first step is a question: ask the user \"How familiar are you with ads?\" and call again with ads_experience set to their answer. Reads work without a payment method; changes to ads need a connected Meta ad account, plus a payment method only when the checklist lists one. payment.required false means no card is needed at this step: never tell the user a payment method is on file unless the checklist says so. Call this when the user asks to set up Zoma, and again after they say they finished a step.",
+        "Checks the user's Zoma setup (Zoma login, how familiar they are with ads, connected Meta ad account, and a payment method only when one is required at setup) and returns the next step with a direct link (a Zoma, ad platform or Stripe page). With ads_experience it also saves that answer to the user's Zoma account. The first step is a question: ask the user \"How familiar are you with ads?\" and call again with ads_experience set to their answer. Reads work without a payment method; changes to ads need a connected Meta ad account, plus a payment method only when the checklist lists one. payment.required false means no card is needed at this step: never tell the user a payment method is on file unless the checklist says so. Call this when the user asks to set up Zoma, and again after they say they finished a step.",
       inputSchema: {
         type: 'object',
         properties: {

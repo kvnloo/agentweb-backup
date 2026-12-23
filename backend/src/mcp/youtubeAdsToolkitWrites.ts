@@ -27,7 +27,7 @@ import { summarizeChannels, YOUTUBE_LIST_LIMIT, youtubeQueries } from '../servic
 import { formatMicros, spendCeilingRefusalMessage } from './googleToolkitWrites';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { YOUTUBE_ADS_WRITE_TOOL } from './youtubeAdsToolkitManifest';
-import { buildYouTubeCreateOperations } from './youtubeAdsWriteOperations';
+import { buildYouTubeCreateOperations, YOUTUBE_OPTED_OUT_AUTOMATIONS } from './youtubeAdsWriteOperations';
 import { lastId, MAX_AD_GROUPS_CHECKED, youtubeWriteQueries } from './youtubeAdsWriteQueries';
 import { readBackCreate } from './youtubeAdsWriteReadBack';
 import {
@@ -349,7 +349,7 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
       `Note: the logo is ${w}x${h}; Google's help asks for at least ${YOUTUBE_LOGO_RECOMMENDED_PIXELS}x${YOUTUBE_LOGO_RECOMMENDED_PIXELS}. `
       + 'It is accepted, but a larger one is safer.',
     ] : []),
-    "Automatic asset enhancements: Zoma leaves them at Google's defaults, so Google may apply some to these ads.",
+    'Automatic enhancements: Zoma switches off Google making vertical or shorter versions of your videos and writing ad text from your landing page.',
     `EU political advertising: declared as ${p.euPolitical ? 'CONTAINS' : 'does NOT contain'} political advertising targeted at the European Union (the user's own declaration).`,
     tracking === null ? 'Landing page: the measurement check could not run now; it runs again, and blocks, before any enable.'
       : tracking.ok ? `Landing page: ${tracking.warnings?.length ? 'measurable (a tag container was found, but no Google Ads conversion tag was seen)' : 'conversion measurement detected'}.`
@@ -361,7 +361,7 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
     ...common,
     fingerprintArgs: v.args,
     // Only whether the landing page is shown to be unmeasurable binds the token; a check that timed out then passed is not a change.
-    state: { videos: plan.videos, logo: { w, h }, audience: p.audience ?? null, trackingBlocked: tracking !== null && tracking.ok === false },
+    state: { videos: plan.videos, logo: { w, h }, audience: p.audience ?? null, automationOptOuts: YOUTUBE_OPTED_OUT_AUTOMATIONS, trackingBlocked: tracking !== null && tracking.ok === false },
     lines,
     validate: async () => {
       // The same request, validate only: Google's errors show before the user approves anything.
@@ -404,7 +404,7 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
       const base = { success: rb.verification === 'CONFIRMED', verification: rb.verification, id: ids.campaign, campaign_id: lastId(ids.campaign), ad_group: ids.adGroup ?? null, ad: ids.ad ?? null, status: rb.campaignStatus ?? null, not_read_back: rb.unverified };
       if (rb.verification === 'CONFIRMED') {
         const verified = `campaign type, budget, bidding${p.targetCpaMicros !== undefined ? ' and target CPA' : ''}, EU declaration, YouTube-only channels, `
-          + 'locations, languages, videos, ad text (business name, headlines, long headlines, descriptions), landing page and PAUSED statuses';
+          + 'locations, languages, videos, ad text (business name, headlines, long headlines, descriptions), automatic video and text generation switched off, landing page and PAUSED statuses';
         return {
           ...base,
           message: `CAMPAIGN CREATE confirmed by read-back: ${ids.campaign}. Read back and matching what was approved: ${verified}`

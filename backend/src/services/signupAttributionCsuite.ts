@@ -1,6 +1,7 @@
 import { pathToFileURL } from 'url';
 import path from 'path';
-import type { SignupAttributionSink } from './signupAttribution';
+import type { DailyKeyUsage, SignupAttributionSink, SignupPayment, SignupRefund, SignupPaymentResult } from './signupAttribution';
+import { userDb } from './db';
 import type { OutboxItem } from './signupAttributionOutbox';
 
 /**
@@ -12,9 +13,17 @@ import type { OutboxItem } from './signupAttributionOutbox';
 /** What aim-signup.mjs offers. */
 export interface CsuiteRuntime {
   carriedCode(input: { code?: unknown; cookies?: string }): string | undefined;
-  deliverSignups(items: OutboxItem[]): Promise<string[]>;
+  deliverSignups(items: OutboxItem[], keep: (item: OutboxItem, codeId: unknown) => Promise<void>): Promise<string[]>;
+  recordLiveKey(input: { accountId: string; keyId: string; path: 'web' | 'mcp'; origin: 'new'; signupCodeId: string | null }): void | Promise<void>;
+  liveKeyReady?(): boolean;
   deliveryReady(): boolean;
+  toolListRead(headers?: Record<string, unknown>): void;
+  recordDailyKeyUsage?(input: DailyKeyUsage): void;
+  finishDailyKeyUsage?(): Promise<void>;
+  usageReady?(): boolean;
   signupSendsSettled(): Promise<unknown>;
+  paid?(input: SignupPayment): Promise<SignupPaymentResult>;
+  refunded?(input: SignupRefund): Promise<SignupPaymentResult>;
 }
 
 // Preserve native ESM import: this backend compiles TypeScript imports to CommonJS require.
@@ -41,16 +50,74 @@ export function startOnceUnlessItFails<T>(start: () => Promise<T>): () => Promis
 
 const loadOnce = startOnceUnlessItFails(() => load(pathToFileURL(path.join(__dirname, '../aim-signup.mjs')).href));
 
-export function createCsuiteSink(loadRuntime: () => Promise<CsuiteRuntime> = loadOnce): SignupAttributionSink {
+const safeCodeId = (value: unknown): string | null =>
+  typeof value === 'string' && value.length === 18 && /^c_[0-9a-f]{16}$/.test(value) ? value : null;
+
+/** At most this many of an account's API keys are reported: the count measures who gets a key, and a loop of mints must not move it. */
+export const LIVE_KEY_REPORT_CAP = 5;
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+export function createCsuiteSink(loadRuntime: () => Promise<CsuiteRuntime> = loadOnce, db: Pick<typeof userDb, 'updateUser' | 'getUserByIdConsistent'> = userDb): SignupAttributionSink {
   let loaded = false;
+  let saidReceipt = false;
   const runtime = async (): Promise<CsuiteRuntime> => { const r = await loadRuntime(); loaded = true; return r; };
+  /** Write-once receipt for a new Zoma account. Best effort: the sign-up report never waits on it and never fails because of it. A row that is not readable yet (the user index is eventually consistent) is tried again briefly. */
+  const keepReceipt = async (item: OutboxItem, codeId: unknown): Promise<void> => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await db.updateUser(item.accountId, {
+          zomaSignupReceipt: { path: item.path === 'mcp' ? 'mcp' : 'web', codeId: safeCodeId(codeId) },
+        }, { condition: {
+          expression: '#owner = :owner AND attribute_not_exists(#receipt)',
+          names: { '#owner': 'userId', '#receipt': 'zomaSignupReceipt' },
+          values: { ':owner': item.accountId },
+        } });
+        return;
+      } catch (error) {
+        if ((error as { code?: string })?.code === 'ConditionalCheckFailedException') return; // a receipt is already there
+        const notReadableYet = error instanceof Error && /not found/i.test(error.message);
+        if (notReadableYet && attempt < 2) { await pause(300 * (attempt + 1)); continue; }
+        if (!saidReceipt) { saidReceipt = true; console.warn('[csuite] a sign-up receipt could not be kept (sign-up reporting is unaffected; later key reports for that account are skipped)'); }
+        return;
+      }
+    }
+  };
   return {
     name: 'csuite',
     maxAgeMs: CSUITE_MAX_AGE_MS,
     ready: async () => (await runtime()).deliveryReady(),
     carriedCode: async (input) => (await runtime()).carriedCode(input),
-    deliver: async (items) => (await runtime()).deliverSignups(items),
+    deliver: async (items) => (await runtime()).deliverSignups(items, keepReceipt),
+    liveKey: async ({ accountId, keyId }) => {
+      if (typeof keyId !== 'string' || !/^[A-Za-z0-9_.:-]{1,64}$/.test(keyId) || /\s|^(?:sk|rk|pk|aw)[-_]|secret|token|bearer/i.test(keyId)) return false;
+      const rt = await runtime();
+      if (!rt.liveKeyReady?.()) return false; // kit off or its secrets not set: nothing could be recorded, so no database read and no warning
+      const user = await db.getUserByIdConsistent(accountId);
+      const receipt = user?.zomaSignupReceipt;
+      if (user?.userId !== accountId || (receipt?.path !== 'web' && receipt?.path !== 'mcp')) return false; // not a Zoma sign-up of ours
+      const reported = Number.isSafeInteger(user.zomaLiveKeysReported) ? (user.zomaLiveKeysReported as number) : 0;
+      if (reported >= LIVE_KEY_REPORT_CAP) return false;
+      // Claim the slot first, on the count that was read: a loop of mints, or two at once, cannot report more than the cap.
+      try {
+        await db.updateUser(accountId, { zomaLiveKeysReported: reported + 1 }, { condition: {
+          expression: '#owner = :owner AND (attribute_not_exists(#n) OR #n = :n)',
+          names: { '#owner': 'userId', '#n': 'zomaLiveKeysReported' },
+          values: { ':owner': accountId, ':n': reported },
+        } });
+      } catch (error) {
+        if ((error as { code?: string })?.code === 'ConditionalCheckFailedException') return false;
+        throw error;
+      }
+      await rt.recordLiveKey({ accountId, keyId, path: receipt.path, origin: 'new', signupCodeId: safeCodeId(receipt.codeId) });
+      return true;
+    },
     settle: async () => { if (loaded) await (await runtime()).signupSendsSettled(); },
+    toolListRead: async ({ headers }) => { (await runtime()).toolListRead(headers); },
+    paid: async (input) => (await runtime()).paid?.(input),
+    refunded: async (input) => (await runtime()).refunded?.(input),
+    usage: async (input) => { (await runtime()).recordDailyKeyUsage?.(input); },
+    usageDone: async () => { await (await runtime()).finishDailyKeyUsage?.(); },
+    usageReady: async () => (await runtime()).usageReady?.() === true,
   };
 }
 

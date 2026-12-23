@@ -102,8 +102,20 @@ export function isTimeoutResumeEnabledForOrg(org: OrgLike | null | undefined): b
  * The cheap default-off gate, checked before any user/org read: the session owner's user id must be
  * listed here AND their org must have `portalTimeoutResumeEnabled === true`. No env var: enabling a
  * customer is a reviewed code change. Empty = the feature is off for everyone (no reads, no sweep).
+ *
+ * Listing an owner does nothing on its own: the owner's org must also carry the flag, which is set per
+ * org in the data store. Until that flag is set an owner's turns behave exactly as if unlisted, apart from
+ * a few small reads on that owner's own turns (the session's chain record, the user, the org). The
+ * recovery sweep runs once any owner is listed.
  */
-export const TIMEOUT_RESUME_OWNER_ALLOWLIST: ReadonlySet<string> = new Set<string>([]);
+export const TIMEOUT_RESUME_OWNER_ALLOWLIST: ReadonlySet<string> = new Set<string>([
+  // Designated production test account (its own single-user test org); first watched run.
+  '810bedd0-18a6-44c6-8941-03581d165c11',
+  // xCures owner: 11 of the 14 historical time-limit stops.
+  'f958eb3e-4e82-4227-8aa8-634476498a62',
+  // xCures primary org owner: 3 of the 14 historical time-limit stops.
+  '9ffb0909-90e8-4277-860b-679d2202fed4',
+]);
 
 /** Whether anyone is allowlisted at all. False = the feature is off: no per-user reads and no global sweep. */
 export function hasTimeoutResumeAllowlist(): boolean {
@@ -643,7 +655,7 @@ export function buildHandoffDirective(progress: ChainProgress): string {
     lines.push('</untrusted_data>');
   }
   if (!progress.items) {
-    lines.push('', 'Continue the unfinished work from the saved evidence above without restarting the request. If a step needs user input or approval, stop and ask. Do not ask the user to reply "continue".');
+    lines.push('', 'Continue the unfinished work from the saved evidence above without restarting the request. If nothing is left to do, do not repeat earlier work or write a second summary of it: if you already gave the closing reply the request asked for, say in one line that everything is done; otherwise give only that closing reply. If a step needs user input or approval, stop and ask. Do not ask the user to reply "continue".');
     return lines.join('\n');
   }
   lines.push('', 'Remaining items, in order:');
@@ -651,7 +663,7 @@ export function buildHandoffDirective(progress: ChainProgress): string {
   const next = progress.remaining[0];
   lines.push(
     '',
-    `${next ? `Start with item ${next.index}. ` : ''}Work through the remaining items in order. If an item's target is unclear, or a step needs the user's input or approval, stop and ask the user instead of guessing. Do not ask the user to reply "continue".`,
+    `${next ? `Start with item ${next.index}. ` : ''}Work through the remaining items in order. An item that only needed reading or research may already be answered earlier in this chat: do not redo it or write a second summary of it, and carry on with the other remaining items in order; give the closing reply the request asked for only after the last one. This never applies to creating, editing or sending: those are done only if listed above under Already completed or Every write already done, and for a partly done item you finish only its missing part. If an item's target is unclear, or a step needs the user's input or approval, stop and ask the user instead of guessing. Do not ask the user to reply "continue".`,
   );
   return lines.join('\n');
 }

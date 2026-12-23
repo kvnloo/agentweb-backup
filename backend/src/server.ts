@@ -912,6 +912,62 @@ createTestAccount().then(async () => {
         console.error('[signup-attribution] Failed to start the recovery:', error);
       }
 
+      // HubSpot activity sync (hubspotActivitySync.ts): events not processed when they were queued, retries, and anything an instance left when it stopped.
+      // Every minute; nothing happens for an account that has not been switched on, or while the operator kill switch is on.
+      try {
+        const { runHubSpotActivitySweep } = await import('./services/hubspotActivitySync');
+        setTimeout(() => {
+          const pass = () => {
+            if (!isCronEnabled()) return;
+            cronJobRegistry.track('HubSpotActivitySweep', runHubSpotActivitySweep()).catch(e => console.error('[hubspotActivity] sweep error:', e?.name));
+          };
+          pass();
+          setInterval(pass, 60 * 1000).unref();
+        }, 120 * 1000).unref();
+      } catch (error) {
+        console.error('[hubspotActivity] Failed to start the sweep:', (error as Error)?.name);
+      }
+
+      // Call list exports (callListSources.ts): the files hold names, emails and phone numbers and are deleted 90 days after the export. Every 6 hours, first
+      // pass after 30 minutes; never two passes at once. Deleting is idempotent, so two instances running it is harmless.
+      try {
+        const { sweepExpiredCallListExports } = await import('./services/callListExport/callListSources');
+        setTimeout(() => {
+          let sweeping = false;
+          const pass = () => {
+            if (!isCronEnabled() || sweeping) return;
+            sweeping = true;
+            cronJobRegistry.track('CallListExportExpiry', sweepExpiredCallListExports())
+              .catch(e => console.error('[callListExport] expiry sweep error:', e?.name))
+              .finally(() => { sweeping = false; });
+          };
+          pass();
+          setInterval(pass, 6 * 60 * 60 * 1000).unref();
+        }, 30 * 60 * 1000).unref();
+      } catch (error) {
+        console.error('[callListExport] Failed to start the expiry sweep:', (error as Error)?.name);
+      }
+
+      // Zoma daily key usage: the preceding UTC day is reported once, from 00:05 UTC. A check every 15 minutes (not a timer for exactly 00:05) so that a deploy, a restart or a failed read
+      // around 00:05 is retried for up to six hours; it does something only for the one instance that wins the day's conditional claim.
+      try {
+        const { recordPreviousDayKeyUsage } = await import('./services/signupAttributionService');
+        let usageBusy = false;
+        setInterval(async () => {
+          if (!isCronEnabled() || usageBusy) return;
+          usageBusy = true;
+          try {
+            await cronJobRegistry.track('ZomaDailyKeyUsage', recordPreviousDayKeyUsage());
+          } catch (error) {
+            console.warn('[zoma-daily-usage] job failed:', error instanceof Error ? error.name : 'UnknownError');
+          } finally {
+            usageBusy = false;
+          }
+        }, 15 * 60 * 1000).unref();
+      } catch (error) {
+        console.warn('[zoma-daily-usage] setup failed:', error instanceof Error ? error.name : 'UnknownError');
+      }
+
       // ENG-3131: day-3 "your Zoma trial ends soon" email, once per trial. Hourly; a no-op until
       // ZOMA_BILLING_ENABLED=true. The marker lives on the Stripe subscription (no new table).
       setTimeout(() => {
@@ -1509,6 +1565,26 @@ createTestAccount().then(async () => {
         console.error('[scheduleCostJumpCron] Failed to initialize:', error);
       }
 
+      // Vendor credit probe (ENG-3401) — every 6 hours, with a first run two minutes after start so the vendor clients are ready. A vendor that
+      // refuses us for credits is paged by the answer watcher (services/vendorCreditMonitor.ts); this makes sure somebody asks.
+      try {
+        const { runVendorProbe } = await import('./cron/vendorProbeCron');
+        const VENDOR_PROBE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+        setTimeout(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('vendorProbeCron', runVendorProbe())
+            .catch(e => console.error('[vendorProbeCron] Error on first run:', e));
+        }, 2 * 60 * 1000).unref();
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('vendorProbeCron', runVendorProbe())
+            .catch(e => console.error('[vendorProbeCron] Error:', e));
+        }, VENDOR_PROBE_INTERVAL_MS);
+        console.log('[vendorProbeCron] Initialized — running every 6 hours');
+      } catch (error) {
+        console.error('[vendorProbeCron] Failed to initialize:', error);
+      }
+
       // Outlook Bounce/Complaint Monitor (ENG-266 Part 3, option B+) — runs every 15
       // minutes. Resend's webhook-based bounce/complaint auto-DNC cannot fire for a
       // mailbox send (Graph produces no Resend webhooks), so this polls each connected
@@ -1527,6 +1603,39 @@ createTestAccount().then(async () => {
         console.log('[outlookBounceMonitorCron] Initialized — running every 15 minutes');
       } catch (error) {
         console.error('[outlookBounceMonitorCron] Failed to initialize:', error);
+      }
+
+      // Gmail Bounce Monitor (ENG-3401 / ENG-2981) — every 15 minutes. A bounce of an email sent directly from a connected Gmail mailbox (Emma's own sends)
+      // lands in the inbox and nothing marked the address do-not-contact; this reads the delivery-failure notices and applies the same suppression for a bounce
+      // that provably names a missing recipient of an email that mailbox sent. Read-only on the mailbox, nothing stored.
+      try {
+        const { runGmailBounceMonitor } = await import('./cron/gmailBounceMonitorCron');
+        const GMAIL_BOUNCE_MONITOR_INTERVAL_MS = 15 * 60 * 1000;
+        cronJobRegistry.track('gmailBounceMonitorCron', runGmailBounceMonitor())
+          .catch(e => console.error('[gmailBounceMonitorCron] Error on first run:', e));
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('gmailBounceMonitorCron', runGmailBounceMonitor())
+            .catch(e => console.error('[gmailBounceMonitorCron] Error:', e));
+        }, GMAIL_BOUNCE_MONITOR_INTERVAL_MS);
+        console.log('[gmailBounceMonitorCron] Initialized — running every 15 minutes');
+      } catch (error) {
+        console.error('[gmailBounceMonitorCron] Failed to initialize:', error);
+      }
+
+      // LinkedIn reply watch (ENG-3261) — every 15 minutes: a LinkedIn reply to a sequence with a connection-request step ends it for that lead and is told to the
+      // owner. Read-only on LinkedIn. Off switch: setting linkedin_reply_watch_mode = off.
+      try {
+        const { runLinkedInReplyWatch } = await import('./cron/linkedInReplyWatchCron');
+        const LINKEDIN_REPLY_WATCH_INTERVAL_MS = 15 * 60 * 1000;
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('linkedInReplyWatchCron', runLinkedInReplyWatch())
+            .catch(e => console.error('[linkedInReplyWatchCron] Error:', e));
+        }, LINKEDIN_REPLY_WATCH_INTERVAL_MS);
+        console.log('[linkedInReplyWatchCron] Initialized — running every 15 minutes');
+      } catch (error) {
+        console.error('[linkedInReplyWatchCron] Failed to initialize:', error);
       }
 
       // Onboarding stuck-user detector — DISABLED 2026-05-07. Was posting one

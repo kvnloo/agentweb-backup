@@ -160,8 +160,11 @@ function dateRange(args: StackAdaptToolArgs): { from: string; to: string } {
 }
 
 // A connection without a nodes list is a response we don't understand, not an empty result.
-const nodesOf = (conn: any): any[] => {
+const nodesOf = (conn: any, strict = false, preserveMalformed = false): any[] => {
+  if (strict && (typeof conn?.pageInfo?.hasNextPage !== 'boolean')) throw new StackAdaptError('Missing pagination evidence.', 'api_error');
   if (!Array.isArray(conn?.nodes)) throw new StackAdaptError('StackAdapt answered without a list of results.', 'api_error');
+  // Row-shape and page-size checks are dashboard-only (strict): Emma's own StackAdapt tool keeps its earlier tolerance.
+  if (strict && (conn.nodes.length > 100 || (!preserveMalformed && conn.nodes.some((node: any) => !node || typeof node !== 'object' || Array.isArray(node))))) throw new StackAdaptError('Invalid result row.', 'api_error');
   return conn.nodes;
 };
 const nextCursor = (conn: any): string | null =>
@@ -176,11 +179,12 @@ export async function runStackAdaptAction(token: string, args: StackAdaptToolArg
 
   if (action === 'list_advertisers') {
     const data = await stackAdaptQuery(token, ADVERTISERS_QUERY, { first: pageArg(args.first), after: cursorArg(args.after) ?? null }, opts);
-    const advertisers = nodesOf(data?.advertisers).map((n) => ({ id: String(n?.id ?? ''), name: n?.name ?? null }));
+    const advertisers = nodesOf(data?.advertisers, opts.requireCompletePageInfo).map((n) => ({ id: String(n?.id ?? ''), name: n?.name ?? null }));
     return {
       action,
       advertisers,
       next_cursor: nextCursor(data?.advertisers),
+      ...(data?.advertisers?.pageInfo?.hasNextPage && !nextCursor(data.advertisers) ? { truncated: true } : {}),
       ...(advertisers.length === 0 ? { note: 'No advertisers are visible to this StackAdapt token.' } : {}),
     };
   }
@@ -188,7 +192,7 @@ export async function runStackAdaptAction(token: string, args: StackAdaptToolArg
   if (action === 'list_campaigns') {
     const advertiserIds = args.advertiser_id === undefined || args.advertiser_id === null ? null : [idArg(args.advertiser_id, 'advertiser_id')];
     const data = await stackAdaptQuery(token, CAMPAIGNS_QUERY, { first: pageArg(args.first), after: cursorArg(args.after) ?? null, advertiserIds }, opts);
-    const campaigns = nodesOf(data?.campaigns).map((n) => ({
+    const campaigns = nodesOf(data?.campaigns, opts.requireCompletePageInfo).map((n) => ({
       id: String(n?.id ?? ''),
       name: n?.name ?? null,
       status: n?.campaignStatus?.state ?? null,
@@ -199,6 +203,7 @@ export async function runStackAdaptAction(token: string, args: StackAdaptToolArg
       action,
       campaigns,
       next_cursor: nextCursor(data?.campaigns),
+      ...(data?.campaigns?.pageInfo?.hasNextPage && !nextCursor(data.campaigns) ? { truncated: true } : {}),
       ...(campaigns.length === 0 ? { note: advertiserIds ? 'No campaigns found for that advertiser.' : 'No campaigns are visible to this StackAdapt token.' } : {}),
     };
   }
@@ -215,7 +220,10 @@ export async function runStackAdaptAction(token: string, args: StackAdaptToolArg
     if (page === MAX_STATS_PAGES) { truncated = true; break; }
     const data: any = await stackAdaptQuery(token, spec.query, { from, to, advertiserIds, campaignIds, first: STATS_PAGE, after }, opts);
     const conn = data?.[spec.root]?.records;
-    records.push(...nodesOf(conn));
+    // Dashboard stats keep malformed rows as invalid-id sentinels so its row
+    // normalizer can mark partial without dropping valid neighbors. Discovery
+    // keeps rejecting malformed nodes: advertiser selection must fail closed.
+    records.push(...nodesOf(conn, opts.requireCompletePageInfo, opts.requireCompletePageInfo));
     after = nextCursor(conn);
     // More records exist but StackAdapt gave no way to read them: what was read is partial.
     if (!after && conn?.pageInfo?.hasNextPage) { truncated = true; cursorMissing = true; }
@@ -223,7 +231,8 @@ export async function runStackAdaptAction(token: string, args: StackAdaptToolArg
   }
   const rows = records.map((r) => {
     const entity = r?.[spec.entity] ?? {};
-    return { id: entity?.id != null ? String(entity.id) : null, name: entity?.name ?? null, ...normalizeMetrics(r?.metrics) };
+    const id = typeof entity.id === 'string' || (typeof entity.id === 'number' && Number.isSafeInteger(entity.id)) ? String(entity.id) : null;
+    return { id, name: entity?.name ?? null, ...normalizeMetrics(r?.metrics) };
   });
   // totals / truncated / truncation_note come before rows: Emma sees only the first 20,000 chars of a tool result (toolDispatch.ts).
   return {

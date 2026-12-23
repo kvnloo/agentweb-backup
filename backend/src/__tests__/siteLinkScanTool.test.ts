@@ -1,5 +1,8 @@
 import { emmaToolRegistry } from '../emma/registry';
-import { createScanWebsiteLinksTool, explainScanOutcome, SCAN_WEBSITE_LINKS_TOOL_NAME } from '../emma/siteLinkScanTool';
+import {
+  createScanWebsiteLinksTool, explainScanOutcome, SCAN_WEBSITE_LINKS_TOOL_NAME,
+  SCAN_DEFAULT_MAX_PAGES, SCAN_MAX_DEADLINE_SECONDS, SCAN_PAGE_CONCURRENCY,
+} from '../emma/siteLinkScanTool';
 import { toolResultError } from '../utils/toolResultError';
 import { shouldSuppressScheduledNotification } from '../services/linkScanNotificationPolicy';
 import { isReadOnlyToolName } from '../utils/toolWriteClassification';
@@ -36,10 +39,43 @@ describe('scan_website_links tool (ENG-1098)', () => {
     expect(result.brokenLinks[0]).toMatchObject({ url: 'https://site.test/gone', status: 404 });
   });
 
-  it('forwards caps to the crawler', async () => {
+  it('forwards the caller caps and deadline to the crawler, with a few pages at a time', async () => {
     const crawl = jest.fn().mockResolvedValue({ success: true });
-    await createScanWebsiteLinksTool(crawl).execute({ url: 'https://site.test/', max_pages: 5, max_links: 50 }, ctx);
-    expect(crawl).toHaveBeenCalledWith('https://site.test/', { maxPages: 5, maxLinks: 50 }, {});
+    await createScanWebsiteLinksTool(crawl).execute({ url: 'https://site.test/', max_pages: 5, max_links: 50, deadline_seconds: 20 }, ctx);
+    expect(crawl).toHaveBeenCalledWith('https://site.test/', { maxPages: 5, maxLinks: 50, deadlineMs: 20_000, concurrency: SCAN_PAGE_CONCURRENCY }, {});
+  });
+
+  // ENG-139: a real customer site of about 240 pages never fit the old 100 pages / 60 s sequential scan, so every scheduled scan
+  // came back incomplete and was emailed even with nothing broken. The defaults must cover such a site in one call.
+  it('defaults to limits that fit a site of a few hundred pages, and clamps the deadline', async () => {
+    const crawl = jest.fn().mockResolvedValue({ success: true });
+    const tool = createScanWebsiteLinksTool(crawl);
+    await tool.execute({ url: 'https://site.test/' }, ctx);
+    expect(crawl).toHaveBeenLastCalledWith('https://site.test/', { maxPages: 300, maxLinks: 1_500, deadlineMs: 240_000, concurrency: 3 }, {});
+    expect(SCAN_DEFAULT_MAX_PAGES).toBeGreaterThanOrEqual(240);
+    await tool.execute({ url: 'https://site.test/', deadline_seconds: 9_999 }, ctx);
+    expect(crawl).toHaveBeenLastCalledWith('https://site.test/', expect.objectContaining({ deadlineMs: SCAN_MAX_DEADLINE_SECONDS * 1000 }), {});
+    await tool.execute({ url: 'https://site.test/', deadline_seconds: -5 }, ctx);
+    expect(crawl).toHaveBeenLastCalledWith('https://site.test/', expect.objectContaining({ deadlineMs: 1_000 }), {});
+  });
+
+  it('ignores non-numeric caps instead of silently shrinking the scan', async () => {
+    const crawl = jest.fn().mockResolvedValue({ success: true });
+    await createScanWebsiteLinksTool(crawl).execute({ url: 'https://site.test/', max_pages: 'many' as any, max_links: NaN, deadline_seconds: 'soon' as any }, ctx);
+    expect(crawl).toHaveBeenCalledWith('https://site.test/', { maxPages: 300, maxLinks: 1_500, deadlineMs: 240_000, concurrency: 3 }, {});
+  });
+
+  // What the model is offered is what makes the new limits usable at all, so pin the declaration itself (an automated check could
+  // not read it, so this states it in a test).
+  it('offers the model the deadline argument and the new page and link limits', () => {
+    const props = createScanWebsiteLinksTool().definition.inputSchema.properties as Record<string, { type: string; description: string }>;
+    expect(Object.keys(props).sort()).toEqual(['deadline_seconds', 'max_links', 'max_pages', 'url']);
+    expect(props.deadline_seconds.type).toBe('number');
+    expect(props.deadline_seconds.description).toMatch(/default 240/);
+    expect(props.deadline_seconds.description).toMatch(/max 300/);
+    expect(props.max_pages.description).toMatch(/default 300, max 1000/);
+    expect(props.max_links.description).toMatch(/default 1500, max 3000/);
+    expect(createScanWebsiteLinksTool().definition.inputSchema.required).toEqual(['url']);
   });
 
   it('rejects unauthenticated calls and missing url without crawling', async () => {

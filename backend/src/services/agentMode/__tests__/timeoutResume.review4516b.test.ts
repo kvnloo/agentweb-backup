@@ -316,7 +316,7 @@ describe('issue 8: no env gate; a static owner allowlist plus the org boolean, d
   it('the env allowlist and kill switch are no longer read', () => {
     process.env.PORTAL_TIMEOUT_RESUME_ALLOWLIST = 'u-env';
     expect(isTimeoutResumeAllowlisted('u-env')).toBe(false);
-    expect(hasTimeoutResumeAllowlist()).toBe(false); // the shipped static allowlist is empty
+    expect(hasTimeoutResumeAllowlist()).toBe(true); // the shipped static allowlist lists the pilot owners
     process.env.PORTAL_TIMEOUT_RESUME = 'off';
     expect(isTimeoutResumeEnabledForOrg({ portalTimeoutResumeEnabled: true })).toBe(true);
     expect(isTimeoutResumeEnabledForOrg({})).toBe(false);
@@ -325,7 +325,7 @@ describe('issue 8: no env gate; a static owner allowlist plus the org boolean, d
   it('owners on the static allowlist are allowlisted', () => {
     const allow = (require('../timeoutResume') as any).TIMEOUT_RESUME_OWNER_ALLOWLIST as Set<string>;
     expect(allow).toBeInstanceOf(Set);
-    expect(allow.size).toBe(0);
+    expect(isTimeoutResumeAllowlisted('u-static')).toBe(false);
     allow.add('u-static');
     try {
       expect(isTimeoutResumeAllowlisted('u-static')).toBe(true);

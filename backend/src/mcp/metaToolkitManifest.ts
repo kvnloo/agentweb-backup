@@ -159,6 +159,9 @@ function narrowDefinition(definition: any): any {
       // shape is accepted (flattenNestedCampaignCreate); the rest is one entity per call.
       const pp = props.params?.properties;
       if (pp) {
+        // Emma's inert params.confirm says writes run only through her approval-deck UI; on Zoma
+        // the top-level confirm + preview_token above is the approval, so the nested one contradicts it.
+        delete pp.confirm;
         delete pp.ad_set;
         delete pp.ads;
         delete pp.requested_ad_count;

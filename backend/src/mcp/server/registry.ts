@@ -121,6 +121,8 @@ export class McpToolRegistry {
   private tools: Map<string, McpToolHandler> = new Map();
 
   register(handler: McpToolHandler) {
+    if (!handler.name?.trim() || typeof handler.execute !== 'function') throw new Error('Malformed tool registration');
+    if (this.tools.has(handler.name)) throw new Error(`Duplicate tool registration: ${handler.name}`);
     this.tools.set(handler.name, handler);
   }
 

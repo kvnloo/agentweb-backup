@@ -15,7 +15,7 @@
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { xAdsMediaEnabled } from './zomaToolDefinitions';
 import { withUseWhen } from './zomaUseWhen';
-import { xAdsListAll, xAdsRequest, type XFetch } from '../services/xAdsClient';
+import { xAdsListAll, xAdsRequest, xAdsRows, type XFetch } from '../services/xAdsClient';
 import type { OAuth1Credentials } from '../utils/oauth1';
 
 export const X_ADS_READ_TOOL = 'x_ads_read';
@@ -81,8 +81,10 @@ export function assertXAdsToolkitCall(name: string, args: any, media: boolean = 
   }
   const entity = String(args?.entity_type ?? '');
   const action = String(args?.action ?? '');
-  if (!(xAdsWriteSurface(media)[entity] ?? []).includes(action)) {
-    throw new MetaToolkitRefusal(X_ADS_WRITES[entity]?.includes(action)
+  // Own keys only: an inherited key ("constructor", "__proto__") is not an entity and must be refused, not crash.
+  const actionsOf = (surface: Record<string, readonly string[]>): readonly string[] => (Object.prototype.hasOwnProperty.call(surface, entity) ? surface[entity] : []);
+  if (!actionsOf(xAdsWriteSurface(media)).includes(action)) {
+    throw new MetaToolkitRefusal(actionsOf(X_ADS_WRITES).includes(action)
       ? `${entity} ${action} is not enabled for X Ads yet.`
       : `${entity} ${action} is not part of the X Ads toolkit surface.`);
   }
@@ -247,18 +249,48 @@ export function chunkDateRange(startDate: string, endDate: string, maxDays = X_A
   return windows;
 }
 
+type StatsSeries = Array<number | null>;
+type StatsSeriesGroup = Record<string, StatsSeries>;
+type StatsTotal = number | null;
+
+const isSeriesGroup = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const sumSeries = (series: StatsSeries): StatsTotal => {
+  const nums = series.filter((v): v is number => typeof v === 'number');
+  return nums.length ? nums.reduce((a, b) => a + b, 0) : null;
+};
+
 /**
  * Merge per-window stats responses: per entity id, each metric's series is concatenated in
  * window order (DAY), or summed to one value (TOTAL). A metric null in every window stays null.
+ *
+ * ENG-3483: X's WEB_CONVERSION metrics are an object of series (conversion_purchases: { metric,
+ * sale_amount, order_quantity }). Each inner series is merged the same way and the object shape is
+ * kept. A window where such a metric is null adds one null to each inner series, as it does for a
+ * bare series.
  */
-export function mergeStatsWindows(responses: any[], granularity: 'DAY' | 'TOTAL'): Array<{ id: string; metrics: Record<string, Array<number | null> | number | null> }> {
-  const byId = new Map<string, Record<string, Array<number | null>>>();
+export function mergeStatsWindows(responses: any[], granularity: 'DAY' | 'TOTAL'): Array<{ id: string; metrics: Record<string, StatsSeries | StatsSeriesGroup | StatsTotal | Record<string, StatsTotal>> }> {
+  const byId = new Map<string, Record<string, StatsSeries | StatsSeriesGroup>>();
   for (const body of responses) {
-    for (const row of Array.isArray(body?.data) ? body.data : []) {
+    for (const row of xAdsRows(body)) {
       const merged = byId.get(row.id) ?? {};
       const metrics = row?.id_data?.[0]?.metrics ?? {};
-      for (const [key, series] of Object.entries(metrics)) {
-        merged[key] = [...(merged[key] ?? []), ...(Array.isArray(series) ? series as Array<number | null> : [null])];
+      for (const [key, value] of Object.entries(metrics)) {
+        const prior = merged[key];
+        if (isSeriesGroup(value)) {
+          // Nulls collected before the first object window become the head of every inner series.
+          const head = Array.isArray(prior) ? prior : [];
+          const group: StatsSeriesGroup = Array.isArray(prior) || !prior ? {} : prior;
+          const length = Math.max(0, ...Object.values(group).map((inner) => inner.length));
+          for (const [innerKey, inner] of Object.entries(value)) {
+            const before = group[innerKey] ?? (Array.isArray(prior) ? head : Array<null>(length).fill(null));
+            group[innerKey] = [...before, ...(Array.isArray(inner) ? inner as StatsSeries : [null])];
+          }
+          merged[key] = group;
+        } else if (prior && !Array.isArray(prior)) {
+          for (const innerKey of Object.keys(prior)) prior[innerKey] = [...prior[innerKey], null];
+        } else {
+          merged[key] = [...(prior ?? []), ...(Array.isArray(value) ? value as StatsSeries : [null])];
+        }
       }
       byId.set(row.id, merged);
     }
@@ -267,10 +299,12 @@ export function mergeStatsWindows(responses: any[], granularity: 'DAY' | 'TOTAL'
     id,
     metrics: granularity === 'DAY'
       ? metrics
-      : Object.fromEntries(Object.entries(metrics).map(([k, series]) => {
-        const nums = series.filter((v): v is number => typeof v === 'number');
-        return [k, nums.length ? nums.reduce((a, b) => a + b, 0) : null];
-      })),
+      : Object.fromEntries(Object.entries(metrics).map(([k, series]) => [
+        k,
+        Array.isArray(series)
+          ? sumSeries(series)
+          : Object.fromEntries(Object.entries(series).map(([innerKey, inner]) => [innerKey, sumSeries(inner)])),
+      ])),
   }));
 }
 

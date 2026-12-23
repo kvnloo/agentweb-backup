@@ -107,6 +107,10 @@ import { contentTokens, TIMEOUT_RESUME_OWNER_ALLOWLIST } from '../services/agent
 
 /** the static owner allowlist (#4516: no env gate) */
 const ownerAllowlist = TIMEOUT_RESUME_OWNER_ALLOWLIST as Set<string>;
+// The shipped pilot owners must not leak into these tests, which model their own owners one at a time.
+const SHIPPED_OWNERS = [...ownerAllowlist];
+beforeAll(() => { ownerAllowlist.clear(); });
+afterAll(() => { SHIPPED_OWNERS.forEach((id) => ownerAllowlist.add(id)); });
 
 const mockChatbotDb = chatbotDb as jest.Mocked<typeof chatbotDb>;
 const mockWorker = generateMarketingResponseWorkerService as jest.Mocked<typeof generateMarketingResponseWorkerService>;
@@ -930,6 +934,38 @@ describe('ENG-3394 #4516 second review: /generate wiring', () => {
     for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
     expect(stop).not.toHaveBeenCalled();
     expect(mockStoreBox.store.peek(sessionId).stopReason).toBe('done');
+  });
+
+  it('a failed chain-record read never fails the turn of a listed owner whose org flag is unset', async () => {
+    enableOwner();
+    setOrgOptIn(false);
+    const read = jest.spyOn(mockStoreBox.store, 'read').mockRejectedValue(new Error('dynamo unavailable'));
+    mockWorker.runInWorker.mockResolvedValue(result() as any);
+    const res = makeRes();
+    await agentModeController.generateResponse(makeReq(), res);
+    expect(read).toHaveBeenCalled();
+    expect(res.statusCode).toBe(200);
+    expect(mockWorker.runInWorker).toHaveBeenCalledTimes(1);
+    expect(mockStoreBox.store.peek(sessionId)).toBeUndefined();
+  });
+
+  it('a failed chain-record read still stops a live chain from the session snapshot and warns the model', async () => {
+    enableOwner();
+    setOrgOptIn(false);
+    const t = Date.now();
+    mockStoreBox.store = new InMemoryTimeoutResumeStore({
+      [sessionId]: {
+        chainId: 'c-live', round: 2, status: 'active', rootAt: t - 60_000, startedAt: t - 60_000, updatedAt: t - 1_000, v: 1,
+        phase: 'running', owner: 'other-instance', hb: t - 1_000, fence: 1, rs: t - 30_000, run: { userId: ownerId, model: 'gpt-5-chat-2' }, writes: {},
+      } as any,
+    });
+    jest.spyOn(mockStoreBox.store, 'read').mockRejectedValueOnce(new Error('dynamo unavailable'));
+    mockWorker.runInWorker.mockResolvedValue(result() as any);
+    const res = makeRes();
+    await agentModeController.generateResponse(makeReq(), res);
+    expect(res.statusCode).toBe(200);
+    expect(mockStoreBox.store.peek(sessionId)).toMatchObject({ chainId: 'c-live', status: 'stopped', stopReason: 'user_input' });
+    expect((mockWorker.runInWorker.mock.calls[0][0] as any).messageContent).toMatch(/earlier action may still finish/i);
   });
 
   it('skips request parsing entirely for disabled owners', async () => {

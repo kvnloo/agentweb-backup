@@ -424,7 +424,7 @@ export async function describeImage(
             maxContentLength: DEFAULT_MAX_IMAGE_BYTES,
             maxBodyLength: DEFAULT_MAX_IMAGE_BYTES,
           } as any);
-          contentType = (imgResp.headers['content-type'] || '').split(';')[0].trim();
+          contentType = String(imgResp.headers['content-type'] || '').split(';')[0].trim();
           imageBuffer = Buffer.from(imgResp.data as ArrayBuffer);
         } else {
           // describe_image is an agent-callable foundation tool fed image URLs

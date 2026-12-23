@@ -1707,6 +1707,17 @@ export async function handleHubspotApi(userId: string, args: any, options: Hubsp
   args = normalizeHubSpotArgs(args);
   const entityType: string = (args?.entity_type ?? '').toUpperCase();
   const action: string = (args?.action ?? '').toUpperCase();
+  // Read-only and needs no HubSpot call: answered before the connection is resolved (it reports "not connected" problems too).
+  if (entityType === 'ACTIVITY_SYNC') {
+    if (action !== 'GET_STATUS') return { success: false, error: 'Valid ACTIVITY_SYNC actions: GET_STATUS (read-only).' };
+    try {
+      const { getHubSpotActivityView } = await import('../../services/hubspotActivitySync');
+      return { success: true, entity_type: 'ACTIVITY_SYNC', ...(await getHubSpotActivityView(userId)) };
+    } catch (err: any) {
+      console.warn('[call_hubspot_api] ACTIVITY_SYNC GET_STATUS failed:', err?.name);
+      return { success: false, error: 'Could not read the HubSpot activity sync status right now. Try again shortly.' };
+    }
+  }
   try {
     const svc = await resolveHubSpotService(userId, args?.account_id);
     options.onResolved?.(svc);

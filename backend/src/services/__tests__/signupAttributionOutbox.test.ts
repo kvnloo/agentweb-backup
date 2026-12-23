@@ -40,6 +40,16 @@ describe("SignupAttributionOutbox", () => {
     expect(calls[1].params.Item).not.toHaveProperty("code");
   });
 
+  it("stores how the person signed up only for an MCP sign-up, under a name DynamoDB does not reserve", async () => {
+    const { db, calls } = fakeDb();
+    const box = new SignupAttributionOutbox(db, "T", () => NOW);
+    await box.enqueue({ accountId: "m1", createdAt: "2026-12-15T09:59:00.000Z", path: "mcp" });
+    await box.enqueue({ accountId: "w1", createdAt: "2026-12-15T09:59:00.000Z", path: "web" });
+    expect(calls[0].params.Item).toMatchObject({ signupPath: "mcp" });
+    expect(calls[0].params.Item).not.toHaveProperty("path");
+    expect(calls[1].params.Item).not.toHaveProperty("signupPath");
+  });
+
   it("says false for a sign-up already queued, and lets every other failure through", async () => {
     const { db } = fakeDb([failure("ConditionalCheckFailedException"), failure("ResourceNotFoundException")]);
     const box = new SignupAttributionOutbox(db, "T", () => NOW);
@@ -50,10 +60,10 @@ describe("SignupAttributionOutbox", () => {
   it("lists pending items nobody holds a lease on, oldest first, with a Query (never a Scan), across pages, and skips malformed rows", async () => {
     const { db, calls } = fakeDb([
       { Items: [{ accountId: "b", createdAt: "2026-12-15T09:00:00.000Z", code: "c1" }, { accountId: 5, createdAt: "x" }], LastEvaluatedKey: { accountId: "b" } },
-      { Items: [{ accountId: "a", createdAt: "2026-12-15T08:00:00.000Z" }] },
+      { Items: [{ accountId: "a", createdAt: "2026-12-15T08:00:00.000Z", signupPath: "mcp" }] },
     ]);
     const due = await new SignupAttributionOutbox(db, "T", () => NOW).due();
-    expect(due).toEqual([{ accountId: "a", createdAt: "2026-12-15T08:00:00.000Z" }, { accountId: "b", createdAt: "2026-12-15T09:00:00.000Z", code: "c1" }]);
+    expect(due).toEqual([{ accountId: "a", createdAt: "2026-12-15T08:00:00.000Z", path: "mcp" }, { accountId: "b", createdAt: "2026-12-15T09:00:00.000Z", code: "c1" }]);
     expect(calls[0]).toMatchObject({ op: "query" });
     expect(calls[0].params).toMatchObject({
       KeyConditionExpression: "pk = :pk",

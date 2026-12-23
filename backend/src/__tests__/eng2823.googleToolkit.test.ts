@@ -339,12 +339,12 @@ describe('ENG-2823 gateway', () => {
 
 describe('ENG-2823 providers and setup status', () => {
   it('one resolver, two providers: Meta messages unchanged, Google by customer_id', () => {
-    expect(resolveProviderAccount(META_PROVIDER, [], undefined, NOW)).toEqual({ ok: false, kind: 'forbidden', message: 'No usable Meta ad account is connected. Connect or reconnect Meta.' });
-    expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [googleAccount(), googleAccount('222')], undefined, NOW))
+    expect(resolveProviderAccount(META_PROVIDER, [], undefined, NOW, 'u1')).toEqual({ ok: false, kind: 'forbidden', connectionRecovery: { error: 'not_connected', platform: 'meta' }, message: 'No usable Meta ad account is connected. Connect or reconnect Meta.' });
+    expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [googleAccount(), googleAccount('222')], undefined, NOW, 'u1'))
       .toMatchObject({ ok: false, kind: 'ambiguous', message: 'Multiple Google Ads accounts are connected; pass customer_id.' });
-    expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [googleAccount()], '123-456-7890', NOW)).toMatchObject({ ok: true, accountId: CID });
+    expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [googleAccount()], '123-456-7890', NOW, 'u1')).toMatchObject({ ok: true, accountId: CID });
     const expired = googleAccount(CID, { refresh_token: undefined, token_expires_at: NOW - 1 });
-    expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [expired], CID, NOW))
+    expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [expired], CID, NOW, 'u1'))
       .toMatchObject({ ok: false, message: 'The Google Ads connection for this account was revoked or expired. Reconnect Google Ads.' });
   });
 
@@ -398,6 +398,11 @@ describe('ENG-2823 providers and setup status', () => {
     expect(r.google_ads.available).toBe(true);
     expect(r.google_ads.reason).toBeUndefined();
     expect(formatZomaStatus(r)).toContain('Google Ads account connected');
+  });
+
+  it('a Google login that was revoked (ENG-3506) is not ready and gets a connect link', async () => {
+    const r = await getZomaReadiness('u1', onboardingDeps([metaAccount(), googleAccount(CID, { needs_reconnect: true })], true));
+    expect(r.google_ads).toMatchObject({ ready: false, accounts: [], writes_enabled: false, link: 'https://accounts.google.example/connect' });
   });
 
   it('write readiness is per platform', async () => {

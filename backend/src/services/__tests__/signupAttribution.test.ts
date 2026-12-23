@@ -16,7 +16,7 @@ function memoryOutbox(now: () => number) {
       return true;
     },
     async due() {
-      return [...items.values()].filter((i) => i.status === "pending" && !(i.claimedUntil && i.claimedUntil >= now())).map(({ accountId, createdAt, code }) => ({ accountId, createdAt, ...(code ? { code } : {}) }));
+      return [...items.values()].filter((i) => i.status === "pending" && !(i.claimedUntil && i.claimedUntil >= now())).map(({ accountId, createdAt, code, path }) => ({ accountId, createdAt, ...(path ? { path } : {}), ...(code ? { code } : {}) }));
     },
     async claim(accountId, leaseMs) {
       const i = items.get(accountId);
@@ -42,6 +42,7 @@ function setup(over: { accept?: (items: OutboxItem[]) => string[]; ready?: boole
     carriedCode: jest.fn(async ({ code }) => (typeof code === "string" && code.startsWith("code.") ? code : undefined)),
     deliver: jest.fn(async (items: OutboxItem[]) => { delivered.push(items); return over.accept ? over.accept(items) : items.map((i) => i.accountId); }),
     settle: jest.fn(async () => undefined),
+    toolListRead: jest.fn(async () => undefined),
   };
   const warn = jest.fn();
   const flow = createSignupAttributionFlow({ sink, outbox, now, warn, ...(over.enabled ? { enabled: over.enabled } : { enabled: () => true }) });
@@ -399,3 +400,92 @@ describe("sign-up attribution recovery", () => {
     expect(warn).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("the on/off switch", () => {
+  it("is on when SIGNUP_ATTRIBUTION_ENABLED is not set, and off for false, 0 or off", async () => {
+    const before = process.env.SIGNUP_ATTRIBUTION_ENABLED;
+    try {
+      for (const [value, calls] of [[undefined, 1], ["false", 0], ["0", 0], ["off", 0], ["true", 1]] as const) {
+        if (value === undefined) delete process.env.SIGNUP_ATTRIBUTION_ENABLED; else process.env.SIGNUP_ATTRIBUTION_ENABLED = value;
+        const sink = { name: "t", maxAgeMs: 1, ready: async () => true, carriedCode: async () => undefined, deliver: async () => [], settle: async () => undefined, toolListRead: jest.fn(async () => undefined) } as SignupAttributionSink;
+        await createSignupAttributionFlow({ sink, outbox: memoryOutbox(() => 0) }).recordToolListRead();
+        expect((sink.toolListRead as jest.Mock).mock.calls.length).toBe(calls);
+      }
+    } finally {
+      if (before === undefined) delete process.env.SIGNUP_ATTRIBUTION_ENABLED; else process.env.SIGNUP_ATTRIBUTION_ENABLED = before;
+    }
+  });
+});
+
+describe("sign-up path and tool list reads", () => {
+  it("carries how the person signed up from the sign-up, through the outbox, to the sink", async () => {
+    const { flow, outbox, delivered } = setup();
+    await flow.recordSignupAttribution({ ...NEW, accountId: "m1", path: "mcp" });
+    await flow.recordSignupAttribution({ ...NEW, accountId: "w1", path: "web" });
+    await flow.recordSignupAttribution({ ...NEW, accountId: "n1" });
+    await settle();
+    expect(outbox.items.get("m1")).toMatchObject({ path: "mcp", status: "sent" });
+    expect(outbox.items.get("w1")).not.toHaveProperty("path");
+    expect(outbox.items.get("n1")).not.toHaveProperty("path");
+    expect(delivered.flat().find((i) => i.accountId === "m1")).toMatchObject({ path: "mcp" });
+  });
+
+  it("keeps the path when a record is sent again by the recovery pass", async () => {
+    const { flow, outbox, delivered, advance } = setup({ accept: () => [] });
+    await flow.recordSignupAttribution({ ...NEW, accountId: "m2", path: "mcp" });
+    await settle();
+    expect(outbox.items.get("m2")?.status).toBe("pending");
+    advance(3 * 60 * 1000);
+    await flow.recoverSignupAttribution();
+    expect(delivered[delivered.length - 1]).toEqual([expect.objectContaining({ accountId: "m2", path: "mcp" })]);
+  });
+
+  it("passes a tool list read to the sink, with the request headers", async () => {
+    const { flow, sink } = setup();
+    await flow.recordToolListRead({ "user-agent": "x" });
+    expect(sink.toolListRead).toHaveBeenCalledWith({ headers: { "user-agent": "x" } });
+  });
+
+  it("does nothing for a read when switched off, or when the service does not count reads", async () => {
+    const off = setup({ enabled: () => false });
+    await off.flow.recordToolListRead();
+    expect(off.sink.toolListRead).not.toHaveBeenCalled();
+    const none = setup();
+    delete (none.sink as { toolListRead?: unknown }).toolListRead;
+    await expect(none.flow.recordToolListRead()).resolves.toBeUndefined();
+  });
+
+  it("never throws into the tool list, and says so once while it keeps failing", async () => {
+    const { flow, sink, warn } = setup();
+    (sink.toolListRead as jest.Mock).mockRejectedValue(new Error("cannot import"));
+    await expect(flow.recordToolListRead()).resolves.toBeUndefined();
+    await expect(flow.recordToolListRead()).resolves.toBeUndefined();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0][0]).toContain("tool list");
+  });
+});
+
+
+it("forwards one key issuance and fails open without logging error details", async () => {
+  const { sink, flow, warn } = setup();
+  const liveKey = jest.fn().mockResolvedValueOnce(true).mockRejectedValueOnce(new TypeError("private detail"));
+  sink.liveKey = liveKey;
+  const event = { accountId: "acc1", keyId: "key-id" };
+  await flow.recordSignupLiveKey(event);
+  expect(liveKey).toHaveBeenCalledTimes(1);
+  expect(liveKey).toHaveBeenCalledWith(event);
+  await expect(flow.recordSignupLiveKey(event)).resolves.toBeUndefined();
+  expect(warn).toHaveBeenCalledWith("[signup-attribution:test] a key issuance could not be reported (key issuance itself is unaffected) (TypeError)");
+});
+
+it("says a key-report failure once: a skipped key (not Zoma, no secrets) does not re-arm the warning, a reported one does", async () => {
+  const { sink, flow, warn } = setup();
+  const liveKey = jest.fn()
+    .mockRejectedValueOnce(new TypeError("a")).mockResolvedValueOnce(false).mockRejectedValueOnce(new TypeError("b")) // fail, skip, fail
+    .mockResolvedValueOnce(true).mockRejectedValueOnce(new TypeError("c")); // reported, fail
+  sink.liveKey = liveKey;
+  const event = { accountId: "acc1", keyId: "key-id" };
+  for (let i = 0; i < 5; i++) await flow.recordSignupLiveKey(event);
+  expect(warn.mock.calls.filter(([line]) => String(line).includes("key issuance could not be reported")).length).toBe(2);
+});
+
