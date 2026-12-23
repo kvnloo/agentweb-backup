@@ -2261,5 +2261,53 @@ echo 1 >"${d}/comments_exit"
 run_gate "${d}"
 check 'ENG-3522: unreadable comments are ERROR, never PASS' 4 'a QA Fail cannot be ruled out'
 
+# ---------------------------------------------------------------------------
+# ENG-3604 — Opslane skipped this head, but failed an earlier one
+# ---------------------------------------------------------------------------
+
+SKIPPED="Opslane didn't verify this commit"
+
+# opslane_comment <updated_at> <text>; the texts below are cut from real comments
+opslane_comment() {
+  jq -nc --arg at "$1" --arg body "$2" \
+    '{user: {login: "opslane[bot]"}, author_association: "NONE", created_at: "2026-12-23T17:00:00Z", updated_at: $at, body: ("<!-- opslane-verify:run=1 sha=abc1234 -->\n" + $body), html_url: ("https://example.test/o/" + $at)}'
+}
+# skip_case <description> <expected exit> <expected output> <comments> [title at head] [labels]
+skip_case() {
+  d="$(new_fixture_dir)"
+  pr_view "${d}" 'MERGEABLE'
+  jq --argjson l "${6:-[]}" '.labels = $l' "${d}/pr_view.json" >"${d}/v" && mv "${d}/v" "${d}/pr_view.json"
+  checkruns "${d}" '[
+    {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+    {"name":"Backend build","status":"completed","conclusion":"success"},
+    '"$(opslane_run neutral "${5:-${SKIPPED}}")"'
+  ]'
+  printf '%s' "$4" >"${d}/comments.json"
+  run_gate "${d}"
+  check "ENG-3604: $1" "$2" "$3"
+}
+OLD_FAIL=$'\n\n---\n\n<sub>The review of `d3cd489`:</sub>\n\n## ❌ 2 problems to fix'
+O_FAIL="$(opslane_comment 2026-12-23T17:10:00Z $'\n## ❌ 2 problems to fix\n\n7 tests')"
+O_STILL="$(opslane_comment 2026-12-23T17:20:00Z $'### Re-checked `ab596c2` after your push: 0 of 1 problem fixed\n\n- ❌ Still failing: [P1] Catalog list comes back empty'"${OLD_FAIL}")"
+O_FIXED="$(opslane_comment 2026-12-23T17:30:00Z $'### Re-checked `020bce1` after your push: 2 of 2 problems fixed\n\n- ✅ Fixed: [P1] The guide'"${OLD_FAIL}")"
+O_P2="$(opslane_comment 2026-12-23T17:30:00Z $'\n## ⚠️ 1 problem worth a look')"
+O_GOOD="$(opslane_comment 2026-12-23T17:30:00Z $'\n## ✅ All looks good')"
+
+skip_case 'a skipped head after a failed review is FAIL and links it' 1 'https://example.test/o/2026-12-23T17:10:00Z' "[${O_FAIL}]"
+skip_case 'a re-check that still fails a P1 is FAIL' 1 'VERDICT: FAIL' "[${O_STILL}]"
+skip_case 'a re-check that fixed everything passes, with the old review below it' 0 'VERDICT: PASS' "[${O_FIXED}]"
+skip_case 'a P2-only review passes' 0 'VERDICT: PASS' "[${O_P2}]"
+skip_case 'a newer good review clears an older failed one' 0 'VERDICT: PASS' "[${O_GOOD},${O_FAIL}]"
+skip_case 'no Opslane review at all passes' 0 'VERDICT: PASS' '[]'
+skip_case '"nothing to verify" is an answer about this head, not a skip' 0 'VERDICT: PASS' "[${O_FAIL}]" 'Nothing to verify in this PR'
+skip_case 'opslane:merge-anyway clears the hold' 0 'VERDICT: PASS' "[${O_FAIL}]" "Opslane didn't verify this commit" '[{"name":"opslane:merge-anyway"}]'
+# QA on #4775: these headings are real (#4617, #4630, #4533) and hold no test result.
+for heading in "We couldn't test this push" "We couldn't verify this push" 'Not enough to verify this PR'; do
+  O_NONE="$(opslane_comment 2026-12-23T17:40:00Z $'\n## ⚪ '"${heading}")"
+  skip_case "'${heading}' with no earlier review passes" 0 'VERDICT: PASS' "[${O_NONE}]"
+  skip_case "'${heading}' after a failed review is FAIL and links that review" 1 'https://example.test/o/2026-12-23T17:10:00Z' "[${O_FAIL},${O_NONE}]"
+done
+skip_case 'a comment in an unknown form is ERROR, never PASS' 4 'a form this gate does not know' "[$(opslane_comment 2026-12-23T17:30:00Z 'Something new')]"
+
 printf '\n%s tests, %s failed\n' "${TESTS_RUN}" "${TESTS_FAILED}"
 [ "${TESTS_FAILED}" -eq 0 ]
