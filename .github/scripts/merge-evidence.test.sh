@@ -76,6 +76,14 @@ if [ "$sub" = "pr" ] && [ "$sub2" = "checks" ]; then
   exit "$code"
 fi
 
+# ENG-837: the deploy history of the base branch. The default is one good
+# deploy of the newest commit, so no other case has to know about it.
+if [ "$sub" = "run" ] && [ "$sub2" = "list" ]; then
+  printf '%s\n' "$*" >"${MOCK_DIR}/runlist_args"
+  emit_file runlist.json runlist_exit '[{"databaseId":1,"status":"completed","conclusion":"success","url":"https://example.test/runs/1","headSha":"c1"}]'
+  exit 0
+fi
+
 if [ "$sub" = "api" ]; then
   # Dispatch on the endpoint: the gate reads workflow runs (to learn which
   # suites are superseded) and check-runs (the evidence itself).
@@ -98,6 +106,9 @@ if [ "$sub" = "api" ]; then
       ;;
     *issues/*/comments*)
       emit_file comments.json comments_exit '[]'
+      ;;
+    *'/commits?sha='*)
+      emit_file trunk_commits trunk_commits_exit 'c1'
       ;;
     *compare/*)
       # ENG-1003: what the base branch gained since this PR diverged. Emitted
@@ -1946,7 +1957,7 @@ PORTAL_DRAFT_RUN_RUNS='[
 run_gate_repo() {
   local dir="$1" repo="$2"
   shift 2
-  LAST_OUTPUT="$(env -u MERGE_EVIDENCE_DRAFT_JOB "$@" \
+  LAST_OUTPUT="$(env -u MERGE_EVIDENCE_DRAFT_JOB -u MERGE_EVIDENCE_BACKEND_JOBS "$@" \
     MERGE_EVIDENCE_MOCK_DIR="${dir}" REPO="${repo}" PR_NUMBER='1364' GH_TOKEN='mock' \
     bash "${GATE_SCRIPT}" 2>&1)"
   LAST_EXIT=$?
@@ -2012,6 +2023,147 @@ checkruns "${d}" "${PORTAL_HEALTHY_RUNS}"
 changed_files "${d}" 'src/pages/Settings.tsx'
 run_gate_repo "${d}" "${PORTAL_REPO}" MERGE_EVIDENCE_DRAFT_JOB='Renamed job'
 check 'ENG-3481: MERGE_EVIDENCE_DRAFT_JOB overrides the portal default and fails closed' 3 "'Renamed job' is not present"
+
+# ---------------------------------------------------------------------------
+# ENG-3587 — the required build job default is per repository
+# ---------------------------------------------------------------------------
+#
+# agentweb-customer-portal#1381 changed only .github/workflows/tests.yml. That
+# path needs a build job to have passed, and the portal has no `Backend build`.
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "${PORTAL_HEALTHY_RUNS}"
+changed_files "${d}" '.github/workflows/tests.yml'
+run_gate_repo "${d}" "${PORTAL_REPO}"
+check 'ENG-3587: a green portal PR that edits tests.yml passes with no override' 0 'VERDICT: PASS'
+
+run_gate_repo "${d}" "${PORTAL_REPO}" MERGE_EVIDENCE_BACKEND_JOBS='Renamed build'
+check 'ENG-3587: MERGE_EVIDENCE_BACKEND_JOBS overrides the portal default and fails closed' 3 'Renamed build (ABSENT)'
+
+for state in skipped cancelled; do
+  d="$(new_fixture_dir)"
+  pr_view "${d}" 'MERGEABLE'
+  checkruns "${d}" "$(printf '%s' "${PORTAL_HEALTHY_RUNS}" | jq --arg s "${state}" 'map(if .name == "test-build" then .conclusion = $s else . end)')"
+  changed_files "${d}" '.github/workflows/tests.yml'
+  run_gate_repo "${d}" "${PORTAL_REPO}"
+  check "ENG-3587: a portal test-build that was ${state} is NO_EVIDENCE" 3 "test-build (${state})"
+done
+
+# `test-build` is not evidence for agentweb, and an unknown repo gets the
+# agentweb default.
+for repo in 'AgentWebPro/agentweb' 'AgentWebPro/some-other-repo'; do
+  d="$(new_fixture_dir)"
+  pr_view "${d}" 'MERGEABLE'
+  checkruns "${d}" '[
+    {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+    {"name":"test-build","status":"completed","conclusion":"success"}
+  ]'
+  changed_files "${d}" '.github/workflows/tests.yml'
+  run_gate_repo "${d}" "${repo}"
+  check "ENG-3587: ${repo} still needs Backend build" 3 'Backend build (ABSENT)'
+done
+
+# ---------------------------------------------------------------------------
+# ENG-837 — a PR does not merge onto a main whose last deploy failed
+# ---------------------------------------------------------------------------
+
+# deploy_run <id> <status> <conclusion> <commit>
+deploy_run() {
+  printf '{"databaseId":%s,"status":"%s","conclusion":"%s","url":"https://example.test/runs/%s","headSha":"%s"}' "$1" "$2" "$3" "$1" "$4"
+}
+# deploys <dir> <newest-first runs, comma separated>; main is c3, c2, c1
+deploys() {
+  printf '[%s]\n' "$2" >"$1/runlist.json"
+  printf 'c3\nc2\nc1\n' >"$1/trunk_commits"
+}
+trunk_case_pr() {
+  d="$(new_fixture_dir)"
+  pr_view "${d}" 'MERGEABLE' false OPEN "${HEAD}" CLEAN "${1:-main}"
+  checkruns "${d}" "${HEALTHY_RUNS}"
+}
+
+trunk_case_pr
+deploys "${d}" "$(deploy_run 32 completed failure c3),$(deploy_run 31 completed success c2)"
+run_gate "${d}"
+check 'ENG-837: a green PR is refused when the last deploy of main failed' 6 'VERDICT: TRUNK_BROKEN'
+check 'ENG-837: the refusal names the failed run' 6 'https://example.test/runs/32'
+
+MERGE_EVIDENCE_TRUNK_OVERRIDE_REASON='reverts the change that broke the deploy' run_gate "${d}"
+check 'ENG-837: a stated reason lets the fix through' 0 'VERDICT: PASS'
+check 'ENG-837: and the reason is printed' 0 'OVERRIDDEN: the deploy check on main did not pass'
+check 'ENG-837: with its text' 0 'reverts the change that broke the deploy'
+
+for conclusion in timed_out startup_failure; do
+  trunk_case_pr
+  deploys "${d}" "$(deploy_run 32 completed "${conclusion}" c3)"
+  run_gate "${d}"
+  check "ENG-837: a deploy that ended ${conclusion} counts as failed" 6 'TRUNK_BROKEN'
+done
+
+# The usual state right after a merge: the newest deploy runs, the one before it
+# was replaced in the queue, an older one shipped.
+trunk_case_pr
+deploys "${d}" "$(deploy_run 33 in_progress '' c3),$(deploy_run 32 completed cancelled c2),$(deploy_run 31 completed success c1)"
+run_gate "${d}"
+check 'ENG-837: a running or replaced deploy does not hold a merge' 0 'the last deploy of main that finished did not fail: https://example.test/runs/31'
+
+trunk_case_pr
+deploys "${d}" "$(deploy_run 33 in_progress '' c3),$(deploy_run 32 completed cancelled c2),$(deploy_run 31 completed failure c1)"
+run_gate "${d}"
+check 'ENG-837: a running or replaced deploy does not hide an older failure' 6 'https://example.test/runs/31'
+
+# Re-running an old good deploy makes it the newest run, not the newest commit.
+trunk_case_pr
+deploys "${d}" "$(deploy_run 31 completed success c1),$(deploy_run 32 completed failure c3)"
+run_gate "${d}"
+check 'ENG-837: a re-run of an older commit does not hide a newer failure' 6 'https://example.test/runs/32'
+
+trunk_case_pr
+deploys "${d}" "$(deploy_run 33 completed success c3),$(deploy_run 32 completed failure c2)"
+run_gate "${d}"
+check 'ENG-837: a later good deploy clears the failure' 0 'VERDICT: PASS'
+
+# Not being able to read the deploy history is an error, never a pass.
+for missing in runlist_exit trunk_commits_exit; do
+  trunk_case_pr
+  echo 1 >"${d}/${missing}"
+  run_gate "${d}"
+  check "ENG-837: ${missing} is an ERROR" 4 'could not tell whether the last deploy of main failed'
+done
+trunk_case_pr
+deploys "${d}" ''
+run_gate "${d}"
+check 'ENG-837: no finished deploy at all is an ERROR' 4 'could not tell'
+
+# The PR's own problem is reported first.
+trunk_case_pr
+pr_view "${d}" 'MERGEABLE' true
+deploys "${d}" "$(deploy_run 32 completed failure c3)"
+run_gate "${d}"
+check 'ENG-837: a draft still hears that it is a draft' 3 'is a draft'
+
+trunk_case_pr 'release-x'
+deploys "${d}" "$(deploy_run 32 completed failure c3)"
+run_gate "${d}"
+check 'ENG-837: a PR into another branch is not held by main' 0 'deploy state NOT checked'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "${PORTAL_HEALTHY_RUNS}"
+changed_files "${d}" 'src/pages/Settings.tsx'
+deploys "${d}" "$(deploy_run 32 completed failure c3)"
+run_gate_repo "${d}" "${PORTAL_REPO}"
+check 'ENG-837: the portal is held by its own failed deploy' 6 'TRUNK_BROKEN'
+LAST_OUTPUT="$(cat "${d}/runlist_args")" LAST_EXIT=0
+check 'ENG-837: and its own workflow name is asked for' 0 'workflow Deploy to AWS Elastic Beanstalk'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "${HEALTHY_RUNS}"
+deploys "${d}" "$(deploy_run 32 completed failure c3)"
+run_gate_repo "${d}" 'AgentWebPro/some-other-repo'
+check 'ENG-837: a repo with no known deploy workflow passes and says so' 0 'NOT checked: no deploy workflow is known'
 
 # ---------------------------------------------------------------------------
 # ENG-3493 — a draft-time run can have the higher check-suite id
