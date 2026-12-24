@@ -16,7 +16,7 @@
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import type { McpAuthMethod, recordMcpWriteExecuted } from '../services/mcpUsageEventsService';
 import type { XAdsCredentials } from '../utils/secretsManager';
-import { confirmXLoginRevoked, XAdsApiError } from '../services/xAdsClient';
+import { confirmXLoginRevoked, XAdsApiError, xAdsFailureReason } from '../services/xAdsClient';
 import { xAdsMediaEnabledForUser } from './zomaToolDefinitions';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import {
@@ -166,6 +166,9 @@ export async function handleXAdsToolkitCall(
       ? await (deps.executeWrite ?? defaultWrite)(caller.userId, args, session, currency, { assertPublishAllowed: deps.assertPublishAllowed, loginRevoked })
       : await (deps.executeRead ?? executeXAdsRead)(args, session);
   } catch (error) {
+    // ENG-3630: an X failure is thrown, so it is recorded here. Zoma's own refusals are not failures.
+    const failure = error instanceof MetaToolkitRefusal ? error.failure : xAdsFailureReason(error);
+    if (failure) await deps.meter({ success: false, ...failure });
     throw await xCallError(error, caller, accounts, resolved.account, session, write && args.confirm === true, deps, loginRevoked);
   }
 

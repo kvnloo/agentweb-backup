@@ -639,10 +639,10 @@ describe('CAMPAIGN CREATE: preview, confirm, read-back', () => {
     const p2: any = await executeYouTubeAdsWrite('u1', createArgs(), 'USD', d2);
     d2.mutate.mockImplementation(async (_u: string, _c: string, _o: any[], opts: any) => {
       if (opts.validateOnly) return {};
-      throw Object.assign(new Error('bad'), { response: { status: 400, data: {} } });
+      throw Object.assign(new Error('bad'), { response: { status: 400, data: { error: { details: [{ errors: [{ errorCode: { rangeError: 'TOO_LOW' } }] }] } } } });
     });
     const r2: any = await executeYouTubeAdsWrite('u1', { ...createArgs(), confirm: true, preview_token: p2.preview_token }, 'USD', d2);
-    expect(r2).toMatchObject({ success: false, status: 'FAILED' });
+    expect(r2).toMatchObject({ success: false, status: 'FAILED', errorCode: 'TOO_LOW', code: 400 });
   });
 
   it('a read-back that disagrees is MISMATCH (here Google left Discover on); an unreadable one is UNCONFIRMED', async () => {
