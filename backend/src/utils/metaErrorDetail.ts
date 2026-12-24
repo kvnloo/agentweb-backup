@@ -1,4 +1,4 @@
-import { classifyMetaReadFailure, type MetaReadFailure } from './metaReadErrorClass';
+import { classifyMetaReadFailure, META_READ_REFUSAL, type MetaReadFailure } from './metaReadErrorClass';
 
 /**
  * Meta's error detail, in one line, for any shape a failed Graph/SDK call arrives in.
@@ -162,6 +162,16 @@ export function readableReadFailure(result: any): any {
   const message = `${UNREADABLE_ANSWER_TEXT}. Try the read again shortly.`;
   const { details: _parserText, ...rest } = result;
   return { ...rest, message, error: message, errorClass: 'invalid_output', errorType: 'transient' };
+}
+
+/** ENG-3691: a new error with `message`, keeping why Meta's SDK failed for the failed-call row (metaReadRefusal). The text and the visible fields stay the caller's. */
+export function errorWithReadReason(message: string, sdkError: any): Error {
+  markUnreadableMetaAnswer(sdkError);
+  const failure = { success: false, error: sdkError?.message };
+  const status = sdkError?.status;
+  const errorClass = readableReadFailure(failure).errorClass ?? noAnswerInReadResult(failure)
+    ?? classifyMetaReadFailure({ status, structuredError: sdkError?.response, message: sdkError?.message }).errorClass;
+  return Object.assign(new Error(message), { [META_READ_REFUSAL]: { errorClass, status } });
 }
 
 const httpStatusIn = (...values: unknown[]) => values.find((v): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 100 && v <= 599);
