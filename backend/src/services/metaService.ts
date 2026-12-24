@@ -4159,8 +4159,9 @@ export class MetaService {
       const usage = parseBusinessUseCaseUsage(response);
 
       if (!response.ok || data.error) {
-        const message = data?.error?.message || `CAPI send failed with HTTP ${response.status}`;
-        console.error(`[MetaService] sendCapiLeadEvent failed for pixel ${pixelId}: ${metaErrorForLog(message)}`);
+        // Callers log and store this text, so the token is cut out here and not at each of them.
+        const message = metaErrorForLog(data?.error?.message || `CAPI send failed with HTTP ${response.status}`);
+        console.error(`[MetaService] sendCapiLeadEvent failed for pixel ${pixelId}: ${message}`);
         return { success: false, error: message, usage };
       }
 
@@ -4213,8 +4214,9 @@ export class MetaService {
 
       return { success: true, fbtraceId: data.fbtrace_id, usage };
     } catch (error: any) {
-      console.error(`[MetaService] sendCapiLeadEvent threw for pixel ${pixelId}: ${metaErrorForLog(error?.message)}`);
-      return { success: false, error: error?.message || 'Unknown error sending CAPI event' };
+      const message = metaErrorForLog(error?.message || 'Unknown error sending CAPI event');
+      console.error(`[MetaService] sendCapiLeadEvent threw for pixel ${pixelId}: ${message}`);
+      return { success: false, error: message };
     }
   }
 }

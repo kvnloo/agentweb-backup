@@ -105,9 +105,12 @@ it.each([
   if (from === 'fetch') jest.spyOn(global, 'fetch').mockResolvedValue(new Response(JSON.stringify({ error: { message, code: 190 } }), { status: 400 }));
   else if (from === 'throw') jest.spyOn(global, 'fetch').mockRejectedValue(new Error(message));
   else jest.spyOn(service, from).mockRejectedValue(new Error(message));
-  await run();
+  const result = await run();
   expect(logged.find((l) => l.startsWith(start))).toContain('Malformed access token [redacted]');
   expect(logged.join('\n')).not.toContain(TOKEN);
+  // The callers of a refused conversion (lead form, CRM, Calendly, signup) log and store its error.
+  expect(inspect(result)).not.toContain(TOKEN);
+  if (run === conversion) expect(result).toMatchObject({ success: false, error: 'Malformed access token [redacted]' });
 });
 
 it('an axios error is logged without the token in its request settings', async () => {
