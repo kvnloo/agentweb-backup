@@ -105,7 +105,8 @@ describe('zoma_ads_report', () => {
   it('keeps the reconnect answer of an expired login that comes with usage at 95%', async () => {
     answers = [{ status: 400, body: { error: { code: 190, message: 'expired' } }, usage: 95 }];
     expect(await call('zoma_ads_report', {})).toContain('Reconnect Meta');
-    expect(sent).toHaveLength(1);
+    // One try of the report, then the question whether the login is gone (ENG-3623).
+    expect(sent.map((r) => r.path)).toEqual(['/act_123/insights', '/me']);
   });
 
   it('gives the second try a deadline of its own', async () => {
