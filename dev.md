@@ -1,3 +1,63 @@
+## ENG-3679: A Meta or Instagram login no longer logs the access token when a later call fails (2026-12-24)
+
+When the login works and the next call to Meta fails, the log lines in `metaOAuthFinalize.ts` and `InstagramService.handleError` keep the reason and cut the access token out. The error that `InstagramService` throws has it cut out too, and `redactMetaToken` now also knows Instagram tokens. The answer of `/finalize` is the same.
+
+## ENG-3677: A refused report or custom audience list records why Meta refused it (2026-12-24)
+
+When Meta refused `call_meta_ads_insights_api` or a custom audience list, the failed-call row had no reason, and a report with a bad field also had no HTTP status. The row now has the reason a campaign list leaves for the same answer. It travels on a symbol key (`META_READ_REFUSAL`), so the answer to the caller doesn't change.
+
+## ENG-3673: A Meta read that ends in the rate limit records that reason (2026-12-24)
+
+When Meta rate limits a read, the failed-call row now has `rate_limit` and Meta's HTTP status. Before, a targeting search or a list of Pages or datasets left no reason, and a campaign list left `upstream_rejected`, because the handler caught the limit and returned a failure of its own. The answer to the caller is the same.
+
+## ENG-3671: Meta says "missing permissions" for a wrong ID too (2026-12-24)
+
+Meta answers an ID it can't load with one text (code 100, subcode 33): "Object with ID ... does not exist, cannot be loaded due to missing permissions, ...". `zomaNextStep.ts` matched the word "permission" and told the agent that no field was wrong. It now says to correct the field, except for an ad account ID (`act_...`), which comes from the connection.
+
+## ENG-3668: Meta access tokens stay out of the backend log (2026-12-24)
+
+When Meta refused a call, some log lines printed the whole error. An SDK error holds its request URL and an axios error its request settings, and both have the access token in them. The Meta log lines in `agentModeService.ts`, `emma/impl/adsApis.ts` and `metaService.ts` now go through `metaErrorForLog`, which cuts the token out and keeps the rest of the error. Use it for any new line that logs a Meta error.
+
+## ENG-3666: Four more Meta reads say why Meta refused them (2026-12-24)
+
+When Meta refuses `meta_ads_read` GET on `AD`, LIST on `PAGE`, SEARCH on `TARGETING` or LIST on `DATASET`, the failed-call row now has a reason and Meta's HTTP status. The answer says what to do (reconnect, ask for the permission, or try again), as a campaign list does. Before, the row had no reason.
+
+## ENG-3664: The record of an unconfirmed Google, YouTube, X or LinkedIn change says why (2026-12-24)
+
+When one of these platforms gives no definite answer to a Zoma change, the UNCONFIRMED write row now holds the same short code and HTTP status a failed-call row holds for that platform, as Meta changes do since ENG-3645. The verdict, message and billing are unchanged. A change the platform accepted but that we could not read back still has no reason.
+
+## ENG-3662: A creative read or ad preview that Meta refuses answers with a next step (2026-12-24)
+
+`meta_ads_read` GET and PREVIEW on `AD_CREATIVE` answered 500 without a next step when Meta refused them. They now answer 400 with Meta's message and a next step; an expired login asks the user to reconnect Meta, and a temporary Meta failure says to try again. A Meta read that needs the user to fix the connection, such as a campaign read without the `ads_read` permission, also said "internal error, report it rather than retrying". It now gives the fix, and leaves a failed-call row with `auth`. A list of creatives, ad sets or ads that Meta refuses now says what to do too (reconnect, ask for the permission, or try again), as a campaign list does, and its failed-call row has a reason. The `[MetaAdsError] Structured Data` log line no longer shows an access token that Meta repeats in its message.
+
+## ENG-3665: A Meta read refused with "Permissions error" says who can fix it (2026-12-24)
+
+When Meta refused a read with "Permissions error" (its text for code 200), the next step sent the agent to `zoma_status`, which checks only the ads permission and can answer that everything is set. The next step now says to tell the user what has to be granted in Meta. A refusal that names `ads_management`, and an expired login, still point to `zoma_status`, because a reconnect fixes those.
+
+## ENG-3663: A Meta read that gets an HTML page with status 200 says so (2026-12-24)
+
+When Meta answered a Zoma read with status 200 and an HTML page, the pixel, conversion, activity log and experiment lists handed the page to the agent as the result and billed the call; campaign lists gave parser text, and the A/B test and lift reads said the experiment was not in the ad account. They now say that Meta's answer could not be read and to try again; the failed-call row says `invalid_output` and the call is not billed. In `metaService.initApi` every Meta SDK read (GET) whose answer is not JSON now fails, for Emma too.
+
+## ENG-3661: Pixel, conversion and activity log reads record why Meta gave no answer (2026-12-24)
+
+When Meta dropped or refused the connection on these six Zoma reads, the failed-call row said `upstream_5xx` or `upstream_rejected`. It now says `network_error`, like the other Meta reads. An answer that stops halfway is `invalid_output` without a 200 status, and the caller is told that Meta's answer could not be read. The A/B test and lift study reads get the same for a cut-off answer.
+
+## ENG-3659: A Meta read whose answer is cut off or not JSON says so (2026-12-24)
+
+When Meta's answer to a `meta_ads_read` or `list_meta_ads_campaigns` call stopped halfway, or was an HTML error page, the agent got the Meta SDK's parser text, such as `Cannot read properties of undefined (reading 'error')`. It now gets "Meta's answer could not be read. Try the read again shortly.", and the failed-call row says `invalid_output`. Creative reads and ad previews, which throw, answer 400 in that case and when Meta gives no answer, not 500. `metaService.handleError` puts "Meta's answer could not be read:" in front of the parser's text for Emma's calls too.
+
+## ENG-3660: X Ads LIST_ACCOUNTS shows connected accounts only, and a cut-off list says so (2026-12-24)
+
+`x_ads_read` LIST_ACCOUNTS returned every ad account the X login can manage. With an account a teammate shared, that included the teammate's other accounts. It now returns only the ad accounts the caller has connected, as LinkedIn's does. X lists stop after 5 pages of 200 rows; a list that X had more of now carries `truncated: true` and a note.
+
+## ENG-3658: a Meta or Google change whose answer is cut off is UNCONFIRMED (2026-12-24)
+
+When the connection drops or stalls halfway through an answer, axios throws an error that carries the status that already arrived, 200, and Meta's SDK throws its own TypeError ("reading 'error'"). Zoma's write tools took both for a refusal and said nothing was changed. They now answer UNCONFIRMED and say to check before retrying. A failed call with a 2xx status always means a cut-off answer (`isCutOffStatus`).
+
+## ENG-3657: Zoma's X and LinkedIn Ads requests give up after 30 seconds (2026-12-24)
+
+A request that X or LinkedIn never answered had no limit of ours: LinkedIn waited forever, X five minutes (Node's default). Each request now ends after 30 seconds, also when the answer stops halfway. The outcome is then unknown: a change answers UNCONFIRMED. A LinkedIn change whose answer stopped halfway used to say LinkedIn rejected it and nothing was changed. The login renewal and the LinkedIn part of the weekly email have the same limit. `withLinkedInRequestTimeout` sets it, so Emma's own LinkedIn calls still have none.
+
 ## ENG-3655: the ad visit is saved even when the new account isn't in the user index yet (2026-12-24)
 
 - `onZomaAccountCreated` tries the `zomaAdVisit` write up to four times over about 21 seconds. `updateUser` finds the account through `UserIdIndex`, which can lag behind a new account. When the write was lost, the later `StartTrial` event was never sent.

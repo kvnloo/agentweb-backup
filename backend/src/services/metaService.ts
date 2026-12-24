@@ -12,6 +12,8 @@ import * as crypto from 'crypto';
 import { MetaAdAccount, MetaPage } from '../types/meta';
 import { INTEGRATION_CONFIG } from '../config/integrations';
 import { getMetaCredentials } from '../utils/secretsManager';
+import { markUnreadableMetaAnswer, metaErrorFields, UNREADABLE_ANSWER_TEXT } from '../utils/metaErrorDetail';
+import { metaErrorForLog, redactMetaToken } from '../utils/metaReadErrorClass';
 import { buildUtmSpec, readUtmKeys, utmQueryString, mergeUtmIntoQueryString, utmKeysInQueryString } from '../utils/adUtm';
 
 /** One conversion for agent major-unit inputs and Meta minor-unit read-backs. */
@@ -356,6 +358,16 @@ export class MetaService {
    */
   private initApi(accessToken: string): InstanceType<typeof FacebookAdsApi> {
     const api = FacebookAdsApi.init(accessToken);
+    // ENG-3663: the SDK hands a 200 that is not JSON (an HTML page) on as if it were the object or list that was asked for.
+    // "is not valid JSON" is a wording zomaWriteGuard knows, so a change whose read-back ends this way counts as unclear, not refused.
+    const call = api?.call?.bind(api);
+    if (call) {
+      api.call = async (method: string, ...rest: unknown[]) => {
+        const answer = await call(method, ...rest);
+        if (method === 'GET' && (!answer || typeof answer !== 'object')) throw new Error(`${UNREADABLE_ANSWER_TEXT}: it is not valid JSON`);
+        return answer;
+      };
+    }
     return api;
   }
 
@@ -424,6 +436,7 @@ export class MetaService {
    * Handle SDK errors
    */
   private handleError(error: any, context?: string): void {
+    markUnreadableMetaAnswer(error);
     if (context) {
       console.error(`[MetaAdsError] --- START ERROR LOG ---`);
       console.error(`[MetaAdsError] Context: ${context}`);
@@ -453,7 +466,8 @@ export class MetaService {
         structuredError.classification = 'PERMISSION_ERROR';
       }
 
-      console.error(`[MetaAdsError] Structured Data:`, JSON.stringify(structuredError, null, 2));
+      // ENG-3662: Meta's message can repeat the access token it was sent.
+      console.error(`[MetaAdsError] Structured Data:`, redactMetaToken(JSON.stringify(structuredError, null, 2)));
       console.error(`[MetaAdsError] --- END ERROR LOG ---`);
       
       // Attach structured error to the original error object before throwing
@@ -462,7 +476,7 @@ export class MetaService {
       throw enhancedError;
     }
 
-    console.error('Meta SDK Error:', error);
+    console.error('Meta SDK Error:', metaErrorForLog(error));
 
     // The SDK error structure might vary, but typically it has a response object
     const responseBy = error.response;
@@ -482,7 +496,8 @@ export class MetaService {
       if (status === 429) {
         throw new Error('Meta rate limit exceeded');
       }
-      throw new Error(`Meta API Error: ${message}`);
+      // ENG-3666: Meta's code and HTTP status say why it refused; a failed-call row needs them.
+      throw Object.assign(new Error(`Meta API Error: ${message}`), { structuredError: metaErrorFields(error) ?? undefined, status: error.status ?? status });
     }
 
     throw error;
@@ -1304,7 +1319,7 @@ export class MetaService {
       }
       return 'unknown';
     } catch (error: any) {
-      console.warn(`[MetaService] probeAdsAccountAccess failed: ${error?.message ?? error}`);
+      console.warn(`[MetaService] probeAdsAccountAccess failed: ${redactMetaToken(String(error?.message ?? error))}`);
       return 'unknown';
     }
   }
@@ -1360,7 +1375,7 @@ export class MetaService {
       );
       return hasAdsScope ? 'asset' : 'oauth';
     } catch (error: any) {
-      console.warn(`[MetaService] classifyAdsRefusalTier failed: ${error?.message ?? error}`);
+      console.warn(`[MetaService] classifyAdsRefusalTier failed: ${redactMetaToken(String(error?.message ?? error))}`);
       return 'unknown';
     }
   }
@@ -1381,7 +1396,7 @@ export class MetaService {
       const body: any = await res.json();
 
       if (body?.error) {
-        console.warn(`[MetaService] getGrantedScopes: debug_token returned an error: ${body.error?.message ?? 'unknown'}`);
+        console.warn(`[MetaService] getGrantedScopes: debug_token returned an error: ${redactMetaToken(String(body.error?.message ?? 'unknown'))}`);
         return undefined;
       }
 
@@ -1397,7 +1412,7 @@ export class MetaService {
       if (merged.length === 0) return undefined;
       return Array.from(new Set(merged.map(s => s.trim())));
     } catch (error: any) {
-      console.warn(`[MetaService] getGrantedScopes failed: ${error?.message ?? error}`);
+      console.warn(`[MetaService] getGrantedScopes failed: ${redactMetaToken(String(error?.message ?? error))}`);
       return undefined;
     }
   }
@@ -1464,7 +1479,7 @@ export class MetaService {
           return { id: String(page.id), name: page.name, access_token: page.access_token, category: page.category };
         } catch (err: any) {
           failures.push(`${pageId}: ${err?.message ?? err}`);
-          console.warn(`[MetaService] getPages granular fallback: skipping page ${pageId}: ${err?.message ?? err}`);
+          console.warn(`[MetaService] getPages granular fallback: skipping page ${pageId}: ${redactMetaToken(String(err?.message ?? err))}`);
           return null;
         }
       };
@@ -1482,7 +1497,7 @@ export class MetaService {
       return { pages, incomplete: failures.length > 0, total: pageIds.length };
     } catch (error: any) {
       if (strict) throw error;
-      console.warn(`[MetaService] getPages granular fallback failed: ${error?.message ?? error}`);
+      console.warn(`[MetaService] getPages granular fallback failed: ${redactMetaToken(String(error?.message ?? error))}`);
       return { pages: [], incomplete: false, total: 0 };
     }
   }
@@ -1508,7 +1523,7 @@ export class MetaService {
       const igId = extractInstagramActor(result);
       if (igId) return igId;
     } catch (error: any) {
-      console.warn(`[MetaService] getPageInstagramActor user-token lookup failed for page ${pageId}: ${error?.message}`);
+      console.warn(`[MetaService] getPageInstagramActor user-token lookup failed for page ${pageId}: ${redactMetaToken(String(error?.message))}`);
     }
 
     try {
@@ -1524,7 +1539,7 @@ export class MetaService {
       return extractInstagramActor(pageResult);
     } catch (error: any) {
       // Non-fatal: callers proceed without an IG actor (Facebook-only placements still work).
-      console.warn(`[MetaService] getPageInstagramActor page-token lookup failed for page ${pageId}: ${error?.message}`);
+      console.warn(`[MetaService] getPageInstagramActor page-token lookup failed for page ${pageId}: ${redactMetaToken(String(error?.message))}`);
       return null;
     }
   }
@@ -1552,7 +1567,7 @@ export class MetaService {
         }
       }
 
-      console.warn('[Meta verifyToken] Error:', error.message);
+      console.warn('[Meta verifyToken] Error:', metaErrorForLog(error.message));
       return { valid: false, error: 'Could not verify token' };
     }
   }
@@ -2100,7 +2115,7 @@ export class MetaService {
       }
       return [...pageIds];
     } catch (error: any) {
-      console.warn(`[MetaService] getExistingAdPageIds failed for account ${adAccountId}: ${error?.message || error}`);
+      console.warn(`[MetaService] getExistingAdPageIds failed for account ${adAccountId}: ${redactMetaToken(String(error?.message || error))}`);
       return undefined;
     }
   }
@@ -2572,7 +2587,7 @@ export class MetaService {
       const owner = await node.get(MetaService.withOwnershipField(extraFields));
       ownerData = { ...((owner as any)?._data ?? {}) };
     } catch (error) {
-      console.error(`[MetaService] ownership check failed for ${nodeLabel} ${nodeId}:`, error);
+      console.error(`[MetaService] ownership check failed for ${nodeLabel} ${nodeId}:`, metaErrorForLog(error));
       throw new Error(
         `Could not verify ownership of the requested ${nodeLabel.toLowerCase()} before this write. Retry; if it persists, verify the object in Meta Ads Manager.`,
       );
@@ -3138,12 +3153,14 @@ export class MetaService {
         || rows.length === 0
         || rows.some((row: any) => !row || typeof row.body !== 'string' || row.body.trim().length === 0)
       ) {
-        throw new Error('Meta returned an invalid ad preview response.');
+        throw new Error(`${UNREADABLE_ANSWER_TEXT}: Meta returned an invalid ad preview response.`);
       }
       return rows.map((row: any) => ({ body: row.body }));
     } catch (error) {
       const responseData = (error as any)?.response?.data;
-      const safeError = new Error((error as any)?.message || 'Meta ad preview request failed.');
+      // ENG-3659: an answer without Meta's error in it was cut off or is not Meta's (an HTML page).
+      const unreadable = (error as any)?.response && !responseData?.error;
+      const safeError = new Error(unreadable ? `${UNREADABLE_ANSWER_TEXT}: ${(error as any).message}` : redactMetaToken(String(responseData?.error?.message || (error as any)?.message || 'Meta ad preview request failed.')));
       if (responseData) {
         (safeError as any).response = { data: responseData };
       }
@@ -3663,7 +3680,7 @@ export class MetaService {
       const response = await fetchWithRetry(url);
       const data = await response.json();
       if (data.error) {
-        throw new Error(data.error.message || 'Failed to search geo locations');
+        throw Object.assign(new Error(data.error.message || 'Failed to search geo locations'), { response: { ...data.error, status: response.status }, status: response.status });
       }
       return data.data || [];
     } catch (error) {

@@ -121,8 +121,8 @@ export function xAdsObject(body: any): any {
   return row;
 }
 
-/** Follow `next_cursor` up to `maxPages` (X caps count at 1000 per page). */
-export async function xAdsListAll(opts: XAdsRequestOptions, maxPages = 5): Promise<any[]> {
+/** Follow `next_cursor` up to `maxPages` (X caps count at 1000 per page). `truncated`: X had more rows than were read. */
+export async function xAdsListPages(opts: XAdsRequestOptions, maxPages = 5): Promise<{ rows: any[]; truncated: boolean }> {
   const rows: any[] = [];
   let cursor: string | undefined;
   for (let page = 0; page < maxPages; page += 1) {
@@ -131,8 +131,10 @@ export async function xAdsListAll(opts: XAdsRequestOptions, maxPages = 5): Promi
     cursor = body?.next_cursor || undefined;
     if (!cursor) break;
   }
-  return rows;
+  return { rows, truncated: cursor !== undefined };
 }
+
+export const xAdsListAll = async (opts: XAdsRequestOptions, maxPages?: number): Promise<any[]> => (await xAdsListPages(opts, maxPages)).rows;
 
 const parseForm = (text: string): Record<string, string> => Object.fromEntries(new URLSearchParams(text).entries());
 

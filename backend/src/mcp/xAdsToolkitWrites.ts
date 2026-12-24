@@ -767,6 +767,7 @@ export async function executeXAdsWrite(
           : `X did not give a definite answer (${(error as Error).message}). The change may have applied: re-read with x_ads_read before retrying so nothing is duplicated.`,
         // An explicit next step, so zomaNextStep's generic PREVIEW / "retry once" text is never appended.
         ...(v.op === 'AD_POST CREATE' ? { next_step: AD_POST_UNKNOWN_NEXT } : {}),
+        ...xAdsFailureReason(error),
       };
     }
     if (cardUri) {
@@ -1125,6 +1126,7 @@ async function uploadXMedia(
           success: false, op, id: mediaKey, media_key: mediaKey, verification: 'UNCONFIRMED' as WriteVerification,
           message: `X did not give a definite answer adding ${mediaKey} to the media library (${(error as Error).message}); it may already be there.`,
           next_step: `Re-check (it never adds the file twice): ${recheck(mediaKey)}.`,
+          ...xAdsFailureReason(error),
         };
       }
       throw new MetaToolkitRefusal(`X processed the ${noun} as media_key ${mediaKey} but would not add it to the account media library: ${(error as Error).message}. `

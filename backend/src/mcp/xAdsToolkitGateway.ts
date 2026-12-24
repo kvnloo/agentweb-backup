@@ -23,6 +23,7 @@ import {
   assertXAdsToolkitCall, executeXAdsRead, isXAdsToolkitTool, isXAdsToolkitWrite, X_ADS_READ_TOOL, type XAdsSession,
 } from './xAdsToolkitManifest';
 import { resolveProviderAccount, X_ADS_PROVIDER } from './zomaProviders';
+import { unconfirmedReason } from './zomaWriteGuard';
 
 export { isXAdsToolkitTool, isXAdsToolkitWrite };
 
@@ -152,6 +153,7 @@ export async function handleXAdsToolkitCall(
   const session: XAdsSession = {
     accountId: resolved.accountId,
     credentials: { consumerKey: app.consumerKey, consumerSecret: app.consumerSecret, token, tokenSecret },
+    connectedAccountIds: accounts.filter(X_ADS_PROVIDER.isAdAccount).flatMap(X_ADS_PROVIDER.accountIds),
   };
   const currency = String(cfg.currency || 'USD');
 
@@ -187,6 +189,7 @@ export async function handleXAdsToolkitCall(
       entityType: String(args.entity_type),
       action: String(args.action),
       verification: result.verification,
+      ...unconfirmedReason(result),
       objectId: result.id ?? undefined,
     }).catch((error) => {
       console.error('[x-ads-toolkit] write metering failed:', error instanceof Error ? error.message : error);
