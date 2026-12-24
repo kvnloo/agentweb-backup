@@ -6,6 +6,7 @@ process.env.ZOMA_X_ADS_ENABLED = 'true';
 process.env.ZOMA_GOOGLE_ENABLED = 'true';
 process.env.ZOMA_YOUTUBE_ADS_ENABLED = 'true';
 process.env.ZOMA_LINKEDIN_ADS_ENABLED = 'true';
+jest.mock('axios', () => Object.assign(jest.fn(), jest.requireActual('axios')));
 jest.mock('../../services/agentApiKeyService', () => ({ agentApiKeyService: { validateKey: jest.fn() } }));
 jest.mock('../oauth/oauthService', () => ({ mcpOAuthService: { validateAccessToken: jest.fn() } }));
 jest.mock('../../services/connectedAccountsDb', () => ({ getAccountsByUserIdIncludingOrgShared: jest.fn(), updateAccountConfig: jest.fn() }));
@@ -22,6 +23,7 @@ jest.mock('../../utils/secretsManager', () => ({
   getXAdsCredentials: jest.fn().mockResolvedValue({ consumerKey: 'ck', consumerSecret: 'cs' }),
 }));
 
+import axios from 'axios';
 import { googleAdsService } from '../../services/googleAdsService';
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../metaToolkitGateway';
 
@@ -105,12 +107,65 @@ it('records a YouTube change that stopped because Google refused a read', async 
   expect(outcome.message).toBe('Could not read the campaign from Google Ads, so nothing was sent. Try again shortly.');
 });
 
-it("records LinkedIn's rate limit", async () => {
-  jest.spyOn(await import('../linkedInAdsToolkitManifest'), 'executeLinkedInAdsRead').mockResolvedValue({ success: false, error_type: 'rate_limited', message: 'Wait' } as any);
-  expect((await call('linkedin_ads_read', { action: 'LIST_CAMPAIGNS' })).rows).toEqual([{ tool: 'linkedin_ads_read', platform: 'linkedin_ads', errorCode: 'rate_limited', httpStatus: undefined }]);
+/** LinkedIn answers a GET with `read` and everything else with a refusal. */
+const linkedInAnswers = (status: number, read?: unknown, message = 'Summer sale') => {
+  (axios as unknown as jest.Mock).mockImplementation(async (config: any) => {
+    if (read && String(config.method).toUpperCase() === 'GET') return { status: 200, headers: {}, data: read };
+    throw Object.assign(new Error('Request failed'), { response: { status, data: { message } } });
+  });
+};
+
+it('ENG-3634: records a read LinkedIn refused, and the message stays the same', async () => {
+  linkedInAnswers(400);
+  const { outcome, rows, raw } = await call('linkedin_ads_read', { action: 'LIST_CAMPAIGNS' });
+  expect(rows).toEqual([{ tool: 'linkedin_ads_read', platform: 'linkedin_ads', errorCode: 'rejected', httpStatus: 400 }]);
+  expect(outcome.message).toMatch(/^LinkedIn could not .*: Summer sale$/);
+  expect(raw).not.toContain('Summer');
 });
 
 it.each([
+  ['its rate limit', 429, 'Summer sale', 'rate_limited'],
+  ['an ad account that is not enabled', 403, 'Not configured to access the related advertiser account', 'ad_account_not_enabled'],
+])("ENG-3634: records LinkedIn's status for %s", async (_label, status, message, errorCode) => {
+  linkedInAnswers(status, undefined, message);
+  expect((await call('linkedin_ads_read', { action: 'LIST_CAMPAIGNS' })).rows).toEqual([{ tool: 'linkedin_ads_read', platform: 'linkedin_ads', errorCode, httpStatus: status }]);
+});
+
+it('ENG-3634: records a confirmed change LinkedIn refused, once', async () => {
+  linkedInAnswers(422, { id: 5, name: 'Summer sale', status: 'ACTIVE' });
+  const args = { entity_type: 'CAMPAIGN', action: 'PAUSE', campaign_id: '5' };
+  const token = await previewToken('linkedin_ads_write', args);
+  const { outcome, rows, raw } = await call('linkedin_ads_write', { ...args, confirm: true, preview_token: token });
+  expect(rows).toEqual([{ tool: 'linkedin_ads_write', platform: 'linkedin_ads', errorCode: 'rejected', httpStatus: 422 }]);
+  expect(outcome.message).toBe('LinkedIn rejected the change, so nothing was changed: Summer sale');
+  expect(raw).not.toContain('Summer');
+});
+
+it('ENG-3634: records a change that stopped because LinkedIn answered without the campaign', async () => {
+  linkedInAnswers(400, { paging: {} });
+  const { outcome, rows } = await call('linkedin_ads_write', { entity_type: 'CAMPAIGN', action: 'PAUSE', campaign_id: '5' });
+  expect(rows).toEqual([{ tool: 'linkedin_ads_write', platform: 'linkedin_ads', errorCode: 'outcome_unknown', httpStatus: 200 }]);
+  expect(outcome).toBeInstanceOf(Error);
+});
+
+it('ENG-3634: records a call that stopped because LinkedIn refused the login', async () => {
+  linkedInAnswers(401);
+  const { outcome, rows } = await call('linkedin_ads_read', { action: 'LIST_CAMPAIGNS' });
+  expect(rows).toEqual([{ tool: 'linkedin_ads_read', platform: 'linkedin_ads', errorCode: 'unauthorized', httpStatus: 401 }]);
+  expect(outcome.message).toContain('needs to be reconnected');
+});
+
+it('ENG-3634: records why Google refused a YouTube DIAGNOSE', async () => {
+  (googleAdsService.search as jest.Mock).mockRejectedValue(googleRefusal);
+  const { outcome, rows, raw } = await call('youtube_ads_read', { customer_id: '123', entity_type: 'CAMPAIGN', action: 'DIAGNOSE', campaign_id: '5' });
+  expect(rows).toEqual([{ tool: 'youtube_ads_read', platform: 'google_ads', errorCode: 'CUSTOMER_NOT_ENABLED', httpStatus: 403 }]);
+  expect(outcome).toMatchObject({ success: false, state: 'UNVERIFIED' });
+  expect(raw).not.toContain('Summer');
+});
+
+it.each([
+  ['linkedin_ads_read', { action: 'LIST_CREATIVES' }],
+  ['linkedin_ads_write', { entity_type: 'CAMPAIGN', action: 'PAUSE' }],
   ['x_ads_read', { action: 'DELETE_EVERYTHING' }],
   ['x_ads_write', { entity_type: 'CAMPAIGN', action: 'PAUSE', campaign_id: '' }],
   ['youtube_ads_read', { customer_id: '123', entity_type: 'CAMPAIGN', action: 'REPORT', date_range: 'NEVER' }],
