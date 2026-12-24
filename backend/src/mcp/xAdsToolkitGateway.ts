@@ -152,6 +152,7 @@ export async function handleXAdsToolkitCall(
   const session: XAdsSession = {
     accountId: resolved.accountId,
     credentials: { consumerKey: app.consumerKey, consumerSecret: app.consumerSecret, token, tokenSecret },
+    connectedAccountIds: accounts.filter(X_ADS_PROVIDER.isAdAccount).flatMap(X_ADS_PROVIDER.accountIds),
   };
   const currency = String(cfg.currency || 'USD');
 
