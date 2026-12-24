@@ -1,3 +1,11 @@
+## ENG-3661: Pixel, conversion and activity log reads record why Meta gave no answer (2026-12-24)
+
+When Meta dropped or refused the connection on these six Zoma reads, the failed-call row said `upstream_5xx` or `upstream_rejected`. It now says `network_error`, like the other Meta reads. An answer that stops halfway is `invalid_output` without a 200 status, and the caller is told that Meta's answer could not be read. The A/B test and lift study reads get the same for a cut-off answer.
+
+## ENG-3659: A Meta read whose answer is cut off or not JSON says so (2026-12-24)
+
+When Meta's answer to a `meta_ads_read` or `list_meta_ads_campaigns` call stopped halfway, or was an HTML error page, the agent got the Meta SDK's parser text, such as `Cannot read properties of undefined (reading 'error')`. It now gets "Meta's answer could not be read. Try the read again shortly.", and the failed-call row says `invalid_output`. Creative reads and ad previews, which throw, answer 400 in that case and when Meta gives no answer, not 500. `metaService.handleError` puts "Meta's answer could not be read:" in front of the parser's text for Emma's calls too.
+
 ## ENG-3660: X Ads LIST_ACCOUNTS shows connected accounts only, and a cut-off list says so (2026-12-24)
 
 `x_ads_read` LIST_ACCOUNTS returned every ad account the X login can manage. With an account a teammate shared, that included the teammate's other accounts. It now returns only the ad accounts the caller has connected, as LinkedIn's does. X lists stop after 5 pages of 200 rows; a list that X had more of now carries `truncated: true` and a note.

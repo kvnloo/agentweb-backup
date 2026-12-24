@@ -1,3 +1,0 @@
-## ENG-3659: A Meta read whose answer is cut off or not JSON says so (2026-12-24)
-
-When Meta's answer to a `meta_ads_read` or `list_meta_ads_campaigns` call stopped halfway, or was an HTML error page, the agent got the Meta SDK's parser text, such as `Cannot read properties of undefined (reading 'error')`. It now gets "Meta's answer could not be read. Try the read again shortly.", and the failed-call row says `invalid_output`. Creative reads and ad previews, which throw, answer 400 in that case and when Meta gives no answer, not 500. `metaService.handleError` puts "Meta's answer could not be read:" in front of the parser's text for Emma's calls too.
