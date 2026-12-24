@@ -101,11 +101,12 @@ export function metaReadRefusal(error: any): { [META_READ_REFUSAL]?: { errorClas
 /**
  * ENG-3459: Graph echoes the token it was sent in some error messages ("Malformed access token
  * EAAB..."). Failure results carry Meta's message to the caller, so the token is cut out first.
+ * ENG-3679: an Instagram login's token starts with IG instead of EAA.
  */
 export function redactMetaToken(message: string): string {
   return message
     .replace(/(malformed access token)\s+\S+/gi, '$1 [redacted]')
-    .replace(/\bEAA[A-Za-z0-9_-]{16,}/g, '[redacted]');
+    .replace(/\b(?:EAA|IGAA|IGQ)[A-Za-z0-9_-]{16,}/g, '[redacted]');
 }
 
 /**
