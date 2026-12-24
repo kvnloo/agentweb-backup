@@ -19,10 +19,15 @@ export interface Aim {
   signup(input: AimInput): AimResult;
   seen(input: AimInput): AimResult;
   codeFrom(cookies: unknown): string | null;
+  fromOf(cookies: unknown): string | null;
+  visit(input: AimInput): AimResult;
   liveKey(input: AimInput): AimResult;
   usage(input: AimInput): AimResult;
+  toolUsage(input: AimInput): AimResult;
   paid(input: AimInput): AimResult;
   refunded(input: AimInput): AimResult;
+  subscriptionEnded(input: AimInput): AimResult;
+  milestone(input: AimInput): AimResult;
   installed(input: AimInput): AimResult;
   flush(): AimResult;
 }
@@ -30,7 +35,11 @@ export interface Aim {
 export declare function acceptRemoteMode(config: { platform?: string; company?: string }, env: object, response: { ok?: boolean; mode?: string } | null | undefined): void;
 export declare function effectiveMode(config: { platform?: string; company?: string; mode?: string; stay_test?: boolean }, env: object): "test" | "live";
 export declare function createAim(options?: AimOptions): Aim;
+export declare function agentOf(headers: unknown): { family: string; cls: "agent" | "crawler" } | null;
+export declare function networkOf(headers: unknown, env?: Record<string, string | undefined>): "openai" | "anthropic" | "perplexity" | null;
 export declare function codeFrom(cookies: unknown): string | null;
+export declare function fromOf(cookies: unknown): string | null;
+export declare function aiFrom(input?: { headers?: unknown; url?: unknown }): string | null;
 export declare function startSender(options?: Record<string, unknown>): any;
 export declare function watchMode(file: string, config?: object, interval?: number): any;
 export declare function stopModeWatch(): void;
@@ -43,12 +52,17 @@ export declare function droppedWords(word: unknown): string;
 export declare function autoSendOn(env?: object): boolean;
 export declare function onServerless(env?: object): boolean;
 export declare function inTestRun(env?: object): boolean;
+export declare function devServer(env?: object): boolean;
 export declare function platformKey(env?: object): string;
 
 export declare const KIT: Readonly<{ name: string; version: string }>;
 export declare const PATHS: readonly string[];
 export declare const CHOSEN_OK: readonly string[];
+export declare const AI_AGENTS: readonly (readonly [token: string, family: string, cls: "agent" | "crawler"])[];
+export declare const AI_NETWORKS: Readonly<Record<"openai" | "anthropic" | "perplexity", string>>;
 export declare const NO_REFUND_ID: string;
+/** Since 0.1.36: what paid() and refunded() warn once and answer as `warning` when an id is not a payment provider's id's shape. */
+export declare const BAD_PAYMENT_ID: string;
 export declare const NEW_FOR_MS: number;
 export declare const CODE_SHAPE: RegExp;
 export declare const COOKIE: string;
