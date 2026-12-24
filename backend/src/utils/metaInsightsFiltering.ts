@@ -21,6 +21,7 @@
  *    act on. Meta's real explanation lives in `response.data.error`. We surface
  *    it, minus the credential material Meta echoes back.
  */
+import { META_READ_REFUSAL } from './metaReadErrorClass';
 
 /** Filter operators the Graph API accepts on an insights query. */
 const ALLOWED_FILTER_OPERATORS = [
@@ -55,6 +56,9 @@ export interface MetaInsightsFilter {
  * wrong" apart from "Meta rejected the call".
  */
 export class MetaInsightsFilteringError extends Error {
+  /** ENG-3693: the reason in Zoma's failed-call row; never in the answer. */
+  readonly [META_READ_REFUSAL] = { errorClass: 'invalid_args' };
+
   constructor(message: string) {
     super(message);
     this.name = 'MetaInsightsFilteringError';
