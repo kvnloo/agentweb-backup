@@ -49,6 +49,8 @@ const enable = { customer_id: CID, entity_type: 'CAMPAIGN', action: 'UPDATE', ca
 describe('ENG-2823 hardening: ambiguous dispatch failures are never reported as "not applied"', () => {
   it.each([
     ['a timeout (no HTTP status)', { success: false, error: 'timeout of 30000ms exceeded' }],
+    ['a cut-off answer (ENG-3658)', { success: false, error: 'stream has been aborted', code: 200 }],
+    ['a 408', { success: false, error: 'Request failed with status code 408', code: 408 }],
     ['a network error', { success: false, error: 'socket hang up' }],
     ['a Google 5xx', { success: false, error: 'DEADLINE_EXCEEDED', code: 504 }],
   ])('%s on a confirmed CREATE is UNCONFIRMED with a check-before-retry instruction', async (_label, failure) => {

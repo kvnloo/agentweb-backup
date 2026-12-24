@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, redactMetaToken } from '../utils/metaReadErrorClass';
+import { classifyThrownMetaRead, graphReadData } from '../utils/metaErrorDetail';
 
 export const SIGNAL_FIELDS = {
   datasets: 'id,name,last_fired_time,is_created_by_business',
@@ -93,10 +94,11 @@ export async function executeSignalsRead(
  * request URL, which carries the access token.
  */
 export function signalsReadFailure(error: any) {
-  const failure = classifyMetaReadFailure(error);
+  const failure = classifyThrownMetaRead(error);
   const graphError = error?.response?.data?.error;
   const base = typeof graphError?.message === 'string' && graphError.message
     ? redactMetaToken(graphError.message)
+    : failure.cutOff ? "Meta's answer could not be read."
     : failure.errorClass === 'timeout' ? 'Meta did not respond in time.' : 'Meta could not complete this read.';
   const message = failure.kind === 'credential'
     ? `${base} ${failure.tokenInvalid ? META_RECONNECT_MESSAGE : META_PERMISSION_MESSAGE}`
@@ -108,7 +110,7 @@ export function signalsReadFailure(error: any) {
     errorClass: failure.errorClass,
     errorType: failure.kind === 'credential' ? 'configuration' : failure.kind,
     ...(graphError?.code !== undefined ? { metaErrorCode: graphError.code } : {}),
-    ...(error?.response?.status ? { code: error.response.status } : {}),
+    ...(error?.response?.status && !failure.cutOff ? { code: error.response.status } : {}),
   };
 }
 
@@ -145,7 +147,7 @@ async function runSignalsRead(
   const get = async (path: string, params: Record<string, unknown> = {}) => {
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return (await graph.get(`${base}/${path}`, { params: { ...params, access_token: credentials.accessToken }, timeout: 15_000 })).data;
+        return graphReadData(await graph.get(`${base}/${path}`, { params: { ...params, access_token: credentials.accessToken }, timeout: 15_000 }));
       } catch (error: any) {
         if (!isUpstreamFailure(error) || attempt >= 2 || classifyMetaReadFailure(error).kind !== 'transient') throw error;
         await new Promise((resolve) => setTimeout(resolve, process.env.NODE_ENV === 'test' ? 0 : 500 * (attempt + 1)));

@@ -251,7 +251,8 @@ import {
   META_WEBSITE_OPTIMIZATION_GOALS,
 } from '../../utils/metaConstants';
 import { buildListMessage, buildListResult } from '../../services/agentMode/metaListScope';
-import { classifyMetaReadFailure, META_RECONNECT_MESSAGE, META_PERMISSION_MESSAGE } from '../../utils/metaReadErrorClass';
+import { noAnswerReason } from '../../utils/metaErrorDetail';
+import { classifyMetaReadFailure, metaErrorForLog, metaReadRefusal, META_RECONNECT_MESSAGE, META_PERMISSION_MESSAGE } from '../../utils/metaReadErrorClass';
 import {
   isMetaSpendStartingWrite,
   runMetaTrackingGate,
@@ -755,6 +756,7 @@ export async function callMetaAdsInsightsApiWrapper(
               .join(", ")}?`
           : "";
         return {
+          ...metaReadRefusal(reportErr),
           success: false,
           error: `Meta rejected the requested insights field(s)${metaRejectedFields.length ? `: ${metaRejectedFields.join(", ")}` : ""}. Do not retry the same request — remove or replace the offending field(s).${suggestionHint} Choose from allowed fields such as impressions, clicks, spend, cpc, ctr, reach, inline_link_clicks, cost_per_inline_link_click.`,
           metadata: {
@@ -807,7 +809,7 @@ export async function callMetaAdsInsightsApiWrapper(
 
   } catch (error: any) {
     if (error.isMetaAuthError) throw error;
-    console.error("Error in callMetaAdsInsightsApiWrapper:", error);
+    console.error("Error in callMetaAdsInsightsApiWrapper:", metaErrorForLog(error));
     // An axios rejection stringifies to "Request failed with status code 400",
     // which tells the model nothing it can act on and reads as an opaque
     // outage. Meta's actual explanation lives in response.data.error — surface
@@ -817,9 +819,12 @@ export async function callMetaAdsInsightsApiWrapper(
     // coincidentally overlaps the HTTP range (e.g. Meta code 404 is unrelated
     // to HTTP 404).
     return {
+      ...metaReadRefusal(error),
       success: false,
       error: describeMetaGraphApiError(error) || error.message,
       code: error?.status ?? error?.response?.status,
+      // ENG-3653: how Meta failed to answer, for Zoma's failed-call row; absent when it did answer.
+      ...(noAnswerReason(error) ? { errorCode: noAnswerReason(error) } : {}),
     };
   }
 }
@@ -1008,7 +1013,7 @@ export async function listMetaAdsCampaignsNew(
     } catch (scopeError: any) {
       throw stampAuth(scopeError);
     }
-    console.error('AgentMode: Error fetching Meta ad campaigns:', error?.message);
+    console.error('AgentMode: Error fetching Meta ad campaigns:', metaErrorForLog(error?.message));
     const failure = classifyMetaReadFailure(error);
     const base = error?.message || 'Failed to fetch Meta ad campaigns.';
     return {
@@ -1654,7 +1659,7 @@ export async function formatMetricsSummary(data: any, userId: string): Promise<s
 
     return summary;
   } catch (error) {
-    console.error('Error generating CSV files for Meta ads metrics:', error);
+    console.error('Error generating CSV files for Meta ads metrics:', metaErrorForLog(error));
     // Fallback to text summary if CSV generation fails
     return `📊 **Meta Ads Performance Data**\n\nError generating CSV files: ${error instanceof Error ? error.message : 'Unknown error'}. Please try again.`;
   }
@@ -1784,7 +1789,7 @@ export async function getMetaAdsMetrics(
       ['Campaign-level Insights', campaignInsightsData],
     ] as const) {
       if (!response?.error) continue;
-      console.error(`AgentMode: ${section} API Error:`, response.error);
+      console.error(`AgentMode: ${section} API Error:`, metaErrorForLog(response.error));
       const message = response.error.message || 'Unknown Meta API error';
       const code = Number(response.error.code);
       const connectionFailure =
@@ -1815,7 +1820,7 @@ export async function getMetaAdsMetrics(
       console.warn('AgentMode: get_meta_ads_metrics partial breakdown failure', {
         tool: 'get_meta_ads_metrics',
         unavailableSections: breakdownStatus.unavailableSections,
-        sectionErrors: breakdownStatus.sectionErrors,
+        sectionErrors: metaErrorForLog(breakdownStatus.sectionErrors),
       });
     }
 
@@ -1883,8 +1888,8 @@ export async function getMetaAdsMetrics(
 
     return result;
   } catch (error: any) {
-    console.error('AgentMode: Error fetching Meta ads metrics:', error);
-    console.error('AgentMode: Error stack:', error instanceof Error ? error.stack : 'No stack trace');
+    console.error('AgentMode: Error fetching Meta ads metrics:', metaErrorForLog(error));
+    console.error('AgentMode: Error stack:', error instanceof Error ? metaErrorForLog(error.stack) : 'No stack trace');
     const errorType = error?.isMetaAuthError
       ? 'connection'
       : (error?.metaMetricsErrorType || 'api');

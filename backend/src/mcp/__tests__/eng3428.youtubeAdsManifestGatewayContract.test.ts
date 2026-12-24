@@ -276,12 +276,12 @@ describe('gateway: upstream failures and metering', () => {
     expect(deps.meter).not.toHaveBeenCalled();
   });
 
-  it('a write that throws is rethrown, recorded as no write and not metered', async () => {
+  it('a write that throws is rethrown and recorded as a failed call, never as a write (ENG-3630)', async () => {
     const upstream = new Error('timeout');
     const deps = makeDeps([account()], { executeWrite: jest.fn().mockRejectedValue(upstream) });
     await expect(handleYouTubeAdsToolkitCall(caller, { toolName: YOUTUBE_ADS_WRITE_TOOL, args: { ...WRITE, customer_id: CID } }, deps)).rejects.toBe(upstream);
     expect(deps.recordWrite).not.toHaveBeenCalled();
-    expect(deps.meter).not.toHaveBeenCalled();
+    expect((deps.meter as jest.Mock).mock.calls).toEqual([[{ success: false, errorCode: undefined, code: undefined }]]);
   });
 
   it.each(['CONFIRMED', 'MISMATCH', 'UNCONFIRMED'])('a write with read-back verdict %s is recorded as executed with that verdict', async (verification) => {

@@ -392,7 +392,7 @@ describe('executeSignalsRead: the pixel must be in the selected ad account', () 
 
   describe('ENG-3607: a pixel list that cannot be read is a failed read, not a missing pixel', () => {
     const UNREADABLE: Array<[string, unknown]> = [
-      ['a body with no data', {}], ['an empty body', null], ['data that is not a list', { data: { id: '456' } }], ['data that is text', { data: '456' }],
+      ['a body with no data', {}], ['data that is not a list', { data: { id: '456' } }], ['data that is text', { data: '456' }],
     ];
     const FAILED = { success: false, message: 'Meta could not complete this read.' };
 
@@ -402,6 +402,12 @@ describe('executeSignalsRead: the pixel must be in the selected ad account', () 
         await expect(run(name, { pixel_id: '456' }, graph)).resolves.toMatchObject(FAILED);
         expect(graph.get).toHaveBeenCalledTimes(1);
       }
+    });
+
+    it.each([null, '<html></html>'])('ENG-3663: a body that is not JSON (%j): the pixel is never read, and the caller is told to try again', async (body) => {
+      const graph = graphOf(body);
+      await expect(run('ads_get_dataset_details', { pixel_id: '456' }, graph)).resolves.toMatchObject({ success: false, errorClass: 'invalid_output', error: "Meta's answer could not be read." });
+      expect(graph.get).toHaveBeenCalledTimes(1);
     });
 
     // Meta can answer 200 with an error body; its code then decides the advice, as for an HTTP error.
@@ -521,14 +527,14 @@ describe('executeSignalsRead: when Meta fails', () => {
     const graph = graphOf(networkError('ECONNRESET', 'socket hang up'));
     const out: any = await run('ads_get_datasets', {}, graph);
     expect(graph.get).toHaveBeenCalledTimes(3);
-    expect(out).toMatchObject({ success: false, errorClass: 'upstream_5xx', errorType: 'transient' });
+    expect(out).toMatchObject({ success: false, errorClass: 'network_error', errorType: 'transient' });
   });
 
-  it('a DNS failure is a result too, with the generic message and no retry', async () => {
+  it('a DNS failure is a result too, with a message that says to try again, and no automatic retry', async () => {
     const graph = graphOf(networkError('ENOTFOUND', 'getaddrinfo ENOTFOUND graph.facebook.com'));
     await expect(run('ads_get_datasets', {}, graph)).resolves.toEqual({
-      success: false, message: 'Meta could not complete this read.', error: 'Meta could not complete this read.',
-      errorClass: 'upstream_rejected', errorType: 'handler',
+      success: false, message: 'Meta could not complete this read. Meta is temporarily unavailable or throttling; try again shortly.',
+      error: 'Meta could not complete this read.', errorClass: 'network_error', errorType: 'transient',
     });
     expect(graph.get).toHaveBeenCalledTimes(1);
   });

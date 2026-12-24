@@ -134,7 +134,7 @@ describe('ENG-2980 experiment writes', () => {
     const { deps } = makeDeps({ postError: err });
     const preview: any = await runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', createArgs, deps);
     const done: any = await runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', { ...createArgs, confirm: true, preview_token: preview.preview_token }, deps);
-    expect(done).toMatchObject({ status: 'FAILED', success: false });
+    expect(done).toMatchObject({ status: 'FAILED', success: false, errorCode: 'auth' }); // ENG-3635
     expect(done.message).toMatch(/Permissions error/);
     expect(done.verification).toBeUndefined();
   });

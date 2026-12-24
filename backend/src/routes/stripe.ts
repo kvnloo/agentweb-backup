@@ -12,6 +12,7 @@ import { resolveBillingUserId } from '../services/tokenUsageService';
 import { getSubscriptionTypeConfig, getUserSubscriptionType } from '../services/subscriptionService';
 import { getActiveLlmUsageTopUpPackages, resolveLlmUsageTopUpPackage } from '../services/llmUsageTopUpService';
 import { emitAccountSignal } from '../services/serverSignalEmitter';
+import { getZomaHeldPlan } from '../mcp/zomaBilling';
 
 dotenv.config();
 
@@ -633,6 +634,7 @@ const SUBSCRIBED_STATUSES = new Set(["active", "trialing", "past_due", "cancelin
  *       its brand/last4, and whether it was saved through Zoma's setup Checkout. Read-only;
  *       never returns a Stripe customer id. Org members billed through the owner get the
  *       empty summary without a Stripe call. A Stripe error is a 503, never "no card".
+ *       ENG-3686: `zomaPlan` is there only for a user who holds a Zoma plan.
  * @access Private (requires authentication)
  */
 router.get("/billing-summary", authenticateToken, async (req: Request, res: Response) => {
@@ -657,8 +659,11 @@ router.get("/billing-summary", authenticateToken, async (req: Request, res: Resp
   }
 
   try {
-    const pm = await stripeService.resolveUserPaymentMethod(user, userId);
-    res.json({ hasPaymentMethod: pm.hasPaymentMethod, isZoma: pm.isZoma, card: pm.card });
+    const [pm, zomaPlan] = await Promise.all([
+      stripeService.resolveUserPaymentMethod(user, userId),
+      getZomaHeldPlan(userId),
+    ]);
+    res.json({ hasPaymentMethod: pm.hasPaymentMethod, isZoma: pm.isZoma, card: pm.card, ...(zomaPlan ? { zomaPlan } : {}) });
   } catch (error: any) {
     console.error("[billing-summary] Stripe lookup failed:", error?.message);
     res.status(503).json({ error: "Could not load your payment method from Stripe. Try again shortly." });

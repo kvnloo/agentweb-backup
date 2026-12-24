@@ -27,6 +27,7 @@ import { accountFlag } from '../services/journeyProductBackfill';
 import { getMcpUsageByUser, hasZomaFunnelRow, recordZomaBillingFunnel, type McpUserUsage } from '../services/mcpUsageEventsService';
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import type { ZomaUserRecord } from '../services/zomaScoreboard';
+import { withLinkedInRequestTimeout } from '../services/linkedInRequestTimeout';
 import { getBackendUrl } from './oauth/authChallenge';
 import { ZOMA_PAL, zomaLeadClassification } from './zomaAdsExperience';
 import { linkedInAdsToolkitEnabled } from './zomaToolDefinitions';
@@ -1085,7 +1086,7 @@ export const defaultZomaWeeklyReportDeps: ZomaWeeklyReportDeps = {
     if (googleToolkitEnabled()) await read('google_ads', GOOGLE_ADS_PROVIDER as typeof META_PROVIDER, (_a, id) => googleWeek(userId, id, win));
     // LinkedIn is read whatever the Zoma LinkedIn toolkit flag says: the account may have been connected in AgentWeb,
     // and reporting only needs the stored r_ads_reporting connection. An org-shared account refreshes on its owner.
-    await read('linkedin_ads', LINKEDIN_ADS_PROVIDER as typeof META_PROVIDER, (a, id) => linkedInWeek(String(a?.userId ?? userId), a, id, win));
+    await read('linkedin_ads', LINKEDIN_ADS_PROVIDER as typeof META_PROVIDER, (a, id) => withLinkedInRequestTimeout(() => linkedInWeek(String(a?.userId ?? userId), a, id, win)));
     // X Ads has no weekly reader yet: name it, so a connected X account never reads as "no ad account is connected".
     if (accounts.some((a) => X_ADS_PROVIDER.isAdAccount(a))) weeks.push({ platform: 'x_ads', status: 'not_reported' });
     return weeks;

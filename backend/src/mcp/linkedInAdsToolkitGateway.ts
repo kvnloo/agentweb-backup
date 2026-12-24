@@ -29,6 +29,7 @@ import {
 } from './linkedInAdsToolkitManifest';
 import { LINKEDIN_WRITES_NOT_AVAILABLE, LinkedInReconnectRefusal, linkedInThrottledResult, type LinkedInAdsSession } from './linkedInAdsCall';
 import { LINKEDIN_ADS_PROVIDER, resolveProviderAccount } from './zomaProviders';
+import { unconfirmedReason } from './zomaWriteGuard';
 import { linkedInAdsWritesEnabled } from './zomaToolDefinitions';
 
 export { assertLinkedInAdsToolkitCall, isLinkedInAdsToolkitTool, isLinkedInAdsToolkitWrite };
@@ -130,6 +131,7 @@ export async function handleLinkedInAdsToolkitCall(
     auth = await (deps.getToken ?? getFreshLinkedInAdsToken)(ownerUserId, resolved.account);
   } catch (error) {
     if (error instanceof LinkedInConnectionError) {
+      await deps.meter({ success: false, errorCode: `login_${error.kind}` });
       throw error.kind === 'reconnect' ? await reconnect(error.message, error.loginGone) : deps.accessError(error.message);
     }
     throw error;
@@ -151,6 +153,8 @@ export async function handleLinkedInAdsToolkitCall(
       ? await (deps.executeWrite ?? defaultWrite)(caller.userId, args, session)
       : await (deps.executeRead ?? executeLinkedInAdsRead)(args, session);
   } catch (error) {
+    // ENG-3634: a call LinkedIn failed is thrown, so it is recorded here. Zoma's own refusals are not failures.
+    if (error instanceof MetaToolkitRefusal && error.failure) await deps.meter({ success: false, ...error.failure });
     throw error instanceof LinkedInReconnectRefusal ? await reconnect(error.message, error.loginGone) : error;
   }
 
@@ -169,6 +173,7 @@ export async function handleLinkedInAdsToolkitCall(
       entityType: String(args.entity_type),
       action: String(args.action),
       verification: result.verification,
+      ...unconfirmedReason(result),
       objectId: result.id ?? undefined,
     }).catch((error) => {
       console.error('[linkedin-ads-toolkit] write metering failed:', error instanceof Error ? error.message : error);
