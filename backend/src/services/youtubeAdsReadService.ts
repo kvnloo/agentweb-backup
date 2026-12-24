@@ -10,6 +10,7 @@
  * Demand Gen guides (which are written for v26); nothing has run against a live v24 account yet, so anything not
  * listed in the dev note as live-checked is unverified.
  */
+import { googleAdsFailureReason } from './googleAdsOAuthErrors';
 import { googleAdsService } from './googleAdsService';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 
@@ -506,6 +507,7 @@ export async function diagnoseYouTubeCampaign(src: YouTubeAdsSource, campaignId:
       serving: false,
       ready: false,
       error: `Delivery could not be verified: ${error instanceof Error ? error.message : 'Google Ads read failed'}.`,
+      ...googleAdsFailureReason(error),
     };
   }
 }
