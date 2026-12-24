@@ -18,7 +18,9 @@ export type XFetch = (url: string, init: { method: string; headers: Record<strin
   text: () => Promise<string>;
 }>;
 
-const defaultFetch: XFetch = (url, init) => fetch(url, init as any) as any;
+/** ENG-3657: one request, reading its answer included, gives up after this long. X is asked by Zoma only. */
+const X_REQUEST_TIMEOUT_MS = 30_000;
+const defaultFetch: XFetch = (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(X_REQUEST_TIMEOUT_MS) }) as any;
 
 /** A failed Ads API call. `status` 0 = no response (network/timeout): the outcome is unknown. */
 export class XAdsApiError extends Error {
@@ -39,6 +41,15 @@ function toQuery(params: Record<string, unknown> | undefined): string {
     .filter(([, v]) => v !== undefined && v !== null && v !== '')
     .map(([k, v]) => [k, Array.isArray(v) ? v.join(',') : String(v)] as [string, string]);
   return entries.length ? `?${new URLSearchParams(entries).toString()}` : '';
+}
+
+/** An answer that stops halfway is no answer: the outcome is unknown. */
+async function answerText(res: { text: () => Promise<string> }, api: string): Promise<string> {
+  try {
+    return await res.text();
+  } catch (error) {
+    throw new XAdsApiError(`${api}: the response was cut off (${error instanceof Error ? error.message : String(error)})`, 0);
+  }
 }
 
 /** X Ads error body → one readable message. */
@@ -82,7 +93,7 @@ export async function xAdsRequest<T = any>(opts: XAdsRequestOptions): Promise<T>
   } catch (error) {
     throw new XAdsApiError(`X Ads API: no response was received (${error instanceof Error ? error.message : String(error)})`, 0);
   }
-  const text = await res.text();
+  const text = await answerText(res, 'X Ads API');
   if (res.status < 200 || res.status >= 300) {
     const { message, code } = errorMessage(res.status, text);
     throw new XAdsApiError(message, res.status, code);
@@ -135,7 +146,7 @@ async function oauthStep(url: string, credentials: OAuth1Credentials, extra: Rec
   } catch (error) {
     throw new XAdsApiError(`X OAuth: no response was received (${error instanceof Error ? error.message : String(error)})`, 0);
   }
-  const text = await res.text();
+  const text = await answerText(res, 'X OAuth');
   if (res.status < 200 || res.status >= 300) throw new XAdsApiError(`X OAuth ${res.status}: ${text.slice(0, 200)}`, res.status);
   return parseForm(text);
 }
