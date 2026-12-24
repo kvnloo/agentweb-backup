@@ -13,7 +13,7 @@
  * only. No new table, key or persistence model (data-plane gate respected).
  */
 import { classifyMetaReadFailure, redactMetaToken } from '../utils/metaReadErrorClass';
-import { metaErrorFields, metaFailureReason } from '../utils/metaErrorDetail';
+import { metaErrorFields, metaFailureReason, noAnswerReason } from '../utils/metaErrorDetail';
 import { META_LIMITED_STATUS, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { mcpOAuthService } from './oauth/oauthService';
@@ -1168,8 +1168,8 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   if (!guardedWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'meta', toolName });
   return stripCredentials(result);
   }).catch(async (error) => {
-    // ENG-3638: a call Meta refused can be thrown, so it is recorded here. Zoma's own refusals are not failures.
-    const failure = error instanceof MetaToolkitRefusal ? error.failure : metaErrorFields(error) ? metaFailureReason(error) : undefined;
+    // ENG-3638: a call Meta refused or never answered can be thrown, so it is recorded here. Zoma's own refusals are not failures.
+    const failure = error instanceof MetaToolkitRefusal ? error.failure : metaErrorFields(error) || noAnswerReason(error) ? metaFailureReason(error) : undefined;
     if (failure?.errorCode && !metered) await meter('meta', { success: false, ...failure });
     throw error;
   });
