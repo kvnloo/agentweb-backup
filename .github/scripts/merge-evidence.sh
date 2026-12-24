@@ -659,7 +659,10 @@ fi
 # rerequest endpoint 404s for it, so nothing but a push could clear it.
 # #4343/#4141/#4344 got "Opslane couldn't verify this commit" ("This check
 # doesn't block the merge.") — a fifth wording (ENG-3251).
-OPSLANE_NOOP_TITLES='["Nothing Opslane can verify here","Nothing to verify in this PR","Opslane couldn'"'"'t test this commit","Opslane didn'"'"'t verify this commit","Opslane couldn'"'"'t verify this commit"]'
+# #4764/#4078 got "Opslane didn't finish verifying this commit" ("Opslane
+# didn't finish in time. This check doesn't block the merge.") — a sixth
+# wording (ENG-3627).
+OPSLANE_NOOP_TITLES='["Nothing Opslane can verify here","Nothing to verify in this PR","Opslane couldn'"'"'t test this commit","Opslane didn'"'"'t verify this commit","Opslane couldn'"'"'t verify this commit","Opslane didn'"'"'t finish verifying this commit"]'
 # shellcheck disable=SC2016 # $t is a jq variable, not a shell expansion
 opslane_filter='select((.app.slug // "") == "opslane" and .name == "Opslane"
   and .conclusion == "neutral" and ((.output.title // "") as $x | $t | index($x) != null))'
@@ -678,7 +681,7 @@ fi
 # decides. Only the titles that mean "no test
 # finished" count: "nothing to verify" is Opslane's own answer about this head.
 # `opslane:merge-anyway` is the human override and clears the hold.
-OPSLANE_UNTESTED_TITLES='["Opslane couldn'"'"'t test this commit","Opslane didn'"'"'t verify this commit","Opslane couldn'"'"'t verify this commit"]'
+OPSLANE_UNTESTED_TITLES='["Opslane couldn'"'"'t test this commit","Opslane didn'"'"'t verify this commit","Opslane couldn'"'"'t verify this commit","Opslane didn'"'"'t finish verifying this commit"]'
 if ! opslane_untested="$(printf '%s' "${runs_json}" | jq -r --argjson t "${OPSLANE_UNTESTED_TITLES}" \
   "[ .check_runs[] | ${opslane_filter} ] | length" 2>/dev/null)" \
   || ! grep -qE '^[0-9]+$' <<<"${opslane_untested}"; then
