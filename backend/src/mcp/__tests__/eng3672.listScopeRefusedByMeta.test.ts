@@ -136,7 +136,7 @@ describe.each(LISTS)('LIST: %s', (_name, args) => {
   });
 
   it.each([
-    [500, { message: 'Service temporarily unavailable', code: 2 }],
+    [500, { message: 'Something went wrong', code: 100 }],
     [400, { message: 'Temporarily blocked', code: 368 }],
   ])('a lookup that works on the second try still lists (HTTP %i, %j)', async (status, error) => {
     answers = [[status, { error }], [200, { id: '1', account_id: '123' }], [200, { data: [] }]];
