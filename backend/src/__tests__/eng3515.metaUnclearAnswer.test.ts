@@ -22,6 +22,8 @@ const UNCLEAR: Array<[string, () => Error]> = [
   ['an HTML 502', () => httpError(502)],
   ['a 500 with a Meta error body', () => httpError(500, { code: 1, message: 'An unknown error occurred' })],
   ['a 408', () => httpError(408)],
+  // ENG-3658: what axios throws when the connection drops or stalls halfway through an answer.
+  ['a cut-off answer', () => Object.assign(new Error('stream has been aborted'), { code: 'ERR_BAD_RESPONSE', status: 200, response: { status: 200, data: undefined } })],
 ];
 const refused = () => httpError(400, { code: 100, message: 'Invalid parameter' });
 
