@@ -116,6 +116,19 @@ export function isOutcomeUnknownFailure(result: any): boolean {
     || UNREADABLE_ANSWER.test(text);
 }
 
+/** ENG-3616: why a call failed, as a plain code and an HTTP status. Anything that could be text is left out. */
+export function failedCallReason(result: unknown): { errorCode?: string; httpStatus?: number } {
+  const r = (result && typeof result === 'object' ? result : {}) as Record<string, unknown>;
+  const errorCode = [r.errorClass, r.errorCode, r.errorType, r.error_type, r.authError === true ? 'auth' : undefined]
+    .find((v): v is string => typeof v === 'string' && /^(?!.*\d{4})[A-Za-z][A-Za-z0-9_]{0,59}$/.test(v)); // four digits in a row could be an id
+  const status = r.code;
+  const httpStatus = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
+  return { errorCode, httpStatus };
+}
+
+/** ENG-3645: why a change was not confirmed, for its write row; empty for a confirmed one. */
+export const unconfirmedReason = (result: any) => (result?.verification === 'CONFIRMED' ? {} : failedCallReason(result));
+
 /**
  * ENG-2931: outcome remembered per consumed preview token, so a client that lost the answer
  * and repeats its confirm gets that outcome back instead of a bare "already used". In-process

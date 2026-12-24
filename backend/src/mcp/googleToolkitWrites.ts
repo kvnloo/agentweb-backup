@@ -956,6 +956,9 @@ const failedResult = (step: string, result: any) => ({
   ...(result?.blocked ? { blocked: true, reason: result.reason } : {}),
 });
 
+/** ENG-3664: why Google gave no definite answer, for the write row. Never Google's text. */
+const unansweredReason = (result: any) => ({ errorCode: result?.errorCode, code: result?.code });
+
 const dispatchOnce = (deps: GoogleToolkitWriteDeps, userId: string, args: Record<string, unknown>) => deps.dispatch(userId, args)
   .catch((error: unknown) => ({ success: false, error: error instanceof Error ? error.message : String(error) }));
 
@@ -985,6 +988,7 @@ async function executeAssetUpload(userId: string, cid: string, validated: Valida
     return {
       success: false, verification: 'UNCONFIRMED' as WriteVerification, id: null,
       message: `UNCONFIRMED: the ASSET UPLOAD failed without a definite answer from Google Ads (${String(result?.error ?? 'unknown error')}), so the asset may or may not exist. An asset cannot spend on its own; check before uploading it again to avoid a duplicate.`,
+      ...unansweredReason(result),
     };
   }
   if (!result?.success) return failedResult('UPLOAD ASSET', result);
@@ -1376,6 +1380,7 @@ export async function executeGoogleToolkitWrite(
         + (validated.target
           ? `Do not retry blindly — check the current ${entity} state first${readBack ? ' (read back above)' : ''}.`
           : `Do not retry blindly — list the ${PLURAL[entity] ?? `${entity.toLowerCase()}s`} first to check whether ${what}.`),
+      ...unansweredReason(result),
     };
   }
   if (!result?.success || result?.blocked || result?.awaitingUserConfirmation) return failedResult(`${action} ${entity}`, result);
