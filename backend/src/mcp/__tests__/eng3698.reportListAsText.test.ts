@@ -122,7 +122,7 @@ describe("Emma's own argument check, which runs before the handler", () => {
     for (const text of [`${one}, ${two}`, JSON.stringify([one, two])]) {
       const result = check({ [name]: text });
       expect(result.status).toBe('repaired');
-      expect(result.args[name]).toEqual([one, two]);
+      expect((result.args as any)[name]).toEqual([one, two]);
     }
   });
 
