@@ -415,7 +415,7 @@ describe('executeActivityLogRead: when the read fails', () => {
     ['a 429', httpError(429), 'rate_limit', 'Request failed with status code 429'],
     ['Graph throttle code 17', httpError(400, { code: 17, message: 'User request limit reached' }), 'rate_limit', 'User request limit reached'],
     ['a timeout', Object.assign(new Error('timeout of 15000ms exceeded'), { code: 'ECONNABORTED' }), 'timeout', 'timeout of 15000ms exceeded'],
-    ['a connection reset', Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }), 'upstream_5xx', 'socket hang up'],
+    ['a connection reset', Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }), 'network_error', 'socket hang up'],
   ])('%s is reported as transient, and is not retried', async (_what, error, errorClass, base) => {
     const graph = graphOf(error);
     await expect(read({}, graph)).resolves.toEqual({ success: false, message: `${base}. ${TRANSIENT_SUFFIX}`, errorClass, errorType: 'transient' });
