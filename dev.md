@@ -1,3 +1,22 @@
+## ENG-3622: failed Google Ads calls return Google's error code (2026-12-23)
+
+`handleCallGoogleAdsApi` and `handleCallGoogleAdsReportingApi` put Google's own code (`CUSTOMER_NOT_ENABLED`), or the connection's code when Google never answered (`ETIMEDOUT`), in `errorCode`. A delivery check that finds a problem returns its state there (`BLOCKED_BY_AD`). Zoma Google writes pass the code and the HTTP status on, so `mcp_tool_failed` records say why a call failed.
+
+## ENG-3620: Freezing an account ends its open logins (2026-12-23)
+
+- `getUserFromToken` (`backend/src/middleware/auth.ts`) and the socket handshake (`backend/src/server.ts`) refuse a login whose account has `isActive: false`. Before, only a new login was refused and an open one lasted up to 90 days.
+- Google sign-in (`googleCallback`) never checked `isActive`, so a frozen account could log in that way. It now gets the same `account_deactivated` answer as a password login.
+- The freeze route also drops the account's open sockets, with the function a password change uses.
+- Support can still open a frozen account through delegated access. A frozen contractor can't use theirs.
+- The same login works again after an unfreeze.
+
+## ENG-3617: Freezing an account stops its agents (2026-12-23)
+
+- `backend/src/services/frozenAccount.ts`: `isAccountFrozen` reads `isActive`. OAuth access and refresh tokens, `aw_` keys and `zoma_` tokens check it on every use, so a frozen account's agents are refused from the next call. Before, only the portal login checked it.
+- Nothing is revoked or used up, so the same sign-in works again after an unfreeze if it hasn't expired.
+- If the account can't be read, Zoma answers 503 "try again shortly" and never signs the agent out. This now also covers a key or token that can't be read.
+- One more read of the users table per agent request.
+
 ## ENG-3619: token signer list includes the reply digest stop link (2026-12-23)
 
 - `security.loginToken.test.ts` failed on main because `services/replyDigestStopLink.ts` wasn't on its lists. It signs with its own derived key, so it is listed there. Test only.
