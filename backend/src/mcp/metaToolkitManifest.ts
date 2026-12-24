@@ -18,6 +18,7 @@ import { metaToolRegistry } from '../emma/metaTools';
 import type { McpToolRegistry } from './server/registry';
 import { isZomaTool, zomaToolDefinitions } from './zomaToolDefinitions';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { isMetaAccountScopeRefusal } from '../services/metaService';
 import { GUARDED_WRITE_ACTIONS, GUARDED_WRITE_ENTITIES, LIFECYCLE_WRITE_ACTIONS } from './metaToolkitWriteSurface';
 import { isMetaHealthTool, META_HEALTH_TOOL_DEFINITIONS } from './metaToolkitHealth';
 import { isMetaCatalogTool, META_CATALOG_TOOL_DEFINITIONS } from './metaToolkitCatalogs';
@@ -305,5 +306,11 @@ export async function executeMetaToolkitCall(
 ) {
   if (!context?.userId) throw new MetaToolkitRefusal('Meta Toolkit calls require an authenticated user.');
   assertMetaToolkitV1Call(name, args);
-  return registry.execute(name, args, { ...context, externalMcp: true });
+  try {
+    return await registry.execute(name, args, { ...context, externalMcp: true });
+  } catch (error) {
+    // ENG-3654: an object from another ad account is the caller's to fix, and the message says how; it never names the owner.
+    if (isMetaAccountScopeRefusal(error)) throw new MetaToolkitRefusal((error as Error).message);
+    throw error;
+  }
 }
