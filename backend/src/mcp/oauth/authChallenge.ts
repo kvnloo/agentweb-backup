@@ -6,6 +6,9 @@
  * the URL the client connected to. MCP clients (Claude Code, Codex) reject metadata whose
  * resource does not match, so each resource gets its own document.
  */
+import { TRACKING_CODE_PARAM } from '../../services/signupTrackingCode';
+import { AD_VISIT_PARAM } from '../../services/zomaAdVisitId';
+
 export const MCP_RESOURCE_PATH = '/mcp';
 export const META_TOOLKIT_MCP_RESOURCE_PATH = '/api/meta-toolkit/mcp';
 
@@ -14,13 +17,21 @@ export const META_TOOLKIT_MCP_RESOURCE_PATH = '/api/meta-toolkit/mcp';
  * already validated against /^[a-z0-9_-]{1,64}$/; it is still URI-encoded so no caller can ever
  * break out of the quoted challenge parameter.
  */
-export function withRef(url: string, ref: string | undefined): string {
-  return ref ? `${url}?ref=${encodeURIComponent(ref)}` : url;
+export function withRef(url: string, ref: string | undefined, trackingCode?: string, adVisitId?: string): string {
+  const query = [
+    ...(ref ? [`ref=${encodeURIComponent(ref)}`] : []),
+    // ENG-3489: the sign-up tracking code rides the same way. Callers pass a value already
+    // shape-checked by safeTrackingCode; it is still URI-encoded.
+    ...(trackingCode ? [`${TRACKING_CODE_PARAM}=${encodeURIComponent(trackingCode)}`] : []),
+    // The ad visitor ID, already checked by safeAdVisitId.
+    ...(adVisitId ? [`${AD_VISIT_PARAM}=${encodeURIComponent(adVisitId)}`] : []),
+  ];
+  return query.length ? `${url}?${query.join('&')}` : url;
 }
 
-export function buildMcpAuthChallenge(baseUrl: string, error?: string, resourcePath: string = MCP_RESOURCE_PATH, ref?: string): string {
+export function buildMcpAuthChallenge(baseUrl: string, error?: string, resourcePath: string = MCP_RESOURCE_PATH, ref?: string, trackingCode?: string, adVisitId?: string): string {
   const params = [
-    `resource_metadata="${withRef(`${baseUrl}/.well-known/oauth-protected-resource${resourcePath}`, ref)}"`,
+    `resource_metadata="${withRef(`${baseUrl}/.well-known/oauth-protected-resource${resourcePath}`, ref, trackingCode, adVisitId)}"`,
     `scope="mcp:tools"`,
   ];
   if (error) params.push(`error="${error}"`);

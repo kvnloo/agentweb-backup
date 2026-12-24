@@ -241,6 +241,17 @@ describe('getAdsWeeks: X Ads', () => {
     expect(await read({ final: true })).toEqual([{ platform: 'x_ads', status: 'unreadable' }]);
   });
 
+  it.each([[{}], [{ data: null }]])('an answer without a list (%j) is a failed read, not "no delivery" or a lower total', async (body) => {
+    accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc')]);
+    mockRequest.mockResolvedValue(body);
+    await expect(read()).rejects.toThrow(/X Ads campaigns failed: HTTP 200$/);
+    mockRequest.mockImplementation(async (o: any) => {
+      if (isCampaignList(o)) return { data: [{ id: 'c1', name: 'Launch' }] };
+      return o.query.placement === 'TREND' ? body : { data: [campaignDays('c1', windowDays(o), 2_000_000)] };
+    });
+    await expect(read()).rejects.toThrow(/X Ads stats failed: HTTP 200$/);
+  });
+
   it('a 401/403 is "could not read" (permanent); a 5xx or no response is retried next tick until the final one', async () => {
     accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc')]);
     for (const status of [401, 403]) {

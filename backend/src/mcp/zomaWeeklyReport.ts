@@ -27,6 +27,7 @@ import { accountFlag } from '../services/journeyProductBackfill';
 import { getMcpUsageByUser, hasZomaFunnelRow, recordZomaBillingFunnel, type McpUserUsage } from '../services/mcpUsageEventsService';
 import type { ZomaUserRecord } from '../services/zomaScoreboard';
 import type { XFetch } from '../services/xAdsClient';
+import { withLinkedInRequestTimeout } from '../services/linkedInRequestTimeout';
 import { getBackendUrl } from './oauth/authChallenge';
 import { ZOMA_PAL, zomaLeadClassification } from './zomaAdsExperience';
 import { linkedInAdsToolkitEnabled, xAdsToolkitEnabled } from './zomaToolDefinitions';
@@ -590,7 +591,7 @@ export interface ZomaWeeklyReportDeps {
   listUsers: () => Promise<ZomaUserRecord[]>;
   /**
    * A fresh, consistent read of the account right before the send: where to send and whether they opted out.
-   * `undefined` when the account cannot be resolved (deleted, tombstoned, index lagging): then nobody is emailed.
+   * `undefined` when the account cannot be resolved (deleted, tombstoned, index lagging) or is frozen: then nobody is emailed.
    */
   freshRecipient: (userId: string) => Promise<{ email: string; optedOut: boolean } | undefined>;
   hasClaimed: (userId: string, week: string) => Promise<boolean>;
@@ -923,6 +924,13 @@ export function linkedInDailyRows(elements: any[]): DailyInputRow[] {
 
 const LINKEDIN_WEEK_FIELDS = ['impressions', 'clicks', 'costInLocalCurrency', 'externalWebsiteConversions', 'oneClickLeads', 'dateRange', 'pivotValues'];
 
+/** ENG-3552: a success without a list is a failed read, not a week without delivery. */
+function linkedInElements(data: any): any[] {
+  const elements = Array.isArray(data) ? data : data?.elements;
+  if (!Array.isArray(elements)) throw new Error('LinkedIn Ads analytics failed: the answer has no list');
+  return elements;
+}
+
 async function linkedInWeek(ownerUserId: string, account: any, accountId: string, win: AdsWindows): Promise<PlatformWeek> {
   const [{ getFreshLinkedInAdsToken }, { getAdAnalytics }] = await Promise.all([
     import('../services/linkedInAdsCredentials'), import('../services/linkedInAdsService'),
@@ -933,7 +941,7 @@ async function linkedInWeek(ownerUserId: string, account: any, accountId: string
     // The service's own text can carry LinkedIn's; only the status decides permanence (401/403: reconnect or not enabled).
     throw new Error(`LinkedIn Ads analytics failed: HTTP ${r.status ?? 0}`);
   }
-  const elements: any[] = r.data?.elements ?? (Array.isArray(r.data) ? r.data : []);
+  const elements = linkedInElements(r.data);
   const cfg: any = account?.config;
   const currency = typeof cfg?.currency === 'string' && cfg.currency.trim() ? cfg.currency.trim().toUpperCase() : undefined;
   const week = weekFromDaily(linkedInDailyRows(elements), win, { currency, conversionEvent: null, topCampaigns: [] });
@@ -943,7 +951,7 @@ async function linkedInWeek(ownerUserId: string, account: any, accountId: string
     const { listCampaigns } = await import('../services/linkedInAdsService');
     const camp = await getAdAnalytics(accessToken, accountId, 'CAMPAIGN', 'ALL', { start: liDate(win.since), end: liDate(win.until) }, LINKEDIN_CAMPAIGN_FIELDS);
     if (!camp.success) throw new Error(`HTTP ${camp.status ?? 0}`);
-    const campElements: any[] = camp.data?.elements ?? (Array.isArray(camp.data) ? camp.data : []);
+    const campElements = linkedInElements(camp.data);
     let names: any[] = [];
     if (campElements.length) {
       const list = await listCampaigns(accessToken, accountId);
@@ -1087,7 +1095,7 @@ export function xAdsTopCampaigns(windows: XStatsWindow[], campaigns: any[], sinc
 }
 
 async function xAdsWeek(account: any, accountId: string, win: AdsWindows, statsCallsLeft: Map<string, number>): Promise<PlatformWeek> {
-  const [{ xAdsRequest, XAdsApiError }, { chunkDateRange }, { getXAdsCredentials }, { decryptPassword }] = await Promise.all([
+  const [{ xAdsRequest, xAdsRows, XAdsApiError }, { chunkDateRange }, { getXAdsCredentials }, { decryptPassword }] = await Promise.all([
     import('../services/xAdsClient'), import('./xAdsToolkitManifest'), import('../utils/secretsManager'), import('../utils/crypto'),
   ]);
   const cfg: any = account?.config;
@@ -1105,9 +1113,12 @@ async function xAdsWeek(account: any, accountId: string, win: AdsWindows, statsC
   const fetchImpl: XFetch = (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(X_CALL_TIMEOUT_MS) });
   const acct = encodeURIComponent(accountId);
   // X's own text can say anything; only the status decides permanence (401/403: reconnect or no access).
-  const call = async <T>(what: string, run: () => Promise<T>): Promise<T> => {
+  // An answer without a list is a failed read, not an account without campaigns or delivery (ENG-3555).
+  const call = async (what: string, run: () => Promise<any>): Promise<any> => {
     try {
-      return await run();
+      const body = await run();
+      xAdsRows(body);
+      return body;
     } catch (error) {
       if (error instanceof XAdsApiError) throw new Error(`X Ads ${what} failed: HTTP ${error.status}`);
       throw error;
@@ -1120,9 +1131,9 @@ async function xAdsWeek(account: any, accountId: string, win: AdsWindows, statsC
   let cursor: string | undefined;
   for (let page = 0; ; page += 1) {
     if (page >= X_CAMPAIGN_PAGES) throw new Error(`X Ads campaigns: more than ${campaigns.length} campaigns, too many to total for this email`);
-    const body: any = await call('campaigns', () =>
+    const body = await call('campaigns', () =>
       xAdsRequest({ credentials, fetchImpl, path: `/accounts/${acct}/campaigns`, query: { count: 200, with_deleted: true, ...(cursor ? { cursor } : {}) } }));
-    if (Array.isArray(body?.data)) campaigns.push(...body.data);
+    campaigns.push(...body.data);
     cursor = typeof body?.next_cursor === 'string' && body.next_cursor ? body.next_cursor : undefined;
     if (!cursor) break;
   }
@@ -1183,6 +1194,7 @@ export const defaultZomaWeeklyReportDeps: ZomaWeeklyReportDeps = {
   async freshRecipient(userId) {
     const { userDb } = await import('../services/db');
     const user = await userDb.getUserByIdConsistent(userId);
+    if (user?.isActive === false) return undefined; // ENG-3625: frozen
     return user?.email ? { email: user.email, optedOut: !!user.zomaWeeklyReportOptOutAt } : undefined;
   },
   hasClaimed: (userId, week) => hasZomaFunnelRow(userId, 'weekly_report_claimed', claimKey(userId, week)),
@@ -1232,7 +1244,7 @@ export const defaultZomaWeeklyReportDeps: ZomaWeeklyReportDeps = {
     if (googleToolkitEnabled()) await read('google_ads', GOOGLE_ADS_PROVIDER as typeof META_PROVIDER, (_a, id) => googleWeek(userId, id, win));
     // LinkedIn is read whatever the Zoma LinkedIn toolkit flag says: the account may have been connected in AgentWeb,
     // and reporting only needs the stored r_ads_reporting connection. An org-shared account refreshes on its owner.
-    await read('linkedin_ads', LINKEDIN_ADS_PROVIDER as typeof META_PROVIDER, (a, id) => linkedInWeek(String(a?.userId ?? userId), a, id, win));
+    await read('linkedin_ads', LINKEDIN_ADS_PROVIDER as typeof META_PROVIDER, (a, id) => withLinkedInRequestTimeout(() => linkedInWeek(String(a?.userId ?? userId), a, id, win)));
     // X Ads is read whatever the Zoma X flag says, like LinkedIn: a connected X account never reads as "no ad account is connected".
     const xStatsCallsLeft = new Map<string, number>();
     await read('x_ads', X_ADS_PROVIDER as typeof META_PROVIDER, (a, id) => xAdsWeek(a, id, win, xStatsCallsLeft));

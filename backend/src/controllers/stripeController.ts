@@ -27,6 +27,7 @@ import {
 import { invoiceLinePriceId, invoiceSubscriptionId } from '../utils/stripeInvoiceFields';
 import { handleZomaBillingWebhookEvent, recordZomaStripeAttribution, zomaStripeAttributionLookups, ZOMA_REFUND_ONLY_EVENT_TYPES } from '../mcp/zomaBilling';
 import { signupPaymentAttribution } from '../services/signupAttributionService';
+import { recordZomaAdTrial } from '../mcp/zomaAdTrial';
 import { emitStripeSignals, emitAccountSignal } from '../services/serverSignalEmitter';
 import {
   InMemoryPaymentFeedbackAskLedger,
@@ -114,6 +115,7 @@ export async function handleWebhook(req: Request, res: Response) {
     void recordZomaStripeAttribution(event, { ...zomaStripeAttributionLookups, ...signupPaymentAttribution }).catch((error: unknown) => {
       console.warn('[zoma-stripe-attribution]', error instanceof Error ? error.name : 'UnknownError');
     });
+    void recordZomaAdTrial(event); // never throws; does nothing unless ZOMA ad measurement is on
     // The refund events exist only for the measurement above: nothing else handles them, and falling through would only log noise ("Unhandled", and the CRM mirror finding no email: a refund carries no customer).
     // `payment_intent.succeeded` is deliberately NOT answered here: it already had its own handling (the CRM mirror of a one-time payment) and keeps it exactly as before.
     if (ZOMA_REFUND_ONLY_EVENT_TYPES.has(event.type)) return res.json({ received: true });

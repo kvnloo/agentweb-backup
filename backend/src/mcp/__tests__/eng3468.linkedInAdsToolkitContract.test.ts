@@ -541,6 +541,7 @@ describe('ENG-3468 LinkedIn Ads gateway', () => {
         accessToken: FRESH_TOKEN,
         currency: 'EUR',
         freshToken: true,
+        renewToken: expect.any(Function),
         connectedAccountIds: ['5001'],
         scopes: ['r_ads', '7'],
         sleep,
@@ -555,10 +556,11 @@ describe('ENG-3468 LinkedIn Ads gateway', () => {
       expect((deps.executeRead as jest.Mock).mock.calls[0][1]).toMatchObject({ currency: '', scopes: undefined });
     });
 
-    it('a LinkedIn connection error becomes the access error; nothing runs and nothing is metered', async () => {
+    it('a LinkedIn connection error becomes the access error; nothing runs and only a failed call is recorded', async () => {
       const { deps } = harness({ getToken: jest.fn().mockRejectedValue(new LinkedInConnectionError('reconnect', 'please reconnect')) as unknown as Deps['getToken'] });
       await expect(handleLinkedInAdsToolkitCall(caller, WRITE, deps)).rejects.toThrow('ACCESS:please reconnect');
-      untouched(deps, 'executeWrite', 'recordWrite', 'meter');
+      untouched(deps, 'executeWrite', 'recordWrite');
+      expect((deps.meter as jest.Mock).mock.calls).toEqual([[{ success: false, errorCode: 'login_reconnect' }]]); // ENG-3634: success false, so never counted or billed
     });
 
     it('any other token error is passed on unchanged', async () => {

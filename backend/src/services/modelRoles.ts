@@ -1,6 +1,6 @@
 import { supersession } from './agentMode/modelSupersession';
 import { LLM_MODEL_REGISTRY, LEGACY_MODEL_ALIASES, type LLMModelConfig } from './agentMode/llmModelRegistry';
-import { IMAGE_MODEL_IDS } from './imageModelRegistry';
+import { IMAGE_MODEL_IDS, isLegacyImageModelId, normalizeImageModel } from './imageModelRegistry';
 
 export const MODEL_ROLES = ['chat', 'enrichment', 'image', 'embedding', 'scoring_judge', 'content_generation', 'research', 'voice'] as const;
 export type ModelRole = typeof MODEL_ROLES[number];
@@ -21,7 +21,7 @@ function llmCanRunRole(m: Readonly<LLMModelConfig>, role: ModelRole): boolean {
 }
 
 export function getRoleModelOptions(role: ModelRole): string[] {
-  if (role === 'image') return IMAGE_MODEL_IDS.filter(id => !id.endsWith('-preview') || id === 'gemini-3-pro-image-preview');
+  if (role === 'image') return IMAGE_MODEL_IDS.filter(id => !isLegacyImageModelId(id));
   // Same dimensions alone do NOT make two embedding spaces compatible. Only the
   // existing OpenRouter model is selectable until a separate reindex migration exists.
   if (role === 'embedding') return ['openai/text-embedding-3-large'];
@@ -36,9 +36,9 @@ export function getRoleModelOptions(role: ModelRole): string[] {
 }
 
 // A persisted admin default is honoured even when the picker hides it (a legacy
-// model, or the image preview alias), as long as the role can still run it.
+// model), as long as the role can still run it.
 function canonicalModelId(id: string): string {
-  return Object.prototype.hasOwnProperty.call(LEGACY_MODEL_ALIASES, id) ? LEGACY_MODEL_ALIASES[id] : id;
+  return Object.prototype.hasOwnProperty.call(LEGACY_MODEL_ALIASES, id) ? LEGACY_MODEL_ALIASES[id] : normalizeImageModel(id);
 }
 
 function canRunPersistedDefault(role: ModelRole, rawId: string): boolean {
@@ -63,7 +63,7 @@ export function modelCapabilities(id: string): ModelCapability[] {
 // persisted default.
 const FALLBACKS: Record<ModelRole, string> = {
   chat: 'gemini-3.8-flash', enrichment: 'openrouter/openai/gpt-5.6-luna',
-  image: 'gemini-3-pro-image-preview', embedding: 'openai/text-embedding-3-large',
+  image: 'gemini-3-pro-image', embedding: 'openai/text-embedding-3-large',
   scoring_judge: 'gemini-3.1-flash-lite', content_generation: 'gemini-3.8-flash',
   research: 'gemini-3.8-flash', voice: 'gemini-3.1-flash-live-preview',
 };
@@ -99,7 +99,8 @@ export function sanitizeModelRoles(value: unknown): ModelRoles {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
   return Object.fromEntries(Object.entries(value).filter(([key, v]) =>
     MODEL_ROLES.includes(key as ModelRole) && typeof v === 'string',
-  ));
+    // An org that pinned a since-renamed image model keeps that model, and can still save the map.
+  ).map(([key, v]) => [key, key === 'image' ? normalizeImageModel(v as string) : v]));
 }
 
 const cache = new Map<string, { expires: number; value: ModelRoles }>();

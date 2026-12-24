@@ -21,7 +21,9 @@ FAKE="${WORKDIR}/aws"
 cat >"$FAKE" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$AWS_LOG"
-if [[ "$*" == *describe-environments* ]]; then echo "Ready"; fi
+if [[ "$*" == *describe-environments* ]]; then
+  if [[ -n "${FAKE_STUCK:-}" ]] && grep -q update-environment "$AWS_LOG"; then echo "Updating"; else echo "Ready"; fi
+fi
 EOF
 chmod +x "$FAKE"
 
@@ -106,6 +108,9 @@ check "set waits for Ready before and after" '[[ $(grep -c describe-environments
 
 rc=$(EB_ENVIRONMENT_NAME=$STAGING run restore LEAD_MAGNET_EXECUTE_DISABLED)
 check "restore removes the option" '[[ $rc == 0 ]] && grep -q "update-environment .*--options-to-remove Namespace=aws:elasticbeanstalk:application:environment,OptionName=LEAD_MAGNET_EXECUTE_DISABLED$" ${WORKDIR}/log'
+
+rc=$(FAKE_STUCK=1 WAIT_TIMEOUT_SECONDS=0 EB_ENVIRONMENT_NAME=$STAGING run set LEAD_MAGNET_EXECUTE_DISABLED=true LEAD_MAGNET_MAX_EXECUTIONS_PER_DAY=0)
+check "a set that times out says the override is still on and how to remove it" '[[ $rc == 2 ]] && grep -q "stays on until you run: restore LEAD_MAGNET_EXECUTE_DISABLED LEAD_MAGNET_MAX_EXECUTIONS_PER_DAY$" ${WORKDIR}/out'
 
 rc=$(EB_ENVIRONMENT_NAME=$STAGING run bogus)
 check "unknown command fails" '[[ $rc == 2 && ! -s ${WORKDIR}/log ]]'

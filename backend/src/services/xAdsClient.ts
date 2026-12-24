@@ -18,7 +18,9 @@ export type XFetch = (url: string, init: { method: string; headers: Record<strin
   text: () => Promise<string>;
 }>;
 
-const defaultFetch: XFetch = (url, init) => fetch(url, init as any) as any;
+/** ENG-3657: one request, reading its answer included, gives up after this long. X is asked by Zoma only. */
+const X_REQUEST_TIMEOUT_MS = 30_000;
+const defaultFetch: XFetch = (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(X_REQUEST_TIMEOUT_MS) }) as any;
 
 /** A failed Ads API call. `status` 0 = no response (network/timeout): the outcome is unknown. */
 export class XAdsApiError extends Error {
@@ -28,12 +30,26 @@ export class XAdsApiError extends Error {
   }
 }
 
+/** ENG-3630: why an X call failed, as a short code and HTTP status; undefined when it was not X that failed. */
+export const xAdsFailureReason = (error: unknown) => (error instanceof XAdsApiError
+  ? { errorCode: error.code ?? (error.status === 0 ? 'no_response' : undefined), code: error.status || undefined }
+  : undefined);
+
 function toQuery(params: Record<string, unknown> | undefined): string {
   if (!params) return '';
   const entries = Object.entries(params)
     .filter(([, v]) => v !== undefined && v !== null && v !== '')
     .map(([k, v]) => [k, Array.isArray(v) ? v.join(',') : String(v)] as [string, string]);
   return entries.length ? `?${new URLSearchParams(entries).toString()}` : '';
+}
+
+/** An answer that stops halfway is no answer: the outcome is unknown. */
+async function answerText(res: { text: () => Promise<string> }, api: string): Promise<string> {
+  try {
+    return await res.text();
+  } catch (error) {
+    throw new XAdsApiError(`${api}: the response was cut off (${error instanceof Error ? error.message : String(error)})`, 0);
+  }
 }
 
 /** X Ads error body → one readable message. */
@@ -77,7 +93,7 @@ export async function xAdsRequest<T = any>(opts: XAdsRequestOptions): Promise<T>
   } catch (error) {
     throw new XAdsApiError(`X Ads API: no response was received (${error instanceof Error ? error.message : String(error)})`, 0);
   }
-  const text = await res.text();
+  const text = await answerText(res, 'X Ads API');
   if (res.status < 200 || res.status >= 300) {
     const { message, code } = errorMessage(res.status, text);
     throw new XAdsApiError(message, res.status, code);
@@ -89,18 +105,36 @@ export async function xAdsRequest<T = any>(opts: XAdsRequestOptions): Promise<T>
   }
 }
 
-/** Follow `next_cursor` up to `maxPages` (X caps count at 1000 per page). */
-export async function xAdsListAll(opts: XAdsRequestOptions, maxPages = 5): Promise<any[]> {
+/**
+ * ENG-3555: the rows of an X list or stats answer. An answer without a list is a failed read, never an empty
+ * one, so "no line items" or "no spend" can only come from X itself.
+ */
+export function xAdsRows(body: any): any[] {
+  if (!Array.isArray(body?.data)) throw new XAdsApiError('X Ads API 200: the answer has no list', 200);
+  return body.data;
+}
+
+/** ENG-3566: the object in an X single-object answer. Without one the read failed; it does not mean "not found". */
+export function xAdsObject(body: any): any {
+  const row = body?.data;
+  if (!row || typeof row !== 'object' || Array.isArray(row)) throw new XAdsApiError('X Ads API 200: the answer has no object', 200);
+  return row;
+}
+
+/** Follow `next_cursor` up to `maxPages` (X caps count at 1000 per page). `truncated`: X had more rows than were read. */
+export async function xAdsListPages(opts: XAdsRequestOptions, maxPages = 5): Promise<{ rows: any[]; truncated: boolean }> {
   const rows: any[] = [];
   let cursor: string | undefined;
   for (let page = 0; page < maxPages; page += 1) {
     const body = await xAdsRequest({ ...opts, query: { count: 200, ...(opts.query ?? {}), ...(cursor ? { cursor } : {}) } });
-    if (Array.isArray(body?.data)) rows.push(...body.data);
+    rows.push(...xAdsRows(body));
     cursor = body?.next_cursor || undefined;
     if (!cursor) break;
   }
-  return rows;
+  return { rows, truncated: cursor !== undefined };
 }
+
+export const xAdsListAll = async (opts: XAdsRequestOptions, maxPages?: number): Promise<any[]> => (await xAdsListPages(opts, maxPages)).rows;
 
 const parseForm = (text: string): Record<string, string> => Object.fromEntries(new URLSearchParams(text).entries());
 
@@ -114,7 +148,7 @@ async function oauthStep(url: string, credentials: OAuth1Credentials, extra: Rec
   } catch (error) {
     throw new XAdsApiError(`X OAuth: no response was received (${error instanceof Error ? error.message : String(error)})`, 0);
   }
-  const text = await res.text();
+  const text = await answerText(res, 'X OAuth');
   if (res.status < 200 || res.status >= 300) throw new XAdsApiError(`X OAuth ${res.status}: ${text.slice(0, 200)}`, res.status);
   return parseForm(text);
 }
@@ -152,4 +186,31 @@ export async function xAccessToken(
   );
   if (!form.oauth_token || !form.oauth_token_secret) throw new XAdsApiError('X OAuth: access_token response had no token.', 400);
   return { token: form.oauth_token, tokenSecret: form.oauth_token_secret, userId: form.user_id, screenName: form.screen_name };
+}
+
+/**
+ * After a 401 on some call: has the user's X login really been revoked? One 401 is not proof. It
+ * can also be a single badly signed request, or our own app keys being refused, and acting on it
+ * would then disconnect customers whose login is fine. True only when listing the login's ad
+ * accounts (the connect flow's own first read) is refused with 401 as well, while X still accepts
+ * the app keys on their own. The list, not one account: a single refused account is not a dead login.
+ */
+export async function confirmXLoginRevoked(
+  session: { credentials: OAuth1Credentials; fetchImpl?: XFetch },
+  callbackUrl: string,
+): Promise<boolean> {
+  const { credentials, fetchImpl } = session;
+  try {
+    await xAdsRequest({ path: '/accounts', credentials, fetchImpl });
+    return false;
+  } catch (error) {
+    if (!(error instanceof XAdsApiError) || error.status !== 401) return false;
+  }
+  try {
+    // The same app-only first step as a connect. The token it returns is never used and expires on its own.
+    await xRequestToken({ consumerKey: credentials.consumerKey, consumerSecret: credentials.consumerSecret }, callbackUrl, fetchImpl);
+    return true;
+  } catch {
+    return false;
+  }
 }

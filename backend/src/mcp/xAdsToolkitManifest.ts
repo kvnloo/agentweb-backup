@@ -14,8 +14,9 @@
  */
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { xAdsMediaEnabled } from './zomaToolDefinitions';
+import { X_ADS_PROVIDER } from './zomaProviders';
 import { withUseWhen } from './zomaUseWhen';
-import { xAdsListAll, xAdsRequest, type XFetch } from '../services/xAdsClient';
+import { xAdsListPages, xAdsRequest, xAdsRows, type XFetch } from '../services/xAdsClient';
 import type { OAuth1Credentials } from '../utils/oauth1';
 
 export const X_ADS_READ_TOOL = 'x_ads_read';
@@ -101,7 +102,7 @@ export function getXAdsToolkitManifest(media: boolean = xAdsMediaEnabled()) {
     {
       name: X_ADS_READ_TOOL,
       description:
-        'X (Twitter) Ads reads on the connected X Ads account. LIST_ACCOUNTS (ad accounts this X login can manage); ' +
+        'X (Twitter) Ads reads on the connected X Ads account. LIST_ACCOUNTS (the connected ad accounts this X login can manage); ' +
         'LIST_FUNDING_INSTRUMENTS; LIST_CAMPAIGNS (campaign_ids?); LIST_LINE_ITEMS (campaign_ids? | line_item_ids?); ' +
         'LIST_PROMOTED_TWEETS (line_item_ids?); GET_STATS (entity, entity_ids 1-20, start_date, end_date as YYYY-MM-DD in the account time zone, ' +
         'granularity DAY|TOTAL, metric_groups default ENGAGEMENT+BILLING). Ranges longer than 7 days are fetched in 7-day windows and merged (max 90 days). ' +
@@ -217,6 +218,11 @@ export interface XAdsSession {
   accountId: string;
   credentials: OAuth1Credentials;
   fetchImpl?: XFetch;
+  /**
+   * Ad account ids the caller has connected (own and org-shared). LIST_ACCOUNTS shows only these: the login of an
+   * org-shared connection belongs to a teammate and can see that teammate's other accounts.
+   */
+  connectedAccountIds?: string[];
 }
 
 const ID = /^[A-Za-z0-9]{1,32}$/;
@@ -271,7 +277,7 @@ const sumSeries = (series: StatsSeries): StatsTotal => {
 export function mergeStatsWindows(responses: any[], granularity: 'DAY' | 'TOTAL'): Array<{ id: string; metrics: Record<string, StatsSeries | StatsSeriesGroup | StatsTotal | Record<string, StatsTotal>> }> {
   const byId = new Map<string, Record<string, StatsSeries | StatsSeriesGroup>>();
   for (const body of responses) {
-    for (const row of Array.isArray(body?.data) ? body.data : []) {
+    for (const row of xAdsRows(body)) {
       const merged = byId.get(row.id) ?? {};
       const metrics = row?.id_data?.[0]?.metrics ?? {};
       for (const [key, value] of Object.entries(metrics)) {
@@ -308,19 +314,24 @@ export function mergeStatsWindows(responses: any[], granularity: 'DAY' | 'TOTAL'
   }));
 }
 
+const cutOff = (read: number) => `X has more than the first ${read} rows read here, so this list is not complete. Narrow it with the id filters where the action takes them.`;
+
 /** Execute one x_ads_read call against the resolved account. */
 export async function executeXAdsRead(args: any, session: XAdsSession) {
   assertXAdsToolkitCall(X_ADS_READ_TOOL, args);
   const acct = encodeURIComponent(session.accountId);
   const base = { credentials: session.credentials, fetchImpl: session.fetchImpl };
   const list = async (path: string, query: Record<string, unknown> = {}) => {
-    const data = await xAdsListAll({ ...base, path, query });
-    return { success: true, account_id: session.accountId, count: data.length, data };
+    const { rows: data, truncated } = await xAdsListPages({ ...base, path, query });
+    return { success: true, account_id: session.accountId, count: data.length, ...(truncated ? { truncated, note: cutOff(data.length) } : {}), data };
   };
 
   switch (args.action) {
-    case 'LIST_ACCOUNTS':
-      return { success: true, data: await xAdsListAll({ ...base, path: '/accounts' }) };
+    case 'LIST_ACCOUNTS': {
+      const mine = new Set(session.connectedAccountIds ?? [session.accountId]);
+      const { rows, truncated } = await xAdsListPages({ ...base, path: '/accounts' });
+      return { success: true, ...(truncated ? { truncated, note: cutOff(rows.length) } : {}), data: rows.filter((a) => mine.has(X_ADS_PROVIDER.normalizeId(a?.id))) };
+    }
     case 'LIST_FUNDING_INSTRUMENTS':
       return list(`/accounts/${acct}/funding_instruments`);
     case 'LIST_CAMPAIGNS':

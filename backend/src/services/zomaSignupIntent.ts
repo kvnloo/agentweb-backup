@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'crypto';
 import { getJwtSecret } from '../config/jwt';
 import { zomaDatabricksLaunchEnabled } from './zomaOpenWindow';
 import { safeTrackingCode } from './signupTrackingCode';
+import { safeAdVisitId } from './zomaAdVisitId';
 
 // Domain-separated from login tokens. The consent page already forwards signupIntent.
 const signature = (payload: string) => createHmac('sha256', getJwtSecret()).update(`zoma-signup:${payload}`).digest('base64url');
@@ -11,8 +12,15 @@ const signature = (payload: string) => createHmac('sha256', getJwtSecret()).upda
  * Every other intent keeps its original `<expiry>.<mac>` form.
  */
 const DATABRICKS_MARKER = 'db';
-export function mintZomaSignupIntent(opts: { databricks?: boolean } = {}): string {
+/** An ad visitor's intent is `<expiry>.v<visitor ID without dashes>.<mac>` (zomaAdVisitId.ts), the mac covering the marker. */
+const AD_VISIT_MARKER = /^v([0-9a-f]{8})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{12})$/;
+export function mintZomaSignupIntent(opts: { databricks?: boolean; adVisitId?: string } = {}): string {
   const expiry = String(Math.floor(Date.now() / 1000) + 3600);
+  const adVisitId = safeAdVisitId(opts.adVisitId);
+  if (!opts.databricks && adVisitId) {
+    const payload = `${expiry}.v${adVisitId.replace(/-/g, '')}`;
+    return `${payload}.${signature(payload)}`;
+  }
   if (!opts.databricks) return `${expiry}.${signature(expiry)}`;
   const payload = `${expiry}.${DATABRICKS_MARKER}`;
   return `${payload}.${signature(payload)}`;
@@ -33,11 +41,12 @@ export function mintSignupIntent(product: SignupProduct): string {
 }
 
 /** The signed intent's content, or null when it is forged, malformed, expired or an unknown product. */
-function readSignupIntent(intent: unknown): { product: SignupProduct; databricks: boolean } | null {
+function readSignupIntent(intent: unknown): { product: SignupProduct; databricks: boolean; adVisitId?: string } | null {
   if (typeof intent !== 'string' || intent.length > 100) return null;
   const parts = intent.split('.');
   const marker = parts.length === 3 ? parts[1] : undefined;
-  if (parts.length !== 2 && marker !== DATABRICKS_MARKER && marker !== AGENTSUITE_MARKER) return null;
+  const adVisit = marker?.match(AD_VISIT_MARKER);
+  if (parts.length !== 2 && marker !== DATABRICKS_MARKER && marker !== AGENTSUITE_MARKER && !adVisit) return null;
   const databricks = marker === DATABRICKS_MARKER;
   // A .db intent minted while the launch flag was on is not honored once the flag is off.
   if (databricks && !zomaDatabricksLaunchEnabled()) return null;
@@ -47,7 +56,8 @@ function readSignupIntent(intent: unknown): { product: SignupProduct; databricks
   const expected = Buffer.from(signature(marker ? `${expiry}.${marker}` : expiry));
   const actual = Buffer.from(mac);
   if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
-  return { product: marker === AGENTSUITE_MARKER ? 'agentsuite' : 'zoma', databricks };
+  const adVisitId = adVisit ? safeAdVisitId(adVisit.slice(1).join('-')) : undefined;
+  return { product: marker === AGENTSUITE_MARKER ? 'agentsuite' : 'zoma', databricks, ...(adVisitId ? { adVisitId } : {}) };
 }
 
 function readZomaSignupIntent(intent: unknown): { databricks: boolean } | null {
@@ -73,6 +83,11 @@ export function isDatabricksSignupIntent(intent: unknown): boolean {
   return readZomaSignupIntent(intent)?.databricks === true;
 }
 
+/** The ad visitor ID a valid signed ZOMA intent carries, or undefined. */
+export function signupIntentAdVisitId(intent: unknown): string | undefined {
+  return readSignupIntent(intent)?.adVisitId;
+}
+
 export function isZomaSignup(body: { signupProduct?: unknown; signupIntent?: unknown }): boolean {
   if (body.signupProduct === 'zoma') return true;
   return hasValidZomaSignupIntent(body.signupIntent);
@@ -91,12 +106,13 @@ export function encodeGoogleOAuthState(portal: GooglePortal, signupIntent?: unkn
   return portal;
 }
 
-export function parseGoogleOAuthState(state: unknown): { portal: GooglePortal; zomaSignup: boolean; databricksSignup?: true; trackingCode?: string } {
+export function parseGoogleOAuthState(state: unknown): { portal: GooglePortal; zomaSignup: boolean; databricksSignup?: true; trackingCode?: string; adVisitId?: string } {
   const raw = typeof state === 'string' ? state : '';
   const [head, intent, code, extra] = raw.split(STATE_SEPARATOR);
   const portal: GooglePortal = head === 'customer' || head === 'genius' ? head : 'partner';
   const trackingCode = safeTrackingCode(code);
   const zomaSignup = portal === 'customer' && extra === undefined && (code === undefined || !!trackingCode) && hasValidZomaSignupIntent(intent);
+  const adVisitId = zomaSignup ? signupIntentAdVisitId(intent) : undefined;
   // ENG-2781: only present when true, so every other state parses to exactly what it always did.
-  return { portal, zomaSignup, ...(zomaSignup && trackingCode ? { trackingCode } : {}), ...(zomaSignup && isDatabricksSignupIntent(intent) ? { databricksSignup: true as const } : {}) };
+  return { portal, zomaSignup, ...(zomaSignup && trackingCode ? { trackingCode } : {}), ...(zomaSignup && isDatabricksSignupIntent(intent) ? { databricksSignup: true as const } : {}), ...(adVisitId ? { adVisitId } : {}) };
 }

@@ -40,6 +40,7 @@ import { trackJourney } from '../../services/journeyTracking';
 import { noteProductUse, noteSignup, zomaMilestone } from '../../services/journeyMilestones';
 import { zomaDeviceSignupAnswers } from '../zomaDeviceSignupAttribution';
 import { safeTrackingCode, TRACKING_CODE_PARAM } from '../../services/signupTrackingCode';
+import { AD_VISIT_PARAM, adVisitIdFromResource, safeAdVisitId } from '../../services/zomaAdVisitId';
 
 /**
  * Middleware: accept the user's JWT either from the Authorization header
@@ -82,6 +83,16 @@ export const ZOMA_CHATGPT_CONNECTOR_REDIRECT_URIS: ReadonlySet<string> = new Set
 ]);
 
 const authorizationParams = ['client_id', 'redirect_uri', 'scope', 'state', 'code_challenge', 'code_challenge_method'];
+
+/** ENG-3489: the sign-up tracking code from an MCP URL's query string; undefined when absent, malformed or not a safe token. */
+export function trackingCodeFromResource(resource: unknown): string | undefined {
+  if (typeof resource !== 'string') return undefined;
+  try {
+    return safeTrackingCode(new URL(resource).searchParams.get(TRACKING_CODE_PARAM) ?? undefined);
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * ENG-2906 product attribution for an authorization request. The RFC 8707 `resource` is the
@@ -202,7 +213,7 @@ export function setupMcpOAuth(app: express.Express) {
 
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.json({
-      resource: withRef(`${baseUrl}${resourcePath}`, validateRef(req.query.ref)),
+      resource: withRef(`${baseUrl}${resourcePath}`, validateRef(req.query.ref), safeTrackingCode(req.query[TRACKING_CODE_PARAM]), safeAdVisitId(req.query[AD_VISIT_PARAM])),
       authorization_servers: [
         resourcePath === META_TOOLKIT_MCP_RESOURCE_PATH ? `${baseUrl}${ZOMA_AUTHORIZATION_SERVER_PATH}` : baseUrl,
       ],
@@ -414,9 +425,10 @@ export function setupMcpOAuth(app: express.Express) {
       // never sees the OAuth client) can exempt it from the seat cap. Only while the gate is on:
       // dark, and for every other client, the intent is exactly what it always was.
       const databricks = zomaAdmissionEnabled() && zomaDatabricksLaunchEnabled() && isDatabricksClient(client.redirectUris);
-      const trackingCode = safeTrackingCode(req.query[TRACKING_CODE_PARAM]);
+      // ENG-3489: from the authorize query, else from the resource (an MCP URL's tracking code, echoed by the metadata document).
+      const trackingCode = safeTrackingCode(req.query[TRACKING_CODE_PARAM]) ?? trackingCodeFromResource(resource);
       if (trackingCode) consentUrl.searchParams.set(TRACKING_CODE_PARAM, trackingCode);
-      consentUrl.searchParams.set('mcp_signup_intent', databricks ? mintZomaSignupIntent({ databricks }) : mintZomaSignupIntent());
+      consentUrl.searchParams.set('mcp_signup_intent', mintZomaSignupIntent({ databricks, adVisitId: safeAdVisitId(req.query[AD_VISIT_PARAM]) ?? adVisitIdFromResource(resource) }));
     }
 
     return res.redirect(302, consentUrl.toString());

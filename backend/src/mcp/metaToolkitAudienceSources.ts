@@ -182,9 +182,20 @@ export function normalizeEmail(raw: unknown): string | null {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) && v.length <= 254 ? v : null;
 }
 
+/** Country codes where the first 0 is part of the number abroad too: Italy, San Marino, Vatican City, Ivory Coast, Gabon, Congo. */
+const KEEPS_ZERO = /^(?:00)?(?:39|378|379|225|241|242)$/;
+
 /** Meta normalization: digits only, with country code, no leading zeros or '+'. Null when implausible. */
 export function normalizePhone(raw: unknown): string | null {
-  const v = String(raw ?? '').replace(/\D/g, '').replace(/^0+/, '');
+  const given = String(raw ?? '').trim();
+  if (given.length > 64) return null; // not a phone number; also keeps the patterns below fast
+  // ENG-3648: drop an extension, and the "(0)" of +44 (0)20 7946 0958, which is only dialled inside the country.
+  const text = given.replace(/\s*(?:ext(?:ension)?\.?|x|#)\s*\d{1,6}\s*$/i, '')
+    .replace(/^(.*\d.*?)\(0\)/, (all, before) => (KEEPS_ZERO.test(before.replace(/\D/g, '')) ? all : before));
+  const digits = text.replace(/\D/g, '');
+  // One leading 0 without + or 00 is a national number: Meta would never match it without the country code.
+  if (/^0(?!0)/.test(digits) && !text.includes('+')) return null;
+  const v = digits.replace(/^0+/, '');
   return v.length >= 8 && v.length <= 15 ? v : null;
 }
 
@@ -193,6 +204,8 @@ export interface HashedIdentifiers {
   PHONE: string[];
   invalid: number;
   duplicates: number;
+  /** How many of `invalid` are phones. */
+  invalidPhones?: number;
 }
 
 /**
@@ -217,6 +230,7 @@ export function hashIdentifiers(emails: unknown, phones: unknown): HashedIdentif
       })();
       if (!hash) {
         out.invalid += 1;
+        if (schema === 'PHONE') out.invalidPhones = (out.invalidPhones ?? 0) + 1;
         continue;
       }
       if (seen.has(hash)) {

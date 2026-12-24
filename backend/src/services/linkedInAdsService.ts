@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { INTEGRATION_CONFIG } from '../config/integrations';
 import { buildUtmSpec, mergeUtmIntoUrl, readUtmKeys } from '../utils/adUtm';
+import { currentLinkedInRequestTimeout } from './linkedInRequestTimeout';
 
 const LI_API_BASE = 'https://api.linkedin.com';
 const LI_API_VERSION = INTEGRATION_CONFIG.linkedinAds.apiVersion; // e.g. '202603'
@@ -110,6 +111,7 @@ async function makeRequest(
   bounds?: LinkedInRequestBounds
 ): Promise<LinkedInAdsApiResult> {
   const url = `${LI_API_BASE}${path}`;
+  const timeoutMs = bounds?.timeoutMs ?? currentLinkedInRequestTimeout();
   const config: any = {
     method,
     url,
@@ -121,7 +123,7 @@ async function makeRequest(
       ...extraHeaders,
     },
     data: body,
-    ...(bounds?.timeoutMs ? { timeout: bounds.timeoutMs } : {}),
+    ...(timeoutMs ? { timeout: timeoutMs } : {}),
   };
 
   try {
@@ -499,6 +501,7 @@ async function fetchAllPages(
   const size = maxElements !== undefined ? Math.max(1, Math.min(pageSize, maxElements)) : pageSize;
   let pages = 0;
   let truncated = false;
+  let unreadable = false;
 
   do {
     const sep = baseUrl.includes('?') ? '&' : '?';
@@ -508,6 +511,8 @@ async function fetchAllPages(
     const result = await makeRequest('GET', url, accessToken, undefined, extraHeaders, bounds);
     if (!result.success) return result;
 
+    // ENG-3550: a page without a list is not an empty page. A caller that decides on spend must be able to tell.
+    if (!Array.isArray(result.data?.elements)) unreadable = true;
     allElements.push(...(result.data?.elements ?? []));
     pageToken = result.data?.metadata?.nextPageToken ?? undefined;
     pages++;
@@ -521,7 +526,7 @@ async function fetchAllPages(
     allElements.length = maxElements;
     truncated = true;
   }
-  return { success: true, data: truncated ? { elements: allElements, truncated: true } : { elements: allElements } };
+  return { success: true, data: { elements: allElements, ...(truncated ? { truncated: true } : {}), ...(unreadable ? { unreadable: true } : {}) } };
 }
 
 // ─── Ad Account ───────────────────────────────────────────────────────────────

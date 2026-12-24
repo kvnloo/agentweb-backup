@@ -111,6 +111,9 @@ export interface McpWriteExecutedInput extends McpToolUseInput {
   objectId?: string;
   /** ENG-2902: create | edit | pause | approve (status→ACTIVE go-live); scoreboard input. */
   writeKind?: string;
+  /** ENG-3645: why a change was not confirmed, as in a failed-call row. Never the platform's text. */
+  errorCode?: string;
+  httpStatus?: number;
 }
 
 export interface McpUserUsage {
@@ -358,11 +361,11 @@ export async function recordMcpToolUse(
  * ENG-3130: audit row for a call that finished but reported failure in-band (`success:false`).
  * Same table and key shape as tool use, but a different event type: it is not in
  * MCP_USAGE_EVENT_TYPES and `getMcpUserUsage` counts only `mcp_tool_used`, so a failed call is
- * never counted as usage and never billed. Tool name, platform and client only, no arguments or
- * error text (they can hold ad copy and ids).
+ * never counted as usage and never billed. Tool name, platform, client and the result's short error
+ * code only, no arguments or error text (they can hold ad copy and ids).
  */
 export async function recordMcpToolFailed(
-  input: McpToolUseInput,
+  input: McpToolUseInput & { errorCode?: string; httpStatus?: number },
   store: McpUsageEventStore = defaultStore,
 ): Promise<boolean> {
   if (!input.userId) return false;
@@ -384,6 +387,8 @@ export async function recordMcpToolFailed(
       toolName: input.toolName,
       userAgent: cleanString(input.userAgent),
       platform: cleanString(input.platform),
+      errorCode: input.errorCode,
+      httpStatus: input.httpStatus,
     },
   });
 
@@ -422,6 +427,8 @@ export async function recordMcpWriteExecuted(
       verification: input.verification,
       objectId: cleanString(input.objectId),
       writeKind: cleanString(input.writeKind),
+      errorCode: input.errorCode,
+      httpStatus: input.httpStatus,
     },
   });
   await store.put(item);
@@ -619,6 +626,9 @@ export async function buildMcpUsageReport(
 
   const byUser = new Map<string, UserAccumulator>();
   const byClient = new Map<McpClientType, ClientAccumulator>();
+  // ENG-3507: Zoma writes no mcp_first_tool_used row, so its first use is derived from its tool calls below.
+  const zomaConnectedUserIds = new Set<string>();
+  const zomaFirstUse = new Map<string, { row: ParsedMcpEvent; clientType: McpClientType }>();
 
   for (const row of rows) {
     const clientType = cleanClientType(row.dimensions.clientType) ?? classifyMcpClient(row.dimensions);
@@ -654,6 +664,7 @@ export async function buildMcpUsageReport(
       acc.lastConnectedAt = maxIso(acc.lastConnectedAt, row.tsIso);
       clientAcc.connectionAttempts += 1;
       clientAcc.connectedUserIds.add(row.subjectId);
+      if (row.dimensions.product === 'zoma') zomaConnectedUserIds.add(row.subjectId);
     }
 
     if (row.eventType === EVT_MCP_TOOL_USED) {
@@ -661,6 +672,7 @@ export async function buildMcpUsageReport(
       acc.lastUsedAt = maxIso(acc.lastUsedAt, row.tsIso);
       if (acc.lastUsedAt === row.tsIso) acc.lastToolName = cleanString(row.dimensions.toolName);
       clientAcc.toolCalls += 1;
+      if (row.dimensions.product === 'zoma' && !zomaFirstUse.has(row.subjectId)) zomaFirstUse.set(row.subjectId, { row, clientType });
     }
 
     if (row.eventType === EVT_MCP_FIRST_TOOL_USED && !acc.firstUsedAt) {
@@ -668,6 +680,17 @@ export async function buildMcpUsageReport(
       acc.firstToolName = cleanString(row.dimensions.toolName);
       clientAcc.firstUseUserIds.add(row.subjectId);
     }
+  }
+
+  // Only users with a Zoma connection in range: connections were not recorded before ENG-3504, and counting
+  // use without the connection would push the first-use rate above 100%.
+  for (const [userId, { row, clientType }] of zomaFirstUse) {
+    if (!zomaConnectedUserIds.has(userId)) continue;
+    getClientAccumulator(byClient, clientType).firstUseUserIds.add(userId);
+    const acc = getAccumulator(byUser, userId);
+    if (acc.firstUsedAt && acc.firstUsedAt <= row.tsIso) continue;
+    acc.firstUsedAt = row.tsIso;
+    acc.firstToolName = cleanString(row.dimensions.toolName);
   }
 
   const userDetails = await resolveUsers([...byUser.keys()]);
@@ -696,6 +719,8 @@ export async function buildMcpUsageReport(
 
   const connectedUsers = users.filter((u) => u.connectionAttempts > 0).length;
   const firstUseUsers = users.filter((u) => Boolean(u.firstUsedAt)).length;
+  // ENG-3510: a user who connected before the range can first use a tool inside it, so the rate counts only connected users.
+  const connectedFirstUseUsers = users.filter((u) => u.connectionAttempts > 0 && Boolean(u.firstUsedAt)).length;
   const clients = [...byClient.values()]
     .map((acc) => ({
       clientType: acc.clientType,
@@ -722,7 +747,7 @@ export async function buildMcpUsageReport(
       connectedUsers,
       toolCalls: rows.filter((row) => row.eventType === EVT_MCP_TOOL_USED).length,
       firstUseUsers,
-      firstUseRate: connectedUsers === 0 ? 0 : firstUseUsers / connectedUsers,
+      firstUseRate: connectedUsers === 0 ? 0 : connectedFirstUseUsers / connectedUsers,
     },
     clients,
     users,
