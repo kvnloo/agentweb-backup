@@ -7,6 +7,8 @@
  * the structuredError metaService.handleError attaches, or the raw SDK shapes.
  */
 
+import { inspect } from 'util';
+
 export type MetaReadFailureKind = 'credential' | 'transient' | 'handler';
 
 export interface MetaReadFailure {
@@ -94,6 +96,14 @@ export function redactMetaToken(message: string): string {
   return message
     .replace(/(malformed access token)\s+\S+/gi, '$1 [redacted]')
     .replace(/\bEAA[A-Za-z0-9_-]{16,}/g, '[redacted]');
+}
+
+/**
+ * ENG-3668: a Meta error as log text. Printed whole, an SDK error shows its request URL and an axios error its request
+ * settings, and both hold the access token, also when Meta's message doesn't.
+ */
+export function metaErrorForLog(error: unknown): string {
+  return redactMetaToken(typeof error === 'string' ? error : inspect(error)).replace(/((?:access|input)_token["']?(?:=|%3D|:\s*["']?))[^&\s"',}]+/gi, '$1[redacted]');
 }
 
 export const META_RECONNECT_MESSAGE =
