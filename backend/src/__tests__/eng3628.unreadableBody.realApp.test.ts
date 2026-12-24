@@ -70,10 +70,20 @@ describe('a body the server cannot read (ENG-3628)', () => {
     '/api/stripe/webhook',
     '/api/slack/events',
     '/api/crm/clay/list-1/webhook',
+    '/api/webhooks/forward-lead',
+    '/api/leads/public/list-1', // the same handler under another address (ENG-3636)
+    '/api/leads/public/list-1/',
+    '/api/crm/public/leads/list-1', // the other public address for leads (ENG-3636)
   ])('still answers 500 and reports an unreadable delivery to %s, so the sender resends it', async (path) => {
     const res = await post(path).set('Content-Encoding', 'gzip').send('{"event":"x"}');
     expect(res.status).toBe(500);
     expect(reportUIError).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['/api/leads/public/list-1', '/api/crm/public/leads/list-1'])('answers 400 with no report to an unreadable PUT on %s, which only takes POST', async (path) => {
+    const res = await request(app).put(path).set('Content-Type', 'application/json').send('{"email": ');
+    expect(res.status).toBe(400);
+    expect(reportUIError).not.toHaveBeenCalled();
   });
 
   it('answers too many form fields with 413', async () => {
