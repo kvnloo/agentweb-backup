@@ -1,3 +1,13 @@
+## ENG-3647: Zoma uploads accept a link with a stray % and a file name without Latin letters (2026-12-24)
+
+- A public media link such as `https://cdn.example.com/50%off.png` no longer ends in an internal error. `stagedKeyFromUrl` compares a path it can't decode as written. Meta, Google Ads and X Ads media share this check.
+- `zoma_prepare_upload` accepts `图片.png` and stores it as `file.png`; before, it said the name had no image extension.
+- A link with a stray `%` into our own storage gets the usual refusals.
+
+## ENG-3641: Meta reads that never get an answer are recorded (2026-12-24)
+
+A Zoma report, catalog, Page, account-health or A/B test read that Meta never answers now leaves one `mcp_tool_failed` row: `timeout` or `network_error`, without an HTTP status. The Graph helpers in `agentModeService.ts` rebuild their errors through one function, `rethrownMetaError` (`metaErrorDetail.ts`), which keeps how the call ended but not the request, because that holds the access token.
+
 ## ENG-3642: a Google budget that comes back without its amount (2026-12-24)
 
 - `youtube_ads_read` DIAGNOSE read a missing amount as 0 and said "daily budget is 0". It now says UNVERIFIED, unless the campaign delivered today or something else blocks it.
