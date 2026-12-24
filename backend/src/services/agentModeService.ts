@@ -13219,6 +13219,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         success: false,
         message: error.message || 'Failed to fetch Meta ad sets.',
         error: error.message,
+        details: error?.structuredError,
         // ENG-1300: SDK-shaped error — never a Meta business code.
         code: error?.status ?? error?.response?.status
       };
@@ -13662,6 +13663,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         success: false,
         message: error.message || 'Failed to fetch Meta ad creatives.',
         error: error.message,
+        details: error?.structuredError,
         // ENG-1300: SDK-shaped error — never a Meta business code.
         code: error?.status ?? error?.response?.status
       };
@@ -13862,6 +13864,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         success: false,
         message: error.message || 'Failed to fetch Meta ads.',
         error: error.message,
+        details: error?.structuredError,
         // ENG-1300: SDK-shaped error — never a Meta business code.
         code: error?.status ?? error?.response?.status
       };
