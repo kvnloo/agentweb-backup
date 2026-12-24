@@ -84,7 +84,7 @@ export const youtubeQueries = {
 
   campaigns: () =>
     'SELECT campaign.id, campaign.name, campaign.status, campaign.primary_status, campaign.advertising_channel_type, campaign.bidding_strategy_type, ' +
-    'campaign.start_date_time, campaign.end_date_time, campaign_budget.amount_micros, campaign_budget.explicitly_shared FROM campaign ' +
+    'campaign.start_date_time, campaign.end_date_time, campaign_budget.amount_micros, campaign_budget.period, campaign_budget.total_amount_micros, campaign_budget.explicitly_shared FROM campaign ' +
     `WHERE campaign.advertising_channel_type IN (${TYPE_LIST}) AND campaign.status != 'REMOVED' ORDER BY campaign.id LIMIT ${YOUTUBE_LIST_LIMIT}`,
 
   /** Channel controls of every Demand Gen ad group, to label each campaign (Video campaigns have none). */
@@ -124,7 +124,7 @@ export const youtubeQueries = {
 
   diagnoseCampaign: (campaignId: string) =>
     'SELECT campaign.id, campaign.name, campaign.status, campaign.primary_status, campaign.primary_status_reasons, campaign.serving_status, ' +
-    'campaign.advertising_channel_type, campaign.start_date_time, campaign.end_date_time, campaign_budget.status, campaign_budget.amount_micros FROM campaign ' +
+    'campaign.advertising_channel_type, campaign.start_date_time, campaign.end_date_time, campaign_budget.status, campaign_budget.amount_micros, campaign_budget.period, campaign_budget.total_amount_micros FROM campaign ' +
     `WHERE campaign.id = ${requireNumericId(campaignId, 'campaign_id')} AND campaign.status != 'REMOVED'`,
 
   today: (campaignId: string, day: string) => {
@@ -163,6 +163,8 @@ const num = (value: unknown): number => {
   const n = Number(value);
   return Number.isFinite(n) ? n : 0;
 };
+/** ENG-3640: a campaign's budget can be one total for its dates (CUSTOM_PERIOD, total_amount_micros) instead of a daily amount. */
+const isTotalBudget = (budget: any): boolean => budget?.period === 'CUSTOM_PERIOD';
 const idOf = (value: unknown): string => String(value ?? '');
 
 const YOUTUBE_CHANNELS = [['youtubeInStream', 'YOUTUBE_IN_STREAM'], ['youtubeInFeed', 'YOUTUBE_IN_FEED'], ['youtubeShorts', 'YOUTUBE_SHORTS']] as const;
@@ -248,7 +250,8 @@ export async function listYouTubeCampaigns(src: YouTubeAdsSource) {
       status: r.campaign?.status ?? null,
       primary_status: r.campaign?.primaryStatus ?? null,
       bidding_strategy: r.campaign?.biddingStrategyType ?? null,
-      daily_budget: micros(r.campaignBudget?.amountMicros),
+      daily_budget: isTotalBudget(r.campaignBudget) ? null : micros(r.campaignBudget?.amountMicros),
+      ...(isTotalBudget(r.campaignBudget) ? { total_budget: micros(r.campaignBudget.totalAmountMicros) } : {}),
       budget_shared: r.campaignBudget?.explicitlyShared === true,
       start: r.campaign?.startDateTime ?? null,
       end: r.campaign?.endDateTime || null,
@@ -406,7 +409,8 @@ export function diagnoseFromRows(input: {
     block('BLOCKED_BY_CAMPAIGN', input.campaignId, `Google reports the campaign as ${campaign.primaryStatus}${why}`);
   }
   if (budget.status !== undefined && budget.status !== 'ENABLED') block('BLOCKED_BY_BUDGET', input.campaignId, `budget ${budget.status}`);
-  if (num(budget.amountMicros) === 0) block('BLOCKED_BY_BUDGET', input.campaignId, 'daily budget is 0');
+  const total = isTotalBudget(budget);
+  if (num(total ? budget.totalAmountMicros : budget.amountMicros) === 0) block('BLOCKED_BY_BUDGET', input.campaignId, `${total ? 'total' : 'daily'} budget is 0`);
 
   const groups = adGroupRows.map((r) => ({
     id: idOf(r.adGroup?.id), name: r.adGroup?.name ?? null, status: r.adGroup?.status ?? null,
