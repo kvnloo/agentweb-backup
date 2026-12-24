@@ -1,3 +1,0 @@
-## ENG-3657: Zoma's X and LinkedIn Ads requests give up after 30 seconds (2026-12-24)
-
-A request that X or LinkedIn never answered had no limit of ours: LinkedIn waited forever, X five minutes (Node's default). Each request now ends after 30 seconds, also when the answer stops halfway. The outcome is then unknown: a change answers UNCONFIRMED. A LinkedIn change whose answer stopped halfway used to say LinkedIn rejected it and nothing was changed. The login renewal and the LinkedIn part of the weekly email have the same limit. `withLinkedInRequestTimeout` sets it, so Emma's own LinkedIn calls still have none.

@@ -134,8 +134,28 @@ export function noAnswerInReadResult(result: any): 'timeout' | 'network_error' |
   if (result?.success !== false || result.code !== undefined) return undefined;
   const text = String(result.error ?? '');
   if (/^The request was made but no response was received$/.test(text)) return 'no_response';
-  if (/^timeout of \d+ms exceeded$|^The operation was aborted due to timeout$/.test(text)) return 'timeout';
+  if (/^Meta .+ did not respond within \d+ ?ms|^timeout of \d+ms exceeded$|^The operation was aborted due to timeout$/.test(text)) return 'timeout';
   return /^fetch failed$/.test(text) ? 'network_error' : undefined;
+}
+
+export const UNREADABLE_ANSWER_TEXT = "Meta's answer could not be read";
+
+/**
+ * ENG-3659: on an answer that was cut off or is not JSON, Meta's SDK throws while it builds its own error, so the caller got
+ * the parser's text. The stack tells it from an error in our code. The parser's text stays behind ours: the change guards
+ * (zomaWriteGuard) look for it.
+ */
+export function markUnreadableMetaAnswer(error: any): void {
+  if (!(error instanceof TypeError || error instanceof SyntaxError) || error.message.startsWith(UNREADABLE_ANSWER_TEXT)) return;
+  if (/constructErrorResponse/.test(String(error.stack))) error.message = `${UNREADABLE_ANSWER_TEXT}: ${error.message}`;
+}
+
+/** ENG-3659: a read that failed on such an answer, without the parser's text; any other result as it is. */
+export function readableReadFailure(result: any): any {
+  if (result?.success !== false || !String(result.error ?? '').startsWith(UNREADABLE_ANSWER_TEXT)) return result;
+  const message = `${UNREADABLE_ANSWER_TEXT}. Try the read again shortly.`;
+  const { details: _parserText, ...rest } = result;
+  return { ...rest, message, error: message, errorClass: 'invalid_output', errorType: 'transient' };
 }
 
 const httpStatusIn = (...values: unknown[]) => values.find((v): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 100 && v <= 599);

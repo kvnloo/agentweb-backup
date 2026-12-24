@@ -12,6 +12,7 @@ import * as crypto from 'crypto';
 import { MetaAdAccount, MetaPage } from '../types/meta';
 import { INTEGRATION_CONFIG } from '../config/integrations';
 import { getMetaCredentials } from '../utils/secretsManager';
+import { markUnreadableMetaAnswer, UNREADABLE_ANSWER_TEXT } from '../utils/metaErrorDetail';
 import { buildUtmSpec, readUtmKeys, utmQueryString, mergeUtmIntoQueryString, utmKeysInQueryString } from '../utils/adUtm';
 
 /** One conversion for agent major-unit inputs and Meta minor-unit read-backs. */
@@ -424,6 +425,7 @@ export class MetaService {
    * Handle SDK errors
    */
   private handleError(error: any, context?: string): void {
+    markUnreadableMetaAnswer(error);
     if (context) {
       console.error(`[MetaAdsError] --- START ERROR LOG ---`);
       console.error(`[MetaAdsError] Context: ${context}`);
@@ -3138,12 +3140,14 @@ export class MetaService {
         || rows.length === 0
         || rows.some((row: any) => !row || typeof row.body !== 'string' || row.body.trim().length === 0)
       ) {
-        throw new Error('Meta returned an invalid ad preview response.');
+        throw new Error(`${UNREADABLE_ANSWER_TEXT}: Meta returned an invalid ad preview response.`);
       }
       return rows.map((row: any) => ({ body: row.body }));
     } catch (error) {
       const responseData = (error as any)?.response?.data;
-      const safeError = new Error((error as any)?.message || 'Meta ad preview request failed.');
+      // ENG-3659: an answer without Meta's error in it was cut off or is not Meta's (an HTML page).
+      const unreadable = (error as any)?.response && !responseData?.error;
+      const safeError = new Error(unreadable ? `${UNREADABLE_ANSWER_TEXT}: ${(error as any).message}` : (error as any)?.message || 'Meta ad preview request failed.');
       if (responseData) {
         (safeError as any).response = { data: responseData };
       }
