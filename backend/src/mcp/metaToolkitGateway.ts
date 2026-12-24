@@ -817,6 +817,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       verification: result.verification,
       objectId: result.id ?? result.creative_id ?? result.image_hash ?? result.video_id ?? undefined,
       writeKind: zomaWriteKindFor(action, params),
+      ...(result.verification === 'CONFIRMED' ? {} : failedCallReason(result)),
     }).then(() => {
       journeyAfterCall(caller.userId, 'first_write', { platform: 'meta', toolName });
     }).catch((error) => {

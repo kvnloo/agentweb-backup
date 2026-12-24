@@ -39,7 +39,7 @@ import crypto from 'crypto';
 import dns from 'dns/promises';
 import net from 'net';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
-import { metaFailureReason } from '../utils/metaErrorDetail';
+import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { assertAdsManagementGranted, assertMetaPageAccessForCreate } from './metaToolkitWrites';
@@ -683,6 +683,7 @@ async function createCreative(userId: string, accountId: string, input: any, dep
       verification: 'UNCONFIRMED',
       id: null,
       message: `UNCONFIRMED: the creative request failed without a definite answer from Meta (${error instanceof Error ? error.message : String(error)}), so it may or may not have been created. List the account's creatives before retrying.`,
+      ...unansweredChangeReason(error),
     };
   }
   const { result, createdId } = dispatched;
@@ -693,6 +694,7 @@ async function createCreative(userId: string, accountId: string, input: any, dep
       verification: 'UNCONFIRMED',
       id: null,
       message: `UNCONFIRMED: the creative request failed without a definite answer from Meta (${String(result?.error || result?.message)}), so it may or may not have been created. List the account's creatives before retrying.`,
+      ...unansweredChangeReason(result),
     };
   }
   if (!result?.success || result?.blocked || result?.throttled) {
