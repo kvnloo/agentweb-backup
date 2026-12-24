@@ -13,6 +13,7 @@ import { MetaAdAccount, MetaPage } from '../types/meta';
 import { INTEGRATION_CONFIG } from '../config/integrations';
 import { getMetaCredentials } from '../utils/secretsManager';
 import { markUnreadableMetaAnswer, UNREADABLE_ANSWER_TEXT } from '../utils/metaErrorDetail';
+import { redactMetaToken } from '../utils/metaReadErrorClass';
 import { buildUtmSpec, readUtmKeys, utmQueryString, mergeUtmIntoQueryString, utmKeysInQueryString } from '../utils/adUtm';
 
 /** One conversion for agent major-unit inputs and Meta minor-unit read-backs. */
@@ -465,7 +466,8 @@ export class MetaService {
         structuredError.classification = 'PERMISSION_ERROR';
       }
 
-      console.error(`[MetaAdsError] Structured Data:`, JSON.stringify(structuredError, null, 2));
+      // ENG-3662: Meta's message can repeat the access token it was sent.
+      console.error(`[MetaAdsError] Structured Data:`, redactMetaToken(JSON.stringify(structuredError, null, 2)));
       console.error(`[MetaAdsError] --- END ERROR LOG ---`);
       
       // Attach structured error to the original error object before throwing
@@ -3157,7 +3159,7 @@ export class MetaService {
       const responseData = (error as any)?.response?.data;
       // ENG-3659: an answer without Meta's error in it was cut off or is not Meta's (an HTML page).
       const unreadable = (error as any)?.response && !responseData?.error;
-      const safeError = new Error(unreadable ? `${UNREADABLE_ANSWER_TEXT}: ${(error as any).message}` : (error as any)?.message || 'Meta ad preview request failed.');
+      const safeError = new Error(unreadable ? `${UNREADABLE_ANSWER_TEXT}: ${(error as any).message}` : redactMetaToken(String(responseData?.error?.message || (error as any)?.message || 'Meta ad preview request failed.')));
       if (responseData) {
         (safeError as any).response = { data: responseData };
       }

@@ -12,8 +12,8 @@
  * Storage: reuses agent API keys, MCP OAuth tokens, connected accounts and MCP usage events
  * only. No new table, key or persistence model (data-plane gate respected).
  */
-import { classifyMetaReadFailure, redactMetaToken } from '../utils/metaReadErrorClass';
-import { metaErrorFields, metaFailureReason, noAnswerInReadResult, noAnswerReason, readableReadFailure } from '../utils/metaErrorDetail';
+import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, metaGraphCode, redactMetaToken } from '../utils/metaReadErrorClass';
+import { describeMetaError, metaErrorFields, metaFailureReason, noAnswerInReadResult, noAnswerReason, readableReadFailure } from '../utils/metaErrorDetail';
 import { META_LIMITED_STATUS, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { mcpOAuthService } from './oauth/oauthService';
@@ -678,13 +678,33 @@ async function approvalClickOutcome(caller: MetaToolkitCaller, toolName: string,
   };
 }
 
-/** ENG-3659: a creative read or an ad preview throws when Meta's answer is missing or unreadable; say so instead of an internal error. */
-function unansweredReadRefusal(error: any): unknown {
+/** ENG-3659, ENG-3662: a creative read or an ad preview throws when Meta refuses it, or its answer is missing or unreadable; say so instead of an internal error. */
+function failedReadRefusal(error: any): unknown {
   const failure = readableReadFailure({ success: false, error: error?.message });
   if (failure.errorClass) return new MetaToolkitRefusal(failure.message, { errorCode: failure.errorClass });
   const errorCode = noAnswerReason(error) ?? noAnswerInReadResult(failure);
-  return errorCode ? new MetaToolkitRefusal('Meta did not answer this read. Try it again shortly.', { errorCode }) : error;
+  if (errorCode) return new MetaToolkitRefusal('Meta did not answer this read. Try it again shortly.', { errorCode });
+  if (metaGraphCode(error) === undefined || !metaErrorFields(error)) return error;
+  const { kind, tokenInvalid } = classifyMetaReadFailure(error);
+  // A temporary failure is worded without its code, which would read as "correct the request".
+  const message = kind === 'transient'
+    ? `${metaErrorFields(error)?.message ?? 'Meta could not complete this read'}. Meta is temporarily unavailable or throttling; try again shortly.`
+    : `Meta refused this read: ${describeMetaError(error)}${tokenInvalid ? `. ${META_RECONNECT_MESSAGE}` : ''}`;
+  return new MetaToolkitRefusal(message, metaFailureReason(error));
 }
+
+/** ENG-3662: a creative, ad set or ad list that Meta refused says what to do and why it failed, as a campaign list does. */
+function refusedListResult(result: any): any {
+  if (result?.success !== false || result.errorClass || metaGraphCode({ error: result.details }) === undefined) return result;
+  const { kind, errorClass, tokenInvalid } = classifyMetaReadFailure({ status: result.code, structuredError: result.details, message: result.message });
+  const hint = kind === 'credential' ? (tokenInvalid ? META_RECONNECT_MESSAGE : META_PERMISSION_MESSAGE)
+    : kind === 'transient' ? 'Meta is temporarily unavailable or throttling; try again shortly.' : '';
+  return { ...result, message: hint ? `${result.message}. ${hint}` : result.message, errorClass, errorType: kind === 'credential' ? 'configuration' : kind };
+}
+
+/** ENG-3662: a read that needs the user to fix the Meta connection throws a message written for the user; never answer an internal error. */
+const connectionRefusal = (error: any): unknown =>
+  error?.isMetaAuthError ? new MetaToolkitRefusal(error.message, { errorCode: 'auth' }) : error;
 
 async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advertised: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>, deps: MetaToolkitGatewayDeps) {
   // ENG-3463: every advertised `action` is a string enum. A non-text action (e.g. {"toString":1}) is refused here,
@@ -1147,7 +1167,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   else if (creativeAsset) result = await (deps.executeCreative ?? executeMetaToolkitCreative)(caller.userId, args);
   else if (lifecycle) result = await (deps.executeLifecycle ?? executeMetaToolkitLifecycle)(caller.userId, args);
   else if (guardedWrite) result = await (deps.executeWrite ?? executeMetaToolkitWrite)(caller.userId, args);
-  else result = readableReadFailure(await deps.execute(request.toolName, args, { userId: caller.userId, sessionId: request.sessionId }));
+  else result = refusedListResult(readableReadFailure(await deps.execute(request.toolName, args, { userId: caller.userId, sessionId: request.sessionId })));
 
   // ENG-2915: a BULK_CREATE result carries one verdict per creative; each is its own write event.
   if (guardedWrite) {
@@ -1170,7 +1190,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   if (!guardedWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'meta', toolName });
   return stripCredentials(result);
   }).catch(async (thrown) => {
-    const error = !metaWrite && request.toolName === 'call_meta_marketing_api' ? unansweredReadRefusal(thrown) : thrown;
+    const error = metaWrite ? thrown : connectionRefusal(request.toolName === 'call_meta_marketing_api' ? failedReadRefusal(thrown) : thrown);
     // ENG-3638: a call Meta refused or never answered can be thrown, so it is recorded here. Zoma's own refusals are not failures.
     const failure = error instanceof MetaToolkitRefusal ? error.failure : metaErrorFields(error) || noAnswerReason(error) ? metaFailureReason(error) : undefined;
     if (failure?.errorCode && !metered) await meter('meta', { success: false, ...failure });
