@@ -672,6 +672,32 @@ describe('ENG-3639 total budgets (period CUSTOM_PERIOD)', () => {
     expect(d.dispatch).not.toHaveBeenCalled();
   });
 
+  it('ENG-3642: a daily budget returned without its amount is refused, with or without a limit', async () => {
+    const newCampaign = { ...base, entity_type: 'CAMPAIGN', action: 'CREATE', name: 'New', type: 'SEARCH', budget_resource_name: BUDGET, bidding_strategy: 'MAXIMIZE_CONVERSIONS', location_target_ids: [2840] };
+    for (const max of [undefined, 500_000_000]) {
+      for (const args of [enable, { ...base, entity_type: 'AD', action: 'UPDATE', ad_resource_name: AD, status: 'ENABLED' }, newCampaign]) {
+        const d = withBudget(row({ period: 'DAILY', referenceCount: '0' }), max);
+        expect(await refusal(d, args)).toMatch(/amount of budget "Holiday" could not be read/);
+        expect(d.dispatch).not.toHaveBeenCalled();
+      }
+    }
+    // Pausing never needs the budget.
+    const paused: any = await executeGoogleToolkitWrite('u1', { ...enable, status: 'PAUSED' }, 'USD', withBudget(row({ period: 'DAILY' })));
+    expect(paused.status).toBe('PREVIEW');
+  });
+
+  it('ENG-3642: a budget change read back without the amount is UNCONFIRMED and shows no amount', async () => {
+    const d = withBudget(row({ period: 'DAILY', amountMicros: '20000000' }));
+    (d.dispatch as jest.Mock).mockImplementation(async () => {
+      d.state[BUDGET] = row({ period: 'DAILY' });
+      return { success: true, message: 'ok' };
+    });
+    const { result } = await approve(d, { ...base, entity_type: 'BUDGET', action: 'UPDATE', budget_resource_name: BUDGET, amount: 30 });
+    expect(result).toMatchObject({ success: false, verification: 'UNCONFIRMED' });
+    expect(result).not.toHaveProperty('amount');
+    expect(result).not.toHaveProperty('amount_micros');
+  });
+
   it('a daily budget reads as before', () => {
     expect(row({ period: 'DAILY', amountMicros: '20000000' })).toEqual({ resourceName: BUDGET, name: 'Holiday', amountMicros: 20_000_000, explicitlyShared: false, referenceCount: 1, status: 'ENABLED' });
   });
