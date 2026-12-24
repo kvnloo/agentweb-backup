@@ -90,7 +90,7 @@ describe('ENG-3515 audience writes', () => {
     it('a clear refusal is still FAILED with Meta\'s reason', async () => {
       mockAxios[method].mockRejectedValue(refused());
       const r = await confirm(args);
-      expect(r).toMatchObject({ success: false, status: 'FAILED' });
+      expect(r).toMatchObject({ success: false, status: 'FAILED', errorCode: 'meta_100', code: 400 }); // ENG-3635: why, for the failed-call row
       expect(r.verification).toBeUndefined();
       expect(r.message).toContain('Invalid parameter');
     });
@@ -198,6 +198,6 @@ describe('ENG-3515 COPY', () => {
   });
 
   it('a clear refusal is still FAILED', async () => {
-    expect(await copy(refused())).toMatchObject({ status: 'FAILED', message: expect.stringContaining('Nothing was changed') });
+    expect(await copy(refused())).toMatchObject({ status: 'FAILED', errorCode: 'meta_100', code: 400, message: expect.stringContaining('Nothing was changed') });
   });
 });

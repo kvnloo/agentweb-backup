@@ -35,6 +35,7 @@ import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '..
 import { isMetaAdAccount } from '../services/metaTokenRefresh';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
+import { metaFailureReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { metaChangeReview } from './zomaChangeReview';
 import { spendCannotRise } from './zomaSpendDirection';
@@ -683,6 +684,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     if (!result?.success || result?.blocked || result?.throttled) {
       return {
         status: 'FAILED', success: false, failed_step: `${action} ${entity}`, message: errorText(result),
+        ...(result?.blocked || result?.throttled ? { errorCode: result.reason } : metaFailureReason(result)),
         ...(result?.retryAfterMs ? { retry_after_ms: result.retryAfterMs } : {}),
       };
     }

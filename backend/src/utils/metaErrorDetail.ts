@@ -1,3 +1,5 @@
+import { classifyMetaReadFailure } from './metaReadErrorClass';
+
 /**
  * Meta's error detail, in one line, for any shape a failed Graph/SDK call arrives in.
  *
@@ -77,4 +79,21 @@ export function describeMetaError(error: unknown, fallback = 'Meta request faile
 export function isMetaOutcomeUnknown(error: any): boolean {
   const status = Number(error?.response?.status);
   return !error?.response || status >= 500 || status === 408;
+}
+
+const httpStatusIn = (...values: unknown[]) => values.find((v): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 100 && v <= 599);
+
+/**
+ * ENG-3635: why Meta refused a change, as the short code and HTTP status a failed-call row holds; never Meta's text.
+ * Takes the thrown error or the Emma handler's failed result. `code` is the HTTP status, as in those results.
+ * Empty when neither says that Meta answered.
+ */
+export function metaFailureReason(failure: any): { errorCode?: string; code?: number } {
+  const status = httpStatusIn(failure?.status, failure?.response?.status, failure?.success === false ? failure.code : undefined);
+  // Some results keep Meta's number only in the line describeMetaError wrote.
+  const code = Number(metaErrorFields(failure)?.code ?? pick(failure?.details)?.code ?? pick(failure?.meta_error)?.code
+    ?? /\(code (\d+)[,)]/.exec(String(failure?.error ?? ''))?.[1]) || undefined;
+  if (code === undefined && status === undefined) return {};
+  const { errorClass } = classifyMetaReadFailure({ status, structuredError: { code } });
+  return { errorCode: errorClass === 'upstream_rejected' && code !== undefined && code < 1000 ? `meta_${code}` : errorClass, ...(status ? { code: status } : {}) };
 }

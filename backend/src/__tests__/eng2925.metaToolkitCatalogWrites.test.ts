@@ -104,7 +104,7 @@ describe('ENG-2925 catalog writes', () => {
     expect(unknown).toMatchObject({ success: false, verification: 'UNCONFIRMED' });
     g.writeGraph.mockRejectedValueOnce(Object.assign(new Error('bad'), { outcomeUnknown: false, metaError: { code: 100, message: 'Invalid parameter' } }));
     const failed: any = await runMetaCatalogWriteTool('meta_product_create', 'u', '111', PRODUCT, g.deps);
-    expect(failed.status).toBe('FAILED');
+    expect(failed).toMatchObject({ status: 'FAILED', errorCode: 'meta_100' }); // ENG-3635
     expect(failed.verification).toBeUndefined();
   });
 

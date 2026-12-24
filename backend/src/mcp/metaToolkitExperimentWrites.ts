@@ -15,6 +15,7 @@
  * Every write is read back from the study node and compared field by field; only CONFIRMED is success.
  */
 import { getJwtSecret } from '../config/jwt';
+import { metaFailureReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { explainMetaError } from './metaToolkitDiagnostics';
 import {
@@ -410,7 +411,7 @@ export async function runMetaExperimentWriteTool(
       const unknown = error?.outcomeUnknown === true || (error?.outcomeUnknown === undefined && !error?.metaError);
       return unknown
         ? { success: false, verification: 'UNCONFIRMED' as WriteVerification, id: studyId ?? null, message: `UNCONFIRMED: the ${what} failed without a definite answer from Meta (${metaMessage(error)}). Check ads_experiment_list_tests before retrying.` }
-        : { status: 'FAILED', success: false, id: studyId ?? null, message: graphRefusal(error, `apply the ${what}`).message.replace(' Nothing was changed.', ' Meta refused it; nothing was changed.') };
+        : { status: 'FAILED', success: false, id: studyId ?? null, message: graphRefusal(error, `apply the ${what}`).message.replace(' Nothing was changed.', ' Meta refused it; nothing was changed.'), ...metaFailureReason(error) };
     }
     if (!id) return { success: false, verification: 'UNCONFIRMED' as WriteVerification, id: null, message: `UNCONFIRMED: Meta accepted the ${what} but returned no study id. Check ads_experiment_list_tests before retrying.` };
     let verification: WriteVerification;
