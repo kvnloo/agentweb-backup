@@ -33,6 +33,7 @@
  */
 
 import { excludeSessionLists } from '../utils/sessionList';
+import { metaErrorForLog } from '../utils/metaReadErrorClass';
 
 const TAG = '[CAPI Divergence]';
 
@@ -131,11 +132,11 @@ export async function countPixelRelayEvents(
       const response = await fetchImpl(url);
       body = await response.json();
       if (!response.ok || body?.error) {
-        console.warn(`${TAG} pixel ${pixelId} stats unavailable: ${body?.error?.message}`);
+        console.warn(`${TAG} pixel ${pixelId} stats unavailable: ${metaErrorForLog(body?.error?.message)}`);
         return null;
       }
     } catch (error: any) {
-      console.warn(`${TAG} pixel ${pixelId} stats request failed: ${error?.message}`);
+      console.warn(`${TAG} pixel ${pixelId} stats request failed: ${metaErrorForLog(error?.message)}`);
       return null;
     }
 
@@ -270,7 +271,7 @@ export async function checkUserConversionDivergence(
   try {
     resolution = await deps.resolvePixel(user, user.userId);
   } catch (error: any) {
-    console.warn(`${TAG} pixel resolution failed for ${user.userId}: ${error?.message}`);
+    console.warn(`${TAG} pixel resolution failed for ${user.userId}: ${metaErrorForLog(error?.message)}`);
     return { status: 'skipped' };
   }
   // No pixel means §C could not have sent anything either, so there is nothing to compare.
@@ -324,7 +325,7 @@ export async function checkUserConversionDivergence(
       untilMs,
     });
   } catch (error: any) {
-    console.warn(`${TAG} could not read pixel stats for ${user.userId}: ${error?.message}`);
+    console.warn(`${TAG} could not read pixel stats for ${user.userId}: ${metaErrorForLog(error?.message)}`);
     return { status: 'unknown', crmSent };
   }
 
