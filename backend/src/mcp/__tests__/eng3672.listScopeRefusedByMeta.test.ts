@@ -96,6 +96,13 @@ describe.each(LISTS)('LIST: %s', (_name, args) => {
     expect(rows()[0][0]).toBe('auth');
   });
 
+  it('an access token that Meta repeats does not reach the caller', async () => {
+    answers = [[400, { error: { message: 'Malformed access token EAAB1234567890abcdefghijkl', code: 190, type: 'OAuthException' } }]];
+    const answer = await list();
+    expect(answer).toContain('Malformed access token [redacted]');
+    expect(answer).not.toContain('EAAB1234567890');
+  });
+
   it('a missing permission is not called temporary', async () => {
     answers = [[403, { error: { message: 'Permissions error', code: 200, type: 'OAuthException' } }]];
     const answer = await list();

@@ -2661,7 +2661,11 @@ export class MetaService {
         // nothing is listed; the caller gets Meta's reason, which names no other account.
         const refusal = (e as any)?.response;
         if (refusal?.code !== undefined
-          && classifyMetaReadFailure({ status: (e as any).status, structuredError: refusal, message: (e as any).message }).kind !== 'transient') throw e;
+          && classifyMetaReadFailure({ status: (e as any).status, structuredError: refusal, message: (e as any).message }).kind !== 'transient') {
+          // Meta's message can repeat the access token it was sent.
+          (e as any).message = refusal.message = redactMetaToken(String(refusal.message ?? (e as any).message));
+          throw e;
+        }
         lastError = e;
       }
     }
