@@ -1,3 +1,15 @@
+## ENG-3627: an Opslane run that ran out of time no longer fails the merge gate (2026-12-23)
+
+- `merge-evidence.sh` treats Opslane's `neutral` "Opslane didn't finish verifying this commit" as no verdict, like the five other wordings. It counts as "not tested", so an earlier Opslane failure on the PR still stops the merge (ENG-3604).
+
+## ENG-3625: a frozen account gets no Zoma report emails (2026-12-23)
+
+The measurement report job and the weekly email job treat an account with `isActive: false` like one that can't be found: nothing is sent, claimed or changed, and the reports go on after an unfreeze.
+
+## ENG-3624: a revoked Meta login shows as disconnected in every account list (2026-12-23)
+
+`meta` is now in `DEAD_LOGIN_MESSAGE` (`utils/deadLoginStatus.ts`), so a Meta connection marked `needs_reconnect` (ENG-3623) reads "Disconnected — please reconnect" in Settings and in the org's shared accounts, and `isTokenValid` is false for it. The org list keeps `ads_capable` on such a row: the portal shows an org-only Meta row as active when that field is missing.
+
 ## ENG-3622: failed Google Ads calls return Google's error code (2026-12-23)
 
 `handleCallGoogleAdsApi` and `handleCallGoogleAdsReportingApi` put Google's own code (`CUSTOMER_NOT_ENABLED`), or the connection's code when Google never answered (`ETIMEDOUT`), in `errorCode`. A delivery check that finds a problem returns its state there (`BLOCKED_BY_AD`). Zoma Google writes pass the code and the HTTP status on, so `mcp_tool_failed` records say why a call failed.
