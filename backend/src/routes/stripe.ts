@@ -12,7 +12,7 @@ import { resolveBillingUserId } from '../services/tokenUsageService';
 import { getSubscriptionTypeConfig, getUserSubscriptionType } from '../services/subscriptionService';
 import { getActiveLlmUsageTopUpPackages, resolveLlmUsageTopUpPackage } from '../services/llmUsageTopUpService';
 import { emitAccountSignal } from '../services/serverSignalEmitter';
-import { getZomaHeldPlan } from '../mcp/zomaBilling';
+import { getZomaHeldPlan, getZomaPlanCustomerId } from '../mcp/zomaBilling';
 
 dotenv.config();
 
@@ -673,6 +673,7 @@ router.get("/billing-summary", authenticateToken, async (req: Request, res: Resp
 /**
  * @route POST /api/stripe/create-customer-portal-session
  * @desc Create a Stripe Customer Portal session for the authenticated user
+ *       ENG-3692: `{ plan: "zoma" }` opens the customer that holds the user's Zoma plan, and no other.
  * @access Private (requires authentication)
  */
 router.post(
@@ -695,12 +696,13 @@ router.post(
     }
 
     try {
-      const user = await userDb.getUserById(userId);
+      const forZomaPlan = req.body?.plan === "zoma";
+      const user = forZomaPlan ? undefined : await userDb.getUserById(userId);
       // ENG-2571: a non-subscriber's card (e.g. saved through Zoma's setup Checkout) lives
       // on whichever customer holds it, which need not be user.stripe_customer_id. With no
       // card anywhere, the row's customer still opens (e.g. a churned user's invoice history),
       // and a failed lookup falls back to it rather than blocking a portal that opened before.
-      let customerId: string | undefined | null = user?.stripe_customer_id;
+      let customerId: string | undefined | null = forZomaPlan ? await getZomaPlanCustomerId(userId) : user?.stripe_customer_id;
       if (user && !SUBSCRIBED_STATUSES.has(user.subscription_status)) {
         try {
           customerId =
