@@ -45,7 +45,7 @@ async function call(toolName: string, args: Record<string, unknown> = {}) {
 it.each([
   ['a revoked login', 401, { error: { code: 190, message: 'Summer sale' } }, 'auth', /expired or was revoked/],
   ['a refused field', 400, { error: { code: 100, message: 'Summer sale' } }, 'meta_100', /Meta did not return the report \(Summer sale, code 100\)/],
-  ['a rate limit', 400, { error: { code: 17, message: 'Summer sale' } }, 'rate_limit', /code 17/],
+  ['a rate limit', 400, { error: { code: 17, message: 'Summer sale' } }, 'rate_limit', /Retry later/],
   ['an outage page', 502, undefined, 'upstream_5xx', /unreadable report \(HTTP 502\)/],
 ])('records a report that ended in %s', async (_label, status, body, errorCode, message) => {
   global.fetch = jest.fn().mockImplementation(async () => new Response(body ? JSON.stringify(body) : '<html>', { status })) as any;
