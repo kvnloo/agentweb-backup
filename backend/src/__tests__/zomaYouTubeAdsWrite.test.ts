@@ -830,12 +830,12 @@ function seedGroup(w: World, campaignId: string, id: string, over: { status?: st
   w.ads.push({ rn: arn, status: over.adStatus ?? 'PAUSED', adGroup: grn, campaignId, finalUrls: ['https://shop.example.com/'], type: 'DEMAND_GEN_VIDEO_RESPONSIVE_AD', videos: [] });
   return { grn, arn };
 }
-/** Preview, then confirm with the token; the confirm's mutate fails with a timeout (the outcome is unknown). */
-const timeoutOnApply = (deps: any) => {
+/** Preview, then confirm with the token; the confirm's mutate fails with a timeout, or `error` (the outcome is unknown). */
+const timeoutOnApply = (deps: any, error = new Error('timeout of 30000ms exceeded')) => {
   const original = deps.mutate.getMockImplementation()!;
   deps.mutate.mockImplementation(async (u: string, c: string, ops: any[], opts: any) => {
     if (opts.validateOnly) return original(u, c, ops, opts);
-    throw new Error('timeout of 30000ms exceeded');
+    throw error;
   });
 };
 
@@ -848,6 +848,15 @@ describe('the preview really is a check-only request', () => {
     await defaultYouTubeWriteDeps.mutate('u1', CID, [{ a: 1 }], { validateOnly: false });
     expect(mockedGoogle.batchMutate).toHaveBeenLastCalledWith(CID, 'tok', [{ a: 1 }], '99', { validateOnly: false });
   });
+});
+
+it('ENG-3658: an answer that was cut off is UNCONFIRMED, not a refusal', async () => {
+  const w = freshWorld();
+  const deps = makeDeps(w);
+  const args = enableArgs(seedCampaign(w).crn, 'CAMPAIGN');
+  const p: any = await executeYouTubeAdsWrite('u1', args, 'USD', deps);
+  timeoutOnApply(deps, Object.assign(new Error('stream has been aborted'), { response: { status: 200, data: undefined } }));
+  expect(await executeYouTubeAdsWrite('u1', { ...args, confirm: true, preview_token: p.preview_token }, 'USD', deps)).toMatchObject({ success: false, verification: 'UNCONFIRMED' });
 });
 
 describe('a preview_token is single use even when the first confirm had an unknown outcome', () => {
