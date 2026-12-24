@@ -1009,6 +1009,7 @@ async function noteLoginGone(platform: AdPlatform, error: unknown, userId: strin
     // Asks Google about this row's own login: the failed read may have used another saved copy of the same ad account.
     await (await import('./googleAdsLogin')).assertGoogleLoginAlive(userId, account, { accessError: (message) => new Error(message) }).catch(() => undefined);
   }
+  else if (platform === 'meta') await (await import('./metaLogin')).noteMetaLoginGone(error, userId, async () => account);
   else if (platform === 'linkedin_ads' && (error as { loginGone?: boolean } | null)?.loginGone) {
     await (await import('./linkedInAdsToolkitGateway')).markLinkedInLoginGone(String(account.userId ?? userId), account);
   }

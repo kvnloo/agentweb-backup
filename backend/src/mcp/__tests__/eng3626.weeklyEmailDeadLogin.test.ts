@@ -79,3 +79,25 @@ it('does not mark a working Google login because another saved copy of the ad ac
   await read([dead, row('google_ads')]);
   expect(mark).not.toHaveBeenCalled();
 });
+
+describe('meta', () => {
+  const account = (userId = 'u1') => row('meta', userId, { account_type: 'ad_account', ad_account_id: '123', access_token: 'old' });
+  const meta = (report: object, login: object) => jest.spyOn(global, 'fetch').mockImplementation(async (url) =>
+    ({ ok: false, status: 400, json: async () => ({ error: String(url).includes('/me?') ? login : report }) }) as any);
+  const refused = { message: 'Error validating access token: Session has expired', code: 190 };
+
+  it("marks a login that Meta says is gone, on the owner's record, and the email still says the account could not be read", async () => {
+    meta(refused, { ...refused, error_subcode: 460 });
+    await expect(read([account('owner')])).resolves.toEqual([{ platform: 'meta', status: 'unreadable' }]);
+    expect(mark.mock.calls.map((c) => c.slice(0, 3))).toEqual([['owner', 'meta', '123']]);
+  });
+
+  it.each([
+    ['Meta does not confirm it', refused, { ...refused, error_subcode: 459 }],
+    ['a permission is missing', { message: '(#200) Requires ads_read permission', code: 200 }, { ...refused, error_subcode: 460 }],
+  ])('marks nothing when %s', async (_why, report, login) => {
+    meta(report, login);
+    await expect(read([account()])).resolves.toEqual([{ platform: 'meta', status: 'unreadable' }]);
+    expect(mark).not.toHaveBeenCalled();
+  });
+});
