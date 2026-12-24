@@ -102,7 +102,7 @@ export function getXAdsToolkitManifest(media: boolean = xAdsMediaEnabled()) {
     {
       name: X_ADS_READ_TOOL,
       description:
-        'X (Twitter) Ads reads on the connected X Ads account. LIST_ACCOUNTS (the X ad accounts connected to Zoma); ' +
+        'X (Twitter) Ads reads on the connected X Ads account. LIST_ACCOUNTS (the connected ad accounts this X login can manage); ' +
         'LIST_FUNDING_INSTRUMENTS; LIST_CAMPAIGNS (campaign_ids?); LIST_LINE_ITEMS (campaign_ids? | line_item_ids?); ' +
         'LIST_PROMOTED_TWEETS (line_item_ids?); GET_STATS (entity, entity_ids 1-20, start_date, end_date as YYYY-MM-DD in the account time zone, ' +
         'granularity DAY|TOTAL, metric_groups default ENGAGEMENT+BILLING). Ranges longer than 7 days are fetched in 7-day windows and merged (max 90 days). ' +
