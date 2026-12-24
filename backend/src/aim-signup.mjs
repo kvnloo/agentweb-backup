@@ -16,7 +16,7 @@ function init() {
   if (!state) {
     const config = JSON.parse(readFileSync(new URL('./aim.config.json', import.meta.url), 'utf8'));
     const keyed = !!process.env.AIM_SECRET;
-    const aim = createAim({ config });
+    const aim = createAim({ config }); // no waitUntil: with it the kit starts no sender, and everything below that needs one would record nothing
     state = { aim, sender: senderFor(logDir(config)), keyed, viaSignup: new Map(), webReceipts: new Map() };
   }
   return state;
@@ -67,9 +67,14 @@ function sendQueuedNow(sender) {
   return run;
 }
 
+/** Writes what is queued to disk and sends it, without waiting: a row left to the kit's timer would be lost if the instance were replaced first. */
+function sendSoon(aim, sender) {
+  void Promise.resolve(aim.flush()).then(() => sendQueuedNow(sender)).catch(failOpen);
+}
+
 let warnedPayment = false;
 /**
- * Records one payment or refund with the kit, writes it to disk, and starts a send (two passes, as for sign-ups) that shutdown waits for: a row left to the kit's hourly
+ * Records one payment or refund with the kit, writes it to disk, and starts a send (two passes, as for sign-ups) that shutdown waits for: a row left to the kit's
  * timer would die with the instance on a deploy, and Stripe, having got its 200, does not deliver the event again. Missing secrets are not an error here (nothing to do);
  * only a refused input is ({ ok: false }).
  */
@@ -204,7 +209,7 @@ export function recordLiveKey(input) {
   if (!result?.ok) throw new Error('Key attribution was not recorded');
   return aim.flush().then(() => {
     if (logTrouble(aim) !== before) { state = undefined; throw new Error('Key attribution log write failed'); }
-    void sendQueuedNow(sender); // sent now, not on the kit's hourly timer (which dies with the instance on a deploy, with the key's slot already spent)
+    void sendQueuedNow(sender); // sent now, not on the kit's timer (which dies with the instance on a deploy, with the key's slot already spent)
   });
 }
 
@@ -230,6 +235,7 @@ export function toolListRead(headers) {
     if (!sender) return;
     if (!test) lastToolListRead = t; // a ticket that skips the limit does not also start it, so a forged one cannot keep real reads out
     aim.servePage({ door: 'mcp', page: 'mcp:tools/list', headers: given });
+    if (!test) sendSoon(aim, sender);
   } catch (e) { failOpen(e); }
 }
 
@@ -259,7 +265,7 @@ export function recordDailyKeyUsage({ accountId, keyId, day, calls }) {
 }
 
 /**
- * After a day's rows are queued: writes them to disk and sends them now (not on the kit's hourly timer, which dies with the instance on a deploy). Throws unless the platform took
+ * After a day's rows are queued: writes them to disk and sends them now (not on the kit's timer, which dies with the instance on a deploy). Throws unless the platform took
  * the rows (a failed log write, a kit restarted since the rows were queued, a busy answer, an outage), so the caller does not mark the day done: it tries again. Rows already on disk are
  * not queued twice: after a failure the caller calls this again WITHOUT queueing (an error with `requeue: true` says the rows are gone and must be queued again).
  */
