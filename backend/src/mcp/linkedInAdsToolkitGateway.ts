@@ -29,6 +29,7 @@ import {
 } from './linkedInAdsToolkitManifest';
 import { LINKEDIN_WRITES_NOT_AVAILABLE, LinkedInReconnectRefusal, linkedInThrottledResult, type LinkedInAdsSession } from './linkedInAdsCall';
 import { LINKEDIN_ADS_PROVIDER, resolveProviderAccount } from './zomaProviders';
+import { unconfirmedReason } from './zomaWriteGuard';
 import { linkedInAdsWritesEnabled } from './zomaToolDefinitions';
 
 export { assertLinkedInAdsToolkitCall, isLinkedInAdsToolkitTool, isLinkedInAdsToolkitWrite };
@@ -168,6 +169,7 @@ export async function handleLinkedInAdsToolkitCall(
       entityType: String(args.entity_type),
       action: String(args.action),
       verification: result.verification,
+      ...unconfirmedReason(result),
       objectId: result.id ?? undefined,
     }).catch((error) => {
       console.error('[linkedin-ads-toolkit] write metering failed:', error instanceof Error ? error.message : error);
