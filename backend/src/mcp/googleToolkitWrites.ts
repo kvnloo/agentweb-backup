@@ -323,6 +323,7 @@ export function spendCeilingRefusalMessage(
   proposedAmount: unknown,
   prior: unknown,
   currency: string,
+  field = 'daily_budget',
 ): string {
   if (verdict.code !== 'SPEND_CEILING_EXCEEDED') return verdict.message;
   const proposed = Number(proposedAmount);
@@ -331,7 +332,7 @@ export function spendCeilingRefusalMessage(
   }
   const before = Number(prior);
   const ratio = before === 0 ? 'an increase from 0' : `${(proposed / before).toFixed(2)}x`;
-  return `daily_budget change ${formatMicros(before, currency)} -> ${formatMicros(proposed, currency)} is ${ratio}, above this account's max single-change ratio of ${policy.maxChangeRatio}x. ${SPEND_CEILING_RAISE_PATH}`;
+  return `${field} change ${formatMicros(before, currency)} -> ${formatMicros(proposed, currency)} is ${ratio}, above this account's max single-change ratio of ${policy.maxChangeRatio}x. ${SPEND_CEILING_RAISE_PATH}`;
 }
 
 export interface ToolkitKeyword { text: string; matchType: 'BROAD' | 'PHRASE' | 'EXACT' }
@@ -908,6 +909,9 @@ function refuseRemoved(noun: string, ...states: Array<{ status?: string } | null
 const failedResult = (step: string, result: any) => ({
   status: 'FAILED', success: false, failed_step: step,
   message: String(result?.error || result?.message || 'Google Ads did not apply the change.'),
+  ...(result?.errorCode ? { errorCode: result.errorCode } : {}),
+  ...(result?.authError ? { authError: true } : {}),
+  ...(result?.code ? { code: result.code } : {}),
   ...(result?.blocked ? { blocked: true, reason: result.reason } : {}),
 });
 

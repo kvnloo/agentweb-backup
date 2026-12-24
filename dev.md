@@ -1,3 +1,122 @@
+## ENG-3625: a frozen account gets no Zoma report emails (2026-12-23)
+
+The measurement report job and the weekly email job treat an account with `isActive: false` like one that can't be found: nothing is sent, claimed or changed, and the reports go on after an unfreeze.
+
+## ENG-3624: a revoked Meta login shows as disconnected in every account list (2026-12-23)
+
+`meta` is now in `DEAD_LOGIN_MESSAGE` (`utils/deadLoginStatus.ts`), so a Meta connection marked `needs_reconnect` (ENG-3623) reads "Disconnected — please reconnect" in Settings and in the org's shared accounts, and `isTokenValid` is false for it. The org list keeps `ads_capable` on such a row: the portal shows an org-only Meta row as active when that field is missing.
+
+## ENG-3622: failed Google Ads calls return Google's error code (2026-12-23)
+
+`handleCallGoogleAdsApi` and `handleCallGoogleAdsReportingApi` put Google's own code (`CUSTOMER_NOT_ENABLED`), or the connection's code when Google never answered (`ETIMEDOUT`), in `errorCode`. A delivery check that finds a problem returns its state there (`BLOCKED_BY_AD`). Zoma Google writes pass the code and the HTTP status on, so `mcp_tool_failed` records say why a call failed.
+
+## ENG-3620: Freezing an account ends its open logins (2026-12-23)
+
+- `getUserFromToken` (`backend/src/middleware/auth.ts`) and the socket handshake (`backend/src/server.ts`) refuse a login whose account has `isActive: false`. Before, only a new login was refused and an open one lasted up to 90 days.
+- Google sign-in (`googleCallback`) never checked `isActive`, so a frozen account could log in that way. It now gets the same `account_deactivated` answer as a password login.
+- The freeze route also drops the account's open sockets, with the function a password change uses.
+- Support can still open a frozen account through delegated access. A frozen contractor can't use theirs.
+- The same login works again after an unfreeze.
+
+## ENG-3617: Freezing an account stops its agents (2026-12-23)
+
+- `backend/src/services/frozenAccount.ts`: `isAccountFrozen` reads `isActive`. OAuth access and refresh tokens, `aw_` keys and `zoma_` tokens check it on every use, so a frozen account's agents are refused from the next call. Before, only the portal login checked it.
+- Nothing is revoked or used up, so the same sign-in works again after an unfreeze if it hasn't expired.
+- If the account can't be read, Zoma answers 503 "try again shortly" and never signs the agent out. This now also covers a key or token that can't be read.
+- One more read of the users table per agent request.
+
+## ENG-3619: token signer list includes the reply digest stop link (2026-12-23)
+
+- `security.loginToken.test.ts` failed on main because `services/replyDigestStopLink.ts` wasn't on its lists. It signs with its own derived key, so it is listed there. Test only.
+
+## ENG-3616: failed Zoma calls are recorded with a reason (2026-12-23)
+
+- `recordMcpToolFailed` (`backend/src/services/mcpUsageEventsService.ts`) now saves the result's short error code (`errorCode`: from `errorClass`, `errorCode` or `errorType`, or `auth`) and HTTP status (`httpStatus`) on the `mcp_tool_failed` row. Error text and arguments are still never saved (ENG-3130).
+- Rows written before this have neither field. A result without a code or status still leaves a row without a reason.
+
+## ENG-3613: outgoing calls get 2 s per address to connect, not 250 ms (2026-12-23)
+
+- Node gives each address of an IPv4 + IPv6 host 250 ms to connect. Our servers have no IPv6 route, so a short stall failed calls to hosts that were up. `allowSlowConnects()` in `backend/src/server.ts` sets 2 s for the whole process.
+- A Google Ads report that fails with an empty message now names the code (`ETIMEDOUT`), not "Unknown error". Google Ads writes are unchanged.
+
+## ENG-3612: raising an X total budget that no daily budget caps gets the 2x limit (2026-12-23)
+
+- `x_ads_write` UPDATE with `total_budget` skipped the spend limit. It now applies the limit's change ratio when neither the line item, its campaign nor the same call has a daily budget. Meta and LinkedIn already do this for lifetime budgets.
+- Nothing changes when a daily budget caps the spend. The refusal reuses the existing text with `total_budget` as the field name.
+
+## ENG-3610: Opening many Zoma sessions no longer uses up the limit for tool calls (2026-12-23)
+
+- `initialize`, `tools/list` and `GET /tools` now count in their own per-credential bucket (`meta-toolkit:connect:…`); tool calls count in `meta-toolkit:call:…`. Both keep the same number (60 a minute, or the API key's own limit).
+- Why: each new agent session costs two requests, so 30 sessions a minute on one credential left nothing for tool calls.
+- Unchanged: the per-IP limit, sign-in checks, and the 429 answer.
+
+## ENG-3601: Diagnostics hides typed text that a stored error message was cut inside (2026-12-23)
+
+The recorder cuts an error message at 300 characters. For rows saved before ENG-3533, that cut can fall inside text the agent typed. The admin page then removed only the last word, so a typed phrase kept its first words. `maskText` in `backend/src/utils/browserTypedValues.ts` now takes `isCut` and hides the longest ending that is the start of a typed value. A cut message that ends in something else still loses its last word, because that word can be typed text in another case or URL-encoded. No stored row changes.
+
+## ZOMA sign-ups from our own ads are reported to Meta, off by default (2026-12-23)
+
+- `services/zomaAdEvents.ts` + `zomaAdEventStore.ts` (new table `AW-ZomaAdEvents`, 30-day TTL): a measurable zomamcp.com visit is stored by `POST /api/zoma/attribution`; a new ZOMA account from that visit queues one `CompleteRegistration`, and the paid trial fee one `StartTrial`. Sent every minute with retries.
+- The visitor ID (`?vid=` on the MCP URL) travels like the tracking code and ends inside the signed sign-up intent, so the customer portal needs no change to carry it.
+- Off unless `ZOMA_META_EVENTS_ENABLED=true`. Also needs `ZOMA_META_DATASET_ID` and `ZOMA_META_CAPI_TOKEN`. Staging only: `ZOMA_META_TEST_EVENT_CODE`. Rollback: set the switch to anything else.
+- The older server-side `CompleteRegistration` in `controllers/auth.ts` no longer fires for ZOMA sign-ups.
+- Opt-out by email: `src/scripts/zoma-forget-ad-visit.ts`.
+
+## ENG-3608: Zoma health reads refuse an answer they can't read (2026-12-23)
+
+- `runMetaHealthTool` in `backend/src/mcp/metaToolkitHealth.ts` turned an empty answer, or an error body with HTTP 200, into "ads will not deliver", "0 ad sets" or "0 recommendations". It now gives the existing "Could not read ... from Meta" refusal.
+
+## ENG-3607: A pixel list that can't be read is a failed read, not a missing pixel (2026-12-23)
+
+- The pixel reads in `backend/src/mcp/metaToolkitSignals.ts` first look for the pixel in the ad account's list. An answer without a list gave "That pixel is not in the selected ad account." It now gives the existing failed-read result. When Meta's answer carries an error, its message and code are passed on, so a temporary error says to try again shortly.
+
+## ENG-3605: Turning on an X campaign is refused when a running line item has no daily budget (2026-12-23)
+
+- An X line item can have only a total budget. X then spreads it over the flight, so its daily spend is unknown. Zoma counted it as 0 when a campaign was turned on, so the spend limit passed and the preview could say "up to 0.00 USD/day".
+- `CAMPAIGN ACTIVATE` in `backend/src/mcp/xAdsToolkitWrites.ts` now leaves the unlocked spend undefined in that case, and `evaluateMetaSpendCeiling` refuses an undefined amount. In a spend check, never turn a missing budget into 0.
+
+## ENG-3604: A commit Opslane skipped no longer hides its earlier failure (2026-12-23)
+
+- `merge-evidence.sh` ignored an Opslane run that never happened ("Opslane didn't verify this commit"), so a PR it had failed could pass after one more push (#4768). The gate now also reads Opslane's last comment on the PR. A failure there stops the merge until Opslane passes a newer commit or a human adds `opslane:merge-anyway`.
+- Opslane rewrites its check on older commits to neutral "Superseded" after a push, so an old failure can't be found in the checks. Only the comment keeps it.
+
+## ENG-3602: Deleting a Meta audience sees ad sets that use it through flexible targeting (2026-12-23)
+
+- Meta keeps an ad set's audiences in four places: `custom_audiences`, `excluded_custom_audiences`, `flexible_spec[]` and `exclusions`. Zoma's audience tool read only the first two, so it could say "No ad sets in this account use it." about an audience that an active ad set targets.
+- `DELETE`, `LIST_AD_SETS` and `EXCLUDE_CUSTOMERS` now read all four. Use `targetedAudienceIds` and `excludedAudienceIds` in `backend/src/mcp/metaToolkitAudiences.ts` for a new check of this kind.
+
+## ENG-3600: Zoma over HTTPS uses arguments sent beside `args` (2026-12-23)
+
+`POST /api/meta-toolkit/tools/<name>/call` read tool arguments only from `args` and dropped anything beside it without saying so. A `confirm` there answered with a new preview every time, and an `account_id` there could read the default account. The route now uses a field beside `args` when the tool advertises an argument of that name. `args` wins when both carry it. MCP is unchanged.
+
+## ENG-3596: Zoma's A/B test checks read every study and check a new start time (2026-12-23)
+
+- The "campaign is already in a study" check read only the ad account's first 100 studies, so a running study further down was missed. It now reads every page.
+- An A/B test update with only a new start time is now held to the 4 to 90 day rule, like one with only a new end time.
+- Code: `backend/src/mcp/metaToolkitExperimentWrites.ts`.
+
+## ENG-3585: the agent run recorder is on when the app uses a local DynamoDB (2026-12-23)
+
+Opslane found no agent run records on #4744. Its run 3482 looked inside the container: `AGENT_RUNTIME_SPINE_ENABLED` is not in
+the app's environment, although `opslane.yml` sets it, and `/opslane/aws-local.cjs` is Opslane's own copy, not the file in our repo.
+`DYNAMODB_ENDPOINT` is there. So `isAgentRuntimeSpineEnabled()` now also returns true when `DYNAMODB_ENDPOINT` is set and
+`AGENT_RUNTIME_SPINE_ENABLED` is not. An explicit value wins, so `test-env/docker-compose.yml` still turns the recorder off (ENG-3589).
+Production has no `DYNAMODB_ENDPOINT`, so nothing changes there. The Dockerfile line from #4754 did not help and is removed.
+
+## ENG-3576: the admin agent run page no longer shows passwords the agent typed into a web form (2026-12-23)
+
+`backend/src/services/agentRunTrace.ts` builds the page, and the text for the task success judge, from chat history. It masked arguments by key name only, and a form field arrives as `{ name, ref, value }`. It now uses `maskBrowserTypedValues` (ENG-3533), so the typed text is `[redacted]` in the call's arguments, result and error. The result matters because Playwright's answer repeats the code it ran, typed text included.
+
+Chat history itself is unchanged. A later page snapshot, or the agent's own message, can still repeat the typed text.
+
+The Diagnostics panel reads the run events instead, and rows saved before ENG-3533 still hold typed text. `agentRunInspectorService.ts` now masks failed calls and argument previews when it reads them. If a row doesn't show what was typed (arguments missing, cut or nested too deeply), the whole message is hidden. The stored rows are unchanged.
+
+## ENG-3533: text the agent types into a web page is masked in run telemetry (2026-12-23)
+
+`Dev-AW-LoopEvents` stored what the agent typed with `playwright_browser_fill_form` and `playwright_browser_type`, passwords included. The recorder masked by key name, and a form field arrives as `{ name, ref, value }`. Two rows held it: `agent_tool_failed` (`failedArgsJson`, sometimes `errorMessage`) and `agent_decision` (`toolArgsPreview`), which is written for successful calls too.
+
+`backend/src/utils/browserTypedValues.ts` now masks both. It keeps the keys that describe a field and masks everything else, because models invent argument names. Typed text repeated in a field's description is masked too. When the arguments are not valid JSON, the part of them that the parser quotes in its message is dropped. The same applies to `playwright_browser_press_key` (named keys such as `Enter` stay readable), `playwright_browser_select_option` and the prompt answer of `playwright_browser_handle_dialog`. Rows written before this change are not altered. Code passed to `playwright_browser_run_code` or `playwright_browser_evaluate` is still stored as sent.
+
 ## ENG-3591: google_ads_write refuses changes to removed Google Ads objects before the preview (2026-12-23)
 
 - Google still returns a removed campaign, ad group, ad, keyword, asset group or budget when it is read by resource name, with status `REMOVED`, but refuses every change to it. `google_ads_write` previewed such a change as normal, so the user approved something that could only fail. It is now refused first, with the sentence `youtube_ads_write` already used.

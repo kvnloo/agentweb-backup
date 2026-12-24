@@ -207,7 +207,7 @@ export interface MetaToolkitGatewayDeps {
   getStoredIndustry?: (userId: string, adAccountId: string) => Promise<string | null>;
 }
 
-/** Per-credential ceiling, so one key/token cannot exceed its limit by spreading calls across IPs. */
+/** Per-credential ceiling for each bucket, so one key/token cannot exceed its limit by spreading calls across IPs. */
 function enforceCredentialLimit(deps: MetaToolkitGatewayDeps, key: string, limit: number) {
   const result = (deps.rateLimiter ?? credentialRateLimiter).check(`meta-toolkit:${key}`, limit);
   if (!result.allowed) {
@@ -234,34 +234,48 @@ function bearerToken(authorization: string | undefined | null): string | null {
   return match ? match[1] : null;
 }
 
+const connectionUnverified = () => new MetaToolkitAuthError('Could not verify this connection right now. Try again shortly.', 503, 5);
+
+/** A credential or its account that can't be read is a temporary failure: never a sign-out, and never let through. */
+async function readCredential<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    console.error('[meta-toolkit] credential lookup failed:', error instanceof Error ? error.message : error);
+    throw connectionUnverified();
+  }
+}
+
 /** Authenticate an external caller. Only account-scoped credentials; the internal static token is refused. */
 export async function authenticateMetaToolkitCaller(
   authorization: string | undefined | null,
   deps: MetaToolkitGatewayDeps = defaultDeps,
+  /** ENG-3610: tool calls count in their own bucket, so opening many sessions (initialize, tools/list) can't use up a credential's calls. */
+  bucket: 'connect' | 'call' = 'connect',
 ): Promise<MetaToolkitCaller> {
   const token = bearerToken(authorization);
   if (!token) throw new MetaToolkitAuthError('Missing access token.', 401);
 
   if (token.startsWith('aw_')) {
-    const key = await deps.validateApiKey(token);
+    const key = await readCredential(() => deps.validateApiKey(token));
     if (!key?.userId) throw new MetaToolkitAuthError('Invalid or revoked API key.', 401);
     if (key.expiresAt && Date.parse(key.expiresAt) <= deps.now()) {
       throw new MetaToolkitAuthError('API key has expired.', 401);
     }
-    enforceCredentialLimit(deps, `key:${key.keyId}`, key.rateLimitPerMin ?? META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
+    enforceCredentialLimit(deps, `${bucket}:key:${key.keyId}`, key.rateLimitPerMin ?? META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
     return { userId: key.userId, authMethod: 'api_key', apiKeyId: key.keyId, apiKeyScopes: effectiveApiKeyScopes(key.scopes) };
   }
 
   if (token.startsWith(ZOMA_TOKEN_PREFIX)) {
-    const zoma = await (deps.validateZomaToken ?? ((raw: string) => validateZomaToken(raw)))(token);
+    const zoma = await readCredential(() => (deps.validateZomaToken ?? ((raw: string) => validateZomaToken(raw)))(token));
     if (!zoma?.userId) throw new MetaToolkitAuthError('Invalid or revoked Zoma token.', 401);
-    enforceCredentialLimit(deps, `zoma:${zoma.tokenId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
+    enforceCredentialLimit(deps, `${bucket}:zoma:${zoma.tokenId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
     return { userId: zoma.userId, authMethod: 'zoma_token', zomaTokenId: zoma.tokenId };
   }
 
-  const oauth = await deps.validateOAuthToken(token);
+  const oauth = await readCredential(() => deps.validateOAuthToken(token));
   if (!oauth?.userId) throw new MetaToolkitAuthError('Invalid access token.', 401);
-  enforceCredentialLimit(deps, `oauth:${oauth.userId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
+  enforceCredentialLimit(deps, `${bucket}:oauth:${oauth.userId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
   // ENG-2747: a client registered from a Databricks workspace; its spend-raising changes need the user's approval (zomaDatabricksApproval.ts).
   // Fail closed: if the client lookup fails, the call is refused (retryable), never let through.
   let origin: OAuthClientOrigin;
@@ -269,7 +283,7 @@ export async function authenticateMetaToolkitCaller(
     origin = await oauthClientOrigin(oauth.clientId, deps);
   } catch (error) {
     console.error('[meta-toolkit] OAuth client lookup failed:', error instanceof Error ? error.message : error);
-    throw new MetaToolkitAuthError('Could not verify this connection right now. Try again shortly.', 503, 5);
+    throw connectionUnverified();
   }
   return {
     userId: oauth.userId,
@@ -549,7 +563,7 @@ const defaultCatalogReconnectLink = async (userId: string) =>
  * A refused or failed call is not metered.
  */
 export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, deps: MetaToolkitGatewayDeps = defaultDeps) {
-  const caller = await authenticateMetaToolkitCaller(request.authorization, deps);
+  const caller = await authenticateMetaToolkitCaller(request.authorization, deps, 'call');
   request.onCaller?.(caller);
   return handleAuthenticatedMetaToolkitCall(caller, request, deps);
 }
@@ -662,6 +676,16 @@ async function approvalClickOutcome(caller: MetaToolkitCaller, toolName: string,
   };
 }
 
+/** ENG-3616: why a call failed, as a plain code and an HTTP status. Anything that could be text is left out. */
+function failedCallReason(result: unknown): { errorCode?: string; httpStatus?: number } {
+  const r = (result && typeof result === 'object' ? result : {}) as Record<string, unknown>;
+  const errorCode = [r.errorClass, r.errorCode, r.errorType, r.authError === true ? 'auth' : undefined]
+    .find((v): v is string => typeof v === 'string' && /^(?!.*\d{4})[A-Za-z][A-Za-z0-9_]{0,59}$/.test(v)); // four digits in a row could be an id
+  const status = r.code;
+  const httpStatus = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
+  return { errorCode, httpStatus };
+}
+
 async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advertised: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>, deps: MetaToolkitGatewayDeps) {
   // ENG-3463: every advertised `action` is a string enum. A non-text action (e.g. {"toString":1}) is refused here,
   // before any tool coerces it with String() and answers an internal TypeError instead of a refusal (Opslane run 3249).
@@ -721,6 +745,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
             ...(caller.databricksOrigin ? { clientType: 'databricks' as const } : {}),
             sessionId: request.sessionId,
             userAgent: request.userAgent,
+            ...failedCallReason(result),
           }),
         )
         .catch((error) => console.error('[meta-toolkit] failed-call audit failed:', error instanceof Error ? error.message : error));

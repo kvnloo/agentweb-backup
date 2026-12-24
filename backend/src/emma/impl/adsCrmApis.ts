@@ -152,6 +152,7 @@
  * four names; none matched.
  */
 import { googleAdsService } from '../../services/googleAdsService';
+import { googleAdsErrorCodes } from '../../services/googleAdsOAuthErrors';
 import { stampGoogleAssetUpload, stampGoogleAdCreated } from '../../services/creativeLineage';
 import {
   NegativeCampaignCriteriaValidationError,
@@ -540,6 +541,9 @@ export function googleAdsPolicyReasons(e: any): string | undefined {
   if (path && (reasons.length || isPolicy)) reasons.push(`at ${path}`);
   return reasons.length ? [...new Set(reasons)].join(', ') : undefined;
 }
+
+/** ENG-3622: Google's own code for a refused call, or the connection's code (ETIMEDOUT) when Google never answered. */
+const googleAdsFailureCode = (error: any): string | undefined => googleAdsErrorCodes(error)[0] ?? (error?.response ? undefined : error?.code);
 
 export async function handleCallGoogleAdsApi(userId: string, args: {
   customer_id: string;
@@ -1419,7 +1423,7 @@ export async function handleCallGoogleAdsApi(userId: string, args: {
         code,
       };
     }
-    return { success: false, error: gadsError || error.message || 'Unknown error', code };
+    return { success: false, errorCode: googleAdsFailureCode(error), error: gadsError || error.message || 'Unknown error', code };
   }
 }
 
@@ -1443,7 +1447,7 @@ export async function handleCallGoogleAdsReportingApi(userId: string, args: {
     if (args.mode === 'serving_chain') {
       const report = await googleAdsService.getServingChainStatus(userId, args.customer_id, args.campaign_ids);
       const success = report.state === 'READY' || report.state === 'DELIVERING';
-      return { success, report, ...(success ? {} : { error: JSON.stringify(report) }) };
+      return { success, report, ...(success ? {} : { errorCode: report.state, error: JSON.stringify(report) }) };
     }
 
     if (args.mode === 'dashboard') {
@@ -1474,7 +1478,7 @@ export async function handleCallGoogleAdsReportingApi(userId: string, args: {
     console.error('[AgentMode] handleCallGoogleAdsReportingApi error:', error);
     const gadsErrors: any[] = error?.response?.data?.error?.details?.[0]?.errors || [];
     const gadsError = gadsErrors.length ? gadsErrors.map((e: any) => e.message).join('; ') : undefined;
-    return { success: false, error: gadsError || error.message || 'Unknown error', code };
+    return { success: false, errorCode: googleAdsFailureCode(error), error: gadsError || error.message || error.code || 'Unknown error', code };
   }
 }
 

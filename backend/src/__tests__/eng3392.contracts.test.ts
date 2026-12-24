@@ -17,7 +17,15 @@ it('returns event counts only after checking pixel ownership', async () => {
   expect(JSON.stringify(result)).not.toContain(credentials.accessToken);
 });
 
-it.each([{}, { data: null }, { data: [{}] }])('refuses incomplete pixel membership %j', async body => {
+// ENG-3607: without a list the read failed, so the answer must not say that the pixel is missing.
+it.each([{}, { data: null }])('an unreadable pixel list %j is a failed read, and the pixel is not read', async body => {
+  const get = jest.fn().mockResolvedValue({ data: body });
+  await expect(executeSignalsRead('ads_get_dataset_stats', { pixel_id: '42' }, credentials, { get }))
+    .resolves.toMatchObject({ success: false, message: 'Meta could not complete this read.' });
+  expect(get).toHaveBeenCalledTimes(1);
+});
+
+it.each([{ data: [{}] }])('refuses incomplete pixel membership %j', async body => {
   const get = jest.fn().mockResolvedValue({ data: body });
   await expect(executeSignalsRead('ads_get_dataset_stats', { pixel_id: '42' }, credentials, { get }))
     .rejects.toThrow(/not in the selected ad account/);

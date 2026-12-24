@@ -894,6 +894,8 @@ export interface User {
    */
   firstTouch?: import("../types/attribution").AttributionTouch;
   lastTouch?: import("../types/attribution").AttributionTouch;
+  /** The measured zomamcp.com visit this ZOMA account came from (zomaAdEvents.ts); null removes it. */
+  zomaAdVisit?: { vid: string; utm: Record<string, string> } | null;
   utmSource?: string;
   utmMedium?: string;
   /** Denormalized from firstTouch.clickIds — see utils/leadSchema.ts (ENG-1176). */

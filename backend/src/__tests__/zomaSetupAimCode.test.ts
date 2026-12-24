@@ -136,3 +136,14 @@ describe('agents are told to pass aim_code', () => {
     expect(text).toContain('Pass it unchanged');
   });
 });
+
+describe('Zoma device setup carries the ad visitor ID into sign-up', () => {
+  const VID = '3f2a9c1e-5b7d-4e8a-9c21-7d4e5f6a8b90';
+  it('from the setup URL an unconnected MCP client is given, to the authorize URL', async () => {
+    const setupPath = zomaNotConnectedMessage('site', undefined, VID).match(/https:\/\/[^\s]*(\/api\/zoma\/setup\?[^\s]*)\. Set/)![1];
+    const deps = flowDeps();
+    expect((await request(app(deps)).post(setupPath).send({})).status).toBe(200);
+    const start = await beginVerification(onlyDevice(deps).userCode, deps);
+    expect(start.ok && new URL(start.redirect).searchParams.get('vid')).toBe(VID);
+  });
+});

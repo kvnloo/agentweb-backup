@@ -595,7 +595,7 @@ export interface ZomaWeeklyReportDeps {
   listUsers: () => Promise<ZomaUserRecord[]>;
   /**
    * A fresh, consistent read of the account right before the send: where to send and whether they opted out.
-   * `undefined` when the account cannot be resolved (deleted, tombstoned, index lagging): then nobody is emailed.
+   * `undefined` when the account cannot be resolved (deleted, tombstoned, index lagging) or is frozen: then nobody is emailed.
    */
   freshRecipient: (userId: string) => Promise<{ email: string; optedOut: boolean } | undefined>;
   hasClaimed: (userId: string, week: string) => Promise<boolean>;
@@ -1019,6 +1019,7 @@ export const defaultZomaWeeklyReportDeps: ZomaWeeklyReportDeps = {
   async freshRecipient(userId) {
     const { userDb } = await import('../services/db');
     const user = await userDb.getUserByIdConsistent(userId);
+    if (user?.isActive === false) return undefined; // ENG-3625: frozen
     return user?.email ? { email: user.email, optedOut: !!user.zomaWeeklyReportOptOutAt } : undefined;
   },
   hasClaimed: (userId, week) => hasZomaFunnelRow(userId, 'weekly_report_claimed', claimKey(userId, week)),

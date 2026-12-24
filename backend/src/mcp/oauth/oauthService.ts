@@ -1,5 +1,6 @@
 import { activeEvaluationCondition, isTransactionConditionFailure, writeWithEvaluationGuard } from '../../services/evaluationPersistence';
 import { isEvaluationUser, requireActiveEvaluation } from '../../services/evaluationPolicy';
+import { isAccountFrozen } from '../../services/frozenAccount';
 /**
  * MCP OAuth 2.1 Service
  *
@@ -518,6 +519,7 @@ export class McpOAuthService {
     const accessExpiry = record.familyId === undefined ? record.expiresAt : record.accessExpiresAt;
     if (typeof accessExpiry !== 'number' || !Number.isFinite(accessExpiry) || accessExpiry <= nowSec) return null;
     if (record.familyId !== undefined && !await this.activeFamily(record)) return null;
+    if (await isAccountFrozen(record.userId)) return null;
 
     return record;
   }
@@ -614,6 +616,8 @@ export class McpOAuthService {
     if (isEvaluationUser(record.userId)) {
       try { await requireActiveEvaluation(record.userId); } catch { return null; }
     }
+    // Before anything is consumed, so the same sign-in works again after an unfreeze.
+    if (await isAccountFrozen(record.userId)) return null;
     if (record.revoked) {
       const graced = await this.replayGraceSuccessor(record, now);
       if (graced) return graced;

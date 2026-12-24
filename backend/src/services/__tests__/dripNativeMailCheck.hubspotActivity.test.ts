@@ -50,7 +50,7 @@ it('a proven reply is reported once (the lead, the reply id, its text), even wit
   mockGetSentThread.mockResolvedValue([sent, proven()]);
   const verdict = await checkNativeMailbox(enrollment, exitOnReply, LEAD);
   await flush();
-  expect(verdict).toEqual({ exit: 'engagement' });
+  expect(verdict).toEqual({ exit: 'engagement', cause: { cause: 'reply', at: expect.any(String), channel: 'gmail' } });
   expect(mockNotify).toHaveBeenCalledTimes(1);
   expect(mockNotify).toHaveBeenCalledWith(expect.objectContaining({ kind: 'replied', userId: 'u1', addresses: [LEAD], dedupeKey: 'reply:gmail:r1', text: 'Yes, call me', mailbox: MAILBOX, at: '2026-12-03T00:00:00Z' }));
   expect(mockNotify.mock.calls[0][0].askedToStop).toBeUndefined();
@@ -58,7 +58,7 @@ it('a proven reply is reported once (the lead, the reply id, its text), even wit
 
 it('S2: a forged From (the lead\'s address, no provider verification) still ends the sequence as before, but is NOT reported', async () => {
   mockGetSentThread.mockResolvedValue([sent, proven({ authenticationResults: undefined } as any)]);
-  expect(await checkNativeMailbox(enrollment, exitOnReply, LEAD)).toEqual({ exit: 'engagement' }); // the check's own behaviour is unchanged
+  expect(await checkNativeMailbox(enrollment, exitOnReply, LEAD)).toEqual({ exit: 'engagement', cause: { cause: 'reply', at: expect.any(String), channel: 'gmail' } }); // the check's own behaviour is unchanged (a reply, recorded as one)
   await flush();
   expect(mockNotify).not.toHaveBeenCalled();
 });
@@ -97,6 +97,6 @@ it('an auto-reply or a bounce is not reported', async () => {
 it('a hook that throws does not change the verdict', async () => {
   mockNotify.mockImplementation(() => { throw new Error('boom'); });
   mockGetSentThread.mockResolvedValue([sent, proven()]);
-  await expect(checkNativeMailbox(enrollment, exitOnReply, LEAD)).resolves.toEqual({ exit: 'engagement' });
+  await expect(checkNativeMailbox(enrollment, exitOnReply, LEAD)).resolves.toEqual({ exit: 'engagement', cause: { cause: 'reply', at: expect.any(String), channel: 'gmail' } });
   await flush();
 });

@@ -30,6 +30,8 @@ jest.mock('aws-sdk', () => ({
     },
   },
 }));
+// The frozen-account check has its own suite (eng3617).
+jest.mock('../../../services/frozenAccount', () => ({ isAccountFrozen: jest.fn().mockResolvedValue(false) }));
 
 import { McpOAuthService } from '../oauthService';
 import crypto from 'crypto';

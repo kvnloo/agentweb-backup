@@ -29,6 +29,8 @@ jest.mock('../services/evaluationPersistence', () => ({
   isTransactionConditionFailure: () => false,
 }));
 jest.mock('../services/evaluationPolicy', () => ({ isEvaluationUser: () => false, requireActiveEvaluation: jest.fn() }));
+// The frozen-account check has its own suite (eng3617).
+jest.mock('../services/frozenAccount', () => ({ isAccountFrozen: jest.fn().mockResolvedValue(false) }));
 
 import crypto from 'crypto';
 import { McpOAuthService } from '../mcp/oauth/oauthService';
