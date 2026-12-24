@@ -43,7 +43,7 @@ import { resolveZomaImageUrl } from './metaToolkitCreatives';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
-  consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
+  consumeToken, defaultConsumedTokenStore, type ConsumedTokens, isCutOffStatus, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
 } from './zomaWriteGuard';
 
 export type GoogleReadKind =
@@ -883,14 +883,14 @@ function verify(validated: ValidatedWrite, entity: string, readBack: any | null)
 
 /**
  * True when a dispatch may have been applied without a definite answer: no success verdict at
- * all, or a failure with no HTTP status (timeout, network error) or a 5xx. A 4xx, an auth failure, a gate block or a confirmation halt happened
+ * all, or a failure with no HTTP status (timeout, network error), a 5xx, a 408 or a cut-off answer. Any other 4xx, an auth failure, a gate block or a confirmation halt happened
  * before or instead of the mutate, so nothing was applied.
  */
 function outcomeUnknown(result: any): boolean {
   if (result?.success !== false && result?.success !== undefined && result?.success !== null) return false;
   if (result?.blocked || result?.awaitingUserConfirmation || result?.authError) return false;
   const code = Number(result?.code);
-  return !Number.isInteger(code) || code >= 500;
+  return !Number.isInteger(code) || code >= 500 || code === 408 || isCutOffStatus(code);
 }
 
 /**
