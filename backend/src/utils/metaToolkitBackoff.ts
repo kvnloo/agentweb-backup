@@ -46,9 +46,14 @@ async function retryAllowed(headers: any, data: any, status?: number, mutating =
 }
 function graph(url?: string) { try { return new URL(url ?? '').hostname === 'graph.facebook.com'; } catch { return false; } }
 /** Meta starts an insights report with a POST that changes nothing in the account, so it counts as a read (ENG-3680). */
-function mutates(method = 'get', url = '') {
-  if (method.toUpperCase() === 'GET') return false;
-  return !(method.toUpperCase() === 'POST' && /^\/v[\d.]+\/(act_)?\d+\/insights\/?$/.test(new URL(url).pathname));
+function startsReport(method = 'get', url = '') {
+  return method.toUpperCase() === 'POST' && /^\/v[\d.]+\/(act_)?\d+\/insights\/?$/.test(new URL(url).pathname);
+}
+function mutates(method = 'get', url = '') { return method.toUpperCase() !== 'GET' && !startsReport(method, url); }
+/** Whether to send an axios request again. A report that Meta accepted is not started twice because usage is high. */
+async function axiosRetry(config: { method?: string; url?: string }, response?: { headers?: unknown; data?: { error?: { code?: unknown } }; status?: number }) {
+  if (!graph(config.url) || (startsReport(config.method, config.url) && !refusedForLimit(response?.data, response?.status))) return false;
+  return retryAllowed(response?.headers, response?.data, response?.status, mutates(config.method, config.url));
 }
 /** Attach toolkit backoff to an axios instance; requests outside toolkit context are untouched. */
 export function attachMetaToolkitBackoff<T extends typeof axios | ReturnType<typeof axios.create>>(client: T): T {
@@ -60,11 +65,10 @@ export function attachMetaToolkitBackoff<T extends typeof axios | ReturnType<typ
     return config;
   });
   client.interceptors.response.use(async response => {
-    if (graph(response.config.url) && await retryAllowed(response.headers, response.data, response.status, mutates(response.config.method, response.config.url))) return client.request(response.config);
+    if (await axiosRetry(response.config, response)) return client.request(response.config);
     return response;
   }, async error => {
-    const response = error?.response;
-    if (graph(error?.config?.url) && await retryAllowed(response?.headers, response?.data, response?.status, mutates(error.config.method, error.config.url))) return client.request(error.config);
+    if (error?.config && await axiosRetry(error.config, error.response)) return client.request(error.config);
     throw error;
   });
   return client;
