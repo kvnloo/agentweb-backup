@@ -8,8 +8,10 @@ const context = new AsyncLocalStorage<{
   write: boolean; writeSent?: boolean; retried: boolean; limited?: ReturnType<typeof limitedResult>;
   sleep: (ms: number) => Promise<void>;
 }>();
-function limitedResult(minutes: number) {
-  return { success: false, rate_limited: true, estimated_time_to_regain_access: minutes,
+/** Meta's HTTP status for a limited call. A symbol, so it stays out of the JSON answer the agent gets (ENG-3638). */
+export const META_LIMITED_STATUS = Symbol('metaLimitedStatus');
+function limitedResult(minutes: number, status?: number) {
+  return { ...(status && status >= 400 ? { [META_LIMITED_STATUS]: status } : {}), success: false, rate_limited: true, estimated_time_to_regain_access: minutes,
     retryAfterSeconds: Math.ceil(minutes * 60),
     message: `Meta rate limited this call. Estimated time to regain access: ${minutes} minute(s). Retry later.` };
 }
@@ -19,7 +21,7 @@ function signal(headers: any, data: any, status?: number) {
   if (!(usage && Math.max(usage.callCountPct, usage.totalCpuTimePct, usage.totalTimePct) >= META_TOOLKIT_BUC_THRESHOLD_PCT)
       && ![4, 17, 32, 613].includes(code) && !(code >= 80000 && code <= 80014) && status !== 429) return;
   const estimate = usage?.estimatedMinutesToRegainAccess;
-  return limitedResult(typeof estimate === 'number' && Number.isFinite(estimate) && estimate >= 0 ? estimate : 1);
+  return limitedResult(typeof estimate === 'number' && Number.isFinite(estimate) && estimate >= 0 ? estimate : 1, status);
 }
 async function retryAllowed(headers: any, data: any, status?: number, method = 'get'): Promise<boolean> {
   const state = context.getStore();

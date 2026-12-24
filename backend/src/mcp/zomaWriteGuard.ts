@@ -92,8 +92,15 @@ export async function consumeToken(store: ConsumedTokens, token: string, now: nu
 /**
  * ENG-3505: Meta's SDK runs JSON.parse on a text error body (an HTML or plain-text 5xx), which throws
  * and loses the HTTP status, so the parser's own message is all that is left. These are its wordings.
+ * ENG-3658: on an answer that was cut off the SDK reads `error` of a missing body, the last one.
  */
-const UNREADABLE_ANSWER = /is not valid JSON|unexpected end of JSON input|(?:in|after) JSON at position/i;
+const UNREADABLE_ANSWER = /is not valid JSON|unexpected end of JSON input|(?:in|after) JSON at position|Cannot read properties of undefined \(reading 'error'\)/i;
+
+/**
+ * ENG-3658: a failed call that carries a 2xx got the start of an answer and lost the rest (the connection dropped or
+ * stalled), so the platform may have applied it. `code` here is the HTTP status, never Meta's own error code.
+ */
+export const isCutOffStatus = (status: number): boolean => status >= 200 && status < 300;
 
 /**
  * ENG-2931: a provider wrapper that caught a transport failure (no response, timeout,
@@ -103,7 +110,7 @@ const UNREADABLE_ANSWER = /is not valid JSON|unexpected end of JSON input|(?:in|
 export function isOutcomeUnknownFailure(result: any): boolean {
   if (!result || result.success) return false;
   const code = Number(result.code ?? result.status_code);
-  if (Number.isFinite(code) && code > 0) return code >= 500 || code === 408;
+  if (Number.isFinite(code) && code > 0) return code >= 500 || code === 408 || isCutOffStatus(code);
   const text = `${result.error ?? ''} ${result.message ?? ''}`;
   return /no response was received|timed? ?out|ETIMEDOUT|ECONNRESET|ECONNABORTED|socket hang up|\baborted\b|network error|EPIPE|EAI_AGAIN/i.test(text)
     || UNREADABLE_ANSWER.test(text);

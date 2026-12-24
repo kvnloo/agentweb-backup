@@ -61,7 +61,7 @@ export interface AdEventUsers {
   setVisit(userId: string, visit: { vid: string; utm: Record<string, string> } | null): Promise<unknown>;
 }
 
-export interface AdEventDeps { store: AdEventStore; users: AdEventUsers; enabled: () => boolean; now: () => number }
+export interface AdEventDeps { store: AdEventStore; users: AdEventUsers; enabled: () => boolean; now: () => number; wait: (ms: number) => Promise<unknown> }
 
 export const zomaAdEventsEnabled = (env: NodeJS.ProcessEnv = process.env): boolean => env.ZOMA_META_EVENTS_ENABLED === 'true';
 
@@ -75,6 +75,7 @@ export const defaultAdEventDeps = (): AdEventDeps => ({
   },
   enabled: zomaAdEventsEnabled,
   now: Date.now,
+  wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 });
 
 const warn = (step: string, error: unknown) => console.warn(`[zoma-ad-events] ${step}:`, error instanceof Error ? error.name : 'UnknownError');
@@ -132,6 +133,8 @@ async function recentVisit(vid: string, deps: AdEventDeps): Promise<AdVisit | nu
   return visit && deps.now() - visit.at <= ATTRIBUTION_WINDOW_MS ? visit : null;
 }
 
+const LINK_RETRY_MS = [1_000, 5_000, 15_000];
+
 /** Call once, right after a NEW ZOMA account is stored. Never on sign-in or a new device. Never throws. */
 export async function onZomaAccountCreated(
   account: { userId: string; email: string; vid?: string },
@@ -144,7 +147,15 @@ export async function onZomaAccountCreated(
     if (!visit) return 'no_visit';
     // The event first: a failed account write must not lose the sign-up.
     const queued = await deps.store.enqueue(buildMetaEvent('CompleteRegistration', `zoma_reg_${account.userId}`, account.email, visit, deps.now()), visit.vid, deps.now());
-    await deps.users.setVisit(account.userId, { vid: visit.vid, utm: visit.utm });
+    // ENG-3655: the write finds the account through an index that can lag behind a new account, so try again.
+    const link = { vid: visit.vid, utm: visit.utm };
+    for (const ms of LINK_RETRY_MS) {
+      try {
+        await deps.users.setVisit(account.userId, link);
+        return queued ? 'queued' : 'duplicate';
+      } catch { await deps.wait(ms); }
+    }
+    await deps.users.setVisit(account.userId, link);
     return queued ? 'queued' : 'duplicate';
   } catch (error) {
     warn('sign-up not recorded', error);

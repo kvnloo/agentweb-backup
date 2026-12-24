@@ -14,7 +14,8 @@
  */
 import { classifyMetaReadFailure, redactMetaToken } from '../utils/metaReadErrorClass';
 import { noteMetaLoginGone } from './metaLogin';
-import { withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
+import { metaErrorFields, metaFailureReason, noAnswerInReadResult, noAnswerReason, readableReadFailure } from '../utils/metaErrorDetail';
+import { META_LIMITED_STATUS, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { mcpOAuthService } from './oauth/oauthService';
 import {
@@ -680,11 +681,19 @@ async function approvalClickOutcome(caller: MetaToolkitCaller, toolName: string,
 /** ENG-3616: why a call failed, as a plain code and an HTTP status. Anything that could be text is left out. */
 function failedCallReason(result: unknown): { errorCode?: string; httpStatus?: number } {
   const r = (result && typeof result === 'object' ? result : {}) as Record<string, unknown>;
-  const errorCode = [r.errorClass, r.errorCode, r.errorType, r.authError === true ? 'auth' : undefined]
+  const errorCode = [r.errorClass, r.errorCode, r.errorType, r.error_type, r.authError === true ? 'auth' : undefined]
     .find((v): v is string => typeof v === 'string' && /^(?!.*\d{4})[A-Za-z][A-Za-z0-9_]{0,59}$/.test(v)); // four digits in a row could be an id
   const status = r.code;
   const httpStatus = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
   return { errorCode, httpStatus };
+}
+
+/** ENG-3659: a creative read or an ad preview throws when Meta's answer is missing or unreadable; say so instead of an internal error. */
+function unansweredReadRefusal(error: any): unknown {
+  const failure = readableReadFailure({ success: false, error: error?.message });
+  if (failure.errorClass) return new MetaToolkitRefusal(failure.message, { errorCode: failure.errorClass });
+  const errorCode = noAnswerReason(error) ?? noAnswerInReadResult(failure);
+  return errorCode ? new MetaToolkitRefusal('Meta did not answer this read. Try it again shortly.', { errorCode }) : error;
 }
 
 async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advertised: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>, deps: MetaToolkitGatewayDeps) {
@@ -730,8 +739,11 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   // a billing failure is logged and never fails the call.
   // ENG-3527: neither does a usage row that cannot be saved. The change is already applied by then,
   // and an error would invite a retry and a duplicate.
+  let metered = false;
   const meter = async (platform?: string, result?: unknown) => {
+    metered = true;
     if (result !== undefined && !isBillableResult(result)) {
+      const noAnswer = platform === 'meta' ? noAnswerInReadResult(result) : undefined;
       // Not metered and not counted as usage, but still audited: any call that failed in-band (read or write) leaves a row.
       void Promise.resolve()
         .then(() =>
@@ -747,6 +759,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
             sessionId: request.sessionId,
             userAgent: request.userAgent,
             ...failedCallReason(result),
+            ...(noAnswer ? { errorCode: noAnswer } : {}),
           }),
         )
         .catch((error) => console.error('[meta-toolkit] failed-call audit failed:', error instanceof Error ? error.message : error));
@@ -815,6 +828,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       verification: result.verification,
       objectId: result.id ?? result.creative_id ?? result.image_hash ?? result.video_id ?? undefined,
       writeKind: zomaWriteKindFor(action, params),
+      ...(result.verification === 'CONFIRMED' ? {} : failedCallReason(result)),
     }).then(() => {
       journeyAfterCall(caller.userId, 'first_write', { platform: 'meta', toolName });
     }).catch((error) => {
@@ -1153,7 +1167,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   else if (creativeAsset) result = await (deps.executeCreative ?? executeMetaToolkitCreative)(caller.userId, args);
   else if (lifecycle) result = await (deps.executeLifecycle ?? executeMetaToolkitLifecycle)(caller.userId, args);
   else if (guardedWrite) result = await (deps.executeWrite ?? executeMetaToolkitWrite)(caller.userId, args);
-  else result = await deps.execute(request.toolName, args, { userId: caller.userId, sessionId: request.sessionId });
+  else result = readableReadFailure(await deps.execute(request.toolName, args, { userId: caller.userId, sessionId: request.sessionId }));
 
   // ENG-2915: a BULK_CREATE result carries one verdict per creative; each is its own write event.
   if (guardedWrite) {
@@ -1175,11 +1189,17 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   await meter('meta', result);
   if (!guardedWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'meta', toolName });
   return stripCredentials(result);
-  }).catch(async (error) => {
-    await noteLoginGone(error);
+  }).catch(async (thrown) => {
+    await noteLoginGone(thrown);
+    const error = !metaWrite && request.toolName === 'call_meta_marketing_api' ? unansweredReadRefusal(thrown) : thrown;
+    // ENG-3638: a call Meta refused or never answered can be thrown, so it is recorded here. Zoma's own refusals are not failures.
+    const failure = error instanceof MetaToolkitRefusal ? error.failure : metaErrorFields(error) || noAnswerReason(error) ? metaFailureReason(error) : undefined;
+    if (failure?.errorCode && !metered) await meter('meta', { success: false, ...failure });
     throw error;
   });
   await noteLoginGone(answer);
+  // A thrown rate limit comes back as an answer, after the metering above was skipped.
+  if (answer?.rate_limited === true && !metered) await meter('meta', { ...answer, errorCode: 'rate_limit', code: answer[META_LIMITED_STATUS] });
   return chosenAccount && answer && typeof answer === 'object' && !Array.isArray(answer)
     ? { ...answer, ad_account_used: stripCredentials(chosenAccount) }
     : answer;

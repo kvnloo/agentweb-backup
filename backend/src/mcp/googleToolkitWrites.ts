@@ -43,7 +43,7 @@ import { resolveZomaImageUrl } from './metaToolkitCreatives';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
-  consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
+  consumeToken, defaultConsumedTokenStore, type ConsumedTokens, isCutOffStatus, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
 } from './zomaWriteGuard';
 
 export type GoogleReadKind =
@@ -54,6 +54,8 @@ export type GoogleReadKind =
 
 export interface GoogleBudgetState {
   resourceName: string; name?: string; amountMicros: number; explicitlyShared: boolean; referenceCount: number; status?: string;
+  /** Only on a total budget (see totalBudgetMicros): the whole amount for the campaign's dates. `amountMicros` means nothing then. */
+  totalMicros?: number;
   /** Advertising channel type of every campaign using the budget (set by the default reader; null when that read failed). Decides which tool may change it. */
   channelTypes?: string[] | null;
 }
@@ -122,7 +124,7 @@ const MULTI_ROW: Partial<Record<GoogleReadKind, true>> = { ad_group_keywords: tr
 const KEYWORD_FIELDS = 'ad_group_criterion.resource_name, ad_group_criterion.keyword.text, ad_group_criterion.keyword.match_type, ad_group_criterion.status, ad_group_criterion.negative, ad_group_criterion.ad_group';
 const GAQL: Record<GoogleReadKind, string> = {
   campaign_conversion_goal: 'SELECT campaign.name, campaign_conversion_goal.resource_name, campaign_conversion_goal.campaign, campaign_conversion_goal.category, campaign_conversion_goal.origin, campaign_conversion_goal.biddable FROM campaign_conversion_goal WHERE campaign_conversion_goal.resource_name = ',
-  budget: 'SELECT campaign_budget.resource_name, campaign_budget.name, campaign_budget.amount_micros, campaign_budget.explicitly_shared, campaign_budget.reference_count, campaign_budget.status FROM campaign_budget WHERE campaign_budget.resource_name = ',
+  budget: 'SELECT campaign_budget.resource_name, campaign_budget.name, campaign_budget.amount_micros, campaign_budget.period, campaign_budget.total_amount_micros, campaign_budget.explicitly_shared, campaign_budget.reference_count, campaign_budget.status FROM campaign_budget WHERE campaign_budget.resource_name = ',
   campaign: 'SELECT campaign.resource_name, campaign.name, campaign.status, campaign.campaign_budget, campaign.advertising_channel_type, campaign.network_settings.target_google_search, campaign.network_settings.target_search_network, campaign.network_settings.target_content_network FROM campaign WHERE campaign.resource_name = ',
   campaign_locations: 'SELECT campaign_criterion.location.geo_target_constant FROM campaign_criterion WHERE campaign_criterion.type = \'LOCATION\' AND campaign_criterion.negative = FALSE AND campaign_criterion.status != \'REMOVED\' AND campaign_criterion.campaign = ',
   campaign_conversion_goals: 'SELECT campaign.name, campaign_conversion_goal.resource_name, campaign_conversion_goal.campaign, campaign_conversion_goal.category, campaign_conversion_goal.origin, campaign_conversion_goal.biddable FROM campaign_conversion_goal WHERE campaign_conversion_goal.campaign = ',
@@ -156,9 +158,11 @@ export function mapGoogleReadRow(kind: GoogleReadKind, row: any): any | null {
   if (kind === 'budget') {
     const b = row.campaignBudget;
     if (!b?.resourceName) return null;
+    const totalMicros = totalBudgetMicros(b);
     return {
       resourceName: b.resourceName, name: b.name, amountMicros: Number(b.amountMicros),
       explicitlyShared: b.explicitlyShared === true, referenceCount: Number(b.referenceCount ?? 0), status: b.status,
+      ...(totalMicros !== undefined ? { totalMicros } : {}),
     } as GoogleBudgetState;
   }
   if (kind === 'campaign') {
@@ -333,6 +337,43 @@ export function spendCeilingRefusalMessage(
   const before = Number(prior);
   const ratio = before === 0 ? 'an increase from 0' : `${(proposed / before).toFixed(2)}x`;
   return `${field} change ${formatMicros(before, currency)} -> ${formatMicros(proposed, currency)} is ${ratio}, above this account's max single-change ratio of ${policy.maxChangeRatio}x. ${SPEND_CEILING_RAISE_PATH}`;
+}
+
+/**
+ * ENG-3639: a campaign total budget (period CUSTOM_PERIOD) has one amount for the campaign's dates, in total_amount_micros, and
+ * no daily amount. Returns that total (NaN when it can't be read), or undefined for a daily budget.
+ * https://developers.google.com/google-ads/api/docs/campaigns/budgets/create-budgets
+ */
+export function totalBudgetMicros(budget: { period?: unknown; totalAmountMicros?: unknown }): number | undefined {
+  if (budget.period !== 'CUSTOM_PERIOD') return undefined;
+  const total = Number(budget.totalAmountMicros);
+  return total > 0 ? total : NaN;
+}
+
+const totalBudgetText = (total: number, currency: string) => (Number.isFinite(total) ? `${formatMicros(total, currency)} in total` : 'one total amount');
+
+/** ENG-3642: Google can answer without the amount. Nothing is put on, or turned on at, a daily budget Zoma can't read. */
+function refuseUnreadableBudget(budget: GoogleBudgetState): void {
+  if (budget.totalMicros !== undefined || Number.isFinite(budget.amountMicros)) return;
+  throw new MetaToolkitRefusal(`The amount of budget "${budget.name ?? budget.resourceName}" could not be read from Google Ads, so this is refused. Nothing was sent. Try again shortly.`);
+}
+
+/** Zoma sets daily amounts only, so a total budget is never changed or given to a new campaign. */
+export function refuseTotalBudget(total: number | undefined, name: string, currency: string): void {
+  if (total === undefined) return;
+  throw new MetaToolkitRefusal(`Budget "${name}" is a total budget for the campaign's dates (${totalBudgetText(total, currency)}), not a daily budget. Zoma sets daily budgets only. Change it in Google Ads. Nothing was sent.`);
+}
+
+/** The preview line for enabling on a total budget. A campaign can't spend more than its total on any day, so a total within the daily limit is safe; anything else is refused. */
+export function totalBudgetEnableLine(total: number, name: string, policy: MetaSpendCeilingPolicy | null, currency: string): string {
+  if (!Number.isFinite(total)) throw new MetaToolkitRefusal(`Budget "${name}" is a total budget for the campaign's dates and its amount could not be read, so enabling is refused. Nothing was sent.`);
+  if (policy?.maxDailyBudget !== undefined && total > policy.maxDailyBudget) {
+    throw new MetaToolkitRefusal(
+      `Budget "${name}" is ${formatMicros(total, currency)} in total for the campaign's dates, not a daily budget. That is above this account's limit of ${formatMicros(policy.maxDailyBudget, currency)} a day, `
+      + 'and Zoma cannot limit how much of a total is spent in one day, so it does not enable this. Enable it in Google Ads. Nothing was sent.',
+    );
+  }
+  return `Budget "${name}": ${formatMicros(total, currency)} in total for the campaign's dates (= ${total} micros), not a daily amount.`;
 }
 
 export interface ToolkitKeyword { text: string; matchType: 'BROAD' | 'PHRASE' | 'EXACT' }
@@ -842,14 +883,14 @@ function verify(validated: ValidatedWrite, entity: string, readBack: any | null)
 
 /**
  * True when a dispatch may have been applied without a definite answer: no success verdict at
- * all, or a failure with no HTTP status (timeout, network error) or a 5xx. A 4xx, an auth failure, a gate block or a confirmation halt happened
+ * all, or a failure with no HTTP status (timeout, network error), a 5xx, a 408 or a cut-off answer. Any other 4xx, an auth failure, a gate block or a confirmation halt happened
  * before or instead of the mutate, so nothing was applied.
  */
 function outcomeUnknown(result: any): boolean {
   if (result?.success !== false && result?.success !== undefined && result?.success !== null) return false;
   if (result?.blocked || result?.awaitingUserConfirmation || result?.authError) return false;
   const code = Number(result?.code);
-  return !Number.isInteger(code) || code >= 500;
+  return !Number.isInteger(code) || code >= 500 || code === 408 || isCutOffStatus(code);
 }
 
 /**
@@ -1051,6 +1092,7 @@ export async function executeGoogleToolkitWrite(
     if (!prior) refuseNotFound('Budget', validated.target!.resourceName);
     refuseRemoved('budget', prior);
     if (youtubeRulesOn && prior) refuseYouTubeBudget(prior);
+    refuseTotalBudget(prior!.totalMicros, prior!.name ?? prior!.resourceName, currency);
     state = { prior };
     lines.push(`Change budget "${prior!.name ?? prior!.resourceName}": ${money(prior!.amountMicros)} → ${money(validated.budgetMicros!)}.`);
     const note = sharedNote(prior!);
@@ -1059,6 +1101,8 @@ export async function executeGoogleToolkitWrite(
     const budget: GoogleBudgetState | null = await deps.read(userId, cid, 'budget', String(validated.dispatchArgs.budget_resource_name));
     if (!budget) refuseNotFound('Budget', String(validated.dispatchArgs.budget_resource_name));
     refuseRemoved('budget', budget);
+    refuseTotalBudget(budget!.totalMicros, budget!.name ?? budget!.resourceName, currency);
+    refuseUnreadableBudget(budget!);
     if (!budget!.explicitlyShared && budget!.referenceCount > 0) {
       throw new MetaToolkitRefusal('That budget already belongs to another campaign and is not shared. Create a new BUDGET for this campaign (or use a shared one). Nothing was sent.');
     }
@@ -1222,9 +1266,13 @@ export async function executeGoogleToolkitWrite(
     if (validated.expectedStatus === 'ENABLED' && isCustomerResource(cid, 'budget', budgetName)) {
       const budget: GoogleBudgetState | null = await deps.read(userId, cid, 'budget', budgetName);
       if (budget) {
+        refuseUnreadableBudget(budget);
         state = { ...state, budget };
-        enableBudgetMicros = budget.amountMicros;
-        lines.push(`Budget "${budget.name ?? budget.resourceName}": ${money(budget.amountMicros)}.`);
+        enableBudgetMicros = budget.totalMicros ?? budget.amountMicros;
+        const label = budget.name ?? budget.resourceName;
+        lines.push(budget.totalMicros !== undefined
+          ? totalBudgetEnableLine(budget.totalMicros, label, deps.spendCeilingPolicy(), currency)
+          : `Budget "${label}": ${money(budget.amountMicros)}.`);
         const note = sharedNote(budget);
         if (note) lines.push(note);
       }
@@ -1323,7 +1371,7 @@ export async function executeGoogleToolkitWrite(
       verification: 'UNCONFIRMED' as WriteVerification,
       id: objectId,
       status: readBack?.status ?? null,
-      ...(readBack?.amountMicros !== undefined ? { amount_micros: readBack.amountMicros, amount: formatMicros(readBack.amountMicros, currency) } : {}),
+      ...(Number.isFinite(readBack?.amountMicros) ? { amount_micros: readBack.amountMicros, amount: formatMicros(readBack.amountMicros, currency) } : {}),
       message: `UNCONFIRMED: the ${action} ${entity} request failed without a definite answer from Google Ads (${String(result?.error ?? 'unknown error')}), so it may or may not have been applied. `
         + (validated.target
           ? `Do not retry blindly — check the current ${entity} state first${readBack ? ' (read back above)' : ''}.`
@@ -1391,7 +1439,7 @@ export async function executeGoogleToolkitWrite(
     verification,
     id: id ?? null,
     status: readBack?.status ?? null,
-    ...(readBack?.amountMicros !== undefined ? { amount_micros: readBack.amountMicros, amount: formatMicros(readBack.amountMicros, currency) } : {}),
+    ...(Number.isFinite(readBack?.amountMicros) ? { amount_micros: readBack.amountMicros, amount: formatMicros(readBack.amountMicros, currency) } : {}),
     ...(typeof readBack?.biddable === 'boolean' ? { biddable: readBack.biddable } : {}),
     ...(brand ? { brand: { business_name: brand.businessName ?? null, logo_assets: brand.logoAssets } } : {}),
     ...warnings,

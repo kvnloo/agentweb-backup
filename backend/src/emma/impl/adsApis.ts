@@ -251,6 +251,7 @@ import {
   META_WEBSITE_OPTIMIZATION_GOALS,
 } from '../../utils/metaConstants';
 import { buildListMessage, buildListResult } from '../../services/agentMode/metaListScope';
+import { noAnswerReason } from '../../utils/metaErrorDetail';
 import { classifyMetaReadFailure, META_RECONNECT_MESSAGE, META_PERMISSION_MESSAGE } from '../../utils/metaReadErrorClass';
 import {
   isMetaSpendStartingWrite,
@@ -820,6 +821,8 @@ export async function callMetaAdsInsightsApiWrapper(
       success: false,
       error: describeMetaGraphApiError(error) || error.message,
       code: error?.status ?? error?.response?.status,
+      // ENG-3653: how Meta failed to answer, for Zoma's failed-call row; absent when it did answer.
+      ...(noAnswerReason(error) ? { errorCode: noAnswerReason(error) } : {}),
     };
   }
 }

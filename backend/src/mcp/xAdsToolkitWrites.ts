@@ -48,7 +48,7 @@
  */
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
-import { xAdsListAll, xAdsObject, xAdsRequest, xAdsRows, XAdsApiError, type XAdsRequestOptions } from '../services/xAdsClient';
+import { xAdsListAll, xAdsObject, xAdsRequest, xAdsRows, XAdsApiError, xAdsFailureReason, type XAdsRequestOptions } from '../services/xAdsClient';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { formatMicros, googleSpendCeilingPolicyFromEnv, majorToMicros, spendCeilingRefusalMessage } from './googleToolkitWrites';
 import { X_MEDIA_MAX_GIF_BYTES, X_MEDIA_MAX_IMAGE_BYTES, X_MEDIA_MAX_VIDEO_BYTES, xAdsMediaEnabled, xAdsMediaEnabledForUser } from './zomaToolDefinitions';
@@ -756,7 +756,7 @@ export async function executeXAdsWrite(
       // The website card failed before the post was sent: no post exists, whatever X answered.
       throw new MetaToolkitRefusal(`${outcomeUnknown(error) ? 'X did not give a definite answer creating the website card' : 'X rejected the website card'} `
         + `(${(error as Error).message}), so the post was not sent and no post was created. Nothing can show or spend `
-        + `(if X did make the card, it is unused and shows nowhere). Get a fresh PREVIEW to try again.`);
+        + `(if X did make the card, it is unused and shows nowhere). Get a fresh PREVIEW to try again.`, xAdsFailureReason(error));
     }
     if (outcomeUnknown(error)) {
       return {
@@ -771,9 +771,9 @@ export async function executeXAdsWrite(
     }
     if (cardUri) {
       throw new MetaToolkitRefusal(`X rejected the post, so no post was created: ${(error as Error).message}. `
-        + `An unused website card (${cardUri}) was created; it shows nowhere and spends nothing.`);
+        + `An unused website card (${cardUri}) was created; it shows nowhere and spends nothing.`, xAdsFailureReason(error));
     }
-    throw new MetaToolkitRefusal(`X rejected the change, so nothing was changed: ${(error as Error).message}`);
+    throw new MetaToolkitRefusal(`X rejected the change, so nothing was changed: ${(error as Error).message}`, xAdsFailureReason(error));
   }
 
   // Targeting for a new line item (one batch request); a failure leaves a PAUSED line item without it.
@@ -902,7 +902,7 @@ async function assertCardImage(row: any, deps: XAdsWriteDeps): Promise<void> {
   try {
     info = await (deps.inspectImage ?? defaultInspectImage)(url);
   } catch (error) {
-    throw new MetaToolkitRefusal(`Could not check image ${row.media_key} against the website card rules (${(error as Error).message}). Try again shortly. Nothing was sent.`);
+    throw new MetaToolkitRefusal(`Could not check image ${row.media_key} against the website card rules (${(error as Error).message}). Try again shortly. Nothing was sent.`, xAdsFailureReason(error));
   }
   const problems = [
     !X_CARD_IMAGE_FORMATS.includes(info.format) ? `it is ${info.format === 'unknown' ? 'not a JPG, PNG or BMP' : info.format.toUpperCase()}, not JPG, PNG or BMP` : '',
@@ -1016,7 +1016,7 @@ async function uploadXMedia(
       const status = error instanceof XAdsApiError ? error.status : 0;
       // A 401 is about the login, so it does not show that X lost the file.
       if (status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429) {
-        throw new MetaToolkitRefusal(`X no longer has an upload for media_key ${mediaKey} (${(error as Error).message}). Upload the file again with media_url. Nothing was added to the media library.`);
+        throw new MetaToolkitRefusal(`X no longer has an upload for media_key ${mediaKey} (${(error as Error).message}). Upload the file again with media_url. Nothing was added to the media library.`, xAdsFailureReason(error));
       }
       return resumable(mediaKey, `X returned an error while checking this ${noun} (${(error as Error).message}).`);
     }
@@ -1088,7 +1088,7 @@ async function uploadXMedia(
               ? `The upload finished, but X returned an error while processing the ${noun} (${error.message}).`
               : `X did not give a definite answer finishing the upload (${error.message}).`);
           }
-          throw new MetaToolkitRefusal(`The upload did not complete (${(error as Error).message}). Nothing was added to the media library; try again.`);
+          throw new MetaToolkitRefusal(`The upload did not complete (${(error as Error).message}). Nothing was added to the media library; try again.`, xAdsFailureReason(error));
         }
       } finally {
         stream.close();
@@ -1128,7 +1128,7 @@ async function uploadXMedia(
         };
       }
       throw new MetaToolkitRefusal(`X processed the ${noun} as media_key ${mediaKey} but would not add it to the account media library: ${(error as Error).message}. `
-        + `Nothing needs uploading again; re-check later with ${recheck(mediaKey)}.`);
+        + `Nothing needs uploading again; re-check later with ${recheck(mediaKey)}.`, xAdsFailureReason(error));
     }
   }
 
