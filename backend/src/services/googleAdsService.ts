@@ -225,7 +225,7 @@ export class GoogleAdsService {
       const date = ['year', 'month', 'day'].map(key => parts.find(p => p.type === key)!.value).join('-');
       report.window = { preset: 'TODAY', startDate: date, endDate: date };
       const filter = campaignIds ? `campaign.id IN (${campaignIds.join(',')})` : "campaign.status != 'REMOVED'";
-      const campaigns = await read(`SELECT campaign.id, campaign.resource_name, campaign.status, campaign.start_date_time, campaign.end_date_time, campaign.advertising_channel_type, campaign.campaign_budget, campaign_budget.id, campaign_budget.resource_name, campaign_budget.status, campaign_budget.amount_micros, campaign_budget.explicitly_shared FROM campaign WHERE ${filter}`);
+      const campaigns = await read(`SELECT campaign.id, campaign.resource_name, campaign.status, campaign.start_date_time, campaign.end_date_time, campaign.advertising_channel_type, campaign.campaign_budget, campaign_budget.id, campaign_budget.resource_name, campaign_budget.status, campaign_budget.amount_micros, campaign_budget.period, campaign_budget.total_amount_micros, campaign_budget.explicitly_shared FROM campaign WHERE ${filter}`);
       const seen = new Set<string>();
       for (const row of campaigns) {
         assert(id(row.campaign?.id) && !seen.has(row.campaign.id) && (!campaignIds || campaignIds.includes(row.campaign.id)), 'Missing, duplicate or unexpected campaign');
@@ -240,7 +240,9 @@ export class GoogleAdsService {
           assert(id(budget?.id) && budget.resourceName === `customers/${customerId}/campaignBudgets/${budget.id}` && campaign.campaignBudget === budget.resourceName && typeof budget.explicitlyShared === 'boolean', 'Missing attached budget');
           status(campaign.status, ['ENABLED', 'PAUSED', 'REMOVED']);
           status(budget.status, ['ENABLED', 'PAUSED', 'REMOVED']);
-          const amount = number(budget.amountMicros);
+          // ENG-3640: a total budget (CUSTOM_PERIOD) has one amount for the campaign's dates and no daily amount.
+          const amountField = budget.period === 'CUSTOM_PERIOD' ? 'totalAmountMicros' : 'amountMicros';
+          const amount = number(budget[amountField]);
           const parentBlockers: GoogleAdsServingBlocker[] = [];
           // ENG-2031: v23+ renamed campaign.start_date/end_date to start_date_time/end_date_time
           // ("yyyy-MM-dd HH:mm:ss" in the serving customer's timezone). GAQL returns the raw
@@ -256,7 +258,7 @@ export class GoogleAdsService {
           if (campaign.status !== 'ENABLED' || (startDay as string) > date || (endDay !== null && endDay < date)) {
             parentBlockers.push(blocker('BLOCKED_BY_CAMPAIGN', campaign.id, `${campaign.status}; dates=${startDay}..${endDay ?? 'indefinite'}`));
           }
-          if (budget.status !== 'ENABLED' || amount === 0) parentBlockers.push(blocker('BLOCKED_BY_BUDGET', budget.id, `${budget.status}; amountMicros=${budget.amountMicros}`));
+          if (budget.status !== 'ENABLED' || amount === 0) parentBlockers.push(blocker('BLOCKED_BY_BUDGET', budget.id, `${budget.status}; ${amountField}=${budget[amountField]}`));
           const groups = await read(`SELECT campaign.id, ad_group.id, ad_group.resource_name, ad_group.status FROM ad_group WHERE campaign.id = ${campaign.id} AND ad_group.status != 'REMOVED'`);
           assert(groups.length > 0, 'Missing ad groups');
           const groupIds = new Set<string>();
