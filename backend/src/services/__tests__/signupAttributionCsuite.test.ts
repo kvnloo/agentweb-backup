@@ -166,4 +166,23 @@ describe("signup receipts and key issuance", () => {
     expect(await createCsuiteSink(async () => rt, db).connection!({ accountId, keyId: "conn_1" })).toBe(false);
     expect(db.getUserByIdConsistent).not.toHaveBeenCalled();
   });
+
+  it("gives the claims back when the report keeps failing, so the next connection is still the new one", async () => {
+    const rt = runtime({ recordLiveKey: jest.fn().mockRejectedValue(new Error("disk")) });
+    const db = { updateUser: jest.fn().mockResolvedValue(undefined), getUserByIdConsistent: jest.fn().mockResolvedValue(withReceipt()) };
+    const sink = createCsuiteSink(async () => rt, db);
+    await expect(sink.connection!({ accountId, keyId: "conn_1", firstDevice: true })).rejects.toThrow("disk");
+    expect(rt.recordLiveKey).toHaveBeenCalledTimes(3);
+    expect(db.updateUser).toHaveBeenLastCalledWith(accountId, { zomaDeviceConnectionReportedAt: null, zomaFirstConnectionReportedAt: null });
+    (rt.recordLiveKey as jest.Mock).mockResolvedValue(undefined);
+    await sink.connection!({ accountId, keyId: "conn_1", firstDevice: true });
+    expect(rt.recordLiveKey).toHaveBeenLastCalledWith(expect.objectContaining({ keyId: "conn_1", origin: "new" }));
+  });
+
+  it("reports a device setup once per account", async () => {
+    const rt = runtime();
+    const db = { updateUser: jest.fn().mockRejectedValue({ code: "ConditionalCheckFailedException" }), getUserByIdConsistent: jest.fn().mockResolvedValue(withReceipt()) };
+    expect(await createCsuiteSink(async () => rt, db).connection!({ accountId, keyId: "conn_1", firstDevice: true })).toBe(false);
+    expect(rt.recordLiveKey).not.toHaveBeenCalled();
+  });
 });

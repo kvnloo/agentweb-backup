@@ -22,6 +22,8 @@ export type SignupPaymentResult = void | { ok: boolean };
 export type DailyKeyUsage = { accountId: string; keyId: string; day: string; calls: number; units?: number };
 /** Whole-day totals of one tool over every account. `failed` is part of `calls`. */
 export type DailyToolUsage = { tool: string; day: string; calls: number; failed: number };
+/** `firstDevice`: a device setup, reported only the first time for an account. */
+export type SignupConnection = { accountId: string; keyId: string; firstDevice?: boolean };
 export type AgentPageRead = { kind: 'agent' | 'docs'; page: string; headers?: Record<string, unknown> };
 export type SignupSubscriptionEnd = { accountId: string; subscriptionId: string; monthlyAmount: number; currency: string; livemode: boolean };
 
@@ -47,7 +49,7 @@ export interface SignupAttributionSink {
   /** A page written for AI agents was read. Resolves the text to add to the end of the page (it carries a new tracking code), or ''. */
   pageRead?(input: AgentPageRead): Promise<string>;
   /** A user authorized a connection for the first time. Never called for a token refresh. */
-  connection?(input: { accountId: string; keyId: string }): Promise<boolean | void>;
+  connection?(input: SignupConnection): Promise<boolean | void>;
   /** An account reached a step in the product. The service stores one row for each account and name. */
   milestone?(input: { accountId: string; name: string }): Promise<void>;
   paid?(input: SignupPayment): Promise<SignupPaymentResult>;
@@ -224,7 +226,7 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
     }
   }
 
-  const recordSignupConnection = (input: { accountId: string; keyId: string }): Promise<void> =>
+  const recordSignupConnection = (input: SignupConnection): Promise<void> =>
     reportOnce('connection', 'a new connection could not be reported (the connection itself is unaffected)', () => sink.connection?.(input));
   const recordSignupMilestone = (input: { accountId: string; name: string }): Promise<void> =>
     reportOnce('milestone', 'a milestone could not be reported (the product itself is unaffected)', () => sink.milestone?.(input));

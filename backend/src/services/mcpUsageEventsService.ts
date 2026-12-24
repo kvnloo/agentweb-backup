@@ -775,26 +775,21 @@ const MCP_USAGE_EVENT_TYPES = new Set([
   EVT_MCP_FIRST_TOOL_USED,
 ]);
 
-/** One row for a call that answered with an error before it was metered: the tool, the caller and the kind of refusal, never its text. */
-export const recordMcpToolRefused = (input: McpToolUseInput & { errorCode?: string }, store: McpUsageEventStore = defaultStore): Promise<boolean> =>
-  recordMcpToolFailed(input, store, EVT_MCP_TOOL_REFUSED);
-
-const EVT_ZOMA_DEVICE_CONNECTED = 'zoma_device_connected';
-/** True only the first time an account finishes the device setup: one conditional row per account, in no usage report (its event type is its own). */
-export async function claimFirstZomaDeviceConnection(userId: string, store: McpUsageEventStore = defaultStore, now: Date = new Date()): Promise<boolean> {
-  try {
-    await store.put(eventItem({
-      eventType: EVT_ZOMA_DEVICE_CONNECTED,
-      subjectId: userId,
-      ts: now.toISOString(),
-      tsSession: `${EVT_ZOMA_DEVICE_CONNECTED}#${userId}`,
-      dimensions: { product: 'zoma' },
-    }), { condition: 'attribute_not_exists' });
-    return true;
-  } catch (error: any) {
-    if (error?.code === 'ConditionalCheckFailedException' || isTransactionConditionFailure(error)) return false;
-    throw error;
-  }
+/** Rows in this table never expire, so a client that retries a refused call in a loop must not write one for each. */
+export const REFUSED_ROWS_PER_ACCOUNT_PER_DAY = 50;
+let refusedToday = { day: '', byAccount: new Map<string, number>() };
+/**
+ * One row for a call that answered with an error before it was metered: the tool, the caller and the kind of refusal, never its text.
+ * At most REFUSED_ROWS_PER_ACCOUNT_PER_DAY for each account, on each server; later ones that day are not stored or counted.
+ */
+export async function recordMcpToolRefused(input: McpToolUseInput & { errorCode?: string }, store: McpUsageEventStore = defaultStore): Promise<boolean> {
+  if (!input.userId) return false;
+  const day = (input.now ?? new Date()).toISOString().slice(0, 10);
+  if (refusedToday.day !== day) refusedToday = { day, byAccount: new Map() };
+  const count = refusedToday.byAccount.get(input.userId) ?? 0;
+  if (count >= REFUSED_ROWS_PER_ACCOUNT_PER_DAY) return false;
+  refusedToday.byAccount.set(input.userId, count + 1);
+  return recordMcpToolFailed(input, store, EVT_MCP_TOOL_REFUSED);
 }
 
 async function recordMcpUserEvent(

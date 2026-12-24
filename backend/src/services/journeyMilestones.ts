@@ -101,6 +101,14 @@ export async function zomaMilestone(
       warn(`milestone ${event}`, error);
     }
   }
+  if (event === 'meta_connected' || event === 'google_connected') {
+    firstTime = false;
+    try {
+      firstTime = await journeyAttribution.markFirstAdAccount(userId, advanced);
+    } catch (error) {
+      warn(`first ad account ${event}`, error);
+    }
+  }
   const reported = REPORTED_MILESTONES[event];
   if (reported && firstTime) void recordSignupMilestone({ accountId: userId, name: reported });
   if (opts.emit === 'always' || (opts.emit === 'if_advanced' && firstTime)) await trackJourney({ userId }, event, opts.props);

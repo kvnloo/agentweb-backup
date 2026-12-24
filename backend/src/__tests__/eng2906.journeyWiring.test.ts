@@ -20,6 +20,7 @@ const mockAttr = {
   touchProduct: jest.fn().mockResolvedValue('touched'),
   advanceZomaStage: jest.fn().mockResolvedValue(true),
   markZomaMilestone: jest.fn().mockResolvedValue(true),
+  markFirstAdAccount: jest.fn().mockResolvedValue(true),
 };
 jest.mock('../services/journeyAttribution', () => ({ ...jest.requireActual('../services/journeyAttribution'), journeyAttribution: mockAttr }));
 
@@ -284,11 +285,18 @@ describe('milestones told to the measurement service', () => {
     mockMilestone.mockClear();
     mockAttr.advanceZomaStage.mockResolvedValue(false);
     mockAttr.markZomaMilestone.mockResolvedValue(false);
+    mockAttr.markFirstAdAccount.mockResolvedValue(false);
     try {
       await zomaMilestone('u1', 'google_connected', { emit: 'always', requireZoma: true }); // a second ad account, or not a Zoma user
       await zomaMilestone('u1', 'first_read', { emit: 'if_advanced' });
       expect(mockMilestone).not.toHaveBeenCalled();
+      mockAttr.markFirstAdAccount.mockResolvedValue(true);
+      await zomaMilestone('u1', 'card_saved', { emit: 'always' });
+      await zomaMilestone('u1', 'meta_connected', { emit: 'always', requireZoma: true }); // card first: the stage does not move
+      expect(mockAttr.markFirstAdAccount).toHaveBeenLastCalledWith('u1', false);
+      expect(mockMilestone.mock.calls).toEqual([[{ accountId: 'u1', name: 'ad_account_connected' }]]);
     } finally {
+      mockAttr.markFirstAdAccount.mockResolvedValue(true);
       mockAttr.advanceZomaStage.mockResolvedValue(true);
       mockAttr.markZomaMilestone.mockResolvedValue(true);
     }

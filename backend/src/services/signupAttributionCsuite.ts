@@ -61,6 +61,9 @@ const safeCodeId = (value: unknown): string | null =>
 export const LIVE_KEY_REPORT_CAP = 5;
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+type ClaimField = 'zomaFirstConnectionReportedAt' | 'zomaDeviceConnectionReportedAt';
+const CONNECTION_ATTEMPTS = 3;
+
 export function createCsuiteSink(loadRuntime: () => Promise<CsuiteRuntime> = loadOnce, db: Pick<typeof userDb, 'updateUser' | 'getUserByIdConsistent'> = userDb): SignupAttributionSink {
   let loaded = false;
   let saidReceipt = false;
@@ -115,29 +118,45 @@ export function createCsuiteSink(loadRuntime: () => Promise<CsuiteRuntime> = loa
       await rt.recordLiveKey({ accountId, keyId, path: receipt.path, origin: 'new', signupCodeId: safeCodeId(receipt.codeId) });
       return true;
     },
-    connection: async ({ accountId, keyId }) => {
+    connection: async ({ accountId, keyId, firstDevice }) => {
       const rt = await runtime();
       if (!rt.liveKeyReady?.()) return false;
       const user = await db.getUserByIdConsistent(accountId);
       if (user?.userId !== accountId) return false;
       const receipt = user.zomaSignupReceipt;
       const signedUpHere = receipt?.path === 'web' || receipt?.path === 'mcp';
-      // "new" is a new account's first connection. The claim is a conditional write, so two connections at once cannot both be the first.
-      let first = false;
-      if (signedUpHere) {
+      const claimed: ClaimField[] = [];
+      // Conditional writes, so two connections at once cannot both be the first. Given back below when the report fails.
+      const claim = async (field: ClaimField): Promise<boolean> => {
         try {
-          await db.updateUser(accountId, { zomaFirstConnectionReportedAt: new Date().toISOString() }, { condition: {
-            expression: '#owner = :owner AND attribute_not_exists(#first)',
-            names: { '#owner': 'userId', '#first': 'zomaFirstConnectionReportedAt' },
+          await db.updateUser(accountId, { [field]: new Date().toISOString() }, { condition: {
+            expression: '#owner = :owner AND attribute_not_exists(#claim)',
+            names: { '#owner': 'userId', '#claim': field },
             values: { ':owner': accountId },
           } });
-          first = true;
+          claimed.push(field);
+          return true;
         } catch (error) {
           if ((error as { code?: string })?.code !== 'ConditionalCheckFailedException') throw error;
+          return false;
         }
+      };
+      if (firstDevice && !(await claim('zomaDeviceConnectionReportedAt'))) return false;
+      try {
+        // "new" is a new account's first connection.
+        const first = signedUpHere && (await claim('zomaFirstConnectionReportedAt'));
+        const row = { accountId, keyId, path: 'mcp' as const, origin: first ? 'new' as const : 'existing' as const, signupCodeId: signedUpHere ? safeCodeId(receipt?.codeId) : null };
+        for (let attempt = 1; ; attempt++) {
+          try { await rt.recordLiveKey(row); return true; }
+          catch (error) {
+            if (attempt >= CONNECTION_ATTEMPTS) throw error;
+            await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
+          }
+        }
+      } catch (error) {
+        if (claimed.length) await db.updateUser(accountId, Object.fromEntries(claimed.map((field) => [field, null])));
+        throw error;
       }
-      await rt.recordLiveKey({ accountId, keyId, path: 'mcp', origin: first ? 'new' : 'existing', signupCodeId: signedUpHere ? safeCodeId(receipt?.codeId) : null });
-      return true;
     },
     milestone: async (input) => { await (await runtime()).recordMilestone?.(input); },
     settle: async () => { if (loaded) await (await runtime()).signupSendsSettled(); },
