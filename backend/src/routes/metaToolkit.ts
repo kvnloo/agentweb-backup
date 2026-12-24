@@ -22,13 +22,13 @@ import type { ZomaDirectoryClient } from '../mcp/zomaDirectoryClients';
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
 import { databricksToolView } from '../mcp/zomaDatabricksOrigin';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
-import { recordToolListRead } from '../services/signupAttributionService';
+import { recordAgentPageRead, recordToolListRead } from '../services/signupAttributionService';
 import { recordMcpConnectionAttempt } from '../services/mcpUsageEventsService';
 import { metaCatalogsEnabledForUserId, metaCatalogsOnForEveryone } from '../mcp/zomaCatalogAccess';
 import { rateLimiter } from '../middleware/rateLimiter';
 import { buildMcpAuthChallenge, getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } from '../mcp/oauth/authChallenge';
 import { validateRef } from '../services/journeyAttribution';
-import { safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
+import { AI_SOURCE_PARAM, safeAiSource, safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import { AD_VISIT_PARAM, safeAdVisitId } from '../services/zomaAdVisitId';
 import { toZomaVoice, zomaErrorNextStep, zomaNextStep } from '../mcp/zomaNextStep';
 import { measurementReportsEnabled, measurementReportsEnabledForUserId } from '../mcp/zomaMeasurementReport';
@@ -221,11 +221,18 @@ router.use((req: Request, res: Response, next) => {
 });
 
 /** ENG-2303 P5 — public agent guide for the toolkit (served from backend/docs, like /skill.md). */
-router.get('/skill.md', (_req: Request, res: Response) => {
+/** Sends a guide with the page-read text (a new tracking code for the agent to pass on) at its end. Not cached: each read has its own code. */
+async function sendAgentPage(req: Request, res: Response, kind: 'agent' | 'docs', doc: string): Promise<void> {
+  const text = await recordAgentPageRead({ kind, page: `${req.baseUrl}${req.path}`, headers: req.headers });
+  if (text) res.setHeader('Cache-Control', 'no-store');
+  res.type('text/markdown').send(text ? `${doc.trimEnd()}\n\n${text}\n` : doc);
+}
+
+router.get('/skill.md', async (req: Request, res: Response) => {
   try {
     const doc = fs.readFileSync(path.join(__dirname, '../../docs/zoma-agent-skill.md'), 'utf-8');
     const names = toolkitManifest(measurementReportsEnabled()).map((tool) => `\`${tool.name}\``).join(', ');
-    res.type('text/markdown').send(doc
+    await sendAgentPage(req, res, 'agent', doc
       .replace('{{when_to_use}}', zomaWhenToUse(googleToolkitEnabled(), xAdsToolkitEnabled()))
       .replace('{{setup_guide}}', ZOMA_SETUP_GUIDE)
       .replace('{{tool_names}}', names));
@@ -234,10 +241,10 @@ router.get('/skill.md', (_req: Request, res: Response) => {
   }
 });
 
-router.get('/reference.md', (_req: Request, res: Response) => {
+router.get('/reference.md', async (req: Request, res: Response) => {
   try {
     const doc = fs.readFileSync(path.join(__dirname, '../../docs/meta-toolkit-skill.md'), 'utf-8');
-    res.type('text/markdown').send(zomaSkillDoc(doc));
+    await sendAgentPage(req, res, 'docs', zomaSkillDoc(doc));
   } catch {
     res.status(404).json({ error: 'Documentation not found' });
   }
@@ -489,6 +496,7 @@ router.post('/mcp', async (req: Request, res: Response) => {
             validateRef(req.query.ref), // ENG-2906: carry ?ref= into the resource metadata
             safeTrackingCode(req.query[TRACKING_CODE_PARAM]), // ENG-3489: and the tracking code
             safeAdVisitId(req.query[AD_VISIT_PARAM]),
+            safeAiSource(req.query[AI_SOURCE_PARAM]),
           ),
         );
       }

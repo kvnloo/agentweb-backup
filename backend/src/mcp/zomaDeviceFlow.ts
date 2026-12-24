@@ -76,6 +76,9 @@ import { MCP_CONSENT_SIGNUP_SOURCE, validateRef, validateChoice, ZOMA_DEVICE_OAU
 import { aliasJourney, anonymousSetupId, trackJourney } from '../services/journeyTracking';
 import { safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import { AD_VISIT_PARAM, safeAdVisitId } from '../services/zomaAdVisitId';
+import { recordSignupConnection } from '../services/signupAttributionService';
+import { zomaConnectionId } from '../services/zomaConnectionId';
+import { claimFirstZomaDeviceConnection } from '../services/mcpUsageEventsService';
 import { noteProductUse, noteSignup, zomaMilestone } from '../services/journeyMilestones';
 import { ZOMA_AGENT_CONTINUES } from './zomaPageText';
 import { clearZomaConnectFailure, defaultZomaConnectFailureStore, isSpentAuthorizationCode, noteZomaConnectFailure, type ZomaConnectFailureStore } from './zomaConnectFailure';
@@ -1077,7 +1080,8 @@ async function pollDevice(device: ZomaDeviceRecord, deps: ZomaDeviceFlowDeps, an
     await noteProductUse(userId, 'zoma');
     await zomaMilestone(userId, 'card_saved', { emit: 'if_advanced', requireZoma: true, props: { product: 'zoma', source: 'readiness' } });
     await zomaMilestone(userId, 'connected', { emit: 'always', props: { product: 'zoma', path: 'zoma_device' } });
-  })();
+    if (await claimFirstZomaDeviceConnection(userId)) await recordSignupConnection({ accountId: userId, keyId: zomaConnectionId({ userId }) });
+  })().catch((error) => console.warn('[zoma] connection bookkeeping failed:', error instanceof Error ? error.name : 'UnknownError'));
   return {
     status: 200,
     body: {

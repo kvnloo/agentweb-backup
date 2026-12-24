@@ -23,6 +23,8 @@ const mockAttr = {
 };
 jest.mock('../services/journeyAttribution', () => ({ ...jest.requireActual('../services/journeyAttribution'), journeyAttribution: mockAttr }));
 
+const mockMilestone = jest.fn().mockResolvedValue(undefined);
+jest.mock('../services/signupAttributionService', () => ({ recordSignupMilestone: (...a: any[]) => mockMilestone(...a), recordSignupConnection: jest.fn() }));
 jest.mock('../mcp/oauth/oauthService', () => ({ mcpOAuthService: {} }));
 // Keep real rate-limit behavior without process-lifetime cleanup timers in this scoped suite.
 jest.mock('../middleware/rateLimiter', () => {
@@ -268,5 +270,27 @@ describe('ENG-2906 noteSignup', () => {
     await zomaMilestone('u9', 'card_saved', { emit: 'if_advanced', requireZoma: true });
     expect(mockAttr.markZomaMilestone).not.toHaveBeenCalled();
     expect(mockJourney.trackJourney).not.toHaveBeenCalled();
+  });
+});
+
+describe('milestones told to the measurement service', () => {
+  it('go out when an account first gets there, in the service\'s words, and not again', async () => {
+    await zomaMilestone('u1', 'meta_connected', { emit: 'always', requireZoma: true });
+    await zomaMilestone('u1', 'first_read', { emit: 'if_advanced' });
+    await zomaMilestone('u1', 'first_write', { emit: 'if_advanced' });
+    await zomaMilestone('u1', 'ad_live', { emit: 'always' });
+    await zomaMilestone('u1', 'card_saved', { emit: 'always' }); // not one of them
+    expect(mockMilestone.mock.calls.map(([m]) => m.name)).toEqual(['ad_account_connected', 'first_report_run', 'first_change_made', 'first_ad_live']);
+    mockMilestone.mockClear();
+    mockAttr.advanceZomaStage.mockResolvedValue(false);
+    mockAttr.markZomaMilestone.mockResolvedValue(false);
+    try {
+      await zomaMilestone('u1', 'google_connected', { emit: 'always', requireZoma: true }); // a second ad account, or not a Zoma user
+      await zomaMilestone('u1', 'first_read', { emit: 'if_advanced' });
+      expect(mockMilestone).not.toHaveBeenCalled();
+    } finally {
+      mockAttr.advanceZomaStage.mockResolvedValue(true);
+      mockAttr.markZomaMilestone.mockResolvedValue(true);
+    }
   });
 });

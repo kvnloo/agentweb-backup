@@ -762,24 +762,42 @@ export async function reportZomaBillableCall(
 // Webhook
 // ---------------------------------------------------------------------------------------------
 
-type StripeAttributionDeps = Pick<import('../services/signupAttribution').SignupAttributionSink, 'paid' | 'refunded'> & {
+type StripeAttributionDeps = Pick<import('../services/signupAttribution').SignupAttributionSink, 'paid' | 'refunded' | 'subscriptionEnded'> & {
   /** False when nothing would be recorded (no connection key): the Stripe lookups are then skipped too. */
   ready?: () => Promise<boolean>;
   retrievePayment: (id: string) => Promise<Pick<Stripe.PaymentIntent, 'id' | 'customer'>>;
   retrieveCustomer: (id: string) => Promise<Pick<Stripe.Customer, 'id' | 'metadata' | 'deleted'> | Stripe.DeletedCustomer>;
 };
 
-/** The events the measurement looks at. `payment_intent.succeeded` is observed only: it already had its own handling (the CRM mirror of a one-time payment) and keeps it unchanged. */
-export const ZOMA_MEASUREMENT_EVENT_TYPES: ReadonlySet<string> = new Set(['payment_intent.succeeded', 'refund.created', 'refund.updated', 'charge.refund.updated']);
+/** The events the measurement looks at. `customer.subscription.deleted` is observed only: its billing handling is separate and unchanged. */
+export const ZOMA_MEASUREMENT_EVENT_TYPES: ReadonlySet<string> = new Set(['payment_intent.succeeded', 'refund.created', 'refund.updated', 'charge.refund.updated', 'customer.subscription.deleted']);
 
-/** The refund events are new to this backend: nothing else handles them, so they are acknowledged after attribution and do not reach the CRM mirror (which can only log "no email" for them: a refund carries no customer) or the signal emitter. */
-export const ZOMA_REFUND_ONLY_EVENT_TYPES: ReadonlySet<string> = new Set(['refund.created', 'refund.updated', 'charge.refund.updated']);
+/** Events only the measurement uses, acknowledged right after it. `payment_intent.succeeded` is one of them: the live Stripe endpoint is not subscribed to it (read 24 December 2026), and without this, switching it on would also start a payer lookup over the whole user table and a CRM row for every Emma payment.
+ * The refund events are new to this backend: nothing else handles them, so they are acknowledged after attribution and do not reach the CRM mirror (which can only log "no email" for them: a refund carries no customer) or the signal emitter. */
+export const ZOMA_MEASUREMENT_ONLY_EVENT_TYPES: ReadonlySet<string> = new Set(['payment_intent.succeeded', 'refund.created', 'refund.updated', 'charge.refund.updated']);
 
 const stripeObjectId = (ref: unknown, prefix: string | readonly string[]): string | undefined => {
   const id = typeof ref === 'object' && ref !== null && 'id' in ref ? ref.id : ref;
   const prefixes = typeof prefix === 'string' ? [prefix] : prefix;
   return typeof id === 'string' && prefixes.some((p) => id.startsWith(p) && id.length > p.length) && SAFE_ID.test(id) ? id : undefined;
 };
+/** What a subscription brought in per month, in whole cents: its fixed prices only (the metered overage has none). Undefined when it had no fixed price. */
+export function monthlyCents(items: unknown): number | undefined {
+  let total = 0;
+  for (const item of Array.isArray(items) ? items : []) {
+    const price = item?.price;
+    const every = price?.recurring?.interval_count ?? 1;
+    const months = ({ day: 12 / 365, week: 12 / 52, month: 1, year: 12 } as Record<string, number>)[price?.recurring?.interval];
+    if (!Number.isSafeInteger(price?.unit_amount) || !months || !(every > 0)) continue;
+    total += (price.unit_amount * (item.quantity ?? 1)) / (months * every);
+  }
+  return total > 0 ? Math.round(total) : undefined;
+}
+
+/** Cancelled during (or right at the end of) the trial, before a full plan payment. */
+const endedInTrial = (sub: any): boolean =>
+  typeof sub?.trial_end === 'number' && typeof sub.ended_at === 'number' && sub.ended_at <= sub.trial_end + TRIAL_END_GRACE_S;
+
 const positiveCents = (amount: unknown): amount is number => typeof amount === 'number' && Number.isSafeInteger(amount) && amount > 0;
 
 /** Call only with a verified Stripe event. Stripe object IDs, not delivery IDs, identify sink records. */
@@ -822,6 +840,14 @@ export async function recordZomaStripeAttribution(
     if (payment.id !== paymentId) return;
     const accountId = await accountFor(payment);
     if (accountId) checkDelivery(await deps.refunded({ accountId, paymentId, refundId, amount: obj.amount }));
+  } else if (event.type === 'customer.subscription.deleted' && deps.subscriptionEnded) {
+    // Only a Zoma plan. A trial that ended without converting never brought in the monthly price, so it is not revenue lost.
+    const accountId = obj?.metadata?.userId;
+    const subscriptionId = stripeObjectId(obj?.id, 'sub_');
+    if (!isZomaPlanObject(obj) || typeof accountId !== 'string' || !accountId || !subscriptionId || endedInTrial(obj)) return;
+    const monthlyAmount = monthlyCents(obj.items?.data);
+    const currency = typeof obj.currency === 'string' ? obj.currency.toLowerCase() : '';
+    if (monthlyAmount && /^[a-z]{3}$/.test(currency)) checkDelivery(await deps.subscriptionEnded({ accountId, subscriptionId, monthlyAmount, currency, livemode: event.livemode === true }));
   }
 }
 
@@ -886,8 +912,7 @@ export async function handleZomaBillingWebhookEvent(
       }
       break;
     case 'customer.subscription.deleted': {
-      const endedInTrial = typeof obj.trial_end === 'number' && typeof obj.ended_at === 'number' && obj.ended_at <= obj.trial_end + TRIAL_END_GRACE_S;
-      await record(endedInTrial ? 'trial_canceled' : 'subscription_canceled', { subscriptionId: obj.id });
+      await record(endedInTrial(obj) ? 'trial_canceled' : 'subscription_canceled', { subscriptionId: obj.id });
       break;
     }
     case 'invoice.paid':

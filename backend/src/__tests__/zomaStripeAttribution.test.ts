@@ -1,6 +1,6 @@
 import Stripe from 'stripe';
 import { handleWebhook } from '../controllers/stripeController';
-import { recordZomaStripeAttribution, zomaStripeAttributionLookups } from '../mcp/zomaBilling';
+import { monthlyCents, recordZomaStripeAttribution, zomaStripeAttributionLookups } from '../mcp/zomaBilling';
 import { signupPaymentAttribution } from '../services/signupAttributionService';
 import { stripeService } from '../services/stripeService';
 
@@ -24,7 +24,7 @@ const refund = { id: 're_1', object: 'refund', status: 'succeeded', amount: 25, 
 const event = (type: string, object: unknown, livemode: unknown = true, id = 'evt_1') => ({ id, type, livemode, data: { object } });
 const setup = () => ({
   ready: jest.fn(async () => true),
-  paid: jest.fn(async () => {}), refunded: jest.fn(async () => {}),
+  paid: jest.fn(async () => {}), refunded: jest.fn(async () => {}), subscriptionEnded: jest.fn(async () => {}),
   retrievePayment: jest.fn(async () => payment),
   retrieveCustomer: jest.fn(async () => ({ id: 'cus_1', metadata: { product: 'zoma_plan', zomaBillingUserId: 'user_1' } })),
 });
@@ -139,7 +139,7 @@ it('reports a refund only from a live-mode event (the kit\'s refund row has no l
   expect((deps.paid.mock.calls[1] as unknown[])[0]).not.toHaveProperty('paidAt');
 });
 
-it('never delays the Stripe answer: a hung lookup still gets {received:true}; a refund event never reaches the CRM mirror or the signal emitter, while a payment keeps its existing handling', async () => {
+it('never delays the Stripe answer: a hung lookup still gets {received:true}; a payment or refund event never reaches the CRM mirror or the signal emitter', async () => {
   const stripe = new Stripe('sk_test_fixture');
   const key = 'local-signature-fixture';
   jest.mocked(stripeService.constructWebhookEvent).mockImplementation((body, signature) => stripe.webhooks.constructEvent(body, signature, key));
@@ -158,20 +158,45 @@ it('never delays the Stripe answer: a hung lookup still gets {received:true}; a 
     return res;
   };
   try {
-    for (const type of ['refund.created', 'refund.updated', 'charge.refund.updated']) {
-      const res = await post(type, refund);
+    for (const [type, object] of [['refund.created', refund], ['refund.updated', refund], ['charge.refund.updated', refund], ['payment_intent.succeeded', payment]] as const) {
+      const res = await post(type, object);
       expect(res.json).toHaveBeenCalledWith({ received: true });
     }
     await settle();
     expect(emitStripeSignals).not.toHaveBeenCalled();
-    expect(mirrorLines()).toBe(0); // the CRM mirror was never reached for a refund
-    jest.mocked(emitStripeSignals).mockClear();
-    const res = await post('payment_intent.succeeded', payment); // not short-circuited: the existing handling (CRM mirror and signal emitter) still runs after the attribution is started
-    await settle();
-    expect(res.json).toHaveBeenCalledWith({ received: true });
-    expect(emitStripeSignals).toHaveBeenCalledTimes(1);
-    expect(mirrorLines()).toBeGreaterThan(0); // the CRM mirror was reached (here it logs because the payer lookup is not available in this test; any `[stripe->crm]` line proves the mirror ran)
+    expect(mirrorLines()).toBe(0); // the CRM mirror was never reached
   } finally {
     jest.restoreAllMocks();
   }
+});
+
+describe('ended subscriptions', () => {
+  const item = (unit_amount: number | null, interval = 'month', extra = {}) => ({ quantity: 1, price: { unit_amount, recurring: { interval, interval_count: 1 } }, ...extra });
+  const sub = { id: 'sub_1', object: 'subscription', currency: 'usd', metadata: { product: 'zoma_plan', userId: 'user_1' }, trial_end: 1_000_000, ended_at: 9_000_000,
+    items: { data: [item(5000), item(null)] } }; // the plan and its metered overage
+
+  it('reports a Zoma plan with its fixed monthly price and the same id on every delivery', async () => {
+    const deps = setup();
+    await recordZomaStripeAttribution(event('customer.subscription.deleted', sub), deps);
+    await recordZomaStripeAttribution(event('customer.subscription.deleted', sub, true, 'evt_2'), deps);
+    const payload = { accountId: 'user_1', subscriptionId: 'sub_1', monthlyAmount: 5000, currency: 'usd', livemode: true };
+    expect(deps.subscriptionEnded.mock.calls).toEqual([[payload], [payload]]);
+  });
+
+  it.each([
+    ['an Emma subscription', { ...sub, metadata: {} }],
+    ['a trial that never converted', { ...sub, ended_at: 1_000_000 }],
+    ['a subscription with no fixed price', { ...sub, items: { data: [item(null)] } }],
+  ])('does not report %s', async (_what, object) => {
+    const deps = setup();
+    await recordZomaStripeAttribution(event('customer.subscription.deleted', object), deps);
+    expect(deps.subscriptionEnded).not.toHaveBeenCalled();
+  });
+
+  it('turns any billing period into a month', () => {
+    expect(monthlyCents([item(60000, 'year')])).toBe(5000);
+    expect(monthlyCents([item(5000, 'month', { quantity: 3 })])).toBe(15000);
+    expect(monthlyCents([{ price: { unit_amount: 15000, recurring: { interval: 'month', interval_count: 3 } } }])).toBe(5000);
+    expect(monthlyCents(undefined)).toBeUndefined();
+  });
 });

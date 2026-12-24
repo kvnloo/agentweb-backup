@@ -1,6 +1,6 @@
 import { pathToFileURL } from 'url';
 import path from 'path';
-import type { DailyKeyUsage, SignupAttributionSink, SignupPayment, SignupRefund, SignupPaymentResult } from './signupAttribution';
+import type { AgentPageRead, DailyKeyUsage, DailyToolUsage, SignupAttributionSink, SignupPayment, SignupRefund, SignupPaymentResult, SignupSubscriptionEnd } from './signupAttribution';
 import { userDb } from './db';
 import type { OutboxItem } from './signupAttributionOutbox';
 
@@ -14,11 +14,15 @@ import type { OutboxItem } from './signupAttributionOutbox';
 export interface CsuiteRuntime {
   carriedCode(input: { code?: unknown; cookies?: string }): string | undefined;
   deliverSignups(items: OutboxItem[], keep: (item: OutboxItem, codeId: unknown) => Promise<void>): Promise<string[]>;
-  recordLiveKey(input: { accountId: string; keyId: string; path: 'web' | 'mcp'; origin: 'new'; signupCodeId: string | null }): void | Promise<void>;
+  recordLiveKey(input: { accountId: string; keyId: string; path: 'web' | 'mcp'; origin: 'new' | 'existing'; signupCodeId: string | null }): void | Promise<void>;
   liveKeyReady?(): boolean;
   deliveryReady(): boolean;
   toolListRead(headers?: Record<string, unknown>): void;
+  pageRead?(input: AgentPageRead): string;
   recordDailyKeyUsage?(input: DailyKeyUsage): void;
+  recordDailyToolUsage?(input: DailyToolUsage): void;
+  recordMilestone?(input: { accountId: string; name: string }): Promise<void>;
+  subscriptionEnded?(input: SignupSubscriptionEnd): Promise<SignupPaymentResult>;
   finishDailyKeyUsage?(): Promise<void>;
   usageReady?(): boolean;
   signupSendsSettled(): Promise<unknown>;
@@ -111,10 +115,38 @@ export function createCsuiteSink(loadRuntime: () => Promise<CsuiteRuntime> = loa
       await rt.recordLiveKey({ accountId, keyId, path: receipt.path, origin: 'new', signupCodeId: safeCodeId(receipt.codeId) });
       return true;
     },
+    connection: async ({ accountId, keyId }) => {
+      const rt = await runtime();
+      if (!rt.liveKeyReady?.()) return false;
+      const user = await db.getUserByIdConsistent(accountId);
+      if (user?.userId !== accountId) return false;
+      const receipt = user.zomaSignupReceipt;
+      const signedUpHere = receipt?.path === 'web' || receipt?.path === 'mcp';
+      // "new" is a new account's first connection. The claim is a conditional write, so two connections at once cannot both be the first.
+      let first = false;
+      if (signedUpHere) {
+        try {
+          await db.updateUser(accountId, { zomaFirstConnectionReportedAt: new Date().toISOString() }, { condition: {
+            expression: '#owner = :owner AND attribute_not_exists(#first)',
+            names: { '#owner': 'userId', '#first': 'zomaFirstConnectionReportedAt' },
+            values: { ':owner': accountId },
+          } });
+          first = true;
+        } catch (error) {
+          if ((error as { code?: string })?.code !== 'ConditionalCheckFailedException') throw error;
+        }
+      }
+      await rt.recordLiveKey({ accountId, keyId, path: 'mcp', origin: first ? 'new' : 'existing', signupCodeId: signedUpHere ? safeCodeId(receipt?.codeId) : null });
+      return true;
+    },
+    milestone: async (input) => { await (await runtime()).recordMilestone?.(input); },
     settle: async () => { if (loaded) await (await runtime()).signupSendsSettled(); },
+    pageRead: async (input) => (await runtime()).pageRead?.(input) ?? '',
     toolListRead: async ({ headers }) => { (await runtime()).toolListRead(headers); },
     paid: async (input) => (await runtime()).paid?.(input),
     refunded: async (input) => (await runtime()).refunded?.(input),
+    subscriptionEnded: async (input) => (await runtime()).subscriptionEnded?.(input),
+    toolUsage: async (input) => { (await runtime()).recordDailyToolUsage?.(input); },
     usage: async (input) => { (await runtime()).recordDailyKeyUsage?.(input); },
     usageDone: async () => { await (await runtime()).finishDailyKeyUsage?.(); },
     usageReady: async () => (await runtime()).usageReady?.() === true,

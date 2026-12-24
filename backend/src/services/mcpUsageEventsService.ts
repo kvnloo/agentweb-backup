@@ -18,6 +18,9 @@ export const EVT_MCP_WRITE_EXECUTED = 'mcp_write_executed';
 /** ENG-3130: a call that failed in-band. Audit only: never counted as a tool call and never billed. */
 export const EVT_MCP_TOOL_FAILED = 'mcp_tool_failed';
 
+/** A call that was refused or broke before it was metered (it answered with an error). Its own type, so what `mcp_tool_failed` means is unchanged. Never usage, never billed. */
+export const EVT_MCP_TOOL_REFUSED = 'mcp_tool_refused';
+
 export type McpAuthMethod = 'api_key' | 'oauth' | 'internal_token' | 'zoma_token' | 'unknown';
 export type McpClientType =
   | 'claude_ai'
@@ -367,15 +370,16 @@ export async function recordMcpToolUse(
 export async function recordMcpToolFailed(
   input: McpToolUseInput & { errorCode?: string; httpStatus?: number },
   store: McpUsageEventStore = defaultStore,
+  eventType: typeof EVT_MCP_TOOL_FAILED | typeof EVT_MCP_TOOL_REFUSED = EVT_MCP_TOOL_FAILED,
 ): Promise<boolean> {
   if (!input.userId) return false;
 
   const ts = (input.now ?? new Date()).toISOString();
   const item = eventItem({
-    eventType: EVT_MCP_TOOL_FAILED,
+    eventType,
     subjectId: input.userId,
     ts,
-    tsSession: `${ts}#${input.userId}#${EVT_MCP_TOOL_FAILED}#${Math.random().toString(36).slice(2, 10)}`,
+    tsSession: `${ts}#${input.userId}#${eventType}#${Math.random().toString(36).slice(2, 10)}`,
     dimensions: {
       product: normalizeProduct(input.product),
       outcome: 'failed',
@@ -770,6 +774,28 @@ const MCP_USAGE_EVENT_TYPES = new Set([
   EVT_MCP_TOOL_USED,
   EVT_MCP_FIRST_TOOL_USED,
 ]);
+
+/** One row for a call that answered with an error before it was metered: the tool, the caller and the kind of refusal, never its text. */
+export const recordMcpToolRefused = (input: McpToolUseInput & { errorCode?: string }, store: McpUsageEventStore = defaultStore): Promise<boolean> =>
+  recordMcpToolFailed(input, store, EVT_MCP_TOOL_REFUSED);
+
+const EVT_ZOMA_DEVICE_CONNECTED = 'zoma_device_connected';
+/** True only the first time an account finishes the device setup: one conditional row per account, in no usage report (its event type is its own). */
+export async function claimFirstZomaDeviceConnection(userId: string, store: McpUsageEventStore = defaultStore, now: Date = new Date()): Promise<boolean> {
+  try {
+    await store.put(eventItem({
+      eventType: EVT_ZOMA_DEVICE_CONNECTED,
+      subjectId: userId,
+      ts: now.toISOString(),
+      tsSession: `${EVT_ZOMA_DEVICE_CONNECTED}#${userId}`,
+      dimensions: { product: 'zoma' },
+    }), { condition: 'attribute_not_exists' });
+    return true;
+  } catch (error: any) {
+    if (error?.code === 'ConditionalCheckFailedException' || isTransactionConditionFailure(error)) return false;
+    throw error;
+  }
+}
 
 async function recordMcpUserEvent(
   eventType: typeof EVT_MCP_OAUTH_AUTHORIZED | typeof EVT_MCP_OAUTH_TOKEN_ISSUED,

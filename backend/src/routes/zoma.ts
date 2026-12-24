@@ -34,7 +34,7 @@
 import { zomaMessageParts, zomaPageDocument, type ZomaResultIcon } from '../services/zomaBrandKit';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { rateLimiter } from '../middleware/rateLimiter';
-import { safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
+import { AI_SOURCE_PARAM, safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import { AD_VISIT_PARAM, safeAdVisitId } from '../services/zomaAdVisitId';
 import { recordAdVisit } from '../services/zomaAdEvents';
 import {
@@ -391,9 +391,9 @@ export function createZomaRouter(
   });
 
   // Start a plan from the website (ChatGPT callers get no checkout link in the chat).
-  router.get('/plan/start', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (_req: Request, res: Response) => {
+  router.get('/plan/start', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
     try {
-      const { redirect, state } = await beginZomaPlanStart(planDeps);
+      const { redirect, state } = await beginZomaPlanStart(planDeps, { trackingCode: req.query[TRACKING_CODE_PARAM], aiSource: req.query[AI_SOURCE_PARAM] });
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Set-Cookie', zomaPlanCookie(state, ZOMA_PLAN_STATE_TTL_SEC, planDeps));
       return res.redirect(302, redirect);

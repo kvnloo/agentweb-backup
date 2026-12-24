@@ -143,4 +143,27 @@ describe("signup receipts and key issuance", () => {
     expect(db.getUserByIdConsistent).not.toHaveBeenCalled();
     expect(rt.recordLiveKey).not.toHaveBeenCalled();
   });
+
+  it("reports a first connection as new with the sign-up's code, any later one as existing, and one of an older account as existing", async () => {
+    const rt = runtime();
+    const db = { updateUser: jest.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce({ code: "ConditionalCheckFailedException" }), getUserByIdConsistent: jest.fn().mockResolvedValue(withReceipt()) };
+    const sink = createCsuiteSink(async () => rt, db);
+    await sink.connection!({ accountId, keyId: "conn_1" });
+    await sink.connection!({ accountId, keyId: "conn_2" });
+    db.getUserByIdConsistent.mockResolvedValue({ userId: accountId });
+    await sink.connection!({ accountId, keyId: "conn_3" });
+    expect(db.updateUser).toHaveBeenCalledTimes(2);
+    expect((rt.recordLiveKey as jest.Mock).mock.calls.map(([c]) => c)).toEqual([
+      { accountId, keyId: "conn_1", path: "mcp", origin: "new", signupCodeId: codeId },
+      { accountId, keyId: "conn_2", path: "mcp", origin: "existing", signupCodeId: codeId },
+      { accountId, keyId: "conn_3", path: "mcp", origin: "existing", signupCodeId: null },
+    ]);
+  });
+
+  it("a connection does nothing when the kit is off", async () => {
+    const rt = runtime({ liveKeyReady: jest.fn(() => false) });
+    const db = { updateUser: jest.fn(), getUserByIdConsistent: jest.fn() };
+    expect(await createCsuiteSink(async () => rt, db).connection!({ accountId, keyId: "conn_1" })).toBe(false);
+    expect(db.getUserByIdConsistent).not.toHaveBeenCalled();
+  });
 });

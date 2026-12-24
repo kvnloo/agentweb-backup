@@ -1,5 +1,5 @@
 import { SignupAttributionOutbox, type OutboxItem, type SignupOutbox, type SignupPath } from './signupAttributionOutbox';
-import { safeTrackingCode } from './signupTrackingCode';
+import { safeAiSource, safeTrackingCode } from './signupTrackingCode';
 
 /**
  * Reporting sign-ups to an outside measurement service (ENG-3386), without depending on which service it is.
@@ -14,11 +14,16 @@ import { safeTrackingCode } from './signupTrackingCode';
 
 export type { SignupPath };
 /** `path` is how the person signed up: "mcp" when an MCP client sent them through its connect page, otherwise "web" (the default). */
-export type SignupInput = { accountId: string; zoma: boolean; isNew: boolean; code?: unknown; cookies?: string; path?: SignupPath };
+export type SignupInput = { accountId: string; zoma: boolean; isNew: boolean; code?: unknown; cookies?: string; path?: SignupPath; aiSource?: string };
 export type SignupPayment = { accountId: string; paymentId: string; amount: number; currency: string; livemode: boolean; paidAt?: number };
 export type SignupRefund = { accountId: string; paymentId: string; refundId: string; amount: number };
 export type SignupPaymentResult = void | { ok: boolean };
-export type DailyKeyUsage = { accountId: string; keyId: string; day: string; calls: number };
+/** Whole-day totals of one key or connection. `units` is how many of `calls` count toward the plan's monthly allowance. */
+export type DailyKeyUsage = { accountId: string; keyId: string; day: string; calls: number; units?: number };
+/** Whole-day totals of one tool over every account. `failed` is part of `calls`. */
+export type DailyToolUsage = { tool: string; day: string; calls: number; failed: number };
+export type AgentPageRead = { kind: 'agent' | 'docs'; page: string; headers?: Record<string, unknown> };
+export type SignupSubscriptionEnd = { accountId: string; subscriptionId: string; monthlyAmount: number; currency: string; livemode: boolean };
 
 /** What the flow needs from a measurement service. Every method must be safe to call at any time and must not throw into registration. */
 export interface SignupAttributionSink {
@@ -39,10 +44,19 @@ export interface SignupAttributionSink {
   /** A client read the MCP server's tool list. Optional: a service that does not count reads leaves it out. The service may skip a read
    *  it has just counted; the tool list is never changed by it. `headers` are the request's, for a service's own connection test. */
   toolListRead?(input: { headers?: Record<string, unknown> }): Promise<void>;
+  /** A page written for AI agents was read. Resolves the text to add to the end of the page (it carries a new tracking code), or ''. */
+  pageRead?(input: AgentPageRead): Promise<string>;
+  /** A user authorized a connection for the first time. Never called for a token refresh. */
+  connection?(input: { accountId: string; keyId: string }): Promise<boolean | void>;
+  /** An account reached a step in the product. The service stores one row for each account and name. */
+  milestone?(input: { accountId: string; name: string }): Promise<void>;
   paid?(input: SignupPayment): Promise<SignupPaymentResult>;
   refunded?(input: SignupRefund): Promise<SignupPaymentResult>;
+  subscriptionEnded?(input: SignupSubscriptionEnd): Promise<SignupPaymentResult>;
   /** Whole UTC-day count for one verified database key, not a delta. */
   usage?(input: DailyKeyUsage): Promise<void>;
+  /** Whole UTC-day count for one tool, not a delta. */
+  toolUsage?(input: DailyToolUsage): Promise<void>;
   /** After a day's usage rows were queued: write and send them now (not on the kit's hourly timer, which dies with the instance on a deploy). */
   usageDone?(): Promise<void>;
   /** False when no usage could be recorded (kit off, connection key or secrets missing): the job then does nothing and claims nothing. */
@@ -132,7 +146,7 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
     try {
       if (!enabled() || input.zoma !== true || input.isNew !== true) return;
       const createdAt = new Date(now()).toISOString();
-      let item: OutboxItem = { accountId: input.accountId, createdAt, ...(input.path === 'mcp' ? { path: 'mcp' as const } : {}) };
+      let item: OutboxItem = { accountId: input.accountId, createdAt, ...(input.path === 'mcp' ? { path: 'mcp' as const } : {}), ...(safeAiSource(input.aiSource) ? { aiSource: input.aiSource } : {}) };
       // Everything from here is tracked, so that shutdown waits for it; the caller does not wait for the sending.
       const queued = track((async () => {
         try {
@@ -173,6 +187,19 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
     }
   }
 
+  /** Called when a page for AI agents is served. The answer is added to the page; '' whenever anything is off, so the page is always served. */
+  async function recordAgentPageRead(input: AgentPageRead): Promise<string> {
+    try {
+      if (!enabled() || !sink.pageRead) return '';
+      const text = await sink.pageRead(input);
+      worked('pageRead');
+      return typeof text === 'string' ? text : '';
+    } catch (e) {
+      sayOnce('pageRead', 'a page read could not be reported (the page itself is unaffected)', e);
+      return '';
+    }
+  }
+
   async function recordSignupLiveKey(input: { accountId: string; keyId: string }): Promise<void> {
     try {
       if (!enabled() || !sink.liveKey) return;
@@ -183,6 +210,24 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
       sayOnce('liveKey', 'a key issuance could not be reported (key issuance itself is unaffected)', { name });
     }
   }
+
+  /** Reports something that happened once; best effort, tracked so shutdown waits for it, and said once by error name when it fails. */
+  async function reportOnce(kind: string, line: string, run: () => Promise<unknown> | undefined): Promise<void> {
+    try {
+      if (!enabled()) return;
+      const work = run();
+      if (work) await track(work);
+      worked(kind);
+    } catch (error) {
+      const name = error instanceof Error && /^[A-Za-z][A-Za-z0-9]{0,63}$/.test(error.name) ? error.name : 'Error';
+      sayOnce(kind, line, { name });
+    }
+  }
+
+  const recordSignupConnection = (input: { accountId: string; keyId: string }): Promise<void> =>
+    reportOnce('connection', 'a new connection could not be reported (the connection itself is unaffected)', () => sink.connection?.(input));
+  const recordSignupMilestone = (input: { accountId: string; name: string }): Promise<void> =>
+    reportOnce('milestone', 'a milestone could not be reported (the product itself is unaffected)', () => sink.milestone?.(input));
 
   let recovering = false;
   /** One pass over the outbox: gives up on records too old for the service, takes a lease on the rest and delivers them. */
@@ -239,5 +284,5 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
     } catch { /* shutdown goes on */ }
   }
 
-  return { recordSignupAttribution, recordSignupLiveKey, recordToolListRead, recoverSignupAttribution, settleSignupAttribution };
+  return { recordSignupAttribution, recordAgentPageRead, recordSignupConnection, recordSignupMilestone, recordSignupLiveKey, recordToolListRead, recoverSignupAttribution, settleSignupAttribution };
 }
