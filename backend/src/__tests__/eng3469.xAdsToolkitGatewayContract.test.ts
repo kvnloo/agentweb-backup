@@ -194,7 +194,7 @@ describe('ENG-3469 handleXAdsToolkitCall', () => {
     const [args, session] = deps.executeRead.mock.calls[0] as unknown as [any, any];
     expect(args).toEqual(original);
     expect(args).not.toBe(original);
-    expect(session).toEqual({ accountId: 'acc1', credentials: { consumerKey: 'ck', consumerSecret: 'cs', token: 'TOKEN', tokenSecret: 'SECRET' } });
+    expect(session).toEqual({ accountId: 'acc1', credentials: { consumerKey: 'ck', consumerSecret: 'cs', token: 'TOKEN', tokenSecret: 'SECRET' }, connectedAccountIds: ['acc1'] });
     expect(deps.executeWrite).not.toHaveBeenCalled();
     expect(deps.recordWrite).not.toHaveBeenCalled();
     expect(deps.meter).toHaveBeenCalledTimes(1);
