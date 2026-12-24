@@ -146,6 +146,34 @@ describe('ENG-2914 audience sources (pluggable)', () => {
   });
 });
 
+describe('phone formats (ENG-3648)', () => {
+  it.each([
+    ['+44 (0)20 7946 0958', '442079460958'],
+    ['0044 (0) 20 7946 0958', '442079460958'],
+    ['+1 415 555 0123 ext. 45', '14155550123'],
+    ['+1 (415) 555-0123 x45', '14155550123'],
+    ['14155550123#45', '14155550123'],
+    ['+1 (415) 555-0123', '14155550123'],
+    ['00447700900123', '447700900123'],
+    ['14155550123', '14155550123'],
+    ['020 7946 0958', null],
+    ['(0)20 7946 0958', null],
+    ['07700900123', null],
+  ])('%s -> %s', (raw, expected) => {
+    expect(normalizePhone(raw)).toBe(expected);
+  });
+
+  it('a preview says why numbers without the country code are skipped, and only then', async () => {
+    const preview = async (params: any) =>
+      (await executeMetaToolkitAudience('u1', { ...base, action: 'ADD_USERS', audience_id: '501', params }, makeDeps().deps) as any).preview;
+    const text = await preview({ phones: ['+44 (0)20 7946 0958', '020 7946 0958'] });
+    expect(text).toContain('Add 1 hashed identifier(s) (0 email, 1 phone); 1 invalid entry skipped. Phones need the country code (e.g. 14155550123).');
+    expect(text).not.toMatch(/7946/);
+    expect(await preview({ emails: ['a@b.co', 'bad'], phones: ['14155550123'] })).not.toContain('country code');
+    await expect(preview({ phones: ['020 7946 0958'] })).rejects.toThrow(/Phones need the country code/);
+  });
+});
+
 describe('ENG-2914 reads', () => {
   it('LIST and GET; GET refuses an audience from another ad account', async () => {
     const { deps } = makeDeps();

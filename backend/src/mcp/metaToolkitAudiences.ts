@@ -296,10 +296,12 @@ async function guarded(ctx: Ctx, action: string, fingerprintData: Record<string,
   return apply();
 }
 
+const PHONE_FORMAT_HINT = 'Phones need the country code (e.g. 14155550123).';
+
 function countLine(ids: HashedIdentifiers, verb: string): string {
   const total = ids.EMAIL.length + ids.PHONE.length;
   const skipped = [ids.invalid ? `${ids.invalid} invalid` : '', ids.duplicates ? `${ids.duplicates} duplicate` : ''].filter(Boolean).join(', ');
-  return `${verb} ${total} hashed identifier(s) (${ids.EMAIL.length} email, ${ids.PHONE.length} phone)${skipped ? `; ${skipped} entr${ids.invalid + ids.duplicates === 1 ? 'y' : 'ies'} skipped` : ''}. Emails and phones are normalized and SHA-256 hashed by Zoma before anything is sent; raw values are never stored or logged.`;
+  return `${verb} ${total} hashed identifier(s) (${ids.EMAIL.length} email, ${ids.PHONE.length} phone)${skipped ? `; ${skipped} entr${ids.invalid + ids.duplicates === 1 ? 'y' : 'ies'} skipped` : ''}.${ids.invalidPhones ? ` ${PHONE_FORMAT_HINT}` : ''} Emails and phones are normalized and SHA-256 hashed by Zoma before anything is sent; raw values are never stored or logged.`;
 }
 
 function identifiersFrom(params: any, required: boolean): HashedIdentifiers | null {
@@ -310,7 +312,7 @@ function identifiersFrom(params: any, required: boolean): HashedIdentifiers | nu
   }
   const ids = hashIdentifiers(params.emails, params.phones);
   if (ids.EMAIL.length + ids.PHONE.length === 0) {
-    throw new MetaToolkitRefusal('None of the supplied emails or phones were valid. Phones need the country code (e.g. 14155550123).');
+    throw new MetaToolkitRefusal('None of the supplied emails or phones were valid. ' + PHONE_FORMAT_HINT);
   }
   return ids;
 }
