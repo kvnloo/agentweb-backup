@@ -633,6 +633,9 @@ export interface ZomaHeldPlan {
   cancelsAtPeriodEnd: boolean;
 }
 
+const isHeldStatus = (status: ZomaPlanStatus): status is ZomaHeldPlan['status'] =>
+  status === 'active' || status === 'trialing' || status === 'past_due' || status === 'unpaid';
+
 /** Null without a plan. A Stripe error throws: the page must never read it as "no plan". */
 export async function getZomaHeldPlan(
   userId: string,
@@ -642,13 +645,23 @@ export async function getZomaHeldPlan(
   if (!cfg.enabled) return null;
   const state = await getZomaPlanState(userId, deps);
   const { status } = state;
-  if (status !== 'active' && status !== 'trialing' && status !== 'past_due' && status !== 'unpaid') return null;
+  if (!isHeldStatus(status)) return null;
   return {
     status,
     priceCents: cfg.planCents,
     periodEnd: (status === 'trialing' ? state.trialEnd : state.periodEnd) ?? null,
     cancelsAtPeriodEnd: state.cancelAtPeriodEnd === true,
   };
+}
+
+/** ENG-3692: the Stripe customer that holds the user's Zoma plan, for Stripe's portal. Null without a plan; a Stripe error throws. */
+export async function getZomaPlanCustomerId(
+  userId: string,
+  deps: Pick<ZomaBillingDeps, 'config' | 'findCustomerId' | 'listSubscriptions'> = defaultZomaBillingDeps,
+): Promise<string | null> {
+  if (!deps.config().enabled) return null;
+  const { status, customerId } = await getZomaPlanState(userId, deps);
+  return isHeldStatus(status) ? customerId ?? null : null;
 }
 
 export function formatZomaPlanLine(plan: ZomaPlanSummary, cfg: ZomaBillingConfig, audience: ZomaBillingAudience = {}): string {
