@@ -34,7 +34,7 @@
 import { zomaMessageParts, zomaPageDocument, type ZomaResultIcon } from '../services/zomaBrandKit';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { rateLimiter } from '../middleware/rateLimiter';
-import { AI_SOURCE_PARAM, safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
+import { AI_SOURCE_PARAM, safeAiSource, safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import { AD_VISIT_PARAM, safeAdVisitId } from '../services/zomaAdVisitId';
 import { recordAdVisit } from '../services/zomaAdEvents';
 import {
@@ -238,6 +238,7 @@ export function createZomaRouter(
         // ENG-3489: a blank or malformed body code must not hide the one the MCP link put on this URL.
         trackingCode: safeTrackingCode(req.body?.[TRACKING_CODE_PARAM]) ?? req.query[TRACKING_CODE_PARAM],
         adVisitId: safeAdVisitId(req.body?.[AD_VISIT_PARAM]) ?? req.query[AD_VISIT_PARAM],
+        aiSource: safeAiSource(req.body?.[AI_SOURCE_PARAM]) ?? req.query[AI_SOURCE_PARAM],
       }));
     } catch (error) {
       logZomaSetup({ step: 'setup_started', outcome: 'error', reason: error });

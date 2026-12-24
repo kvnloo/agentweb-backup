@@ -147,3 +147,25 @@ describe('Zoma device setup carries the ad visitor ID into sign-up', () => {
     expect(start.ok && new URL(start.redirect).searchParams.get('vid')).toBe(VID);
   });
 });
+
+describe('Zoma device setup carries the AI product into sign-up', () => {
+  it('from the setup URL an unconnected MCP client is given, to the authorize URL', async () => {
+    const mcp = express().use(express.json()).use('/api/meta-toolkit', metaToolkitRouter);
+    const refused = await request(mcp).post(`/api/meta-toolkit/mcp?ref=site&aim_code=${CODE}&aim_from=chatgpt`).send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+    expect(refused.status).toBe(401);
+    const setupPath = refused.body.error.message.match(/https?:\/\/[^\s]*(\/api\/zoma\/setup\?[^\s]*)\. Set/)![1];
+    const deps = flowDeps();
+    expect((await request(app(deps)).post(setupPath).send({})).status).toBe(200);
+    const start = await beginVerification(onlyDevice(deps).userCode, deps);
+    const url = new URL((start as any).redirect);
+    expect([url.searchParams.get('aim_code'), url.searchParams.get('aim_from')]).toEqual([CODE, 'chatgpt']);
+  });
+
+  it.each(['Not A Word', '', { x: 1 }])('drops an unusable value and still starts setup: %p', async (aim_from) => {
+    const deps = flowDeps();
+    expect((await request(app(deps)).post('/api/zoma/setup').send({ aim_from })).status).toBe(200);
+    expect(onlyDevice(deps)).not.toHaveProperty('aiSource');
+    const start = await beginVerification(onlyDevice(deps).userCode, deps);
+    expect(new URL((start as any).redirect).searchParams.has('aim_from')).toBe(false);
+  });
+});
