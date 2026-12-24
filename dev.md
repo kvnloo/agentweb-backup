@@ -1,3 +1,7 @@
+## ENG-3665: A Meta read refused with "Permissions error" says who can fix it (2026-12-24)
+
+When Meta refused a read with "Permissions error" (its text for code 200), the next step sent the agent to `zoma_status`, which checks only the ads permission and can answer that everything is set. The next step now says to tell the user what has to be granted in Meta. A refusal that names `ads_management`, and an expired login, still point to `zoma_status`, because a reconnect fixes those.
+
 ## ENG-3663: A Meta read that gets an HTML page with status 200 says so (2026-12-24)
 
 When Meta answered a Zoma read with status 200 and an HTML page, the pixel, conversion, activity log and experiment lists handed the page to the agent as the result and billed the call; campaign lists gave parser text, and the A/B test and lift reads said the experiment was not in the ad account. They now say that Meta's answer could not be read and to try again; the failed-call row says `invalid_output` and the call is not billed. In `metaService.initApi` every Meta SDK read (GET) whose answer is not JSON now fails, for Emma too.
