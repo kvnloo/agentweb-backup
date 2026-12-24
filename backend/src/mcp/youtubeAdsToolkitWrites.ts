@@ -25,7 +25,7 @@ import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { summarizeChannels, YOUTUBE_LIST_LIMIT, youtubeQueries } from '../services/youtubeAdsReadService';
 import { googleAdsFailureReason } from '../services/googleAdsOAuthErrors';
-import { formatMicros, spendCeilingRefusalMessage } from './googleToolkitWrites';
+import { formatMicros, refuseTotalBudget, spendCeilingRefusalMessage, totalBudgetEnableLine, totalBudgetMicros } from './googleToolkitWrites';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { YOUTUBE_ADS_WRITE_TOOL } from './youtubeAdsToolkitManifest';
 import { buildYouTubeCreateOperations, YOUTUBE_OPTED_OUT_AUTOMATIONS } from './youtubeAdsWriteOperations';
@@ -251,7 +251,7 @@ async function enableConditionsChanged(
     const channels = notYouTubeOnlyReason(groups);
     if (channels) return `The campaign is no longer limited to YouTube (${channels}).`;
     if (budget.explicitlyShared === true) return 'The campaign budget is now shared.';
-    if (Number(budget.amountMicros) !== before.budget) return 'The campaign budget changed since the preview.';
+    if ((totalBudgetMicros(budget) ?? Number(budget.amountMicros)) !== before.budget) return 'The campaign budget changed since the preview.';
     const sameGroups = JSON.stringify(groups.map((g) => [g.adGroup?.resourceName, g.adGroup?.status])) === JSON.stringify(before.groups);
     const sameAds = JSON.stringify(ads.map((a: any) => [a.adGroupAd?.resourceName, a.adGroupAd?.status])) === JSON.stringify(before.ads);
     return sameGroups && sameAds ? null : 'An ad group or ad changed status since the preview.';
@@ -431,6 +431,7 @@ async function runBudgetUpdate(v: Extract<ValidatedYouTubeWrite, { kind: 'budget
   const prior = budgetRows[0]?.campaignBudget;
   if (!prior) throw new MetaToolkitRefusal(`Budget ${v.resourceName} was not found in this Google Ads account. Nothing was sent.`);
   if (prior.explicitlyShared === true) throw new MetaToolkitRefusal('That is a shared budget; YouTube ads use their own budget. Change it in Google Ads. Nothing was sent.');
+  refuseTotalBudget(totalBudgetMicros(prior), oneLine(prior.name ?? v.resourceName), currency);
   const attached = await mustQuery(deps, userId, cid, youtubeWriteQueries.budgetCampaigns(cid, v.resourceName), 'the campaigns using this budget');
   const campaigns = attached.map((r: any) => r?.campaign).filter(Boolean);
   if (!campaigns.length || campaigns.some((c: any) => c.advertisingChannelType !== 'DEMAND_GEN')) {
@@ -561,8 +562,13 @@ async function runStatusUpdate(v: Extract<ValidatedYouTubeWrite, { kind: 'status
     // Fail closed: a limit that cannot see the budget never allows enabling.
     if (!budget) throw new MetaToolkitRefusal('The campaign budget could not be read, so enabling is refused. Nothing was sent.');
     if (budget.explicitlyShared === true) throw new MetaToolkitRefusal('This campaign uses a shared budget, which YouTube ads do not use. Change it in Google Ads. Nothing was sent.');
-    budgetCeiling(policy, Number(budget.amountMicros), undefined, currency, 'Enabling this would start spend at the campaign budget. ');
-    lines.push(`Budget: ${formatMicros(Number(budget.amountMicros), currency)} a day. ${DAY_NOTE}`);
+    const totalMicros = totalBudgetMicros(budget);
+    const budgetMicros = totalMicros ?? Number(budget.amountMicros);
+    const budgetLine = totalMicros !== undefined
+      ? totalBudgetEnableLine(totalMicros, oneLine(budget.name ?? campaign.campaignBudget), policy, currency)
+      : `Budget: ${formatMicros(budgetMicros, currency)} a day. ${DAY_NOTE}`;
+    budgetCeiling(policy, budgetMicros, undefined, currency, 'Enabling this would start spend at the campaign budget. ');
+    lines.push(budgetLine);
     // Landing page measurement: blocks here (no override for external callers) and again, persisted, when applied.
     const urls = [...new Set(ads.flatMap((a: any) => (Array.isArray(a.adGroupAd?.ad?.finalUrls) ? a.adGroupAd.ad.finalUrls : [])))] as string[];
     let measured: YouTubeTrackingCheck | null = null;
@@ -575,7 +581,7 @@ async function runStatusUpdate(v: Extract<ValidatedYouTubeWrite, { kind: 'status
       if (measured && !measured.ok) throw new MetaToolkitRefusal(`Blocked: the landing page cannot be shown to measure conversions. ${oneLine(measured.message, TRACKING_MESSAGE_MAX)} This check cannot be overridden through Zoma. Nothing was sent.`);
       lines.push(measured?.ok ? 'Landing page: conversion measurement detected.' : 'Landing page: the measurement check could not run just now; it runs again before this is applied and blocks if it fails.');
     }
-    state = { ...state, groups: groups.map((g) => [g.adGroup?.resourceName, g.adGroup?.status]), ads: ads.map((a: any) => [a.adGroupAd?.resourceName, a.adGroupAd?.status]), budget: Number(budget.amountMicros) };
+    state = { ...state, groups: groups.map((g) => [g.adGroup?.resourceName, g.adGroup?.status]), ads: ads.map((a: any) => [a.adGroupAd?.resourceName, a.adGroupAd?.status]), budget: budgetMicros };
     enableFacts = { groups: state.groups, ads: state.ads, budget: state.budget, budgetName: String(campaign.campaignBudget) };
   } else {
     lines.push('Status: PAUSED — stops delivery.');

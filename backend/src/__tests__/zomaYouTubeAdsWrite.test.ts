@@ -766,6 +766,27 @@ describe('enabling, pausing and budgets', () => {
     await expect(executeYouTubeAdsWrite('u1', enable(s4.crn, 'CAMPAIGN'), 'JPY', makeDeps(w4))).resolves.toMatchObject({ status: 'PREVIEW' });
   });
 
+  it('ENG-3639: a total budget is judged on its total, shown as a total, and not changed', async () => {
+    const seed = (totalAmountMicros?: string) => {
+      const w = freshWorld();
+      const c = seedCampaign(w, { amountMicros: 0 });
+      Object.assign(w.budgets.get(c.brn)!, { period: 'CUSTOM_PERIOD', totalAmountMicros });
+      return { w, c };
+    };
+    const big = seed('3000000000');
+    await expect(executeYouTubeAdsWrite('u1', enable(big.c.crn, 'CAMPAIGN'), 'USD', makeDeps(big.w))).rejects.toThrow(/3000\.00 USD in total .*100\.00 USD a day/);
+    const unread = seed();
+    await expect(executeYouTubeAdsWrite('u1', enable(unread.c.crn, 'CAMPAIGN'), 'USD', makeDeps(unread.w))).rejects.toThrow(/amount could not be read/);
+    const update = { customer_id: CID, entity_type: 'BUDGET', action: 'UPDATE', budget_resource_name: big.c.brn, amount: 30 };
+    await expect(executeYouTubeAdsWrite('u1', update, 'USD', makeDeps(big.w))).rejects.toThrow(/is a total budget/);
+    const small = seed('80000000');
+    const deps = makeDeps(small.w);
+    const { p, r } = await run(deps, enable(small.c.crn, 'CAMPAIGN'));
+    expect(p.preview).toContain("80.00 USD in total for the campaign's dates");
+    expect(p.preview).not.toContain('a day');
+    expect(r).toMatchObject({ success: true, verification: 'CONFIRMED' });
+  });
+
   it('only Demand Gen campaigns are changed here: Search is sent to google_ads_write, classic Video is read only', async () => {
     const w = freshWorld();
     const search = seedCampaign(w, { id: '400', type: 'SEARCH' });
