@@ -152,6 +152,12 @@ it("Meta's message is logged without the access token it repeats", async () => {
   expect(logged).not.toContain(token);
 });
 
+it('a refused preview is thrown without the access token Meta repeats', async () => {
+  const token = `EAA${'b'.repeat(40)}`;
+  jest.spyOn(axios, 'get').mockRejectedValueOnce(Object.assign(new Error('Request failed'), { response: { status: 400, data: { error: { message: `Malformed access token ${token}`, code: 190 } } } }));
+  await expect(metaService.generateAdPreview('t', '5', 'MOBILE_FEED_STANDARD')).rejects.toThrow('Malformed access token [redacted]');
+});
+
 it("an error in Zoma's own code is still a 500, also when it carries a Node error code", async () => {
   for (const own of [new TypeError("Cannot read properties of undefined (reading 'id')"), Object.assign(new TypeError('bad argument'), { code: 'ERR_INVALID_ARG_TYPE', structuredError: { message: 'bad argument', code: 'ERR_INVALID_ARG_TYPE' } })]) {
     jest.spyOn(metaService, 'getAdCreative').mockRejectedValueOnce(own);
