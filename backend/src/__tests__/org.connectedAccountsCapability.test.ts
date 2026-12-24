@@ -126,6 +126,7 @@ describe('GET /org/:orgId/connected-accounts — Meta ads capability (ENG-3245)'
   // ENG-3506: the refresh token is still stored, so only the mark says the login is gone.
   it.each([
     ['google_ads', 'Disconnected — please reconnect'],
+    ['meta', 'Disconnected — please reconnect'],
     ['hubspot', 'Reconnect required — HubSpot revoked the token'],
     ['twitter', 'Reconnect required — X revoked the token'],
   ])('a revoked %s login reads as disconnected, as it does in Settings', async (platform, expiry_message) => {
@@ -137,6 +138,15 @@ describe('GET /org/:orgId/connected-accounts — Meta ads capability (ENG-3245)'
     setup({ ...metaAccount('app'), platform, config });
     const healthy = await request(app).get(`/org/${ORG_ID}/connected-accounts`);
     expect(healthy.body.data.find((a: any) => a.account_id === 'act_1').status).toBeUndefined();
+  });
+
+  it('ENG-3624: a Meta ad account with a revoked login keeps its missing ads permission in the row', async () => {
+    const account = metaAccount('asset');
+    setup({ ...account, config: { ...account.config, needs_reconnect: true } });
+    const res = await request(app).get(`/org/${ORG_ID}/connected-accounts`);
+    const row = res.body.data.find((a: any) => a.account_id === 'act_1');
+    expect(row).toMatchObject({ status: 'disconnected', expiry_message: 'Disconnected — please reconnect', ads_capable: false });
+    expect(row.ad_account_access_needed).toBeUndefined(); // only a new login helps, not an ad account admin
   });
 
   it('attio needs_reconnect is a missing webhook permission, not a dead login', async () => {
