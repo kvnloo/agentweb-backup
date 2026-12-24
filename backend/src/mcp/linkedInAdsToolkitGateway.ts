@@ -75,6 +75,10 @@ export function refuseLinkedInWriteWhenNotOffered(toolName: string, writesEnable
   if (isLinkedInAdsToolkitWrite(toolName) && !writesEnabled()) throw new MetaToolkitRefusal(LINKEDIN_WRITES_NOT_AVAILABLE);
 }
 
+/** Marks every account saved from the LinkedIn login behind `account`. Never throws. */
+export const markLinkedInLoginGone = (owner: string, account: ConnectedAccount): Promise<void> =>
+  markRevokedLogin(owner, LINKEDIN_ADS_PROVIDER, (account.config as { refresh_token?: string } | undefined)?.refresh_token ? 'refresh_token' : 'access_token', account);
+
 export async function handleLinkedInAdsToolkitCall(
   caller: LinkedInAdsToolkitCaller,
   request: { toolName: string; args?: any; sessionId?: string; userAgent?: string },
@@ -117,7 +121,7 @@ export async function handleLinkedInAdsToolkitCall(
   const ownerUserId = String((resolved.account as { userId?: string }).userId ?? caller.userId);
 
   const reconnect = async (message: string, loginGone: boolean) => {
-    if (loginGone) await markRevokedLogin(ownerUserId, LINKEDIN_ADS_PROVIDER, cfg.refresh_token ? 'refresh_token' : 'access_token', resolved.account);
+    if (loginGone) await markLinkedInLoginGone(ownerUserId, resolved.account);
     return deps.accessError(message, { error: 'authorization_expired', platform: 'linkedin_ads' });
   };
 
