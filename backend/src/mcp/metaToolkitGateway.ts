@@ -13,8 +13,9 @@
  * only. No new table, key or persistence model (data-plane gate respected).
  */
 import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, metaGraphCode, redactMetaToken } from '../utils/metaReadErrorClass';
+import { noteMetaLoginGone } from './metaLogin';
 import { describeMetaError, metaErrorFields, metaFailureReason, noAnswerInReadResult, noAnswerReason, readableReadFailure } from '../utils/metaErrorDetail';
-import { META_LIMITED_STATUS, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
+import { META_LIMITED_STATUS, metaToolkitLimit, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { mcpOAuthService } from './oauth/oauthService';
 import {
@@ -693,13 +694,15 @@ function failedReadRefusal(error: any): unknown {
   return new MetaToolkitRefusal(message, metaFailureReason(error));
 }
 
-/** ENG-3662: a creative, ad set or ad list that Meta refused says what to do and why it failed, as a campaign list does. */
+/** ENG-3662, ENG-3666: a read whose failed result carries Meta's error says what to do and why it failed, as a campaign list does. */
 function refusedListResult(result: any): any {
   if (result?.success !== false || result.errorClass || metaGraphCode({ error: result.details }) === undefined) return result;
   const { kind, errorClass, tokenInvalid } = classifyMetaReadFailure({ status: result.code, structuredError: result.details, message: result.message });
   const hint = kind === 'credential' ? (tokenInvalid ? META_RECONNECT_MESSAGE : META_PERMISSION_MESSAGE)
     : kind === 'transient' ? 'Meta is temporarily unavailable or throttling; try again shortly.' : '';
-  return { ...result, message: hint ? `${result.message}. ${hint}` : result.message, errorClass, errorType: kind === 'credential' ? 'configuration' : kind };
+  // Without Meta's code when it is temporary, as in failedReadRefusal.
+  const said = kind === 'transient' ? result.details.message ?? result.message : result.message;
+  return { ...result, message: hint ? `${said}. ${hint}` : said, errorClass, errorType: kind === 'credential' ? 'configuration' : kind };
 }
 
 /** ENG-3662: a read that needs the user to fix the Meta connection throws a message written for the user; never answer an internal error. */
@@ -753,7 +756,9 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   const meter = async (platform?: string, result?: unknown) => {
     metered = true;
     if (result !== undefined && !isBillableResult(result)) {
-      const noAnswer = platform === 'meta' ? noAnswerInReadResult(result) : undefined;
+      // ENG-3673: a handler that caught the rate limit returns a failure without a reason, or with a wrong one.
+      const limited = metaToolkitLimit();
+      const noAnswer = platform === 'meta' && !limited ? noAnswerInReadResult(result) : undefined;
       // Not metered and not counted as usage, but still audited: any call that failed in-band (read or write) leaves a row.
       void Promise.resolve()
         .then(() =>
@@ -768,7 +773,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
             ...(caller.databricksOrigin ? { clientType: 'databricks' as const } : {}),
             sessionId: request.sessionId,
             userAgent: request.userAgent,
-            ...failedCallReason(result),
+            ...failedCallReason(limited ? { errorCode: 'rate_limit', code: limited[META_LIMITED_STATUS] } : result),
             ...(noAnswer ? { errorCode: noAnswer } : {}),
           }),
         )
@@ -1029,9 +1034,19 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       || isMetaEventSourceWrite(request.toolName) || isMetaCatalogFeedWrite(request.toolName)
         || isMetaExperimentWrite(request.toolName) || isMetaBoostTool(request.toolName);
   let chosenAccount: ChosenAdAccount | undefined;
+  let usedAccountId: string | undefined;
+  // ENG-3623: a call Meta refused because the login is gone also marks the connection, so zoma_status asks for a reconnect.
+  const noteLoginGone = async (failure: unknown) => {
+    if (usedAccountId === undefined) return;
+    await noteMetaLoginGone(failure, caller.userId, async () => {
+      const used = resolveProviderAccount(META_PROVIDER, await deps.listAccounts(caller.userId), usedAccountId, deps.now(), caller.userId);
+      return used.ok ? used.account : undefined;
+    });
+  };
   const answer: any = await withMetaToolkitBackoff(metaWrite, deps.sleep, async () => {
   const { accountId, chosen } = await selectMetaToolkitAdAccount(caller.userId, args.account_id, deps);
   chosenAccount = chosen;
+  usedAccountId = accountId;
   if (audienceTool || toolAcceptsAccountId(toolName)) args.account_id = accountId;
 
   // ENG-3134: reporting on the resolved (owned, usable) account with that connection's own token.
@@ -1190,12 +1205,14 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   if (!guardedWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'meta', toolName });
   return stripCredentials(result);
   }).catch(async (thrown) => {
+    await noteLoginGone(thrown);
     const error = metaWrite ? thrown : connectionRefusal(request.toolName === 'call_meta_marketing_api' ? failedReadRefusal(thrown) : thrown);
     // ENG-3638: a call Meta refused or never answered can be thrown, so it is recorded here. Zoma's own refusals are not failures.
     const failure = error instanceof MetaToolkitRefusal ? error.failure : metaErrorFields(error) || noAnswerReason(error) ? metaFailureReason(error) : undefined;
     if (failure?.errorCode && !metered) await meter('meta', { success: false, ...failure });
     throw error;
   });
+  await noteLoginGone(answer);
   // A thrown rate limit comes back as an answer, after the metering above was skipped.
   if (answer?.rate_limited === true && !metered) await meter('meta', { ...answer, errorCode: 'rate_limit', code: answer[META_LIMITED_STATUS] });
   return chosenAccount && answer && typeof answer === 'object' && !Array.isArray(answer)

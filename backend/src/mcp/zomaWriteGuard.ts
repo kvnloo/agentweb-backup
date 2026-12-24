@@ -10,6 +10,7 @@
  * verifies and consumes tokens only.
  */
 import crypto from 'crypto';
+import { META_READ_REFUSAL, type metaReadRefusal } from '../utils/metaReadErrorClass';
 import { reviewFromPreviewLines, type ChangeReview } from './zomaChangeReview';
 
 export const PREVIEW_TOKEN_TTL_MS = 15 * 60 * 1000;
@@ -119,9 +120,10 @@ export function isOutcomeUnknownFailure(result: any): boolean {
 /** ENG-3616: why a call failed, as a plain code and an HTTP status. Anything that could be text is left out. */
 export function failedCallReason(result: unknown): { errorCode?: string; httpStatus?: number } {
   const r = (result && typeof result === 'object' ? result : {}) as Record<string, unknown>;
-  const errorCode = [r.errorClass, r.errorCode, r.errorType, r.error_type, r.authError === true ? 'auth' : undefined]
+  const refusal = (r as ReturnType<typeof metaReadRefusal>)[META_READ_REFUSAL];
+  const errorCode = [r.errorClass, r.errorCode, r.errorType, r.error_type, r.authError === true ? 'auth' : undefined, refusal?.errorClass]
     .find((v): v is string => typeof v === 'string' && /^(?!.*\d{4})[A-Za-z][A-Za-z0-9_]{0,59}$/.test(v)); // four digits in a row could be an id
-  const status = r.code;
+  const status = r.code ?? refusal?.status;
   const httpStatus = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
   return { errorCode, httpStatus };
 }

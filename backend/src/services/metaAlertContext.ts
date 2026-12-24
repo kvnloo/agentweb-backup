@@ -26,6 +26,8 @@
  * entire card exists to eliminate.
  */
 
+import { metaErrorForLog } from '../utils/metaReadErrorClass';
+
 const TAG = '[Alert Context]';
 
 /**
@@ -93,7 +95,7 @@ async function attempt<T>(label: string, fn: () => Promise<T>): Promise<T | unde
       }),
     ]);
   } catch (error: any) {
-    console.warn(`${TAG} could not resolve ${label}: ${error?.message}`);
+    console.warn(`${TAG} could not resolve ${label}: ${metaErrorForLog(error?.message)}`);
     return undefined;
   } finally {
     // Without this an abandoned timer keeps the event loop alive for its full duration.
