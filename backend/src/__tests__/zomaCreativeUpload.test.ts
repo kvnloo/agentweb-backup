@@ -120,6 +120,43 @@ describe('zoma_prepare_upload', () => {
   });
 });
 
+describe('valid names and links that used to fail (ENG-3647)', () => {
+  it.each([
+    ['图片.png', 'file.png', 'image/png'],
+    ['фото.JPG', 'file.JPG', 'image/jpeg'],
+    ['C:\\Видео\\ролик.mp4', 'file.mp4', 'video/mp4'],
+    ['图片 1.png', '_1.png', 'image/png'],
+    ['图片.hero.png', 'hero.png', 'image/png'],
+  ])('prepares %s', async (filename, stored, type) => {
+    const r = await prepareZomaUpload(USER, { filename }, deps());
+    expect(r.file_url.split('/').pop()).toBe(stored);
+    expect(r.headers['Content-Type']).toBe(type);
+  });
+
+  it.each(['.png', '图片', '图片.exe', '图片.'])('still refuses %s', async (filename) => {
+    await expect(prepareZomaUpload(USER, { filename }, deps())).rejects.toThrow(/filename must end in one of/);
+  });
+
+  it.each([
+    ['UPLOAD_IMAGE', 'image_url', 'uploadImage', 'https://cdn.example.com/50%off.png'],
+    ['UPLOAD_VIDEO', 'video_url', 'uploadVideo', 'https://cdn.example.com/100%.mp4'],
+  ] as const)('%s takes a public link with a stray %%', async (action, param, dep, url) => {
+    const d = deps();
+    expect(await executeMetaToolkitCreative(USER, call(action, { [param]: url }), d)).toMatchObject({ success: true });
+    expect(d.probeUrl).toHaveBeenCalledWith(url);
+    expect(d[dep]).toHaveBeenCalledWith(USER, url, ACCOUNT);
+  });
+
+  it('a stray % in a private link or in our own storage is refused, not an error', async () => {
+    const run = (image_url: string, over = {}) => executeMetaToolkitCreative(USER, call('UPLOAD_IMAGE', { image_url }), deps(over));
+    await expect(run('https://10.0.0.5/50%off.png')).rejects.toThrow(/public address/);
+    for (const base of [`https://${BUCKET}.s3.amazonaws.com`, `https://s3.us-west-2.amazonaws.com/${BUCKET}`]) {
+      await expect(run(`${base}/users/other/zoma-uploads/1/50%off.png`)).rejects.toThrow(/not uploaded by this account/);
+      await expect(run(`${base}/users/${USER}/zoma-uploads/1/50%off.png`, { headObject: jest.fn().mockResolvedValue(null) })).rejects.toThrow(/not found/);
+    }
+  });
+});
+
 describe('a media upload Meta rejects names the step (ENG-3501)', () => {
   it.each([
     ['UPLOAD_IMAGE', { image_url: 'https://cdn.higgsfield.ai/a.png' }, 'uploadImage', 'UPLOAD IMAGE'],
