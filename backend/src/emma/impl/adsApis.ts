@@ -658,11 +658,13 @@ export async function callMetaAdsInsightsApiWrapper(
 
       // Polling Engine
       let attempts = 0;
-      const maxAttempts = 60;
+      // ENG-3694: Meta often finishes in 3 to 5 seconds, so check at 2, 5 and 10 seconds, then every 10 for up to 10 minutes.
+      const firstDelaysMs = [2000, 3000, 5000];
+      const maxAttempts = 62;
       // ENG-1908: see sandboxAwarePollDelayMs — a sandbox account's report is
       // already complete the instant it's created, so it never waits the real delay.
-      const pollDelayMs = sandboxAwarePollDelayMs(accessToken, 10000);
       while (attempts < maxAttempts) {
+        const pollDelayMs = sandboxAwarePollDelayMs(accessToken, firstDelaysMs[attempts] ?? 10000);
         attempts++;
         await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
         const statusRes = await axios.get(`${baseUrl}/${rid}`, {
