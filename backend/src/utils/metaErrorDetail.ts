@@ -110,7 +110,7 @@ export function rethrownMetaError(error: any): Error {
 export function unansweredChangeReason(failure: any): { errorCode?: string; code?: number } {
   const reason = metaFailureReason(failure);
   if (reason.code === 408) return { errorCode: 'timeout', code: 408 };
-  if (reason.errorCode) return reason;
+  if (reason.errorCode || isAwsError(failure)) return reason;
   const text = `${failure?.error ?? ''} ${failure?.message ?? ''}`;
   if (/time(d )?out|ETIMEDOUT|ECONNABORTED/i.test(text)) return { errorCode: 'timeout' };
   if (/network error|socket hang up|ECONNRESET|EPIPE|EAI_AGAIN/i.test(text)) return { errorCode: 'network_error' };

@@ -61,6 +61,7 @@ it.each([
   ["an SDK call without an answer, which doesn't say how it ended", failed({ error: 'Summer sale: The request was made but no response was received' }), 'no_response', undefined],
   ['an HTTP 408 from Meta', failed({ error: 'Summer sale', code: 408 }), 'timeout', 408],
   ['a server error from Meta', failed({ error: 'Summer sale', code: 500 }), 'upstream_5xx', 500],
+  ['our own database timing out', async () => { throw Object.assign(new Error('Summer sale: Connection timed out after 120000ms'), { code: 'TimeoutError', name: 'TimeoutError' }); }, undefined, undefined],
   ['an error without a known cause', async () => { throw new Error('Summer sale'); }, undefined, undefined],
 ])('records why a change is UNCONFIRMED: %s', async (_label, dispatch, errorCode, httpStatus) => {
   const { answer, row } = await pause(dispatch as () => Promise<any>);
