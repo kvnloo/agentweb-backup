@@ -140,6 +140,19 @@ describe('call_meta_ads_insights_api', () => {
     expect(sent.map((s) => s.method)).toEqual(['POST', 'GET', 'GET']);
   });
 
+  it('starts an accepted report once when it comes with usage at 95%', async () => {
+    answers = [{ ...started, usage: 95 }, { status: 200, body: { async_status: 'Job Completed' } }, { status: 200, body: { data: [row] } }];
+    expect(await call('call_meta_ads_insights_api', args)).toContain('12.50');
+    expect(sent.filter((s) => s.method === 'POST')).toHaveLength(1);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('keeps the reason for a refused start that is not a rate limit, with usage at 95%', async () => {
+    answers = [{ status: 400, body: { error: { code: 100, message: 'Bad field' } }, usage: 95 }];
+    expect(await call('call_meta_ads_insights_api', args)).toContain('Bad field');
+    expect(sent).toHaveLength(1);
+  });
+
   it('returns the rows when the second start works', async () => {
     answers = [limit(400, 17), started, { status: 200, body: { async_status: 'Job Completed' } }, { status: 200, body: { data: [row] } }];
     expect(await call('call_meta_ads_insights_api', args)).toContain('12.50');
