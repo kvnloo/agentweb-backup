@@ -107,6 +107,7 @@ export function rethrownMetaError(error: any): Error {
 /** ENG-3645: why a change got no definite answer. Emma's handler keeps a transport failure only in its text, so that is read last. */
 export function unansweredChangeReason(failure: any): { errorCode?: string; code?: number } {
   const reason = metaFailureReason(failure);
+  if (reason.code === 408) return { errorCode: 'timeout', code: 408 };
   if (reason.errorCode) return reason;
   const text = `${failure?.error ?? ''} ${failure?.message ?? ''}`;
   if (/time(d )?out|ETIMEDOUT|ECONNABORTED/i.test(text)) return { errorCode: 'timeout' };
