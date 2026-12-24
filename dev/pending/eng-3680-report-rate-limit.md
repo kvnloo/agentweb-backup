@@ -8,3 +8,6 @@ accepted start comes with high usage. A new Meta read that uses POST needs the s
 `zoma_ads_report` used plain `fetch`, which the backoff can't see. It now goes through `toolkitMetaFetch` with
 `onlyRefusals`: the backoff also fires on a good answer when Meta's usage header is at 90% or more, and a finished
 report would be thrown away for it. Outside a tool call (weekly email) `toolkitMetaFetch` is a plain fetch.
+
+The wait before the second try is now at most 20 seconds for every Meta read, not 30. A client that gave up at 30
+seconds never saw the answer, and calling again sent Meta two more requests.

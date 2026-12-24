@@ -85,7 +85,7 @@ describe('zoma_ads_report', () => {
     answers = [limit(status, code)];
     expectLimited(await call('zoma_ads_report', {}), status);
     expect(sent).toHaveLength(2);
-    expect(sleep).toHaveBeenCalledTimes(1);
+    expect(sleep.mock.calls).toEqual([[20_000]]); // leaves 10 seconds for a client that gives up at 30
   });
 
   it('returns the report when the second try works', async () => {

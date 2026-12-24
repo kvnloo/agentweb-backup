@@ -3,7 +3,8 @@ import axios from 'axios';
 import { parseBusinessUseCaseUsage } from './metaBusinessUsage';
 
 export const META_TOOLKIT_BUC_THRESHOLD_PCT = 90;
-export const META_TOOLKIT_MAX_BACKOFF_MS = 30_000;
+/** Under 30 seconds, so a client that gives up at 30 still gets the answer instead of calling again (ENG-3680). */
+export const META_TOOLKIT_MAX_BACKOFF_MS = 20_000;
 const context = new AsyncLocalStorage<{
   write: boolean; writeSent?: boolean; retried: boolean; waiting?: Promise<void>; limited?: ReturnType<typeof limitedResult>;
   sleep: (ms: number) => Promise<void>;
