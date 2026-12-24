@@ -68,7 +68,7 @@ const accepted = { status: 200, body: { report_run_id: '9' } };
 const jobStatus = (async_status: string) => ({ status: 200, body: { async_status } });
 
 const REFUSED: [string, Record<string, unknown>, string][] = [
-  ['fields that are not a list', { fields: 'spend' }, 'fields array is required'],
+  ['fields that are not a list', { fields: { spend: true } }, 'fields array is required'],
   ['no known field', { fields: ['spendd'] }, 'Invalid insights fields requested: spendd'],
   ['an unknown breakdown', { breakdowns: ['planet'] }, 'Invalid breakdowns requested: planet'],
   ['an unknown action breakdown', { action_breakdowns: ['planet'] }, 'Invalid action_breakdowns requested: planet'],
