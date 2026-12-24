@@ -23,7 +23,7 @@ import {
   summarizePartialFailure,
   type ConversionUploadFailure,
 } from '../utils/googleAdsOfflineConversions';
-import { googleAdsErrorCodes } from './googleAdsOAuthErrors';
+import { googleAdsErrorCodes, googleAdsFailureReason } from './googleAdsOAuthErrors';
 import { assertBidTargetIsAddressable } from './googleAdsBidTargets';
 import { rethrowWithoutRequest, scrubRequestSecrets } from '../utils/scrubHttpError';
 
@@ -154,6 +154,8 @@ export interface GoogleAdsServingReport {
   state: GoogleAdsServingState;
   campaigns: GoogleAdsServingCampaign[];
   blockers: GoogleAdsServingBlocker[];
+  /** ENG-3637: why Google failed a read, as its short code and HTTP status. Absent when every read was answered. */
+  failure?: { errorCode?: string; code?: number };
 }
 
 /**
@@ -191,6 +193,10 @@ export class GoogleAdsService {
     const blocker = (state: GoogleAdsServingState, entityId: string, reason: string, adGroupId?: string): GoogleAdsServingBlocker =>
       ({ state, entityId, reason, ...(adGroupId ? { adGroupId } : {}) });
     const assert = (condition: unknown, reason: string): void => { if (!condition) throw new Error(reason); };
+    const keepFailure = (error: unknown): void => {
+      const failure = (error as { isGoogleAdsAuthError?: boolean } | null)?.isGoogleAdsAuthError ? { errorCode: 'auth' } : googleAdsFailureReason(error);
+      if (!report.failure && Object.values(failure).some(Boolean)) report.failure = failure;
+    };
     const id = (value: unknown): value is string => typeof value === 'string' && /^\d+$/.test(value);
     const number = (value: unknown): number => {
       assert((typeof value === 'string' && /^\d+$/.test(value)) || typeof value === 'number', 'Missing or malformed numeric evidence');
@@ -320,6 +326,7 @@ export class GoogleAdsService {
           result.blockers = result.adGroups.flatMap((g) => g.blockers);
           result.state = rollup(result.adGroups.map((g) => g.state));
         } catch (error) {
+          keepFailure(error);
           const reason = error instanceof Error ? error.message : 'API or permission failure';
           result.blockers.push(blocker('UNVERIFIED', campaign.id, reason));
           for (const path of result.adGroups) {
@@ -335,6 +342,7 @@ export class GoogleAdsService {
       report.blockers = report.campaigns.flatMap((c) => c.blockers);
       if (!report.campaigns.length) report.blockers.push(blocker('UNVERIFIED', customerId, 'No campaigns returned'));
     } catch (error) {
+      keepFailure(error);
       report.state = 'UNVERIFIED';
       report.blockers.push(blocker('UNVERIFIED', customerId, error instanceof Error ? error.message : 'API or permission failure'));
     }
