@@ -387,6 +387,7 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
             message: `UNCONFIRMED: the create request failed without a definite answer from Google Ads (${oneLine(googleReason(error), REASON_SNIPPET_MAX)}), `
               + `so the campaign "${p.name}" may or may not exist${found?.length ? ' (a campaign with that name now exists: check it)' : ''}. `
               + 'It is one atomic request, so there is nothing half created. Do not retry blindly: list the YouTube campaigns first.',
+            ...googleAdsFailureReason(error),
           };
         }
         return failed(`Google Ads rejected the create request, so nothing was created: ${googleReason(error)}`, googleAdsFailureReason(error));
@@ -493,6 +494,7 @@ async function dispatchUpdate(deps: YouTubeWriteDeps, userId: string, cid: strin
         success: false, verification: 'UNCONFIRMED' as WriteVerification,
         message: `UNCONFIRMED: the ${what} failed without a definite answer from Google Ads (${oneLine(googleReason(error), REASON_SNIPPET_MAX)}), `
           + 'so it may or may not have been applied. Do not retry blindly: read the current state first.',
+        ...googleAdsFailureReason(error),
       };
     }
     return failed(`Google Ads rejected the ${what}: ${googleReason(error)}`, googleAdsFailureReason(error));
