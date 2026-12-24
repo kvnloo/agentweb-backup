@@ -1,3 +1,15 @@
+## ENG-3671: Meta says "missing permissions" for a wrong ID too (2026-12-24)
+
+Meta answers an ID it can't load with one text (code 100, subcode 33): "Object with ID ... does not exist, cannot be loaded due to missing permissions, ...". `zomaNextStep.ts` matched the word "permission" and told the agent that no field was wrong. It now says to correct the field, except for an ad account ID (`act_...`), which comes from the connection.
+
+## ENG-3668: Meta access tokens stay out of the backend log (2026-12-24)
+
+When Meta refused a call, some log lines printed the whole error. An SDK error holds its request URL and an axios error its request settings, and both have the access token in them. The Meta log lines in `agentModeService.ts`, `emma/impl/adsApis.ts` and `metaService.ts` now go through `metaErrorForLog`, which cuts the token out and keeps the rest of the error. Use it for any new line that logs a Meta error.
+
+## ENG-3666: Four more Meta reads say why Meta refused them (2026-12-24)
+
+When Meta refuses `meta_ads_read` GET on `AD`, LIST on `PAGE`, SEARCH on `TARGETING` or LIST on `DATASET`, the failed-call row now has a reason and Meta's HTTP status. The answer says what to do (reconnect, ask for the permission, or try again), as a campaign list does. Before, the row had no reason.
+
 ## ENG-3664: The record of an unconfirmed Google, YouTube, X or LinkedIn change says why (2026-12-24)
 
 When one of these platforms gives no definite answer to a Zoma change, the UNCONFIRMED write row now holds the same short code and HTTP status a failed-call row holds for that platform, as Meta changes do since ENG-3645. The verdict, message and billing are unchanged. A change the platform accepted but that we could not read back still has no reason.
