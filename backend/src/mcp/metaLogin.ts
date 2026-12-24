@@ -34,10 +34,11 @@ async function loginIsGone(token: string): Promise<boolean> {
 }
 
 /** Whether a failed call (what it threw, or a `success: false` result) says Meta refused the login: by code, or by its text. */
-function saysLoginRefused(failure: any): boolean {
-  if (!(failure instanceof Error) && failure?.success !== false) return false;
-  const codes = [metaGraphCode(failure), metaGraphCode(failure.details), Number(failure.metaErrorCode)];
-  return codes.includes(190) || LOGIN_REFUSED.test([failure.error, failure.message].filter((v) => typeof v === 'string').join(' '));
+function saysLoginRefused(failure: unknown): boolean {
+  const f = failure as { success?: unknown; error?: unknown; message?: unknown; details?: unknown; metaErrorCode?: unknown } | null | undefined;
+  if (!f || (!(failure instanceof Error) && f.success !== false)) return false;
+  if ([metaGraphCode(f), metaGraphCode(f.details), Number(f.metaErrorCode)].includes(190)) return true;
+  return LOGIN_REFUSED.test([f.error, f.message].filter((v) => typeof v === 'string').join(' '));
 }
 
 /** Marks the login behind `account` when `failure` says Meta refused it and Meta confirms that it is gone. Never throws. */
