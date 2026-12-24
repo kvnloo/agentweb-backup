@@ -9,6 +9,7 @@ jest.mock('../../services/connectedAccountsDb', () => ({ getAccountsByUserIdIncl
 jest.mock('../../services/journeyMilestones', () => ({ noteProductUse: jest.fn(), zomaMilestone: jest.fn() }));
 
 import http from 'http';
+import axios from 'axios';
 import express from 'express';
 import request from 'supertest';
 import { FacebookAdsApi } from 'facebook-nodejs-business-sdk';
@@ -17,6 +18,7 @@ import type { MetaToolkitGatewayDeps } from '../metaToolkitGateway';
 import { executeMetaToolkitCall } from '../metaToolkitManifest';
 import { isOutcomeUnknownFailure } from '../zomaWriteGuard';
 import { agentModeService } from '../../services/agentModeService';
+import { metaService } from '../../services/metaService';
 import { markUnreadableMetaAnswer, readableReadFailure } from '../../utils/metaErrorDetail';
 import router from '../../routes/metaToolkit';
 
@@ -98,6 +100,25 @@ it('a creative read that Meta never answers says so and leaves a row', async () 
   const res = await call('meta_ads_read', { action: 'GET', entity_type: 'AD_CREATIVE', params: { creative_id: '5' } });
   expect([res.status, res.body.error]).toEqual([400, 'Meta did not answer this read. Try it again shortly.']);
   expect(rows()).toEqual([['no_response', undefined]]);
+});
+
+it("a creative read that passes Zoma's own time limit counts as a timeout", async () => {
+  jest.spyOn(metaService, 'getAdCreative').mockRejectedValueOnce(new Error('Meta ad creative did not respond within 30000ms'));
+  const res = await call('meta_ads_read', { action: 'GET', entity_type: 'AD_CREATIVE', params: { creative_id: '5' } });
+  expect([res.status, res.body.error]).toEqual([400, 'Meta did not answer this read. Try it again shortly.']);
+  expect(rows()).toEqual([['timeout', undefined]]);
+});
+
+it.each([
+  ['an HTML 200', () => Promise.resolve({ data: '<html></html>' })],
+  ['an HTML 502', () => Promise.reject(Object.assign(new Error('Request failed with status code 502'), { response: { status: 502, data: '<html></html>' } }))],
+  ['a cut-off answer', () => Promise.reject(Object.assign(new Error('stream has been aborted'), { response: { status: 200 } }))],
+])('an ad preview that gets %s says the answer could not be read', async (_kind, answerPreview) => {
+  jest.spyOn(metaService, 'getAdCreative').mockResolvedValueOnce({ id: '5', account_id: '123' } as any);
+  jest.spyOn(axios, 'get').mockImplementationOnce(answerPreview as any);
+  const res = await call('meta_ads_read', { action: 'PREVIEW', entity_type: 'AD_CREATIVE', params: { creative_id: '5', ad_format: 'MOBILE_FEED_STANDARD' } });
+  expect([res.status, res.body.error]).toEqual([400, UNREADABLE]);
+  expect(rows()).toEqual([['invalid_output', undefined]]);
 });
 
 it.each(READS)('%s %j: a refusal from Meta keeps its message', async (tool, args) => {

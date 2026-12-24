@@ -126,11 +126,11 @@ export function noAnswerInReadResult(result: any): 'timeout' | 'network_error' |
   if (result?.success !== false || result.code !== undefined) return undefined;
   const text = String(result.error ?? '');
   if (/^The request was made but no response was received$/.test(text)) return 'no_response';
-  if (/^timeout of \d+ms exceeded$|^The operation was aborted due to timeout$/.test(text)) return 'timeout';
+  if (/^Meta .+ did not respond within \d+ ?ms|^timeout of \d+ms exceeded$|^The operation was aborted due to timeout$/.test(text)) return 'timeout';
   return /^fetch failed$/.test(text) ? 'network_error' : undefined;
 }
 
-const UNREADABLE_ANSWER_TEXT = "Meta's answer could not be read";
+export const UNREADABLE_ANSWER_TEXT = "Meta's answer could not be read";
 
 /**
  * ENG-3659: on an answer that was cut off or is not JSON, Meta's SDK throws while it builds its own error, so the caller got
