@@ -7,6 +7,8 @@ jest.mock('../oauth/oauthService', () => ({ mcpOAuthService: { validateAccessTok
 jest.mock('../../services/connectedAccountsDb', () => ({ getAccountsByUserIdIncludingOrgShared: jest.fn() }));
 jest.mock('../../services/journeyMilestones', () => ({ noteProductUse: jest.fn(), zomaMilestone: jest.fn() }));
 
+import http from 'http';
+import type { AddressInfo } from 'net';
 import axios from 'axios';
 import { agentModeService } from '../../services/agentModeService';
 import { noAnswerReason } from '../../utils/metaErrorDetail';
@@ -19,7 +21,7 @@ const realAdapter = axios.defaults.adapter;
 beforeEach(() => { jest.spyOn(agentModeService as any, 'getMetaCredentials').mockResolvedValue({ accountId: '123', accessToken: 'secret-token' }); });
 afterEach(() => { global.fetch = realFetch; axios.defaults.adapter = realAdapter; jest.restoreAllMocks(); });
 
-async function call(toolName: string, args: Record<string, unknown> = {}) {
+async function call(toolName: string, args: Record<string, unknown> = {}, overrides: Record<string, unknown> = {}) {
   const recordFailure = jest.fn().mockResolvedValue(true);
   const recordUsage = jest.fn();
   const reportBillableCall = jest.fn();
@@ -28,7 +30,7 @@ async function call(toolName: string, args: Record<string, unknown> = {}) {
     validateApiKey, validateOAuthToken: jest.fn(),
     listAccounts: jest.fn().mockResolvedValue(ACCOUNTS), execute: jest.fn(), recordUsage, recordFailure, reportBillableCall,
     metaCatalogsEnabledFor: async () => true, unavailableToolMessage: () => null,
-    now: () => NOW, sleep: async () => undefined, rateLimiter: { check: () => ({ allowed: true, remaining: 1, resetInMs: 0 }) },
+    now: () => NOW, sleep: async () => undefined, rateLimiter: { check: () => ({ allowed: true, remaining: 1, resetInMs: 0 }) }, ...overrides,
   } as unknown as MetaToolkitGatewayDeps;
   const outcome: any = await handleMetaToolkitCall({ authorization: 'Bearer aw_k', toolName, args }, deps).catch((error) => error);
   await new Promise((r) => setImmediate(r));
@@ -72,6 +74,23 @@ it.each([
   global.fetch = jest.fn().mockRejectedValue(error) as any;
   const { outcome, rows } = await call('zoma_ads_report');
   expect(outcome).toBe(error);
+  expect(rows).toEqual([]);
+});
+
+it.each([
+  ['a timeout', (url: string) => ({ endpoint: url, httpOptions: { timeout: 50 } })],
+  ['a refused connection', () => ({ endpoint: 'http://127.0.0.1:1' })],
+])('records nothing when our own database call ends with %s', async (_label, options) => {
+  const server = http.createServer(() => undefined); // accepts the call and never answers
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { DynamoDB } = jest.requireActual('aws-sdk'); // jest replaces it everywhere else
+  const db = new DynamoDB({ region: 'us-west-2', accessKeyId: 'x', secretAccessKey: 'x', maxRetries: 0, ...options(`http://127.0.0.1:${(server.address() as AddressInfo).port}`) });
+  const listAccounts = jest.fn(() => db.listTables().promise());
+  const { outcome, rows } = await call('zoma_ads_report', {}, { listAccounts });
+  server.closeAllConnections();
+  server.close();
+  expect(listAccounts).toHaveBeenCalled();
+  expect(outcome).toBeInstanceOf(Error);
   expect(rows).toEqual([]);
 });
 
