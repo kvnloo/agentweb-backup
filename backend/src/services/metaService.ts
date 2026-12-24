@@ -12,6 +12,7 @@ import * as crypto from 'crypto';
 import { MetaAdAccount, MetaPage } from '../types/meta';
 import { INTEGRATION_CONFIG } from '../config/integrations';
 import { getMetaCredentials } from '../utils/secretsManager';
+import { markUnreadableMetaAnswer } from '../utils/metaErrorDetail';
 import { buildUtmSpec, readUtmKeys, utmQueryString, mergeUtmIntoQueryString, utmKeysInQueryString } from '../utils/adUtm';
 
 /** One conversion for agent major-unit inputs and Meta minor-unit read-backs. */
@@ -424,6 +425,7 @@ export class MetaService {
    * Handle SDK errors
    */
   private handleError(error: any, context?: string): void {
+    markUnreadableMetaAnswer(error);
     if (context) {
       console.error(`[MetaAdsError] --- START ERROR LOG ---`);
       console.error(`[MetaAdsError] Context: ${context}`);
