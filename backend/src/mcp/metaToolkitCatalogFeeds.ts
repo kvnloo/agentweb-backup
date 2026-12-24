@@ -26,6 +26,7 @@
  * confirm. Every write is read back from Meta; only CONFIRMED is success.
  */
 import { getJwtSecret } from '../config/jwt';
+import { metaFailureReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
 import {
@@ -253,7 +254,7 @@ export async function runMetaCatalogFeedTool(
       const unknown = error?.outcomeUnknown === true || (error?.outcomeUnknown === undefined && !error?.metaError);
       return unknown
         ? { success: false, verification: 'UNCONFIRMED' as WriteVerification, ...extra, message: `UNCONFIRMED: the ${what} failed without a definite answer from Meta (${metaMessage(error)}). Check it before retrying.` }
-        : { status: 'FAILED', success: false, ...extra, message: `Meta refused the ${what}: ${metaMessage(error)}.` };
+        : { status: 'FAILED', success: false, ...extra, message: `Meta refused the ${what}: ${metaMessage(error)}.`, ...metaFailureReason(error) };
     }
     let verification: WriteVerification;
     let id = (extra.id as string | undefined) ?? (response?.id ? String(response.id) : undefined);

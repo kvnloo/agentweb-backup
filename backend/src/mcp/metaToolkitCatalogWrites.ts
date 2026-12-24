@@ -26,6 +26,7 @@
  * No storage: tokens are single-use per process, like the other Zoma writes.
  */
 import { getJwtSecret } from '../config/jwt';
+import { metaFailureReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
 import { targetingApplied } from './metaToolkitWrites';
@@ -408,7 +409,7 @@ export async function runMetaCatalogWriteTool(
         success: false, verification: 'UNCONFIRMED' as WriteVerification, id,
         message: `UNCONFIRMED: the ${what} failed without a definite answer from Meta (${metaMessage(error)}), so it may or may not have been applied. Do not report this as done and do not retry blindly — check it first.`,
       }
-    : { status: 'FAILED', success: false, id, message: `Meta refused the ${what}: ${metaMessage(error)}.` });
+    : { status: 'FAILED', success: false, id, message: `Meta refused the ${what}: ${metaMessage(error)}.`, ...metaFailureReason(error) });
 
   switch (name) {
     case 'meta_get_suggested_filter': {

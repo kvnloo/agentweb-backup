@@ -28,6 +28,7 @@
  */
 import { getJwtSecret } from '../config/jwt';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
+import { metaFailureReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { assertAdsManagementGranted } from './metaToolkitWrites';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
@@ -325,7 +326,7 @@ async function sendUsers(ctx: Ctx, audienceId: string, ids: HashedIdentifiers, r
       const r = await ctx.deps.users(ctx.userId, ctx.accountId, audienceId, schema, chunk, remove);
       if (!r?.success) {
         if (isTermsNotAccepted(String(r?.message ?? ''))) return { terms: true as const, sent, received };
-        return { failed: String(r?.message || 'Meta did not accept the identifiers.'), unknown: isOutcomeUnknownFailure(r), sent, received, invalid };
+        return { failed: String(r?.message || 'Meta did not accept the identifiers.'), reason: metaFailureReason(r), unknown: isOutcomeUnknownFailure(r), sent, received, invalid };
       }
       if (r.received === undefined || !Number.isFinite(r.received)) countsKnown = false;
       else received += r.received;
@@ -400,7 +401,7 @@ async function createAudience(ctx: Ctx, args: any, params: any) {
     } catch (error) {
       if (isTermsNotAccepted(error)) return termsResult(ctx.accountId);
       if ((error as any)?.outcomeUnknown) return unconfirmedResult('audience create', metaMessage(error), check);
-      return { success: false, status: 'FAILED', message: `Meta did not create the audience: ${metaMessage(error)}` };
+      return { success: false, status: 'FAILED', message: `Meta did not create the audience: ${metaMessage(error)}`, ...metaFailureReason(error) };
     }
     const id = created?.id ? String(created.id) : '';
     if (!id) return unconfirmedResult('audience create', 'no audience id came back', check);
@@ -484,7 +485,7 @@ async function updateAudience(ctx: Ctx, args: any, params: any) {
     } catch (error) {
       if (isTermsNotAccepted(error)) return termsResult(ctx.accountId);
       if ((error as any)?.outcomeUnknown) return unconfirmedResult('audience update', metaMessage(error), `read audience ${current.id} with GET first.`, String(current.id));
-      return { success: false, status: 'FAILED', message: `Meta did not update the audience: ${metaMessage(error)}` };
+      return { success: false, status: 'FAILED', message: `Meta did not update the audience: ${metaMessage(error)}`, ...metaFailureReason(error) };
     }
     const read = await readAudienceState(ctx, String(current.id));
     let verification: WriteVerification = 'CONFIRMED';
@@ -549,7 +550,7 @@ async function changeUsers(ctx: Ctx, args: any, params: any, remove: boolean) {
       }
       return sent.received > 0
         ? { success: false, verification: 'MISMATCH' as const, id: String(audience.id), message: `Meta received ${sent.received} of ${sent.sent} identifier(s), then failed: ${sent.failed}` }
-        : { success: false, status: 'FAILED', message: sent.failed };
+        : { success: false, status: 'FAILED', message: sent.failed, ...sent.reason };
     }
     return {
       success: sent.verification === 'CONFIRMED',
@@ -587,7 +588,7 @@ async function deleteAudience(ctx: Ctx, args: any) {
       await ctx.deps.graph(ctx.userId, ctx.accountId, 'DELETE', String(audience.id));
     } catch (error) {
       if ((error as any)?.outcomeUnknown) return unconfirmedResult('audience delete', metaMessage(error), `read audience ${audience.id} with GET first.`, String(audience.id));
-      return { success: false, status: 'FAILED', message: `Meta did not delete the audience: ${metaMessage(error)}` };
+      return { success: false, status: 'FAILED', message: `Meta did not delete the audience: ${metaMessage(error)}`, ...metaFailureReason(error) };
     }
     let verification: WriteVerification;
     try {
@@ -682,7 +683,7 @@ async function excludeCustomers(ctx: Ctx, args: any, params: any) {
       } catch (error) {
         if (isTermsNotAccepted(error)) return termsResult(ctx.accountId);
         if ((error as any)?.outcomeUnknown) return unconfirmedResult('audience create', metaMessage(error), check);
-        return { success: false, status: 'FAILED', message: `Meta did not create the audience; no ad set was changed: ${metaMessage(error)}` };
+        return { success: false, status: 'FAILED', message: `Meta did not create the audience; no ad set was changed: ${metaMessage(error)}`, ...metaFailureReason(error) };
       }
       if (!audienceId) return unconfirmedResult('audience create', 'no audience id came back', check);
       steps.push({ step: 'create_audience', audience_id: audienceId, result: 'created' });
