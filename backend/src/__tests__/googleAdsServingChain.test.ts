@@ -51,6 +51,17 @@ test.each(['PAUSED', 'REMOVED', 'zero'])('%s shared budget blocks', async status
   else rows.campaign[0].campaignBudget.status = status;
   expect((await state()).state).toBe('BLOCKED_BY_BUDGET');
 });
+test.each([undefined, '0'])('ENG-3640: a total budget is judged on its total, not on a daily amount of %s', async amountMicros => {
+  const budget = rows.campaign[0].campaignBudget;
+  Object.assign(budget, { period: 'CUSTOM_PERIOD', amountMicros, totalAmountMicros: '3000000000' });
+  expect((await state()).state).toBe('READY');
+  budget.totalAmountMicros = '0';
+  const empty = await state();
+  expect(empty.state).toBe('BLOCKED_BY_BUDGET');
+  expect(empty.blockers[0].reason).toBe('ENABLED; totalAmountMicros=0');
+  delete budget.totalAmountMicros;
+  expect((await state()).state).toBe('UNVERIFIED');
+});
 test.each(['PAUSED', 'NOT_ELIGIBLE', 'DISAPPROVED', 'empty'])('no eligible keywords: %s', async status => {
   if (status === 'empty') rows.ad_group_criterion = [];
   else if (status === 'PAUSED') rows.ad_group_criterion[0].adGroupCriterion.status = status;
