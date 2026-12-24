@@ -162,9 +162,12 @@ describe('phone formats (ENG-3648)', () => {
     ['020 7946 0958', null],
     ['(0)20 7946 0958', null],
     ['07700900123', null],
-    ['1'.repeat(200_000), null],
   ])('%s -> %s', (raw, expected) => {
     expect(normalizePhone(raw)).toBe(expected);
+  });
+
+  it('refuses an over-long entry quickly', () => {
+    expect(normalizePhone('1'.repeat(200_000))).toBeNull();
   });
 
   it('a preview says why numbers without the country code are skipped, and only then', async () => {
