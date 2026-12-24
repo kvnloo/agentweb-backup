@@ -116,6 +116,42 @@ it.each([
   notBilled();
 });
 
+describe.each(['AD_CREATIVE', 'AD_SET', 'AD'])('an %s list that Meta refuses', (entity_type) => {
+  const list = (type: string) => call('meta_ads_read', { action: 'LIST', entity_type: type });
+
+  it('asks for a reconnect when the login expired, with the message and next step of a campaign list', async () => {
+    refuse(400, { message: 'Error validating access token', code: 190, type: 'OAuthException' });
+    const campaigns = await list('CAMPAIGN');
+    recordFailure.mockClear();
+    const res = await list(entity_type);
+    expect(res.body.result?.message ?? res.body.message).toContain('Ask the user to reconnect Meta');
+    expect([res.status, res.body.next_step, res.body.result?.message]).toEqual([campaigns.status, campaigns.body.next_step, campaigns.body.result?.message]);
+    expect(rows()).toEqual([['auth', 400]]);
+    notBilled();
+  });
+
+  it('names a missing permission, a temporary failure, and leaves a rejected value as Meta worded it', async () => {
+    const said = async () => { const r = await list(entity_type); return JSON.stringify(r.body); };
+    refuse(403, { message: 'Permissions error', code: 200 });
+    expect(await said()).toContain('Meta refused this read for a permission reason');
+    refuse(500, { message: 'Service temporarily unavailable', code: 2 });
+    expect(await said()).toContain('try again shortly');
+    refuse(400, { message: '(#100) Bad field', code: 100 });
+    expect(await said()).toContain('"message":"(#100) Bad field"');
+    expect(rows()).toEqual([['auth', 403], ['upstream_5xx', 500], ['upstream_rejected', 400]]);
+    notBilled();
+  });
+});
+
+it("Meta's message is logged without the access token it repeats", async () => {
+  const token = `EAA${'b'.repeat(40)}`;
+  refuse(400, { message: `Malformed access token ${token}`, code: 190 });
+  for (const [, args] of CREATIVE_READS) await call('meta_ads_read', args);
+  const logged = JSON.stringify((console.error as jest.Mock).mock.calls.filter(([m]) => String(m).includes('Structured Data')));
+  expect(logged).toContain('[redacted]');
+  expect(logged).not.toContain(token);
+});
+
 it("an error in Zoma's own code is still a 500, also when it carries a Node error code", async () => {
   for (const own of [new TypeError("Cannot read properties of undefined (reading 'id')"), Object.assign(new TypeError('bad argument'), { code: 'ERR_INVALID_ARG_TYPE', structuredError: { message: 'bad argument', code: 'ERR_INVALID_ARG_TYPE' } })]) {
     jest.spyOn(metaService, 'getAdCreative').mockRejectedValueOnce(own);

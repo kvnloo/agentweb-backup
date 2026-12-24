@@ -12,7 +12,7 @@
  * Storage: reuses agent API keys, MCP OAuth tokens, connected accounts and MCP usage events
  * only. No new table, key or persistence model (data-plane gate respected).
  */
-import { classifyMetaReadFailure, META_RECONNECT_MESSAGE, metaGraphCode, redactMetaToken } from '../utils/metaReadErrorClass';
+import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, metaGraphCode, redactMetaToken } from '../utils/metaReadErrorClass';
 import { describeMetaError, metaErrorFields, metaFailureReason, noAnswerInReadResult, noAnswerReason, readableReadFailure } from '../utils/metaErrorDetail';
 import { META_LIMITED_STATUS, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
@@ -702,6 +702,15 @@ function failedReadRefusal(error: any): unknown {
   return new MetaToolkitRefusal(message, metaFailureReason(error));
 }
 
+/** ENG-3662: a creative, ad set or ad list that Meta refused says what to do and why it failed, as a campaign list does. */
+function refusedListResult(result: any): any {
+  if (result?.success !== false || result.errorClass || metaGraphCode({ error: result.details }) === undefined) return result;
+  const { kind, errorClass, tokenInvalid } = classifyMetaReadFailure({ status: result.code, structuredError: result.details, message: result.message });
+  const hint = kind === 'credential' ? (tokenInvalid ? META_RECONNECT_MESSAGE : META_PERMISSION_MESSAGE)
+    : kind === 'transient' ? 'Meta is temporarily unavailable or throttling; try again shortly.' : '';
+  return { ...result, message: hint ? `${result.message}. ${hint}` : result.message, errorClass, errorType: kind === 'credential' ? 'configuration' : kind };
+}
+
 /** ENG-3662: a read that needs the user to fix the Meta connection throws a message written for the user; never answer an internal error. */
 const connectionRefusal = (error: any): unknown =>
   error?.isMetaAuthError ? new MetaToolkitRefusal(error.message, { errorCode: 'auth' }) : error;
@@ -1167,7 +1176,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   else if (creativeAsset) result = await (deps.executeCreative ?? executeMetaToolkitCreative)(caller.userId, args);
   else if (lifecycle) result = await (deps.executeLifecycle ?? executeMetaToolkitLifecycle)(caller.userId, args);
   else if (guardedWrite) result = await (deps.executeWrite ?? executeMetaToolkitWrite)(caller.userId, args);
-  else result = readableReadFailure(await deps.execute(request.toolName, args, { userId: caller.userId, sessionId: request.sessionId }));
+  else result = refusedListResult(readableReadFailure(await deps.execute(request.toolName, args, { userId: caller.userId, sessionId: request.sessionId })));
 
   // ENG-2915: a BULK_CREATE result carries one verdict per creative; each is its own write event.
   if (guardedWrite) {
