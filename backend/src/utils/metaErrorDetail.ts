@@ -84,11 +84,13 @@ export function isMetaOutcomeUnknown(error: any): boolean {
 const TIMEOUT_CODES = ['ECONNABORTED', 'ETIMEDOUT', 'ESOCKETTIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'];
 const NETWORK_CODES = ['ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE', 'ENETUNREACH', 'EHOSTUNREACH', 'ERR_NETWORK', 'UND_ERR_SOCKET'];
 
+/** An AWS error can look like a missing answer, but it says nothing about the ad platform. SDK v3 sets `$metadata`; v2 only these codes. */
+const isAwsError = (error: any): boolean => !!error?.$metadata || error?.code === 'TimeoutError' || error?.code === 'NetworkingError';
+
 /** ENG-3641: how a thrown axios or fetch call ended without an answer; undefined when one came, or for any other error. */
 export function noAnswerReason(error: any): 'timeout' | 'network_error' | undefined {
   if (error?.noAnswer) return error.noAnswer;
-  // An AWS error can carry the same names; it says nothing about the ad platform.
-  if (!error || error.success === false || error.response || error.$metadata) return undefined;
+  if (!error || error.success === false || error.response || isAwsError(error)) return undefined;
   const codes = [error.code, error.cause?.code];
   if (error.name === 'TimeoutError' || codes.some((c) => TIMEOUT_CODES.includes(c))) return 'timeout';
   return codes.some((c) => NETWORK_CODES.includes(c)) ? 'network_error' : undefined;
