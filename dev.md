@@ -1,3 +1,11 @@
+## ENG-3664: The record of an unconfirmed Google, YouTube, X or LinkedIn change says why (2026-12-24)
+
+When one of these platforms gives no definite answer to a Zoma change, the UNCONFIRMED write row now holds the same short code and HTTP status a failed-call row holds for that platform, as Meta changes do since ENG-3645. The verdict, message and billing are unchanged. A change the platform accepted but that we could not read back still has no reason.
+
+## ENG-3662: A creative read or ad preview that Meta refuses answers with a next step (2026-12-24)
+
+`meta_ads_read` GET and PREVIEW on `AD_CREATIVE` answered 500 without a next step when Meta refused them. They now answer 400 with Meta's message and a next step; an expired login asks the user to reconnect Meta, and a temporary Meta failure says to try again. A Meta read that needs the user to fix the connection, such as a campaign read without the `ads_read` permission, also said "internal error, report it rather than retrying". It now gives the fix, and leaves a failed-call row with `auth`. A list of creatives, ad sets or ads that Meta refuses now says what to do too (reconnect, ask for the permission, or try again), as a campaign list does, and its failed-call row has a reason. The `[MetaAdsError] Structured Data` log line no longer shows an access token that Meta repeats in its message.
+
 ## ENG-3665: A Meta read refused with "Permissions error" says who can fix it (2026-12-24)
 
 When Meta refused a read with "Permissions error" (its text for code 200), the next step sent the agent to `zoma_status`, which checks only the ads permission and can answer that everything is set. The next step now says to tell the user what has to be granted in Meta. A refusal that names `ads_management`, and an expired login, still point to `zoma_status`, because a reconnect fixes those.

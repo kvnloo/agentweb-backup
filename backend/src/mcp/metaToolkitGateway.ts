@@ -23,6 +23,7 @@ import {
   type ConnectedAccount,
 } from '../services/connectedAccountsDb';
 import { recordMcpToolFailed, recordMcpToolUse, recordMcpWriteExecuted, type McpAuthMethod } from '../services/mcpUsageEventsService';
+import { failedCallReason, unconfirmedReason } from './zomaWriteGuard';
 import { executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
 import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall } from './zomaSplitAdsTools';
 import { isSignalsRead } from './metaToolkitSignals';
@@ -678,16 +679,6 @@ async function approvalClickOutcome(caller: MetaToolkitCaller, toolName: string,
   };
 }
 
-/** ENG-3616: why a call failed, as a plain code and an HTTP status. Anything that could be text is left out. */
-function failedCallReason(result: unknown): { errorCode?: string; httpStatus?: number } {
-  const r = (result && typeof result === 'object' ? result : {}) as Record<string, unknown>;
-  const errorCode = [r.errorClass, r.errorCode, r.errorType, r.error_type, r.authError === true ? 'auth' : undefined]
-    .find((v): v is string => typeof v === 'string' && /^(?!.*\d{4})[A-Za-z][A-Za-z0-9_]{0,59}$/.test(v)); // four digits in a row could be an id
-  const status = r.code;
-  const httpStatus = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
-  return { errorCode, httpStatus };
-}
-
 /** ENG-3659, ENG-3662: a creative read or an ad preview throws when Meta refuses it, or its answer is missing or unreadable; say so instead of an internal error. */
 function failedReadRefusal(error: any): unknown {
   const failure = readableReadFailure({ success: false, error: error?.message });
@@ -703,13 +694,15 @@ function failedReadRefusal(error: any): unknown {
   return new MetaToolkitRefusal(message, metaFailureReason(error));
 }
 
-/** ENG-3662: a creative, ad set or ad list that Meta refused says what to do and why it failed, as a campaign list does. */
+/** ENG-3662, ENG-3666: a read whose failed result carries Meta's error says what to do and why it failed, as a campaign list does. */
 function refusedListResult(result: any): any {
   if (result?.success !== false || result.errorClass || metaGraphCode({ error: result.details }) === undefined) return result;
   const { kind, errorClass, tokenInvalid } = classifyMetaReadFailure({ status: result.code, structuredError: result.details, message: result.message });
   const hint = kind === 'credential' ? (tokenInvalid ? META_RECONNECT_MESSAGE : META_PERMISSION_MESSAGE)
     : kind === 'transient' ? 'Meta is temporarily unavailable or throttling; try again shortly.' : '';
-  return { ...result, message: hint ? `${result.message}. ${hint}` : result.message, errorClass, errorType: kind === 'credential' ? 'configuration' : kind };
+  // Without Meta's code when it is temporary, as in failedReadRefusal.
+  const said = kind === 'transient' ? result.details.message ?? result.message : result.message;
+  return { ...result, message: hint ? `${said}. ${hint}` : said, errorClass, errorType: kind === 'credential' ? 'configuration' : kind };
 }
 
 /** ENG-3662: a read that needs the user to fix the Meta connection throws a message written for the user; never answer an internal error. */
@@ -848,7 +841,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       verification: result.verification,
       objectId: result.id ?? result.creative_id ?? result.image_hash ?? result.video_id ?? undefined,
       writeKind: zomaWriteKindFor(action, params),
-      ...(result.verification === 'CONFIRMED' ? {} : failedCallReason(result)),
+      ...unconfirmedReason(result),
     }).then(() => {
       journeyAfterCall(caller.userId, 'first_write', { platform: 'meta', toolName });
     }).catch((error) => {
