@@ -111,6 +111,9 @@ export interface McpWriteExecutedInput extends McpToolUseInput {
   objectId?: string;
   /** ENG-2902: create | edit | pause | approve (status→ACTIVE go-live); scoreboard input. */
   writeKind?: string;
+  /** ENG-3645: why a change was not confirmed, as in a failed-call row. Never the platform's text. */
+  errorCode?: string;
+  httpStatus?: number;
 }
 
 export interface McpUserUsage {
@@ -424,6 +427,8 @@ export async function recordMcpWriteExecuted(
       verification: input.verification,
       objectId: cleanString(input.objectId),
       writeKind: cleanString(input.writeKind),
+      errorCode: input.errorCode,
+      httpStatus: input.httpStatus,
     },
   });
   await store.put(item);

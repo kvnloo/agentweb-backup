@@ -17,7 +17,7 @@
  * read back from the catalog's external_event_sources edge; only CONFIRMED is success.
  */
 import { getJwtSecret } from '../config/jwt';
-import { metaFailureReason } from '../utils/metaErrorDetail';
+import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
@@ -400,7 +400,7 @@ export async function runMetaEventSourceTool(
         } catch (error: any) {
           const unknown = error?.outcomeUnknown === true || (error?.outcomeUnknown === undefined && !error?.metaError);
           return unknown
-            ? { success: false, verification: 'UNCONFIRMED' as WriteVerification, id: pixelId, catalog_id: catalogId, message: `UNCONFIRMED: the ${what} failed without a definite answer from Meta (${metaMessage(error)}). Check it before retrying.` }
+            ? { success: false, verification: 'UNCONFIRMED' as WriteVerification, id: pixelId, catalog_id: catalogId, message: `UNCONFIRMED: the ${what} failed without a definite answer from Meta (${metaMessage(error)}). Check it before retrying.`, ...unansweredChangeReason(error) }
             : { status: 'FAILED', success: false, id: pixelId, catalog_id: catalogId, message: `Meta refused the ${what}: ${metaMessage(error)}.`, ...metaFailureReason(error) };
         }
         let verification: WriteVerification;
