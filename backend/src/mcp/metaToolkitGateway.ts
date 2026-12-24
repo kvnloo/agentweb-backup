@@ -13,7 +13,8 @@
  * only. No new table, key or persistence model (data-plane gate respected).
  */
 import { classifyMetaReadFailure, redactMetaToken } from '../utils/metaReadErrorClass';
-import { withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
+import { metaErrorFields, metaFailureReason } from '../utils/metaErrorDetail';
+import { META_LIMITED_STATUS, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { mcpOAuthService } from './oauth/oauthService';
 import {
@@ -729,7 +730,9 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   // a billing failure is logged and never fails the call.
   // ENG-3527: neither does a usage row that cannot be saved. The change is already applied by then,
   // and an error would invite a retry and a duplicate.
+  let metered = false;
   const meter = async (platform?: string, result?: unknown) => {
+    metered = true;
     if (result !== undefined && !isBillableResult(result)) {
       // Not metered and not counted as usage, but still audited: any call that failed in-band (read or write) leaves a row.
       void Promise.resolve()
@@ -1164,7 +1167,14 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   await meter('meta', result);
   if (!guardedWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'meta', toolName });
   return stripCredentials(result);
+  }).catch(async (error) => {
+    // ENG-3638: a call Meta refused can be thrown, so it is recorded here. Zoma's own refusals are not failures.
+    const failure = error instanceof MetaToolkitRefusal ? error.failure : metaErrorFields(error) ? metaFailureReason(error) : undefined;
+    if (failure?.errorCode && !metered) await meter('meta', { success: false, ...failure });
+    throw error;
   });
+  // A thrown rate limit comes back as an answer, after the metering above was skipped.
+  if (answer?.rate_limited === true && !metered) await meter('meta', { ...answer, errorCode: 'rate_limit', code: answer[META_LIMITED_STATUS] });
   return chosenAccount && answer && typeof answer === 'object' && !Array.isArray(answer)
     ? { ...answer, ad_account_used: stripCredentials(chosenAccount) }
     : answer;

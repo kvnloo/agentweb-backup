@@ -16,7 +16,7 @@ import { enforceEvaluationTool, isEvaluationUser, shouldOfferEvaluationWorkspace
 import { restrictionRefusal, ToolRestrictionDenied, SHARE_VISITOR_SCHEDULE_PROFILE, scheduleProvenanceUnverifiableRefusal, isSensitiveToolCall, isSensitiveInVisitorScheduleCall, isServerSideBrowserCodeTool, browserCallTouchesServerFiles, sensitiveActionScheduleRefusal, scheduleContentEditTarget, isSensitiveWholeTool, isFullControlGatedWholeTool, isRefusedByScheduleBlockList, sensitiveActionRefusal, sensitiveActionUnverifiableRefusal, normalizeRestrictionClaim, type RestrictionProfileId } from './toolRestrictionProfiles';
 import { readScheduleProvenance, SCHEDULE_WRITE_TOOL_NAMES } from '../utils/scheduleProvenance';
 import { normalizeEmailList } from '../utils/validation';
-import { describeMetaError, isMetaOutcomeUnknown } from '../utils/metaErrorDetail';
+import { describeMetaError, isMetaOutcomeUnknown, metaErrorFields } from '../utils/metaErrorDetail';
 import { applyEvaluationWorkspaceListing } from './agentMode/evaluationWorkspaceListing';
 import { sandboxAwarePollDelayMs } from './agentMode/sandboxPolling';
 import { markSandboxRun, forgetSandboxRun, isSandboxRun, releaseSandboxRun } from './agentMode/sandboxTelemetry';
@@ -16345,6 +16345,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       const meta = error?.response?.data?.error;
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
+      wrapped.status = error?.response?.status;
       wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
       throw wrapped;
     }
@@ -16464,6 +16465,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       const meta = error?.response?.data?.error;
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
+      wrapped.status = error?.response?.status;
       throw wrapped;
     }
   }
@@ -16499,6 +16501,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       const meta = error?.response?.data?.error;
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
+      wrapped.status = error?.response?.status;
       throw wrapped;
     }
   }
@@ -16534,6 +16537,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       const meta = error?.response?.data?.error;
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
+      wrapped.status = error?.response?.status;
       wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
       throw wrapped;
     }
@@ -16565,6 +16569,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       const meta = error?.response?.data?.error;
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
+      wrapped.status = error?.response?.status;
       throw wrapped;
     }
   }
@@ -16609,6 +16614,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       const meta = error?.response?.data?.error;
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
+      wrapped.status = error?.response?.status;
       wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
       throw wrapped;
     }
@@ -16627,6 +16633,8 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       if (code === 100) throw error;
       const failed: any = new Error(String(error?.structuredError?.error_user_msg || error?.message || 'Meta request failed'));
       failed.creativeLookupFailed = true;
+      failed.metaError = metaErrorFields(error);
+      failed.status = error?.status ?? error?.response?.status;
       throw failed;
     }
     MetaService.assertOwnedByAccount(creative?.account_id, creativeId, 'Ad creative', accountId);

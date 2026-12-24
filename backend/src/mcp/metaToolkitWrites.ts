@@ -475,9 +475,9 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     } catch (error: any) {
       // Only a confirmed "not in this account" answer says so; a Meta outage is not a verdict.
       if (error?.creativeLookupFailed) {
-        throw new MetaToolkitRefusal(`Could not check creative ${params.creative_id} with Meta right now (${error?.message || 'Meta request failed'}). Nothing was changed; try again shortly.`);
+        throw new MetaToolkitRefusal(`Could not check creative ${params.creative_id} with Meta right now (${error?.message || 'Meta request failed'}). Nothing was changed; try again shortly.`, metaFailureReason(error));
       }
-      throw new MetaToolkitRefusal(`Creative ${params.creative_id} was not found in ad account ${accountId}. Nothing was changed.`);
+      throw new MetaToolkitRefusal(`Creative ${params.creative_id} was not found in ad account ${accountId}. Nothing was changed.`, metaFailureReason(error));
     }
   }
   // ENG-2942: a custom conversion / custom pixel event is accepted only when the account has it.
@@ -546,7 +546,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     try {
       check = await deps.trackingCheck(userId, dispatchCall);
     } catch (error) {
-      throw new MetaToolkitRefusal(`Could not run the Meta tracking check, so nothing was prepared or sent: ${error instanceof Error ? error.message : String(error)}`);
+      throw new MetaToolkitRefusal(`Could not run the Meta tracking check, so nothing was prepared or sent: ${error instanceof Error ? error.message : String(error)}`, metaFailureReason(error));
     }
     if (check.gated) {
       tracking = check.proceed

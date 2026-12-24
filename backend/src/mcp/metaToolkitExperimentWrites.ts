@@ -179,7 +179,7 @@ function graphRefusal(error: any, doing: string): MetaToolkitRefusal {
       if (explained?.known && typeof explained.action === 'string') hint = ` ${explained.action}`;
     }
   } catch { /* explainer is advisory */ }
-  return new MetaToolkitRefusal(`Could not ${doing}: ${metaMessage(error)}.${hint} Nothing was changed.`);
+  return new MetaToolkitRefusal(`Could not ${doing}: ${metaMessage(error)}.${hint} Nothing was changed.`, metaFailureReason(error));
 }
 
 interface CellSpec { name: string; treatment_percentage: number; campaign_ids: string[] }

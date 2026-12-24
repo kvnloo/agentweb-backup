@@ -416,7 +416,7 @@ async function readVideoStatus(userId: string, accountId: string, videoId: strin
     return await deps.videoStatus(userId, accountId, videoId, { justUploaded });
   } catch (error: any) {
     const meta = error?.response?.data?.error?.message;
-    throw new MetaToolkitRefusal(`Could not read video ${videoId}: ${meta || (error instanceof Error ? error.message : 'unknown error')}`);
+    throw new MetaToolkitRefusal(`Could not read video ${videoId}: ${meta || (error instanceof Error ? error.message : 'unknown error')}`, metaFailureReason(error));
   }
 }
 
