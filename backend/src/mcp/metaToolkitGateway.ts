@@ -755,9 +755,9 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   const meter = async (platform?: string, result?: unknown) => {
     metered = true;
     if (result !== undefined && !isBillableResult(result)) {
-      const noAnswer = platform === 'meta' ? noAnswerInReadResult(result) : undefined;
       // ENG-3673: a handler that caught the rate limit returns a failure without a reason, or with a wrong one.
       const limited = metaToolkitLimit();
+      const noAnswer = platform === 'meta' && !limited ? noAnswerInReadResult(result) : undefined;
       // Not metered and not counted as usage, but still audited: any call that failed in-band (read or write) leaves a row.
       void Promise.resolve()
         .then(() =>
