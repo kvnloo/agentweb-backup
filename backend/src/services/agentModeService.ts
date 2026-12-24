@@ -16,7 +16,7 @@ import { enforceEvaluationTool, isEvaluationUser, shouldOfferEvaluationWorkspace
 import { restrictionRefusal, ToolRestrictionDenied, SHARE_VISITOR_SCHEDULE_PROFILE, scheduleProvenanceUnverifiableRefusal, isSensitiveToolCall, isSensitiveInVisitorScheduleCall, isServerSideBrowserCodeTool, browserCallTouchesServerFiles, sensitiveActionScheduleRefusal, scheduleContentEditTarget, isSensitiveWholeTool, isFullControlGatedWholeTool, isRefusedByScheduleBlockList, sensitiveActionRefusal, sensitiveActionUnverifiableRefusal, normalizeRestrictionClaim, type RestrictionProfileId } from './toolRestrictionProfiles';
 import { readScheduleProvenance, SCHEDULE_WRITE_TOOL_NAMES } from '../utils/scheduleProvenance';
 import { normalizeEmailList } from '../utils/validation';
-import { describeMetaError, isMetaOutcomeUnknown, metaErrorFields } from '../utils/metaErrorDetail';
+import { describeMetaError, isMetaOutcomeUnknown, metaErrorFields, rethrownMetaError } from '../utils/metaErrorDetail';
 import { applyEvaluationWorkspaceListing } from './agentMode/evaluationWorkspaceListing';
 import { sandboxAwarePollDelayMs } from './agentMode/sandboxPolling';
 import { markSandboxRun, forgetSandboxRun, isSandboxRun, releaseSandboxRun } from './agentMode/sandboxTelemetry';
@@ -16342,12 +16342,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       return data;
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
-      const meta = error?.response?.data?.error;
-      const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
-      wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      wrapped.status = error?.response?.status;
-      wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
-      throw wrapped;
+      throw Object.assign(rethrownMetaError(error), { outcomeUnknown: isMetaOutcomeUnknown(error) });
     }
   }
 
@@ -16431,13 +16426,10 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       return data;
     } catch (error: any) {
       const meta = error?.response?.data?.error;
-      const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
-      wrapped.metaError = meta
-        ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message, error_user_msg: meta.error_user_msg }
-        : null;
-      wrapped.status = error?.response?.status;
-      wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
-      throw wrapped;
+      throw Object.assign(rethrownMetaError(error), {
+        outcomeUnknown: isMetaOutcomeUnknown(error),
+        ...(meta ? { metaError: { code: meta.code, error_subcode: meta.error_subcode, message: meta.message, error_user_msg: meta.error_user_msg } } : {}),
+      });
     }
   }
 
@@ -16462,11 +16454,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       return data;
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
-      const meta = error?.response?.data?.error;
-      const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
-      wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      wrapped.status = error?.response?.status;
-      throw wrapped;
+      throw rethrownMetaError(error);
     }
   }
 
@@ -16498,11 +16486,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       return data;
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
-      const meta = error?.response?.data?.error;
-      const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
-      wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      wrapped.status = error?.response?.status;
-      throw wrapped;
+      throw rethrownMetaError(error);
     }
   }
 
@@ -16534,12 +16518,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       return data;
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
-      const meta = error?.response?.data?.error;
-      const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
-      wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      wrapped.status = error?.response?.status;
-      wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
-      throw wrapped;
+      throw Object.assign(rethrownMetaError(error), { outcomeUnknown: isMetaOutcomeUnknown(error) });
     }
   }
 
@@ -16566,11 +16545,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       return data;
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
-      const meta = error?.response?.data?.error;
-      const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
-      wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      wrapped.status = error?.response?.status;
-      throw wrapped;
+      throw rethrownMetaError(error);
     }
   }
 
@@ -16611,12 +16586,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       return { id: data?.id ? String(data.id) : undefined };
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
-      const meta = error?.response?.data?.error;
-      const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
-      wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      wrapped.status = error?.response?.status;
-      wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
-      throw wrapped;
+      throw Object.assign(rethrownMetaError(error), { outcomeUnknown: isMetaOutcomeUnknown(error) });
     }
   }
 

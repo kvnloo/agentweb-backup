@@ -81,19 +81,45 @@ export function isMetaOutcomeUnknown(error: any): boolean {
   return !error?.response || status >= 500 || status === 408;
 }
 
+const TIMEOUT_CODES = ['ECONNABORTED', 'ETIMEDOUT', 'ESOCKETTIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'];
+const NETWORK_CODES = ['ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE', 'ENETUNREACH', 'EHOSTUNREACH', 'ERR_NETWORK', 'UND_ERR_SOCKET'];
+
+/** ENG-3641: how a thrown axios or fetch call ended without an answer; undefined when one came, or for any other error. */
+export function noAnswerReason(error: any): 'timeout' | 'network_error' | undefined {
+  if (error?.noAnswer) return error.noAnswer;
+  // An AWS error can carry the same names; it says nothing about the ad platform.
+  if (!error || error.success === false || error.response || error.$metadata) return undefined;
+  const codes = [error.code, error.cause?.code];
+  if (error.name === 'TimeoutError' || codes.some((c) => TIMEOUT_CODES.includes(c))) return 'timeout';
+  return codes.some((c) => NETWORK_CODES.includes(c)) ? 'network_error' : undefined;
+}
+
+/** A failed Graph call without its request, which holds the access token: Meta's fields, the HTTP status, or how it got no answer. */
+export function rethrownMetaError(error: any): Error {
+  const meta = error?.response?.data?.error;
+  return Object.assign(new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.')), {
+    metaError: meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null,
+    status: error?.response?.status,
+    noAnswer: noAnswerReason(error),
+  });
+}
+
 const httpStatusIn = (...values: unknown[]) => values.find((v): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 100 && v <= 599);
 
 /**
  * ENG-3635: why Meta refused a change, as the short code and HTTP status a failed-call row holds; never Meta's text.
  * Takes the thrown error or the Emma handler's failed result. `code` is the HTTP status, as in those results.
- * Empty when neither says that Meta answered.
+ * A call without an answer gives `timeout` or `network_error` and no status. Empty for any other error.
  */
 export function metaFailureReason(failure: any): { errorCode?: string; code?: number } {
   const status = httpStatusIn(failure?.status, failure?.response?.status, failure?.success === false ? failure.code : undefined);
   // Some results keep Meta's number only in the line describeMetaError wrote.
   const code = Number(metaErrorFields(failure)?.code ?? pick(failure?.details)?.code ?? pick(failure?.meta_error)?.code
     ?? /\(code (\d+)[,)]/.exec(String(failure?.error ?? ''))?.[1]) || undefined;
-  if (code === undefined && status === undefined) return {};
+  if (code === undefined && status === undefined) {
+    const noAnswer = noAnswerReason(failure);
+    return noAnswer ? { errorCode: noAnswer } : {};
+  }
   const { errorClass } = classifyMetaReadFailure({ status, structuredError: { code } });
   return { errorCode: errorClass === 'upstream_rejected' && code !== undefined && code < 1000 ? `meta_${code}` : errorClass, ...(status ? { code: status } : {}) };
 }
