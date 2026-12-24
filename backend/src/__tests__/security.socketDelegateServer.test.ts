@@ -55,6 +55,7 @@ jest.mock('../services/liveVoiceService', () => ({
 }));
 
 import { getJwtSecret } from '../config/jwt';
+import { disconnectStaleUserSockets } from '../services/sessionSockets';
 import { mintDelegateToken, mintEvaluationDelegateToken } from '../services/delegateAccessToken';
 
 const HOUR = 60 * 60 * 1000;
@@ -154,6 +155,7 @@ const WITHDRAWALS: Array<[string, () => string, () => void]> = [
   ['the customer changes their password', byAdmin, () => { mockUsers['cust-1'].sessionVersion = 3; }],
   ['the admin is demoted', byAdmin, () => { mockUsers['admin-1'].isAdmin = false; }],
   ['the contractor is unassigned', byContractor, () => { mockUsers['contractor-1'].contractorAssignedUserIds = []; }],
+  ['the contractor is frozen', byContractor, () => { mockUsers['contractor-1'].isActive = false; }],
   ['the token expires', shortLived, passExpiry],
   ['a sandbox delegator is demoted', bySandboxAdmin, () => { mockUsers['admin-1'].isAdmin = false; }],
 ];
@@ -165,6 +167,22 @@ describe('the socket handshake', () => {
       expect(await handshake(mint())).toBe('admitted');
     },
   );
+
+  it('refuses the login of a frozen account until it is unfrozen, and still admits support (ENG-3620)', async () => {
+    const token = ownLogin();
+    mockUsers['cust-1'].isActive = false;
+    expect(await handshake(token)).toBe('Authentication error');
+    expect(await handshake(byAdmin())).toBe('admitted');
+    mockUsers['cust-1'].isActive = true;
+    expect(await handshake(token)).toBe('admitted');
+  });
+
+  it('drops every open socket of an account when it is frozen (ENG-3620)', async () => {
+    const heard = listen(await dial(ownLogin()));
+    await disconnectStaleUserSockets('cust-1', Infinity);
+    await until(() => heard.dropped !== undefined, 'the socket to be dropped');
+    expect(heard.dropped).toBe('io server disconnect');
+  });
 
   it.each(WITHDRAWALS)('refuses a delegate once %s', async (_label, mint, withdraw) => {
     const token = mint();

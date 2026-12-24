@@ -673,7 +673,7 @@ describe('handleCallGoogleAdsReportingApi', () => {
       mode: 'serving_chain',
     });
 
-    expect(result).toEqual({ success: false, report, error: JSON.stringify(report) });
+    expect(result).toEqual({ success: false, report, errorCode: 'BLOCKED_BY_AD', error: JSON.stringify(report) });
     expect(toolResultError(result)?.message).toBe(JSON.stringify(report));
   });
 
@@ -1105,7 +1105,7 @@ describe('handleCallGoogleAdsApi — error handling', () => {
       radius: 10,
       address: { street_address: 'near the mall lol' },
     });
-    expect(result).toEqual({ success: false, error: 'INVALID_PROXIMITY_ADDRESS: The Proximity address cannot be geocoded to a valid lat/long.' });
+    expect(result).toEqual({ success: false, errorCode: 'INVALID_PROXIMITY_ADDRESS', error: 'INVALID_PROXIMITY_ADDRESS: The Proximity address cannot be geocoded to a valid lat/long.' });
   });
 
   it('formats an invalid-radius error from ADD_PROXIMITY as "CODE: message"', async () => {
@@ -1122,7 +1122,7 @@ describe('handleCallGoogleAdsApi — error handling', () => {
       radius: 0,
       address: { city_name: 'Austin', country_code: 'US' },
     });
-    expect(result).toEqual({ success: false, error: 'INVALID_PROXIMITY_RADIUS: Distance for the radius for the proximity criterion is invalid.' });
+    expect(result).toEqual({ success: false, errorCode: 'INVALID_PROXIMITY_RADIUS', error: 'INVALID_PROXIMITY_RADIUS: Distance for the radius for the proximity criterion is invalid.' });
   });
 
   it('returns a structured error for an unsupported entity_type/action', async () => {
@@ -1218,7 +1218,18 @@ describe('handleCallGoogleAdsReportingApi — error handling', () => {
   it('ENG-3613: names the code when the connection failed with an empty message', async () => {
     (googleAdsService.queryReporting as jest.Mock).mockRejectedValueOnce(Object.assign(new Error(''), { code: 'ETIMEDOUT' }));
     const result = await service.handleCallGoogleAdsReportingApi('user-123', { customer_id: '1234567890', mode: 'raw', query: 'SELECT campaign.id FROM campaign' });
-    expect(result).toEqual({ success: false, error: 'ETIMEDOUT' });
+    expect(result).toEqual({ success: false, errorCode: 'ETIMEDOUT', error: 'ETIMEDOUT' });
+  });
+
+  it.each([['report', 'queryReporting'], ['read', 'listCampaigns']])('ENG-3622: a refused Google Ads %s returns the code Google gave', async (kind, method) => {
+    const refused = Object.assign(new Error('Request failed'), { code: 'ERR_BAD_REQUEST', response: { status: 403, data: { error: { details: [{ errors: [
+      { errorCode: { authorizationError: 'CUSTOMER_NOT_ENABLED' }, message: 'The customer account is not enabled.' },
+    ] }] } } } });
+    ((googleAdsService as any)[method] as jest.Mock).mockRejectedValueOnce(refused);
+    const result = kind === 'report'
+      ? await service.handleCallGoogleAdsReportingApi('user-123', { customer_id: '1234567890', mode: 'raw', query: 'SELECT campaign.id FROM campaign' })
+      : await service.handleCallGoogleAdsApi('user-123', { customer_id: '1234567890', entity_type: 'CAMPAIGN', action: 'LIST' });
+    expect(result).toMatchObject({ success: false, errorCode: 'CUSTOMER_NOT_ENABLED', code: 403 });
   });
 
   it('ENG-1300: a 403 (error.response.status) classifies as auth/config end-to-end', async () => {
@@ -1365,7 +1376,7 @@ describe('Search serving-chain Emma dispatch', () => {
     expect(googleAdsService.queryReporting).not.toHaveBeenCalled();
     expect(googleAdsService.getQuickMetrics).not.toHaveBeenCalled();
     const success = state === 'READY' || state === 'DELIVERING';
-    expect(result).toEqual({ success, report, ...(success ? {} : { error: JSON.stringify(report) }) });
+    expect(result).toEqual({ success, report, ...(success ? {} : { errorCode: state, error: JSON.stringify(report) }) });
     expect(toolResultError(result)?.message).toBe(success ? undefined : JSON.stringify(report));
     expect(tool.definition.inputSchema.properties!.mode.enum).toContain('serving_chain');
     expect(tool.definition.description).toContain('READY is not evidence of delivery');
