@@ -34,15 +34,15 @@ const OTHER_NEXT = 'Fix what the error above names, then retry once. Only if it 
 
 /** Meta's invalid / expired token: a reconnect, so a setup problem even when Meta words it as a request error. */
 const META_TOKEN_ERROR = /\bcode (190|102)\b|error validating access token|session has expired/i;
-/** A Graph error from Meta itself, including its permission codes (10, 2xx). */
-const META_GRAPH_ERROR = /\(#\d+\)|OAuthException|\bcode (10|2\d\d)\b/i;
+/** A Graph error from Meta itself, including its permission codes (10, 2xx). ENG-3665: "Permissions error" is Meta's text for code 200. */
+const META_GRAPH_ERROR = /\(#\d+\)|OAuthException|\bcode (10|2\d\d)\b|\bPermissions error\b/i;
 /**
- * Within a Meta error, a permission refusal. ads_management is the one zoma_status checks (a
- * reconnect fixes it); any other ("(#200) Requires business_management permission", "(#10) ...")
+ * Within a Meta error, a permission refusal. A reconnect grants ads_management and ads_read, so zoma_status
+ * is right for those; any other ("(#200) Requires business_management permission", "(#10) ...")
  * names a role or asset grant on the Meta side that zoma_status cannot see.
  */
 const META_PERMISSION_ERROR = /permission|\(#(10|2\d\d)\)|\bcode (10|2\d\d)\b/i;
-const ADS_MANAGEMENT = /\bads_management\b/i;
+const ADS_PERMISSION = /\bads_(management|read)\b/i;
 /** Meta (or our own pre-validation) refused the request's content. */
 const META_VALIDATION = /Invalid parameter|Meta refused|PARAM_VALIDATION_ERROR|subcode \d+|\(code \d+|\bcode 100\b|error_user_msg|fbtrace_id/i;
 /** Connection / auth / onboarding: the only failures zoma_status can actually fix. */
@@ -163,7 +163,7 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
   if (META_TOKEN_ERROR.test(message)) return SETUP_NEXT;
   if (META_GRAPH_ERROR.test(message) || META_VALIDATION.test(message)) {
     if (!META_PERMISSION_ERROR.test(message)) return META_FIX_NEXT;
-    return ADS_MANAGEMENT.test(message) ? SETUP_NEXT : META_PERMISSION_NEXT;
+    return ADS_PERMISSION.test(message) ? SETUP_NEXT : META_PERMISSION_NEXT;
   }
   if (SETUP_FAILURE.test(message)) return SETUP_NEXT;
   return OTHER_NEXT;
