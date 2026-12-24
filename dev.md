@@ -1,3 +1,7 @@
+## ENG-3627: an Opslane run that ran out of time no longer fails the merge gate (2026-12-23)
+
+- `merge-evidence.sh` treats Opslane's `neutral` "Opslane didn't finish verifying this commit" as no verdict, like the five other wordings. It counts as "not tested", so an earlier Opslane failure on the PR still stops the merge (ENG-3604).
+
 ## ENG-3625: a frozen account gets no Zoma report emails (2026-12-23)
 
 The measurement report job and the weekly email job treat an account with `isActive: false` like one that can't be found: nothing is sent, claimed or changed, and the reports go on after an unfreeze.
