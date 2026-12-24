@@ -13219,6 +13219,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       if (error.isMetaAuthError) throw error;
       console.error('AgentMode: Error fetching Meta ad sets:', metaErrorForLog(error));
       return {
+        ...metaReadRefusal(error),
         success: false,
         message: error.message || 'Failed to fetch Meta ad sets.',
         error: error.message,
@@ -13663,6 +13664,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       if (error.isMetaAuthError) throw error;
       console.error('AgentMode: Error fetching Meta ad creatives:', metaErrorForLog(error));
       return {
+        ...metaReadRefusal(error),
         success: false,
         message: error.message || 'Failed to fetch Meta ad creatives.',
         error: error.message,
@@ -13864,6 +13866,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       if (error.isMetaAuthError) throw error;
       console.error('AgentMode: Error fetching Meta ads:', metaErrorForLog(error));
       return {
+        ...metaReadRefusal(error),
         success: false,
         message: error.message || 'Failed to fetch Meta ads.',
         error: error.message,
