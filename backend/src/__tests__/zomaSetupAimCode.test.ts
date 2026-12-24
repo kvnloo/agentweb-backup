@@ -161,11 +161,11 @@ describe('Zoma device setup carries the AI product into sign-up', () => {
     expect([url.searchParams.get('aim_code'), url.searchParams.get('aim_from')]).toEqual([CODE, 'chatgpt']);
   });
 
-  it.each(['Not A Word', '', { x: 1 }])('drops an unusable value and still starts setup: %p', async (aim_from) => {
+  it.each(['Not A Word', '', { x: 1 }])('drops an unusable value and still starts setup: %p', async (aiSource) => {
     const deps = flowDeps();
-    expect((await request(app(deps)).post('/api/zoma/setup').send({ aim_from })).status).toBe(200);
+    const started = await startSetup(deps, { aiSource });
     expect(onlyDevice(deps)).not.toHaveProperty('aiSource');
-    const start = await beginVerification(onlyDevice(deps).userCode, deps);
+    const start = await beginVerification(started.user_code, deps);
     expect(new URL((start as any).redirect).searchParams.has('aim_from')).toBe(false);
   });
 });
