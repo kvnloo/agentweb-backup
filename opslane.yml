@@ -68,4 +68,17 @@ verify_setup:
     rule that sets only a status, 200 or 204, did not change the answer in runs 3421, 3429, 3433, 3438,
     3450 and 3506: the rule has to set the body as well, if the twin supports that. If the
     twin still sends a list, report the check as something you couldn't test, not as a problem in the app.
+    Revoked ad logins (needs_reconnect): the app marks a connection only on the platform's exact answer.
+    Google Ads and LinkedIn Ads: to renew a login the app first reads its own client id from AWS Secrets
+    Manager (dev/AgentWeb/Google/Ads, dev/AgentWeb/LinkedIn/Ads). Here that read fails, so the platform is
+    never asked and the connection correctly stays connected (probably run 3522). The check needs that secret and a
+    token endpoint that answers HTTP 400 {"error":"invalid_grant"}. Meta: the app asks GET /me again and
+    marks only when that answer is code 190 with error_subcode 458, 460, 463 or 467. A twin rule
+    {"error":"190"} sent no error_subcode (run 3519), so read the twin's body first. If you can't produce
+    these answers, report the check as something you couldn't test, not as a problem in the app.
+    Budget cuts from a Databricks client: a budget change gets an approval_code, not an approval link, only when the
+    app can read a current budget of the same field and the new one is not above it. Without a current budget
+    the change counts as one that can raise spend, so it gets the link. In run 3501 the twin's campaign "Spring
+    Leads" had no daily or lifetime budget. Read the campaign or ad set first; if none has a budget above the
+    new one, report the check as something you couldn't test, not as a problem in the app.
     Sign-in is rate limited to 10 attempts per 15 minutes per process: use sign_in rather than logging in.
