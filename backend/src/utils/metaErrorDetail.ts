@@ -1,4 +1,4 @@
-import { classifyMetaReadFailure } from './metaReadErrorClass';
+import { classifyMetaReadFailure, type MetaReadFailure } from './metaReadErrorClass';
 
 /**
  * Meta's error detail, in one line, for any shape a failed Graph/SDK call arrives in.
@@ -94,6 +94,14 @@ export function noAnswerReason(error: any): 'timeout' | 'network_error' | undefi
   const codes = [error.code, error.cause?.code];
   if (error.name === 'TimeoutError' || codes.some((c) => TIMEOUT_CODES.includes(c))) return 'timeout';
   return codes.some((c) => NETWORK_CODES.includes(c)) ? 'network_error' : undefined;
+}
+
+/** ENG-3661: `classifyMetaReadFailure` for a thrown axios read, telling no answer and a cut-off answer (a 2xx that failed) from a refusal. */
+export function classifyThrownMetaRead(error: any): Omit<MetaReadFailure, 'errorClass'> & { errorClass: MetaReadFailure['errorClass'] | 'network_error'; cutOff?: boolean } {
+  const noAnswer = noAnswerReason(error);
+  if (noAnswer) return { kind: 'transient', errorClass: noAnswer };
+  const status = error?.response?.status;
+  return status >= 200 && status < 300 ? { kind: 'transient', errorClass: 'invalid_output', cutOff: true } : classifyMetaReadFailure(error);
 }
 
 /** A failed Graph call without its request, which holds the access token: Meta's fields, the HTTP status, or how it got no answer. */

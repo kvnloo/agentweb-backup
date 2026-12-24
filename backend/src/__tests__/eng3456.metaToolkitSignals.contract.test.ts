@@ -521,14 +521,14 @@ describe('executeSignalsRead: when Meta fails', () => {
     const graph = graphOf(networkError('ECONNRESET', 'socket hang up'));
     const out: any = await run('ads_get_datasets', {}, graph);
     expect(graph.get).toHaveBeenCalledTimes(3);
-    expect(out).toMatchObject({ success: false, errorClass: 'upstream_5xx', errorType: 'transient' });
+    expect(out).toMatchObject({ success: false, errorClass: 'network_error', errorType: 'transient' });
   });
 
-  it('a DNS failure is a result too, with the generic message and no retry', async () => {
+  it('a DNS failure is a result too, with a message that says to try again, and no automatic retry', async () => {
     const graph = graphOf(networkError('ENOTFOUND', 'getaddrinfo ENOTFOUND graph.facebook.com'));
     await expect(run('ads_get_datasets', {}, graph)).resolves.toEqual({
-      success: false, message: 'Meta could not complete this read.', error: 'Meta could not complete this read.',
-      errorClass: 'upstream_rejected', errorType: 'handler',
+      success: false, message: 'Meta could not complete this read. Meta is temporarily unavailable or throttling; try again shortly.',
+      error: 'Meta could not complete this read.', errorClass: 'network_error', errorType: 'transient',
     });
     expect(graph.get).toHaveBeenCalledTimes(1);
   });
