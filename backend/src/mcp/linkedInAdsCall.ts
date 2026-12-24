@@ -17,7 +17,7 @@
  *    redactLinkedInText.
  */
 import { LinkedInConnectionError } from '../services/linkedInAdsCredentials';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, type PlatformFailure } from './metaToolkitErrors';
 
 export const LINKEDIN_ALLOWLIST_PATTERN = /not configured to access the related advertiser account/i;
 
@@ -45,6 +45,12 @@ export function classifyLinkedInFailure(result: LinkedInCallResult): LinkedInFai
   return 'rejected';
 }
 
+/** ENG-3634: why LinkedIn failed a call, as the short code and HTTP status a failed-call row holds. Never LinkedIn's text. */
+export const linkedInFailureReason = (result: LinkedInCallResult): PlatformFailure => ({
+  // A success without what was asked for is no usable answer.
+  errorCode: result.success ? 'outcome_unknown' : classifyLinkedInFailure(result), code: result.status || undefined,
+});
+
 /** Read mode (ZOMA_LINKEDIN_ADS_ENABLED=read): changes are not offered at all. */
 export const LINKEDIN_WRITES_NOT_AVAILABLE =
   'LinkedIn Ads changes are not available yet. Creating or editing needs LinkedIn Standard-tier approval for the Zoma app, and then only works on ad accounts LinkedIn has enabled for it. Reading and reporting work.';
@@ -63,7 +69,7 @@ export const linkedInReconnectMessage = (changedNothing: boolean) =>
 /** The saved login was refused. `loginGone`: LinkedIn said so definitely, so the gateway may mark the connection. */
 export class LinkedInReconnectRefusal extends MetaToolkitRefusal {
   constructor(changedNothing: boolean, readonly loginGone: boolean) {
-    super(linkedInReconnectMessage(changedNothing));
+    super(linkedInReconnectMessage(changedNothing), { errorCode: 'unauthorized', code: 401 });
   }
 }
 
@@ -77,6 +83,7 @@ export function linkedInRateLimitedResult(what: string, changedNothing: boolean,
   return {
     success: false as const,
     error_type: 'rate_limited' as const,
+    code: 429,
     retry_after_seconds: retryAfterSeconds,
     message:
       `LinkedIn is rate limiting this app right now, so ${what} was not done${changedNothing ? ' and nothing was changed' : ''}. ` +
@@ -99,6 +106,7 @@ export function linkedInNotEnabledReadResult(endpoint: string) {
   return {
     success: false as const,
     error_type: 'ad_account_not_enabled' as const,
+    code: 403,
     endpoint,
     reporting_available: true,
     message: linkedInReadNotEnabled(endpoint),
@@ -165,7 +173,7 @@ export async function callLinkedIn<T extends LinkedInCallResult>(
     } catch (error) {
       if (!(error instanceof LinkedInConnectionError)) throw error;
       if (error.kind === 'reconnect') throw new LinkedInReconnectRefusal(opts.changedNothing ?? false, error.loginGone);
-      throw new MetaToolkitRefusal(error.message);
+      throw new MetaToolkitRefusal(error.message, { errorCode: 'login_temporary' });
     }
     session.freshToken = true;
     result = await fn(session.accessToken);
