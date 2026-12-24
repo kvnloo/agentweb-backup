@@ -24,6 +24,8 @@ const realCall = gateway.handleMetaToolkitCall;
 const realAdapter = axios.defaults.adapter;
 const recordFailure = jest.fn();
 const recordUsage = jest.fn();
+const listAccounts = jest.fn();
+const accountSpend = jest.fn();
 const reportBillableCall = jest.fn();
 let marketingApi: jest.SpyInstance;
 
@@ -31,7 +33,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   const deps = {
     validateApiKey: jest.fn().mockResolvedValue({ userId: 'u1', keyId: 'k1' }), validateOAuthToken: jest.fn(),
-    listAccounts: jest.fn().mockResolvedValue(ACCOUNTS), execute: executeMetaToolkitCall,
+    listAccounts: listAccounts.mockResolvedValue(ACCOUNTS), accountSpend, execute: executeMetaToolkitCall,
     recordUsage: recordUsage.mockResolvedValue(true), recordFailure: recordFailure.mockResolvedValue(true), reportBillableCall,
     metaCatalogsEnabledFor: async () => true, unavailableToolMessage: () => null, now: () => Date.now(), sleep: async () => undefined,
     rateLimiter: { check: () => ({ allowed: true, remaining: 1, resetInMs: 0 }) },
@@ -76,6 +78,17 @@ it.each(['campaigns', 'constructor', ['CAMPAIGN'], undefined])('meta_ads_read wi
   expect(res.body.next_step).toMatch(/^Fix what the error above names, then retry once\./);
   expect(marketingApi).not.toHaveBeenCalled();
   expect(recordUsage).not.toHaveBeenCalled();
+});
+
+it('with two ad accounts and no spend answer from Meta, a wrong entity_type is named before the account question', async () => {
+  const second = { ...ACCOUNTS[0], account_id: '456', config: { ...ACCOUNTS[0].config, ad_account_id: '456' } };
+  listAccounts.mockResolvedValue([ACCOUNTS[0], second]);
+  accountSpend.mockRejectedValue(new Error('no answer'));
+  const wrong = await call('meta_ads_read', { action: 'LIST', entity_type: 'campaigns' });
+  expect([wrong.status, wrong.body.error]).toEqual([400, `entity_type must be one of ${ENTITIES}.`]);
+  expect(accountSpend).not.toHaveBeenCalled();
+  const right = await call('meta_ads_read', { action: 'LIST', entity_type: 'CAMPAIGN' });
+  expect([right.status, right.body.error]).toEqual([400, expect.stringContaining('account_id')]);
 });
 
 it('correct reads answer as before', async () => {

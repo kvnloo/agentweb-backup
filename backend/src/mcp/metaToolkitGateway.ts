@@ -22,7 +22,7 @@ import {
   type ConnectedAccount,
 } from '../services/connectedAccountsDb';
 import { recordMcpToolFailed, recordMcpToolUse, recordMcpWriteExecuted, type McpAuthMethod } from '../services/mcpUsageEventsService';
-import { executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
+import { assertMetaToolkitV1Call, executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
 import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall } from './zomaSplitAdsTools';
 import { isSignalsRead } from './metaToolkitSignals';
 import { RateLimiter } from '../middleware/rateLimiter';
@@ -1009,6 +1009,8 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       || isLifecycleWriteRequest(request.toolName, args) || isMetaCatalogWrite(request.toolName)
       || isMetaEventSourceWrite(request.toolName) || isMetaCatalogFeedWrite(request.toolName)
         || isMetaExperimentWrite(request.toolName) || isMetaBoostTool(request.toolName);
+  // ENG-3650: a wrong entity_type or action is named before Meta is asked which ad account to use.
+  if (request.toolName === 'call_meta_marketing_api' && !metaWrite) assertMetaToolkitV1Call(request.toolName, args);
   let chosenAccount: ChosenAdAccount | undefined;
   const answer: any = await withMetaToolkitBackoff(metaWrite, deps.sleep, async () => {
   const { accountId, chosen } = await selectMetaToolkitAdAccount(caller.userId, args.account_id, deps);

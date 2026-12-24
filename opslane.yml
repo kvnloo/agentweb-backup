@@ -68,6 +68,9 @@ verify_setup:
     rule that sets only a status, 200 or 204, did not change the answer in runs 3421, 3429, 3433, 3438,
     3450 and 3506: the rule has to set the body as well, if the twin supports that. If the
     twin still sends a list, report the check as something you couldn't test, not as a problem in the app.
+    The same goes for a dropped connection: in run 3547 the rule {"contains":"ad_studies","disconnect":true} was
+    accepted, yet the app got a normal {"data":[]}. Fetch the path from the twin first and see that the
+    connection really drops. If it doesn't, report the check as something you couldn't test.
     Revoked ad logins (needs_reconnect): the app marks a connection only on the platform's exact answer.
     Google Ads and LinkedIn Ads: to renew a login the app first reads its own client id from AWS Secrets
     Manager (dev/AgentWeb/Google/Ads, dev/AgentWeb/LinkedIn/Ads). Here that read fails, so the platform is
