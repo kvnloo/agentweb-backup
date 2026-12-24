@@ -22,6 +22,7 @@ import {
   type ConnectedAccount,
 } from '../services/connectedAccountsDb';
 import { recordMcpToolFailed, recordMcpToolUse, recordMcpWriteExecuted, type McpAuthMethod } from '../services/mcpUsageEventsService';
+import { failedCallReason, unconfirmedReason } from './zomaWriteGuard';
 import { executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
 import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall } from './zomaSplitAdsTools';
 import { isSignalsRead } from './metaToolkitSignals';
@@ -677,16 +678,6 @@ async function approvalClickOutcome(caller: MetaToolkitCaller, toolName: string,
   };
 }
 
-/** ENG-3616: why a call failed, as a plain code and an HTTP status. Anything that could be text is left out. */
-function failedCallReason(result: unknown): { errorCode?: string; httpStatus?: number } {
-  const r = (result && typeof result === 'object' ? result : {}) as Record<string, unknown>;
-  const errorCode = [r.errorClass, r.errorCode, r.errorType, r.error_type, r.authError === true ? 'auth' : undefined]
-    .find((v): v is string => typeof v === 'string' && /^(?!.*\d{4})[A-Za-z][A-Za-z0-9_]{0,59}$/.test(v)); // four digits in a row could be an id
-  const status = r.code;
-  const httpStatus = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
-  return { errorCode, httpStatus };
-}
-
 /** ENG-3659: a creative read or an ad preview throws when Meta's answer is missing or unreadable; say so instead of an internal error. */
 function unansweredReadRefusal(error: any): unknown {
   const failure = readableReadFailure({ success: false, error: error?.message });
@@ -827,7 +818,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       verification: result.verification,
       objectId: result.id ?? result.creative_id ?? result.image_hash ?? result.video_id ?? undefined,
       writeKind: zomaWriteKindFor(action, params),
-      ...(result.verification === 'CONFIRMED' ? {} : failedCallReason(result)),
+      ...unconfirmedReason(result),
     }).then(() => {
       journeyAfterCall(caller.userId, 'first_write', { platform: 'meta', toolName });
     }).catch((error) => {
