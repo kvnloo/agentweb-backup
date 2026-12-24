@@ -14,6 +14,8 @@ import * as gateway from '../metaToolkitGateway';
 import type { MetaToolkitGatewayDeps } from '../metaToolkitGateway';
 import { executeMetaToolkitCall } from '../metaToolkitManifest';
 import { agentModeService } from '../../services/agentModeService';
+import { validateAndRepairToolArgs } from '../../services/agentToolGatewayService';
+import { callMetaAdsInsightsApiTool } from '../../emma/metaTools';
 import router from '../../routes/metaToolkit';
 
 const ACCOUNTS = [{ platform: 'meta', account_id: '123', config: { account_type: 'ad_account', ad_account_id: '123', access_token: 't', granted_scopes: ['ads_read', 'ads_management'] } }];
@@ -81,6 +83,7 @@ describe.each(LISTS)('%s', (name, one, two) => {
 
   it.each([
     ['text with an unknown name', 'planet', 'planet'],
+    ['only a comma', ',', ','],
     ['a broken JSON list', '["age"', '[\\"age\\"'],
   ])('sent as %s is refused like a list', async (_how, text, shown) => {
     const res = await report({ [name]: text });
@@ -101,9 +104,35 @@ it.each(['breakdowns', 'action_breakdowns'])('%s that is neither a list nor text
   expect(recordUsage).not.toHaveBeenCalled();
 });
 
-it.each([[undefined], [null], [''], [[]]])('no breakdown (%j) is still a report without one', async (value) => {
+it.each([[undefined], [null], [''], ['[]'], [[]]])('no breakdown (%j) is still a report without one', async (value) => {
   const res = await report({ breakdowns: value, action_breakdowns: value });
   expect(res.body.result.success).toBe(true);
   expect(submitted[0]).not.toHaveProperty('breakdowns');
   expect(submitted[0]).not.toHaveProperty('action_breakdowns');
+});
+
+describe("Emma's own argument check, which runs before the handler", () => {
+  const check = (args: Record<string, unknown>) => validateAndRepairToolArgs({
+    toolName: 'call_meta_ads_insights_api',
+    args: { account_id: '123', object_type: 'account', fields: ['spend'], date_preset: 'last_7d', ...args },
+    inputSchema: callMetaAdsInsightsApiTool.definition.inputSchema,
+  } as any);
+
+  it.each(LISTS)('%s sent as text reaches the handler as a list', (name, one, two) => {
+    for (const text of [`${one}, ${two}`, JSON.stringify([one, two])]) {
+      const result = check({ [name]: text });
+      expect(result.status).toBe('repaired');
+      expect(result.args[name]).toEqual([one, two]);
+    }
+  });
+
+  it('leaves a list alone and still refuses a value that is neither', () => {
+    expect(check({ breakdowns: ['age'] })).toMatchObject({ status: 'valid', args: { breakdowns: ['age'] }, repairs: [] });
+    expect(check({ breakdowns: { 0: 'age' } }).status).toBe('invalid');
+  });
+
+  it('leaves the same argument of another tool alone', () => {
+    const schema = { type: 'object', properties: { breakdowns: { type: 'array' } } };
+    expect(validateAndRepairToolArgs({ toolName: 'other_tool', args: { breakdowns: 'age,gender' }, inputSchema: schema } as any).status).toBe('invalid');
+  });
 });

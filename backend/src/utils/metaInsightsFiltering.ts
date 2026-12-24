@@ -223,7 +223,8 @@ export function namesFromArg(raw: unknown): string[] | undefined {
       return [text];
     }
   }
-  return text.split(',').map((name) => name.trim()).filter(Boolean);
+  const names = text.split(',').map((name) => name.trim()).filter(Boolean);
+  return names.length || !text ? names : [text];
 }
 
 /** Meta echoes credentials into error text; never pass one through verbatim. */
