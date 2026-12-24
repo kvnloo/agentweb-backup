@@ -17,7 +17,7 @@ import { restrictionRefusal, ToolRestrictionDenied, SHARE_VISITOR_SCHEDULE_PROFI
 import { readScheduleProvenance, SCHEDULE_WRITE_TOOL_NAMES } from '../utils/scheduleProvenance';
 import { normalizeEmailList } from '../utils/validation';
 import { describeMetaError, isMetaOutcomeUnknown, metaErrorFields, rethrownMetaError } from '../utils/metaErrorDetail';
-import { metaErrorForLog } from '../utils/metaReadErrorClass';
+import { metaErrorForLog, metaReadRefusal } from '../utils/metaReadErrorClass';
 import { applyEvaluationWorkspaceListing } from './agentMode/evaluationWorkspaceListing';
 import { sandboxAwarePollDelayMs } from './agentMode/sandboxPolling';
 import { markSandboxRun, forgetSandboxRun, isSandboxRun, releaseSandboxRun } from './agentMode/sandboxTelemetry';
@@ -17966,6 +17966,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
           : structured.error_user_msg;
       }
       return {
+        ...metaReadRefusal(error),
         success: false,
         message,
         error: error.message,

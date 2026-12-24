@@ -252,7 +252,7 @@ import {
 } from '../../utils/metaConstants';
 import { buildListMessage, buildListResult } from '../../services/agentMode/metaListScope';
 import { noAnswerReason } from '../../utils/metaErrorDetail';
-import { classifyMetaReadFailure, metaErrorForLog, META_RECONNECT_MESSAGE, META_PERMISSION_MESSAGE } from '../../utils/metaReadErrorClass';
+import { classifyMetaReadFailure, metaErrorForLog, metaReadRefusal, META_RECONNECT_MESSAGE, META_PERMISSION_MESSAGE } from '../../utils/metaReadErrorClass';
 import {
   isMetaSpendStartingWrite,
   runMetaTrackingGate,
@@ -756,6 +756,7 @@ export async function callMetaAdsInsightsApiWrapper(
               .join(", ")}?`
           : "";
         return {
+          ...metaReadRefusal(reportErr),
           success: false,
           error: `Meta rejected the requested insights field(s)${metaRejectedFields.length ? `: ${metaRejectedFields.join(", ")}` : ""}. Do not retry the same request — remove or replace the offending field(s).${suggestionHint} Choose from allowed fields such as impressions, clicks, spend, cpc, ctr, reach, inline_link_clicks, cost_per_inline_link_click.`,
           metadata: {
@@ -818,6 +819,7 @@ export async function callMetaAdsInsightsApiWrapper(
     // coincidentally overlaps the HTTP range (e.g. Meta code 404 is unrelated
     // to HTTP 404).
     return {
+      ...metaReadRefusal(error),
       success: false,
       error: describeMetaGraphApiError(error) || error.message,
       code: error?.status ?? error?.response?.status,
