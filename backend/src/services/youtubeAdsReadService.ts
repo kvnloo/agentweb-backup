@@ -380,6 +380,7 @@ export interface YouTubeBlocker { state: YouTubeServingState; entity_id: string;
 
 const dayOf = (value: unknown): string | null => (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value) ? value.slice(0, 10) : null);
 const DIAGNOSE_CUT_NOTE = `This campaign has ${YOUTUBE_LIST_LIMIT} or more ad groups or ads, more than Zoma can read in full, so its ad group, ad and channel state is not judged. Check it in Google Ads.`;
+const BUDGET_UNREAD_NOTE = "Google Ads did not return the campaign's budget amount, so the budget is not judged. Check it in Google Ads.";
 /** CampaignPrimaryStatus values (Google Ads API v24) under which a campaign does not serve. */
 const BLOCKING_PRIMARY_STATUSES = ['MISCONFIGURED', 'NOT_ELIGIBLE', 'PENDING', 'ENDED', 'PAUSED', 'REMOVED'];
 const APPROVED = ['APPROVED', 'APPROVED_LIMITED', 'AREA_OF_INTEREST_ONLY'];
@@ -410,7 +411,9 @@ export function diagnoseFromRows(input: {
   }
   if (budget.status !== undefined && budget.status !== 'ENABLED') block('BLOCKED_BY_BUDGET', input.campaignId, `budget ${budget.status}`);
   const total = isTotalBudget(budget);
-  if (num(total ? budget.totalAmountMicros : budget.amountMicros) === 0) block('BLOCKED_BY_BUDGET', input.campaignId, `${total ? 'total' : 'daily'} budget is 0`);
+  // ENG-3642: Google can answer without the amount. That is an unread budget, not a budget of 0.
+  const budgetAmount = micros(total ? budget.totalAmountMicros : budget.amountMicros);
+  if (budgetAmount === 0) block('BLOCKED_BY_BUDGET', input.campaignId, `${total ? 'total' : 'daily'} budget is 0`);
 
   const groups = adGroupRows.map((r) => ({
     id: idOf(r.adGroup?.id), name: r.adGroup?.name ?? null, status: r.adGroup?.status ?? null,
@@ -442,11 +445,12 @@ export function diagnoseFromRows(input: {
 
   const impressions = num(input.todayRow?.metrics?.impressions);
   const cost = micros(input.todayRow?.metrics?.costMicros) ?? 0;
-  const state: YouTubeServingState = blockers[0]?.state ?? (cut ? 'UNVERIFIED' : impressions > 0 || cost > 0 ? 'DELIVERING' : 'READY');
+  const state: YouTubeServingState = blockers[0]?.state ?? (cut ? 'UNVERIFIED' : impressions > 0 || cost > 0 ? 'DELIVERING' : budgetAmount === null ? 'UNVERIFIED' : 'READY');
 
   const type = String(campaign.advertisingChannelType);
   const label: CampaignChannelLabel = cut && type !== 'VIDEO' ? 'UNKNOWN' : campaignChannelLabel(type, groups.map((g) => g.channels).filter((c): c is ChannelSummary => !!c));
   const notes: string[] = [cut ? DIAGNOSE_CUT_NOTE : LABEL_NOTE[label]];
+  if (budgetAmount === null) notes.push(BUDGET_UNREAD_NOTE);
   if (campaign.primaryStatus && campaign.primaryStatus !== 'ELIGIBLE') {
     notes.push(`Google's own status for the campaign: ${campaign.primaryStatus}${(campaign.primaryStatusReasons ?? []).length ? ` (${campaign.primaryStatusReasons.join(', ')})` : ''}.`);
   }
@@ -464,7 +468,7 @@ export function diagnoseFromRows(input: {
     state,
     serving: state === 'DELIVERING',
     ready: state === 'READY' || state === 'DELIVERING',
-    ...(state === 'UNVERIFIED' ? { error: `Delivery could not be verified: ${DIAGNOSE_CUT_NOTE}` } : {}),
+    ...(state === 'UNVERIFIED' ? { error: `Delivery could not be verified: ${cut ? DIAGNOSE_CUT_NOTE : BUDGET_UNREAD_NOTE}` } : {}),
     ...(cut ? { truncated: true } : {}),
     blockers,
     ...(adProblems.length ? { ad_issues: adProblems } : {}),

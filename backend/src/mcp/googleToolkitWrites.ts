@@ -352,6 +352,12 @@ export function totalBudgetMicros(budget: { period?: unknown; totalAmountMicros?
 
 const totalBudgetText = (total: number, currency: string) => (Number.isFinite(total) ? `${formatMicros(total, currency)} in total` : 'one total amount');
 
+/** ENG-3642: Google can answer without the amount. Nothing is put on, or turned on at, a daily budget Zoma can't read. */
+function refuseUnreadableBudget(budget: GoogleBudgetState): void {
+  if (budget.totalMicros !== undefined || Number.isFinite(budget.amountMicros)) return;
+  throw new MetaToolkitRefusal(`The amount of budget "${budget.name ?? budget.resourceName}" could not be read from Google Ads, so this is refused. Nothing was sent. Try again shortly.`);
+}
+
 /** Zoma sets daily amounts only, so a total budget is never changed or given to a new campaign. */
 export function refuseTotalBudget(total: number | undefined, name: string, currency: string): void {
   if (total === undefined) return;
@@ -1096,6 +1102,7 @@ export async function executeGoogleToolkitWrite(
     if (!budget) refuseNotFound('Budget', String(validated.dispatchArgs.budget_resource_name));
     refuseRemoved('budget', budget);
     refuseTotalBudget(budget!.totalMicros, budget!.name ?? budget!.resourceName, currency);
+    refuseUnreadableBudget(budget!);
     if (!budget!.explicitlyShared && budget!.referenceCount > 0) {
       throw new MetaToolkitRefusal('That budget already belongs to another campaign and is not shared. Create a new BUDGET for this campaign (or use a shared one). Nothing was sent.');
     }
@@ -1259,6 +1266,7 @@ export async function executeGoogleToolkitWrite(
     if (validated.expectedStatus === 'ENABLED' && isCustomerResource(cid, 'budget', budgetName)) {
       const budget: GoogleBudgetState | null = await deps.read(userId, cid, 'budget', budgetName);
       if (budget) {
+        refuseUnreadableBudget(budget);
         state = { ...state, budget };
         enableBudgetMicros = budget.totalMicros ?? budget.amountMicros;
         const label = budget.name ?? budget.resourceName;
@@ -1363,7 +1371,7 @@ export async function executeGoogleToolkitWrite(
       verification: 'UNCONFIRMED' as WriteVerification,
       id: objectId,
       status: readBack?.status ?? null,
-      ...(readBack?.amountMicros !== undefined ? { amount_micros: readBack.amountMicros, amount: formatMicros(readBack.amountMicros, currency) } : {}),
+      ...(Number.isFinite(readBack?.amountMicros) ? { amount_micros: readBack.amountMicros, amount: formatMicros(readBack.amountMicros, currency) } : {}),
       message: `UNCONFIRMED: the ${action} ${entity} request failed without a definite answer from Google Ads (${String(result?.error ?? 'unknown error')}), so it may or may not have been applied. `
         + (validated.target
           ? `Do not retry blindly — check the current ${entity} state first${readBack ? ' (read back above)' : ''}.`
@@ -1431,7 +1439,7 @@ export async function executeGoogleToolkitWrite(
     verification,
     id: id ?? null,
     status: readBack?.status ?? null,
-    ...(readBack?.amountMicros !== undefined ? { amount_micros: readBack.amountMicros, amount: formatMicros(readBack.amountMicros, currency) } : {}),
+    ...(Number.isFinite(readBack?.amountMicros) ? { amount_micros: readBack.amountMicros, amount: formatMicros(readBack.amountMicros, currency) } : {}),
     ...(typeof readBack?.biddable === 'boolean' ? { biddable: readBack.biddable } : {}),
     ...(brand ? { brand: { business_name: brand.businessName ?? null, logo_assets: brand.logoAssets } } : {}),
     ...warnings,
