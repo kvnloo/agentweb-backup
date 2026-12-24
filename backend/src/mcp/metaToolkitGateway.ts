@@ -14,7 +14,7 @@
  */
 import { classifyMetaReadFailure, redactMetaToken } from '../utils/metaReadErrorClass';
 import { metaErrorFields, metaFailureReason } from '../utils/metaErrorDetail';
-import { withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
+import { META_LIMITED_STATUS, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { mcpOAuthService } from './oauth/oauthService';
 import {
@@ -1174,7 +1174,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     throw error;
   });
   // A thrown rate limit comes back as an answer, after the metering above was skipped.
-  if (answer?.rate_limited === true && !metered) await meter('meta', { ...answer, errorCode: 'rate_limit' });
+  if (answer?.rate_limited === true && !metered) await meter('meta', { ...answer, errorCode: 'rate_limit', code: answer[META_LIMITED_STATUS] });
   return chosenAccount && answer && typeof answer === 'object' && !Array.isArray(answer)
     ? { ...answer, ad_account_used: stripCredentials(chosenAccount) }
     : answer;

@@ -420,7 +420,7 @@ export async function runMetaCatalogWriteTool(
       try {
         res = await read(`${catalogId}/products`, { fields: 'id,retailer_id,name,availability,price', filter: JSON.stringify(filter), limit: '10' });
       } catch (error: any) {
-        throw new MetaToolkitRefusal(`Meta could not evaluate this filter: ${metaMessage(error)}.`);
+        throw new MetaToolkitRefusal(`Meta could not evaluate this filter: ${metaMessage(error)}.`, metaFailureReason(error));
       }
       const matches = Array.isArray(res?.data) ? res.data : [];
       return {

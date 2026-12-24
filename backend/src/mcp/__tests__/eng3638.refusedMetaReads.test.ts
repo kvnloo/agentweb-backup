@@ -6,7 +6,7 @@ jest.mock('../../services/agentApiKeyService', () => ({ agentApiKeyService: { va
 jest.mock('../oauth/oauthService', () => ({ mcpOAuthService: { validateAccessToken: jest.fn() } }));
 jest.mock('../../services/connectedAccountsDb', () => ({ getAccountsByUserIdIncludingOrgShared: jest.fn() }));
 jest.mock('../../services/agentModeService', () => ({
-  agentModeService: { readToolkitMetaCatalogGraph: jest.fn(), readToolkitMetaPagesGraph: jest.fn(), readToolkitMetaAccountGraph: jest.fn() },
+  agentModeService: { readToolkitMetaCatalogGraph: jest.fn(), readToolkitMetaPagesGraph: jest.fn(), readToolkitMetaAccountGraph: jest.fn(), toolkitMetaExperimentGraph: jest.fn() },
 }));
 jest.mock('../../services/journeyMilestones', () => ({ noteProductUse: jest.fn(), zomaMilestone: jest.fn() }));
 
@@ -65,13 +65,25 @@ it.each([
   expect(rows).toEqual([[toolName, 'meta', 'auth', 403]]);
 });
 
+// Opslane run 3537: the read an A/B test change makes before its preview.
+it('records an A/B test change whose first read Meta refused', async () => {
+  service.toolkitMetaExperimentGraph.mockRejectedValue(refusal(100, 400));
+  const { outcome, rows } = await call('ads_experiment_abtest_create_test', {
+    name: 'Verify', start_time: NOW / 1000 + 86400, end_time: NOW / 1000 + 11 * 86400,
+    cells: [{ name: 'A', treatment_percentage: 50, campaign_ids: ['1201'] }, { name: 'B', treatment_percentage: 50, campaign_ids: ['1202'] }],
+  });
+  expect(outcome.message).toMatch(/^Could not read from Meta: Summer sale\..* Nothing was changed\.$/);
+  expect(rows).toEqual([['ads_experiment_abtest_create_test', 'meta', 'meta_100', 400]]);
+});
+
 it('records a read that ended in the rate limit once', async () => {
   const limited = async (config: any) => { throw Object.assign(new Error('limited'), { config, response: { status: 400, headers: {}, data: { error: { code: 17 } } } }); };
   service.readToolkitMetaCatalogGraph.mockImplementation(() => axios.get('https://graph.facebook.com/v25.0/act_123', { adapter: limited as any }));
   const { outcome, rows } = await call('meta_list_catalogs');
   expect(outcome).toMatchObject({ success: false, rate_limited: true });
   expect(outcome.errorCode).toBeUndefined();
-  expect(rows).toEqual([['meta_list_catalogs', 'meta', 'rate_limit', undefined]]);
+  expect(rows).toEqual([['meta_list_catalogs', 'meta', 'rate_limit', 400]]);
+  expect(JSON.stringify(outcome)).not.toContain('400');
 });
 
 it.each([

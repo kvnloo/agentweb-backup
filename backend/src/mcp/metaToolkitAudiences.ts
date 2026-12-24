@@ -259,7 +259,7 @@ async function adSetsUsing(ctx: Ctx, audienceId: string) {
   try {
     listed = await listPaged(ctx, '{account}/adsets', AD_SET_FIELDS);
   } catch (error) {
-    throw new MetaToolkitRefusal(`Could not list ad sets: ${metaMessage(error)}`);
+    throw new MetaToolkitRefusal(`Could not list ad sets: ${metaMessage(error)}`, metaFailureReason(error));
   }
   const adSets = listed.items.flatMap((a: any) => {
     const included = targetedAudienceIds(a?.targeting).includes(audienceId);
@@ -638,7 +638,7 @@ async function excludeCustomers(ctx: Ctx, args: any, params: any) {
       listed = await listPaged(ctx, '{account}/customaudiences', 'id,name,subtype');
     } catch (error) {
       if (isTermsNotAccepted(error)) return termsResult(ctx.accountId);
-      throw new MetaToolkitRefusal(`Could not list custom audiences: ${metaMessage(error)}`);
+      throw new MetaToolkitRefusal(`Could not list custom audiences: ${metaMessage(error)}`, metaFailureReason(error));
     }
     const match = listed.items.find((a: any) => String(a?.name) === name && String(a?.subtype ?? '').toUpperCase() === 'CUSTOM');
     audience = match ? { id: String(match.id), name, reuse: 'by_name' } : { id: '', name, reuse: 'create' };
@@ -777,7 +777,7 @@ export async function executeMetaToolkitAudience(userId: string, rawArgs: any, d
         };
       } catch (error) {
         if (isTermsNotAccepted(error)) return termsResult(ctx.accountId);
-        throw new MetaToolkitRefusal(`Could not list custom audiences: ${metaMessage(error)}`);
+        throw new MetaToolkitRefusal(`Could not list custom audiences: ${metaMessage(error)}`, metaFailureReason(error));
       }
     }
     case 'GET':
