@@ -1,0 +1,137 @@
+/**
+ * ENG-3674: a Meta call that ends in the rate limit is not billed, also when the handler went on and returned an ordinary
+ * preview or report. A change that Meta accepted stays billed when only the check afterwards is rate limited. Real gateway,
+ * write tool and backoff; Meta's answers, the change itself, the logins and the stores are fake.
+ */
+jest.mock('../../services/agentApiKeyService', () => ({ agentApiKeyService: { validateKey: jest.fn() } }));
+jest.mock('../oauth/oauthService', () => ({ mcpOAuthService: { validateAccessToken: jest.fn() } }));
+jest.mock('../../services/connectedAccountsDb', () => ({ getAccountsByUserIdIncludingOrgShared: jest.fn() }));
+jest.mock('../../services/journeyMilestones', () => ({ noteProductUse: jest.fn(), zomaMilestone: jest.fn() }));
+
+import axios from 'axios';
+import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../metaToolkitGateway';
+import { executeMetaToolkitCall } from '../metaToolkitManifest';
+import { executeMetaToolkitWrite, type MetaToolkitWriteDeps } from '../metaToolkitWrites';
+
+const GRAPH = 'https://graph.facebook.com/v23.0/999';
+const ACCOUNTS = [{ platform: 'meta', account_id: '123', config: { account_type: 'ad_account', ad_account_id: '123', access_token: 't', granted_scopes: ['ads_read', 'ads_management'] } }];
+const PAUSE = { action: 'UPDATE', entity_type: 'CAMPAIGN', campaign_id: '999', params: { status: 'PAUSED' } };
+const LIMIT = 'Meta rate limited this call. Estimated time to regain access: 1 minute(s). Retry later.';
+const realAdapter = axios.defaults.adapter;
+
+const recordFailure = jest.fn();
+const recordUsage = jest.fn();
+const recordWrite = jest.fn();
+const reportBillableCall = jest.fn();
+let limited = false;
+let status = 'ACTIVE';
+let writeDeps: MetaToolkitWriteDeps;
+let deps: MetaToolkitGatewayDeps;
+
+const call = (toolName: string, args: Record<string, unknown>) =>
+  handleMetaToolkitCall({ authorization: 'Bearer aw_k', toolName, args } as any, deps) as Promise<any>;
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+const expectNotBilled = async (httpStatus: number) => {
+  await settle();
+  expect(recordFailure.mock.calls.map(([r]) => [r.errorCode, r.httpStatus])).toEqual([['rate_limit', httpStatus]]);
+  expect(recordUsage).not.toHaveBeenCalled();
+  expect(reportBillableCall).not.toHaveBeenCalled();
+};
+const expectBilledOnce = async () => {
+  await settle();
+  expect(recordFailure).not.toHaveBeenCalled();
+  expect(recordUsage).toHaveBeenCalledTimes(1);
+  expect(reportBillableCall).toHaveBeenCalledTimes(1);
+};
+/** A read the handler can do without: it goes on when Meta limits it. */
+const optionalRead = () => axios.get(GRAPH).catch(() => null);
+
+let limitStatus = 400;
+beforeEach(() => {
+  jest.clearAllMocks();
+  limited = false;
+  limitStatus = 400;
+  status = 'ACTIVE';
+  axios.defaults.adapter = async (config: any) => {
+    const code = limited ? limitStatus : 200;
+    const data = limited ? { error: { code: 17, message: 'User request limit reached' } } : { id: '999', name: 'C', status, effective_status: status };
+    const response = { status: code, data, headers: {}, config, statusText: '' } as any;
+    if (code >= 400) throw Object.assign(new Error(`Request failed with status code ${code}`), { config, response, isAxiosError: true });
+    return response;
+  };
+  writeDeps = {
+    assertReady: async () => undefined, listAccounts: async () => ACCOUNTS as any,
+    previewMoney: async (_u, _a, params) => ({ params, currency: 'USD', confirmation: '' }),
+    preview: async (_u, entity, action, accountId, campaign_id, _s, _d, params) => ({
+      success: true, awaitingUserConfirmation: true, summary: `${action} ${entity}`,
+      metaWriteDispatch: { entity_type: entity, action, account_id: accountId, campaign_id, params },
+    }),
+    dispatch: async () => { await axios.post(GRAPH, {}); status = 'PAUSED'; return { result: { success: true, message: 'updated' } }; },
+    readBack: async () => (await axios.get(GRAPH)).data,
+    assertCreativeOwned: async () => undefined, spendCeilingPolicy: () => null, secret: () => 'test-secret', now: () => Date.now(), consumedTokens: new Map() as any,
+  };
+  deps = {
+    validateApiKey: jest.fn().mockResolvedValue({ userId: 'u1', keyId: 'k1', scopes: ['tools:read', 'tools:execute'] }), validateOAuthToken: jest.fn(),
+    listAccounts: jest.fn().mockResolvedValue(ACCOUNTS), execute: executeMetaToolkitCall,
+    executeWrite: (userId: string, args: any) => executeMetaToolkitWrite(userId, args, writeDeps),
+    recordUsage: recordUsage.mockResolvedValue(true), recordFailure: recordFailure.mockResolvedValue(true), recordWrite: recordWrite.mockResolvedValue(true),
+    reportBillableCall, assertPublishAllowed: async () => undefined, unavailableToolMessage: () => null, now: () => Date.now(), sleep: async () => undefined,
+    rateLimiter: { check: () => ({ allowed: true, remaining: 1, resetInMs: 0 }) },
+  } as unknown as MetaToolkitGatewayDeps;
+});
+afterEach(() => { axios.defaults.adapter = realAdapter; });
+
+it.each([400, 429])('a preview that Meta limits with HTTP %i is not billed and leaves the reason', async (http) => {
+  limited = true;
+  limitStatus = http;
+  const answer = await call('meta_ads_write', PAUSE);
+  expect(answer).toMatchObject({ success: false, rate_limited: true, message: LIMIT });
+  await expectNotBilled(http);
+  expect(recordWrite).not.toHaveBeenCalled();
+});
+
+it('a normal preview is billed', async () => {
+  expect((await call('meta_ads_write', PAUSE)).status).toBe('PREVIEW');
+  await expectBilledOnce();
+});
+
+it('a change Meta accepted stays UNCONFIRMED and billed when the check afterwards is limited', async () => {
+  const { preview_token } = await call('meta_ads_write', PAUSE);
+  await settle();
+  jest.clearAllMocks();
+  const { dispatch } = writeDeps;
+  writeDeps.dispatch = async (u, d) => { const sent = await dispatch(u, d); limited = true; return sent; };
+  const answer = await call('meta_ads_write', { ...PAUSE, confirm: true, preview_token });
+  expect(answer.message).toContain('may have executed');
+  expect(recordWrite.mock.calls.map(([w]) => w.verification)).toEqual(['UNCONFIRMED']);
+  await expectBilledOnce();
+});
+
+it('several creatives, one of them created, stay billed when Meta limits the rest', async () => {
+  limited = true;
+  deps.executeCreative = async () => { await optionalRead(); return { success: true, results: [{ success: true, verification: 'CONFIRMED', id: '1' }, { success: false, status: 'FAILED' }] }; };
+  await call('meta_ads_write', { action: 'BULK_CREATE', entity_type: 'AD_CREATIVE', params: { creatives: [{}, {}] } });
+  expect(recordWrite).toHaveBeenCalledTimes(1);
+  await expectBilledOnce();
+});
+
+describe('a boost', () => {
+  const boost = (result: any) => { deps.runBoostTool = (async () => { await optionalRead(); return result; }) as any; return call('ads_boost_ig_post', {}); };
+  it('preview that Meta limits is not billed', async () => {
+    limited = true;
+    await boost({ status: 'PREVIEW', success: false, preview_token: 'p' });
+    await expectNotBilled(400);
+  });
+  it('that Meta accepted stays billed when the check afterwards is limited', async () => {
+    limited = true;
+    await boost({ success: false, verification: 'UNCONFIRMED', id: '1' });
+    await expectBilledOnce();
+  });
+});
+
+it('a report that ends in the limit is not billed', async () => {
+  limited = true;
+  deps.runAdsReport = async () => { await optionalRead(); return { rows: [] }; };
+  expect((await call('zoma_ads_report', {})).message).toBe(LIMIT);
+  await expectNotBilled(400);
+});

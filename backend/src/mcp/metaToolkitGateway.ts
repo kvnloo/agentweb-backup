@@ -89,6 +89,10 @@ function journeyAfterCall(userId: string, event: 'first_read' | 'first_write', p
   void zomaMilestone(userId, event, { emit: 'if_advanced', props: { product: TOOLKIT_PRODUCT, ...props } });
 }
 
+/** A change was sent to Meta: the result, or one item of a bulk result, carries a read-back verdict. */
+const reachedMeta = (result: any): boolean =>
+  [result, ...(Array.isArray(result?.results) ? result.results : [])].some((write) => typeof write?.verification === 'string');
+
 /** Says on an executed write (or each write of a bulk result) that it is missing from usage. Reads and previews are left alone. */
 function markWriteNotRecorded(result: any): void {
   for (const write of Array.isArray(result?.results) ? result.results : [result]) {
@@ -754,9 +758,10 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   let metered = false;
   const meter = async (platform?: string, result?: unknown) => {
     metered = true;
-    if (result !== undefined && !isBillableResult(result)) {
-      // ENG-3673: a handler that caught the rate limit returns a failure without a reason, or with a wrong one.
-      const limited = metaToolkitLimit();
+    // ENG-3673, ENG-3674: a handler that caught the rate limit returns a failure without a reason, a wrong one, or an ordinary
+    // preview or report. The caller gets the rate limit, so the call failed, unless a change reached Meta first.
+    const limited = platform === 'meta' ? metaToolkitLimit() : undefined;
+    if ((limited && !reachedMeta(result)) || (result !== undefined && !isBillableResult(result))) {
       const noAnswer = platform === 'meta' && !limited ? noAnswerInReadResult(result) : undefined;
       // Not metered and not counted as usage, but still audited: any call that failed in-band (read or write) leaves a row.
       void Promise.resolve()
@@ -1129,7 +1134,8 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   if (isMetaBoostTool(request.toolName)) {
     const result: any = await (deps.runBoostTool ?? runMetaBoostTool)(request.toolName, caller.userId, accountId, args);
     await recordExecutedWrite('AD', 'CREATE', result);
-    if ((await meter('meta')) === false) markWriteNotRecorded(result);
+    // Its result counts only when the call ended in the rate limit; a refused boost is otherwise still metered (ENG-3530).
+    if ((await meter('meta', metaToolkitLimit() ? result : undefined)) === false) markWriteNotRecorded(result);
     return stripCredentials(result);
   }
 
