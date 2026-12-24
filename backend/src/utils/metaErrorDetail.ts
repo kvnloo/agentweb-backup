@@ -118,6 +118,18 @@ export function unansweredChangeReason(failure: any): { errorCode?: string; code
   return /no response was received/i.test(text) ? { errorCode: 'no_response' } : {};
 }
 
+/**
+ * ENG-3653: a failed read result keeps only its error's text. These are Meta's SDK, axios and fetch texts; our database
+ * client words its own failures differently, so one of those is never taken for Meta not answering.
+ */
+export function noAnswerInReadResult(result: any): 'timeout' | 'network_error' | 'no_response' | undefined {
+  if (result?.success !== false || result.code !== undefined) return undefined;
+  const text = String(result.error ?? '');
+  if (/^The request was made but no response was received$/.test(text)) return 'no_response';
+  if (/^timeout of \d+ms exceeded$|^The operation was aborted due to timeout$/.test(text)) return 'timeout';
+  return /^fetch failed$/.test(text) ? 'network_error' : undefined;
+}
+
 const httpStatusIn = (...values: unknown[]) => values.find((v): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 100 && v <= 599);
 
 /**
