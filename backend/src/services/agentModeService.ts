@@ -12099,7 +12099,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
        */
       const hasPartialRows = Array.isArray(campaignsData.data) && campaignsData.data.length > 0;
       if (campaignsData.error && !(hasPartialRows && campaignsData.pagingTruncated)) {
-        console.error('AgentMode: Campaigns API Error:', campaignsData.error);
+        console.error('AgentMode: Campaigns API Error:', metaErrorForLog(campaignsData.error));
         return {
           success: false,
           // Masked like the paging sibling below: Graph error text can name the object
@@ -13798,7 +13798,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         } catch (err: unknown) {
           readbackUnavailable = true;
           console.warn(`AgentMode: creative field read-back failed for ${creative.id}:`,
-            err instanceof Error ? err.message : err);
+            metaErrorForLog(err instanceof Error ? err.message : err));
         }
       }
       // Meta has been observed rewriting some CTAs on video creatives (BOOK_NOW → BOOK_TRAVEL); say so up front so a
@@ -14357,7 +14357,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       } catch (err: unknown) {
         // Best-effort, like verifyCreativeSwap: an unreadable creative is not proof of a stale image.
         console.warn(`AgentMode: image read-back failed for new creative ${newCreativeId}:`,
-          err instanceof Error ? err.message : err);
+          metaErrorForLog(err instanceof Error ? err.message : err));
       }
       imageVerdict = judgeImageSwap(imageSwap, liveImage);
       if (imageVerdict === 'stale' && liveImage) {
@@ -14538,7 +14538,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       // Verification is best-effort. If the read-back itself fails we can't prove the swap
       // failed, so don't block — treat the swap as successful but flag verified:false so the
       // caller never claims a confirmation that didn't happen.
-      console.warn(`AgentMode: creative-swap verification read-back failed for ad ${adId}:`, err?.message);
+      console.warn(`AgentMode: creative-swap verification read-back failed for ad ${adId}:`, metaErrorForLog(err?.message));
       return { attached: true, verified: false, liveCreativeId: newCreativeId };
     }
   }
@@ -17949,8 +17949,9 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       if (error.isMetaAuthError) throw error;
       // ENG-2914: never log the error object. A Meta SDK error carries the request (URL with the
       // access token, and for user uploads the hashed member payload); log Meta's fields only.
+      // ENG-3676: Meta can repeat the token in its message.
       console.error('AgentMode: Error managing custom audiences:', {
-        message: error?.message,
+        message: metaErrorForLog(error?.message),
         code: error?.structuredError?.code,
         error_subcode: error?.structuredError?.error_subcode,
       });
