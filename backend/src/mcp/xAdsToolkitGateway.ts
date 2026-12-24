@@ -72,37 +72,44 @@ const defaultMarkNeedsReconnect = async (ownerUserId: string, account: Connected
     // The user may have reconnected while this call was running: only the login that failed is marked.
     (fresh) => ({ updates: { needs_reconnect: true }, skip: fresh.access_token !== account.config.access_token }));
 
-const defaultConfirmRevoked = async (session: XAdsSession) => {
+export const defaultConfirmRevoked = async (session: Pick<XAdsSession, 'credentials' | 'fetchImpl'>) => {
   const [{ X_ADS_CALLBACK_PATH }, { getBackendUrl }] = await Promise.all([import('./zomaXAdsConnect'), import('./oauth/authChallenge')]);
   return confirmXLoginRevoked(session, `${getBackendUrl().replace(/\/+$/, '')}${X_ADS_CALLBACK_PATH}`);
 };
 
 /**
- * Turns a 4xx from X into an answer the caller can act on; anything else is returned unchanged.
- * A revoked login marks every ad account saved from it (one X login can hold several), so
- * zoma_status stops showing X as connected. A flag that cannot be saved never hides the message.
+ * Marks every ad account saved from a revoked login (one X login can hold several), so zoma_status stops showing X as
+ * connected. `callerUserId` owns the rows that name no owner. A flag that cannot be saved is logged, never thrown.
  */
+export async function markXLoginRevoked(
+  callerUserId: string, accounts: ConnectedAccount[], account: ConnectedAccount, token: string | undefined,
+  deps: Pick<XAdsToolkitGatewayDeps, 'decrypt' | 'markNeedsReconnect'> = {},
+): Promise<void> {
+  const ownerOf = (a: ConnectedAccount) => (a as ConnectedAccount & { userId?: string }).userId ?? callerUserId;
+  const holdsLogin = (a: ConnectedAccount) => {
+    try {
+      return (deps.decrypt ?? defaultDecrypt)(String(a.config.access_token)) === token;
+    } catch {
+      return false;
+    }
+  };
+  const sameLogin = accounts.filter((a) => X_ADS_PROVIDER.isAdAccount(a) && ownerOf(a) === ownerOf(account) && holdsLogin(a));
+  // One at a time: each update rewrites the same user's connection list.
+  for (const a of sameLogin) {
+    await (deps.markNeedsReconnect ?? defaultMarkNeedsReconnect)(ownerOf(a), a).catch((e) => {
+      console.error('[x-ads-toolkit] could not mark the X Ads connection as revoked:', e instanceof Error ? e.message : e);
+    });
+  }
+}
+
+/** Turns a 4xx from X into an answer the caller can act on; anything else is returned unchanged. */
 async function xCallError(
   error: unknown, caller: XAdsToolkitCaller, accounts: ConnectedAccount[], account: ConnectedAccount,
   session: XAdsSession, confirming: boolean, deps: XAdsToolkitGatewayDeps, loginRevoked: () => Promise<boolean>,
 ): Promise<unknown> {
   if (!(error instanceof XAdsApiError) || error.status < 400 || error.status >= 500) return error;
   if (error.status === 401 && await loginRevoked()) {
-    const ownerOf = (a: ConnectedAccount) => (a as ConnectedAccount & { userId?: string }).userId ?? caller.userId;
-    const holdsLogin = (a: ConnectedAccount) => {
-      try {
-        return (deps.decrypt ?? defaultDecrypt)(String(a.config.access_token)) === session.credentials.token;
-      } catch {
-        return false;
-      }
-    };
-    const sameLogin = accounts.filter((a) => X_ADS_PROVIDER.isAdAccount(a) && ownerOf(a) === ownerOf(account) && holdsLogin(a));
-    // One at a time: each update rewrites the same user's connection list.
-    for (const a of sameLogin) {
-      await (deps.markNeedsReconnect ?? defaultMarkNeedsReconnect)(ownerOf(a), a).catch((e) => {
-        console.error('[x-ads-toolkit] could not mark the X Ads connection as revoked:', e instanceof Error ? e.message : e);
-      });
-    }
+    await markXLoginRevoked(caller.userId, accounts, account, session.credentials.token, deps);
     return deps.accessError('The X Ads connection for this account was revoked or expired. Reconnect X Ads.', { error: 'authorization_expired', platform: 'x_ads' });
   }
   return new MetaToolkitRefusal(confirming ? `X rejected the change, so nothing was changed: ${error.message}` : error.message);

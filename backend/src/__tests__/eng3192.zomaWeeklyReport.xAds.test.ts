@@ -7,6 +7,7 @@ jest.mock('../services/connectedAccountsDb', () => ({
   createAccount: jest.fn().mockResolvedValue({}),
   getAccountsByUserId: jest.fn().mockResolvedValue([]),
   getAccountsByUserIdIncludingOrgShared: jest.fn().mockResolvedValue([]),
+  updateAccountConfig: jest.fn().mockResolvedValue(undefined),
 }));
 jest.mock('../services/journeyMilestones', () => ({ zomaMilestone: jest.fn().mockResolvedValue(undefined) }));
 jest.mock('../services/db', () => ({ userDb: { getUserById: jest.fn(), getUserByIdConsistent: jest.fn(), updateUser: jest.fn() } }));
@@ -75,11 +76,13 @@ const statsCalls = () => requests().filter((o) => !isCampaignList(o));
 
 beforeEach(() => {
   accounts.getAccountsByUserIdIncludingOrgShared.mockReset();
+  accounts.updateAccountConfig.mockReset().mockResolvedValue(undefined);
   mockRequest.mockReset();
   mockAppCredentials.mockReset().mockResolvedValue({ consumerKey: 'ck', consumerSecret: 'cs' });
   mockDecrypt.mockReset().mockImplementation((v: string) => ({ password: `plain:${v}`, userId: 'u1' }));
   jest.spyOn(console, 'error').mockImplementation(() => undefined);
 });
+afterEach(() => jest.restoreAllMocks());
 
 describe('xAdsDailyRows', () => {
   it('maps each window series to its dates; spend is micros; null days are zero; site visits are not conversions', () => {
@@ -254,6 +257,7 @@ describe('getAdsWeeks: X Ads', () => {
 
   it('a 401/403 is "could not read" (permanent); a 5xx or no response is retried next tick until the final one', async () => {
     accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc')]);
+    jest.spyOn(global, 'fetch').mockRejectedValue(new Error('no network in tests'));
     for (const status of [401, 403]) {
       // X's own text must not decide permanence: this one says nothing about auth.
       mockRequest.mockRejectedValue(new XAdsApiError(`X Ads API ${status}: something`, status));
@@ -265,6 +269,46 @@ describe('getAdsWeeks: X Ads', () => {
       await expect(read()).rejects.toThrow(new RegExp(`X Ads campaigns failed: HTTP ${status}$`));
     }
     expect(await read({ final: true })).toEqual([{ platform: 'x_ads', status: 'unreadable' }]);
+  });
+
+  // zoma_status offers a reconnect only for a marked connection, and the email sends the reader there.
+  describe('a login X refuses', () => {
+    const row = (id: string, userId: string, token = 'enc-shared') => ({ ...xAccount(id, { access_token: token }), userId });
+    const x = (accountsStatus: number, appKeysStatus: number) => jest.spyOn(global, 'fetch').mockImplementation((async (url: any) => {
+      const appKeys = String(url).includes('request_token');
+      return { ok: false, status: appKeys ? appKeysStatus : accountsStatus, text: async () => (appKeys && appKeysStatus === 200 ? 'oauth_token=a&oauth_token_secret=b&oauth_callback_confirmed=true' : '{"data":[]}') };
+    }) as any);
+    const refusedRead = async (status = 401) => {
+      accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([row('abc', 'owner')]);
+      accounts.getAccountsByUserId.mockResolvedValue([row('abc', 'owner'), row('def', 'owner'), row('other', 'owner', 'enc-other')]);
+      mockRequest.mockRejectedValue(new XAdsApiError(`X Ads API ${status}`, status));
+      expect(await read({ final: true })).toEqual([{ platform: 'x_ads', status: 'unreadable' }]);
+      return accounts.updateAccountConfig.mock.calls;
+    };
+
+    it("marks every ad account of that login on the owner's record, unless it was reconnected meanwhile", async () => {
+      x(401, 200);
+      const calls = await refusedRead();
+      expect(calls.map((c: any[]) => c.slice(0, 3))).toEqual([['owner', 'x_ads', 'abc'], ['owner', 'x_ads', 'def']]);
+      expect(calls[0][3]({ access_token: 'enc-shared' })).toEqual({ updates: { needs_reconnect: true }, skip: false });
+      expect(calls[0][3]({ access_token: 'enc-new' })).toMatchObject({ skip: true });
+    });
+
+    it.each([
+      ['X still lists the login\'s accounts', 401, 200, 200],
+      ['X refuses our app keys too', 401, 401, 401],
+      ['the account is only forbidden', 403, 401, 200],
+      ['X is only failing', 503, 401, 200],
+    ])('marks nothing when %s', async (_why, status, accountsStatus, appKeysStatus) => {
+      x(accountsStatus, appKeysStatus);
+      expect(await refusedRead(status)).toEqual([]);
+    });
+
+    it('still reports when the mark cannot be saved', async () => {
+      x(401, 200);
+      accounts.updateAccountConfig.mockRejectedValue(new Error('throttled'));
+      expect(await refusedRead()).toHaveLength(2);
+    });
   });
 
   it('a stalled X is cut off after 20 seconds, on the campaign list and on stats, and retried next tick', async () => {

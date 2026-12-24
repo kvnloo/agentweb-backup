@@ -1121,7 +1121,10 @@ async function xAdsWeek(account: any, accountId: string, win: AdsWindows, statsC
       xAdsRows(body);
       return body;
     } catch (error) {
-      if (error instanceof XAdsApiError) throw new Error(`X Ads ${what} failed: HTTP ${error.status}`);
+      // `revokedToken`: X refuses the login itself, so noteLoginGone may mark the connection.
+      const revokedToken = error instanceof XAdsApiError && error.status === 401
+        && await (await import('./xAdsToolkitGateway')).defaultConfirmRevoked({ credentials, fetchImpl }) ? token : undefined;
+      if (error instanceof XAdsApiError) throw Object.assign(new Error(`X Ads ${what} failed: HTTP ${error.status}`), { revokedToken });
       throw error;
     }
   };
@@ -1186,6 +1189,17 @@ async function noteLoginGone(platform: AdPlatform, error: unknown, userId: strin
   else if (platform === 'meta') await (await import('./metaLogin')).noteMetaLoginGone(error, userId, async () => account);
   else if (platform === 'linkedin_ads' && (error as { loginGone?: boolean } | null)?.loginGone) {
     await (await import('./linkedInAdsToolkitGateway')).markLinkedInLoginGone(String(account.userId ?? userId), account);
+  }
+  else if (platform === 'x_ads') {
+    const token = (error as { revokedToken?: string } | null)?.revokedToken;
+    if (!token) return;
+    const owner = String(account.userId ?? userId);
+    try {
+      const { getAccountsByUserId } = await import('../services/connectedAccountsDb');
+      await (await import('./xAdsToolkitGateway')).markXLoginRevoked(owner, await getAccountsByUserId(owner), account, token);
+    } catch (e) {
+      console.error('[zoma-weekly-report] could not mark the X Ads connection as revoked:', e instanceof Error ? e.message : e);
+    }
   }
 }
 
