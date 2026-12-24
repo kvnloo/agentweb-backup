@@ -47,7 +47,8 @@ export function classifyLinkedInFailure(result: LinkedInCallResult): LinkedInFai
 
 /** ENG-3634: why LinkedIn failed a call, as the short code and HTTP status a failed-call row holds. Never LinkedIn's text. */
 export const linkedInFailureReason = (result: LinkedInCallResult): PlatformFailure => ({
-  errorCode: classifyLinkedInFailure(result), code: result.status || undefined,
+  // A success without what was asked for is no usable answer.
+  errorCode: result.success ? 'outcome_unknown' : classifyLinkedInFailure(result), code: result.status || undefined,
 });
 
 /** Read mode (ZOMA_LINKEDIN_ADS_ENABLED=read): changes are not offered at all. */
@@ -82,6 +83,7 @@ export function linkedInRateLimitedResult(what: string, changedNothing: boolean,
   return {
     success: false as const,
     error_type: 'rate_limited' as const,
+    code: 429,
     retry_after_seconds: retryAfterSeconds,
     message:
       `LinkedIn is rate limiting this app right now, so ${what} was not done${changedNothing ? ' and nothing was changed' : ''}. ` +
@@ -104,6 +106,7 @@ export function linkedInNotEnabledReadResult(endpoint: string) {
   return {
     success: false as const,
     error_type: 'ad_account_not_enabled' as const,
+    code: 403,
     endpoint,
     reporting_available: true,
     message: linkedInReadNotEnabled(endpoint),

@@ -624,7 +624,7 @@ export async function executeLinkedInAdsWrite(
     const row = result.data;
     // An answer that is not the entity asked for is not something a preview may describe.
     if (!row || typeof row !== 'object' || trailingId(row.id) !== id || (kind === 'creative' ? typeof row.intendedStatus !== 'string' : typeof row.status !== 'string')) {
-      throw new MetaToolkitRefusal(`LinkedIn returned an unexpected answer for the ${ID_ARG[kind]} ${id}, so nothing was sent.`);
+      throw new MetaToolkitRefusal(`LinkedIn returned an unexpected answer for the ${ID_ARG[kind]} ${id}, so nothing was sent.`, linkedInFailureReason(result));
     }
     return row;
   };
@@ -701,7 +701,7 @@ export async function executeLinkedInAdsWrite(
             const post = await callLinkedIn(session, (tok) => api.getPost(tok, c.reference), { changedNothing: true });
             const body: any = post.data;
             if (!post.success || !body || typeof body !== 'object' || typeof body.commentary !== 'string') {
-              throw new MetaToolkitRefusal(`LinkedIn would not give Zoma the text of the post this creative runs (${c.reference}), so it cannot be shown to you and is not activated from here. Nothing was sent.`, post.success ? undefined : linkedInFailureReason(post));
+              throw new MetaToolkitRefusal(`LinkedIn would not give Zoma the text of the post this creative runs (${c.reference}), so it cannot be shown to you and is not activated from here. Nothing was sent.`, linkedInFailureReason(post));
             }
             lines.push(`Post text: ${t(body.commentary, 1500)}`);
             if (typeof body.contentLandingPage === 'string') lines.push(`Post landing page: ${t(body.contentLandingPage, 1000)}`);
