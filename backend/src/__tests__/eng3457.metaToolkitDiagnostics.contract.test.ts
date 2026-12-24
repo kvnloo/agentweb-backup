@@ -324,8 +324,12 @@ describe('executeActivityLogRead: the page that comes back', () => {
     expect(((await read({}, graphOf({ data: [], paging }))) as any).paging).toEqual(expected);
   });
 
-  it.each([[{ data: [] }], [{ data: [{ event_type: 'x' }], summary: { total: 1 } }], [{}], [null], [''], [[]]])('a body with no paging (%j) comes back as it was', async (body) => {
+  it.each([[{ data: [] }], [{ data: [{ event_type: 'x' }], summary: { total: 1 } }], [{}], [[]]])('a body with no paging (%j) comes back as it was', async (body) => {
     expect(await read({}, graphOf(body))).toEqual(body);
+  });
+
+  it.each([null, '', '<html></html>'])('ENG-3663: a body that is not JSON (%j) is a failed read, not a result', async (body) => {
+    expect(await read({}, graphOf(body))).toMatchObject({ success: false, errorClass: 'invalid_output', message: `Meta's answer could not be read. ${TRANSIENT_SUFFIX}` });
   });
 
   it('every other field of the body is kept', async () => {
