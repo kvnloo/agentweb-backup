@@ -34,8 +34,8 @@ const OTHER_NEXT = 'Fix what the error above names, then retry once. Only if it 
 
 /** Meta's invalid / expired token: a reconnect, so a setup problem even when Meta words it as a request error. */
 const META_TOKEN_ERROR = /\bcode (190|102)\b|error validating access token|session has expired/i;
-/** A Graph error from Meta itself, including its permission codes (10, 2xx). */
-const META_GRAPH_ERROR = /\(#\d+\)|OAuthException|\bcode (10|2\d\d)\b/i;
+/** A Graph error from Meta itself, including its permission codes (10, 2xx). ENG-3665: "Permissions error" is Meta's text for code 200. */
+const META_GRAPH_ERROR = /\(#\d+\)|OAuthException|\bcode (10|2\d\d)\b|\bPermissions error\b/i;
 /**
  * Within a Meta error, a permission refusal. ads_management is the one zoma_status checks (a
  * reconnect fixes it); any other ("(#200) Requires business_management permission", "(#10) ...")

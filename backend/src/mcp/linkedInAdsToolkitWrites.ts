@@ -907,7 +907,10 @@ export async function executeLinkedInAdsWrite(
   } catch (error) {
     // A reconnect or similar refusal means nothing was sent; anything else gave no answer, so it may have applied.
     if (error instanceof MetaToolkitRefusal) throw error;
-    return unconfirmed(`The call to LinkedIn failed without an answer (${scrub(error instanceof Error ? error.message : 'unknown error')}). The change may have applied: re-read with linkedin_ads_read before retrying so nothing is duplicated.`);
+    return {
+      ...unconfirmed(`The call to LinkedIn failed without an answer (${scrub(error instanceof Error ? error.message : 'unknown error')}). The change may have applied: re-read with linkedin_ads_read before retrying so nothing is duplicated.`),
+      ...linkedInFailureReason({ success: false }),
+    };
   }
   let createdId: string | undefined;
   if (!applied.success) {
@@ -925,7 +928,10 @@ export async function executeLinkedInAdsWrite(
     if (kind === 'not_enabled') throw new MetaToolkitRefusal(LINKEDIN_WRITE_NOT_ENABLED, linkedInFailureReason(applied));
     if (kind === 'rate_limited') return linkedInRateLimitedResult('this change', true);
     if (kind === 'outcome_unknown') {
-      return unconfirmed(`LinkedIn did not give a definite answer (${scrub(applied.error || 'no response')}). The change may have applied: re-read with linkedin_ads_read before retrying so nothing is duplicated.`);
+      return {
+        ...unconfirmed(`LinkedIn did not give a definite answer (${scrub(applied.error || 'no response')}). The change may have applied: re-read with linkedin_ads_read before retrying so nothing is duplicated.`),
+        ...linkedInFailureReason(applied),
+      };
     }
     throw new MetaToolkitRefusal(`LinkedIn rejected the change, so nothing was changed: ${scrub(applied.error || 'no details')}`, linkedInFailureReason(applied));
   }

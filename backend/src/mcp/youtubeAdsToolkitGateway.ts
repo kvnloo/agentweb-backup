@@ -20,6 +20,7 @@ import {
 import { executeYouTubeAdsWrite, youtubeWriteKind } from './youtubeAdsToolkitWrites';
 import { assertGoogleLoginAlive } from './googleAdsLogin';
 import { GOOGLE_ADS_PROVIDER, resolveProviderAccount } from './zomaProviders';
+import { unconfirmedReason } from './zomaWriteGuard';
 
 export { isYouTubeAdsToolkitTool, isYouTubeAdsToolkitWrite, refuseYouTubeWriteWhenNotOffered };
 
@@ -85,6 +86,7 @@ export async function handleYouTubeAdsToolkitCall(
         entityType: String(args.entity_type),
         action: String(args.action),
         verification: result.verification,
+        ...unconfirmedReason(result),
         objectId: result.id ?? undefined,
         writeKind: youtubeWriteKind(args),
       }).catch((error) => {
