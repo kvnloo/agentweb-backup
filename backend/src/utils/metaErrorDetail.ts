@@ -104,6 +104,12 @@ export function classifyThrownMetaRead(error: any): Omit<MetaReadFailure, 'error
   return status >= 200 && status < 300 ? { kind: 'transient', errorClass: 'invalid_output', cutOff: true } : classifyMetaReadFailure(error);
 }
 
+/** ENG-3663: the body of a Graph read. A 200 that is not JSON, such as an HTML page, is an answer that could not be read (`cutOff` above). */
+export function graphReadData(response: any): any {
+  if (response?.data && typeof response.data === 'object') return response.data;
+  throw Object.assign(new Error("Meta's answer is not JSON"), { response: { status: 200 } });
+}
+
 /** A failed Graph call without its request, which holds the access token: Meta's fields, the HTTP status, or how it got no answer. */
 export function rethrownMetaError(error: any): Error {
   const meta = error?.response?.data?.error;

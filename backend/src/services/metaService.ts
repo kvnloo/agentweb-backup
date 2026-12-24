@@ -357,6 +357,16 @@ export class MetaService {
    */
   private initApi(accessToken: string): InstanceType<typeof FacebookAdsApi> {
     const api = FacebookAdsApi.init(accessToken);
+    // ENG-3663: the SDK hands a 200 that is not JSON (an HTML page) on as if it were the object or list that was asked for.
+    // "is not valid JSON" is a wording zomaWriteGuard knows, so a change whose read-back ends this way counts as unclear, not refused.
+    const call = api?.call?.bind(api);
+    if (call) {
+      api.call = async (method: string, ...rest: unknown[]) => {
+        const answer = await call(method, ...rest);
+        if (method === 'GET' && (!answer || typeof answer !== 'object')) throw new Error(`${UNREADABLE_ANSWER_TEXT}: it is not valid JSON`);
+        return answer;
+      };
+    }
     return api;
   }
 
