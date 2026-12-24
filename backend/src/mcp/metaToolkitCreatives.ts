@@ -208,7 +208,9 @@ function extOf(name: string): string {
 
 function sanitizeFilename(name: string): string {
   const base = name.split(/[\\/]/).pop() || 'file';
-  const clean = base.normalize('NFKD').replace(/[^\x20-\x7E]/g, '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
+  let clean = base.normalize('NFKD').replace(/[^\x20-\x7E]/g, '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
+  // ENG-3647: a name without Latin letters or digits (图片.png) loses all but its extension; keep that an extension.
+  if (!base.startsWith('.') && extOf(base) && !extOf(clean)) clean = `file.${clean}`;
   return clean.slice(-120) || 'file';
 }
 
@@ -230,7 +232,9 @@ function stagedKeyFromUrl(bucket: string, raw: string): string | null {
   }
   const host = url.hostname.toLowerCase();
   const b = bucket.toLowerCase();
-  const path = decodeURIComponent(url.pathname.replace(/^\/+/, ''));
+  let path = url.pathname.replace(/^\/+/, '');
+  // ENG-3647: a stray % (50%off.png) is a valid link that cannot be decoded; it is compared as written.
+  try { path = decodeURIComponent(path); } catch { /* keep the raw path */ }
   if (host === `${b}.s3.amazonaws.com` || new RegExp(`^${b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.s3[.-][a-z0-9-]+\\.amazonaws\\.com$`).test(host)) {
     return path || null;
   }
