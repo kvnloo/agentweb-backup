@@ -88,7 +88,7 @@ export function classifyMetaReadFailure(error: any): MetaReadFailure {
   return { kind: 'handler', errorClass: 'upstream_rejected' };
 }
 
-/** Why Meta refused a read, for Zoma's failed-call row. A symbol, so it stays out of the JSON answer (ENG-3677). */
+/** Why a read failed (Meta refused it, or since ENG-3693 we did), for Zoma's failed-call row. A symbol, so it stays out of the JSON answer (ENG-3677). */
 export const META_READ_REFUSAL = Symbol('metaReadRefusal');
 
 /** ENG-3677: spread into a failed read result whose answer has no reason of its own; empty unless Meta answered with an HTTP error. */
