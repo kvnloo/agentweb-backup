@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
-import { classifyMetaReadFailure, META_RECONNECT_MESSAGE, META_PERMISSION_MESSAGE, redactMetaToken } from '../utils/metaReadErrorClass';
+import { META_RECONNECT_MESSAGE, META_PERMISSION_MESSAGE, redactMetaToken } from '../utils/metaReadErrorClass';
+import { classifyThrownMetaRead, graphReadData } from '../utils/metaErrorDetail';
 import { META_ADS_NO_PAGES_MESSAGE } from '../utils/metaAdsScope';
 import { metaPageAccessFixSteps } from './metaPageAccessRefusal';
 
@@ -132,7 +133,7 @@ export async function executeActivityLogRead(
   const params: Record<string, unknown> = { fields: ACTIVITY_FIELDS, limit: args.limit ?? 50 };
   for (const k of ['since', 'until', 'after']) if (args[k] !== undefined) params[k] = args[k];
   try {
-    const data = (await graph.get(`${base}/${account}/activities`, { params: { ...params, access_token: credentials.accessToken }, timeout: 15_000 })).data;
+    const data = graphReadData(await graph.get(`${base}/${account}/activities`, { params: { ...params, access_token: credentials.accessToken }, timeout: 15_000 }));
     // Graph paging.next/previous URLs embed access_token; return cursors and has-more flags only.
     if (data?.paging) {
       const { next, previous, ...rest } = data.paging;
@@ -151,9 +152,9 @@ export async function executeActivityLogRead(
  * permission message on other credential refusals.
  */
 export function metaReadFailureResult(error: any) {
-  const failure = classifyMetaReadFailure(error);
+  const failure = classifyThrownMetaRead(error);
   const graphMessage = error?.response?.data?.error?.message;
-  const ownMessage = error?.message;
+  const ownMessage = failure.cutOff ? "Meta's answer could not be read" : error?.message;
   const base = redactMetaToken((typeof graphMessage === 'string' && graphMessage)
     || (typeof ownMessage === 'string' && ownMessage) || 'Meta refused the activity-log read');
   const message = failure.kind === 'credential'
