@@ -13,7 +13,7 @@ import { MetaAdAccount, MetaPage } from '../types/meta';
 import { INTEGRATION_CONFIG } from '../config/integrations';
 import { getMetaCredentials } from '../utils/secretsManager';
 import { markUnreadableMetaAnswer, UNREADABLE_ANSWER_TEXT } from '../utils/metaErrorDetail';
-import { redactMetaToken } from '../utils/metaReadErrorClass';
+import { classifyMetaReadFailure, redactMetaToken } from '../utils/metaReadErrorClass';
 import { buildUtmSpec, readUtmKeys, utmQueryString, mergeUtmIntoQueryString, utmKeysInQueryString } from '../utils/adUtm';
 
 /** One conversion for agent major-unit inputs and Meta minor-unit read-backs. */
@@ -2657,6 +2657,11 @@ export class MetaService {
         );
         data = node_?._data ?? {};
       } catch (e) {
+        // ENG-3672: Meta answered, and a retry can't change it (unknown ID, expired login, missing permission). Still
+        // nothing is listed; the caller gets Meta's reason, which names no other account.
+        const refusal = (e as any)?.response;
+        if (refusal?.code !== undefined
+          && classifyMetaReadFailure({ status: (e as any).status, structuredError: refusal, message: (e as any).message }).kind !== 'transient') throw e;
         lastError = e;
       }
     }
