@@ -106,6 +106,18 @@ export function rethrownMetaError(error: any): Error {
   });
 }
 
+/** ENG-3645: why a change got no definite answer. Emma's handler keeps a transport failure only in its text, so that is read last. */
+export function unansweredChangeReason(failure: any): { errorCode?: string; code?: number } {
+  const reason = metaFailureReason(failure);
+  if (reason.code === 408) return { errorCode: 'timeout', code: 408 };
+  if (reason.errorCode || isAwsError(failure)) return reason;
+  const text = `${failure?.error ?? ''} ${failure?.message ?? ''}`;
+  if (/time(d )?out|ETIMEDOUT|ECONNABORTED/i.test(text)) return { errorCode: 'timeout' };
+  if (/network error|socket hang up|ECONNRESET|EPIPE|EAI_AGAIN/i.test(text)) return { errorCode: 'network_error' };
+  // Meta's SDK gives this one text for a timeout and for a lost connection.
+  return /no response was received/i.test(text) ? { errorCode: 'no_response' } : {};
+}
+
 const httpStatusIn = (...values: unknown[]) => values.find((v): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 100 && v <= 599);
 
 /**

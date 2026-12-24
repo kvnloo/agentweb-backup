@@ -35,7 +35,7 @@ import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '..
 import { isMetaAdAccount } from '../services/metaTokenRefresh';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
-import { metaFailureReason } from '../utils/metaErrorDetail';
+import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { metaChangeReview } from './zomaChangeReview';
 import { spendCannotRise } from './zomaSpendDirection';
@@ -662,6 +662,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
         verification: 'UNCONFIRMED' as WriteVerification,
         id: action === 'CREATE' ? null : (targetId(entity, args) ?? null),
         message: `UNCONFIRMED: the ${action} ${entity} request failed without a definite answer from Meta (${error instanceof Error ? error.message : String(error)}), so it may or may not have been applied. Do not report this as done and do not retry blindly — check the ${entity} first.`,
+        ...unansweredChangeReason(error),
       };
     }
     const { result, createdId } = dispatched;
@@ -679,6 +680,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
         verification: 'UNCONFIRMED' as WriteVerification,
         id: action === 'CREATE' ? null : (targetId(entity, args) ?? null),
         message: `UNCONFIRMED: the ${action} ${entity} request failed without a definite answer from Meta (${errorText(result)}), so it may or may not have been applied. Do not report this as done and do not retry blindly — check the ${entity} first.`,
+        ...unansweredChangeReason(result),
       };
     }
     if (!result?.success || result?.blocked || result?.throttled) {
