@@ -13,7 +13,7 @@
  * only. No new table, key or persistence model (data-plane gate respected).
  */
 import { classifyMetaReadFailure, redactMetaToken } from '../utils/metaReadErrorClass';
-import { metaErrorFields, metaFailureReason, noAnswerReason } from '../utils/metaErrorDetail';
+import { metaErrorFields, metaFailureReason, noAnswerInReadResult, noAnswerReason } from '../utils/metaErrorDetail';
 import { META_LIMITED_STATUS, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { mcpOAuthService } from './oauth/oauthService';
@@ -734,6 +734,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   const meter = async (platform?: string, result?: unknown) => {
     metered = true;
     if (result !== undefined && !isBillableResult(result)) {
+      const noAnswer = platform === 'meta' ? noAnswerInReadResult(result) : undefined;
       // Not metered and not counted as usage, but still audited: any call that failed in-band (read or write) leaves a row.
       void Promise.resolve()
         .then(() =>
@@ -749,6 +750,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
             sessionId: request.sessionId,
             userAgent: request.userAgent,
             ...failedCallReason(result),
+            ...(noAnswer ? { errorCode: noAnswer } : {}),
           }),
         )
         .catch((error) => console.error('[meta-toolkit] failed-call audit failed:', error instanceof Error ? error.message : error));
