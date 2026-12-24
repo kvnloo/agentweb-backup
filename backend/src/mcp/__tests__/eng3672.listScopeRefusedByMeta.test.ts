@@ -123,6 +123,10 @@ describe.each(LISTS)('LIST: %s', (_name, args) => {
   it.each([
     ['a server error', 500, { error: { message: 'Service temporarily unavailable', code: 2 } }],
     ['throttling', 400, { error: { message: 'User request limit reached', code: 17 } }],
+    ['a temporary block', 400, { error: { message: 'The action attempted has been deemed abusive or is otherwise disallowed', code: 368, type: 'OAuthException' } }],
+    ['a temporary block with HTTP 403', 403, { error: { message: 'Temporarily blocked', code: 368, type: 'OAuthException' } }],
+    ['an error that Meta calls transient', 400, { error: { message: 'Try again', code: 100, is_transient: true } }],
+    ['a code we do not know', 400, { error: { message: 'Something went wrong', code: 960 } }],
     ['an error without a code', 400, { error: { message: 'Something went wrong' } }],
   ])('%s still gets one retry, then the same message as before', async (_reason, status, body) => {
     answers = [[status, body]];
@@ -131,8 +135,11 @@ describe.each(LISTS)('LIST: %s', (_name, args) => {
     notBilled();
   });
 
-  it('a lookup that works on the second try still lists', async () => {
-    answers = [[500, { error: { message: 'Service temporarily unavailable', code: 2 } }], [200, { id: '1', account_id: '123' }], [200, { data: [] }]];
+  it.each([
+    [500, { message: 'Service temporarily unavailable', code: 2 }],
+    [400, { message: 'Temporarily blocked', code: 368 }],
+  ])('a lookup that works on the second try still lists (HTTP %i, %j)', async (status, error) => {
+    answers = [[status, { error }], [200, { id: '1', account_id: '123' }], [200, { data: [] }]];
     expect(await list()).toMatch(/success\W+true/);
     expect(paths.slice(0, 2)).toEqual(['/1', '/1']);
     expect(paths.length).toBeGreaterThan(2);

@@ -2658,11 +2658,12 @@ export class MetaService {
         );
         data = node_?._data ?? {};
       } catch (e) {
-        // ENG-3672: Meta answered, and a retry can't change it (unknown ID, expired login, missing permission). Still
-        // nothing is listed; the caller gets Meta's reason, which names no other account.
+        // ENG-3672: Meta answered, and a retry can't change it: unknown ID (100, 803), expired login, missing permission.
+        // Any other code gets the retry, e.g. 368, a temporary block. Still nothing is listed; the caller gets Meta's
+        // reason, which names no other account.
         const refusal = (e as any)?.response;
-        if (refusal?.code !== undefined
-          && classifyMetaReadFailure({ status: (e as any).status, structuredError: refusal, message: (e as any).message }).kind !== 'transient') {
+        if (refusal?.code !== undefined && refusal.is_transient !== true
+          && ([100, 803].includes(Number(refusal.code)) || classifyMetaReadFailure({ structuredError: refusal }).kind === 'credential')) {
           // Meta's message can repeat the access token it was sent, and the SDK keeps it in the request URL. Callers log this error.
           delete (e as any).url;
           (e as any).message = refusal.message = redactMetaToken(String(refusal.message ?? (e as any).message));
