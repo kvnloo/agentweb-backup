@@ -14,3 +14,15 @@ export function googleAdsErrorCodes(error: unknown): string[] {
     .flatMap((e: { errorCode?: unknown } | null) => (e?.errorCode && typeof e.errorCode === 'object' ? Object.values(e.errorCode) : []))
     .filter((code): code is string => typeof code === 'string');
 }
+
+/** ENG-3622: Google's own code for a refused call, or the connection's code (ETIMEDOUT) when Google never answered. */
+export function googleAdsFailureCode(error: unknown): string | undefined {
+  const e = error as { response?: unknown; code?: string } | null;
+  return googleAdsErrorCodes(error)[0] ?? (e?.response ? undefined : e?.code);
+}
+
+/** ENG-3630: why a Google call failed, as the short code and HTTP status a failed Zoma result carries. */
+export const googleAdsFailureReason = (error: unknown) => ({
+  errorCode: googleAdsFailureCode(error),
+  code: (error as { response?: { status?: number } } | null)?.response?.status,
+});

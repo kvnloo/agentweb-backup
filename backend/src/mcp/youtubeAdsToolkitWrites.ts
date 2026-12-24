@@ -24,6 +24,7 @@
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { summarizeChannels, YOUTUBE_LIST_LIMIT, youtubeQueries } from '../services/youtubeAdsReadService';
+import { googleAdsFailureReason } from '../services/googleAdsOAuthErrors';
 import { formatMicros, spendCeilingRefusalMessage } from './googleToolkitWrites';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { YOUTUBE_ADS_WRITE_TOOL } from './youtubeAdsToolkitManifest';
@@ -100,8 +101,8 @@ const DAY_NOTE = 'Google can spend up to twice the daily budget on a single day;
 async function mustQuery(deps: YouTubeWriteDeps, userId: string, cid: string, gaql: string, what: string): Promise<any[]> {
   try {
     return await deps.query(userId, cid, gaql);
-  } catch {
-    throw new MetaToolkitRefusal(`Could not read ${what} from Google Ads, so nothing was sent. Try again shortly.`);
+  } catch (error) {
+    throw new MetaToolkitRefusal(`Could not read ${what} from Google Ads, so nothing was sent. Try again shortly.`, googleAdsFailureReason(error));
   }
 }
 
@@ -371,7 +372,7 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
       } catch (error) {
         throw new MetaToolkitRefusal(outcomeUnknownError(error)
           ? 'Google Ads could not check this request just now (no definite answer), so no preview is offered. Nothing was created. Try again shortly.'
-          : `Google Ads rejected this request when checking it: ${googleReason(error)}. Nothing was created. Fix this and run the preview again.`);
+          : `Google Ads rejected this request when checking it: ${googleReason(error)}. Nothing was created. Fix this and run the preview again.`, googleAdsFailureReason(error));
       }
     },
     apply: async () => {
@@ -388,7 +389,7 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
               + 'It is one atomic request, so there is nothing half created. Do not retry blindly: list the YouTube campaigns first.',
           };
         }
-        return failed(`Google Ads rejected the create request, so nothing was created: ${googleReason(error)}`);
+        return failed(`Google Ads rejected the create request, so nothing was created: ${googleReason(error)}`, googleAdsFailureReason(error));
       }
       const results = Array.isArray(response?.mutateOperationResponses) ? response.mutateOperationResponses : [];
       const pick = (key: string): string | undefined => results.map((r: any) => r?.[key]?.resourceName).find(Boolean);
@@ -493,7 +494,7 @@ async function dispatchUpdate(deps: YouTubeWriteDeps, userId: string, cid: strin
           + 'so it may or may not have been applied. Do not retry blindly: read the current state first.',
       };
     }
-    return failed(`Google Ads rejected the ${what}: ${googleReason(error)}`);
+    return failed(`Google Ads rejected the ${what}: ${googleReason(error)}`, googleAdsFailureReason(error));
   }
 }
 

@@ -152,7 +152,7 @@
  * four names; none matched.
  */
 import { googleAdsService } from '../../services/googleAdsService';
-import { googleAdsErrorCodes } from '../../services/googleAdsOAuthErrors';
+import { googleAdsFailureCode } from '../../services/googleAdsOAuthErrors';
 import { stampGoogleAssetUpload, stampGoogleAdCreated } from '../../services/creativeLineage';
 import {
   NegativeCampaignCriteriaValidationError,
@@ -541,9 +541,6 @@ export function googleAdsPolicyReasons(e: any): string | undefined {
   if (path && (reasons.length || isPolicy)) reasons.push(`at ${path}`);
   return reasons.length ? [...new Set(reasons)].join(', ') : undefined;
 }
-
-/** ENG-3622: Google's own code for a refused call, or the connection's code (ETIMEDOUT) when Google never answered. */
-const googleAdsFailureCode = (error: any): string | undefined => googleAdsErrorCodes(error)[0] ?? (error?.response ? undefined : error?.code);
 
 export async function handleCallGoogleAdsApi(userId: string, args: {
   customer_id: string;

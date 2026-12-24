@@ -28,6 +28,11 @@ export class XAdsApiError extends Error {
   }
 }
 
+/** ENG-3630: why an X call failed, as a short code and HTTP status; undefined when it was not X that failed. */
+export const xAdsFailureReason = (error: unknown) => (error instanceof XAdsApiError
+  ? { errorCode: error.code ?? (error.status === 0 ? 'no_response' : undefined), code: error.status || undefined }
+  : undefined);
+
 function toQuery(params: Record<string, unknown> | undefined): string {
   if (!params) return '';
   const entries = Object.entries(params)
