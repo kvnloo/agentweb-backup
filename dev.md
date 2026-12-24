@@ -1,3 +1,7 @@
+## ENG-3676: A refused custom audience call no longer logs the Meta access token (2026-12-24)
+
+Meta can repeat the access token in its error message. The custom audience log line and ten other Meta log lines that print only that message now cut the token out. They keep Meta's message, and the answer to the caller is the same. The error that `sendCapiLeadEvent` returns has the token cut out too, because the lead form, the CRM relay, the Calendly webhook and the signup log it.
+
 ## ENG-3672: a refused owner lookup is not a temporary failure (2026-12-24)
 
 `assertNodeInAccount` in `metaService.ts` reads who owns a campaign or ad set before it lists anything in it. It answered "please retry" for every failed lookup, also when Meta had given a final answer (unknown ID, expired login, missing permission). Those now go up with Meta's message and code. Any other code keeps its one retry, e.g. 368, which is a temporary block, and so does any HTTP 5xx. Nothing is listed in either case. The Meta SDK puts Meta's error code on `error.response.code`; `metaGraphCode` does not read that place, so pass `error.response` as `structuredError`.
