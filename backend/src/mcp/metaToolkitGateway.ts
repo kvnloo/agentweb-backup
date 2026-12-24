@@ -14,7 +14,7 @@
  */
 import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, metaGraphCode, redactMetaToken } from '../utils/metaReadErrorClass';
 import { describeMetaError, metaErrorFields, metaFailureReason, noAnswerInReadResult, noAnswerReason, readableReadFailure } from '../utils/metaErrorDetail';
-import { META_LIMITED_STATUS, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
+import { META_LIMITED_STATUS, metaToolkitLimit, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { mcpOAuthService } from './oauth/oauthService';
 import {
@@ -755,7 +755,9 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   const meter = async (platform?: string, result?: unknown) => {
     metered = true;
     if (result !== undefined && !isBillableResult(result)) {
-      const noAnswer = platform === 'meta' ? noAnswerInReadResult(result) : undefined;
+      // ENG-3673: a handler that caught the rate limit returns a failure without a reason, or with a wrong one.
+      const limited = metaToolkitLimit();
+      const noAnswer = platform === 'meta' && !limited ? noAnswerInReadResult(result) : undefined;
       // Not metered and not counted as usage, but still audited: any call that failed in-band (read or write) leaves a row.
       void Promise.resolve()
         .then(() =>
@@ -770,7 +772,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
             ...(caller.databricksOrigin ? { clientType: 'databricks' as const } : {}),
             sessionId: request.sessionId,
             userAgent: request.userAgent,
-            ...failedCallReason(result),
+            ...failedCallReason(limited ? { errorCode: 'rate_limit', code: limited[META_LIMITED_STATUS] } : result),
             ...(noAnswer ? { errorCode: noAnswer } : {}),
           }),
         )

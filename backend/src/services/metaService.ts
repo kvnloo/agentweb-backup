@@ -13,7 +13,7 @@ import { MetaAdAccount, MetaPage } from '../types/meta';
 import { INTEGRATION_CONFIG } from '../config/integrations';
 import { getMetaCredentials } from '../utils/secretsManager';
 import { markUnreadableMetaAnswer, metaErrorFields, UNREADABLE_ANSWER_TEXT } from '../utils/metaErrorDetail';
-import { redactMetaToken } from '../utils/metaReadErrorClass';
+import { classifyMetaReadFailure, metaErrorForLog, redactMetaToken } from '../utils/metaReadErrorClass';
 import { buildUtmSpec, readUtmKeys, utmQueryString, mergeUtmIntoQueryString, utmKeysInQueryString } from '../utils/adUtm';
 
 /** One conversion for agent major-unit inputs and Meta minor-unit read-backs. */
@@ -476,7 +476,7 @@ export class MetaService {
       throw enhancedError;
     }
 
-    console.error('Meta SDK Error:', error);
+    console.error('Meta SDK Error:', metaErrorForLog(error));
 
     // The SDK error structure might vary, but typically it has a response object
     const responseBy = error.response;
@@ -1319,7 +1319,7 @@ export class MetaService {
       }
       return 'unknown';
     } catch (error: any) {
-      console.warn(`[MetaService] probeAdsAccountAccess failed: ${error?.message ?? error}`);
+      console.warn(`[MetaService] probeAdsAccountAccess failed: ${redactMetaToken(String(error?.message ?? error))}`);
       return 'unknown';
     }
   }
@@ -1362,7 +1362,7 @@ export class MetaService {
 
       if (!Array.isArray(body?.data)) {
         console.warn(
-          `[MetaService] classifyAdsRefusalTier: /me/permissions returned an unexpected shape: ${body?.error?.message ?? 'no data array'}`
+          `[MetaService] classifyAdsRefusalTier: /me/permissions returned an unexpected shape: ${metaErrorForLog(body?.error?.message ?? 'no data array')}`
         );
         return 'unknown';
       }
@@ -1375,7 +1375,7 @@ export class MetaService {
       );
       return hasAdsScope ? 'asset' : 'oauth';
     } catch (error: any) {
-      console.warn(`[MetaService] classifyAdsRefusalTier failed: ${error?.message ?? error}`);
+      console.warn(`[MetaService] classifyAdsRefusalTier failed: ${redactMetaToken(String(error?.message ?? error))}`);
       return 'unknown';
     }
   }
@@ -1396,7 +1396,7 @@ export class MetaService {
       const body: any = await res.json();
 
       if (body?.error) {
-        console.warn(`[MetaService] getGrantedScopes: debug_token returned an error: ${body.error?.message ?? 'unknown'}`);
+        console.warn(`[MetaService] getGrantedScopes: debug_token returned an error: ${redactMetaToken(String(body.error?.message ?? 'unknown'))}`);
         return undefined;
       }
 
@@ -1412,7 +1412,7 @@ export class MetaService {
       if (merged.length === 0) return undefined;
       return Array.from(new Set(merged.map(s => s.trim())));
     } catch (error: any) {
-      console.warn(`[MetaService] getGrantedScopes failed: ${error?.message ?? error}`);
+      console.warn(`[MetaService] getGrantedScopes failed: ${redactMetaToken(String(error?.message ?? error))}`);
       return undefined;
     }
   }
@@ -1479,7 +1479,7 @@ export class MetaService {
           return { id: String(page.id), name: page.name, access_token: page.access_token, category: page.category };
         } catch (err: any) {
           failures.push(`${pageId}: ${err?.message ?? err}`);
-          console.warn(`[MetaService] getPages granular fallback: skipping page ${pageId}: ${err?.message ?? err}`);
+          console.warn(`[MetaService] getPages granular fallback: skipping page ${pageId}: ${redactMetaToken(String(err?.message ?? err))}`);
           return null;
         }
       };
@@ -1497,7 +1497,7 @@ export class MetaService {
       return { pages, incomplete: failures.length > 0, total: pageIds.length };
     } catch (error: any) {
       if (strict) throw error;
-      console.warn(`[MetaService] getPages granular fallback failed: ${error?.message ?? error}`);
+      console.warn(`[MetaService] getPages granular fallback failed: ${redactMetaToken(String(error?.message ?? error))}`);
       return { pages: [], incomplete: false, total: 0 };
     }
   }
@@ -1523,7 +1523,7 @@ export class MetaService {
       const igId = extractInstagramActor(result);
       if (igId) return igId;
     } catch (error: any) {
-      console.warn(`[MetaService] getPageInstagramActor user-token lookup failed for page ${pageId}: ${error?.message}`);
+      console.warn(`[MetaService] getPageInstagramActor user-token lookup failed for page ${pageId}: ${redactMetaToken(String(error?.message))}`);
     }
 
     try {
@@ -1539,7 +1539,7 @@ export class MetaService {
       return extractInstagramActor(pageResult);
     } catch (error: any) {
       // Non-fatal: callers proceed without an IG actor (Facebook-only placements still work).
-      console.warn(`[MetaService] getPageInstagramActor page-token lookup failed for page ${pageId}: ${error?.message}`);
+      console.warn(`[MetaService] getPageInstagramActor page-token lookup failed for page ${pageId}: ${redactMetaToken(String(error?.message))}`);
       return null;
     }
   }
@@ -1567,7 +1567,7 @@ export class MetaService {
         }
       }
 
-      console.warn('[Meta verifyToken] Error:', error.message);
+      console.warn('[Meta verifyToken] Error:', metaErrorForLog(error.message));
       return { valid: false, error: 'Could not verify token' };
     }
   }
@@ -2115,7 +2115,7 @@ export class MetaService {
       }
       return [...pageIds];
     } catch (error: any) {
-      console.warn(`[MetaService] getExistingAdPageIds failed for account ${adAccountId}: ${error?.message || error}`);
+      console.warn(`[MetaService] getExistingAdPageIds failed for account ${adAccountId}: ${redactMetaToken(String(error?.message || error))}`);
       return undefined;
     }
   }
@@ -2587,7 +2587,7 @@ export class MetaService {
       const owner = await node.get(MetaService.withOwnershipField(extraFields));
       ownerData = { ...((owner as any)?._data ?? {}) };
     } catch (error) {
-      console.error(`[MetaService] ownership check failed for ${nodeLabel} ${nodeId}:`, error);
+      console.error(`[MetaService] ownership check failed for ${nodeLabel} ${nodeId}:`, metaErrorForLog(error));
       throw new Error(
         `Could not verify ownership of the requested ${nodeLabel.toLowerCase()} before this write. Retry; if it persists, verify the object in Meta Ads Manager.`,
       );
@@ -2658,6 +2658,17 @@ export class MetaService {
         );
         data = node_?._data ?? {};
       } catch (e) {
+        // ENG-3672: Meta answered, and a retry can't change it: unknown ID (100, 803), expired login, missing permission.
+        // Any other code gets the retry, e.g. 368, a temporary block, and so does any HTTP 5xx. Still nothing is
+        // listed; the caller gets Meta's reason, which names no other account.
+        const refusal = (e as any)?.response;
+        if (refusal?.code !== undefined && refusal.is_transient !== true && !((e as any).status >= 500)
+          && ([100, 803].includes(Number(refusal.code)) || classifyMetaReadFailure({ structuredError: refusal }).kind === 'credential')) {
+          // Meta's message can repeat the access token it was sent, and the SDK keeps it in the request URL. Callers log this error.
+          delete (e as any).url;
+          (e as any).message = refusal.message = redactMetaToken(String(refusal.message ?? (e as any).message));
+          throw e;
+        }
         lastError = e;
       }
     }
@@ -3906,7 +3917,7 @@ export class MetaService {
       } catch (error: any) {
         console.warn(
           `[Meta] Stored Calendly attribution account ${stored.accountId} has no usable credentials ` +
-          `(${error?.message}) — falling back to auto-resolution`,
+          `(${metaErrorForLog(error?.message)}) — falling back to auto-resolution`,
         );
         return false;
       }
@@ -3920,14 +3931,14 @@ export class MetaService {
       } catch (error: any) {
         console.warn(
           `[Meta] Could not reach Meta to verify stored pixel ${stored.pixelId} ` +
-          `(keeping the customer's choice): ${error?.message}`,
+          `(keeping the customer's choice): ${metaErrorForLog(error?.message)}`,
         );
         return true;
       }
     } catch (error: any) {
       // The cache lookup or module import failed — nothing learned about the pair either way.
       console.warn(
-        `[Meta] Could not verify stored pixel ${stored.pixelId} (keeping the customer's choice): ${error?.message}`,
+        `[Meta] Could not verify stored pixel ${stored.pixelId} (keeping the customer's choice): ${metaErrorForLog(error?.message)}`,
       );
       return true;
     }
@@ -4159,7 +4170,8 @@ export class MetaService {
       const usage = parseBusinessUseCaseUsage(response);
 
       if (!response.ok || data.error) {
-        const message = data?.error?.message || `CAPI send failed with HTTP ${response.status}`;
+        // Callers log and store this text, so the token is cut out here and not at each of them.
+        const message = metaErrorForLog(data?.error?.message || `CAPI send failed with HTTP ${response.status}`);
         console.error(`[MetaService] sendCapiLeadEvent failed for pixel ${pixelId}: ${message}`);
         return { success: false, error: message, usage };
       }
@@ -4213,8 +4225,9 @@ export class MetaService {
 
       return { success: true, fbtraceId: data.fbtrace_id, usage };
     } catch (error: any) {
-      console.error(`[MetaService] sendCapiLeadEvent threw for pixel ${pixelId}: ${error?.message}`);
-      return { success: false, error: error?.message || 'Unknown error sending CAPI event' };
+      const message = metaErrorForLog(error?.message || 'Unknown error sending CAPI event');
+      console.error(`[MetaService] sendCapiLeadEvent threw for pixel ${pixelId}: ${message}`);
+      return { success: false, error: message };
     }
   }
 }
