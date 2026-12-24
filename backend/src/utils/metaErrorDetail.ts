@@ -110,7 +110,9 @@ export function unansweredChangeReason(failure: any): { errorCode?: string; code
   if (reason.errorCode) return reason;
   const text = `${failure?.error ?? ''} ${failure?.message ?? ''}`;
   if (/time(d )?out|ETIMEDOUT|ECONNABORTED/i.test(text)) return { errorCode: 'timeout' };
-  return /no response was received|network error|socket hang up|ECONNRESET|EPIPE|EAI_AGAIN/i.test(text) ? { errorCode: 'network_error' } : {};
+  if (/network error|socket hang up|ECONNRESET|EPIPE|EAI_AGAIN/i.test(text)) return { errorCode: 'network_error' };
+  // Meta's SDK gives this one text for a timeout and for a lost connection.
+  return /no response was received/i.test(text) ? { errorCode: 'no_response' } : {};
 }
 
 const httpStatusIn = (...values: unknown[]) => values.find((v): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 100 && v <= 599);

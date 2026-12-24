@@ -58,6 +58,7 @@ it.each([
   ['a thrown timeout', async () => { throw Object.assign(new Error('Summer sale'), { code: 'ECONNABORTED' }); }, 'timeout', undefined],
   ['a timeout that Emma only has as text', failed({ error: 'Summer sale: timeout of 30000ms exceeded' }), 'timeout', undefined],
   ['a dropped connection that Emma only has as text', failed({ error: 'Summer sale: socket hang up' }), 'network_error', undefined],
+  ["an SDK call without an answer, which doesn't say how it ended", failed({ error: 'Summer sale: The request was made but no response was received' }), 'no_response', undefined],
   ['a server error from Meta', failed({ error: 'Summer sale', code: 500 }), 'upstream_5xx', 500],
   ['an error without a known cause', async () => { throw new Error('Summer sale'); }, undefined, undefined],
 ])('records why a change is UNCONFIRMED: %s', async (_label, dispatch, errorCode, httpStatus) => {
