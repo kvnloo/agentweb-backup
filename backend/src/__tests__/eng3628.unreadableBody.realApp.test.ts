@@ -70,6 +70,9 @@ describe('a body the server cannot read (ENG-3628)', () => {
     '/api/stripe/webhook',
     '/api/slack/events',
     '/api/crm/clay/list-1/webhook',
+    '/api/webhooks/forward-lead',
+    '/api/leads/public/list-1', // the same handler under another address (ENG-3636)
+    '/api/leads/public/list-1/',
   ])('still answers 500 and reports an unreadable delivery to %s, so the sender resends it', async (path) => {
     const res = await post(path).set('Content-Encoding', 'gzip').send('{"event":"x"}');
     expect(res.status).toBe(500);

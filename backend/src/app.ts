@@ -764,7 +764,7 @@ app.use((err: Error, req: express.Request, res: express.Response, _next: express
   // Not for incoming webhooks: a sender may stop resending after a 4xx, and we want the alert when a real event can't be read.
   const { type: parserType, code, status } = err as Error & { type?: unknown; code?: unknown; status?: unknown };
   const type = String(parserType ?? code); // a body that is not the gzip it claims to be has only a zlib code (Z_...)
-  const incomingWebhook = /\/webhooks?(\/|$)|^\/api\/slack\/events\/?$/i.test(req.path);
+  const incomingWebhook = /\/webhooks?(\/|$)|^\/api\/slack\/events\/?$/i.test(req.path) || PUBLIC_LEAD_ALIAS_PATH.test(req.path); // the alias is forward-lead (ENG-3636)
   if (!incomingWebhook && /^((entity|encoding|charset|parameters|querystring|request)\.|Z_)/.test(type) && typeof status === "number" && status >= 400 && status < 500) {
     console.warn(`Unreadable request body: ${req.method} ${req.path} ${type}`);
     if (!res.headersSent && type !== "request.aborted") {
