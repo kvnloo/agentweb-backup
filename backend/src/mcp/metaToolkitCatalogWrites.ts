@@ -386,7 +386,7 @@ export async function runMetaCatalogWriteTool(
     try {
       node = await read(id, { fields });
     } catch (error: any) {
-      if (isNotFound(error)) throw new MetaToolkitRefusal(`The ${kind} ${id} was not found. Nothing was changed.`);
+      if (isNotFound(error)) throw new MetaToolkitRefusal(`The ${kind} ${id} was not found. Nothing was changed.`, metaFailureReason(error));
       throw new MetaToolkitRefusal(`Could not read ${kind} ${id} from Meta: ${metaMessage(error)}. Nothing was changed.`, metaFailureReason(error));
     }
     const catalogId = String(node?.product_catalog?.id ?? '');

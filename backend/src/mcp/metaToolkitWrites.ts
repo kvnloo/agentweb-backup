@@ -477,7 +477,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
       if (error?.creativeLookupFailed) {
         throw new MetaToolkitRefusal(`Could not check creative ${params.creative_id} with Meta right now (${error?.message || 'Meta request failed'}). Nothing was changed; try again shortly.`, metaFailureReason(error));
       }
-      throw new MetaToolkitRefusal(`Creative ${params.creative_id} was not found in ad account ${accountId}. Nothing was changed.`);
+      throw new MetaToolkitRefusal(`Creative ${params.creative_id} was not found in ad account ${accountId}. Nothing was changed.`, metaFailureReason(error));
     }
   }
   // ENG-2942: a custom conversion / custom pixel event is accepted only when the account has it.

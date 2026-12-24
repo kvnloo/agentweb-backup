@@ -76,6 +76,21 @@ it('records an A/B test change whose first read Meta refused', async () => {
   expect(rows).toEqual([['ads_experiment_abtest_create_test', 'meta', 'meta_100', 400]]);
 });
 
+it.each([
+  ['a filter check', 'meta_get_suggested_filter', { catalog_id: '601', brand: 'Acme' }, refusal(200, 403), 'Meta could not evaluate this filter: Summer sale.', 'auth', 403],
+  ['a product Meta says is not there', 'meta_update_product', { product_id: '701', price: 1000 }, refusal(100, 400), 'The product 701 was not found. Nothing was changed.', 'meta_100', 400],
+])('records %s that Meta refused', async (_label, toolName, args, error, message, errorCode, status) => {
+  service.readToolkitMetaCatalogGraph.mockImplementation(async (_u: string, _a: string, path: string) => {
+    if (/^act_/.test(path)) return { business: { id: '9' } };
+    if (/^9\/owned_product_catalogs/.test(path)) return { data: [{ id: '601' }] };
+    if (/^9\//.test(path)) return { data: [] };
+    throw error;
+  });
+  const { outcome, rows } = await call(toolName, args);
+  expect(outcome.message).toBe(message);
+  expect(rows).toEqual([[toolName, 'meta', errorCode, status]]);
+});
+
 it('records a read that ended in the rate limit once', async () => {
   const limited = async (config: any) => { throw Object.assign(new Error('limited'), { config, response: { status: 400, headers: {}, data: { error: { code: 17 } } } }); };
   service.readToolkitMetaCatalogGraph.mockImplementation(() => axios.get('https://graph.facebook.com/v25.0/act_123', { adapter: limited as any }));
