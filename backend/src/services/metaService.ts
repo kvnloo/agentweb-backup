@@ -13,7 +13,7 @@ import { MetaAdAccount, MetaPage } from '../types/meta';
 import { INTEGRATION_CONFIG } from '../config/integrations';
 import { getMetaCredentials } from '../utils/secretsManager';
 import { markUnreadableMetaAnswer, metaErrorFields, UNREADABLE_ANSWER_TEXT } from '../utils/metaErrorDetail';
-import { metaErrorForLog, redactMetaToken } from '../utils/metaReadErrorClass';
+import { classifyMetaReadFailure, metaErrorForLog, redactMetaToken } from '../utils/metaReadErrorClass';
 import { buildUtmSpec, readUtmKeys, utmQueryString, mergeUtmIntoQueryString, utmKeysInQueryString } from '../utils/adUtm';
 
 /** One conversion for agent major-unit inputs and Meta minor-unit read-backs. */
@@ -2658,6 +2658,17 @@ export class MetaService {
         );
         data = node_?._data ?? {};
       } catch (e) {
+        // ENG-3672: Meta answered, and a retry can't change it: unknown ID (100, 803), expired login, missing permission.
+        // Any other code gets the retry, e.g. 368, a temporary block, and so does any HTTP 5xx. Still nothing is
+        // listed; the caller gets Meta's reason, which names no other account.
+        const refusal = (e as any)?.response;
+        if (refusal?.code !== undefined && refusal.is_transient !== true && !((e as any).status >= 500)
+          && ([100, 803].includes(Number(refusal.code)) || classifyMetaReadFailure({ structuredError: refusal }).kind === 'credential')) {
+          // Meta's message can repeat the access token it was sent, and the SDK keeps it in the request URL. Callers log this error.
+          delete (e as any).url;
+          (e as any).message = refusal.message = redactMetaToken(String(refusal.message ?? (e as any).message));
+          throw e;
+        }
         lastError = e;
       }
     }
