@@ -3694,7 +3694,8 @@ export class MetaService {
       if (data.error) {
         throw Object.assign(new Error(data.error.message || 'Failed to search geo locations'), { response: { ...data.error, status: response.status }, status: response.status });
       }
-      return data.data || [];
+      if (!Array.isArray(data.data)) throw new Error(`${UNREADABLE_ANSWER_TEXT}. Try the read again shortly.`);
+      return data.data;
     } catch (error) {
       return this.handleError(error, 'searchGeoLocations');
     }

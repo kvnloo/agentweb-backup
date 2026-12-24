@@ -123,6 +123,25 @@ it.each([
   expect(reportBillableCall).not.toHaveBeenCalled();
 });
 
+const OTHERS: [string, string, Record<string, unknown>][] = [
+  ['campaign metrics', 'get_meta_ads_metrics', { campaign_ids: ['5'] }],
+  ['a place search', 'meta_ads_read', { action: 'SEARCH', entity_type: 'TARGETING', params: { q: 'a', type: 'adgeolocation' } }],
+];
+it.each(OTHERS)('%s without a list in the answer is a failure, not zero', async (_name, tool, args) => {
+  answers = [page({})];
+  const res = await call(tool, args);
+  expect(res.body.result).toMatchObject({ success: false, error: "Meta's answer could not be read. Try the read again shortly." });
+  expect(rows()).toEqual([['invalid_output', undefined]]);
+  expect(recordUsage).not.toHaveBeenCalled();
+});
+it.each(OTHERS)('%s with an empty list is still an ordinary answer', async (_name, tool, args) => {
+  answers = [page({ data: [] })];
+  const res = await call(tool, args);
+  expect(res.body.result.success).toBe(true);
+  expect(recordFailure).not.toHaveBeenCalled();
+  expect(recordUsage).toHaveBeenCalledTimes(1);
+});
+
 it('a finished report without delivery is still an ordinary answer', async () => {
   withoutWaits();
   answers = [accepted, jobStatus('Job Completed'), page({ data: [] })];

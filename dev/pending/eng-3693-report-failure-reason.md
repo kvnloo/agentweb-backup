@@ -6,3 +6,4 @@ or `invalid_output` on the error under the `META_READ_REFUSAL` symbol, which nev
 
 A finished report whose result page has no list (an HTML page, an empty body) was answered as "0 rows", and a later page like
 that was skipped, so the totals were too low. Both are now a failed read and are not billed.
+`get_meta_ads_metrics` and the place search (`adgeolocation`) did the same when Meta's answer had no list, and fail now too.

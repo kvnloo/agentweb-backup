@@ -1796,7 +1796,11 @@ export async function getMetaAdsMetrics(
       ['Adset-level Insights', adSetInsightsData],
       ['Campaign-level Insights', campaignInsightsData],
     ] as const) {
-      if (!response?.error) continue;
+      if (!response?.error) {
+        // ENG-3693: without a list this would count as no spend or no campaigns.
+        if (!Array.isArray(response?.data)) throw new Error(`${UNREADABLE_ANSWER_TEXT}. Try the read again shortly.`);
+        continue;
+      }
       console.error(`AgentMode: ${section} API Error:`, metaErrorForLog(response.error));
       const message = response.error.message || 'Unknown Meta API error';
       const code = Number(response.error.code);
