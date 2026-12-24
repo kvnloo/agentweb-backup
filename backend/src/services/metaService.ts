@@ -3147,7 +3147,7 @@ export class MetaService {
       const responseData = (error as any)?.response?.data;
       // ENG-3659: an answer without Meta's error in it was cut off or is not Meta's (an HTML page).
       const unreadable = (error as any)?.response && !responseData?.error;
-      const safeError = new Error(unreadable ? `${UNREADABLE_ANSWER_TEXT}: ${(error as any).message}` : (error as any)?.message || 'Meta ad preview request failed.');
+      const safeError = new Error(unreadable ? `${UNREADABLE_ANSWER_TEXT}: ${(error as any).message}` : responseData?.error?.message || (error as any)?.message || 'Meta ad preview request failed.');
       if (responseData) {
         (safeError as any).response = { data: responseData };
       }
