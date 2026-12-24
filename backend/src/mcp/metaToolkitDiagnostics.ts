@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
-import { classifyMetaReadFailure, META_RECONNECT_MESSAGE, META_PERMISSION_MESSAGE, redactMetaToken } from '../utils/metaReadErrorClass';
+import { META_RECONNECT_MESSAGE, META_PERMISSION_MESSAGE, redactMetaToken } from '../utils/metaReadErrorClass';
+import { classifyThrownMetaRead } from '../utils/metaErrorDetail';
 import { META_ADS_NO_PAGES_MESSAGE } from '../utils/metaAdsScope';
 import { metaPageAccessFixSteps } from './metaPageAccessRefusal';
 
@@ -151,9 +152,9 @@ export async function executeActivityLogRead(
  * permission message on other credential refusals.
  */
 export function metaReadFailureResult(error: any) {
-  const failure = classifyMetaReadFailure(error);
+  const failure = classifyThrownMetaRead(error);
   const graphMessage = error?.response?.data?.error?.message;
-  const ownMessage = error?.message;
+  const ownMessage = failure.cutOff ? "Meta's answer could not be read" : error?.message;
   const base = redactMetaToken((typeof graphMessage === 'string' && graphMessage)
     || (typeof ownMessage === 'string' && ownMessage) || 'Meta refused the activity-log read');
   const message = failure.kind === 'credential'
