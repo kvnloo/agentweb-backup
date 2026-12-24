@@ -101,9 +101,10 @@ export function redactMetaToken(message: string): string {
 /**
  * ENG-3668: a Meta error as log text. Printed whole, an SDK error shows its request URL and an axios error its request
  * settings, and both hold the access token, also when Meta's message doesn't.
+ * ENG-3675: a refused login also has our app secret in those settings.
  */
 export function metaErrorForLog(error: unknown): string {
-  return redactMetaToken(typeof error === 'string' ? error : inspect(error)).replace(/((?:access|input)_token["']?(?:=|%3D|:\s*["']?))[^&\s"',}]+/gi, '$1[redacted]');
+  return redactMetaToken(typeof error === 'string' ? error : inspect(error)).replace(/((?:(?:access|input|exchange)_token|client_secret)["']?(?:=|%3D|:\s*["']?))[^&\s"',}]+/gi, '$1[redacted]');
 }
 
 export const META_RECONNECT_MESSAGE =

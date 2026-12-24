@@ -11,6 +11,7 @@ import {
   getConnectedMetaAccountsList,
   getMetaAccountCredentials,
 } from '../services/metaAccountCredentials';
+import { metaErrorForLog } from '../utils/metaReadErrorClass';
 
 const router = express.Router();
 router.use(authenticateToken);
@@ -175,7 +176,7 @@ router.get('/campaigns-and-adsets', async (req, res) => {
       pages: (pages || []).map((p: any) => ({ id: p.id, name: p.name })),
     });
   } catch (error: any) {
-    console.error('[MetaV2] /campaigns-and-adsets error:', error);
+    console.error('[MetaV2] /campaigns-and-adsets error:', metaErrorForLog(error));
     const status = error.message?.includes('not connected') || error.message?.includes('not found') ? 400 : 500;
     res.status(status).json({ message: error.message });
   }
@@ -211,7 +212,7 @@ router.get('/pixels', async (req, res) => {
           const { pixels } = await metaService.listPixels(accountId, accessToken);
           return (pixels || []).map((p: any) => ({ pixelId: p.id, accountId, accountName: acc.accountName }));
         } catch (err) {
-          console.error(`[MetaV2] /pixels: skipping account ${acc.accountId} (lookup failed):`, err);
+          console.error(`[MetaV2] /pixels: skipping account ${acc.accountId} (lookup failed):`, metaErrorForLog(err));
           return [];
         }
       })
@@ -221,7 +222,7 @@ router.get('/pixels', async (req, res) => {
     setCachedPixels(userId, pixels);
     res.json({ pixels });
   } catch (error: any) {
-    console.error('[MetaV2] /pixels error:', error);
+    console.error('[MetaV2] /pixels error:', metaErrorForLog(error));
     res.status(500).json({ message: error.message });
   }
 });
@@ -309,7 +310,7 @@ router.post('/create-image-ad', async (req, res) => {
       message: 'Ad created successfully in paused status. Review and publish in Facebook Ads Manager.',
     });
   } catch (error: any) {
-    console.error('[MetaV2] /create-image-ad error:', error);
+    console.error('[MetaV2] /create-image-ad error:', metaErrorForLog(error));
     res.status(400).json({ message: error.message, error: error.message });
   }
 });
@@ -401,7 +402,7 @@ router.post('/create-carousel-ad', async (req, res) => {
       message: `Carousel ad with ${images.length} slides created successfully in paused status.`,
     });
   } catch (error: any) {
-    console.error('[MetaV2] /create-carousel-ad error:', error);
+    console.error('[MetaV2] /create-carousel-ad error:', metaErrorForLog(error));
     res.status(400).json({ message: error.message, error: error.message });
   }
 });
@@ -495,7 +496,7 @@ router.post('/create-video-ad', async (req, res) => {
       message: 'Video ad created successfully in paused status. Review and publish in Facebook Ads Manager.',
     });
   } catch (error: any) {
-    console.error('[MetaV2] /create-video-ad error:', error);
+    console.error('[MetaV2] /create-video-ad error:', metaErrorForLog(error));
     res.status(400).json({ message: error.message, error: error.message });
   }
 });
