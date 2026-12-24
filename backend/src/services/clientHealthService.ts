@@ -38,6 +38,7 @@ export interface AdConnectionAccount {
     account_type?: string;
     token_expires_at?: number;
     refresh_token?: string;
+    needs_reconnect?: boolean;
     has_meta_pages?: boolean;
     meta_page_count?: number;
     meta_page_health_error?: string;
@@ -51,9 +52,11 @@ function isMetaAdAccount(acc: AdConnectionAccount | null | undefined): acc is Ad
   return acc?.platform === 'meta' && acc.config?.account_type === 'ad_account';
 }
 
-/** An ad account whose token is unexpired, carries no expiry, or can refresh. The rule is not
+/** An ad account whose login still stands and whose token is unexpired, carries no expiry, or can refresh.
+ * Google leaves a revoked refresh token on our side, so `needs_reconnect` outranks it (ENG-3506). The rule is not
  * Meta-specific: accountHealthClassifier applies it to Google Ads and LinkedIn Ads too (ENG-2143). */
 export function hasUsableAdToken(acc: AdConnectionAccount, nowMs: number): boolean {
+  if (acc.config?.needs_reconnect) return false;
   const expiresAt = acc.config?.token_expires_at;
   return typeof expiresAt !== 'number' || expiresAt > nowMs || !!acc.config?.refresh_token;
 }
@@ -84,9 +87,14 @@ export function classifyMetaAdConnection(
     return { connection: otherAds ? 'other_platform' : 'never_connected' };
   }
   if (metaAdAccounts.some((acc) => hasUsableAdToken(acc, nowMs))) return { connection: 'connected' };
-  // Every account failed hasUsableAdToken, so each carries a numeric token_expires_at.
-  const latestExpiry = Math.max(...metaAdAccounts.map((acc) => acc.config?.token_expires_at ?? 0));
-  return { connection: 'expired', expiredAt: new Date(latestExpiry).toISOString() };
+  const latest = latestExpiry(metaAdAccounts);
+  return { connection: 'expired', ...(latest !== undefined ? { expiredAt: new Date(latest).toISOString() } : {}) };
+}
+
+/** Latest recorded token expiry. A revoked login may have none, and that must not read as 1970 (ENG-3506). */
+function latestExpiry(accounts: ReadonlyArray<AdConnectionAccount>): number | undefined {
+  const dates = accounts.map((acc) => acc.config?.token_expires_at).filter((at): at is number => typeof at === 'number');
+  return dates.length > 0 ? Math.max(...dates) : undefined;
 }
 
 /** Ad-connection state across every ad platform. */
@@ -95,7 +103,7 @@ export interface AdConnectionSummary {
   meta: AdConnectionState;
   /** Per non-Meta platform on record. */
   others: Partial<Record<'google_ads' | 'linkedin_ads', 'connected' | 'expired'>>;
-  /** Latest token expiry across expired accounts, when `state` is `expired`. */
+  /** Latest token expiry across expired accounts, when `state` is `expired` and any account records one. */
   expiredAt?: string;
 }
 
@@ -124,7 +132,8 @@ export function classifyAdConnections(
       others[platform] = 'connected';
     } else {
       others[platform] = 'expired';
-      expiries.push(Math.max(...accounts.map((acc) => acc.config?.token_expires_at ?? 0)));
+      const latest = latestExpiry(accounts);
+      if (latest !== undefined) expiries.push(latest);
     }
   }
   const otherStates = Object.values(others);
@@ -136,7 +145,8 @@ export function classifyAdConnections(
       state: 'expired',
       meta: meta.connection,
       others,
-      expiredAt: new Date(Math.max(...expiries)).toISOString(),
+      // A revoked login can still carry an access token dated a little ahead.
+      ...(expiries.length > 0 ? { expiredAt: new Date(Math.min(nowMs, Math.max(...expiries))).toISOString() } : {}),
     };
   }
   return { state: 'never_connected', meta: meta.connection, others };
@@ -429,9 +439,9 @@ function determineStatus(
   if (allPlatforms === 'never_connected') {
     reasons.push('Activation incomplete: no ad account connected yet');
   } else if (allPlatforms === 'expired') {
-    reasons.push(`Every ad account connection has expired (latest ${adsLayer.all_platforms_expired_at}) — reconnect needed`);
+    reasons.push(`Every ad account connection has expired${adsLayer.all_platforms_expired_at ? ` (latest ${adsLayer.all_platforms_expired_at})` : ''} — reconnect needed`);
   } else if (adsLayer.connection === 'expired') {
-    reasons.push(`Meta ad account connection expired ${adsLayer.token_expired_at} — reconnect needed (ads still connected on another platform)`);
+    reasons.push(`Meta ad account connection expired${adsLayer.token_expired_at ? ` ${adsLayer.token_expired_at}` : ''} — reconnect needed (ads still connected on another platform)`);
   }
   const campaignsUnread = adsLayer.connection === 'connected' && adsLayer.campaigns_complete === false;
   if (campaignsUnread) {

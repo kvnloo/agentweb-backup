@@ -90,6 +90,12 @@ export async function consumeToken(store: ConsumedTokens, token: string, now: nu
 }
 
 /**
+ * ENG-3505: Meta's SDK runs JSON.parse on a text error body (an HTML or plain-text 5xx), which throws
+ * and loses the HTTP status, so the parser's own message is all that is left. These are its wordings.
+ */
+const UNREADABLE_ANSWER = /is not valid JSON|unexpected end of JSON input|(?:in|after) JSON at position/i;
+
+/**
  * ENG-2931: a provider wrapper that caught a transport failure (no response, timeout,
  * connection reset, 5xx/408) returns a plain failure, but the write may still have been
  * applied. Those are outcome-unknown, never a definite "did not apply".
@@ -99,7 +105,8 @@ export function isOutcomeUnknownFailure(result: any): boolean {
   const code = Number(result.code ?? result.status_code);
   if (Number.isFinite(code) && code > 0) return code >= 500 || code === 408;
   const text = `${result.error ?? ''} ${result.message ?? ''}`;
-  return /no response was received|timed? ?out|ETIMEDOUT|ECONNRESET|ECONNABORTED|socket hang up|network error|EPIPE|EAI_AGAIN/i.test(text);
+  return /no response was received|timed? ?out|ETIMEDOUT|ECONNRESET|ECONNABORTED|socket hang up|\baborted\b|network error|EPIPE|EAI_AGAIN/i.test(text)
+    || UNREADABLE_ANSWER.test(text);
 }
 
 /**

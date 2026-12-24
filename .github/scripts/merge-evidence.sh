@@ -121,7 +121,8 @@
 #   0  PASS         a real run executed against this head and nothing failed
 #   1  FAIL         a check actually ran and returned a negative verdict.
 #                   NOT a cancellation outside the evidence set — that is an
-#                   absent verdict, not a negative one (ENG-1381)
+#                   absent verdict, not a negative one (ENG-1381).
+#                   Also when QA's newest verdict comment is Fail (ENG-3522)
 #   2  PENDING      still in flight, or GitHub is still computing mergeability
 #   3  NO_EVIDENCE  nothing has ever executed against this head — the ENG-757
 #                   class. Distinct from FAIL because the remedy differs:
@@ -130,6 +131,8 @@
 #   5  FOREIGN_OWNER the PR belongs to an Argusoft engineer (ENG-2116). Not a
 #                   verdict on the code: those owners merge their own work, so
 #                   an agent must never treat this PR as merge-eligible.
+#   6  TRUNK_BROKEN the PR is fine, but the last deploy of the base branch
+#                   failed, so merging queues another deploy behind it (ENG-837)
 #
 # Environment:
 #   REPO                        owner/repo
@@ -144,10 +147,17 @@
 #                               AgentWebPro/agentweb-customer-portal,
 #                               "Detect changed projects" for everything else
 #   MERGE_EVIDENCE_BACKEND_JOBS newline-separated build jobs that must carry a
-#                               `success` when the diff touches backend paths
+#                               `success` when the diff touches backend paths.
+#                               Default is per REPO (ENG-3587): "test-build" for
+#                               AgentWebPro/agentweb-customer-portal, "Backend
+#                               build" for everything else
 #   MERGE_EVIDENCE_RETIRED_CHECKS newline-separated check-run names ignored
 #                               outright, any conclusion (default "Require
 #                               Greptile Review") — see section 3, Pass 3
+#   MERGE_EVIDENCE_TRUNK_OVERRIDE_REASON
+#                               why this PR may merge onto a base whose last
+#                               deploy failed, normally because it is the fix.
+#                               Printed with the verdict; also say it on the PR.
 
 set -uo pipefail
 
@@ -181,7 +191,19 @@ BACKEND_PATHS='backend/
 # separated; names are matched exactly, and a name that never appears in the
 # payload is treated as "did not run" rather than ignored, so a rename fails
 # closed instead of quietly deleting the requirement.
-BACKEND_JOBS="${MERGE_EVIDENCE_BACKEND_JOBS:-Backend build}"
+#
+# ENG-3587: the default is per repository, for the reason given above
+# default_draft_job. The portal has no `Backend build`, so a portal PR that
+# edited its own tests.yml (#1381) was refused with every check green. Its
+# `test-build` runs with `always()` on every non-draft PR and succeeds only if
+# static-checks and every test shard did.
+default_backend_jobs() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    agentwebpro/agentweb-customer-portal) printf '%s' 'test-build' ;;
+    *) printf '%s' 'Backend build' ;;
+  esac
+}
+BACKEND_JOBS="${MERGE_EVIDENCE_BACKEND_JOBS:-$(default_backend_jobs "${REPO}")}"
 
 # ENG-1453: check-run names ignored outright, regardless of conclusion.
 # GitHub's commits/{sha}/check-runs endpoint retains a check run forever, even
@@ -252,7 +274,7 @@ trap 'rm -f "${stderr_file}"' EXIT
 # ---------------------------------------------------------------------------
 
 pr_json="$(gh pr view "${PR_NUMBER}" --repo "${REPO}" \
-  --json number,state,isDraft,mergeable,headRefOid,baseRefName,author,headRefName \
+  --json number,state,isDraft,mergeable,headRefOid,baseRefName,author,headRefName,labels \
   2>"${stderr_file}")"
 gh_exit=$?
 
@@ -347,6 +369,47 @@ case "${pr_mergeable}" in
   *)
     hard_fail "unrecognised mergeable state '${pr_mergeable}' for ${REPO}#${PR_NUMBER}. Refusing to guess whether this PR can schedule a run."
     ;;
+esac
+
+# ---------------------------------------------------------------------------
+# 1b. QA's own verdict (ENG-3522)
+# ---------------------------------------------------------------------------
+#
+# QA posts "QA: Pass|Fail|Block" as a PR comment. It cannot request changes:
+# GitHub refuses that from the PR author's account, which QA shares. #4680 was
+# merged five minutes after a "QA: Fail" on its exact head, because only
+# check-runs were read here.
+#
+# The newest verdict counts, whatever head it names: a push that only merges
+# main in does not fix what QA found, so only a newer QA verdict clears a Fail.
+# Block means QA could not test, not that it found a bug, so it is named but
+# does not stop the merge. Only comments from people with repo access count.
+comments_json="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments?per_page=100" --paginate 2>"${stderr_file}")"
+gh_exit=$?
+if [ "${gh_exit}" -ne 0 ]; then
+  hard_fail "GitHub API call failed (exit ${gh_exit}) reading the comments of ${REPO}#${PR_NUMBER}, so a QA Fail cannot be ruled out: $(tr '\n' ' ' <"${stderr_file}")"
+fi
+
+# --paginate prints one array per page, hence the slurp.
+if ! qa_latest="$(printf '%s' "${comments_json}" | jq -rs '
+    if length > 0 and all(.[]; type == "array") then add else error("not a comment list") end
+    | [ .[] | select(.author_association | IN("OWNER", "MEMBER", "COLLABORATOR"))
+        | . as $c
+        | ((.body // "") | capture("^[\\s*]*QA:[\\s*]*(?<v>pass|fail|block)\\b"; "i").v | ascii_downcase) as $v
+        | { at: $c.created_at, v: $v, url: $c.html_url } ]
+    | (max_by(.at) // {v: "none", url: ""}) | [.v, .url] | join("\u001f")' 2>/dev/null)" \
+  || [ -z "${qa_latest}" ]; then
+  surface 'PR comments response (raw)' "${comments_json}"
+  hard_fail "unparseable comments of ${REPO}#${PR_NUMBER}, so a QA Fail cannot be ruled out"
+fi
+IFS="${SEP}" read -r qa_verdict qa_url <<<"${qa_latest}"
+
+case "${qa_verdict}" in
+  fail)
+    verdict 'FAIL' "the newest QA verdict on ${REPO}#${PR_NUMBER} is Fail: ${qa_url} — fix what it found, then get a new QA verdict. A push alone does not clear it."
+    exit 1
+    ;;
+  block) log "NOT blocking: the newest QA verdict is Block (QA could not test it): ${qa_url}" ;;
 esac
 
 # ---------------------------------------------------------------------------
@@ -605,6 +668,46 @@ opslane_noop="$(printf '%s' "${runs_json}" | jq -r --argjson t "${OPSLANE_NOOP_T
 if ! grep -qE '^[0-9]+$' <<<"${opslane_noop}"; then
   hard_fail "failed to identify Opslane nothing-to-verify check-runs at ${head_sha}"
 fi
+# ENG-3604: a skipped head says nothing, so Opslane's last real verdict on this
+# PR still stands. #4768 passed here with an open P1, because Opslane failed one
+# head and skipped the next (daily limit). The failed check-run cannot be read
+# back: Opslane rewrites it to neutral "Superseded" on the next push. Its PR
+# comment keeps the verdict. After a re-check the old review stays below a `---`
+# line, so only the part above it counts. A `## ⚪` comment holds no test result
+# ("couldn't test this push", "not enough to verify"), so the one before it
+# decides. Only the titles that mean "no test
+# finished" count: "nothing to verify" is Opslane's own answer about this head.
+# `opslane:merge-anyway` is the human override and clears the hold.
+OPSLANE_UNTESTED_TITLES='["Opslane couldn'"'"'t test this commit","Opslane didn'"'"'t verify this commit","Opslane couldn'"'"'t verify this commit"]'
+if ! opslane_untested="$(printf '%s' "${runs_json}" | jq -r --argjson t "${OPSLANE_UNTESTED_TITLES}" \
+  "[ .check_runs[] | ${opslane_filter} ] | length" 2>/dev/null)" \
+  || ! grep -qE '^[0-9]+$' <<<"${opslane_untested}"; then
+  hard_fail "failed to identify skipped Opslane check-runs at ${head_sha}"
+fi
+opslane_override="$(printf '%s' "${pr_json}" | jq -r '[ .labels[]?.name ] | index("opslane:merge-anyway") != null' 2>/dev/null)"
+if [ "${opslane_untested}" -gt 0 ] && [ "${opslane_override}" != 'true' ]; then
+  if ! opslane_last="$(printf '%s' "${comments_json}" | jq -rs '
+      add | [ .[] | select(.user.login == "opslane[bot]" and ((.body // "") | startswith("<!-- opslane-verify:"))
+          and ((.body // "") | gsub("\r"; "") | split("\n---\n")[0] | test("(^|\n)## ⚪") | not)) ]
+      | (max_by(.updated_at // .created_at) // null)
+      | if . == null then ["none", ""] else
+          ((.body | gsub("\r"; "") | split("\n---\n")[0]) as $top
+          | [ (if ($top | test("(^|\n)## ❌|Still failing: \\[P[01]\\]")) then "fail"
+               elif ($top | test("(^|\n)(## (✅|⚠)|### Re-checked )")) then "pass"
+               else "unknown" end), .html_url ]) end
+      | join("\u001f")' 2>/dev/null)" || [ -z "${opslane_last}" ]; then
+    hard_fail "Opslane skipped ${head_sha}, and its comments on ${REPO}#${PR_NUMBER} cannot be parsed, so an earlier failure cannot be ruled out"
+  fi
+  IFS="${SEP}" read -r opslane_verdict opslane_url <<<"${opslane_last}"
+  case "${opslane_verdict}" in
+    none | pass) ;;
+    fail)
+      verdict 'FAIL' "Opslane skipped head ${head_sha}, and its last real test of ${REPO}#${PR_NUMBER} failed: ${opslane_url} — push again when Opslane is testing, or a human adds the opslane:merge-anyway label."
+      exit 1
+      ;;
+    *) hard_fail "Opslane skipped ${head_sha}, and its last comment has a form this gate does not know, so an earlier failure cannot be ruled out: ${opslane_url}" ;;
+  esac
+fi
 if [ "${opslane_noop}" -gt 0 ]; then
   if ! runs_json="$(printf '%s' "${runs_json}" | jq -c --argjson t "${OPSLANE_NOOP_TITLES}" \
     ".check_runs |= map(select(. as \$c | [\$c | ${opslane_filter}] | length == 0))" 2>/dev/null)" \
@@ -647,8 +750,10 @@ fi
 # AND name AND a non-completed status AND started_at older than the threshold.
 # A fresh Opslane run still holds as PENDING; a completed Opslane failure still
 # blocks; no other app's run is touched. A dropped run is not evidence.
+# 60 minutes, not 30 (ENG-3509): 6 of 27 recent finished runs took 30 to 39
+# minutes and 4 of those 6 found problems, so 30 passed PRs still under test.
 # MERGE_EVIDENCE_NOW (epoch seconds) exists only so the test suite can pin time.
-OPSLANE_STALE_MINUTES="${MERGE_EVIDENCE_OPSLANE_STALE_MINUTES:-30}"
+OPSLANE_STALE_MINUTES="${MERGE_EVIDENCE_OPSLANE_STALE_MINUTES:-60}"
 if ! grep -qE '^[0-9]+$' <<<"${OPSLANE_STALE_MINUTES}"; then
   hard_fail "MERGE_EVIDENCE_OPSLANE_STALE_MINUTES must be a whole number of minutes, got '${OPSLANE_STALE_MINUTES}'"
 fi
@@ -1156,6 +1261,56 @@ fi
 
   fi
 }
+
+# ---------------------------------------------------------------------------
+# 9. The base branch must be able to ship (ENG-837)
+# ---------------------------------------------------------------------------
+#
+# Merging deploys. On 2026-08-01 a failed deploy of main went unnoticed for ~17
+# hours while more PRs merged behind it, each with perfect evidence of its own.
+# trunk-deploy-state.sh was written to answer this, and nothing called it.
+#
+# Last on purpose: a PR with its own problem should hear about that one.
+#
+# The workflow name is per repository. A repo that is not listed has no Deploy
+# workflow this gate knows how to read, and the log says it was not checked.
+deploy_workflow() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    agentwebpro/agentweb) printf '%s' 'Deploy' ;;
+    agentwebpro/agentweb-customer-portal) printf '%s' 'Deploy to AWS Elastic Beanstalk' ;;
+  esac
+}
+DEPLOY_WORKFLOW="$(deploy_workflow "${REPO}")"
+
+if [ -z "${DEPLOY_WORKFLOW}" ]; then
+  log "deploy state of ${base_ref} NOT checked: no deploy workflow is known for ${REPO}."
+elif [ "${base_ref}" != 'main' ]; then
+  log "deploy state NOT checked: this PR merges into ${base_ref}, which does not deploy to production."
+else
+  trunk_output="$(TRUNK_REPO="${REPO}" TRUNK_BRANCH="${base_ref}" \
+    TRUNK_DEPLOY_WORKFLOW="${DEPLOY_WORKFLOW}" TRUNK_COMMIT_LOOKBACK=100 \
+    TRUNK_DEPLOY_OVERRIDE_REASON="${MERGE_EVIDENCE_TRUNK_OVERRIDE_REASON:-}" \
+    bash "$(dirname "${BASH_SOURCE[0]}")/trunk-deploy-state.sh" --refuse-failed 2>"${stderr_file}")"
+  trunk_exit=$?
+  trunk_reason="$(sed -n 's/^reason=//p' <<<"${trunk_output}")"
+  trunk_run="$(sed -n 's/^run_url=//p' <<<"${trunk_output}")"
+  case "${trunk_exit}" in
+    0)
+      if grep -q '^override=' <<<"${trunk_output}"; then
+        log "OVERRIDDEN: the deploy check on ${base_ref} did not pass (${trunk_reason}), and this reason was given: ${MERGE_EVIDENCE_TRUNK_OVERRIDE_REASON}"
+      else
+        log "the last deploy of ${base_ref} that finished did not fail: ${trunk_run}"
+      fi
+      ;;
+    1)
+      verdict 'TRUNK_BROKEN' "the checks on ${REPO}#${PR_NUMBER} are good, but the last deploy of ${base_ref} failed: ${trunk_run}. Fix that first, or re-run it if the cause has gone. To merge the fix itself, set MERGE_EVIDENCE_TRUNK_OVERRIDE_REASON to the reason and say it on the PR."
+      exit 6
+      ;;
+    *)
+      hard_fail "could not tell whether the last deploy of ${base_ref} failed (exit ${trunk_exit}): ${trunk_reason} $(tr '\n' ' ' <"${stderr_file}")"
+      ;;
+  esac
+fi
 
 # Acceptance criterion 5: the run is known real, so remaining skips are path
 # filters working correctly. Name them, and label them, so the distinction is

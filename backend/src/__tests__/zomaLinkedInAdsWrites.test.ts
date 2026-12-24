@@ -533,6 +533,27 @@ describe('spend limit (LINKEDIN_ADS_TOOLKIT_SPEND_CEILING, keyed by currency)', 
     await expect(run(li, { entity_type: 'CAMPAIGN_GROUP', action: 'ACTIVATE', campaign_group_id: '70417' }, at(1000))).rejects.toThrow(/cannot be bounded/);
   });
 
+  it.each([
+    ['no list', {}],
+    ['a null list', { elements: null }],
+    ['a page that could not be read', { elements: [], unreadable: true }],
+  ])('ENG-3550: a group ACTIVATE is refused when the campaign list has %s: the spend is unknown, not 0', async (_label, data) => {
+    const li = fakeLinkedIn();
+    li.groups['70417'].status = 'PAUSED';
+    li.api.listCampaigns.mockImplementation(async () => ({ success: true, data }) as any);
+    const at = () => linkedInSpendCeilingFromEnv(JSON.stringify({ USD: { maxDailyBudget: 1_000_000 } }));
+    await expect(run(li, { entity_type: 'CAMPAIGN_GROUP', action: 'ACTIVATE', campaign_group_id: '70417' }, at)).rejects.toThrow(/LinkedIn could not list the campaigns of the campaign group, so nothing was sent/);
+    expect(li.mutations()).toBe(0);
+  });
+
+  it('ENG-3550: a real empty campaign list still previews as nothing to deliver', async () => {
+    const li = fakeLinkedIn();
+    li.groups['70417'].status = 'PAUSED';
+    li.api.listCampaigns.mockImplementation(async () => ({ success: true, data: { elements: [] } }) as any);
+    const res: any = await run(li, { entity_type: 'CAMPAIGN_GROUP', action: 'ACTIVATE', campaign_group_id: '70417' }, () => null);
+    expect(JSON.stringify(res)).toContain('It has no ACTIVE campaigns');
+  });
+
   it('money helpers: major units to micros and back, never a silent default', () => {
     expect(amountToMicros('12.50')).toBe(12_500_000);
     expect(amountToMicros('x')).toBeUndefined();

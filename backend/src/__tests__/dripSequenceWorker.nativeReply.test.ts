@@ -220,7 +220,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
     const stats = await sendStep1ThenRunStep2();
 
     expect(mockSend).toHaveBeenCalledTimes(1); // step 2 was never sent
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
     expect(stats).toMatchObject({ sent: 0, exited: 1 });
   });
 
@@ -258,7 +258,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
     threadWith(inbound({ 'Auto-Submitted': 'auto-replied' }, 'Away.'), inbound({}, 'Back now, interested.'));
     await sendStep1ThenRunStep2();
     expect(step2Sent()).toBe(false);
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
   });
 
   it("ignores the owner's own follow-up in the thread", async () => {
@@ -403,7 +403,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
     // a real reply: the enrollment exits as engagement, nobody is marked
     threadWith(inbound({}, 'Yes, call me Friday.'));
     await sendStep1ThenRunStep2();
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
     expect(crmDb.updateLead).not.toHaveBeenCalled();
     // a policy rejection: nothing exits, nobody is marked
     jest.clearAllMocks();
@@ -439,7 +439,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       await sendStep1ThenRunStep2();
 
       expect(mockSend).toHaveBeenCalledTimes(1);
-      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
       expect(mockList.mock.calls[0][0].q).toBe(`from:${LEAD} after:${Math.floor(Date.parse('2026-12-01T00:00:00.000Z') / 1000)} -in:sent -in:drafts -in:spam`);
       expect(mockList.mock.calls[0][0].includeSpamTrash).toBe(true); // a message the owner deleted unread-then-trashed is still the lead answering
     });
@@ -473,7 +473,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
     mockThreadGet.mockResolvedValue({ data: { messages: [{ ...outbound, payload: { ...outbound.payload, headers: header({ From: MAILBOX, To: LEAD, Subject: subject, 'Message-ID': '<out-1@mail.gmail.com>' }) } }, inbound({ Subject: `Re: ${subject}` }, 'Yes, call me Friday.')] } });
     await sendStep1ThenRunStep2();
     expect(mockSend).toHaveBeenCalledTimes(1);
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
   });
 
   describe('an email that went to an address since corrected', () => {
@@ -482,7 +482,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
       (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: 'lead.new@contractor.com' }); // the owner corrected the address
       mockThreadGet.mockResolvedValue({ data: { id: 'th-1', messages: [outbound, inbound({}, 'Please use lead.new@contractor.com from now on')] } });
       const stats = await processDueEnrollments();
-      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
       expect(stats.exited).toBe(1);
       expect(mockSend).toHaveBeenCalledTimes(1);
     });
@@ -518,7 +518,7 @@ describe('native mailbox reply stops the sequence (ENG-3401)', () => {
     const started = Date.now();
     await sendStep1ThenRunStep2();
     expect(Date.now() - started).toBeLessThan(3000);
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
   });
 
   describe('enrollments already in flight, with no recorded ids', () => {
@@ -878,7 +878,7 @@ describe('a reply that asks to unsubscribe (ENG-3401, setting reply_opt_out_mode
     setMode(mode);
     replyWith('Unsubscribe');
     await sendStep1ThenRunStep2();
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
     expect(crmDb.updateLead).not.toHaveBeenCalled();
 
     enrollment = { ...enrollment, status: 'active', currentStep: 0, emailSends: undefined, lastEmailSentAt: undefined };
@@ -896,7 +896,7 @@ describe('a reply that asks to unsubscribe (ENG-3401, setting reply_opt_out_mode
   ])('mark: %s ends the enrollment as a reply and marks nobody', async (_n, body, headers) => {
     replyWith(body, headers);
     await sendStep1ThenRunStep2();
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
     expect(crmDb.updateLead).not.toHaveBeenCalled();
   });
 
@@ -915,7 +915,7 @@ describe('a reply that asks to unsubscribe (ENG-3401, setting reply_opt_out_mode
     expect((crmDb.updateLead as jest.Mock).mock.calls.filter((c) => c[0] === 'list-2')).toHaveLength(3);
     // ENG-3401 review: before, this ended as 'unsubscribed' with nothing recorded anywhere, so every other sequence and agent could still write to them
     expect(await jest.requireActual('../services/outreachStopStore').getStop('user:user-1', LEAD)).toMatchObject({ kind: 'asked_to_stop', replyId: 'gm-2' }); // B1-S: a request to stop (was not_interested)
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
   });
 
   it.each(['detect', 'off'])('mark, replies stop outreach %s: a do-not-contact write that keeps failing ends the enrollment as before, and nothing else is written', async (stopMode) => {
@@ -972,8 +972,8 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     expect(mockSend).toHaveBeenCalledTimes(1);
     expect(await getStop(SCOPE, LEAD)).toMatchObject({ at: REPLIED_AT, kind: 'replied', replyId: 'gm-2' });
     expect(lead.outreachStop).toEqual({ at: REPLIED_AT, kind: 'replied' });
-    // B1-S test 6: a sequence that ends on a reply ends by its own setting (no cause, written exactly as before); one that does not ends by the reply rule
-    if (onReply.length) expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    // B1-S test 6: a sequence that ends on a reply ends by its own setting (as before, now with the cause `reply`); one that does not ends by the reply rule
+    if (onReply.length) expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
     else expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'reply_rule', at: expect.any(String), stopAt: REPLIED_AT, stopKind: 'replied', channel: 'gmail' });
   });
 
@@ -1059,15 +1059,15 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'reply_rule', at: expect.any(String), stopAt: REPLIED_AT, stopKind: 'asked_to_stop', channel: 'gmail' });
   }, 15_000);
 
-  it.each(['detect', 'off'])('ENG-3401 B1-S: with replies stopping nobody (%s), a reply writes no stop row and the exit is written exactly as before (no cause)', async (mode) => {
+  it.each(['detect', 'off'])('ENG-3401 B1-S: with replies stopping nobody (%s), a reply writes no stop row and the exit carries only the cause `reply`', async (mode) => {
     setModes(mode, 'detect');
     db.getSequence.mockResolvedValue(sequence(['replied']) as any);
     replyWith('Please stop emailing me.');
     await sendStep1ThenRunStep2();
     expect(await getStop(SCOPE, LEAD)).toBeNull();
     expect([...store.items.keys()].filter((k: string) => /^outreach-(stop|stop-audit|scope)#/.test(k))).toEqual([]); // no stop row, no history (only the outreach send record)
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
-    expect(db.exitEnrollment.mock.calls.every((c: any[]) => c.length === 2)).toBe(true);
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'reply', at: expect.any(String), channel: 'gmail' }); // no stop kind: no stop was written
+    expect(db.exitEnrollment.mock.calls.every((c: any[]) => c.length === 5 && c[4]?.cause === 'reply')).toBe(true);
   });
 
   it('ENG-3401 AR edge case 7: mark: "I\'m out of the office, but interested" is a reply the stop rule records (no machine label, no header)', async () => {
@@ -1075,7 +1075,7 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     await sendStep1ThenRunStep2();
     expect(mockSend).toHaveBeenCalledTimes(1);
     expect(await getStop(SCOPE, LEAD)).toMatchObject({ at: REPLIED_AT, kind: 'replied', replyId: 'gm-2' });
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
   });
 
   // ENG-3401 AR R3: the stop rule decides "automatic" on machine evidence only (headers, a mail program's subject prefix); the body is never read for it.
@@ -1114,7 +1114,7 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     await sendStep1ThenRunStep2();
     expect(mockSend).toHaveBeenCalledTimes(1);
     expect(await getStop(SCOPE, LEAD)).toMatchObject({ at: REPLIED_AT, replyId: 'gm-2' });
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
   });
 
   it('ENG-3401 AR R3: mark: a body-only automatic reply (no header, no mail-program subject) records the stop: the agreed safe failure', async () => {
@@ -1156,14 +1156,14 @@ describe('a reply to the sequence keeps the person out of all outreach (ENG-3401
     await processDueEnrollments(); // the next pass
     expect(mockSend).toHaveBeenCalledTimes(1);
     expect(await getStop(SCOPE, LEAD)).toMatchObject({ kind: 'asked_to_stop', replyId: 'gm-2' }); // B1-S: a request to stop (was not_interested)
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
   }, 15_000);
 
   it.each([['detect', 'detect'], ['off', 'off'], ['never set', null]])('%s: exactly as before, with and without "stop on reply"', async (_n, mode) => {
     setModes(mode);
     replyWith('Call me Friday');
     await sendStep1ThenRunStep2();
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
     enrollment = { ...enrollment, status: 'active', currentStep: 0, emailSends: undefined, lastEmailSentAt: undefined };
     db.exitEnrollment.mockClear(); mockSend.mockClear();
     db.getSequence.mockResolvedValue(sequence([]) as any);
@@ -1424,7 +1424,7 @@ describe('a follow-up is a real Gmail reply in the thread, and a reply to it sti
     mockThreadGet.mockResolvedValue({ data: { id: 'th-1', messages: [outbound, outbound2, { ...inbound({ 'In-Reply-To': '<out-2@mail.gmail.com>', Subject: 'Re: Step 1' }, 'Sure, Tuesday works.'), id: 'gm-4', internalDate: String(Date.parse('2026-12-04T10:00:00Z')) }] } });
     const stats = await processDueEnrollments();
     expect(mockSend).toHaveBeenCalledTimes(2);
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
     expect(stats).toMatchObject({ sent: 0, exited: 1 });
   });
 

@@ -586,54 +586,13 @@ If you encounter redirect URL errors:
 
 The backend includes a fallback handler for malformed OAuth URLs, but the proper fix is to configure the correct redirect URI in Google Console.
 
-### Google Custom Search API Configuration
+### Web Search Configuration (You.com)
 
-To enable web search functionality in Agent Mode, you need to set up Google Custom Search API.
-
-#### 1. Create a Google Cloud Project
-
-1. **Go to Google Cloud Console**:
-   - Visit [Google Cloud Console](https://console.cloud.google.com/)
-   - Select your existing project or create a new one
-
-2. **Enable Custom Search API**:
-   - Go to "APIs & Services" > "Library"
-   - Search for "Custom Search API" and enable it
-
-#### 2. Create API Credentials
-
-1. **Go to Credentials**:
-   - Navigate to "APIs & Services" > "Credentials"
-   - Click "Create Credentials" > "API Key"
-
-2. **Restrict the API Key** (Recommended):
-   - Click on the created API key
-   - Under "API restrictions", select "Restrict key"
-   - Choose "Custom Search API" from the list
-   - Click "Save"
-
-#### 3. Create a Custom Search Engine
-
-1. **Go to Custom Search Engine**:
-   - Visit [Google Custom Search Engine](https://cse.google.com/cse/)
-   - Click "Add" to create a new search engine
-
-2. **Configure the Search Engine**:
-   - **Sites to search**: Enter `*` to search the entire web, or specify specific domains
-   - **Language**: Select your preferred language
-   - **Name**: Give your search engine a name (e.g., "AgentWeb Search")
-   - Click "Create"
-
-3. **Get the Search Engine ID**:
-   - After creation, click on your search engine
-   - Go to "Setup" > "Basics"
-   - Copy the "Search engine ID" (it looks like: `017576662512468239146:omuauf_lfve`)
-
-#### 4. Configure Search Providers
+#### 1. Configure Search Providers
 
 `search_web`, `you_search_web`, and `you_search_news` call You.com Search directly. There is no silent provider fallback. Prefer the explicit `you_search_web` and `you_search_news` tool names when you want provider-specific telemetry.
 
-Google Custom Search is still supported as the explicit `google_search_web` tool. It is intentionally not part of the default foundation tool set, so normal agent runs do not have multiple generic web-search tools competing for the same task. Enable or require `google_search_web` only for a skill, admin/debug flow, or provider comparison that deliberately needs Google CSE.
+`google_search_web` is an older name for the same You.com search. Google Custom Search was removed because Google switches its API off in January 2027 (ENG-1281).
 
 You.com can be configured with either an environment variable or AWS Secrets Manager:
 
@@ -641,18 +600,10 @@ You.com can be configured with either an environment variable or AWS Secrets Man
 YOU_API_KEY=your_you_api_key_here
 ```
 
-Google Custom Search can be configured with environment variables:
-
-```bash
-GOOGLE_SEARCH_API_KEY=your_google_custom_search_api_key
-GOOGLE_SEARCH_ENGINE_ID=your_google_custom_search_engine_id
-```
-
 For AWS Secrets Manager:
 
 **For Development:**
 - You.com Secret Name: `dev/AgentWeb/YouCom/Search`
-- Google CSE Secret Name: `dev/AgentWeb/Google/Search`
 - Secret Value: either the raw API key string or JSON such as:
 ```json
 {
@@ -662,17 +613,7 @@ For AWS Secrets Manager:
 
 **For Production:**
 - You.com Secret Name: `prod/AgentWeb/YouCom/Search`
-- Google CSE Secret Name: `prod/AgentWeb/Google/Search`
 - Secret Value: either the raw API key string or the JSON shape above.
-
-For Google CSE, the secret value must be JSON:
-
-```json
-{
-  "apiKey": "your_google_custom_search_api_key",
-  "searchEngineId": "your_google_custom_search_engine_id"
-}
-```
 
 **Steps to add secrets:**
 1. Go to AWS Secrets Manager in your AWS Console
@@ -682,7 +623,7 @@ For Google CSE, the secret value must be JSON:
 5. Name the secret according to your environment
 6. Click "Store"
 
-#### 5. Test the Configuration
+#### 2. Test the Configuration
 
 1. **Install Dependencies**:
    ```bash
@@ -700,9 +641,8 @@ For Google CSE, the secret value must be JSON:
    - Ask a question that requires current information (e.g., "What are the latest marketing trends?")
    - Telemetry should show `you_search_web`, `you_search_news`, or the compatibility alias `search_web`
    - The tool response should include `provider: "you"` and no fallback provider
-   - If explicitly testing Google CSE, call or require `google_search_web`; telemetry should show `toolName: "google_search_web"` and `provider: "google"`
 
-#### 6. API Quotas and Limits
+#### 3. API Quotas and Limits
 
 **You.com Search:**
 - Returns unified web and news results from one request
@@ -711,27 +651,18 @@ For Google CSE, the secret value must be JSON:
 - Supports up to 100 results per section at the provider layer; Agent Mode currently caps search requests to 10
 - Optional livecrawl is supported by the provider but not enabled by default
 
-**Google Custom Search (`google_search_web` only):**
-- Uses the existing Google CSE credentials and quota
-- Returns web results only
-- Is never called automatically as a fallback from You.com
-- Is intentionally excluded from foundation tools to avoid confusing normal search selection
-
-#### 7. Troubleshooting
+#### 4. Troubleshooting
 
 **Common Issues:**
 
 1. **"You.com Search API key is not configured"**:
    - Set `YOU_API_KEY` / `YOUCOM_API_KEY`, or store the key in `dev/AgentWeb/YouCom/Search` or `prod/AgentWeb/YouCom/Search`
 
-2. **"Google Search API is not configured"**:
-   - Set `GOOGLE_SEARCH_API_KEY` and `GOOGLE_SEARCH_ENGINE_ID`, or store `{ "apiKey": "...", "searchEngineId": "..." }` in `dev/AgentWeb/Google/Search` or `prod/AgentWeb/Google/Search`
-
-3. **"API key not valid"**:
+2. **"API key not valid"**:
    - Check that the API key is correct in AWS Secrets Manager
    - Verify API key restrictions in You.com
 
-4. **"Secrets Manager access denied"**:
+3. **"Secrets Manager access denied"**:
    - Ensure your AWS credentials have permissions to access Secrets Manager
    - Check that the secret names match exactly: `dev/AgentWeb/YouCom/Search` or `prod/AgentWeb/YouCom/Search`
    - Verify the secret is either a raw API key string or JSON with `apiKey`

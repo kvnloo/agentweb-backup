@@ -16,7 +16,7 @@ import { enforceEvaluationTool, isEvaluationUser, shouldOfferEvaluationWorkspace
 import { restrictionRefusal, ToolRestrictionDenied, SHARE_VISITOR_SCHEDULE_PROFILE, scheduleProvenanceUnverifiableRefusal, isSensitiveToolCall, isSensitiveInVisitorScheduleCall, isServerSideBrowserCodeTool, browserCallTouchesServerFiles, sensitiveActionScheduleRefusal, scheduleContentEditTarget, isSensitiveWholeTool, isFullControlGatedWholeTool, isRefusedByScheduleBlockList, sensitiveActionRefusal, sensitiveActionUnverifiableRefusal, normalizeRestrictionClaim, type RestrictionProfileId } from './toolRestrictionProfiles';
 import { readScheduleProvenance, SCHEDULE_WRITE_TOOL_NAMES } from '../utils/scheduleProvenance';
 import { normalizeEmailList } from '../utils/validation';
-import { describeMetaError } from '../utils/metaErrorDetail';
+import { describeMetaError, isMetaOutcomeUnknown } from '../utils/metaErrorDetail';
 import { applyEvaluationWorkspaceListing } from './agentMode/evaluationWorkspaceListing';
 import { sandboxAwarePollDelayMs } from './agentMode/sandboxPolling';
 import { markSandboxRun, forgetSandboxRun, isSandboxRun, releaseSandboxRun } from './agentMode/sandboxTelemetry';
@@ -51,6 +51,7 @@ import { shouldForceScheduledAutocomplete } from './agentMode/core/scheduledAuto
 import { rankMemoriesByRelevance, buildMemoryContextMessage } from '../utils/memoryRanking';
 import { embedText } from '../utils/embeddings';
 import { toolResultError } from '../utils/toolResultError';
+import { maskBrowserTypedValues } from '../utils/browserTypedValues';
 import { buildIterationLimitReport } from './agentMode/core/iterationLimitReport';
 import { requiredToolsBudgetNote, uncalledRequiredTools } from './agentMode/core/stepBudgetRequiredTools';
 import { recordSessionBreakerShadowTurn, shadowTurnCostUsd } from './sessionBreakerShadow';
@@ -911,10 +912,10 @@ function summarizeToolArgKeys(
 function summarizeToolArgs(
   toolResults: Array<{ toolCall: any; functionArgs?: any }>,
 ): string {
-  const safe = toolResults.map((r) => ({
-    tool: r.toolCall?.function?.name ?? 'unknown',
-    args: redactTelemetryValue(r.functionArgs),
-  }));
+  const safe = toolResults.map((r) => {
+    const tool = r.toolCall?.function?.name ?? 'unknown';
+    return { tool, args: redactTelemetryValue(maskBrowserTypedValues(tool, r.functionArgs).args) };
+  });
   const json = JSON.stringify(safe);
   return json.length > AGENT_RUNTIME_ARG_PREVIEW_MAX_CHARS
     ? `${json.slice(0, AGENT_RUNTIME_ARG_PREVIEW_MAX_CHARS - 3)}...`
@@ -2175,9 +2176,9 @@ export class AgentModeService {
   }
 
   // Supported image API models (must match SUPPORTED_MODELS in imageGeneration.ts).
-  // 'gemini-3.1-flash-image-preview' is retained as an accepted alias of the GA id
-  // 'gemini-3.1-flash-image' so persisted settings/sessions don't fail validation.
-  static readonly IMAGE_API_MODELS = ['gemini-3-pro-image-preview', 'gemini-3.1-flash-image', 'gemini-3.1-flash-image-preview', 'gpt-image-1', 'gpt-image-2', 'gemini-2.5-flash-image'];
+  // The '-preview' ids are retained as accepted aliases of their GA ids (see
+  // imageModelRegistry.ts) so persisted settings/sessions don't fail validation.
+  static readonly IMAGE_API_MODELS = ['gemini-3-pro-image', 'gemini-3-pro-image-preview', 'gemini-3.1-flash-image', 'gemini-3.1-flash-image-preview', 'gpt-image-1', 'gpt-image-2', 'gemini-2.5-flash-image'];
 
   async getImageApiDefaultModel(): Promise<string | undefined> {
     try {
@@ -16342,10 +16343,9 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
       const meta = error?.response?.data?.error;
-      const status = Number(error?.response?.status);
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      wrapped.outcomeUnknown = !error?.response || status >= 500 || status === 408;
+      wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
       throw wrapped;
     }
   }
@@ -16435,6 +16435,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message, error_user_msg: meta.error_user_msg }
         : null;
       wrapped.status = error?.response?.status;
+      wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
       throw wrapped;
     }
   }
@@ -16531,10 +16532,9 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
       const meta = error?.response?.data?.error;
-      const status = Number(error?.response?.status);
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      wrapped.outcomeUnknown = !error?.response || status >= 500 || status === 408;
+      wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
       throw wrapped;
     }
   }
@@ -16607,10 +16607,9 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
       const meta = error?.response?.data?.error;
-      const status = Number(error?.response?.status);
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      wrapped.outcomeUnknown = !error?.response || status >= 500 || status === 408;
+      wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
       throw wrapped;
     }
   }

@@ -5,7 +5,8 @@
  *   POST /api/zoma/setup              (unauthenticated) start; RFC 8628 device authorization response
  *                                     optional `ref` (body or query, /^[a-z0-9_-]{1,64}$/) for attribution
  *                                     optional `chose` (user_named|searched|memory|in_project|unsure): how the assistant picked Zoma
- *                                     optional `aim_code` (body or query): signup tracking code, carried unchanged into sign-up
+ *                                     optional TRACKING_CODE_PARAM (body or query): signup tracking code, carried unchanged into sign-up
+ *   POST /api/zoma/attribution        a measurable zomamcp.com visit (services/zomaAdEvents.ts); CORS for that site only, set in app.ts
  *   POST /api/zoma/setup/poll         {device_code[, ads_experience]} -> RFC errors, then next_step + link, then the token once
  *   POST /api/zoma/ads-experience     ENG-3128 "How familiar are you with ads?" form submit
  *   GET  /api/zoma/activate           verification page; ?user_code= -> AgentWeb sign-in + consent
@@ -30,10 +31,12 @@
  * None of these read the browser's AgentWeb session: the setup's user always comes from the
  * device item (bound at approval), named by a signed state/link.
  */
-import { zomaMessageParts, zomaPageDocument } from '../services/zomaBrandKit';
+import { zomaMessageParts, zomaPageDocument, type ZomaResultIcon } from '../services/zomaBrandKit';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { rateLimiter } from '../middleware/rateLimiter';
 import { safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
+import { AD_VISIT_PARAM, safeAdVisitId } from '../services/zomaAdVisitId';
+import { recordAdVisit } from '../services/zomaAdEvents';
 import {
   answerAdsExperience,
   beginVerification,
@@ -82,6 +85,7 @@ import { MEASUREMENT_UNSUBSCRIBE_CONTEXT, stopAllReportSchedules } from '../mcp/
 
 export const ZOMA_SETUP_MAX_PER_MINUTE = 10;
 export const ZOMA_POLL_MAX_PER_MINUTE = 60;
+export const ZOMA_ATTRIBUTION_MAX_PER_MINUTE = 30;
 export const ZOMA_ACTIVATE_MAX_PER_MINUTE = 20;
 
 function throttle(bucket: string, maxPerMinute: number) {
@@ -114,7 +118,7 @@ export function linkifyHttps(text: string): string {
 // submit continues on to Stripe Checkout (or back to Meta), so that page allows those hops.
 const PICKER_FORM_ACTION = "'self' https://checkout.stripe.com https://www.facebook.com";
 
-function page(res: Response, status: number, title: string, body: string, formAction = "'self'") {
+function page(res: Response, status: number, title: string, body: string, formAction = "'self'", icon?: ZomaResultIcon) {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Security-Policy', `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}`);
   // Not no-referrer: under that policy browsers send `Origin: null` on the picker's form POST, and
@@ -124,7 +128,7 @@ function page(res: Response, status: number, title: string, body: string, formAc
   return res
     .status(status)
     .type('html')
-    .send(zomaPageDocument(title, body));
+    .send(zomaPageDocument(title, body, icon));
 }
 
 // Meta ad account status, labelled and coloured as Emma's portal picker does (MetaAdAccountModal):
@@ -227,16 +231,26 @@ export function createZomaRouter(
     try {
       res.setHeader('Cache-Control', 'no-store');
       // ENG-2906: optional attribution ref (body or ?ref=); invalid values are dropped, never rejected.
-      // `aim_code` (signupTrackingCode.ts) is shape-checked and dropped when malformed; it never rejects setup.
+      // The tracking code (signupTrackingCode.ts) is shape-checked and dropped when malformed; it never rejects setup.
       return res.json(await startSetup(deps, {
         ref: req.body?.ref ?? req.query.ref,
         chose: req.body?.chose ?? req.query.chose,
         // ENG-3489: a blank or malformed body code must not hide the one the MCP link put on this URL.
         trackingCode: safeTrackingCode(req.body?.[TRACKING_CODE_PARAM]) ?? req.query[TRACKING_CODE_PARAM],
+        adVisitId: safeAdVisitId(req.body?.[AD_VISIT_PARAM]) ?? req.query[AD_VISIT_PARAM],
       }));
     } catch (error) {
       logZomaSetup({ step: 'setup_started', outcome: 'error', reason: error });
       return res.status(500).json({ error: 'server_error', error_description: 'Could not start Zoma setup.' });
+    }
+  });
+
+  router.post('/attribution', throttle('attribution', ZOMA_ATTRIBUTION_MAX_PER_MINUTE), async (req: Request, res: Response) => {
+    try {
+      return res.status(await recordAdVisit(req.body, { ip: req.ip, userAgent: req.get('user-agent'), gpc: req.get('sec-gpc') === '1' })).end();
+    } catch (error) {
+      console.warn('[zoma-ad-events] visit not recorded:', error instanceof Error ? error.name : 'UnknownError');
+      return res.status(503).end();
     }
   });
 
@@ -447,7 +461,8 @@ export function createZomaRouter(
         : `<section class="change"><p class="text">${escapeHtml(result.preview)}</p></section>`;
       return page(res, 200, result.unconfirmed ? 'Change not confirmed' : result.success ? 'Change made' : 'Change not made',
         `<p>${escapeHtml(result.message)}</p>` + change +
-        '<p class="fine">You can close this page. Your assistant can see the result.</p>');
+        '<p class="fine">You can close this page. Your assistant gets this result when it checks back.</p>',
+        undefined, result.unconfirmed ? 'other' : result.success ? 'good' : 'bad');
     }
     if (result.kind === 'rejected') {
       return page(res, 200, 'Change rejected', '<p>Rejected. Nothing was changed. You can close this page and tell your assistant you said no.</p>');

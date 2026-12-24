@@ -50,16 +50,24 @@ export function outcomeOf(result: unknown): ApprovalOutcome {
       result: trimOutcomeResult(r),
     };
   }
+  // Checked before success:false: the write tools report UNCONFIRMED and MISMATCH with success:false, but the
+  // change may have been applied, so neither may be shown as "not made". The tool's own message is written for
+  // the agent (field names, minor units); the user reads plain words.
+  if (r.verification === 'UNCONFIRMED') {
+    return {
+      success: false, unconfirmed: true, result: trimOutcomeResult(r),
+      message: 'Zoma sent the change, but the ad platform has not confirmed it yet. Check it in your ads manager, or ask your assistant.',
+    };
+  }
+  if (r.verification === 'MISMATCH') {
+    return {
+      success: false, unconfirmed: true, result: trimOutcomeResult(r),
+      message: 'The ad platform accepted the change, but it now shows something different from what you approved. Check it in your ads manager.',
+    };
+  }
   if (r.success === false) {
     const why = typeof r.message === 'string' && r.message ? r.message : `The ad platform refused the change, ${NOT_MADE}.`;
     return { success: false, message: why.slice(0, 2000), result: trimOutcomeResult(r) };
-  }
-  // The tool's own message is written for the agent (field names, minor units); the user reads plain words.
-  if (r.verification === 'UNCONFIRMED') {
-    return {
-      success: true, unconfirmed: true, result: trimOutcomeResult(r),
-      message: 'Zoma sent the change, but the ad platform has not confirmed it yet. Check it in your ads manager, or ask your assistant.',
-    };
   }
   return { success: true, message: 'Done. Zoma made this change, and the ad platform confirmed it.', result: trimOutcomeResult(r) };
 }

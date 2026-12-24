@@ -60,6 +60,7 @@ jest.mock('../middleware/auth', () => ({
 }));
 const mockGetUserFromToken = jest.fn();
 
+import { signupIntentAdVisitId } from '../services/zomaSignupIntent';
 import express from 'express';
 import request from 'supertest';
 import { setupMcpOAuth } from '../mcp/oauth/oauthRoutes';
@@ -719,5 +720,35 @@ describe('aim_code survives the 401 challenge -> protected-resource metadata -> 
   it('an Emma resource never gets the code on its consent redirect', async () => {
     const res = await authorize({ resource: `${BASE}/mcp?aim_code=${CODE}` });
     expect(new URL(res.headers.location).searchParams.has('aim_code')).toBe(false);
+  });
+});
+
+// The ad visitor ID on the ZOMA MCP URL travels the same chain and ends inside the signed sign-up intent.
+describe('vid survives the 401 challenge -> protected-resource metadata -> authorize chain', () => {
+  const VID = '3f2a9c1e-5b7d-4e8a-9c21-7d4e5f6a8b90';
+  const ZOMA = '/api/meta-toolkit/mcp';
+  const intentVid = (location: string) => signupIntentAdVisitId(new URL(location).searchParams.get('mcp_signup_intent'));
+
+  it('the MCP SDK sends a resource that carries it, and the consent link holds it only inside the intent', async () => {
+    const serverUrl = new URL(`${BASE}${ZOMA}?ref=site&vid=${VID}`);
+    const challenge = new Response(null, { status: 401, headers: { 'WWW-Authenticate': buildMcpAuthChallenge(BASE, undefined, ZOMA, 'site', undefined, VID) } });
+    const { resourceMetadataUrl } = extractWWWAuthenticateParams(challenge);
+    const metadata = await discoverOAuthProtectedResourceMetadata(serverUrl, { resourceMetadataUrl }, (async (url: string | URL) => {
+      const u = new URL(String(url));
+      const res = await request(app()).get(u.pathname + u.search);
+      return new Response(JSON.stringify(res.body), { status: res.status, headers: { 'content-type': 'application/json' } });
+    }) as any);
+    const resource = await selectResourceURL(serverUrl, {} as any, metadata);
+    expect(resource?.href).toBe(serverUrl.href);
+    const res = await authorize({ resource: resource!.href });
+    expect(new URL(res.headers.location).searchParams.has('vid')).toBe(false);
+    expect(intentVid(res.headers.location)).toBe(VID);
+  });
+
+  it('device setup passes it to authorize directly; a malformed one is dropped', async () => {
+    expect(intentVid((await authorize({ resource: `${BASE}${ZOMA}`, vid: VID })).headers.location)).toBe(VID);
+    const bad = await authorize({ resource: `${BASE}${ZOMA}?vid=nope` });
+    expect(bad.status).toBe(302);
+    expect(intentVid(bad.headers.location)).toBeUndefined();
   });
 });

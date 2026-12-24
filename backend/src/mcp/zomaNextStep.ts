@@ -93,6 +93,25 @@ const META_BILLING_NEXT =
   'They add it at https://business.facebook.com/billing_hub/payment_settings for this ad account. Then call zoma_status with wait=true, ' +
   'waiting_for=meta_payment_method and account_id set to this ad account: it returns when Meta has the payment method; then retry.';
 
+/**
+ * ENG-3574: a call the tool cannot take: an action it does not have (the list can name PREVIEW, the ad preview read),
+ * confirm / preview_token on a tool without a preview, or arguments that are refused before any preview is made
+ * (going live together with another change, micros, a change too large to show). A fresh change preview fixes none of them.
+ */
+const WRONG_CALL = new RegExp(
+  [
+    '\\baction must be one of\\b',
+    '\\bis read-only and does not take\\b',
+    '\\btakes no confirm\\b',
+    '\\bdoes not accept: ',
+    '\\bpreview and approval\\b',
+    '\\bis not accepted by the Google Ads toolkit\\b',
+    '\\bis not available to external Meta Toolkit callers\\b',
+    '\\bso it is not previewed\\b',
+  ].join('|'),
+  'i',
+);
+
 /** Next step after a refused / failed call, from its message. */
 export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions = {}): string {
   const step = baseErrorNextStep(message, options);
@@ -135,6 +154,7 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
     return 'Tell the user their LinkedIn Ads connection needs to be reconnected; call zoma_status to see the state of the connection.';
   }
   if (DIRECTORY_PLAN_NEEDED.test(message)) return DIRECTORY_PLAN_NEXT;
+  if (WRONG_CALL.test(message)) return OTHER_NEXT;
   if (/preview_token|PREVIEW/i.test(message)) {
     return 'Call again without confirm to get a fresh PREVIEW, show it to the user, and confirm only after they approve it.';
   }
@@ -148,6 +168,10 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
   if (SETUP_FAILURE.test(message)) return SETUP_NEXT;
   return OTHER_NEXT;
 }
+
+/** A change that was sent but whose result could not be confirmed. */
+const unconfirmedNextStep = (verification: string) =>
+  `The change was sent but not confirmed (${verification}). Re-read the object (GET) before retrying so nothing is duplicated.`;
 
 const isObject = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 
@@ -172,6 +196,9 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
     if (result.status === 'TERMS_NOT_ACCEPTED' && typeof result.terms_url === 'string') {
       return "Give the user terms_url to accept Meta's Custom Audience Terms. Then call zoma_status with wait=true, waiting_for=meta_custom_audience_terms and account_id set to this ad account: it returns as soon as they accept; then repeat the same request.";
     }
+    // ENG-3565: checked before success:false. The write tools report these two with success:false, but the change may
+    // have been made, so "retry once" could create a duplicate.
+    if (result.verification === 'UNCONFIRMED' || result.verification === 'MISMATCH') return unconfirmedNextStep(result.verification);
     if (result.success === false) return zomaErrorNextStep(String(result.message ?? result.error ?? ''), options);
     if (typeof result.preview_token === 'string') {
       return 'Show this preview to the user. Only after they approve it, repeat the exact same call with confirm=true and this preview_token.';
@@ -187,7 +214,7 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
       const schedule = isObject(result.report_schedule) ? ` ${scheduleNoticeText(result.report_schedule as ScheduleNotice)} Tell the user.` : '';
       return result.verification === 'CONFIRMED'
         ? `Done and verified. Tell the user what changed; new campaigns, ad sets and ads stay PAUSED until they approve activation (its own preview).${schedule}`
-        : `The change was sent but not confirmed (${result.verification}). Re-read the object (GET) before retrying so nothing is duplicated.`;
+        : unconfirmedNextStep(result.verification);
     }
   }
   if (toolName === 'zoma_ads_report') {

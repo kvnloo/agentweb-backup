@@ -3818,6 +3818,38 @@ describe('GET/PUT /api/crm/mailing-address (CAN-SPAM)', () => {
     expect(settingsService.setSetting).not.toHaveBeenCalled();
   });
 
+  const staff = { isDelegated: true, viaStaffPortal: true, isContractor: false, adminUserId: 'staff-1', adminEmail: 'staff@agentweb.example' };
+
+  it('PUT by staff in the admin delegate session (solo account): saved in the customer\'s row, updatedBy names the staff member', async () => {
+    const r = res();
+    await layer('put')({ user: { userId: 'solo' }, delegateInfo: staff, body: { address: 'Solo LLC, 1 Main St' } } as any, r);
+    expect(r.json).toHaveBeenCalledWith({ address: 'Solo LLC, 1 Main St', scope: 'user', canEdit: true });
+    expect(settingsService.setSetting).toHaveBeenCalledWith('outreach_mailing_address:user:solo',
+      expect.stringContaining('"updatedBy":"staff:staff@agentweb.example (staff-1) for solo"'), expect.any(String), 'staff:staff@agentweb.example (staff-1) for solo');
+  });
+
+  it('PUT by staff acting as an org owner: saved in the org row; GET shows it editable', async () => {
+    const r = res();
+    await layer('put')({ user: { userId: 'owner' }, delegateInfo: staff, body: { address: 'Org HQ, Austin TX' } } as any, r);
+    expect(r.json).toHaveBeenCalledWith({ address: 'Org HQ, Austin TX', scope: 'org', canEdit: true });
+    expect(settingsService.setSetting).toHaveBeenCalledWith('outreach_mailing_address:org:org1', expect.any(String), expect.any(String), 'staff:staff@agentweb.example (staff-1) for owner');
+    const g = res();
+    await layer('get')({ user: { userId: 'owner' }, delegateInfo: staff } as any, g);
+    expect(g.json).toHaveBeenCalledWith({ address: 'Org HQ, Austin TX', scope: 'org', canEdit: true });
+  });
+
+  it.each([
+    ['staff acting as an org member', { user: { userId: 'member' }, delegateInfo: staff }],
+    ['a contractor delegate', { user: { userId: 'solo' }, delegateInfo: { ...staff, isContractor: true } }],
+    ['a delegate token without the staff-portal marker (agent client_id, old token)', { user: { userId: 'solo' }, delegateInfo: { ...staff, viaStaffPortal: false } }],
+    ['a staff delegate token used by a self-call', { user: { userId: 'solo' }, delegateInfo: staff, isSelfCall: true }],
+  ])('PUT by %s: 403, nothing written', async (_n, req) => {
+    const r = res();
+    await layer('put')({ ...req, body: { address: '1 Main St' } } as any, r);
+    expect(r.status).toHaveBeenCalledWith(403);
+    expect(settingsService.setSetting).not.toHaveBeenCalled();
+  });
+
   it('PUT with no address field or an invalid one: 400, nothing written; a failed write: 503', async () => {
     const r1 = res();
     await layer('put')({ user: { userId: 'solo' }, body: {} } as any, r1);

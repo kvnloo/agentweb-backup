@@ -189,6 +189,20 @@ export class SettingsService {
     }
   }
 
+  /**
+   * The NAMES of the settings rows that start with `prefix` (a filtered scan projecting only the name): no other row's value (credentials included) is
+   * ever loaded. Reads the whole table in pages (pay per request), so use it rarely.
+   */
+  async listSettingNamesWithPrefix(prefix: string): Promise<string[]> {
+    const rows = await paginatedScan<{ settingName?: unknown }>(dynamodb, {
+      TableName: this.tableName,
+      FilterExpression: 'begins_with(settingName, :p)',
+      ProjectionExpression: 'settingName',
+      ExpressionAttributeValues: { ':p': prefix },
+    });
+    return rows.map((r) => r.settingName).filter((n): n is string => typeof n === 'string');
+  }
+
   async getAllSettings(): Promise<Setting[]> {
     try {
       const params = {

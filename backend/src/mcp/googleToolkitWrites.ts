@@ -323,6 +323,7 @@ export function spendCeilingRefusalMessage(
   proposedAmount: unknown,
   prior: unknown,
   currency: string,
+  field = 'daily_budget',
 ): string {
   if (verdict.code !== 'SPEND_CEILING_EXCEEDED') return verdict.message;
   const proposed = Number(proposedAmount);
@@ -331,7 +332,7 @@ export function spendCeilingRefusalMessage(
   }
   const before = Number(prior);
   const ratio = before === 0 ? 'an increase from 0' : `${(proposed / before).toFixed(2)}x`;
-  return `daily_budget change ${formatMicros(before, currency)} -> ${formatMicros(proposed, currency)} is ${ratio}, above this account's max single-change ratio of ${policy.maxChangeRatio}x. ${SPEND_CEILING_RAISE_PATH}`;
+  return `${field} change ${formatMicros(before, currency)} -> ${formatMicros(proposed, currency)} is ${ratio}, above this account's max single-change ratio of ${policy.maxChangeRatio}x. ${SPEND_CEILING_RAISE_PATH}`;
 }
 
 export interface ToolkitKeyword { text: string; matchType: 'BROAD' | 'PHRASE' | 'EXACT' }
@@ -898,9 +899,19 @@ const refuseNotFound = (what: string, rn: string): never => {
   throw new MetaToolkitRefusal(`${what} ${rn} was not found in this Google Ads account. Nothing was sent.`);
 };
 
-const failedResult = (result: any) => ({
-  status: 'FAILED', success: false,
+/** ENG-3591: Google still returns removed objects by resource name, but refuses every change to them, so they are refused before a preview. */
+function refuseRemoved(noun: string, ...states: Array<{ status?: string } | null | undefined>): void {
+  if (states.some((s) => s?.status === 'REMOVED')) {
+    throw new MetaToolkitRefusal(`This ${noun} (or the campaign or ad group it belongs to) is removed in Google Ads and cannot be changed. Nothing was sent.`);
+  }
+}
+
+const failedResult = (step: string, result: any) => ({
+  status: 'FAILED', success: false, failed_step: step,
   message: String(result?.error || result?.message || 'Google Ads did not apply the change.'),
+  ...(result?.errorCode ? { errorCode: result.errorCode } : {}),
+  ...(result?.authError ? { authError: true } : {}),
+  ...(result?.code ? { code: result.code } : {}),
   ...(result?.blocked ? { blocked: true, reason: result.reason } : {}),
 });
 
@@ -935,7 +946,7 @@ async function executeAssetUpload(userId: string, cid: string, validated: Valida
       message: `UNCONFIRMED: the ASSET UPLOAD failed without a definite answer from Google Ads (${String(result?.error ?? 'unknown error')}), so the asset may or may not exist. An asset cannot spend on its own; check before uploading it again to avoid a duplicate.`,
     };
   }
-  if (!result?.success) return failedResult(result);
+  if (!result?.success) return failedResult('UPLOAD ASSET', result);
   const id: string | undefined = result.assetResourceName;
   const readBack: GoogleAssetState | null = id && isCustomerResource(cid, 'asset', id) ? await deps.read(userId, cid, 'asset', id).catch(() => null) : null;
   const expectedType = type === 'TEXT' ? 'TEXT' : type === 'VIDEO' ? 'YOUTUBE_VIDEO' : 'IMAGE';
@@ -991,6 +1002,7 @@ export async function executeGoogleToolkitWrite(
   const readParent = async <T>(what: string): Promise<T> => {
     const parent = await deps.read(userId, cid, validated.parent!.kind, validated.parent!.resourceName);
     if (!parent) refuseNotFound(what, validated.parent!.resourceName);
+    refuseRemoved(what.toLowerCase(), parent);
     return parent as T;
   };
   /** Existing keywords at the parent; a duplicate is refused here, before any token is minted. */
@@ -1037,6 +1049,7 @@ export async function executeGoogleToolkitWrite(
   } else if (op === 'BUDGET UPDATE') {
     const prior: GoogleBudgetState | null = await deps.read(userId, cid, 'budget', validated.target!.resourceName);
     if (!prior) refuseNotFound('Budget', validated.target!.resourceName);
+    refuseRemoved('budget', prior);
     if (youtubeRulesOn && prior) refuseYouTubeBudget(prior);
     state = { prior };
     lines.push(`Change budget "${prior!.name ?? prior!.resourceName}": ${money(prior!.amountMicros)} → ${money(validated.budgetMicros!)}.`);
@@ -1045,6 +1058,7 @@ export async function executeGoogleToolkitWrite(
   } else if (op === 'CAMPAIGN CREATE') {
     const budget: GoogleBudgetState | null = await deps.read(userId, cid, 'budget', String(validated.dispatchArgs.budget_resource_name));
     if (!budget) refuseNotFound('Budget', String(validated.dispatchArgs.budget_resource_name));
+    refuseRemoved('budget', budget);
     if (!budget!.explicitlyShared && budget!.referenceCount > 0) {
       throw new MetaToolkitRefusal('That budget already belongs to another campaign and is not shared. Create a new BUDGET for this campaign (or use a shared one). Nothing was sent.');
     }
@@ -1076,6 +1090,7 @@ export async function executeGoogleToolkitWrite(
   } else if (op === 'AD_GROUP CREATE') {
     const campaign: GoogleCampaignState | null = await deps.read(userId, cid, 'campaign', String(validated.dispatchArgs.campaign_resource_name));
     if (!campaign) refuseNotFound('Campaign', String(validated.dispatchArgs.campaign_resource_name));
+    refuseRemoved('campaign', campaign);
     if (youtubeRulesOn && campaign) refuseYouTubeCampaign(campaign.channelType, `Campaign "${campaign.name ?? campaign.resourceName}"`);
     state = { campaign };
     const bid = validated.dispatchArgs.cpc_bid_micros as number | undefined;
@@ -1134,6 +1149,7 @@ export async function executeGoogleToolkitWrite(
     const noun = capitalize(NOUN[kind] ?? kind);
     const prior = await deps.read(userId, cid, kind, validated.target!.resourceName);
     if (!prior) refuseNotFound(noun, validated.target!.resourceName);
+    refuseRemoved(NOUN[kind] ?? kind, prior);
     if (kind === 'keyword' && prior.negative) {
       throw new MetaToolkitRefusal('Negative keywords have no status to change. Use KEYWORD REMOVE to stop excluding it. Nothing was sent.');
     }
@@ -1201,6 +1217,7 @@ export async function executeGoogleToolkitWrite(
         state = { ...state, campaign };
       }
     }
+    refuseRemoved(NOUN[kind] ?? kind, adGroup, campaign);
     const budgetName = campaign?.budget;
     if (validated.expectedStatus === 'ENABLED' && isCustomerResource(cid, 'budget', budgetName)) {
       const budget: GoogleBudgetState | null = await deps.read(userId, cid, 'budget', budgetName);
@@ -1313,7 +1330,7 @@ export async function executeGoogleToolkitWrite(
           : `Do not retry blindly — list the ${PLURAL[entity] ?? `${entity.toLowerCase()}s`} first to check whether ${what}.`),
     };
   }
-  if (!result?.success || result?.blocked || result?.awaitingUserConfirmation) return failedResult(result);
+  if (!result?.success || result?.blocked || result?.awaitingUserConfirmation) return failedResult(`${action} ${entity}`, result);
 
   const warnings = {
     ...(result.trackingWarning ? { tracking_warning: result.trackingWarning } : {}),
@@ -1362,8 +1379,7 @@ export async function executeGoogleToolkitWrite(
   let locationNote = '';
   const wantedLocations = (validated.dispatchArgs.location_target_ids as number[] | undefined) ?? [];
   if (verification === 'CONFIRMED' && op === 'CAMPAIGN CREATE' && wantedLocations.length) {
-    // Locations are attached by a second request after the campaign exists; if it did not land,
-    // the campaign would serve in every country, so the approved locations are part of the proof.
+    // Without its locations the campaign would serve in every country, so the approved locations are part of the proof.
     const got: number[] | null = await deps.read(userId, cid, 'campaign_locations', id!).catch(() => null);
     const missing = Array.isArray(got) ? wantedLocations.filter((l) => !got.includes(l)) : wantedLocations;
     if (!Array.isArray(got)) verification = 'UNCONFIRMED';
