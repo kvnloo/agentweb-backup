@@ -12,7 +12,7 @@ import * as crypto from 'crypto';
 import { MetaAdAccount, MetaPage } from '../types/meta';
 import { INTEGRATION_CONFIG } from '../config/integrations';
 import { getMetaCredentials } from '../utils/secretsManager';
-import { markUnreadableMetaAnswer, UNREADABLE_ANSWER_TEXT } from '../utils/metaErrorDetail';
+import { markUnreadableMetaAnswer, metaErrorFields, UNREADABLE_ANSWER_TEXT } from '../utils/metaErrorDetail';
 import { classifyMetaReadFailure, redactMetaToken } from '../utils/metaReadErrorClass';
 import { buildUtmSpec, readUtmKeys, utmQueryString, mergeUtmIntoQueryString, utmKeysInQueryString } from '../utils/adUtm';
 
@@ -496,7 +496,8 @@ export class MetaService {
       if (status === 429) {
         throw new Error('Meta rate limit exceeded');
       }
-      throw new Error(`Meta API Error: ${message}`);
+      // ENG-3666: Meta's code and HTTP status say why it refused; a failed-call row needs them.
+      throw Object.assign(new Error(`Meta API Error: ${message}`), { structuredError: metaErrorFields(error) ?? undefined, status: error.status ?? status });
     }
 
     throw error;
@@ -2662,7 +2663,8 @@ export class MetaService {
         const refusal = (e as any)?.response;
         if (refusal?.code !== undefined
           && classifyMetaReadFailure({ status: (e as any).status, structuredError: refusal, message: (e as any).message }).kind !== 'transient') {
-          // Meta's message can repeat the access token it was sent.
+          // Meta's message can repeat the access token it was sent, and the SDK keeps it in the request URL. Callers log this error.
+          delete (e as any).url;
           (e as any).message = refusal.message = redactMetaToken(String(refusal.message ?? (e as any).message));
           throw e;
         }
@@ -3688,7 +3690,7 @@ export class MetaService {
       const response = await fetchWithRetry(url);
       const data = await response.json();
       if (data.error) {
-        throw new Error(data.error.message || 'Failed to search geo locations');
+        throw Object.assign(new Error(data.error.message || 'Failed to search geo locations'), { response: { ...data.error, status: response.status }, status: response.status });
       }
       return data.data || [];
     } catch (error) {

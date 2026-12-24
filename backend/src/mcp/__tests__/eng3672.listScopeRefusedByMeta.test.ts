@@ -7,6 +7,7 @@ jest.mock('../oauth/oauthService', () => ({ mcpOAuthService: { validateAccessTok
 jest.mock('../../services/connectedAccountsDb', () => ({ getAccountsByUserIdIncludingOrgShared: jest.fn() }));
 jest.mock('../../services/journeyMilestones', () => ({ noteProductUse: jest.fn(), zomaMilestone: jest.fn() }));
 
+import { format } from 'util';
 import http from 'http';
 import express from 'express';
 import request from 'supertest';
@@ -101,6 +102,14 @@ describe.each(LISTS)('LIST: %s', (_name, args) => {
     const answer = await list();
     expect(answer).toContain('Malformed access token [redacted]');
     expect(answer).not.toContain('EAAB1234567890');
+  });
+
+  it('the refused lookup is logged without the access token of the request', async () => {
+    answers = [[400, { error: { message: UNKNOWN_ID, code: 100, error_subcode: 33, type: 'GraphMethodException' } }]];
+    await list();
+    const logged = (console.error as jest.Mock).mock.calls.map((line) => format(...line)).join('\n');
+    expect(logged).toContain(UNKNOWN_ID);
+    expect(logged).not.toContain('secret-token');
   });
 
   it('a missing permission is not called temporary', async () => {

@@ -12573,7 +12573,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         } catch (error: any) {
           if (error?.isMetaAuthError) throw error;
           const detail = describeMetaError(error, `Could not read ad ${ad_id}.`);
-          return { success: false, message: detail, error: detail } as any;
+          return { success: false, message: detail, error: detail, details: error?.structuredError, code: error?.status ?? error?.response?.status } as any;
         }
       }
       case 'LIST':
@@ -12827,6 +12827,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         success: false,
         message: error.message || 'Failed to fetch Meta pages.',
         error: error.message,
+        details: error?.structuredError,
         // ENG-1300: SDK-shaped error — metaService's handleError rethrows the
         // original FacebookRequestError, so its `.status` is the real HTTP status.
         code: error?.status ?? error?.response?.status
@@ -12980,6 +12981,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         success: false,
         message: error.message || 'Failed to manage Meta datasets.',
         error: error.message,
+        details: error?.structuredError,
         // ENG-1300: SDK-shaped error — metaService's handleError rethrows the
         // original FacebookRequestError, so its `.status` is the real HTTP status.
         code: error?.status ?? error?.response?.status
@@ -18130,6 +18132,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         success: false,
         message: error.message || 'Failed to search ad targeting.',
         error: error.message,
+        details: error?.structuredError,
         // ENG-1300: SDK-shaped error — never a Meta business code.
         code: error?.status ?? error?.response?.status
       };
