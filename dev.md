@@ -1,3 +1,34 @@
+## ENG-3695: Meta monitoring keeps access tokens out of the log and the alert email (2026-12-24)
+
+When Meta refuses a call and repeats the access token in its message, the tracking monitor, the conversion checks, the alert context and the launch check now cut the token out with `metaErrorForLog`. The "Meta connection expired" email and the text of a blocked launch do the same. The rest of Meta's message stays.
+
+## ENG-3694: a Meta report is checked after 2, 5 and 10 seconds, then every 10 (2026-12-24)
+
+`call_meta_ads_insights_api` waited 10 seconds before its first status check, while Meta finished three real reports in 2.5
+to 5 seconds. The time limit stays 10 minutes. A slow report costs two more requests to Meta.
+
+## ENG-3693: a Meta report that fails without an HTTP error records why (2026-12-24)
+
+`call_meta_ads_insights_api` left a failed-call row without a reason when Zoma refused an argument or when Meta accepted
+the report and then failed it. `failedReport` (`emma/impl/adsApis.ts`) now puts `invalid_args`, `report_failed`, `timeout`
+or `invalid_output` on the error under the `META_READ_REFUSAL` symbol, which never reaches the caller.
+
+A finished report whose result page has no list (an HTML page, an empty body) was answered as "0 rows", and a later page like
+that was skipped, so the totals were too low. Both are now a failed read and are not billed.
+`get_meta_ads_metrics` and the place search (`adgeolocation`) did the same when Meta's answer had no list, and fail now too.
+
+## ENG-3692: Stripe's portal can open for a Zoma plan (2026-12-24)
+
+`POST /api/stripe/create-customer-portal-session` with `{"plan": "zoma"}` opens the Stripe customer that holds the signed-in user's Zoma plan. Without a plan it answers 404 and never opens another customer. Requests without that field work as before. The button on Settings > Subscription follows separately.
+
+## ENG-3626: the weekly email marks a revoked login (2026-12-23)
+
+When the Zoma weekly email can't read a Meta, Google or LinkedIn ad account because the saved login is gone, the connection is marked `needs_reconnect`, as after a failed tool call. The email sends the reader to `zoma_status`, which now has a reconnect link for them. The rules are the ones the tools use: Google's `invalid_grant` and LinkedIn's refused refresh token. For Meta, Meta itself must confirm that the login is gone (ENG-3623).
+
+## ENG-3623: a revoked Meta login asks for a reconnect (2026-12-23)
+
+When a Zoma Meta call fails because Meta refused the login, `mcp/metaLogin.ts` asks Meta for `/me` with the same token. If Meta answers code 190 with subcode 458, 460, 463 or 467, the connection is marked `needs_reconnect`, so `zoma_status` gives a connect link. Subcodes 459 and 464 are not marked: the user clears those on Facebook and the token works again. The scheduled Meta token refresh does not set the mark.
+
 ## ENG-3686: billing-summary reports the Zoma plan (2026-12-24)
 
 `GET /api/stripe/billing-summary` adds `zomaPlan` (status, monthly price, end of the trial or period, cancelled or not) for a user who holds a Zoma plan. Without a plan the answer is unchanged. A Stripe error stays a 503. Settings > Subscription in the customer portal needs this to stop showing "Free" to those users; the page changes in its own PR.

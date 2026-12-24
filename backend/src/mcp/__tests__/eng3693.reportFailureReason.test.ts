@@ -59,10 +59,10 @@ const call = (tool: string, args: Record<string, unknown>) =>
 const rows = () => recordFailure.mock.calls.map(([r]) => [r.errorCode, r.httpStatus]);
 const report = (args: Record<string, unknown> = {}) =>
   call('call_meta_ads_insights_api', { object_type: 'account', fields: ['spend'], date_preset: 'last_7d', ...args });
-/** The report waits 10 seconds before each status check; these tests don't. */
+/** The report waits 2 to 10 seconds before each status check; these tests don't. */
 const withoutWaits = () => {
   const real = global.setTimeout;
-  jest.spyOn(global, 'setTimeout').mockImplementation(((fn: any, ms?: number, ...rest: any[]) => real(fn, ms === 10000 ? 0 : ms, ...rest)) as any);
+  jest.spyOn(global, 'setTimeout').mockImplementation(((fn: any, ms?: number, ...rest: any[]) => real(fn, [2000, 3000, 5000, 10000].includes(ms ?? 0) ? 0 : ms, ...rest)) as any);
 };
 const accepted = { status: 200, body: { report_run_id: '9' } };
 const jobStatus = (async_status: string) => ({ status: 200, body: { async_status } });
