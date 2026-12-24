@@ -12,6 +12,7 @@ jest.mock('../../services/connectedAccountsDb', () => ({
 
 import { getAccountsByUserId, updateAccountConfig } from '../../services/connectedAccountsDb';
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../metaToolkitGateway';
+import { META_RECONNECT_MESSAGE } from '../../utils/metaReadErrorClass';
 import { META_PROVIDER, metaUnusableMessage, ownAccountsToReconnect } from '../zomaProviders';
 
 const NOW = Date.now();
@@ -67,6 +68,21 @@ it('marks the login when the call throws, and throws the same error', async () =
   expect(mark).toHaveBeenCalledTimes(1);
 });
 
+// Opslane on #4798: Meta's own text does not always mention the token.
+it.each<[string, Record<string, unknown>]>([
+  ['the campaign list (code in details)', { message: 'Refused.', error: 'Refused.', details: { code: 190, error_subcode: 458 } }],
+  ['a signals read (metaErrorCode)', { message: 'Refused.', error: 'Refused.', metaErrorCode: 190 }],
+  ['a diagnostics read (our reconnect sentence only)', { message: `Refused. ${META_RECONNECT_MESSAGE}` }],
+])('marks the login when only the code or our own wording says so: %s', async (_label, result) => {
+  await call(jest.fn().mockResolvedValue({ success: false, ...result }));
+  expect(mark).toHaveBeenCalledTimes(1);
+});
+
+it('marks the login when the thrown error carries only the code', async () => {
+  await expect(call(jest.fn().mockRejectedValue(Object.assign(new Error('Refused.'), { structuredError: { code: 190 } })))).rejects.toThrow('Refused.');
+  expect(mark).toHaveBeenCalledTimes(1);
+});
+
 it("marks a teammate's shared account on the owner's record", async () => {
   (getAccountsByUserId as jest.Mock).mockResolvedValue([row('123', {}, 'owner')]);
   await call(fails(), [row('123', {}, 'owner')]);
@@ -88,6 +104,7 @@ it.each<[string, () => unknown]>([
 
 it.each<[string, jest.Mock]>([
   ['a call that worked', jest.fn().mockResolvedValue({ success: true, note: REMOVED })],
+  ['a missing permission reported by code', jest.fn().mockResolvedValue({ success: false, error: 'Refused.', details: { code: 200 } })],
   ['a missing permission', fails('(#200) Requires ads_management permission (OAuthException, code 200)')],
 ])('does not ask Meta after %s', async (_label, execute) => {
   await call(execute);

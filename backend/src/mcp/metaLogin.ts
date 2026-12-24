@@ -4,11 +4,15 @@
  * zoma_status offers a connect link. The failed call's own answer is not changed.
  */
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
+import { metaGraphCode } from '../utils/metaReadErrorClass';
 import { markRevokedLogin } from './adsLoginMark';
 import { META_PROVIDER } from './zomaProviders';
 
-/** How Meta, metaService and the report tools word a refused login. It only decides whether to ask; Meta's answer decides the rest. */
-const LOGIN_REFUSED = /\bcode (190|102)\b|error validating access token|session has expired|access token (has )?expired|expired or was revoked/i;
+/**
+ * How Meta, metaService, the report tools and META_RECONNECT_MESSAGE word a refused login. Together with Meta's code 190 it
+ * only decides whether to ask; Meta's answer decides the rest.
+ */
+const LOGIN_REFUSED = /\bcode (190|102)\b|error validating access token|session has expired|access token ((is|has) )?expired|expired or was revoked/i;
 
 /**
  * Subcodes of Meta's code 190 that only a new sign-in fixes: app removed, password changed, expired, logged out.
@@ -29,16 +33,16 @@ async function loginIsGone(token: string): Promise<boolean> {
   }
 }
 
-/** The text of a failed call: what it threw, or what a `success: false` result says. */
-const failureText = (failure: unknown): string => {
-  if (failure instanceof Error) return failure.message;
-  const r = failure as { success?: unknown; error?: unknown; message?: unknown } | null | undefined;
-  return r?.success === false ? [r.error, r.message].filter((v) => typeof v === 'string').join(' ') : '';
-};
+/** Whether a failed call (what it threw, or a `success: false` result) says Meta refused the login: by code, or by its text. */
+function saysLoginRefused(failure: any): boolean {
+  if (!(failure instanceof Error) && failure?.success !== false) return false;
+  const codes = [metaGraphCode(failure), metaGraphCode(failure.details), Number(failure.metaErrorCode)];
+  return codes.includes(190) || LOGIN_REFUSED.test([failure.error, failure.message].filter((v) => typeof v === 'string').join(' '));
+}
 
 /** Marks the login behind `account` when `failure` says Meta refused it and Meta confirms that it is gone. Never throws. */
 export async function noteMetaLoginGone(failure: unknown, callerUserId: string, findAccount: () => Promise<ConnectedAccount | undefined>): Promise<void> {
-  if (!LOGIN_REFUSED.test(failureText(failure))) return;
+  if (!saysLoginRefused(failure)) return;
   const account = await findAccount().catch(() => undefined);
   const token = (account?.config as { access_token?: string } | undefined)?.access_token;
   if (!account || !token || !(await loginIsGone(token))) return;
