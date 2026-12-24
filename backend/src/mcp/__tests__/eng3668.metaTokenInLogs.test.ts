@@ -18,6 +18,8 @@ import * as gateway from '../metaToolkitGateway';
 import type { MetaToolkitGatewayDeps } from '../metaToolkitGateway';
 import { executeMetaToolkitCall } from '../metaToolkitManifest';
 import { agentModeService } from '../../services/agentModeService';
+import * as credentials from '../../services/metaAccountCredentials';
+import { metaService } from '../../services/metaService';
 import { metaErrorForLog } from '../../utils/metaReadErrorClass';
 import router from '../../routes/metaToolkit';
 
@@ -71,6 +73,7 @@ it.each([
   ['fetching Meta ads', ...list('AD')],
   ['fetching Meta pages', ...list('PAGE')],
   ['managing Meta datasets', ...list('DATASET')],
+  ['managing custom audiences', ...list('CUSTOM_AUDIENCE')],
   ['searching ad targeting', 'meta_ads_read', { action: 'SEARCH', entity_type: 'TARGETING', params: { q: 'golf', type: 'adinterest' } }],
 ] as [string, string, Record<string, unknown>][])('a refusal while %s (%s %j) is logged with Meta\'s message, without the token', async (what, tool, args) => {
   for (const message of [`Malformed access token ${TOKEN}`, '(#100) Bad field']) {
@@ -81,6 +84,33 @@ it.each([
     expect(line).toContain(message.replace(TOKEN, '[redacted]'));
     expect(logged.join('\n')).not.toContain(TOKEN);
   }
+});
+
+// ENG-3676: these lines print only Meta's message, which can repeat the token.
+const service = metaService as any;
+const agent = agentModeService as any;
+const conversion = () => service.sendCapiLeadEvent('5', TOKEN, { eventId: 'e', email: 'a@b.co' });
+const storedPixel = () => {
+  jest.spyOn(credentials, 'getMetaAccountCredentials').mockResolvedValue({ accountId: '123', accessToken: TOKEN } as any);
+  return service.storedPixelStillExists({ connected_accounts: [] }, 'u1', { pixelId: '5', accountId: '123' });
+};
+it.each([
+  ['the check of a swapped creative', 'AgentMode: creative-swap verification', () => agent.verifyCreativeSwap(TOKEN, '7', '8', '123'), 'getAd'],
+  ['the check of granted permissions', '[MetaService] classifyAdsRefusalTier', () => service.classifyAdsRefusalTier(TOKEN), 'fetch'],
+  ['a conversion Meta refused', '[MetaService] sendCapiLeadEvent failed', conversion, 'fetch'],
+  ['a conversion without an answer', '[MetaService] sendCapiLeadEvent threw', conversion, 'throw'],
+  ['the check of a stored pixel', '[Meta] Could not reach Meta to verify stored pixel', storedPixel, 'listPixels'],
+] as [string, string, () => Promise<unknown>, string][])('%s is logged without the token', async (_what, start, run, from) => {
+  const message = `Malformed access token ${TOKEN}`;
+  if (from === 'fetch') jest.spyOn(global, 'fetch').mockResolvedValue(new Response(JSON.stringify({ error: { message, code: 190 } }), { status: 400 }));
+  else if (from === 'throw') jest.spyOn(global, 'fetch').mockRejectedValue(new Error(message));
+  else jest.spyOn(service, from).mockRejectedValue(new Error(message));
+  const result = await run();
+  expect(logged.find((l) => l.startsWith(start))).toContain('Malformed access token [redacted]');
+  expect(logged.join('\n')).not.toContain(TOKEN);
+  // The callers of a refused conversion (lead form, CRM, Calendly, signup) log and store its error.
+  expect(inspect(result)).not.toContain(TOKEN);
+  if (run === conversion) expect(result).toMatchObject({ success: false, error: 'Malformed access token [redacted]' });
 });
 
 it('an axios error is logged without the token in its request settings', async () => {
