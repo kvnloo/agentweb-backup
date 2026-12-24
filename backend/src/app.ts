@@ -761,9 +761,11 @@ app.use((err: Error, req: express.Request, res: express.Response, _next: express
   }
   // ENG-3628: a body the parsers can't read is the caller's mistake, so a 500 would only invite the same call again. Matched on body-parser's own
   // error types: another error that carries a 4xx status is still a crash. Its message can quote the body, so log the type only.
+  // Not for incoming webhooks: a sender may stop resending after a 4xx, and we want the alert when a real event can't be read.
   const { type: parserType, code, status } = err as Error & { type?: unknown; code?: unknown; status?: unknown };
   const type = String(parserType ?? code); // a body that is not the gzip it claims to be has only a zlib code (Z_...)
-  if (/^((entity|encoding|charset|parameters|querystring|request)\.|Z_)/.test(type) && typeof status === "number" && status >= 400 && status < 500) {
+  const incomingWebhook = /\/webhooks?(\/|$)|^\/api\/slack\/events\/?$/i.test(req.path);
+  if (!incomingWebhook && /^((entity|encoding|charset|parameters|querystring|request)\.|Z_)/.test(type) && typeof status === "number" && status >= 400 && status < 500) {
     console.warn(`Unreadable request body: ${req.method} ${req.path} ${type}`);
     if (!res.headersSent && type !== "request.aborted") {
       res.status(status).json({ error: status === 413 ? "Request too large" : "Invalid request" });

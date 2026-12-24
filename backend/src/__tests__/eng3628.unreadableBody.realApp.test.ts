@@ -64,6 +64,18 @@ describe('a body the server cannot read (ENG-3628)', () => {
     expect(log()).not.toMatch(/secret-value|Unhandled route error/);
   });
 
+  it.each([
+    '/api/webhooks/whatsapp',
+    '/api/webhooks/unipile',
+    '/api/stripe/webhook',
+    '/api/slack/events',
+    '/api/crm/clay/list-1/webhook',
+  ])('still answers 500 and reports an unreadable delivery to %s, so the sender resends it', async (path) => {
+    const res = await post(path).set('Content-Encoding', 'gzip').send('{"event":"x"}');
+    expect(res.status).toBe(500);
+    expect(reportUIError).toHaveBeenCalledTimes(1);
+  });
+
   it('answers too many form fields with 413', async () => {
     const res = await request(app).post(TOOL_CALL).type('form').send('a=1' + '&a=1'.repeat(1200));
     expect({ status: res.status, body: res.body }).toEqual({ status: 413, body: { error: 'Request too large' } });
