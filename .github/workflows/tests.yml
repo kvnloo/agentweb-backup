@@ -24,7 +24,10 @@ permissions:
 
 jobs:
   detect-changes:
-    name: Detect changed projects
+    # ENG-679: this check is required, and GitHub counts a skipped required check
+    # as passed. A draft run skips this job, so it reports under another name.
+    # Otherwise a PR just marked ready could merge on its draft run alone.
+    name: ${{ github.event.pull_request.draft && 'Detect changed projects (draft)' || 'Detect changed projects' }}
     if: github.event.pull_request.draft == false
     runs-on: ubuntu-slim
     timeout-minutes: 10
@@ -102,7 +105,11 @@ jobs:
           node --max-old-space-size=4096 node_modules/.bin/jest --runInBand --forceExit --runTestsByPath
           src/__tests__/eng3393.contracts.test.ts
           src/__tests__/mcp.registry.test.ts
+          src/__tests__/zomaUseWhen.test.ts
+          src/__tests__/zomaDirectoryListing.test.ts
+          src/__tests__/eng3467.unavailableToolsAnnotations.contract.test.ts
           src/mcp/server/__tests__/publicResponseSanitizer.test.ts
+          src/services/__tests__/signupAttribution.boundary.test.ts
       - name: Meta experiment contracts
         working-directory: backend
         run: node --max-old-space-size=4096 node_modules/.bin/jest --runInBand --forceExit --runTestsByPath src/__tests__/eng3392.contracts.test.ts

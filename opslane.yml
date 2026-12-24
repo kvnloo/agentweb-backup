@@ -32,7 +32,13 @@ verify_setup:
     A customer account exists (verify@agentweb.local / OpslaneVerify123!). Signed-in calls: use http with
     sign_in: true, which sends its JWT as `Authorization: Bearer <token>`; don't sign in yourself.
     Other outside services (Bedrock, Stripe, Slack, Meta, AWS Secrets Manager) are NOT reachable: their
-    keys are placeholders, so features that call them fail. Model calls are the exception (below).
+    keys are placeholders, so features that call them fail. Model calls are the exception (below), and
+    so is Meta when the run has a Meta twin.
+    Counting Meta requests: don't use GET /__twin/requests?contains=... on the Meta twin. In runs 2207,
+    3204 and 3402 it returned count 0 for Graph reads the app had made. Fetch GET /__twin/requests with
+    no filter and match the method and path yourself (paths look like /v25.0/act_<id>/campaigns). If
+    that list is empty too, but the app's answer needs Meta's reply, report the count as something you
+    couldn't test, not as a problem in the app.
     There is no Postgres: check state through the API (and the logs), not SQL.
     Email addresses: the app treats test domains as unreachable (example.com/.net/.org/.edu and any
     .test, .example, .invalid or .localhost domain): such leads are skipped as "no email". Seed and
@@ -45,7 +51,34 @@ verify_setup:
     drive a flow, and read its recorded calls to check what the app sent the model.
     Send requests from outside the app with the http tool: anything run inside the app container
     (container_exec) dies with it when the app is stopped or sent SIGTERM.
+    zoma_ads_report with campaign_ids: `campaign_ids_not_in_account` is only set from Meta's answer to
+    GET /v25.0/act_<id>/campaigns?fields=id&..., so when the app's answer has it, that read was made.
+    When that read fails, the answer has `campaign_ids_not_checked` instead. In run 3402 the answer had
+    `campaign_ids_not_in_account` while the twin's filtered request list was empty.
     MCP (POST /mcp, Streamable HTTP): send initialize first, then put the mcp-session-id response
     header on every later request of that session (without it the app answers 404). Authenticate with
     an aw_ API key, or Bearer MCP_ACCESS_TOKEN for internal loopback calls.
+    Zoma tool calls (POST /api/meta-toolkit/tools/<name>/call): the body is {"args": {...}} and every
+    tool argument goes inside "args", `confirm` and `preview_token` included. An argument the tool lists
+    also works next to "args"; when both have it, the one in "args" is used.
+    Meta answers without a list: when a check needs the Meta twin to answer a Graph read with no `data`
+    list, fetch that same path from the twin yourself first (the app sends query parameters too, e.g.
+    /v25.0/act_<id>/customaudiences?fields=...&limit=200) and read the body it returns. `{"data":[]}` is
+    a readable empty list, and "0 custom audience(s)" is then the right answer. A /__twin/scenario
+    rule that sets only a status, 200 or 204, did not change the answer in runs 3421, 3429, 3433, 3438,
+    3450 and 3506: the rule has to set the body as well, if the twin supports that. If the
+    twin still sends a list, report the check as something you couldn't test, not as a problem in the app.
+    Revoked ad logins (needs_reconnect): the app marks a connection only on the platform's exact answer.
+    Google Ads and LinkedIn Ads: to renew a login the app first reads its own client id from AWS Secrets
+    Manager (dev/AgentWeb/Google/Ads, dev/AgentWeb/LinkedIn/Ads). Here that read fails, so the platform is
+    never asked and the connection correctly stays connected (probably run 3522). The check needs that secret and a
+    token endpoint that answers HTTP 400 {"error":"invalid_grant"}. Meta: the app asks GET /me again and
+    marks only when that answer is code 190 with error_subcode 458, 460, 463 or 467. A twin rule
+    {"error":"190"} sent no error_subcode (run 3519), so read the twin's body first. If you can't produce
+    these answers, report the check as something you couldn't test, not as a problem in the app.
+    Budget cuts from a Databricks client: a budget change gets an approval_code, not an approval link, only when the
+    app can read a current budget of the same field and the new one is not above it. Without a current budget
+    the change counts as one that can raise spend, so it gets the link. In run 3501 the twin's campaign "Spring
+    Leads" had no daily or lifetime budget. Read the campaign or ad set first; if none has a budget above the
+    new one, report the check as something you couldn't test, not as a problem in the app.
     Sign-in is rate limited to 10 attempts per 15 minutes per process: use sign_in rather than logging in.

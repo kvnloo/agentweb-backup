@@ -10,7 +10,7 @@ import { authenticateToken } from "../middleware/auth";
 import { isAdmin } from "../middleware/admin";
 import { userDb, taskDb, subscriberDb, crmDb, orgDb, type User } from "../services/db";
 import { forgetSubscriberLookup } from "../services/subscriberLookup";
-import { mintDelegateToken, mintEvaluationDelegateToken } from "../services/delegateAccessToken";
+import { mintEvaluationDelegateToken, mintStaffPortalDelegateToken } from "../services/delegateAccessToken";
 import { linkedInOutreachService } from "../services/linkedInOutreachService";
 import { isValidUnipileAccountId } from "../utils/unipileIds";
 import { deleteAccountById, createAccount } from "../services/connectedAccountsDb";
@@ -1134,6 +1134,8 @@ router.post("/users/:userId/deactivate", async (req, res) => {
     }
 
     const updatedUser = await userDb.deactivateUser(userId);
+    // The login check runs when a socket connects, so drop the ones already open (every session version).
+    await disconnectStaleUserSockets(userId, Infinity);
     syncUserUpdateToLeadList(user.email, { isActive: false });
     res.json(sanitizeUserForResponse(updatedUser));
   } catch (error) {
@@ -2136,8 +2138,10 @@ router.post("/users/:userId/delegate-access", async (req, res) => {
     //
     // ENG-1596: minting extracted to delegateAccessToken.ts so the MCP tool layer
     // (apiTools.ts) can mint the same shape of token internally, per tool call.
+    // This route mints the staff-portal variant (delegateAccess.via = 'staff_portal'): a person on staff in the
+    // customer's portal, which the agents' per-call tokens never are (company mailing address).
     const evaluationTarget = isEvaluationUser(targetUser.userId);
-    const delegateToken = (evaluationTarget ? mintEvaluationDelegateToken : mintDelegateToken)(
+    const delegateToken = (evaluationTarget ? mintEvaluationDelegateToken : mintStaffPortalDelegateToken)(
       { userId: adminReq.user.userId, email: adminReq.user.email },
       targetUser,
       DELEGATE_TOKEN_TTL,

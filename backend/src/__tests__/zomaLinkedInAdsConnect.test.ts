@@ -582,6 +582,15 @@ describe('a Zoma reconnect never narrows an existing connection', () => {
     expect((createAccount as jest.Mock).mock.calls.at(-1)![2]).toMatchObject({ account_id: '9999', config: { scopes: ['r_ads'] } });
   });
 
+  it('ENG-3517: a wider row LinkedIn already refused is replaced, even though its token is not due for renewal', async () => {
+    (getAccountsByUserId as jest.Mock).mockResolvedValue([portalRow({ needs_reconnect: true })]);
+    mockAxiosPost.mockResolvedValue({ data: { access_token: 'ZOMA-ACCESS', refresh_token: 'ZOMA-REFRESH', expires_in: 3600, scope: 'r_ads' } });
+    const finalized = await defaultZomaLinkedInAdsDeps.finalize('u1', 'c');
+    const result: any = await defaultZomaLinkedInAdsDeps.connect('u1', finalized.tokenSessionId, [{ adAccountId: '5001', adAccountName: 'Acme', currency: 'EUR', status: 'ACTIVE' }]);
+    expect(result).toMatchObject({ ok: true, kept: [], replaced: ['5001'] });
+    expect((createAccount as jest.Mock).mock.calls.at(-1)![2].config).not.toHaveProperty('needs_reconnect');
+  });
+
   it('the portal connect is unchanged: it replaces the row as it always did', async () => {
     (getAccountsByUserId as jest.Mock).mockResolvedValue([portalRow()]);
     const app = portalApp();

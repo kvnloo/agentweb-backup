@@ -17,7 +17,8 @@
  * read back from the catalog's external_event_sources edge; only CONFIRMED is success.
  */
 import { getJwtSecret } from '../config/jwt';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
+import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
@@ -143,7 +144,7 @@ const defaultDeps: MetaEventSourceDeps = {
 
 const metaMessage = (error: any) => String(error?.metaError?.message || error?.message || 'Meta request failed');
 const numericId = (v: unknown) => /^\d+$/.test(String(v ?? ''));
-const list = (res: any): any[] => (Array.isArray(res?.data) ? res.data : []);
+const list = (res: any): any[] => requireMetaRows(res, 'Could not read from Meta: Meta request failed. Nothing was changed.');
 
 function assertOnlyKeys(args: any, allowed: string[]) {
   const extra = Object.keys(args).filter((k) => args[k] !== undefined && !allowed.includes(k));
@@ -195,7 +196,7 @@ export async function runMetaEventSourceTool(
     try {
       return await deps.readGraph(userId, accountId, path, params);
     } catch (error: any) {
-      throw new MetaToolkitRefusal(`Could not read from Meta: ${metaMessage(error)}. Nothing was changed.`);
+      throw new MetaToolkitRefusal(`Could not read from Meta: ${metaMessage(error)}. Nothing was changed.`, metaFailureReason(error));
     }
   };
   const account = `act_${String(accountId).replace(/^act_/, '')}`;
@@ -334,7 +335,7 @@ export async function runMetaEventSourceTool(
         const { state } = await pixelState(own, now);
         if (state !== 'ACTIVE') recommendations.push({ type: `PIXEL_${state}`, severity: 'MUST_FIX', pixel_id: s.id, message: `Connected pixel ${s.id} is ${state.toLowerCase().replace(/_/g, ' ')}; catalog events cannot match products.` });
       }
-      for (const d of list(diagnostics)) {
+      for (const d of Array.isArray(diagnostics?.data) ? diagnostics.data : []) { // optional: malformed diagnostics are ignored
         if (!/EVENT/i.test(String(d?.type ?? ''))) continue;
         recommendations.push({ type: String(d.type), severity: String(d?.severity ?? 'UNKNOWN'), message: String(d?.title ?? '') });
       }
@@ -399,8 +400,8 @@ export async function runMetaEventSourceTool(
         } catch (error: any) {
           const unknown = error?.outcomeUnknown === true || (error?.outcomeUnknown === undefined && !error?.metaError);
           return unknown
-            ? { success: false, verification: 'UNCONFIRMED' as WriteVerification, id: pixelId, catalog_id: catalogId, message: `UNCONFIRMED: the ${what} failed without a definite answer from Meta (${metaMessage(error)}). Check it before retrying.` }
-            : { status: 'FAILED', success: false, id: pixelId, catalog_id: catalogId, message: `Meta refused the ${what}: ${metaMessage(error)}.` };
+            ? { success: false, verification: 'UNCONFIRMED' as WriteVerification, id: pixelId, catalog_id: catalogId, message: `UNCONFIRMED: the ${what} failed without a definite answer from Meta (${metaMessage(error)}). Check it before retrying.`, ...unansweredChangeReason(error) }
+            : { status: 'FAILED', success: false, id: pixelId, catalog_id: catalogId, message: `Meta refused the ${what}: ${metaMessage(error)}.`, ...metaFailureReason(error) };
         }
         let verification: WriteVerification;
         try {

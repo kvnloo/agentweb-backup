@@ -6,6 +6,7 @@ import app from './app';
 import { isCronEnabled, disableCron, shouldBootstrapBackgroundJobs } from './utils/instanceState';
 import { cronJobRegistry } from './utils/cronJobRegistry';
 import { DRAIN_CEILING_MS } from './utils/shutdownConstants';
+import { allowSlowConnects } from './utils/outboundConnectTimeout';
 import { agentModeService } from './services/agentModeService';
 import { generateMarketingResponseWorkerService } from './services/generateMarketingResponseWorkerService';
 import dotenv from 'dotenv';
@@ -43,6 +44,7 @@ import { createFathomLinearPort } from './services/fathomLinearProductionPort';
 import { registerFathomLinearPort } from './services/fathomLinearPortRegistry';
 
 dotenv.config();
+allowSlowConnects();
 
 // Production composition root for the Fathom → Linear router. The adapter is
 // inert until a signed recording.ready webhook reaches the router; credentials
@@ -162,7 +164,7 @@ io.use(async (socket, next) => {
       // not be rejected just because the GSI replica still holds the old value.
       if (decoded.userId && !decoded.delegateAccess && !decoded._svc) {
         const user = await userDb.getUserById(decoded.userId);
-        if (!user || (decoded.sv ?? 0) < (user.sessionVersion ?? 0)) {
+        if (!user || user.isActive === false || (decoded.sv ?? 0) < (user.sessionVersion ?? 0)) {
           return next(new Error('Authentication error'));
         }
       }
@@ -912,6 +914,17 @@ createTestAccount().then(async () => {
         console.error('[signup-attribution] Failed to start the recovery:', error);
       }
 
+      // ZOMA sign-ups from our own ads, reported to Meta (zomaAdEvents.ts). Every minute; a no-op unless ZOMA_META_EVENTS_ENABLED is true.
+      try {
+        const { flushZomaAdEvents } = await import('./services/zomaAdEvents');
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('ZomaAdEvents', flushZomaAdEvents()).catch(e => console.error('[zoma-ad-events] flush error:', e?.name));
+        }, 60 * 1000).unref();
+      } catch (error) {
+        console.error('[zoma-ad-events] Failed to start:', (error as Error)?.name);
+      }
+
       // HubSpot activity sync (hubspotActivitySync.ts): events not processed when they were queued, retries, and anything an instance left when it stopped.
       // Every minute; nothing happens for an account that has not been switched on, or while the operator kill switch is on.
       try {
@@ -926,6 +939,26 @@ createTestAccount().then(async () => {
         }, 120 * 1000).unref();
       } catch (error) {
         console.error('[hubspotActivity] Failed to start the sweep:', (error as Error)?.name);
+      }
+
+      // Call list exports (callListSources.ts): the files hold names, emails and phone numbers and are deleted 90 days after the export. Every 6 hours, first
+      // pass after 30 minutes; never two passes at once. Deleting is idempotent, so two instances running it is harmless.
+      try {
+        const { sweepExpiredCallListExports } = await import('./services/callListExport/callListSources');
+        setTimeout(() => {
+          let sweeping = false;
+          const pass = () => {
+            if (!isCronEnabled() || sweeping) return;
+            sweeping = true;
+            cronJobRegistry.track('CallListExportExpiry', sweepExpiredCallListExports())
+              .catch(e => console.error('[callListExport] expiry sweep error:', e?.name))
+              .finally(() => { sweeping = false; });
+          };
+          pass();
+          setInterval(pass, 6 * 60 * 60 * 1000).unref();
+        }, 30 * 60 * 1000).unref();
+      } catch (error) {
+        console.error('[callListExport] Failed to start the expiry sweep:', (error as Error)?.name);
       }
 
       // Zoma daily key usage: the preceding UTC day is reported once, from 00:05 UTC. A check every 15 minutes (not a timer for exactly 00:05) so that a deploy, a restart or a failed read
@@ -1601,6 +1634,21 @@ createTestAccount().then(async () => {
         console.log('[gmailBounceMonitorCron] Initialized — running every 15 minutes');
       } catch (error) {
         console.error('[gmailBounceMonitorCron] Failed to initialize:', error);
+      }
+
+      // Daily reply digest — every 5 minutes: each account with the digest on gets it at its local time, once per slot across instances
+      // (a conditional write claims the slot). Off by default for every account. Off switches: env REPLY_DIGEST_DISABLED=1, or setting reply_digest_mode = off.
+      try {
+        const { runReplyDigestTick } = await import('./services/replyDigestService');
+        const REPLY_DIGEST_INTERVAL_MS = 5 * 60 * 1000;
+        setInterval(() => {
+          if (!isCronEnabled()) return;
+          cronJobRegistry.track('replyDigestCron', runReplyDigestTick())
+            .catch(e => console.error('[replyDigestCron] Error:', e));
+        }, REPLY_DIGEST_INTERVAL_MS);
+        console.log('[replyDigestCron] Initialized — running every 5 minutes');
+      } catch (error) {
+        console.error('[replyDigestCron] Failed to initialize:', error);
       }
 
       // LinkedIn reply watch (ENG-3261) — every 15 minutes: a LinkedIn reply to a sequence with a connection-request step ends it for that lead and is told to the

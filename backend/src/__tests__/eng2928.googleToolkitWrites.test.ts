@@ -24,7 +24,7 @@ jest.mock('../services/connectedAccountsDb', () => ({ getAccountsByUserIdIncludi
 import {
   assertGoogleToolkitCall, getGoogleToolkitManifest, isGoogleGuardedWrite, isGoogleToolkitWrite,
 } from '../mcp/googleToolkitManifest';
-import { executeGoogleToolkitWrite, googleWriteToCampaignChanges, mapGoogleReadRows, type GoogleToolkitWriteDeps } from '../mcp/googleToolkitWrites';
+import { executeGoogleToolkitWrite, googleWriteToCampaignChanges, mapGoogleReadRow, mapGoogleReadRows, type GoogleToolkitWriteDeps } from '../mcp/googleToolkitWrites';
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 
@@ -365,6 +365,12 @@ describe('ENG-2928 assets (non-spending: no preview token)', () => {
     const slow = writeDeps({ dispatch: jest.fn().mockRejectedValue(new Error('timeout of 30000ms exceeded')) });
     expect(await executeGoogleToolkitWrite('u1', args, 'USD', slow)).toMatchObject({ success: false, verification: 'UNCONFIRMED' });
 
+    const rejected = writeDeps({ dispatch: jest.fn().mockResolvedValue({ success: false, code: 400, errorCode: 'IMAGE_TOO_LARGE', error: 'IMAGE_TOO_LARGE: The file is too large.' }) });
+    expect(await executeGoogleToolkitWrite('u1', args, 'USD', rejected)).toMatchObject({ status: 'FAILED', failed_step: 'UPLOAD ASSET', errorCode: 'IMAGE_TOO_LARGE', code: 400 });
+
+    const signedOut = writeDeps({ dispatch: jest.fn().mockResolvedValue({ success: false, authError: true, error: 'Reconnect Google Ads in Settings.' }) });
+    expect(await executeGoogleToolkitWrite('u1', args, 'USD', signedOut)).toMatchObject({ status: 'FAILED', authError: true });
+
     const privateUrl = writeDeps({ resolveImageUrl: jest.fn().mockRejectedValue(new MetaToolkitRefusal('That URL does not point to a public address.')) });
     await expect(executeGoogleToolkitWrite('u1', args, 'USD', privateUrl)).rejects.toThrow(/public address/);
     expect(privateUrl.dispatch).not.toHaveBeenCalled();
@@ -621,5 +627,78 @@ describe('ENG-3264: shadow risk classification on previews (log only)', () => {
     expect(result).toMatchObject({ success: true, verification: 'CONFIRMED' });
     expect(shadow).toHaveBeenCalledTimes(1);
     expect(d.dispatch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('ENG-3639 total budgets (period CUSTOM_PERIOD)', () => {
+  // Google returns a total budget without a daily amount, or with 0: both must be judged on the total.
+  const row = (over: Record<string, unknown>) => mapGoogleReadRow('budget', { campaignBudget: { resourceName: BUDGET, name: 'Holiday', explicitlyShared: false, referenceCount: '1', status: 'ENABLED', ...over } });
+  const total = (over: Record<string, unknown> = {}) => row({ period: 'CUSTOM_PERIOD', totalAmountMicros: '3000000000', ...over });
+  const withBudget = (budget: any, max?: number) => {
+    const d = writeDeps(max === undefined ? {} : { spendCeilingPolicy: () => ({ maxDailyBudget: max, maxChangeRatio: 2 }) });
+    d.state[BUDGET] = budget;
+    return d;
+  };
+  const enable = { ...base, entity_type: 'CAMPAIGN', action: 'UPDATE', campaign_resource_name: PMAX, status: 'ENABLED' };
+  const refusal = (d: GoogleToolkitWriteDeps, args: any) => executeGoogleToolkitWrite('u1', args, 'USD', d).then(() => { throw new Error('not refused'); }, (e) => { expect(e).toBeInstanceOf(MetaToolkitRefusal); return String(e.message); });
+
+  it.each([['no daily amount', {}], ['a daily amount of 0', { amountMicros: '0' }]])('a total above the daily limit is refused (%s)', async (_l, over) => {
+    const d = withBudget(total(over), 500_000_000);
+    const message = await refusal(d, enable);
+    expect(message).toContain("3000.00 USD in total for the campaign's dates");
+    expect(message).toContain('500.00 USD a day');
+    const ad = await refusal(withBudget({ ...total(over) }, 500_000_000), { ...base, entity_type: 'AD', action: 'UPDATE', ad_resource_name: AD, status: 'ENABLED' });
+    expect(ad).toContain('3000.00 USD in total');
+    expect(d.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('a total within the daily limit is allowed, and the preview does not call it daily', async () => {
+    const preview: any = await executeGoogleToolkitWrite('u1', enable, 'USD', withBudget(total({ totalAmountMicros: '400000000' }), 500_000_000));
+    expect(preview.status).toBe('PREVIEW');
+    expect(preview.preview).toContain("400.00 USD in total for the campaign's dates");
+    expect(preview.preview).not.toContain('/day');
+  });
+
+  it('a total that cannot be read is refused, with or without a limit', async () => {
+    for (const max of [undefined, 500_000_000]) {
+      expect(await refusal(withBudget(total({ totalAmountMicros: undefined }), max), enable)).toMatch(/amount could not be read/);
+    }
+  });
+
+  it('BUDGET UPDATE and CAMPAIGN CREATE on a total budget are refused before a preview', async () => {
+    const d = withBudget(total({ amountMicros: '0', referenceCount: '0' }), 500_000_000);
+    expect(await refusal(d, { ...base, entity_type: 'BUDGET', action: 'UPDATE', budget_resource_name: BUDGET, amount: 30 })).toMatch(/"Holiday" is a total budget .*3000\.00 USD in total.*not a daily budget/);
+    expect(await refusal(d, { ...base, entity_type: 'CAMPAIGN', action: 'CREATE', name: 'New', type: 'SEARCH', budget_resource_name: BUDGET, bidding_strategy: 'MAXIMIZE_CONVERSIONS', location_target_ids: [2840] })).toMatch(/is a total budget/);
+    expect(d.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('ENG-3642: a daily budget returned without its amount is refused, with or without a limit', async () => {
+    const newCampaign = { ...base, entity_type: 'CAMPAIGN', action: 'CREATE', name: 'New', type: 'SEARCH', budget_resource_name: BUDGET, bidding_strategy: 'MAXIMIZE_CONVERSIONS', location_target_ids: [2840] };
+    for (const max of [undefined, 500_000_000]) {
+      for (const args of [enable, { ...base, entity_type: 'AD', action: 'UPDATE', ad_resource_name: AD, status: 'ENABLED' }, newCampaign]) {
+        const d = withBudget(row({ period: 'DAILY', referenceCount: '0' }), max);
+        expect(await refusal(d, args)).toMatch(/amount of budget "Holiday" could not be read/);
+        expect(d.dispatch).not.toHaveBeenCalled();
+      }
+    }
+    // Pausing never needs the budget.
+    const paused: any = await executeGoogleToolkitWrite('u1', { ...enable, status: 'PAUSED' }, 'USD', withBudget(row({ period: 'DAILY' })));
+    expect(paused.status).toBe('PREVIEW');
+  });
+
+  it('ENG-3642: a budget change read back without the amount is UNCONFIRMED and shows no amount', async () => {
+    const d = withBudget(row({ period: 'DAILY', amountMicros: '20000000' }));
+    (d.dispatch as jest.Mock).mockImplementation(async () => {
+      d.state[BUDGET] = row({ period: 'DAILY' });
+      return { success: true, message: 'ok' };
+    });
+    const { result } = await approve(d, { ...base, entity_type: 'BUDGET', action: 'UPDATE', budget_resource_name: BUDGET, amount: 30 });
+    expect(result).toMatchObject({ success: false, verification: 'UNCONFIRMED' });
+    expect(result).not.toHaveProperty('amount');
+    expect(result).not.toHaveProperty('amount_micros');
+  });
+
+  it('a daily budget reads as before', () => {
+    expect(row({ period: 'DAILY', amountMicros: '20000000' })).toEqual({ resourceName: BUDGET, name: 'Holiday', amountMicros: 20_000_000, explicitlyShared: false, referenceCount: 1, status: 'ENABLED' });
   });
 });

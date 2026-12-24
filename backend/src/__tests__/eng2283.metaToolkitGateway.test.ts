@@ -194,7 +194,7 @@ describe('ENG-2283 Meta Toolkit gateway', () => {
     });
     const err = await handleMetaToolkitCall({ authorization: 'Bearer oauth-token', toolName: 'list_campaigns', args: {} }, deps).catch((e) => e);
     expect(err.status).toBe(429);
-    expect(limiter.check).toHaveBeenCalledWith('meta-toolkit:oauth:user-2', 60);
+    expect(limiter.check).toHaveBeenCalledWith('meta-toolkit:call:oauth:user-2', 60);
     expect(deps.execute).not.toHaveBeenCalled();
   });
 

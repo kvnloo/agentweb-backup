@@ -388,6 +388,9 @@ describe('flag "true": both tools', () => {
     const readOnlyConsent: any = await getZomaReadiness('u1', onboardingDeps([liAccount({ scopes: ['r_ads', 'r_ads_reporting'] })]));
     expect(readOnlyConsent.linkedin_ads).toMatchObject({ ready: true, writes_enabled: false, reason: 'linkedin_reconnect_for_changes', link: expect.any(String) });
     expect(formatZomaStatus(readOnlyConsent)).toContain('reconnect LinkedIn Ads');
+    // ENG-3517: a login LinkedIn refused is not a connection, whatever its stored expiry: the status offers a connect link.
+    const refused: any = await getZomaReadiness('u1', onboardingDeps([liAccount({ needs_reconnect: true })]));
+    expect(refused.linkedin_ads).toMatchObject({ ready: false, accounts: [], link: expect.any(String) });
   });
 
   it('the guide serves the part about changes too, including the default safety limit', () => {

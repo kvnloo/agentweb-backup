@@ -285,6 +285,27 @@ describe('Approve makes the change: the click', () => {
     expect(agent.note).not.toMatch(/Zoma made this change/);
   });
 
+  it('a write Meta never answered (timeout) is "not confirmed" on the page and for the agent, never "not made"', async () => {
+    const store = new MemoryStore();
+    const { deps, raw, d } = await previewFromDatabricks(store);
+    // What metaToolkitWrites returns when Meta never answers (transport failure): success:false + UNCONFIRMED.
+    raw.executeWrite.mockResolvedValueOnce({
+      success: false, verification: 'UNCONFIRMED', id: '1',
+      message: 'UNCONFIRMED: the UPDATE CAMPAIGN request failed without a definite answer from Meta (timeout of 15000ms exceeded), so it may or may not have been applied. Do not report this as done and do not retry blindly — check the CAMPAIGN first.',
+    });
+    const run: ApprovalExecutionDeps['run'] = (caller, toolName, args) => handleAuthenticatedMetaToolkitCall(caller, { toolName, args }, deps);
+    const review = await signIn(d);
+    const page: any = await approveAndMakeChange({ d: review.sealed, s: review.session, decision: 'approve' }, executionDeps(store, run));
+    expect(page).toMatchObject({ kind: 'made', success: false, unconfirmed: true });
+    expect(page.message).toMatch(/has not confirmed it yet/);
+    expect(page.message).not.toMatch(/UNCONFIRMED|nothing was changed|retry/i);
+    expect(store.items.get(TOKEN)).toMatchObject({ status: 'done', outcome: { unconfirmed: true } });
+    const agent: any = await handleMetaToolkitCall({ authorization: OAUTH, toolName: 'meta_ads_write', args: { ...RAISE, confirm: true, preview_token: TOKEN } }, deps);
+    expect(agent).toMatchObject({ verification: 'UNCONFIRMED' });
+    expect(agent.note).toMatch(/could not confirm the result/);
+    expect(agent.note).not.toMatch(/it was not made|Zoma made this change/);
+  });
+
   it('a confirm for another tool, or with other arguments, does not get this preview\'s outcome', async () => {
     const store = new MemoryStore();
     const { deps } = await previewFromDatabricks(store);
@@ -315,6 +336,15 @@ describe('outcomeOf', () => {
   it('a refused write keeps its reason; an unconfirmed write says so', () => {
     expect(outcomeOf({ success: false, message: 'Budget too low' })).toMatchObject({ success: false, message: 'Budget too low' });
     expect(outcomeOf({ success: true, verification: 'UNCONFIRMED' }).message).toMatch(/not confirmed it yet/);
+  });
+  it('UNCONFIRMED and MISMATCH as the write tools return them (success:false) are "not confirmed", in plain words', () => {
+    const unconfirmed = outcomeOf({ success: false, verification: 'UNCONFIRMED', id: '1', message: 'UNCONFIRMED: Meta accepted the UPDATE request (id 1), but the read-back could not confirm it. Do not report this as done and do not retry blindly — check the CAMPAIGN first.' });
+    expect(unconfirmed).toMatchObject({ success: false, unconfirmed: true });
+    expect(unconfirmed.message).toMatch(/has not confirmed it yet/);
+    const mismatch = outcomeOf({ success: false, verification: 'MISMATCH', id: '1', mismatch: { field: 'daily_budget', requested: 3100, actual: 3000 }, message: 'Meta accepted the UPDATE, but the read-back does not match what was approved. Review CAMPAIGN 1 before doing anything else.' });
+    expect(mismatch).toMatchObject({ success: false, unconfirmed: true });
+    expect(mismatch.message).toMatch(/shows something different from what you approved/);
+    for (const o of [unconfirmed, mismatch]) expect(o.message).not.toMatch(/UNCONFIRMED|read-back|CAMPAIGN|nothing was changed/);
   });
 });
 

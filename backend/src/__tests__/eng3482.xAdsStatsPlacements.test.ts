@@ -129,12 +129,16 @@ describe('ENG-3482 sumStatsPlacements', () => {
     expect(summed.data[0].id_data[0].metrics).toEqual({ conversion_purchases: { metric: [3, 4], sale_amount: [10, null] } });
   });
 
-  it('keeps an entity one placement returned and another did not, and survives malformed bodies', () => {
+  it('keeps an entity one placement returned and another did not, and skips malformed rows', () => {
     const summed = sumStatsPlacements([
       { data: [row('c1', { impressions: [1] })] },
       { data: [row('c2', { impressions: [4] }), { id: 7 }, null, { id: 'c3' }] },
-      null, { data: 'nope' }, { data: [row('c1', { impressions: 'x' })] },
+      { data: [row('c1', { impressions: 'x' })] },
     ]);
     expect(summed).toEqual({ data: [row('c1', { impressions: [1] }), row('c2', { impressions: [4] }), row('c3', {})] });
+  });
+
+  it.each([[null], [{}], [{ data: 'nope' }]])('a placement answer without a list (%j) is a failed read, not a placement without numbers', (body) => {
+    expect(() => sumStatsPlacements([{ data: [row('c1', { impressions: [1] })] }, body])).toThrow('the answer has no list');
   });
 });
