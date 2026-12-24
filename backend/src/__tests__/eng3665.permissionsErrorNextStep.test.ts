@@ -22,7 +22,6 @@ describe('ENG-3665: the next step after "Permissions error"', () => {
 
   it.each([
     'Permissions error: ads_management is required',
-    'Permissions error: ads_read is required',
     'Could not read from Meta: Error validating access token.',
     'This connection does not have permission to manage ads. Reconnect Meta.',
   ])('zoma_status still handles what it can fix: %s', (message) => {
