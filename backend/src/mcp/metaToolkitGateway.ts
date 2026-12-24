@@ -693,13 +693,15 @@ function failedReadRefusal(error: any): unknown {
   return new MetaToolkitRefusal(message, metaFailureReason(error));
 }
 
-/** ENG-3662: a creative, ad set or ad list that Meta refused says what to do and why it failed, as a campaign list does. */
+/** ENG-3662, ENG-3666: a read whose failed result carries Meta's error says what to do and why it failed, as a campaign list does. */
 function refusedListResult(result: any): any {
   if (result?.success !== false || result.errorClass || metaGraphCode({ error: result.details }) === undefined) return result;
   const { kind, errorClass, tokenInvalid } = classifyMetaReadFailure({ status: result.code, structuredError: result.details, message: result.message });
   const hint = kind === 'credential' ? (tokenInvalid ? META_RECONNECT_MESSAGE : META_PERMISSION_MESSAGE)
     : kind === 'transient' ? 'Meta is temporarily unavailable or throttling; try again shortly.' : '';
-  return { ...result, message: hint ? `${result.message}. ${hint}` : result.message, errorClass, errorType: kind === 'credential' ? 'configuration' : kind };
+  // Without Meta's code when it is temporary, as in failedReadRefusal.
+  const said = kind === 'transient' ? result.details.message ?? result.message : result.message;
+  return { ...result, message: hint ? `${said}. ${hint}` : said, errorClass, errorType: kind === 'credential' ? 'configuration' : kind };
 }
 
 /** ENG-3662: a read that needs the user to fix the Meta connection throws a message written for the user; never answer an internal error. */
