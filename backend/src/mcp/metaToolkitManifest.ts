@@ -88,6 +88,19 @@ export const META_TOOLKIT_V1_ACTIONS = ['LIST', 'GET', 'PREVIEW', 'SEARCH', 'GET
 
 const READ_ACTIONS = new Set<string>(META_TOOLKIT_V1_ACTIONS);
 
+/**
+ * ENG-3652: the read actions each entity_type has in AgentModeService. TARGETING and PAGE are left out: their handlers
+ * ignore the action, so any read action works there.
+ */
+const ENTITY_READ_ACTIONS = new Map<string, readonly string[]>([
+  ['CAMPAIGN', ['LIST', 'GET']],
+  ['AD_SET', ['LIST', 'GET']],
+  ['AD_CREATIVE', ['LIST', 'GET', 'PREVIEW']],
+  ['AD', ['LIST', 'GET', 'PREVIEW']],
+  ['CUSTOM_AUDIENCE', ['LIST']],
+  ['DATASET', ['LIST', 'GET_MATCH_QUALITY']],
+]);
+
 export { MetaToolkitRefusal };
 
 function isV1Tool(name: string): name is MetaToolkitToolName {
@@ -267,6 +280,10 @@ export function assertMetaToolkitV1Call(name: string, args: any): void {
 
   const entity = String(args?.entity_type ?? '');
   const action = String(args?.action ?? '');
+  const entityReads = ENTITY_READ_ACTIONS.get(entity);
+  if (entityReads && READ_ACTIONS.has(action) && !entityReads.includes(action)) {
+    throw new MetaToolkitRefusal(`${entity} read action must be one of ${entityReads.join(', ')}.`);
+  }
   if (args?.params && args.params.override_tracking_check !== undefined) {
     throw new MetaToolkitRefusal('override_tracking_check is not available to external Meta Toolkit callers.');
   }
