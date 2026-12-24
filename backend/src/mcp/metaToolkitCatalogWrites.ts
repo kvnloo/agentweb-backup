@@ -360,7 +360,7 @@ export async function runMetaCatalogWriteTool(
       return await read(path, params);
     } catch (error: any) {
       if (error instanceof MetaToolkitRefusal) throw error;
-      throw new MetaToolkitRefusal(`Could not read catalogs from Meta: ${metaMessage(error)}. Nothing was changed.`);
+      throw new MetaToolkitRefusal(`Could not read catalogs from Meta: ${metaMessage(error)}. Nothing was changed.`, metaFailureReason(error));
     }
   };
   const write = async (method: 'POST' | 'DELETE', path: string, params: Record<string, string>) => {
@@ -387,7 +387,7 @@ export async function runMetaCatalogWriteTool(
       node = await read(id, { fields });
     } catch (error: any) {
       if (isNotFound(error)) throw new MetaToolkitRefusal(`The ${kind} ${id} was not found. Nothing was changed.`);
-      throw new MetaToolkitRefusal(`Could not read ${kind} ${id} from Meta: ${metaMessage(error)}. Nothing was changed.`);
+      throw new MetaToolkitRefusal(`Could not read ${kind} ${id} from Meta: ${metaMessage(error)}. Nothing was changed.`, metaFailureReason(error));
     }
     const catalogId = String(node?.product_catalog?.id ?? '');
     if (!catalogId || !catalogs.has(catalogId)) {

@@ -196,7 +196,7 @@ export async function runMetaEventSourceTool(
     try {
       return await deps.readGraph(userId, accountId, path, params);
     } catch (error: any) {
-      throw new MetaToolkitRefusal(`Could not read from Meta: ${metaMessage(error)}. Nothing was changed.`);
+      throw new MetaToolkitRefusal(`Could not read from Meta: ${metaMessage(error)}. Nothing was changed.`, metaFailureReason(error));
     }
   };
   const account = `act_${String(accountId).replace(/^act_/, '')}`;

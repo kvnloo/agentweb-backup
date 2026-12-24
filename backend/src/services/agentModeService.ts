@@ -16345,6 +16345,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       const meta = error?.response?.data?.error;
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
+      wrapped.status = error?.response?.status;
       wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
       throw wrapped;
     }
@@ -16464,6 +16465,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       const meta = error?.response?.data?.error;
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
+      wrapped.status = error?.response?.status;
       throw wrapped;
     }
   }
@@ -16499,6 +16501,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       const meta = error?.response?.data?.error;
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
+      wrapped.status = error?.response?.status;
       throw wrapped;
     }
   }
@@ -16534,6 +16537,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       const meta = error?.response?.data?.error;
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
+      wrapped.status = error?.response?.status;
       wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
       throw wrapped;
     }
@@ -16565,6 +16569,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       const meta = error?.response?.data?.error;
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
+      wrapped.status = error?.response?.status;
       throw wrapped;
     }
   }
@@ -16609,6 +16614,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       const meta = error?.response?.data?.error;
       const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
       wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
+      wrapped.status = error?.response?.status;
       wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
       throw wrapped;
     }

@@ -209,7 +209,7 @@ async function getOwnedAudience(ctx: Ctx, rawId: unknown, field = 'audience_id')
   try {
     node = await ctx.deps.graph(ctx.userId, ctx.accountId, 'GET', id, { fields: AUDIENCE_FIELDS });
   } catch (error) {
-    throw new MetaToolkitRefusal(`Could not read audience ${id}: ${metaMessage(error)}`);
+    throw new MetaToolkitRefusal(`Could not read audience ${id}: ${metaMessage(error)}`, metaFailureReason(error));
   }
   if (!node?.id || normAccount(node.account_id) !== normAccount(ctx.accountId)) {
     throw new MetaToolkitRefusal(`Audience ${id} is not in the selected ad account act_${normAccount(ctx.accountId)}.`);
@@ -222,7 +222,7 @@ async function getOwnedAdSet(ctx: Ctx, id: string) {
   try {
     node = await ctx.deps.graph(ctx.userId, ctx.accountId, 'GET', id, { fields: AD_SET_FIELDS });
   } catch (error) {
-    throw new MetaToolkitRefusal(`Could not read ad set ${id}: ${metaMessage(error)}`);
+    throw new MetaToolkitRefusal(`Could not read ad set ${id}: ${metaMessage(error)}`, metaFailureReason(error));
   }
   if (!node?.id || normAccount(node.account_id) !== normAccount(ctx.accountId)) {
     throw new MetaToolkitRefusal(`Ad set ${id} is not in the selected ad account act_${normAccount(ctx.accountId)}.`);
