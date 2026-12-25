@@ -36,7 +36,7 @@ import { isMetaAdAccount } from '../services/metaTokenRefresh';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { metaChangeReview } from './zomaChangeReview';
 import { spendCannotRise } from './zomaSpendDirection';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
@@ -59,6 +59,18 @@ const UPDATE_FIELDS: Record<string, string[]> = {
   CAMPAIGN: ['status', 'daily_budget', 'lifetime_budget', 'budget_amount', 'bid_strategy', 'spend_cap', 'name'],
   AD_SET: ['status', 'daily_budget', 'lifetime_budget', 'bid_amount', 'bid_strategy', 'targeting', 'start_time', 'end_time', 'name'],
   AD: ['status', 'creative_id', 'name'],
+};
+/**
+ * ENG-3733: what a create sends to Meta (metaService createAdSet / createAd). Anything else was shown in the preview and then
+ * dropped, so a user could approve a spend_cap that never existed. A CAMPAIGN CREATE has its own check (validateCampaignParams).
+ */
+const CREATE_IDS = ['account_id', 'campaign_id', 'ad_set_id', 'adset_id'];
+const CREATE_FIELDS: Record<string, string[]> = {
+  AD_SET: [
+    'name', 'status', 'daily_budget', 'lifetime_budget', 'bid_strategy', 'bid_amount', 'billing_event', 'optimization_goal', 'targeting',
+    'start_time', 'end_time', 'promoted_object', 'destination_type', 'adset_schedule', 'pacing_type',
+  ],
+  AD: ['name', 'status', 'creative_id'],
 };
 // LOWEST_COST_WITH_MIN_ROAS is not offered: it needs a ROAS floor (bid_constraints) that no
 // allowed UPDATE field carries, and the create path rejects ROAS bidding as unsupported.
@@ -221,6 +233,12 @@ function validateWriteShape(entity: string, action: string, args: any): any {
       throw new MetaToolkitRefusal(
         'New campaigns, ad sets and ads are always created PAUSED. Create it paused first, then activate it with a separate UPDATE status=ACTIVE preview and approval.',
       );
+    }
+    const settable = CREATE_FIELDS[entity];
+    // campaign_objective is only read to check the goal, never sent.
+    const unused = settable ? unusedArgs(params, [...settable, ...CREATE_IDS, 'campaign_objective']) : [];
+    if (unused.length) {
+      throw new MetaToolkitRefusal(`${entity} CREATE via the Meta Toolkit can set only: ${settable.join(', ')}. Not allowed: ${unused.join(', ')}.`);
     }
     params.status = 'PAUSED';
     return params;
@@ -429,6 +447,18 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
       if (replay && outcomes.get(previewToken)?.requestKey === createRequestKey(userId, args)) return replay;
     }
     await assertMetaPageAccessForCreate(accounts, accountId, { connectLink: deps.connectLink && (() => deps.connectLink!(userId)) });
+  }
+
+  // ENG-3733: Meta takes a budget on the campaign or on its ad sets, not both, so the create drops this one. Say so before the preview promises it.
+  const ownBudget = ['daily_budget', 'lifetime_budget'].filter((f) => params[f] !== undefined && params[f] !== null);
+  if (entity === 'AD_SET' && action === 'CREATE' && ownBudget.length && args.campaign_id) {
+    const campaign = await deps.readBack(userId, accountId, 'CAMPAIGN', String(args.campaign_id)).catch(() => null);
+    if (campaign?.id === String(args.campaign_id) && (Number(campaign.daily_budget) > 0 || Number(campaign.lifetime_budget) > 0)) {
+      throw new MetaToolkitRefusal(
+        `Campaign ${args.campaign_id} has its own budget, which its ad sets share, so a new ad set there can't have ${ownBudget.join(' or ')}. ` +
+          'Nothing was sent. Tell the user, then send it without that budget, or use a campaign without one.',
+      );
+    }
   }
 
   // Currency echo + minor units, via the same normalizer the writers use.
