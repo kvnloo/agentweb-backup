@@ -1,3 +1,38 @@
+## Zoma: Meta product catalogs on for customers (2026-12-25)
+
+Meta App Review granted `catalog_management` and `business_management` to the AgentWeb Meta app (1842366079956363) on
+2026-12-25. This replaces "Who gets them now" and "Scopes on connect" in the ENG-3226 note of 2026-12-08.
+
+- **Who gets the 32 tools:** everyone. `ZOMA_META_CATALOGS=off` (or false, 0, no) is the kill switch and goes back to
+  AgentWeb admins and users with `zomaMetaCatalogs`. It takes effect on restart; no other setting is needed.
+- **Held back from app directories in review:** a caller connected from claude.ai or ChatGPT does not get them, so the
+  reviewers see the list they scanned. `DIRECTORIES_IN_REVIEW` in `zomaDirectoryClients.ts` now holds back LinkedIn Ads
+  and catalogs together: remove a directory from it once its verdict is in.
+- **When the permissions are asked for:** only by the reconnect link a catalog tool answers with on a connection that
+  has not granted them (signed state claim `catalogs: 1`, kept when a failed page offers the link again). Zoma's normal
+  connect link and the portal's do not ask, so people who never use catalogs are not asked for access to their business.
+  Admins are treated the same. Every existing customer reconnects Meta once before the first catalog use.
+- **Every change is previewed:** the 10 catalog tools that create or edit (products, product sets, catalogs, feeds,
+  uploads, feed rules) used to apply on the first call, while Zoma says every change is previewed. They now take
+  `confirm` + `preview_token` like the deletes, through one guard (`metaCatalogGuard.ts`). A preview shows old → new
+  values and is void once those values change on Meta. An edit that changes nothing answers `NO_CHANGE`.
+- **Readiness:** all 17 catalog changes run `assertZomaWriteReady` in the gateway, like ads and audience changes. No
+  plan is needed: only making ads live is paid.
+- **Two wrong answers fixed:** a list with one row said "Only the first 25 rows were read" (Meta sends a next page link
+  when there is none), and a product link was a MISMATCH because Meta adds a trailing slash.
+- **Testing:** env1 runs a separate dev Meta app, so real catalog calls are tested on prod.
+
+## ENG-3739: a Meta creative keeps its custom URL parameters when a UTM default exists (2026-12-25)
+
+With an account UTM default or a landing page override, `createMetaAdsAdCreative` read the requested `url_tags` as a visitor's query. That dropped every parameter that isn't a UTM key or click ID, and encoded a macro inside a longer value (`spring-{{campaign.id}}`). `landerUrlTags` in `utils/landerUtm.ts` now sends the requested string as written, encodes only characters that would break the URL (a space, `#`, a stray `%`), and adds the UTM keys it lacks. The last of a repeated UTM key wins. `resolveLanderParams` still decides the order and still limits real visitor parameters. Used by Emma and by Zoma's AD_CREATIVE CREATE and BULK_CREATE.
+
+## ENG-3683: Meta reads that are rate limited together share one wait (2026-12-24)
+
+`get_meta_ads_metrics` sends about nine reads at once. The backoff in `utils/metaToolkitBackoff.ts` retried only the
+first limited read, failed the others, and cleared the limit after the wait, so the call failed with the reason `api`
+even when Meta answered again. Reads that are limited, or start, during the wait now wait for the same timer. There is
+still one wait per tool call, so a read that is limited later is not tried again.
+
 ## ENG-3745: a Meta change that worked is not called rate limited because usage is high (2026-12-25)
 
 The backoff in `utils/metaToolkitBackoff.ts` also acts on a good answer when Meta's usage header is at 90% or more. For a
