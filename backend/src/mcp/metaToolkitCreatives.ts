@@ -442,6 +442,9 @@ function refuseUnappliedCreativeSettings(params: any) {
 
   // These two shapes take their media (and a carousel its headlines) per card or asset; the same setting beside them was dropped.
   if (MetaService.isMultiVariantCreative(params)) return; // refuses such a mix itself
+  if (Object.keys(params.video_thumbnails ?? {}).length) {
+    throw new MetaToolkitRefusal('video_thumbnails goes with video_ids. For a single video_id, set its thumbnail with image_hash or image_url. Nothing was created.');
+  }
   for (const [list, beside] of [['carousel_cards', ['title', 'description', 'image_hash', 'image_url']], ['placement_assets', ['image_hash', 'image_url']]] as const) {
     if (!Array.isArray(params[list]) || params[list].length === 0) continue;
     const dropped = beside.filter((key) => params[key]);
