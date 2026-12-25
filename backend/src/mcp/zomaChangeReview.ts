@@ -193,7 +193,7 @@ export function metaChangeReview(input: MetaChangeReviewInput): ChangeReview {
     if (META_MONEY.has(field)) {
       const after = input.minorParams[field] ?? input.params[field];
       const before = prior ? prior[field] : undefined;
-      let value = prior ? `${money(before)} → ${money(after)}` : `${money(after)} (current amount could not be read)`;
+      let value = action === 'CREATE' ? money(after) : prior ? `${money(before)} → ${money(after)}` : `${money(after)} (current amount could not be read)`;
       const delta = Number(after) - Number(before);
       if (prior && before !== undefined && before !== null && before !== '' && Number.isFinite(delta) && delta !== 0) {
         const step = formatMetaMinor(Math.abs(delta), currency);
@@ -201,7 +201,7 @@ export function metaChangeReview(input: MetaChangeReviewInput): ChangeReview {
         if (changed.length === 1) direction = delta > 0 ? 'raise' : 'lower';
       }
       rows.push({ label, value });
-    } else if (field === 'targeting') {
+    } else if (field === 'targeting' && action === 'UPDATE') {
       rows.push({ label, value: 'Replaced with the new targeting' });
     } else if (action === 'UPDATE') {
       rows.push({ label, value: `${prior ? plain(prior[field]) : 'current value unknown'} → ${plain(input.params[field])}` });

@@ -581,13 +581,20 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   });
   const now = deps.now();
   const secret = deps.secret();
+  // ENG-3719: the summary cuts a long value (targeting, usually). An UPDATE shows it in full in its diff; a CREATE has no diff.
+  const summary = String(preview.summary ?? '');
+  const cutInSummary = action !== 'CREATE' ? [] : Object.keys(params)
+    .filter((k) => summary.includes(`${k} → `) && ['string', 'object'].includes(typeof params[k]) && params[k] !== null && !summary.includes(show(params[k])))
+    .map((k) => `${k} in full: ${show(params[k])}`);
+  const replacesTargeting = action === 'UPDATE' && params.targeting !== undefined;
   const previewText = [
     'PREVIEW — nothing has changed yet.',
     String(preview.summary ?? `${action} ${entity}`),
     entity === 'CAMPAIGN' && action === 'CREATE' ? `Objective: ${params.objective} (cannot be changed after creation)` : '',
     money.confirmation ? `Money${money.confirmation}` : '',
     diff.length ? `Changes (current → proposed):\n${diff.join('\n')}` : '',
-    params.targeting !== undefined ? 'Targeting is replaced as a whole by the proposed spec; anything not in it is removed.' : '',
+    ...cutInSummary,
+    replacesTargeting ? 'Targeting is replaced as a whole by the proposed spec; anything not in it is removed.' : '',
     scheduleChange && prior?.status === 'ACTIVE' ? 'This ad set is ACTIVE: the new schedule can start or extend delivery (and spend) as soon as it is applied.' : '',
     ...trackingLines,
     statusLine(action, params),
@@ -598,7 +605,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     params, minorParams: money.params, currency: money.currency, prior,
     addedBidStrategy: action === 'UPDATE' && entity === 'CAMPAIGN' ? campaignBidStrategyDefault(params, prior) || undefined : undefined,
     notes: [
-      params.targeting !== undefined ? 'The new targeting replaces the current targeting completely; anything not in it is removed.' : '',
+      replacesTargeting ? 'The new targeting replaces the current targeting completely; anything not in it is removed.' : '',
       scheduleChange && prior?.status === 'ACTIVE' ? 'This ad set is running: the new schedule can start or extend delivery, and spending, as soon as it is applied.' : '',
       tracking && 'waived' in tracking ? 'Meta\'s tracking check blocks this launch. Approving launches it anyway, so Meta may not be able to measure conversions from it.' : '',
     ],
