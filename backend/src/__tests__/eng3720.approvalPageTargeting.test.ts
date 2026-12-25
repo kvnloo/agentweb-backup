@@ -69,7 +69,19 @@ describe('ENG-3720 targeting on the approval page', () => {
       const value = row(review(action, { targeting: many }), 'Targeting')!;
       expect(value.length).toBeLessThanOrEqual(160);
       expect(value).not.toContain('…');
-      expect(value).toMatch(/not shown here: 6 settings$/);
+      expect(value).toContain('US, a'); // where the ads run stays, even if one more setting has to go
+      expect(value).toMatch(action === 'CREATE' ? /not shown here: 6 settings$/ : /not shown here: 7 settings$/);
+    }
+  });
+
+  it('always says where the ads run, also with several cities and left-out ones', () => {
+    const city = (name: string, radius: number) => ({ key: name, name, radius, distance_unit: 'mile' });
+    const out = { cities: [city('Berkeley', 10), city('Compton', 10)] };
+    for (const n of [1, 2, 3, 4, 7]) {
+      const cities = ['San Francisco', 'Los Angeles', 'San Diego', 'Sacramento', 'Fresno', 'Oakland', 'Irvine'].slice(0, n).map((c) => city(c, 25));
+      const value = row(review('UPDATE', { targeting: { ...FULL, geo_locations: { cities }, excluded_geo_locations: out } }), 'Targeting')!;
+      expect(value).toMatch(/^Replaced with: San Francisco within 25 miles/);
+      expect(value.length).toBeLessThanOrEqual(160);
     }
   });
 

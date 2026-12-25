@@ -186,6 +186,8 @@ const PLACE_KEYS = Object.keys(PLACE_NOUN);
 const MAX_LISTED = 6;
 /** Room for "; also set, not shown here: 12 settings" in a targeting row. */
 const HIDDEN_ROOM = 42;
+/** Leaving out where the ads run is worse than leaving out any number of other settings. */
+const PLACES_HIDDEN = 100;
 
 /** "Austin within 50 miles", "city 777934 within 50 miles" or "pin 30.2, -97.7": one place, always with its radius. */
 function placeText(v: any, noun: string): string {
@@ -220,7 +222,7 @@ export function targetingText(targeting: any, max = MAX_VALUE): string {
   return best.text;
 }
 
-/** The row with at most `listed` places of each kind, and how many settings it leaves out. */
+/** The row with at most `listed` places of each kind, and how much it leaves out: one per setting, PLACES_HIDDEN more for the places. */
 function targetingRow(targeting: any, max: number, listed: number): { text: string; hidden: number } {
   const t = targeting && typeof targeting === 'object' && !Array.isArray(targeting) ? targeting : {};
   const count = (v: unknown, what: string) => (Array.isArray(v) && v.length ? `${v.length} ${what} audience${v.length > 1 ? 's' : ''}` : '');
@@ -255,7 +257,7 @@ function targetingRow(targeting: any, max: number, listed: number): { text: stri
   if (!names.length) return { text: text || 'nothing set', hidden: 0 };
   const lead = text ? `${text}; also set, not shown here: ` : 'not shown here: ';
   const named = `${lead}${names.join(', ')}`;
-  return { text: named.length <= max ? named : `${lead}${names.length} setting${names.length > 1 ? 's' : ''}`, hidden: names.length };
+  return { text: named.length <= max ? named : `${lead}${names.length} setting${names.length > 1 ? 's' : ''}`, hidden: names.length + (names.includes('places') ? PLACES_HIDDEN : 0) };
 }
 
 export interface MetaChangeReviewInput {
