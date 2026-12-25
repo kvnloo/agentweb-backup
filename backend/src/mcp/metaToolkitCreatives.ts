@@ -632,6 +632,16 @@ function shapeMismatches(sent: any, creative: any): string[] {
   return out;
 }
 
+/** ENG-3744: Meta creates a creative with images for Instagram placements without an Instagram account, then refuses each ad made with it (1772103). */
+function missingInstagramNote(creative: any): string {
+  const spec = creative.object_story_spec;
+  if (spec?.instagram_user_id || spec?.instagram_actor_id) return '';
+  const rules = creative.asset_feed_spec?.asset_customization_rules;
+  if (!Array.isArray(rules) || !rules.some((rule) => rule?.customization_spec?.publisher_platforms?.includes?.('instagram'))) return '';
+  return ' But it has images for Instagram and no Instagram account, so Meta refuses an ad with it while the ad set can show on Instagram. ' +
+    'Tell the user before making the ad: link an Instagram account to the Page in Meta and create the creative again, or use it in an ad set that shows on Facebook only.';
+}
+
 /** One AD_CREATIVE CREATE. Throws MetaToolkitRefusal for caller errors; returns a verdict otherwise. */
 async function createCreative(userId: string, accountId: string, input: any, deps: MetaToolkitCreativeDeps): Promise<any> {
   let params = { ...input };
@@ -797,7 +807,7 @@ async function createCreative(userId: string, accountId: string, input: any, dep
     id: createdId,
     creative_id: createdId,
     creative: summary,
-    message: `Creative ${createdId} created and read back. To use it, run AD CREATE with ad_set_id and params.creative_id = "${createdId}" (preview → approval; the ad is created PAUSED).`,
+    message: `Creative ${createdId} created and read back. To use it, run AD CREATE with ad_set_id and params.creative_id = "${createdId}" (preview → approval; the ad is created PAUSED).${missingInstagramNote(creative)}`,
   };
 }
 
