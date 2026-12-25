@@ -116,7 +116,7 @@ describe('agent mode → creative lineage (ENG-2141)', () => {
         sessionId: 'session123',
         category: 'ad',
         prompt: 'Spring promo ad',
-        generatorModel: 'gemini-3-pro-image-preview',
+        generatorModel: 'gemini-3-pro-image',
         gates: undefined,
       },
       expect.any(Promise),

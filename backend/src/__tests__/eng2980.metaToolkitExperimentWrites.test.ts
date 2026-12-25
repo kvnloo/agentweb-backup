@@ -134,7 +134,7 @@ describe('ENG-2980 experiment writes', () => {
     const { deps } = makeDeps({ postError: err });
     const preview: any = await runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', createArgs, deps);
     const done: any = await runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', { ...createArgs, confirm: true, preview_token: preview.preview_token }, deps);
-    expect(done).toMatchObject({ status: 'FAILED', success: false });
+    expect(done).toMatchObject({ status: 'FAILED', success: false, errorCode: 'auth' }); // ENG-3635
     expect(done.message).toMatch(/Permissions error/);
     expect(done.verification).toBeUndefined();
   });
@@ -174,5 +174,54 @@ describe('ENG-3266 experiment preview risk shadow', () => {
     await runMetaExperimentWriteTool('ads_experiment_abtest_update_test', 'u1', '123', { study_id: '555', name: 'New', confirm: true, preview_token: preview.preview_token }, d);
     expect(shadow).toHaveBeenCalledTimes(1);
     expect(posts).toHaveLength(1);
+  });
+});
+
+describe('ENG-3596 checks against the account\'s studies', () => {
+  const study = (id: number, campaign: string) => ({ id: String(id), end_time: iso(NOW_S + 5 * DAY), cells: { data: [{ campaigns: { data: [{ id: campaign }] } }] } });
+  /** 100 studies on page 1; campaign 11 is in study 2000 on page 2. */
+  function twoPages(page2: () => any = () => ({ data: [study(2000, '11')] })) {
+    const made = makeDeps();
+    const base = made.graph.getMockImplementation()!;
+    made.graph.mockImplementation(async (u, a, method, path, params) => {
+      if (method !== 'GET' || path !== 'act_123/ad_studies') return base(u, a, method, path, params);
+      if (params.after === 'p2') return page2();
+      return { data: Array.from({ length: 100 }, (_, i) => study(1000 + i, String(5000 + i))), paging: { next: 'https://graph/next', cursors: { after: 'p2' } } };
+    });
+    return made;
+  }
+
+  it('eligibility finds a campaign in a study past the first 100', async () => {
+    const { deps } = twoPages();
+    const res: any = await runMetaExperimentWriteTool('ads_experiment_check_eligibility', 'u1', '123', { campaign_ids: ['11', '12'] }, deps);
+    expect(res.campaigns.map((c: any) => [c.campaign_id, c.eligible, c.reasons])).toEqual([
+      ['11', false, ['Campaign is already in study 2000.']],
+      ['12', true, []],
+    ]);
+  });
+
+  it.each(['ads_experiment_abtest_create_test', 'ads_experiment_lift_create_test'] as const)('%s refuses it before a preview', async (tool) => {
+    const { deps, posts } = twoPages();
+    await expect(runMetaExperimentWriteTool(tool, 'u1', '123', createArgs, deps)).rejects.toThrow('Campaigns already in a study: 11. Nothing was changed.');
+    expect(posts).toHaveLength(0);
+  });
+
+  it('refuses when a later page cannot be read', async () => {
+    const { deps } = twoPages(() => { throw new Error('Meta request failed'); });
+    await expect(runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', createArgs, deps)).rejects.toThrow(/Could not read from Meta/);
+  });
+
+  // Study 555 runs from day 1 to day 10.
+  it.each([
+    ['start one day before the end', { start_time: NOW_S + 9 * DAY }, false],
+    ['start after the end', { start_time: NOW_S + 11 * DAY }, false],
+    ['start four days before the end', { start_time: NOW_S + 6 * DAY }, true],
+    ['end two days after the start', { end_time: NOW_S + 3 * DAY }, false],
+    ['end 20 days after the start', { end_time: NOW_S + 21 * DAY }, true],
+  ])('an update that moves the %s', async (_label, change, allowed) => {
+    const { deps } = makeDeps();
+    const result = runMetaExperimentWriteTool('ads_experiment_abtest_update_test', 'u1', '123', { study_id: '555', ...change }, deps);
+    if (allowed) await expect(result).resolves.toMatchObject({ status: 'PREVIEW' });
+    else await expect(result).rejects.toThrow('A study must run 4 to 90 days (end_time - start_time).');
   });
 });

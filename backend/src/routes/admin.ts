@@ -1134,6 +1134,8 @@ router.post("/users/:userId/deactivate", async (req, res) => {
     }
 
     const updatedUser = await userDb.deactivateUser(userId);
+    // The login check runs when a socket connects, so drop the ones already open (every session version).
+    await disconnectStaleUserSockets(userId, Infinity);
     syncUserUpdateToLeadList(user.email, { isActive: false });
     res.json(sanitizeUserForResponse(updatedUser));
   } catch (error) {

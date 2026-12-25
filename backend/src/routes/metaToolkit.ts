@@ -29,6 +29,7 @@ import { rateLimiter } from '../middleware/rateLimiter';
 import { buildMcpAuthChallenge, getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } from '../mcp/oauth/authChallenge';
 import { validateRef } from '../services/journeyAttribution';
 import { safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
+import { AD_VISIT_PARAM, safeAdVisitId } from '../services/zomaAdVisitId';
 import { toZomaVoice, zomaErrorNextStep, zomaNextStep } from '../mcp/zomaNextStep';
 import { measurementReportsEnabled, measurementReportsEnabledForUserId } from '../mcp/zomaMeasurementReport';
 import { ZOMA_SETUP_GUIDE, zomaWhenToUse } from '../mcp/zomaAgentKit';
@@ -40,11 +41,11 @@ import { describeMetaError, metaErrorFields } from '../utils/metaErrorDetail';
  * sends a caller through production sign-in. `ref` is the caller's own validated ?ref=, kept so a
  * device-flow sign-up is credited to the listing it came from.
  */
-export function zomaNotConnectedMessage(ref?: string | null, trackingCode?: string): string {
+export function zomaNotConnectedMessage(ref?: string | null, trackingCode?: string, adVisitId?: string): string {
   const api = getBackendUrl().replace(/\/+$/, '');
   // ENG-3489: a valid tracking code on the MCP URL is kept on the setup URL, so the sign-up it starts carries it.
   const code = safeTrackingCode(trackingCode);
-  const start = `${api}/api/zoma/setup?ref=${encodeURIComponent(ref || 'connect_error')}${code ? `&${TRACKING_CODE_PARAM}=${encodeURIComponent(code)}` : ''}`;
+  const start = `${api}/api/zoma/setup?ref=${encodeURIComponent(ref || 'connect_error')}${code ? `&${TRACKING_CODE_PARAM}=${encodeURIComponent(code)}` : ''}${adVisitId ? `&${AD_VISIT_PARAM}=${adVisitId}` : ''}`;
   const poll = `${api}/api/zoma/setup/poll`;
   return [
     'Zoma is not connected. If your MCP client has its own Connect or Sign in button for Zoma, ask the user to use that. Otherwise:',
@@ -69,7 +70,7 @@ export function sendMetaToolkitError(res: Response, error: unknown) {
     if (error.retryAfterSeconds) res.setHeader('Retry-After', String(error.retryAfterSeconds));
     if (error.status === 403) return res.status(403).json({ error: toZomaVoice(error.message), next_step: zomaErrorNextStep(error.message) });
     if (isNotConnected(error, res.req.headers.authorization)) {
-      return res.status(401).json({ error: error.message, next_step: zomaNotConnectedMessage(validateRef(res.req.query.ref), safeTrackingCode(res.req.query[TRACKING_CODE_PARAM])) });
+      return res.status(401).json({ error: error.message, next_step: zomaNotConnectedMessage(validateRef(res.req.query.ref), safeTrackingCode(res.req.query[TRACKING_CODE_PARAM]), safeAdVisitId(res.req.query[AD_VISIT_PARAM])) });
     }
     return res.status(error.status).json({ error: error.message });
   }
@@ -251,10 +252,23 @@ router.get('/tools', async (req: Request, res: Response) => {
   }
 });
 
+/**
+ * ENG-3600: arguments the tool advertises that were sent beside `args` instead of inside it. Dropped silently, a
+ * `confirm` there answered with a new preview every time and an `account_id` there read the default account.
+ * `args` wins when both carry one. Every other field, `session_id` included, stays out of the tool's arguments.
+ */
+function argumentsBesideArgs(toolName: string, body: Record<string, unknown>): Record<string, unknown> {
+  const { args: _args, session_id: _sessionId, ...beside } = body;
+  if (!Object.keys(beside).length) return {};
+  // Every tool any caller can be offered: this only names arguments, the gateway still decides who may call what.
+  const advertised = toolkitManifest(true, true, true).find((tool) => tool.name === toolName)?.inputSchema?.properties ?? {};
+  return Object.fromEntries(Object.entries(beside).filter(([key]) => Object.prototype.hasOwnProperty.call(advertised, key)));
+}
+
 router.post('/tools/:name/call', async (req: Request, res: Response) => {
   try {
     const body = (req.body && typeof req.body === 'object') ? req.body : {};
-    const args = body.args && typeof body.args === 'object' ? body.args : {};
+    const args = { ...argumentsBesideArgs(req.params.name, body), ...(body.args && typeof body.args === 'object' ? body.args : {}) };
     let databricks = false;
     const result = await handleMetaToolkitCall({
       authorization: req.headers.authorization,
@@ -474,13 +488,14 @@ router.post('/mcp', async (req: Request, res: Response) => {
             META_TOOLKIT_MCP_RESOURCE_PATH,
             validateRef(req.query.ref), // ENG-2906: carry ?ref= into the resource metadata
             safeTrackingCode(req.query[TRACKING_CODE_PARAM]), // ENG-3489: and the tracking code
+            safeAdVisitId(req.query[AD_VISIT_PARAM]),
           ),
         );
       }
       // ENG-3134: a 403 is about the caller's own setup ("No usable Meta ad account is connected"); say the fix.
       const message = error.status === 403 ? `${toZomaVoice(error.message)} Next step: ${zomaErrorNextStep(error.message)}` : error.message;
       if (isNotConnected(error, req.headers.authorization)) {
-        return rpcError(res, id, -32001, zomaNotConnectedMessage(validateRef(req.query.ref), safeTrackingCode(req.query[TRACKING_CODE_PARAM])), 401);
+        return rpcError(res, id, -32001, zomaNotConnectedMessage(validateRef(req.query.ref), safeTrackingCode(req.query[TRACKING_CODE_PARAM]), safeAdVisitId(req.query[AD_VISIT_PARAM])), 401);
       }
       return rpcError(res, id, -32001, message, error.status);
     }

@@ -26,6 +26,7 @@
  * No storage: tokens are single-use per process, like the other Zoma writes.
  */
 import { getJwtSecret } from '../config/jwt';
+import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
 import { targetingApplied } from './metaToolkitWrites';
@@ -359,7 +360,7 @@ export async function runMetaCatalogWriteTool(
       return await read(path, params);
     } catch (error: any) {
       if (error instanceof MetaToolkitRefusal) throw error;
-      throw new MetaToolkitRefusal(`Could not read catalogs from Meta: ${metaMessage(error)}. Nothing was changed.`);
+      throw new MetaToolkitRefusal(`Could not read catalogs from Meta: ${metaMessage(error)}. Nothing was changed.`, metaFailureReason(error));
     }
   };
   const write = async (method: 'POST' | 'DELETE', path: string, params: Record<string, string>) => {
@@ -385,8 +386,8 @@ export async function runMetaCatalogWriteTool(
     try {
       node = await read(id, { fields });
     } catch (error: any) {
-      if (isNotFound(error)) throw new MetaToolkitRefusal(`The ${kind} ${id} was not found. Nothing was changed.`);
-      throw new MetaToolkitRefusal(`Could not read ${kind} ${id} from Meta: ${metaMessage(error)}. Nothing was changed.`);
+      if (isNotFound(error)) throw new MetaToolkitRefusal(`The ${kind} ${id} was not found. Nothing was changed.`, metaFailureReason(error));
+      throw new MetaToolkitRefusal(`Could not read ${kind} ${id} from Meta: ${metaMessage(error)}. Nothing was changed.`, metaFailureReason(error));
     }
     const catalogId = String(node?.product_catalog?.id ?? '');
     if (!catalogId || !catalogs.has(catalogId)) {
@@ -407,8 +408,9 @@ export async function runMetaCatalogWriteTool(
     ? {
         success: false, verification: 'UNCONFIRMED' as WriteVerification, id,
         message: `UNCONFIRMED: the ${what} failed without a definite answer from Meta (${metaMessage(error)}), so it may or may not have been applied. Do not report this as done and do not retry blindly — check it first.`,
+        ...unansweredChangeReason(error),
       }
-    : { status: 'FAILED', success: false, id, message: `Meta refused the ${what}: ${metaMessage(error)}.` });
+    : { status: 'FAILED', success: false, id, message: `Meta refused the ${what}: ${metaMessage(error)}.`, ...metaFailureReason(error) });
 
   switch (name) {
     case 'meta_get_suggested_filter': {
@@ -419,7 +421,7 @@ export async function runMetaCatalogWriteTool(
       try {
         res = await read(`${catalogId}/products`, { fields: 'id,retailer_id,name,availability,price', filter: JSON.stringify(filter), limit: '10' });
       } catch (error: any) {
-        throw new MetaToolkitRefusal(`Meta could not evaluate this filter: ${metaMessage(error)}.`);
+        throw new MetaToolkitRefusal(`Meta could not evaluate this filter: ${metaMessage(error)}.`, metaFailureReason(error));
       }
       const matches = requireMetaRows(res, 'Meta could not evaluate this filter: Meta request failed.');
       return {

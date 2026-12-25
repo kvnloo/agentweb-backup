@@ -39,6 +39,7 @@ import crypto from 'crypto';
 import dns from 'dns/promises';
 import net from 'net';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
+import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { assertAdsManagementGranted, assertMetaPageAccessForCreate } from './metaToolkitWrites';
@@ -207,7 +208,9 @@ function extOf(name: string): string {
 
 function sanitizeFilename(name: string): string {
   const base = name.split(/[\\/]/).pop() || 'file';
-  const clean = base.normalize('NFKD').replace(/[^\x20-\x7E]/g, '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
+  let clean = base.normalize('NFKD').replace(/[^\x20-\x7E]/g, '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
+  // ENG-3647: a name without Latin letters or digits (图片.png) loses all but its extension; keep that an extension.
+  if (!base.startsWith('.') && extOf(base) && !extOf(clean)) clean = `file.${clean}`;
   return clean.slice(-120) || 'file';
 }
 
@@ -229,7 +232,9 @@ function stagedKeyFromUrl(bucket: string, raw: string): string | null {
   }
   const host = url.hostname.toLowerCase();
   const b = bucket.toLowerCase();
-  const path = decodeURIComponent(url.pathname.replace(/^\/+/, ''));
+  let path = url.pathname.replace(/^\/+/, '');
+  // ENG-3647: a stray % (50%off.png) is a valid link that cannot be decoded; it is compared as written.
+  try { path = decodeURIComponent(path); } catch { /* keep the raw path */ }
   if (host === `${b}.s3.amazonaws.com` || new RegExp(`^${b.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.s3[.-][a-z0-9-]+\\.amazonaws\\.com$`).test(host)) {
     return path || null;
   }
@@ -415,7 +420,7 @@ async function readVideoStatus(userId: string, accountId: string, videoId: strin
     return await deps.videoStatus(userId, accountId, videoId, { justUploaded });
   } catch (error: any) {
     const meta = error?.response?.data?.error?.message;
-    throw new MetaToolkitRefusal(`Could not read video ${videoId}: ${meta || (error instanceof Error ? error.message : 'unknown error')}`);
+    throw new MetaToolkitRefusal(`Could not read video ${videoId}: ${meta || (error instanceof Error ? error.message : 'unknown error')}`, metaFailureReason(error));
   }
 }
 
@@ -446,20 +451,25 @@ function videoResult(videoId: string, st: { status: string; thumbnail_url?: stri
   }
   if (st.status === 'processing') {
     // ENG-2931: still processing is not a confirmed upload outcome, so never success.
+    // ENG-3571: own next_step, because the shared one for UNCONFIRMED / MISMATCH says to GET the object, which does not fit a video.
+    const next_step = `Do not create the creative yet. Re-check with AD_CREATIVE UPLOAD_VIDEO and params.video_id = "${videoId}" (no video_url) in a minute.`;
     return {
       success: false,
       verification: 'UNCONFIRMED',
       video_id: videoId,
       video_status: 'processing',
-      message: `Video ${videoId} is uploaded but Meta is still processing it. Do not create the creative yet. Re-check with AD_CREATIVE UPLOAD_VIDEO and params.video_id = "${videoId}" (no video_url) in a minute.`,
+      message: `Video ${videoId} is uploaded but Meta is still processing it. ${next_step}`,
+      next_step,
     };
   }
+  const next_step = 'Check the file (MP4/MOV, H.264) and upload it again.';
   return {
     success: false,
     verification: 'MISMATCH',
     video_id: videoId,
     video_status: st.status,
-    message: `Meta could not process video ${videoId}${st.error ? `: ${st.error}` : ''}. Check the file (MP4/MOV, H.264) and upload it again.`,
+    message: `Meta could not process video ${videoId}${st.error ? `: ${st.error}` : ''}. ${next_step}`,
+    next_step,
   };
 }
 
@@ -499,7 +509,7 @@ export async function executeMetaToolkitCreative(userId: string, rawArgs: any, d
     const { fetchUrl } = await resolveAssetUrl(userId, params.image_url, 'image', deps);
     const result = await deps.uploadImage(userId, fetchUrl, accountId);
     if (!result?.success || !result.image_hash) {
-      return { success: false, status: 'FAILED', failed_step: 'UPLOAD IMAGE', message: String(result?.message || result?.error || 'Meta did not accept the image.'), meta_error: result?.meta_error };
+      return { success: false, status: 'FAILED', failed_step: 'UPLOAD IMAGE', message: String(result?.message || result?.error || 'Meta did not accept the image.'), meta_error: result?.meta_error, ...metaFailureReason(result) };
     }
     return {
       success: true,
@@ -520,7 +530,7 @@ export async function executeMetaToolkitCreative(userId: string, rawArgs: any, d
     const result = await deps.uploadVideo(userId, fetchUrl, accountId);
     const videoId = result?.video?.id ? String(result.video.id) : '';
     if (!result?.success || !videoId) {
-      return { success: false, status: 'FAILED', failed_step: 'UPLOAD VIDEO', message: String(result?.message || result?.error || 'Meta did not accept the video.') };
+      return { success: false, status: 'FAILED', failed_step: 'UPLOAD VIDEO', message: String(result?.message || result?.error || 'Meta did not accept the video.'), ...metaFailureReason(result) };
     }
     return videoResult(videoId, await waitForVideo(userId, accountId, videoId, deps, true));
   }
@@ -677,6 +687,7 @@ async function createCreative(userId: string, accountId: string, input: any, dep
       verification: 'UNCONFIRMED',
       id: null,
       message: `UNCONFIRMED: the creative request failed without a definite answer from Meta (${error instanceof Error ? error.message : String(error)}), so it may or may not have been created. List the account's creatives before retrying.`,
+      ...unansweredChangeReason(error),
     };
   }
   const { result, createdId } = dispatched;
@@ -687,10 +698,11 @@ async function createCreative(userId: string, accountId: string, input: any, dep
       verification: 'UNCONFIRMED',
       id: null,
       message: `UNCONFIRMED: the creative request failed without a definite answer from Meta (${String(result?.error || result?.message)}), so it may or may not have been created. List the account's creatives before retrying.`,
+      ...unansweredChangeReason(result),
     };
   }
   if (!result?.success || result?.blocked || result?.throttled) {
-    return { success: false, status: 'FAILED', failed_step: 'CREATE AD_CREATIVE', message: String(result?.error || result?.message || 'Meta did not create the creative.') };
+    return { success: false, status: 'FAILED', failed_step: 'CREATE AD_CREATIVE', message: String(result?.error || result?.message || 'Meta did not create the creative.'), ...metaFailureReason(result) };
   }
   if (!createdId) {
     return {

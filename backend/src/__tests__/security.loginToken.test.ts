@@ -163,6 +163,7 @@ describe('token call sites', () => {
   const OWN_KEY_SIGNERS = {
     'mcp/zomaSetupLinks.ts': 1,
     'services/featurebaseService.ts': 1,
+    'services/replyDigestStopLink.ts': 1,
     'services/subscriberTokens.ts': 2,
   };
   /** Wraps a stored password with the login secret; the `password` claim is what the login verifier refuses. */
@@ -199,6 +200,8 @@ describe('token call sites', () => {
       'routes/youtubeAuth.ts': 1,
       // ENG-3234: routing-only read of a Meta connect state (needs `nonce`); returns flow/zoma, never userId.
       'services/metaConnectUrl.ts': 1,
+      // The stop link in a digest email, signed with its own derived key.
+      'services/replyDigestStopLink.ts': 1,
       'services/subscriberTokens.ts': 2,
       'utils/crypto.ts': 1,
       'utils/loginToken.ts': 1,

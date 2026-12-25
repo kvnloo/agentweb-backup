@@ -11,6 +11,8 @@
  * or the caller's conversion_event) so rows are comparable and totals are a true sum.
  */
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
+import { metaFailureReason } from '../utils/metaErrorDetail';
+import { toolkitMetaFetch } from '../utils/metaToolkitBackoff';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 
 export const ZOMA_ADS_REPORT_TOOL = 'zoma_ads_report';
@@ -21,6 +23,7 @@ export const ZOMA_REPORT_DATE_PRESETS = [
 ] as const;
 const LEVELS = ['campaign', 'account'] as const;
 const MAX_PAGES = 10;
+const READ_TIMEOUT_MS = 20_000;
 const MAX_CAMPAIGN_IDS = 50;
 
 /** Conversion actions tried in order when the caller does not name one. Each group is one concept. */
@@ -94,7 +97,8 @@ export interface ZomaAdsReportDeps {
 }
 
 const defaultDeps = (): ZomaAdsReportDeps => ({
-  fetch: (url, init) => fetch(url, init),
+  // ENG-3680: inside a tool call a rate limited read is tried once more, then says when to retry. Elsewhere it is a plain fetch.
+  fetch: (url) => toolkitMetaFetch(url, { timeoutMs: READ_TIMEOUT_MS, onlyRefusals: true }),
   graphBaseUrl: `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}`,
 });
 
@@ -213,11 +217,12 @@ function summarize(r: Omit<ZomaAdsReport, 'summary'>): string {
 
 function graphError(status: number, body: any): MetaToolkitRefusal {
   const err = body?.error ?? {};
+  const failure = metaFailureReason({ status, metaError: body?.error });
   if (err.code === 190) {
-    return new MetaToolkitRefusal('The Meta connection expired or was revoked, so no report was read. Reconnect Meta with a fresh Zoma connect link (call zoma_status).');
+    return new MetaToolkitRefusal('The Meta connection expired or was revoked, so no report was read. Reconnect Meta with a fresh Zoma connect link (call zoma_status).', failure);
   }
   const detail = typeof err.message === 'string' && err.message ? err.message.slice(0, 300) : `HTTP ${status}`;
-  return new MetaToolkitRefusal(`Meta did not return the report (${detail}${err.code ? `, code ${err.code}` : ''}). Nothing was changed.`);
+  return new MetaToolkitRefusal(`Meta did not return the report (${detail}${err.code ? `, code ${err.code}` : ''}). Nothing was changed.`, failure);
 }
 
 export async function runZomaAdsReport(
@@ -250,12 +255,12 @@ export async function runZomaAdsReport(
     if (page >= MAX_PAGES) {
       throw new MetaToolkitRefusal(`This report has more than ${MAX_PAGES * 500} rows. Narrow it with campaign_ids or a shorter date range, or use level "account".`);
     }
-    const res = await deps.fetch(url, { signal: AbortSignal.timeout(20000) });
+    const res = await deps.fetch(url);
     let body: any;
     try {
       body = await res.json();
     } catch {
-      throw new MetaToolkitRefusal(`Meta returned an unreadable report (HTTP ${res.status}). Nothing was changed; try again shortly.`);
+      throw new MetaToolkitRefusal(`Meta returned an unreadable report (HTTP ${res.status}). Nothing was changed; try again shortly.`, metaFailureReason({ status: res.status }));
     }
     if (!res.ok || body?.error) throw graphError(res.status, body);
     if (!Array.isArray(body?.data)) throw new MetaToolkitRefusal('Meta returned a report without data rows. Nothing was changed; try again shortly.');
@@ -352,12 +357,12 @@ export async function runZomaAdsDaily(
   let url: string | undefined = `${deps.graphBaseUrl.replace(/\/+$/, '')}/act_${accountId}/insights?${params.toString()}`;
   for (let page = 0; url; page++) {
     if (page >= MAX_PAGES) throw new MetaToolkitRefusal('Meta returned more daily rows than expected. Nothing was changed; try again shortly.');
-    const res = await deps.fetch(url, { signal: AbortSignal.timeout(20000) });
+    const res = await deps.fetch(url);
     let body: any;
     try {
       body = await res.json();
     } catch {
-      throw new MetaToolkitRefusal(`Meta returned an unreadable report (HTTP ${res.status}). Nothing was changed; try again shortly.`);
+      throw new MetaToolkitRefusal(`Meta returned an unreadable report (HTTP ${res.status}). Nothing was changed; try again shortly.`, metaFailureReason({ status: res.status }));
     }
     if (!res.ok || body?.error) throw graphError(res.status, body);
     if (!Array.isArray(body?.data)) throw new MetaToolkitRefusal('Meta returned a report without data rows. Nothing was changed; try again shortly.');

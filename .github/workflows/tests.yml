@@ -24,7 +24,10 @@ permissions:
 
 jobs:
   detect-changes:
-    name: Detect changed projects
+    # ENG-679: this check is required, and GitHub counts a skipped required check
+    # as passed. A draft run skips this job, so it reports under another name.
+    # Otherwise a PR just marked ready could merge on its draft run alone.
+    name: ${{ github.event.pull_request.draft && 'Detect changed projects (draft)' || 'Detect changed projects' }}
     if: github.event.pull_request.draft == false
     runs-on: ubuntu-slim
     timeout-minutes: 10

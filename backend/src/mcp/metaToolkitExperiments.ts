@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { graphReadData } from '../utils/metaErrorDetail';
 
 /**
  * ENG-2919 slice 1: read-only Meta experiment (ad study) tools. A/B tests and conversion
@@ -72,7 +73,7 @@ async function readExperiment(
   if (args.after !== undefined && typeof args.after !== 'string') throw new MetaToolkitRefusal('after must be a string.');
   const base = `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}`;
   const account = `act_${credentials.accountId.replace(/^act_/, '')}`;
-  const get = async (path: string, params: Record<string, unknown> = {}) => (await graph.get(`${base}/${path}`, { params: { ...params, access_token: credentials.accessToken }, timeout: 15_000 })).data;
+  const get = async (path: string, params: Record<string, unknown> = {}) => graphReadData(await graph.get(`${base}/${path}`, { params: { ...params, access_token: credentials.accessToken }, timeout: 15_000 }));
 
   if (name === 'ads_experiment_list_tests') {
     return get(`${account}/ad_studies`, { fields: EXPERIMENT_FIELDS.list, limit: args.limit ?? 100, ...(args.after !== undefined ? { after: args.after } : {}) });
@@ -84,7 +85,9 @@ async function readExperiment(
   for (let pages = 0; ; pages += 1) {
     if (pages >= 50) throw new MetaToolkitRefusal('That experiment is not in the selected ad account.');
     const owned = await get(`${account}/ad_studies`, { fields: 'id', limit: 100, ...(after ? { after } : {}) });
-    if (owned?.data?.some((s: any) => String(s.id) === args.study_id)) break;
+    // ENG-3663: an answer without a list is a failed read, not proof that the experiment is missing.
+    if (!Array.isArray(owned.data)) return signalsReadFailure({ response: { data: owned } });
+    if (owned.data.some((s: any) => String(s?.id) === args.study_id)) break;
     const next = owned?.paging?.next ? owned?.paging?.cursors?.after : undefined;
     if (typeof next !== 'string' || !next || seen.has(next)) throw new MetaToolkitRefusal('That experiment is not in the selected ad account.');
     seen.add(next); after = next;

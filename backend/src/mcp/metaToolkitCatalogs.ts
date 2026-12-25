@@ -20,6 +20,7 @@
  * sources are later slices.
  */
 
+import { metaFailureReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 
 export const META_CATALOG_TOOL_NAMES = [
@@ -152,7 +153,7 @@ export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: stri
     try {
       return await deps.readGraph(userId, accountId, path, params);
     } catch (error: any) {
-      throw new MetaToolkitRefusal(`Could not read catalogs from Meta: ${error?.metaError?.message || error?.message || 'Meta request failed'}.`);
+      throw new MetaToolkitRefusal(`Could not read catalogs from Meta: ${error?.metaError?.message || error?.message || 'Meta request failed'}.`, metaFailureReason(error));
     }
   };
   const { businessId, catalogs } = await readBusinessCatalogs(read, accountId);
