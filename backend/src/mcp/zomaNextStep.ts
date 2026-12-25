@@ -10,7 +10,7 @@
 import { ZOMA_NOT_INTERESTED_MESSAGE } from './zomaAdsExperience';
 import { googleToolkitEnabled } from './zomaToolDefinitions';
 import { scheduleNoticeText, type ScheduleNotice } from './zomaReportSchedule';
-import { isZomaUnavailableRefusal } from './zomaUnavailableTools';
+import { isFeedRuleDeleteRefusal, isZomaUnavailableRefusal } from './zomaUnavailableTools';
 import { isMetaCatalogReconnectRefusal } from './zomaCatalogAccess';
 
 /** Shared Meta refusals (also used by the Emma app) name the Emma settings screen; Zoma users never see it. */
@@ -70,6 +70,11 @@ const UNAVAILABLE_NEXT =
   'Tell the user this is not available in Zoma yet. Do not retry it, do not call zoma_status and do not suggest reconnecting: ' +
   'nothing on their side can fix it. Offer what Zoma can do instead, such as campaign, ad set and ad reports, audiences or pixel health.';
 
+/** meta_feed_rule_delete: Meta retired it. Deleting the feed works but is a bigger change, so only the user may choose it. */
+const FEED_RULE_DELETE_NEXT =
+  'Tell the user this rule cannot be removed on its own, and do not retry. Only if they ask for it, preview meta_product_feed_delete ' +
+  'for the whole feed: its products stop updating until the feed is created again.';
+
 /**
  * After a write refused for want of a Zoma plan, worded for a ChatGPT caller
  * (zomaBilling.ts DIRECTORY_PLAN_NEEDED_MESSAGE): the plan is handled outside the chat, so nothing here fixes it.
@@ -127,6 +132,7 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
   // ENG-3226: a tool no customer can use yet (zomaUnavailableTools.ts). Its message says "permission", which
   // would otherwise route to zoma_status + retry: a dead end, since nothing on the user's side can fix it.
   if (isZomaUnavailableRefusal(message)) return UNAVAILABLE_NEXT;
+  if (isFeedRuleDeleteRefusal(message)) return FEED_RULE_DELETE_NEXT;
   // ENG-3246: the ad account was never shared with this person. Reconnecting cannot fix it, and zoma_status
   // would only offer a reconnect link, so name the human who can.
   if (META_ASSET_ACCESS_REFUSAL.test(message)) return META_ASSET_ACCESS_NEXT;
