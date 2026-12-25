@@ -12,7 +12,7 @@
  *     from uploaded media, guarded preview; spends nothing until promoted on an ACTIVE line item).
  * Everything else is refused before any account or X call.
  */
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { validDate } from './zomaAdsReport';
 import { xAdsMediaEnabled } from './zomaToolDefinitions';
 import { X_ADS_PROVIDER } from './zomaProviders';
@@ -28,6 +28,14 @@ export type XAdsToolName = (typeof X_ADS_TOOL_NAMES)[number];
 export const X_ADS_READ_ACTIONS = [
   'LIST_ACCOUNTS', 'LIST_FUNDING_INSTRUMENTS', 'LIST_CAMPAIGNS', 'LIST_LINE_ITEMS', 'LIST_PROMOTED_TWEETS', 'GET_STATS',
 ] as const;
+
+/** ENG-3732: what each read uses besides the account. `granularity`, `metric_groups` and `limit` don't change which rows are meant, so they never cause a refusal. */
+const X_ADS_READ_ARGS: Record<string, readonly string[]> = {
+  LIST_CAMPAIGNS: ['campaign_ids'],
+  LIST_LINE_ITEMS: ['campaign_ids', 'line_item_ids'],
+  LIST_PROMOTED_TWEETS: ['line_item_ids'],
+  GET_STATS: ['entity', 'entity_ids', 'start_date', 'end_date'],
+};
 
 export const X_ADS_WRITES: Record<string, readonly string[]> = {
   CAMPAIGN: ['CREATE', 'UPDATE', 'PAUSE', 'ACTIVATE'],
@@ -79,6 +87,9 @@ export function assertXAdsToolkitCall(name: string, args: any, media: boolean = 
     if (!(X_ADS_READ_ACTIONS as readonly string[]).includes(String(args?.action))) {
       throw new MetaToolkitRefusal(`x_ads_read action must be one of ${X_ADS_READ_ACTIONS.join(', ')}.`);
     }
+    // A filter the action doesn't use was ignored, so the answer covered the whole account.
+    const unused = unusedArgs(args, ['action', 'account_id', 'granularity', 'metric_groups', 'limit', ...(X_ADS_READ_ARGS[String(args.action)] ?? [])]);
+    if (unused.length) throw new MetaToolkitRefusal(`${args.action} does not accept: ${unused.slice(0, 5).join(', ')}.`);
     return;
   }
   const entity = String(args?.entity_type ?? '');
