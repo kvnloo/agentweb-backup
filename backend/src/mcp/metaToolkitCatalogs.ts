@@ -117,7 +117,7 @@ function parseLimit(raw: unknown): string {
   return String(n);
 }
 
-/** ENG-3367: a response with no row list is a failed read, not a catalog with nothing wrong. Rows that are not objects are dropped. */
+/** ENG-3367, ENG-3558: a response with no row list is a failed read, not an empty catalog or one with nothing wrong. Rows that are not objects are dropped. */
 function catalogRows(res: any): any[] {
   if (!Array.isArray(res?.data)) throw new MetaToolkitRefusal('Could not read catalogs from Meta: Meta request failed.', UNUSABLE_ANSWER);
   return res.data.filter((row: any) => row && typeof row === 'object');
@@ -180,7 +180,7 @@ export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: stri
     const { results, complete } = await readForEach(rows, async (c) => {
       if (!(Number(c.product_count) > 0)) return 'Catalog has no products.';
       const sets = await read(`${c.catalog_id}/product_sets`, { fields: 'id', limit: '1' });
-      return Array.isArray(sets?.data) && sets.data.length > 0 ? null : 'Catalog has no product set; Advantage+ catalog ads target a product set.';
+      return catalogRows(sets).length > 0 ? null : 'Catalog has no product set; Advantage+ catalog ads target a product set.';
     }, deps.now);
     results.forEach((reason, i) => (reason === null ? eligible.push(rows[i]) : ineligible.push({ ...rows[i], reason })));
     return {
@@ -205,8 +205,8 @@ export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: stri
     ]);
     return {
       account_id: accountId, catalog_id: catalogId,
-      product_feeds: Array.isArray(feeds?.data) ? feeds.data : [],
-      event_sources: Array.isArray(events?.data) ? events.data : [],
+      product_feeds: catalogRows(feeds),
+      event_sources: catalogRows(events),
     };
   }
 
@@ -240,7 +240,7 @@ export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: stri
   const edge = name === 'meta_list_products' ? 'products' : name === 'meta_list_product_sets' ? 'product_sets' : 'product_feeds';
   const fields = edge === 'products' ? PRODUCT_FIELDS : edge === 'product_sets' ? PRODUCT_SET_FIELDS : FEED_FIELDS;
   const res = await read(`${catalogId}/${edge}`, { fields, limit });
-  const data = Array.isArray(res?.data) ? res.data : [];
+  const data = catalogRows(res);
   // Meta sends a next page for a catalog that has none (one product, limit 25), so a page that is not full is checked.
   const more = Boolean(res?.paging?.next) && (data.length >= Number(limit) || await hasRowsAfter(read, `${catalogId}/${edge}`, res.paging));
   return { account_id: accountId, catalog_id: catalogId, [edge]: data, ...(more ? { truncated: true, note: `Only the first ${limit} rows were read.` } : {}) };
