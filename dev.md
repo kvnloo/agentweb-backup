@@ -1,3 +1,9 @@
+## ENG-3698: a Meta report takes its lists as text too (2026-12-24)
+
+`call_meta_ads_insights_api` accepts `fields`, `breakdowns` and `action_breakdowns` as `"age,gender"` or `'["age"]'`. A breakdown
+that is neither a list nor text is refused; before, an object was dropped and the report came back without the split.
+Emma's argument check (`validateAndRepairToolArgs`) turns the text into a list too, because it refused text before the handler ran.
+
 ## ENG-3695: Meta monitoring keeps access tokens out of the log and the alert email (2026-12-24)
 
 When Meta refuses a call and repeats the access token in its message, the tracking monitor, the conversion checks, the alert context and the launch check now cut the token out with `metaErrorForLog`. The "Meta connection expired" email and the text of a blocked launch do the same. The rest of Meta's message stays.
