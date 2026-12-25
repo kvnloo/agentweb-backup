@@ -491,7 +491,7 @@ export async function callMetaAdsInsightsApiWrapper(
       filtering,
       client_id,
     } = args;
-    const fields = typeof args.fields === "string" ? namesFromArg(args.fields) : args.fields;
+    const fields = typeof args.fields === "string" || Array.isArray(args.fields) ? namesFromArg(args.fields) : args.fields;
     const breakdowns = namesFromArg(args.breakdowns);
     const action_breakdowns = namesFromArg(args.action_breakdowns);
     const time_range = periodFromArg(args.time_range);

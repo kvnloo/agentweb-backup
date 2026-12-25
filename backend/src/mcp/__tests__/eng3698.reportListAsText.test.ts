@@ -19,7 +19,8 @@ import { callMetaAdsInsightsApiTool } from '../../emma/metaTools';
 import router from '../../routes/metaToolkit';
 
 const ACCOUNTS = [{ platform: 'meta', account_id: '123', config: { account_type: 'ad_account', ad_account_id: '123', access_token: 't', granted_scopes: ['ads_read', 'ads_management'] } }];
-const app = express().use(express.json()).use('/api/meta-toolkit', router);
+// Every call comes from its own address, so the limit per minute doesn't end the file early.
+const app = express().set('trust proxy', true).use(express.json()).use('/api/meta-toolkit', router);
 const realCall = gateway.handleMetaToolkitCall;
 const recordFailure = jest.fn();
 const recordUsage = jest.fn();
@@ -54,8 +55,9 @@ beforeEach(() => {
 });
 afterEach(() => { axios.defaults.adapter = realAdapter; jest.restoreAllMocks(); });
 
+let calls = 0;
 const call = (tool: string, args: Record<string, unknown>) =>
-  request(app).post(`/api/meta-toolkit/tools/${tool}/call`).set('Authorization', 'Bearer aw_k').send({ args });
+  request(app).post(`/api/meta-toolkit/tools/${tool}/call`).set('X-Forwarded-For', `10.0.0.${++calls}`).set('Authorization', 'Bearer aw_k').send({ args });
 const report = (args: Record<string, unknown>) =>
   call('call_meta_ads_insights_api', { object_type: 'account', fields: ['spend'], date_preset: 'last_7d', ...args });
 
@@ -70,6 +72,12 @@ describe.each(LISTS)('%s', (name, one, two) => {
     ['one name', one, [one]],
     ['names with commas', `${one}, ${two},`, [one, two]],
     ['a JSON list', JSON.stringify([one, two]), [one, two]],
+    // ENG-3705: some clients put the text in a list before they send it.
+    ['a list with one text', [`${one}, ${two}`], [one, two]],
+    ['a JSON list with one text', JSON.stringify([`${one},${two}`]), [one, two]],
+    ['a list with a JSON list', [JSON.stringify([one, two])], [one, two]],
+    ['a list with a JSON list of one name', [JSON.stringify([one])], [one]],
+    ['a list with a name and a JSON list of one name', [one, JSON.stringify([two])], [one, two]],
   ])('sent as %s asks Meta for the same report as a list', async (_how, text, list) => {
     const asText = await report({ [name]: text });
     const asList = await report({ [name]: list });
@@ -85,6 +93,10 @@ describe.each(LISTS)('%s', (name, one, two) => {
     ['text with an unknown name', 'planet', 'planet'],
     ['only a comma', ',', ','],
     ['a broken JSON list', '["age"', '[\\"age\\"'],
+    ['a list with only a comma', [','], ','],
+    ['a list with a broken JSON list', ['["age"'], '[\\"age\\"'],
+    ['a list with a number', [7], '7'],
+    ['a list with an empty name', [''], ''],
   ])('sent as %s is refused like a list', async (_how, text, shown) => {
     const res = await report({ [name]: text });
     expect(JSON.stringify(res.body)).toContain(`Invalid ${name === 'fields' ? 'insights fields' : name} requested: ${shown}`);
@@ -102,6 +114,13 @@ it.each(['breakdowns', 'action_breakdowns'])('%s that is neither a list nor text
   }
   expect(submitted).toEqual([]);
   expect(recordUsage).not.toHaveBeenCalled();
+});
+
+it.each(['breakdowns', 'action_breakdowns'])('%s refuses only the unknown name in a list with one text', async (name) => {
+  const good = name === 'breakdowns' ? 'age' : 'action_type';
+  const res = await report({ [name]: [`${good},planet`] });
+  expect(JSON.stringify(res.body)).toContain(`Invalid ${name} requested: planet. Allowed`);
+  expect(submitted).toEqual([]);
 });
 
 it.each([[undefined], [null], [''], ['[]'], [[]]])('no breakdown (%j) is still a report without one', async (value) => {
