@@ -32,6 +32,7 @@ import { syncMetaAdsCapability } from '../services/metaAdsCapabilitySync';
 import { reconcilePendingConversionsForUser } from '../services/metaConversionReconcile';
 import { isEvaluationUser } from '../services/evaluationPolicy';
 import { raiseMetaConnectionHandoff } from '../services/metaConnectionHandoff';
+import { noteMetaLoginGone } from '../mcp/metaLogin';
 
 const TAG = '[metaTokenRefreshCron]';
 
@@ -93,6 +94,7 @@ export async function runMetaTokenRefresh(): Promise<MetaTokenRefreshCronSummary
       ? raw.filter((acc: any) => acc && acc.platform && acc.account_id && acc.config)
       : [];
 
+    const askedLogins = new Set<string>();
     for (const account of accounts) {
       if (!isMetaAdAccount(account)) continue;
 
@@ -135,6 +137,14 @@ export async function runMetaTokenRefresh(): Promise<MetaTokenRefreshCronSummary
             error: result.error || 'unknown error',
           });
           if (raised) summary.handoffsRaised++;
+          // ENG-3704: Meta may have ended the login before its stored end date. Mark it, so the account lists and
+          // zoma_status ask for a reconnect now instead of on that date.
+          // One question per login: the mark covers every ad account saved from it.
+          const { access_token: login, needs_reconnect: marked } = account.config as { access_token: string; needs_reconnect?: boolean };
+          if (!marked && !askedLogins.has(login)) {
+            askedLogins.add(login);
+            await noteMetaLoginGone({ success: false, error: result.error }, user.userId, async () => account);
+          }
         }
       } catch (error) {
         // ensureFreshMetaAdAccountToken does not throw, but guard anyway.
