@@ -249,10 +249,11 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
       { name: 'list_meta_ads_campaigns', inputSchema: { type: 'object' } },
       { name: 'meta_ads_write', inputSchema: { type: 'object', properties: { confirm: { type: 'boolean' } } } as { type: string } },
       { name: 'meta_list_catalogs', inputSchema: { type: 'object' } },
+      { name: 'ads_library_search', inputSchema: { type: 'object' } },
     ]);
     const res = await rpc({ jsonrpc: '2.0', id: 9, method: 'tools/list' }, 'Bearer t').expect(200);
     // Every tool other clients get (minus ones no customer can use); confirming tools also take approval_code.
-    expect(res.body.result.tools.map((t: { name: string }) => t.name)).toEqual(['list_meta_ads_campaigns', 'meta_ads_write']);
+    expect(res.body.result.tools.map((t: { name: string }) => t.name)).toEqual(['list_meta_ads_campaigns', 'meta_ads_write', 'meta_list_catalogs']);
     expect(res.body.result.tools[0].annotations.readOnlyHint).toBe(true);
     expect(res.body.result.tools[1].inputSchema.properties.approval_code).toEqual(expect.objectContaining({ type: 'string' }));
   });

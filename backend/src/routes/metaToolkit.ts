@@ -24,7 +24,7 @@ import { databricksToolView } from '../mcp/zomaDatabricksOrigin';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
 import { recordAgentPageRead, recordToolListRead } from '../services/signupAttributionService';
 import { recordMcpConnectionAttempt } from '../services/mcpUsageEventsService';
-import { metaCatalogsEnabledForUserId, metaCatalogsOnForEveryone } from '../mcp/zomaCatalogAccess';
+import { metaCatalogsOfferedTo, metaCatalogsOnForEveryone } from '../mcp/zomaCatalogAccess';
 import { rateLimiter } from '../middleware/rateLimiter';
 import { buildMcpAuthChallenge, getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } from '../mcp/oauth/authChallenge';
 import { validateRef } from '../services/journeyAttribution';
@@ -146,7 +146,7 @@ export function toolkitManifest(
  * ENG-3155: the measurement report tools are listed when the flag is on or this caller is allowlisted.
  */
 async function toolsFor(caller: { userId: string; databricksOrigin?: boolean; directoryClient?: ZomaDirectoryClient }) {
-  const [reports, catalogs] = await Promise.all([measurementReportsEnabledForUserId(caller.userId), metaCatalogsEnabledForUserId(caller.userId)]);
+  const [reports, catalogs] = await Promise.all([measurementReportsEnabledForUserId(caller.userId), metaCatalogsOfferedTo(caller)]);
   const tools = toolkitManifest(reports, catalogs, xAdsMediaEnabledForUser(caller.userId), linkedInAdsOfferedTo(caller));
   return caller?.databricksOrigin ? databricksToolView(tools) : tools;
 }
@@ -270,7 +270,8 @@ function argumentsBesideArgs(toolName: string, body: Record<string, unknown>): R
   const { args, session_id: _sessionId, ...beside } = body;
   if (!Object.keys(beside).length) return {};
   // Every tool any caller can be offered: this only names arguments, the gateway still decides who may call what.
-  const tools = toolkitManifest(true, true, true);
+  // The Databricks view adds approval_code (ENG-3603); the gateway drops it for everyone else.
+  const tools = databricksToolView(toolkitManifest(true, true, true));
   const advertised = tools.find((tool) => tool.name === toolName)?.inputSchema?.properties ?? {};
   const known = new Set(tools.flatMap((tool) => Object.keys(tool.inputSchema?.properties ?? {})));
   const bodyIsArguments = !args || typeof args !== 'object';

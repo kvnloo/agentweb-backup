@@ -62,6 +62,7 @@ jest.mock('../services/linkedInAdsService', () => ({
 import express from 'express';
 import request from 'supertest';
 import metaToolkitRoutes from '../routes/metaToolkit';
+import { isCatalogGatedTool } from '../mcp/zomaUnavailableTools';
 import * as linkedInAdsService from '../services/linkedInAdsService';
 
 const app = express();
@@ -103,7 +104,9 @@ describe('LinkedIn is held back from directories still reviewing Zoma', () => {
     const held = await toolNames(auth);
     const open = await toolNames(CLAUDE_CODE);
     expect(open).toEqual(expect.arrayContaining(['linkedin_ads_read', 'linkedin_ads_write']));
-    expect(held).toEqual(open.filter((n) => !n.startsWith('linkedin_ads_')));
+    // Product catalogs are held back too: they were added after the submission (zomaMetaCatalogToolsList.test.ts).
+    expect(open).toContain('meta_list_catalogs');
+    expect(held).toEqual(open.filter((n) => !n.startsWith('linkedin_ads_') && !isCatalogGatedTool(n)));
     expect(JSON.stringify((await rpc(auth, 'tools/list')).body)).not.toMatch(LINKEDIN);
 
     expect((await rpc(auth, 'initialize').expect(200)).body.result.instructions).not.toMatch(LINKEDIN);
