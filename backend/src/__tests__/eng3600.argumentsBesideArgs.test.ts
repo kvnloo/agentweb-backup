@@ -11,7 +11,16 @@ const mockDispatch = jest.fn();
 jest.mock('../services/agentApiKeyService', () => ({
   agentApiKeyService: { validateKey: jest.fn().mockResolvedValue({ userId: 'fixture-user', keyId: 'fixture-key' }) },
 }));
-jest.mock('../mcp/oauth/oauthService', () => ({ mcpOAuthService: { validateAccessToken: jest.fn() } }));
+jest.mock('../mcp/oauth/oauthService', () => ({
+  mcpOAuthService: {
+    validateAccessToken: jest.fn().mockResolvedValue({ userId: 'fixture-user', clientId: 'dbx-client' }),
+    getClient: jest.fn().mockResolvedValue({ clientId: 'dbx-client', redirectUris: ['https://acme.cloud.databricks.com/login/oauth/http.html'] }),
+  },
+}));
+jest.mock('../mcp/zomaApprovalStore', () => ({
+  ...jest.requireActual('../mcp/zomaApprovalStore'),
+  defaultZomaApprovalStore: () => ({ putPending: async () => false, get: async () => null }),
+}));
 jest.mock('../services/connectedAccountsDb', () => ({
   getAccountsByUserIdIncludingOrgShared: jest.fn().mockResolvedValue(['111', '222'].map((id) => (
     { platform: 'meta', account_id: id, config: { account_type: 'ad_account', ad_account_id: id, access_token: 'fixture-meta-token', granted_scopes: ['ads_read', 'ads_management'] } }
@@ -54,6 +63,7 @@ jest.mock('../mcp/metaToolkitWrites', () => {
 
 import router from '../routes/metaToolkit';
 import { agentModeService } from '../services/agentModeService';
+import { approvalCode, defaultDatabricksApprovalDeps } from '../mcp/zomaDatabricksApproval';
 
 const app = express();
 app.use(express.json());
@@ -108,6 +118,32 @@ describe('ENG-3600 arguments beside `args`', () => {
   it('fields the tool does not advertise are still not passed on', async () => {
     await call('meta_ads_read', { args: { entity_type: 'CAMPAIGN', action: 'LIST', account_id: '222' }, toString: 'odd-x', client_id: 'client-x' }).expect(200);
     expect(JSON.stringify(metaCall.mock.calls[0])).not.toMatch(/odd-x|client-x/);
+  });
+
+  // ENG-3603: only a Databricks caller is offered approval_code, so the plain tool list does not name it.
+  describe('approval_code beside args, from Databricks', () => {
+    const raise = { ...pause, params: { daily_budget: 5000 } };
+    const databricks = (body: object) =>
+      request(app).post('/api/meta-toolkit/tools/meta_ads_write/call').set('Authorization', 'Bearer dbx-token').send(body);
+    const preview = async () => {
+      const res = await databricks({ args: raise }).expect(200);
+      expect(res.body.result).toMatchObject({ status: 'PREVIEW', approval_required: true });
+      return res.body.result.preview_token as string;
+    };
+
+    it('a valid code sends the change', async () => {
+      const token = await preview();
+      const code = approvalCode(defaultDatabricksApprovalDeps.secret(), 'fixture-user', token);
+      await databricks({ args: raise, confirm: true, preview_token: token, approval_code: code }).expect(200);
+      expect(mockDispatch).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([['no code', {}], ['a made-up code', { approval_code: 'ZA-0000-0000' }]])('%s changes nothing', async (_name, extra) => {
+      const res = await databricks({ args: raise, confirm: true, preview_token: await preview(), ...extra });
+      expect(JSON.stringify(res.body)).toContain('approval');
+      expect(res.body.result?.success).not.toBe(true);
+      expect(mockDispatch).not.toHaveBeenCalled();
+    });
   });
 
   // ENG-3736 (Opslane run 3629): a filter the tool doesn't take was dropped here, so the answer covered the whole account.
