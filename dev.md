@@ -1,3 +1,16 @@
+## ENG-3765: catalog health and diagnostics no longer stop at the first page without saying so (2026-12-25)
+
+- `meta_get_dynamic_ads_health` and `meta_get_catalog_data_sources` read every page of a catalog's product sets, feeds, event sources and issues (`readAllPages`). They read only the first 100 of each before, and reported 100 as the total.
+- `meta_get_catalog_diagnostics` still returns 25 issues, or `limit`, and now sets `truncated` with a note when Meta has more, like the other catalog lists.
+
+## ENG-3764: an A/B test or lift study without a start time can be confirmed (2026-12-25)
+
+`ads_experiment_abtest_create_test` and `ads_experiment_lift_create_test` start 24 hours from now when `start_time` is left out. That default was counted again on the confirm. The start time is part of what the `preview_token` is tied to, so every confirm after the preview's own second got `PREVIEW_MISMATCH`.
+
+- The confirm now counts the default from the time of the preview, which the token carries (`previewedAt` in `zomaWriteGuard.ts`). The study starts when the preview said it would.
+- A token with an altered time still doesn't match its signature.
+- A new time-based default in any previewed Zoma tool should use `previewedAt`, or stay out of the fingerprint as the X Ads line item dates do.
+
 ## ENG-3763: a very long email address no longer holds up the server (2026-12-25)
 
 The usual email pattern takes seconds on an address of 80,000 characters, and Node does nothing else meanwhile. `isValidEmail` in `routes/leadMagnet.ts` (public, no login) and `normalizeEmail` in `mcp/metaToolkitAudienceSources.ts` now check for 254 characters first. Up to 254 characters nothing changes. The lead-magnet call also answers 400 for an address that is not text.
