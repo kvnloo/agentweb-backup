@@ -6,7 +6,7 @@ export const META_TOOLKIT_BUC_THRESHOLD_PCT = 90;
 /** Under 30 seconds, so a client that gives up at 30 still gets the answer instead of calling again (ENG-3680). */
 export const META_TOOLKIT_MAX_BACKOFF_MS = 20_000;
 const context = new AsyncLocalStorage<{
-  write: boolean; writeSent?: boolean; writeAccepted?: boolean; retried: boolean; limited?: ReturnType<typeof limitedResult>; limitError?: () => Error;
+  write: boolean; writeSent?: boolean; writeAccepted?: boolean; retried: boolean; waiting?: Promise<void>; limited?: ReturnType<typeof limitedResult>; limitError?: () => Error;
   sleep: (ms: number) => Promise<void>;
 }>();
 /** Meta's HTTP status for a limited call. A symbol, so it stays out of the JSON answer the agent gets (ENG-3638). */
@@ -50,10 +50,12 @@ async function retryAllowed(headers: any, data: any, status?: number, mutating =
     ? { ...limited, message: `${limited.message} This write was not retried and may have executed; verify its state before trying again.` }
     : limited;
   state.limitError = () => limitError(limited.message, data?.error?.code);
-  if (write || state.retried) throw state.limitError();
+  if (write || (state.retried && !state.waiting)) throw state.limitError();
   state.retried = true;
-  await state.sleep(Math.min(META_TOOLKIT_MAX_BACKOFF_MS, limited.retryAfterSeconds * 1000));
-  state.limited = undefined;
+  // ENG-3683: reads that are limited at the same time share this one wait, then each is tried once more.
+  state.waiting ??= state.sleep(Math.min(META_TOOLKIT_MAX_BACKOFF_MS, limited.retryAfterSeconds * 1000))
+    .finally(() => { state.limited = undefined; state.waiting = undefined; });
+  await state.waiting;
   return true;
 }
 function graph(url?: string) { try { return new URL(url ?? '').hostname === 'graph.facebook.com'; } catch { return false; } }
@@ -69,8 +71,9 @@ async function axiosRetry(config: { method?: string; url?: string }, response?: 
 }
 /** Attach toolkit backoff to an axios instance; requests outside toolkit context are untouched. */
 export function attachMetaToolkitBackoff<T extends typeof axios | ReturnType<typeof axios.create>>(client: T): T {
-  client.interceptors.request.use(config => {
+  client.interceptors.request.use(async config => {
     const state = context.getStore();
+    if (state?.waiting && graph(config.url)) await state.waiting;
     if (state?.limited && graph(config.url)) throw state.limitError!();
     if (state && graph(config.url) && mutates(config.method, config.url)) state.writeSent = true;
     return config;
@@ -97,6 +100,7 @@ if (typeof axios?.interceptors?.request?.use === 'function' && typeof axios.inte
  */
 export async function toolkitMetaFetch(url: string, options: { timeoutMs?: number; onlyRefusals?: boolean } = {}): Promise<Response> {
   const state = context.getStore();
+  if (state?.waiting && graph(url)) await state.waiting;
   if (state?.limited && graph(url)) throw state.limitError!();
   const response = await (options.timeoutMs ? fetch(url, { signal: AbortSignal.timeout(options.timeoutMs) }) : fetch(url));
   if (!context.getStore() || !graph(url)) return response;
