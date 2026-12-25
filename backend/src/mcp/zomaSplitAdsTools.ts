@@ -122,6 +122,31 @@ export function resolveSplitAdsToolCall(name: string, args: any): string | null 
   return tool.legacy;
 }
 
+/** Where a client may put the id a Meta read is about: its own argument, or Meta's name for it (our answers use that too). */
+const META_READ_IDS: Array<[id: string, names: string[]]> = [
+  ['campaign_id', ['campaign_id']],
+  ['ad_set_id', ['ad_set_id', 'adset_id']],
+  ['ad_id', ['ad_id']],
+];
+
+/**
+ * ENG-3724: the arguments of a Meta read with campaign_id, ad_set_id and ad_id where the read looks for them. An id inside
+ * params, or named adset_id, was ignored, so the answer covered the whole account. Any other tool or action is unchanged.
+ */
+export function withMetaReadIds<T extends Record<string, any> | undefined>(legacyTool: string, args: T): T {
+  if (legacyTool !== META_MARKETING_API_TOOL || !args || !BY_NAME.get(META_ADS_READ_TOOL)?.actions.includes(String(args.action ?? ''))) return args;
+  const params = args.params && typeof args.params === 'object' ? args.params : {};
+  const found: Record<string, string> = {};
+  for (const [id, names] of META_READ_IDS) {
+    const sent = names.flatMap((n) => [args[n], params[n]]).flat().filter((v) => v !== undefined && v !== null && v !== '' && v !== false);
+    if (!sent.every((v) => typeof v === 'string' || typeof v === 'number')) throw new MetaToolkitRefusal(`${id} must be one id, as text.`);
+    const ids = [...new Set(sent.map((v) => String(v).trim()))];
+    if (ids.length > 1) throw new MetaToolkitRefusal(`A Meta read takes one ${id}, and this call has ${ids.length} different ones. Make one call for each.`);
+    if (ids.length) [found[id]] = ids;
+  }
+  return { ...args, ...found };
+}
+
 /**
  * One advertised definition for a split tool, derived from the legacy tool's narrowed definition:
  * the action enum is the tool's own set, `entities` (when given) narrows entity_type, and a read

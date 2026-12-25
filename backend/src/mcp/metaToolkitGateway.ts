@@ -25,7 +25,7 @@ import {
 import { recordMcpToolFailed, recordMcpToolUse, recordMcpWriteExecuted, type McpAuthMethod } from '../services/mcpUsageEventsService';
 import { failedCallReason, unconfirmedReason } from './zomaWriteGuard';
 import { executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
-import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall } from './zomaSplitAdsTools';
+import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall, withMetaReadIds } from './zomaSplitAdsTools';
 import { isSignalsRead } from './metaToolkitSignals';
 import { RateLimiter } from '../middleware/rateLimiter';
 import { effectiveApiKeyScopes, findScopeDenial } from './server/apiKeyScopes';
@@ -729,7 +729,8 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     advertised = { ...advertised, args: rest };
   }
   const legacyToolName = resolveSplitAdsToolCall(advertised.toolName, advertised.args);
-  const request = legacyToolName ? { ...advertised, toolName: legacyToolName } : advertised;
+  const dispatchName = legacyToolName ?? advertised.toolName;
+  const request = { ...advertised, toolName: dispatchName, args: withMetaReadIds(dispatchName, advertised.args) };
   const toolName = advertised.toolName;
   // ENG-3226: a tool no customer can use today (Meta permission not granted) is refused before any Meta call
   // or metering, on every client (Databricks included, so it is not told to switch clients), with the reason instead of Meta's raw permission error.
