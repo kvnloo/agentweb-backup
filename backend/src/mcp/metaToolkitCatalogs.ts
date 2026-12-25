@@ -21,7 +21,7 @@
  */
 
 import { metaFailureReason } from '../utils/metaErrorDetail';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, UNUSABLE_ANSWER } from './metaToolkitErrors';
 
 export const META_CATALOG_TOOL_NAMES = [
   'meta_list_catalogs', 'meta_list_products', 'meta_list_product_sets', 'meta_list_product_feeds',
@@ -117,7 +117,7 @@ function parseLimit(raw: unknown): string {
 
 /** ENG-3367: a response with no row list is a failed read, not a catalog with nothing wrong. Rows that are not objects are dropped. */
 function catalogRows(res: any): any[] {
-  if (!Array.isArray(res?.data)) throw new MetaToolkitRefusal('Could not read catalogs from Meta: Meta request failed.');
+  if (!Array.isArray(res?.data)) throw new MetaToolkitRefusal('Could not read catalogs from Meta: Meta request failed.', UNUSABLE_ANSWER);
   return res.data.filter((row: any) => row && typeof row === 'object');
 }
 
