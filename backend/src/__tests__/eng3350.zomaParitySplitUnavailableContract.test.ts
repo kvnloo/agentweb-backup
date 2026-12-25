@@ -131,10 +131,10 @@ describe('ENG-3350 unavailable tools contract', () => {
     }
   });
 
-  it('catalog tools open when catalogs are enabled; ad library never does', () => {
+  it('catalog tools open when catalogs are enabled; ad library and feed rule delete never do', () => {
     for (const name of ZOMA_UNAVAILABLE_TOOLS) {
       const open = zomaUnavailableToolMessage(name, true) === null;
-      expect(open).toBe(isCatalogGatedTool(name));
+      expect(open).toBe(isCatalogGatedTool(name) && name !== 'meta_feed_rule_delete');
     }
     expect(zomaUnavailableToolMessage('ads_library_search', true)).not.toBeNull();
   });
