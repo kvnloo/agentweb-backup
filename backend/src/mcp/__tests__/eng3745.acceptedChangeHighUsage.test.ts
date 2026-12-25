@@ -89,6 +89,14 @@ describe('a new creative at 95% usage', () => {
     expect(recordFailure).not.toHaveBeenCalled();
   });
 
+  it('returns the ID as UNCONFIRMED when Meta limits the read after it', async () => {
+    answers = [{ status: 200, body: { id: '77' }, usage: 95 }, refusal(17)];
+    const answer = await call(creative);
+    expect(answer).toContain('"creative_id":"77"');
+    expect(answer).toContain('"verification":"UNCONFIRMED"');
+    expect(sent.filter((s) => s.method === 'POST')).toHaveLength(1);
+  });
+
   it('says why Meta refused it when that is not the rate limit', async () => {
     answers = [refusal(100)];
     const answer = await call(creative);
@@ -114,7 +122,7 @@ describe('the backoff around a change', () => {
     expect(sent).toHaveLength(1);
   });
 
-  it('still warns when the read after an accepted change is refused for the rate limit', async () => {
+  it('still warns when the tool gives no answer because the read after an accepted change is limited', async () => {
     answers = [{ status: 200, body: { id: '9' }, usage: 95 }, refusal(17)];
     const answer: any = await withMetaToolkitBackoff(true, sleep, async () => { await change(); return read(); });
     expect(answer.message).toContain('may have executed; verify its state');
