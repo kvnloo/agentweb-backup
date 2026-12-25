@@ -439,6 +439,14 @@ function refuseUnappliedCreativeSettings(params: any) {
   check(params, CREATIVE_PARAMS, 'A creative', ['video_url', 'status']);
   if (Array.isArray(params.carousel_cards)) params.carousel_cards.forEach((card: any, i: number) => check(card, CARD_PARAMS, `carousel_cards[${i}]`));
   if (Array.isArray(params.placement_assets)) params.placement_assets.forEach((asset: any, i: number) => check(asset, PLACEMENT_PARAMS, `placement_assets[${i}]`));
+
+  // These two shapes take their media (and a carousel its headlines) per card or asset; the same setting beside them was dropped.
+  if (MetaService.isMultiVariantCreative(params)) return; // refuses such a mix itself
+  for (const [list, beside] of [['carousel_cards', ['title', 'description', 'image_hash', 'image_url']], ['placement_assets', ['image_hash', 'image_url']]] as const) {
+    if (!Array.isArray(params[list]) || params[list].length === 0) continue;
+    const dropped = beside.filter((key) => params[key]);
+    if (dropped.length) throw new MetaToolkitRefusal(`A creative with ${list} can't also set: ${dropped.join(', ')}. Set it on each entry of ${list} instead. Nothing was created.`);
+  }
 }
 
 /** Video status as a refusal the agent can read, not an opaque 500. */

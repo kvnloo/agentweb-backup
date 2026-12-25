@@ -49,6 +49,9 @@ describe('ENG-3735 creative settings are applied or refused, never dropped', () 
     ['an ad set', { ...IMAGE, ad_set_id: '9' }, /Not allowed: ad_set_id/],
     ["a card's own button", { ...IMAGE, image_hash: undefined, carousel_cards: [CARDS[0], { ...CARDS[1], call_to_action_type: 'SHOP_NOW' }] }, /carousel_cards\[1\] can set only: .*Not allowed: call_to_action_type/],
     ["a placement's own headline", { ...IMAGE, image_hash: undefined, placement_assets: [{ ...PLACEMENTS[0], title: 'x' }, PLACEMENTS[1]] }, /placement_assets\[0\] can set only: .*Not allowed: title/],
+    ['a headline beside carousel cards', { ...IMAGE, image_hash: undefined, carousel_cards: CARDS }, /carousel_cards can't also set: title\. Set it on each entry/],
+    ['a description and an image beside carousel cards', { ...IMAGE, title: undefined, description: 'd1', carousel_cards: CARDS }, /can't also set: description, image_hash\./],
+    ['an image beside placement assets', { ...IMAGE, placement_assets: PLACEMENTS }, /placement_assets can't also set: image_hash\./],
   ])('refuses %s and sends nothing to Meta', async (_what, params, message) => {
     const { call } = setup();
     await expect(call('CREATE', params)).rejects.toThrow(message);
