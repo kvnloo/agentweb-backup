@@ -19,6 +19,7 @@
 import { getJwtSecret } from '../config/jwt';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
+import { readAllPages } from './metaToolkitPaging';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
@@ -218,7 +219,7 @@ export async function runMetaEventSourceTool(
   let pixelsCache: Map<string, any> | null = null;
   const accountPixels = async () => {
     if (!pixelsCache) {
-      pixelsCache = new Map(list(await read(`${account}/adspixels`, { fields: PIXEL_FIELDS, limit: '100' })).map((p: any) => [String(p?.id), p]));
+      pixelsCache = new Map(list(await readAllPages(read, `${account}/adspixels`, { fields: PIXEL_FIELDS, limit: '100' })).map((p: any) => [String(p?.id), p]));
     }
     return pixelsCache;
   };
@@ -248,7 +249,7 @@ export async function runMetaEventSourceTool(
     }
     return { state: events !== null && events > 0 ? 'ACTIVE' : base, events_last_24h: events };
   };
-  const connected = async (catalogId: string) => list(await read(`${catalogId}/external_event_sources`, { fields: EVENT_SOURCE_FIELDS, limit: '100' }))
+  const connected = async (catalogId: string) => list(await readAllPages(read, `${catalogId}/external_event_sources`, { fields: EVENT_SOURCE_FIELDS, limit: '100' }))
     .map((s: any) => ({ id: String(s?.id ?? ''), name: s?.name ?? null }));
   const catalogsOf = async (pixelId: string) => {
     const out: Array<{ catalog_id: string; name: unknown }> = [];
