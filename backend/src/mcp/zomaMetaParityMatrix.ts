@@ -11,7 +11,7 @@
  * rejects missing names and abbreviated catalog aliases.
  *
  * `covered` means the tool works where it is offered. The catalog tools and ads_get_pages_for_business
- * are offered only where zomaCatalogAccess.ts allows (AgentWeb admins, until Meta App Review).
+ * are offered where zomaCatalogAccess.ts allows (everyone, except in a directory still reviewing Zoma).
  *
  * Pure data. No provider calls, no persistence, no change to tool behavior or scopes.
  */
