@@ -42,6 +42,13 @@ describe('ENG-3762 X post length', () => {
     expect(() => post(ch.repeat(141))).toThrow('text must be 1-280 characters.');
   });
 
+  it('refuses a very long run of full stops in a link without holding up the server', () => {
+    const started = Date.now();
+    expect(xPostLength(`https://example.com/${'.'.repeat(200_000)}a`)).toBe(23);
+    expect(() => post(`https://example.com/${'.'.repeat(200_000)}`)).toThrow('text must be 1-280 characters.');
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
   it('leaves the website card headline as it was', () => {
     const card = (headline: string) => validateXAdsWriteShape(
       { entity_type: 'AD_POST', action: 'CREATE', text: 'Hi', media_keys: ['3_111'], website_url: 'https://example.com', headline }, 'USD', true,

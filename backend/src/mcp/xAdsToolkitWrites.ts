@@ -282,7 +282,8 @@ const X_POST_SINGLE = /[\u0000-\u10FF\u2000-\u200D\u2010-\u201F\u2032-\u2037]/;
 export function xPostLength(text: string): number {
   const plain = text.normalize('NFC')
     // A full stop or bracket that ends the sentence is not part of the link; a bracket opened inside the link is.
-    .replace(X_POST_LINK, (link) => '0'.repeat(X_POST_LINK_CHARS) + ((link.includes('(') ? /[.,:;!?'[\]]*$/ : /[.,:;!?')[\]]*$/).exec(link)?.[0] ?? ''))
+    // The lookbehind keeps a very long run of full stops from being read again from each of its characters.
+    .replace(X_POST_LINK, (link) => '0'.repeat(X_POST_LINK_CHARS) + ((link.includes('(') ? /(?<![.,:;!?'[\]])[.,:;!?'[\]]+$/ : /(?<![.,:;!?')[\]])[.,:;!?')[\]]+$/).exec(link)?.[0] ?? ''))
     .replace(X_POST_EMOJI, '00');
   return [...plain].reduce((n, ch) => n + (X_POST_SINGLE.test(ch) ? 1 : 2), 0);
 }
