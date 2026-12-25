@@ -59,9 +59,10 @@ describe('ENG-2288 Meta Toolkit HTTP routes', () => {
 
   it('GET /tools shows a Databricks-origin caller every tool other clients get (stage 2 parity)', async () => {
     mockAuthenticate.mockResolvedValue({ userId: 'u1', authMethod: 'oauth', databricksOrigin: true });
-    mockManifest.mockReturnValueOnce([{ name: 'list_meta_ads_campaigns' }, { name: 'meta_ads_write' }, { name: 'meta_list_catalogs' }] as unknown as [{ name: string }]);
+    // The Ad Library is listed to nobody; product catalogs are, on Databricks too.
+    mockManifest.mockReturnValueOnce([{ name: 'list_meta_ads_campaigns' }, { name: 'meta_ads_write' }, { name: 'meta_list_catalogs' }, { name: 'ads_library_search' }] as unknown as [{ name: string }]);
     const res = await request(app).get('/api/meta-toolkit/tools').set('Authorization', 'Bearer t').expect(200);
-    expect(res.body.tools.map((t: { name: string }) => t.name)).toEqual(['list_meta_ads_campaigns', 'meta_ads_write']);
+    expect(res.body.tools.map((t: { name: string }) => t.name)).toEqual(['list_meta_ads_campaigns', 'meta_ads_write', 'meta_list_catalogs']);
   });
 
   it('POST call maps auth errors to their status (401/403)', async () => {

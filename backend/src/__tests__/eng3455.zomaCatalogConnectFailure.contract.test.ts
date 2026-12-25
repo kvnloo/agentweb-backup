@@ -32,8 +32,8 @@ import {
   type ZomaConnectFailureStore,
 } from '../mcp/zomaConnectFailure';
 
-const OFF = {} as NodeJS.ProcessEnv;
-const ON = { ZOMA_META_CATALOGS: 'on' } as NodeJS.ProcessEnv;
+const OFF = { ZOMA_META_CATALOGS: 'off' } as NodeJS.ProcessEnv;
+const ON = {} as NodeJS.ProcessEnv;
 const FIVE_MIN = 5 * 60 * 1000;
 const T0 = Date.parse('2027-02-10T12:00:00Z');
 
@@ -53,16 +53,16 @@ afterEach(() => errorLog.mockRestore());
 // ---------------------------------------------------------------------------------------------
 
 describe('metaCatalogsOnForEveryone', () => {
-  it.each(['on', 'ON', 'On', ' on ', 'on\n'])('ZOMA_META_CATALOGS=%p is on', (value) => {
+  it.each(['on', 'true', '1', 'yes', '', 'offf', 'o ff'])('ZOMA_META_CATALOGS=%p is on', (value) => {
     expect(metaCatalogsOnForEveryone({ ZOMA_META_CATALOGS: value })).toBe(true);
   });
 
-  it.each(['', 'off', 'true', '1', 'yes', 'enabled', 'o n', 'on!'])('ZOMA_META_CATALOGS=%p is off', (value) => {
+  it.each(['off', 'OFF', ' Off ', 'off\n', 'false', '0', 'no'])('ZOMA_META_CATALOGS=%p is off', (value) => {
     expect(metaCatalogsOnForEveryone({ ZOMA_META_CATALOGS: value })).toBe(false);
   });
 
-  it('is off when the variable is not set', () => {
-    expect(metaCatalogsOnForEveryone({})).toBe(false);
+  it('is on when the variable is not set (Meta App Review passed 2026-12-25)', () => {
+    expect(metaCatalogsOnForEveryone({})).toBe(true);
   });
 });
 
@@ -246,10 +246,13 @@ describe('metaMarketingScopesFor', () => {
     expect(out).toEqual(answer ? ['ads_read', 'business_management', 'catalog_management'] : ['ads_read']);
   });
 
-  it('with the default gate: an admin gets the scopes, a customer does not', async () => {
+  it('with the default gate and catalogs switched off: an admin gets the scopes, a customer does not', async () => {
+    process.env.ZOMA_META_CATALOGS = 'off';
     mockedDb.getUserByIdConsistent.mockImplementation(async (id: string) => ({ isAdmin: id === 'admin' }));
     expect(await metaMarketingScopesFor('admin', ['ads_read'])).toEqual(['ads_read', 'business_management', 'catalog_management']);
     expect(await metaMarketingScopesFor('customer', ['ads_read'])).toEqual(['ads_read']);
+    delete process.env.ZOMA_META_CATALOGS;
+    expect(await metaMarketingScopesFor('customer', ['ads_read'])).toEqual(['ads_read', 'business_management', 'catalog_management']);
   });
 });
 

@@ -18,6 +18,14 @@
 
 export type ZomaDirectoryClient = 'claude' | 'chatgpt';
 
+/**
+ * App directories whose review of Zoma is still open. Tools added after the submission (LinkedIn Ads, Meta product
+ * catalogs) are held back from callers connected from them, so the reviewers see the tool list they scanned. Every
+ * other client (Claude Code, Cursor, Codex, Copilot, Databricks, Zoma tokens) gets them. Remove a directory once its
+ * verdict is in. Claude directory: submitted 2026-12-14. ChatGPT app directory: submitted 2026-12-16.
+ */
+export const DIRECTORIES_IN_REVIEW: ReadonlySet<ZomaDirectoryClient> = new Set<ZomaDirectoryClient>(['claude', 'chatgpt']);
+
 const CLAUDE_HOSTS = new Set(['claude.ai', 'claude.com']);
 const CLAUDE_CALLBACK_PATH = '/api/mcp/auth_callback';
 const CHATGPT_HOST = 'chatgpt.com';

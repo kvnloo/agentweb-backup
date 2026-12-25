@@ -1,6 +1,6 @@
 /**
- * Meta product catalogs in Zoma: on for AgentWeb admins (Meta App Review screencast) or everyone with
- * ZOMA_META_CATALOGS=on; Zoma's Meta connect asks admins for the catalog permissions; a call without them
+ * Meta product catalogs in Zoma: on for everyone (ZOMA_META_CATALOGS=off: admins only), held back from the
+ * directories still reviewing Zoma; only a catalog tool's reconnect link asks for the catalog permissions; a call without them
  * says how to fix it; meta_catalog_delete is preview → confirm, in-use guarded and verified.
  */
 jest.mock('../services/agentApiKeyService', () => ({ agentApiKeyService: { validateKey: jest.fn() } }));
@@ -18,10 +18,11 @@ jest.mock('../services/evaluationPolicy', () => ({ enforceEvaluationTool: jest.f
 
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitManifest';
+import { ZomaNotReadyError } from '../mcp/zomaOnboarding';
 import { runMetaCatalogFeedTool, type MetaCatalogFeedDeps } from '../mcp/metaToolkitCatalogFeeds';
 import {
   __resetMetaCatalogAccessCache, isMetaCatalogReconnectRefusal, metaCatalogReconnectMessage,
-  metaCatalogsEnabledForUserId, metaMarketingScopesFor,
+  metaCatalogsEnabledForUserId, metaCatalogsOfferedTo, metaMarketingScopesFor,
 } from '../mcp/zomaCatalogAccess';
 import { ZOMA_UNAVAILABLE_TOOLS, withoutUnavailableTools, zomaUnavailableToolMessage } from '../mcp/zomaUnavailableTools';
 import { zomaErrorNextStep } from '../mcp/zomaNextStep';
@@ -34,43 +35,55 @@ const NOW = Date.parse('2026-12-08T12:00:00Z');
 
 beforeEach(() => __resetMetaCatalogAccessCache());
 
+const OFF = { ZOMA_META_CATALOGS: 'off' } as NodeJS.ProcessEnv;
+
 describe('who gets the catalog tools', () => {
   const admin = async () => ({ isAdmin: true });
   const customer = async () => ({ isAdmin: false });
 
-  it('AgentWeb admins only, until ZOMA_META_CATALOGS=on', async () => {
-    expect(await metaCatalogsEnabledForUserId('a', {}, admin)).toBe(true);
-    expect(await metaCatalogsEnabledForUserId('c', {}, customer)).toBe(false);
-    expect(await metaCatalogsEnabledForUserId('c', { ZOMA_META_CATALOGS: 'on' }, customer)).toBe(true);
-    expect(await metaCatalogsEnabledForUserId('c', { ZOMA_META_CATALOGS: 'true' }, customer)).toBe(false); // only "on"
-    expect(await metaCatalogsEnabledForUserId(undefined, {})).toBe(false);
-    expect(await metaCatalogsEnabledForUserId('x', {}, async () => undefined)).toBe(false);
+  it('everyone; with ZOMA_META_CATALOGS=off, AgentWeb admins only', async () => {
+    expect(await metaCatalogsEnabledForUserId('a', OFF, admin)).toBe(true);
+    expect(await metaCatalogsEnabledForUserId('c', OFF, customer)).toBe(false);
+    expect(await metaCatalogsEnabledForUserId('c', {}, customer)).toBe(true);
+    expect(await metaCatalogsEnabledForUserId(undefined, OFF)).toBe(false);
+    expect(await metaCatalogsEnabledForUserId('x', OFF, async () => undefined)).toBe(false);
   });
 
   it('a non-admin with zomaMetaCatalogs (the App Review reviewer login) gets them; the flag must be exactly true', async () => {
-    expect(await metaCatalogsEnabledForUserId('r', {}, async () => ({ isAdmin: false, zomaMetaCatalogs: true }))).toBe(true);
-    expect(await metaCatalogsEnabledForUserId('s', {}, async () => ({ isAdmin: false, zomaMetaCatalogs: false }))).toBe(false);
-    expect(await metaCatalogsEnabledForUserId('t', {}, async () => ({ zomaMetaCatalogs: 'true' as unknown as boolean }))).toBe(false);
+    expect(await metaCatalogsEnabledForUserId('r', OFF, async () => ({ isAdmin: false, zomaMetaCatalogs: true }))).toBe(true);
+    expect(await metaCatalogsEnabledForUserId('s', OFF, async () => ({ isAdmin: false, zomaMetaCatalogs: false }))).toBe(false);
+    expect(await metaCatalogsEnabledForUserId('t', OFF, async () => ({ zomaMetaCatalogs: 'true' as unknown as boolean }))).toBe(false);
   });
 
   it('a failed user read fails closed and is not cached', async () => {
     const load = jest.fn().mockRejectedValueOnce(new Error('dynamo down')).mockResolvedValueOnce({ isAdmin: true });
     const spy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-    expect(await metaCatalogsEnabledForUserId('a', {}, load)).toBe(false);
-    expect(await metaCatalogsEnabledForUserId('a', {}, load)).toBe(true);
+    expect(await metaCatalogsEnabledForUserId('a', OFF, load)).toBe(false);
+    expect(await metaCatalogsEnabledForUserId('a', OFF, load)).toBe(true);
     spy.mockRestore();
   });
 
   it('caches per user for five minutes', async () => {
     const load = jest.fn().mockResolvedValue({ isAdmin: true });
     let t = NOW;
-    await metaCatalogsEnabledForUserId('a', {}, load, () => t);
+    await metaCatalogsEnabledForUserId('a', OFF, load, () => t);
     t += 4 * 60_000;
-    await metaCatalogsEnabledForUserId('a', {}, load, () => t);
+    await metaCatalogsEnabledForUserId('a', OFF, load, () => t);
     expect(load).toHaveBeenCalledTimes(1);
     t += 2 * 60_000;
-    await metaCatalogsEnabledForUserId('a', {}, load, () => t);
+    await metaCatalogsEnabledForUserId('a', OFF, load, () => t);
     expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it('a caller from a directory still reviewing Zoma does not get them, unless an admin or flagged', async () => {
+    for (const directoryClient of ['claude', 'chatgpt'] as const) {
+      __resetMetaCatalogAccessCache();
+      expect(await metaCatalogsOfferedTo({ userId: 'c', directoryClient }, {}, customer)).toBe(false);
+      expect(await metaCatalogsOfferedTo({ userId: 'a', directoryClient }, {}, admin)).toBe(true);
+      expect(await metaCatalogsOfferedTo({ userId: 'x', directoryClient }, {}, async () => { throw new Error('down'); })).toBe(false);
+    }
+    expect(await metaCatalogsOfferedTo({ userId: 'c' }, {}, customer)).toBe(true);
+    expect(await metaCatalogsOfferedTo({ userId: 'c' }, OFF, customer)).toBe(false);
   });
 
   it('tools/list: catalog tools only where on; Ad Library never', () => {
@@ -89,7 +102,7 @@ describe('who gets the catalog tools', () => {
   });
 });
 
-describe('Meta connect asks for the catalog permissions only where catalogs are on', () => {
+describe('a catalog connect link asks for the catalog permissions only where catalogs are on', () => {
   const base = ['ads_management', 'ads_read', 'pages_show_list', 'pages_read_engagement'];
   it('adds business_management + catalog_management, once', async () => {
     expect(await metaMarketingScopesFor('a', base, async () => true)).toEqual([...base, 'business_management', 'catalog_management']);
@@ -118,6 +131,7 @@ function makeGatewayDeps(over: Partial<Record<string, unknown>> = {}) {
     getOAuthClientRedirectUris: jest.fn().mockResolvedValue(['https://claude.ai/api/mcp/auth_callback']),
     runCatalogTool: jest.fn().mockResolvedValue({ catalogs: [] }),
     metaCatalogsEnabledFor: jest.fn().mockResolvedValue(true),
+    assertCatalogWriteReady: jest.fn().mockResolvedValue(undefined),
     catalogReconnectLink: jest.fn().mockResolvedValue('https://www.facebook.com/v23.0/dialog/oauth?x=1'),
     ...over,
   };
@@ -129,7 +143,7 @@ describe('gateway', () => {
 
   it('a customer is refused before any Meta call', async () => {
     const { deps, raw } = makeGatewayDeps({ metaCatalogsEnabledFor: jest.fn().mockResolvedValue(false) });
-    await expect(call(deps)).rejects.toThrow(/not available in Zoma yet/);
+    await expect(call(deps)).rejects.toThrow(/not available in this app yet/);
     expect(raw.runCatalogTool).not.toHaveBeenCalled();
   });
 
@@ -157,6 +171,25 @@ describe('gateway', () => {
     const error: any = await handleMetaToolkitCall({ authorization: 'Bearer oauth_fixture', toolName: 'meta_catalog_delete', args: { account_id: '111', catalog_id: '501' } }, deps).catch((e) => e);
     expect(error).toBeInstanceOf(MetaToolkitRefusal);
     expect(isMetaCatalogReconnectRefusal(error.message)).toBe(true);
+  });
+
+  it.each([
+    ['meta_catalog_create', { name: 'Shop' }, 'runCatalogFeedTool'],
+    ['meta_product_create', { catalog_id: '501' }, 'runCatalogWriteTool'],
+    ['meta_event_source_connect', { catalog_id: '501', pixel_id: '41' }, 'runEventSourceTool'],
+  ])('%s: refused when the account is not ready for changes, before the tool runs', async (toolName, args, runner) => {
+    const run = jest.fn();
+    const { deps } = makeGatewayDeps({ [runner]: run, assertCatalogWriteReady: jest.fn().mockRejectedValue(new ZomaNotReadyError('No payment method on file, so no change was made.')) });
+    const error: any = await handleMetaToolkitCall({ authorization: 'Bearer oauth_fixture', toolName, args: { account_id: '111', ...args } }, deps).catch((e) => e);
+    expect(error).toBeInstanceOf(MetaToolkitRefusal);
+    expect(error.message).toMatch(/No payment method on file/);
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('a read does not need the readiness check', async () => {
+    const { deps, raw } = makeGatewayDeps({ assertCatalogWriteReady: jest.fn().mockRejectedValue(new ZomaNotReadyError('no')) });
+    await expect(call(deps)).resolves.toEqual({ catalogs: [] });
+    expect((raw as any).assertCatalogWriteReady).not.toHaveBeenCalled();
   });
 
   it('other Meta errors pass through unchanged', async () => {
