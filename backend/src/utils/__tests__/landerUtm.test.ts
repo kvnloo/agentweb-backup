@@ -21,6 +21,7 @@ import {
   CLICK_ID_KEYS,
   LANDER_PROVENANCE_KEY,
   LANDER_PROVENANCE_VALUE,
+  landerUrlTags,
   resolveLanderParams,
   validateUtmConfig,
 } from "../landerUtm";
@@ -444,6 +445,39 @@ describe("validateUtmConfig — exported so later slices validate at write time"
   it("uses the caller's label in the error, so the failure names the offending layer", () => {
     expect(() => validateUtmConfig({ utm_source: "" }, "brand default")).toThrow(
       /brand default "utm_source" is empty/,
+    );
+  });
+});
+
+describe("ENG-3739 — a Meta creative keeps the url_tags it was given", () => {
+  const REQUESTED = "utm_campaign=spring-{{campaign.id}}&ad_id={{ad.id}}&partner_id=123";
+
+  it("sends every requested parameter and macro as written, and adds only the missing UTM keys", () => {
+    expect(landerUrlTags(REQUESTED, undefined, { utm_source: "customer", utm_campaign: "default" })).toBe(
+      `utm_source=customer&${REQUESTED}&aw_lander=1`,
+    );
+  });
+
+  it("orders each key: requested, then override, then default", () => {
+    expect(
+      landerUrlTags("?utm_source=ad&gclid=g", { utm_source: "page", utm_medium: "page" }, { utm_medium: "acct", utm_term: "acct" }),
+    ).toBe("utm_medium=page&utm_term=acct&utm_source=ad&gclid=g&aw_lander=1");
+  });
+
+  it("keeps a macro inside a longer configured value and encodes the rest", () => {
+    expect(landerUrlTags(undefined, undefined, { utm_campaign: "spring sale {{campaign.id}}&{{ad.id}}" })).toBe(
+      "utm_campaign=spring%20sale%20{{campaign.id}}%26{{ad.id}}&aw_lander=1",
+    );
+  });
+
+  it("never sends a UTM key twice: a blank one is filled in, another spelling counts", () => {
+    expect(landerUrlTags("utm_source=&x=1", undefined, { utm_source: "acct" })).toBe("utm_source=acct&x=1&aw_lander=1");
+    expect(landerUrlTags("UTM_Source=ad", undefined, { utm_source: "acct" })).toBe("UTM_Source=ad&aw_lander=1");
+  });
+
+  it("keeps repeated, empty and already encoded custom parameters, and only our own aw_lander", () => {
+    expect(landerUrlTags("&a=1&a=2&&flag&b=&c=x%20y+z&aw_lander=9", undefined, { utm_source: "acct" })).toBe(
+      "utm_source=acct&a=1&a=2&flag&b=&c=x%20y+z&aw_lander=1",
     );
   });
 });

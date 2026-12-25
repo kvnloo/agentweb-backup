@@ -263,3 +263,44 @@ export function resolveLanderParams(
 
   return { params, origins };
 }
+
+/** Percent-encodes a configured value but keeps every `{{macro}}` in it as written, so Meta still replaces it. */
+function encodeAroundMacros(value: string): string {
+  return value
+    .split(/(\{\{[^{}]+\}\})/)
+    .map((part, i) => (i % 2 === 1 ? part : encodeURIComponent(part)))
+    .join("");
+}
+
+/**
+ * The `url_tags` for a Meta creative when a customer default or a per-lander override exists (ENG-3739).
+ *
+ * `requested` is written by the advertiser for their own ad, so unlike a visitor's query it is not limited to the
+ * declared keys: every parameter goes out exactly as written. Configuration only adds the UTM keys it lacks, in the
+ * order `resolveLanderParams` decides. A blank UTM key counts as absent, and `aw_lander` is always ours.
+ */
+export function landerUrlTags(
+  requested: string | undefined,
+  override: UtmConfig | undefined,
+  customerDefault: UtmConfig | undefined,
+): string {
+  const visitor: Record<string, string> = {};
+  const kept = (requested ?? "")
+    .replace(/^[?&]+/, "")
+    .split("&")
+    .filter((pair) => {
+      const [entry] = [...new URLSearchParams(pair)];
+      if (!entry) return false;
+      const [key, value] = [entry[0].toLowerCase(), entry[1]];
+      if (key === LANDER_PROVENANCE_KEY) return false;
+      if (!CONFIGURABLE_KEYS.has(key)) return true;
+      if (value.trim() === "") return false;
+      visitor[key] = value;
+      return true;
+    });
+  const { params, origins } = resolveLanderParams({ visitor, override, customerDefault });
+  const configured = Object.keys(params)
+    .filter((key) => origins[key] === "override" || origins[key] === "default")
+    .map((key) => `${key}=${encodeAroundMacros(params[key])}`);
+  return [...configured, ...kept, `${LANDER_PROVENANCE_KEY}=${LANDER_PROVENANCE_VALUE}`].join("&");
+}
