@@ -137,6 +137,7 @@ export interface MetaAdAccountConfig extends BaseOAuthConfig {
   granted_scopes?: string[];
   /** Set when Meta authoritatively refused an ads read for lack of permission. */
   ads_scope_revoked_at?: string;
+  needs_reconnect?: boolean; // set when Meta says the login is gone (mcp/metaLogin.ts); cleared on reconnect
 }
 
 /**

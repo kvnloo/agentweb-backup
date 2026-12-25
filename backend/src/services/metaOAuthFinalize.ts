@@ -15,6 +15,7 @@ import { oauthSessionDb } from './db';
 import { MetaAdAccount, MetaInstagramAccount } from '../types/meta';
 import { raiseMetaConnectionHandoff, verifyMetaAdAccountReadBack } from './metaConnectionHandoff';
 import { zomaMilestone } from './journeyMilestones';
+import { metaErrorForLog } from '../utils/metaReadErrorClass';
 
 export const META_PRECONNECT_INSTRUCTIONS =
     'Click Edit access, select all current and future Pages, approve all permissions.';
@@ -150,7 +151,7 @@ export async function finalizeMetaOAuth(params: { userId: string; code: string; 
                 console.log(`[Meta Finalize] Successfully obtained long-lived token (expires_in: ${expires_in})`);
             }
         } catch (err: any) {
-            console.warn('[Meta Finalize] Failed to exchange for long-lived token, falling back to short-lived:', err?.message || err);
+            console.warn('[Meta Finalize] Failed to exchange for long-lived token, falling back to short-lived:', metaErrorForLog(err?.message || err));
         }
     }
 
@@ -168,7 +169,7 @@ export async function finalizeMetaOAuth(params: { userId: string; code: string; 
             `[Meta Finalize] granted scopes: ${granted_scopes ? granted_scopes.join(',') : '(undetermined)'}`
         );
     } catch (err: any) {
-        console.warn(`[Meta Finalize] Could not determine granted scopes: ${err?.message ?? err}`);
+        console.warn(`[Meta Finalize] Could not determine granted scopes: ${metaErrorForLog(err?.message ?? err)}`);
     }
 
     // ENG-2232: Page access is a second, independent Meta grant that
@@ -191,13 +192,13 @@ export async function finalizeMetaOAuth(params: { userId: string; code: string; 
             // granted, so a slow/failed /me/permissions is not evidence the ads
             // permission is missing — don't record it as an OAuth health error.
             if (health.permissionsError && granted_scopes && granted_scopes.length > 0) {
-                console.warn(`[Meta Finalize] /me/permissions failed but debug_token granted scopes are known; ignoring: ${health.permissionsError}`);
+                console.warn(`[Meta Finalize] /me/permissions failed but debug_token granted scopes are known; ignoring: ${metaErrorForLog(health.permissionsError)}`);
             } else {
                 meta_oauth_health_error = health.permissionsError;
             }
             if (health.pagesError) {
                 meta_page_health_error = health.pagesError;
-                console.warn(`[Meta Finalize] Could not determine Page access: ${health.pagesError}`);
+                console.warn(`[Meta Finalize] Could not determine Page access: ${metaErrorForLog(health.pagesError)}`);
             } else {
                 has_meta_pages = health.pageCount > 0;
                 meta_page_count = health.pageCount;
@@ -206,7 +207,7 @@ export async function finalizeMetaOAuth(params: { userId: string; code: string; 
                 console.log(`[Meta Finalize] has_meta_pages: ${has_meta_pages} (${health.pageCount} Page(s)) page_ids=${health.pageIds.join(',') || 'none'}${health.pagesIncomplete ? ' (incomplete: some granted Pages unreadable)' : ''}`);
             }
         } catch (err: any) {
-            console.warn(`[Meta Finalize] Could not determine Page access: ${err?.message ?? err}`);
+            console.warn(`[Meta Finalize] Could not determine Page access: ${metaErrorForLog(err?.message ?? err)}`);
             meta_page_health_error = err?.message ?? String(err);
         }
     }
@@ -232,7 +233,7 @@ export async function finalizeMetaOAuth(params: { userId: string; code: string; 
             // Method C: fetch IG account from Instagram Graph API
             igAccount = await instagramService.getInstagramBusinessMe(access_token);
         } catch (error) {
-            console.log('[Meta Finalize] Failed to fetch Instagram account:', error);
+            console.log('[Meta Finalize] Failed to fetch Instagram account:', metaErrorForLog(error));
         }
         return { flow, instagramAccounts: igAccount ? [igAccount] : undefined, tokenSessionId };
     }
@@ -250,7 +251,7 @@ export async function finalizeMetaOAuth(params: { userId: string; code: string; 
         console.error(`[Meta Finalize] getAdAccounts failed for user ${userId}`, {
             code: structured?.code ?? null,
             classification: structured?.classification ?? null,
-            message: error?.message ?? String(error),
+            message: metaErrorForLog(error?.message ?? String(error)),
             fbtrace_id: structured?.fbtrace_id ?? null,
         });
     }

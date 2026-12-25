@@ -22,6 +22,7 @@
 
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { readAllPages } from './metaToolkitPaging';
+import { metaFailureReason } from '../utils/metaErrorDetail';
 
 export const META_CATALOG_TOOL_NAMES = [
   'meta_list_catalogs', 'meta_list_products', 'meta_list_product_sets', 'meta_list_product_feeds',
@@ -153,7 +154,7 @@ export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: stri
     try {
       return await deps.readGraph(userId, accountId, path, params);
     } catch (error: any) {
-      throw new MetaToolkitRefusal(`Could not read catalogs from Meta: ${error?.metaError?.message || error?.message || 'Meta request failed'}.`);
+      throw new MetaToolkitRefusal(`Could not read catalogs from Meta: ${error?.metaError?.message || error?.message || 'Meta request failed'}.`, metaFailureReason(error));
     }
   };
   const { businessId, catalogs, truncated } = await readBusinessCatalogs(read, accountId);

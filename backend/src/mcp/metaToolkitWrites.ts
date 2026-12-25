@@ -35,6 +35,7 @@ import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '..
 import { isMetaAdAccount } from '../services/metaTokenRefresh';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
+import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { metaChangeReview } from './zomaChangeReview';
 import { spendCannotRise } from './zomaSpendDirection';
@@ -474,9 +475,9 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     } catch (error: any) {
       // Only a confirmed "not in this account" answer says so; a Meta outage is not a verdict.
       if (error?.creativeLookupFailed) {
-        throw new MetaToolkitRefusal(`Could not check creative ${params.creative_id} with Meta right now (${error?.message || 'Meta request failed'}). Nothing was changed; try again shortly.`);
+        throw new MetaToolkitRefusal(`Could not check creative ${params.creative_id} with Meta right now (${error?.message || 'Meta request failed'}). Nothing was changed; try again shortly.`, metaFailureReason(error));
       }
-      throw new MetaToolkitRefusal(`Creative ${params.creative_id} was not found in ad account ${accountId}. Nothing was changed.`);
+      throw new MetaToolkitRefusal(`Creative ${params.creative_id} was not found in ad account ${accountId}. Nothing was changed.`, metaFailureReason(error));
     }
   }
   // ENG-2942: a custom conversion / custom pixel event is accepted only when the account has it.
@@ -545,7 +546,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     try {
       check = await deps.trackingCheck(userId, dispatchCall);
     } catch (error) {
-      throw new MetaToolkitRefusal(`Could not run the Meta tracking check, so nothing was prepared or sent: ${error instanceof Error ? error.message : String(error)}`);
+      throw new MetaToolkitRefusal(`Could not run the Meta tracking check, so nothing was prepared or sent: ${error instanceof Error ? error.message : String(error)}`, metaFailureReason(error));
     }
     if (check.gated) {
       tracking = check.proceed
@@ -661,6 +662,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
         verification: 'UNCONFIRMED' as WriteVerification,
         id: action === 'CREATE' ? null : (targetId(entity, args) ?? null),
         message: `UNCONFIRMED: the ${action} ${entity} request failed without a definite answer from Meta (${error instanceof Error ? error.message : String(error)}), so it may or may not have been applied. Do not report this as done and do not retry blindly — check the ${entity} first.`,
+        ...unansweredChangeReason(error),
       };
     }
     const { result, createdId } = dispatched;
@@ -678,11 +680,13 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
         verification: 'UNCONFIRMED' as WriteVerification,
         id: action === 'CREATE' ? null : (targetId(entity, args) ?? null),
         message: `UNCONFIRMED: the ${action} ${entity} request failed without a definite answer from Meta (${errorText(result)}), so it may or may not have been applied. Do not report this as done and do not retry blindly — check the ${entity} first.`,
+        ...unansweredChangeReason(result),
       };
     }
     if (!result?.success || result?.blocked || result?.throttled) {
       return {
         status: 'FAILED', success: false, failed_step: `${action} ${entity}`, message: errorText(result),
+        ...(result?.blocked || result?.throttled ? { errorCode: result.reason } : metaFailureReason(result)),
         ...(result?.retryAfterMs ? { retry_after_ms: result.retryAfterMs } : {}),
       };
     }

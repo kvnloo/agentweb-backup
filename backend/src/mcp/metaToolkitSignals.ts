@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, redactMetaToken } from '../utils/metaReadErrorClass';
+import { classifyThrownMetaRead, graphReadData } from '../utils/metaErrorDetail';
 
 export const SIGNAL_FIELDS = {
   datasets: 'id,name,last_fired_time,is_created_by_business',
@@ -93,10 +94,11 @@ export async function executeSignalsRead(
  * request URL, which carries the access token.
  */
 export function signalsReadFailure(error: any) {
-  const failure = classifyMetaReadFailure(error);
+  const failure = classifyThrownMetaRead(error);
   const graphError = error?.response?.data?.error;
   const base = typeof graphError?.message === 'string' && graphError.message
     ? redactMetaToken(graphError.message)
+    : failure.cutOff ? "Meta's answer could not be read."
     : failure.errorClass === 'timeout' ? 'Meta did not respond in time.' : 'Meta could not complete this read.';
   const message = failure.kind === 'credential'
     ? `${base} ${failure.tokenInvalid ? META_RECONNECT_MESSAGE : META_PERMISSION_MESSAGE}`
@@ -108,7 +110,7 @@ export function signalsReadFailure(error: any) {
     errorClass: failure.errorClass,
     errorType: failure.kind === 'credential' ? 'configuration' : failure.kind,
     ...(graphError?.code !== undefined ? { metaErrorCode: graphError.code } : {}),
-    ...(error?.response?.status ? { code: error.response.status } : {}),
+    ...(error?.response?.status && !failure.cutOff ? { code: error.response.status } : {}),
   };
 }
 
@@ -145,7 +147,7 @@ async function runSignalsRead(
   const get = async (path: string, params: Record<string, unknown> = {}) => {
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return (await graph.get(`${base}/${path}`, { params: { ...params, access_token: credentials.accessToken }, timeout: 15_000 })).data;
+        return graphReadData(await graph.get(`${base}/${path}`, { params: { ...params, access_token: credentials.accessToken }, timeout: 15_000 }));
       } catch (error: any) {
         if (!isUpstreamFailure(error) || attempt >= 2 || classifyMetaReadFailure(error).kind !== 'transient') throw error;
         await new Promise((resolve) => setTimeout(resolve, process.env.NODE_ENV === 'test' ? 0 : 500 * (attempt + 1)));
@@ -162,9 +164,10 @@ async function runSignalsRead(
   for (let pages = 0; ; pages += 1) {
     if (pages >= 50) throw new MetaToolkitRefusal('That pixel is not in the selected ad account.');
     const owned = await get(`${account}/adspixels`, { fields: 'id', limit: 100, ...(after ? { after } : {}) });
-    // Graph's body is not trusted to be well formed: a `data` that is not a list, or an entry that is
-    // not an object, means "not found here", never a TypeError (which would surface as a 500).
-    if (Array.isArray(owned?.data) && owned.data.some((p: any) => String(p?.id) === args.pixel_id)) break;
+    // ENG-3607: an answer without a list is a failed read, not proof that the pixel is missing.
+    if (!Array.isArray(owned?.data)) return signalsReadFailure({ response: { data: owned } });
+    // An entry that is not an object is "not this pixel", never a TypeError (which would surface as a 500).
+    if (owned.data.some((p: any) => String(p?.id) === args.pixel_id)) break;
     const next = owned?.paging?.next ? owned?.paging?.cursors?.after : undefined;
     if (typeof next !== 'string' || !next || seen.has(next)) throw new MetaToolkitRefusal('That pixel is not in the selected ad account.');
     seen.add(next); after = next;

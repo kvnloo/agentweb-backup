@@ -21,7 +21,7 @@
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { readAllPages } from './metaToolkitPaging';
 import { assertAdsManagementGranted, spendCeilingPolicyFromEnv } from './metaToolkitWrites';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
@@ -140,7 +140,8 @@ const defaultDeps: MetaBoostDeps = {
 const BOOST_STEPS = { campaign: 'CREATE CAMPAIGN', 'ad set': 'CREATE AD_SET', creative: 'CREATE AD_CREATIVE', ad: 'CREATE AD' } as const;
 const ALLOWED_ARGS = ['account_id', 'ig_account_id', 'ig_media_id', 'page_id', 'daily_budget', 'countries', 'age_min', 'age_max', 'duration_days', 'name'];
 const numericId = (v: unknown): v is string => typeof v === 'string' && /^\d+$/.test(v);
-const rows = (res: any): any[] => (Array.isArray(res?.data) ? res.data : []);
+/** ENG-3556: an answer without a list is a failed read, not a missing account, Page or post. */
+const rows = (res: any) => requireMetaRows(res, 'Could not read from Meta: Meta request failed. Nothing was changed.');
 const errorText = (e: any) => String(e?.metaError?.message || e?.error || e?.message || 'Meta request failed');
 
 interface BoostSpec {
