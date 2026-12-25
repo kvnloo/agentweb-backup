@@ -213,7 +213,8 @@ function normalizeFilterEntry(entry: unknown, index: number): MetaInsightsFilter
  */
 export function namesFromArg(raw: unknown): string[] | undefined {
   if (raw === undefined || raw === null) return undefined;
-  // ENG-3705: some clients put the whole text in a list, ["age,gender"] or ['["age"]']. No name Meta takes here has a comma or a [ in it.
+  // ENG-3705: some clients put the whole text in a list, ["age,gender"] or ['["age"]'].
+  // No name Meta takes here has a comma or a [ in it.
   if (Array.isArray(raw)) {
     return raw.flatMap((item) => (typeof item === 'string' && /^\s*\[|,/.test(item) ? namesFromArg(item)! : [item]));
   }
