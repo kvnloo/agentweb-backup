@@ -77,7 +77,8 @@ export function describeMetaError(error: unknown, fallback = 'Meta request faile
 
 /** True when a failed Graph call has no definite answer (no response, 5xx, 408, or a 2xx that was cut off): a write may still have applied. */
 export function isMetaOutcomeUnknown(error: any): boolean {
-  const status = Number(error?.response?.status);
+  // On an SDK error `response` is only Meta's error body; the HTTP status is on the error itself.
+  const status = Number(error?.response?.status ?? error?.status);
   return !error?.response || status >= 500 || status === 408 || (status >= 200 && status < 300);
 }
 

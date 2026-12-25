@@ -13,6 +13,7 @@ import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../metaToolk
 import { executeMetaToolkitCall } from '../metaToolkitManifest';
 import { executeMetaToolkitLifecycle } from '../metaToolkitLifecycle';
 import { executeMetaToolkitWrite, type MetaToolkitWriteDeps } from '../metaToolkitWrites';
+import { metaService } from '../../services/metaService';
 
 const GRAPH = 'https://graph.facebook.com/v23.0/999';
 const ACCOUNTS = [{ platform: 'meta', account_id: '123', config: { account_type: 'ad_account', ad_account_id: '123', access_token: 't', granted_scopes: ['ads_read', 'ads_management'] } }];
@@ -148,6 +149,47 @@ describe.each(['ARCHIVE', 'DELETE'])('a confirmed %s', (action) => {
     await confirmWith(async () => { await axios.post(GRAPH, {}); limited = true; throw new Error('socket hang up'); });
     expect(recordWrite.mock.calls.map(([w]) => w.verification)).toEqual(['UNCONFIRMED']);
     await expectBilledOnce();
+  });
+});
+
+// Meta's SDK keeps the HTTP status on the error and only Meta's error body in `response`, so these go through the real metaService.
+describe.each([['CAMPAIGN', 'campaign_id', 'Campaign'], ['AD_SET', 'ad_set_id', 'AdSet'], ['AD', 'ad_id', 'Ad']])('through Meta\'s SDK, a confirmed change of a %s', (entity_type, idField, name) => {
+  const confirmAnswered = async (action: string, http: number, code: number) => {
+    const sdk = metaService as any;
+    let answered = false;
+    axios.defaults.adapter = async (config: any) => {
+      const isChange = config.method !== 'get';
+      if (isChange) answered = true;
+      const refusal = isChange ? { http, code } : answered ? { http: 400, code: 17 } : undefined;
+      const data = refusal ? { error: { code: refusal.code, message: 'Meta error' } } : { id: '999', name: 'C', status: 'ACTIVE', account_id: '123' };
+      const response = { status: refusal?.http ?? 200, data, headers: {}, config, statusText: '' } as any;
+      if (refusal) throw Object.assign(new Error('Request failed'), { config, response, isAxiosError: true });
+      return response;
+    };
+    const lifecycleDeps = {
+      assertReady: async () => undefined, listAccounts: async () => ACCOUNTS as any,
+      readNode: async () => (await axios.get(GRAPH)).data, recentSpend: async () => 0,
+      archive: () => sdk[`update${name}`]('t', '999', { status: 'ARCHIVED' }, '123'), remove: () => sdk[`delete${name}`]('t', '999', '123'),
+      copy: async () => ({ childIds: [] }), secret: () => 'test-secret', now: () => Date.now(), consumedTokens: new Map(), shadowClassify: () => undefined,
+    };
+    deps.executeLifecycle = (userId, a) => executeMetaToolkitLifecycle(userId, a, lifecycleDeps);
+    const args = { action, entity_type, [idField]: '999' };
+    const { preview_token } = await call('meta_ads_delete', args);
+    await settle();
+    jest.clearAllMocks();
+    await call('meta_ads_delete', { ...args, confirm: true, preview_token });
+    expect(answered).toBe(true);
+  };
+
+  it.each([['ARCHIVE', 500], ['DELETE', 500], ['ARCHIVE', 408]])('%s answered with HTTP %i may have applied: UNCONFIRMED and billed', async (action, http) => {
+    await confirmAnswered(action, http, 2);
+    expect(recordWrite.mock.calls.map(([w]) => w.verification)).toEqual(['UNCONFIRMED']);
+    await expectBilledOnce();
+  });
+  it.each(['ARCHIVE', 'DELETE'])('%s that Meta refuses for the limit is not billed', async (action) => {
+    await confirmAnswered(action, 400, 17);
+    expect(recordWrite).not.toHaveBeenCalled();
+    await expectNotBilled(400);
   });
 });
 
