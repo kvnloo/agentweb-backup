@@ -21,6 +21,7 @@
  */
 
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
+import { readAllPages } from './metaToolkitPaging';
 import { metaFailureReason } from '../utils/metaErrorDetail';
 
 export const META_CATALOG_TOOL_NAMES = [
@@ -128,15 +129,15 @@ function catalogRows(res: any): any[] {
  */
 export async function readBusinessCatalogs(
   read: (path: string, params: Record<string, string>) => Promise<any>, accountId: string,
-): Promise<{ businessId: string; catalogs: Map<string, any> }> {
+): Promise<{ businessId: string; catalogs: Map<string, any>; truncated?: boolean }> {
   const account = await read(`act_${String(accountId).replace(/^act_/, '')}`, { fields: 'business{id,name}' });
   const businessId = account?.business?.id ? String(account.business.id) : '';
   const catalogs = new Map<string, any>();
   if (!/^\d+$/.test(businessId)) return { businessId: '', catalogs };
   const catalogParams = { fields: CATALOG_FIELDS, limit: '100' };
   const [owned, shared] = await Promise.all([
-    read(`${businessId}/owned_product_catalogs`, catalogParams),
-    read(`${businessId}/client_product_catalogs`, catalogParams),
+    readAllPages(read, `${businessId}/owned_product_catalogs`, catalogParams),
+    readAllPages(read, `${businessId}/client_product_catalogs`, catalogParams),
   ]);
   for (const [list, access] of [[owned, 'owned'], [shared, 'shared']] as const) {
     for (const c of requireMetaRows(list, 'Could not read catalogs from Meta: Meta request failed.')) {
@@ -144,7 +145,7 @@ export async function readBusinessCatalogs(
       if (id && !catalogs.has(id)) catalogs.set(id, { catalog_id: id, name: c?.name, product_count: c?.product_count, vertical: c?.vertical, access });
     }
   }
-  return { businessId, catalogs };
+  return { businessId, catalogs, truncated: Boolean(owned?.paging?.next || shared?.paging?.next) };
 }
 
 export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: string, accountId: string, args: any, deps: MetaCatalogDeps = defaultDeps) {
@@ -156,7 +157,7 @@ export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: stri
       throw new MetaToolkitRefusal(`Could not read catalogs from Meta: ${error?.metaError?.message || error?.message || 'Meta request failed'}.`, metaFailureReason(error));
     }
   };
-  const { businessId, catalogs } = await readBusinessCatalogs(read, accountId);
+  const { businessId, catalogs, truncated } = await readBusinessCatalogs(read, accountId);
   if (!businessId) {
     if (name === 'meta_list_catalogs') {
       return { account_id: accountId, catalogs: [], note: 'This ad account is not in a Meta Business portfolio, so it has no product catalogs. Catalogs require Meta Business Manager.' };
@@ -165,7 +166,10 @@ export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: stri
   }
 
   if (name === 'meta_list_catalogs') {
-    return { account_id: accountId, business_id: businessId, catalogs: [...catalogs.values()] };
+    return {
+      account_id: accountId, business_id: businessId, catalogs: [...catalogs.values()],
+      ...(truncated ? { truncated: true, note: `Only the first ${catalogs.size} rows were read.` } : {}),
+    };
   }
 
   if (name === 'meta_list_dpa_eligible_catalogs') {

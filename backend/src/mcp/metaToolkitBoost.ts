@@ -22,6 +22,7 @@ import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '..
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
+import { readAllPages } from './metaToolkitPaging';
 import { assertAdsManagementGranted, spendCeilingPolicyFromEnv } from './metaToolkitWrites';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import {
@@ -204,10 +205,10 @@ export async function runMetaBoostTool(
 
   // Ownership. Instagram and Page ids address nodes globally, so each is proven against the
   // selected ad account before anything is previewed or written.
-  const igAccounts = await read(`${account}/instagram_accounts`, { fields: 'id,username', limit: '100' });
+  const igAccounts = await readAllPages(read, `${account}/instagram_accounts`, { fields: 'id,username', limit: '100' });
   const ig = rows(igAccounts).find((a: any) => String(a?.id) === spec.ig_account_id);
   if (!ig) throw new MetaToolkitRefusal(`Instagram account ${spec.ig_account_id} is not available to this ad account. Nothing was changed.`);
-  const pages = await read(`${account}/promote_pages`, { fields: 'id,name', limit: '100' });
+  const pages = await readAllPages(read, `${account}/promote_pages`, { fields: 'id,name', limit: '100' });
   const page = rows(pages).find((p: any) => String(p?.id) === spec.page_id);
   if (!page) throw new MetaToolkitRefusal(`Page ${spec.page_id} is not one this ad account can promote. Nothing was changed.`);
   let media: any;
