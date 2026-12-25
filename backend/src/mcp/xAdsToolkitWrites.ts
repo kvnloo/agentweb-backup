@@ -541,6 +541,9 @@ export async function executeXAdsWrite(
     state = { parent: pick(fi, STABLE.funding_instrument) };
     lines.push(`Create campaign "${v.fields.name}" on funding instrument ${fi.id}${fi.description ? ` (${fi.description})` : ''}.`);
     lines.push('Budget: set per line item (budget_optimization=LINE_ITEM); the campaign itself has no budget. Add line items with a daily_budget next.');
+    // Only what is sent: a campaign gets no default start or end (a line item does).
+    const schedule = [v.fields.start_time && `starts ${v.fields.start_time}`, v.fields.end_time && `ends ${v.fields.end_time}`].filter(Boolean);
+    if (schedule.length) lines.push(`Schedule: ${schedule.join(', ')}.`);
     lines.push('It is created PAUSED: nothing delivers or spends until you approve a separate ACTIVATE.');
   } else if (v.op === 'LINE_ITEM CREATE') {
     const campaign = await mustRead('campaign', v.parent!.id);
