@@ -233,6 +233,7 @@ describe('AgentModeService.getClientForModel — openrouter/* routing (ENG-9)', 
     });
 
     it('routes Gemini text calls through OpenRouter without a rollout flag or task class', async () => {
+      // 2026-12-25: a retired gemini-3.7-flash pin reaches the wire as 3.8 Flash.
       const service = new AgentModeService();
       const gatewayCreate = jest.fn().mockResolvedValue({ choices: [], usage: {} });
       jest.spyOn(service, 'getOpenRouterClient').mockResolvedValue({
@@ -242,7 +243,7 @@ describe('AgentModeService.getClientForModel — openrouter/* routing (ENG-9)', 
       await service.callLLM('gemini-3.7-flash', [{ role: 'user', content: 'Hello' }]);
 
       expect(gatewayCreate).toHaveBeenCalledWith(
-        expect.objectContaining({ model: 'google/gemini-3.7-flash' }),
+        expect.objectContaining({ model: 'google/gemini-3.8-flash' }),
         { maxRetries: 0, timeout: 5 * 60 * 1000 },
       );
     });
@@ -371,7 +372,7 @@ describe('AgentModeService.getClientForModel — openrouter/* routing (ENG-9)', 
       } as any);
 
       await service.callLLM(
-        'gemini-3.7-flash',
+        'gemini-3.8-flash',
         [{ role: 'user', content: 'Search a large retained conversation' }],
         { webSearch: true } as any,
       );
@@ -404,7 +405,7 @@ describe('AgentModeService.getClientForModel — openrouter/* routing (ENG-9)', 
     } as any);
 
     await service.callLLM(
-      'gemini-3.7-flash',
+      'gemini-3.8-flash',
       [{ role: 'user', content: 'Return JSON' }],
       { taskClass: 'nonstandard_consumer', response_format: { type: 'json_object' } } as any,
     );
@@ -444,7 +445,7 @@ describe('AgentModeService.getClientForModel — openrouter/* routing (ENG-9)', 
     } as any);
 
     await service.callLLM(
-      'gemini-3.7-flash',
+      'gemini-3.8-flash',
       [{ role: 'user', content: 'Search, then save the result' }],
       {
         webSearch: true,
@@ -494,7 +495,7 @@ describe('AgentModeService.getClientForModel — openrouter/* routing (ENG-9)', 
 
     try {
       await service.callLLM(
-        'gemini-3.7-flash',
+        'gemini-3.8-flash',
         [{ role: 'user', content: 'Search, then use a function' }],
         { webSearch: true, tools: callerTools } as any,
       );
@@ -519,7 +520,7 @@ describe('AgentModeService.getClientForModel — openrouter/* routing (ENG-9)', 
     } as any);
 
     await expect(service.callLLM(
-      'gemini-3.7-flash',
+      'gemini-3.8-flash',
       [{ role: 'user', content: 'Use search' }],
       { webSearch: true } as any,
     )).rejects.toBe(toolError);
@@ -682,14 +683,14 @@ describe('AgentModeService.getClientForModel — openrouter/* routing (ENG-9)', 
     } as any);
 
     await service.callLLM(
-      'gemini-3.7-flash',
+      'gemini-3.8-flash',
       [{ role: 'user', content: 'Hello' }],
       { taskClass: 'interactive_chat', max_completion_tokens: 321 } as any,
     );
 
     const request = create.mock.calls[0][0];
     expect(request).toEqual(expect.objectContaining({
-      model: 'google/gemini-3.7-flash',
+      model: 'google/gemini-3.8-flash',
       max_tokens: 321,
     }));
     expect(request).not.toHaveProperty('max_completion_tokens');
@@ -703,7 +704,7 @@ describe('AgentModeService.getClientForModel — openrouter/* routing (ENG-9)', 
     } as any);
 
     await service.callLLM(
-      'gemini-3.7-flash',
+      'gemini-3.8-flash',
       [{ role: 'user', content: 'Hello' }],
       { taskClass: 'interactive_chat' } as any,
     );
@@ -755,7 +756,7 @@ describe('AgentModeService.getClientForModel — openrouter/* routing (ENG-9)', 
     const service = new AgentModeService();
     const create = jest.fn().mockResolvedValue({ choices: [], usage: {} });
     jest.spyOn(service, 'getOpenRouterClient').mockResolvedValue({ chat: { completions: { create } } } as any);
-    await service.callLLM('gemini-3.7-flash', [{ role: 'user', content: 'Hello' }], { taskClass: 'interactive_chat', providerIgnore: ['Azure'] } as any);
+    await service.callLLM('gemini-3.8-flash', [{ role: 'user', content: 'Hello' }], { taskClass: 'interactive_chat', providerIgnore: ['Azure'] } as any);
     expect(create.mock.calls[0][0].provider.ignore).toEqual(['Azure']);
     create.mockClear();
     await service.callLLM('gpt-5.4', [{ role: 'user', content: 'Hello' }], { taskClass: 'interactive_chat' } as any);
@@ -774,7 +775,7 @@ describe('AgentModeService.getClientForModel — openrouter/* routing (ENG-9)', 
   });
 
   describe('ENG-55 Compare data-collection policy', () => {
-    async function providerFor(options: any, model = 'gemini-3.7-flash') {
+    async function providerFor(options: any, model = 'gemini-3.8-flash') {
       const service = new AgentModeService();
       const create = jest.fn().mockResolvedValue({ choices: [], usage: {} });
       jest.spyOn(service, 'getOpenRouterClient').mockResolvedValue({ chat: { completions: { create } } } as any);
@@ -799,7 +800,7 @@ describe('AgentModeService.getClientForModel — openrouter/* routing (ENG-9)', 
     });
 
     it('a normal chat call never carries data_collection (guards against applying it to every call)', async () => {
-      for (const model of ['gpt-5.4', 'gemini-3.7-flash', 'anthropic.claude-sonnet-5']) {
+      for (const model of ['gpt-5.4', 'gemini-3.8-flash', 'anthropic.claude-sonnet-5']) {
         expect(await providerFor({ taskClass: 'interactive_chat' }, model)).not.toHaveProperty('data_collection');
         expect(await providerFor(undefined, model)).not.toHaveProperty('data_collection');
       }

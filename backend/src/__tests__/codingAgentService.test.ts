@@ -939,7 +939,7 @@ describe('runCodingAgent', () => {
     expect(imageBlock).toBeDefined();
     expect(imageBlock.source).toMatchObject({ type: 'base64', media_type: 'image/jpeg', data: 'BASE64IMAGEDATA' });
     expect(mockCreate.mock.calls[1][0].fallbacks).toEqual([
-      { model: 'google/gemini-3.5-flash' },
+      { model: 'google/gemini-3.8-flash' },
     ]);
   });
 

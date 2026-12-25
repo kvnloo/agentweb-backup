@@ -187,7 +187,7 @@ describe('shortenInviteNoteToLimit — gateway attribution', () => {
     await shortenInviteNoteToLimit(client, longNote, 200, 2, 'user-1', 'sess-1');
 
     expect(create).toHaveBeenCalledWith(
-      'gemini-3.5-flash',
+      'gemini-3.8-flash',
       expect.any(Array),
       expect.objectContaining({
         usageContext: {

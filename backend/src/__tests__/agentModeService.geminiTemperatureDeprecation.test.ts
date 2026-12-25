@@ -69,7 +69,7 @@ describe('ENG-1713: Gemini 3.6+ supportsTemperature audit', () => {
   // (this is the "one coherent pass, not per-model" contract — flipping the
   // whole family instead of just the audited ones would be its own bug).
   describe('registry flags', () => {
-    it.each(['gemini-3.7-flash', 'gemini-3.8-flash'])(
+    it.each(['gemini-3.8-flash'])(
       'marks %s supportsTemperature: false (Google-deprecated)',
       (modelId) => {
         const service = new AgentModeService();

@@ -49,6 +49,7 @@ jest.mock('../services/settingsService');
 jest.mock('../utils/secretsManager');
 
 const GEMINI_3_7_FLASH = 'gemini-3.7-flash';
+const GEMINI_3_8_FLASH_ID = 'gemini-3.8-flash';
 const GEMINI_3_8_FLASH = 'gemini-3.8-flash';
 const OPUS_5 = 'anthropic.claude-opus-5';
 const OPUS_4_8 = 'anthropic.claude-opus-4-8';
@@ -201,18 +202,22 @@ describe('2026-09-02: default (Auto) chat model is Gemini 3.8 Flash', () => {
     });
   });
 
-  // AC7 — the retired default (Gemini 3.7 Flash) is still fully servable,
-  // just no longer the pinned default and now correctly legacy-flagged.
-  describe('AC7 — the prior default (Gemini 3.7 Flash) remains servable, now correctly legacy', () => {
-    it('still offers Gemini 3.7 Flash as a selectable model', async () => {
-      const models = await service.getSupportedModels(true);
-      expect(models).toContain(GEMINI_3_7_FLASH);
+  // AC7 — the retired default (Gemini 3.7 Flash) stays servable for anything
+  // still pinned to it. 2026-12-25: Google deprecated 3.7 (auto-routes to 3.8)
+  // and OpenRouter expires google/gemini-3.7-flash on 2027-01-28, so the
+  // registry row is retired and servability is kept through LEGACY_MODEL_ALIASES.
+  describe('AC7 — the prior default (Gemini 3.7 Flash) remains servable for existing pins', () => {
+    it('resolves a Gemini 3.7 Flash pin to Gemini 3.8 Flash instead of failing', async () => {
+      expect(service.normalizeModelId(GEMINI_3_7_FLASH)).toBe(GEMINI_3_8_FLASH_ID);
+      const resolution = service.resolveGenerationModel(GEMINI_3_7_FLASH);
+      expect(resolution.fellBack).toBe(false);
+      expect(resolution.model).toBe(GEMINI_3_8_FLASH_ID);
+      await expect(service.getSupportedModels(true)).resolves.toContain(resolution.model);
     });
 
-    it('is now flagged legacy — Gemini 3.8 Flash supersedes it band for band', async () => {
-      const models = await service.getSupportedModelsWithMetadata(true);
-      const flash37 = models.find((m) => m.id === GEMINI_3_7_FLASH)!;
-      expect(flash37.legacy).toBe(true);
+    it('no longer offers the expiring Gemini 3.7 Flash id for new selections', async () => {
+      const models = await service.getSupportedModels(true);
+      expect(models).not.toContain(GEMINI_3_7_FLASH);
     });
   });
 

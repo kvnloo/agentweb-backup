@@ -761,7 +761,7 @@ describe('AgentModeService.performDataAnalysis', () => {
     expect(result.analysis).not.toContain('**Generated Files:**');
   });
 
-  test('defaults to the gemini-3.5-flash model for code execution', async () => {
+  test('defaults to the gemini-3.8-flash model for code execution', async () => {
     delete process.env.DATA_ANALYSIS_LLM_NAME;
     mockedAxiosPost.mockResolvedValueOnce({
       data: { candidates: [{ content: { parts: [{ text: 'Done.' }] } }] }
@@ -770,7 +770,7 @@ describe('AgentModeService.performDataAnalysis', () => {
     await (service as any).performDataAnalysis([], 'Summarize.', 'user-1');
 
     const apiUrl = mockedAxiosPost.mock.calls[0][0] as string;
-    expect(apiUrl).toContain('gemini-3.5-flash');
+    expect(apiUrl).toContain('gemini-3.8-flash');
   });
 
   test('honors DATA_ANALYSIS_LLM_NAME override when set', async () => {

@@ -455,7 +455,6 @@ describe('AgentModeService - Claude Sonnet 4.5 Support', () => {
         'gemini-3.8-flash',
         'openrouter/qwen/qwen3.8-max-0902',
         'gpt-5.4',
-        'gemini-3.7-flash',
         'gpt-5.5',
         'openrouter/openai/gpt-5.6-luna',
         'anthropic.claude-sonnet-5',
@@ -509,7 +508,7 @@ describe('AgentModeService - Claude Sonnet 4.5 Support', () => {
       it.each<[string | undefined, string[]]>([
         ['gpt5-chat', ['gpt-5.5']],
         ['gpt5-nano', ['gpt-5.4-nano', 'openrouter/openai/gpt-4o-mini', 'openrouter/openai/gpt-5.6-luna']],
-        ['gemini-flash', ['gemini-3.5-flash', 'gemini-3.7-flash']],
+        ['gemini-flash', ['gemini-3.5-flash']],
         ['claude-opus', ['anthropic.claude-opus-5']],
         ['claude-sonnet', ['anthropic.claude-sonnet-5']],
         ['claude-fable', []],
@@ -863,12 +862,12 @@ describe('AgentModeService - Claude Sonnet 4.5 Support', () => {
       // beats band for band?" — Gemini 3.5 Flash is exactly that case: same
       // `gemini-flash` family, Gemini 3.7 Flash is both cheaper (cost tier
       // 'cheap' vs 3.5's 'medium') and higher quality (56 vs 52).
-      it('flags Gemini 3.5 Flash as legacy — Gemini 3.7 Flash beats it band for band', async () => {
+      // 2026-12-25: 3.7 Flash was retired (alias -> 3.8); 3.8 Flash now dominates 3.5.
+      it('flags Gemini 3.5 Flash as legacy — Gemini 3.8 Flash beats it band for band', async () => {
         const models = await agentModeService.getSupportedModelsWithMetadata(true);
         const flash35 = models.find((m) => m.id === 'gemini-3.5-flash')!;
-        const flash37 = models.find((m) => m.id === 'gemini-3.7-flash')!;
-        expect(flash37.qualityScore).toBeGreaterThan(flash35.qualityScore!);
-        expect(flash37.tier).not.toBe(flash35.tier);
+        const flash38 = models.find((m) => m.id === 'gemini-3.8-flash')!;
+        expect(flash38.qualityScore).toBeGreaterThan(flash35.qualityScore!);
         expect(flash35.legacy).toBe(true);
       });
 
@@ -876,13 +875,12 @@ describe('AgentModeService - Claude Sonnet 4.5 Support', () => {
       // 'cheap' tier as 3.7, higher quality (59 vs 56) — dominance flips 3.7
       // from "the dominator" to "the dominated", same class of transition
       // 3.5 Flash went through when 3.7 landed (see above).
-      it('flags Gemini 3.7 Flash as legacy — Gemini 3.8 Flash beats it on quality in the same tier', async () => {
+      // 2026-12-25: Gemini 3.7 Flash is retired outright (Google-deprecated,
+      // OpenRouter expiry 2027-01-28); old pins alias forward to 3.8 Flash.
+      it('retires Gemini 3.7 Flash to an alias of Gemini 3.8 Flash', async () => {
         const models = await agentModeService.getSupportedModelsWithMetadata(true);
-        const flash37 = models.find((m) => m.id === 'gemini-3.7-flash')!;
-        const flash38 = models.find((m) => m.id === 'gemini-3.8-flash')!;
-        expect(flash38.qualityScore).toBeGreaterThan(flash37.qualityScore!);
-        expect(flash38.tier).toBe(flash37.tier);
-        expect(flash37.legacy).toBe(true);
+        expect(models.find((m) => m.id === 'gemini-3.7-flash')).toBeUndefined();
+        expect(agentModeService.normalizeModelId('gemini-3.7-flash')).toBe('gemini-3.8-flash');
       });
 
       it('Gemini 3.8 Flash itself is never auto-flagged legacy — it is the dominator, not the dominated', async () => {
@@ -1004,7 +1002,7 @@ describe('AgentModeService - Claude Sonnet 4.5 Support', () => {
       expect(llmModels['gemini-3.1-pro-preview'].maxTools).toBe(128);
       expect(llmModels['gemini-3.1-flash-lite'].maxTools).toBe(128);
       expect(llmModels['gemini-3.5-flash'].maxTools).toBe(128);
-      expect(llmModels['gemini-3.7-flash'].maxTools).toBe(128);
+      expect(llmModels['gemini-3.8-flash'].maxTools).toBe(128);
       expect(llmModels['gemini-3-flash-preview'].maxTools).toBe(128);
       expect(llmModels['anthropic.claude-sonnet-4-6'].maxTools).toBeUndefined();
     });

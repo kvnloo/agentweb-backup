@@ -67,20 +67,20 @@ describe('AgentModeService - ENG-1565 model-reassess acknowledgement', () => {
 
     const priorHistory = [
       { role: 'user', content: 'Generate a report.' },
-      { role: 'assistant', content: 'Report ready.', llm: 'gemini-3.7-flash' },
+      { role: 'assistant', content: 'Report ready.', llm: 'gemini-3.8-flash' },
     ] as any;
 
     const result = await agentModeService.generateMarketingResponse(
       'That looked off — please reassess using a new model.',
       priorHistory,
       'test-user',
-      'gemini-3.7-flash', // same model as the prior turn
+      'gemini-3.8-flash', // same model as the prior turn
       'test-session',
     );
 
     expect(result.content).toContain('Here is the report you asked for.');
     expect(result.content).toContain("can't switch models from a chat message");
-    expect(result.content).toContain('gemini-3.7-flash');
+    expect(result.content).toContain('gemini-3.8-flash');
   });
 
   it('does NOT acknowledge when the message is not a model-change request (no false positive)', async () => {
@@ -90,14 +90,14 @@ describe('AgentModeService - ENG-1565 model-reassess acknowledgement', () => {
       .mockResolvedValueOnce(makeTextResponse('Here is the report you asked for.'));
 
     const priorHistory = [
-      { role: 'assistant', content: 'Report ready.', llm: 'gemini-3.7-flash' },
+      { role: 'assistant', content: 'Report ready.', llm: 'gemini-3.8-flash' },
     ] as any;
 
     const result = await agentModeService.generateMarketingResponse(
       'Can you also check the CRM for new leads?',
       priorHistory,
       'test-user',
-      'gemini-3.7-flash',
+      'gemini-3.8-flash',
       'test-session',
     );
 
@@ -111,7 +111,7 @@ describe('AgentModeService - ENG-1565 model-reassess acknowledgement', () => {
       .mockResolvedValueOnce(makeTextResponse('Here is the report you asked for.'));
 
     const priorHistory = [
-      { role: 'assistant', content: 'Report ready.', llm: 'gemini-3.7-flash' },
+      { role: 'assistant', content: 'Report ready.', llm: 'gemini-3.8-flash' },
     ] as any;
 
     const result = await agentModeService.generateMarketingResponse(
@@ -135,7 +135,7 @@ describe('AgentModeService - ENG-1565 model-reassess acknowledgement', () => {
       'Please reassess using a new model.',
       [] as any, // no prior history — nothing to compare against
       'test-user',
-      'gemini-3.7-flash',
+      'gemini-3.8-flash',
       'test-session',
     );
 
