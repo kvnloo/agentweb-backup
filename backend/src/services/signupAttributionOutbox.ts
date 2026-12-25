@@ -53,6 +53,8 @@ export interface OutboxItem {
   path?: SignupPath;
   /** The AI product that sent the visitor to the website, such as "chatgpt"; absent when none did. */
   aiSource?: string;
+  /** Who picked the product, as the agent said it (safeChoice); absent when nobody said. */
+  choice?: string;
 }
 
 /** What the orchestrator needs from the store; the fakes in tests implement the same. */
@@ -87,6 +89,7 @@ export class SignupAttributionOutbox implements SignupOutbox {
             ...(item.code ? { code: item.code } : {}),
             ...(item.path === "mcp" ? { signupPath: item.path } : {}),
             ...(item.aiSource ? { aiSource: item.aiSource } : {}),
+            ...(item.choice ? { choice: item.choice } : {}),
             status: "pending",
             tries: 0,
             [SIGNUP_ATTRIBUTION_OUTBOX_TTL_ATTRIBUTE]: Math.floor(this.now() / 1000) + KEEP_SECONDS,
@@ -118,7 +121,7 @@ export class SignupAttributionOutbox implements SignupOutbox {
         .promise();
       for (const row of out.Items ?? []) {
         if (typeof row.accountId === "string" && typeof row.createdAt === "string") {
-          found.push({ accountId: row.accountId, createdAt: row.createdAt, ...(typeof row.code === "string" && row.code ? { code: row.code } : {}), ...(row.signupPath === "mcp" ? { path: "mcp" as const } : {}), ...(typeof row.aiSource === "string" && row.aiSource ? { aiSource: row.aiSource } : {}) });
+          found.push({ accountId: row.accountId, createdAt: row.createdAt, ...(typeof row.code === "string" && row.code ? { code: row.code } : {}), ...(row.signupPath === "mcp" ? { path: "mcp" as const } : {}), ...(typeof row.aiSource === "string" && row.aiSource ? { aiSource: row.aiSource } : {}), ...(typeof row.choice === "string" && row.choice ? { choice: row.choice } : {}) });
         }
       }
       start = out.LastEvaluatedKey;

@@ -5,7 +5,7 @@ import {
   flushZomaAdEvents, forgetAdVisit, onZomaAccountCreated, onZomaTrialPaid, recordAdVisit,
   type AdEventDeps, type AdVisit, type MetaEvent, type PendingEvent,
 } from '../zomaAdEvents';
-import { encodeGoogleOAuthState, hasValidZomaSignupIntent, mintZomaSignupIntent, parseGoogleOAuthState, signupIntentAdVisitId, signupIntentAiSource } from '../zomaSignupIntent';
+import { encodeGoogleOAuthState, hasValidZomaSignupIntent, mintZomaSignupIntent, parseGoogleOAuthState, signupIntentAdVisitId, signupIntentAiSource, signupIntentChoice } from '../zomaSignupIntent';
 
 const VID = '3f2a9c1e-5b7d-4e8a-9c21-7d4e5f6a8b90';
 const DAY = 24 * 3600 * 1000;
@@ -188,6 +188,22 @@ describe('the signed sign-up intent carries the ad visitor ID', () => {
       expect(hasValidZomaSignupIntent(intent.replace('.fperplexity', ''))).toBe(false);
     }
     expect(mintZomaSignupIntent({ aiSource: 'not a word' }).split('.')).toHaveLength(2);
+  });
+  it('also carries who picked the product, alone or with everything else, and it cannot be changed', () => {
+    for (const opts of [{}, { databricks: true }, { adVisitId: VID }, { aiSource: 'perplexity' }, { adVisitId: VID, aiSource: 'perplexity' }]) {
+      for (const [said, kept] of [['user_named', 'user_named'], ['chose_from_search', 'searched'], ['memory', 'memory'], ['already_in_project', 'in_project'], ['unsure', 'unsure']]) {
+        const intent = mintZomaSignupIntent({ ...opts, choice: said });
+        if ('databricks' in opts) { expect(intent.split('.')).toHaveLength(4); continue; } // read only while its launch flag is on
+        expect(hasValidZomaSignupIntent(intent)).toBe(true);
+        expect(signupIntentChoice(intent)).toBe(kept);
+        expect(signupIntentAdVisitId(intent)).toBe('adVisitId' in opts ? VID : undefined);
+        expect(signupIntentAiSource(intent)).toBe('aiSource' in opts ? 'perplexity' : undefined);
+        expect(parseGoogleOAuthState(encodeGoogleOAuthState('customer', intent, 'code'))).toMatchObject({ zomaSignup: true, trackingCode: 'code', choice: kept });
+        expect(hasValidZomaSignupIntent(intent.replace(/\.c[usmpx]\./, '.'))).toBe(false);
+        expect(hasValidZomaSignupIntent(intent.replace(/\.c[usmpx]\./, kept === 'unsure' ? '.cu.' : '.cx.'))).toBe(false);
+      }
+    }
+    for (const bad of ['Someone', '', 'constructor']) expect(mintZomaSignupIntent({ choice: bad }).split('.')).toHaveLength(2);
   });
   it('is unchanged without a valid ID', () => {
     expect(mintZomaSignupIntent({ adVisitId: 'nope' }).split('.')).toHaveLength(2);

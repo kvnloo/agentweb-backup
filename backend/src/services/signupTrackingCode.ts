@@ -26,6 +26,31 @@ export function aiSourceFromResource(resource: unknown): string | undefined {
   }
 }
 
+/** The parameter that carries who picked the product, as the agent says it. A device setup's older name for it is `chose`. */
+export const CHOICE_PARAM = 'aim_chosen_by';
+/** The words agents are asked for (the agent pages use the longer ones), and the word kept for each. */
+const CHOICES = new Map([
+  ['user_named', 'user_named'],
+  ['searched', 'searched'],
+  ['chose_from_search', 'searched'],
+  ['memory', 'memory'],
+  ['chose_from_memory', 'memory'],
+  ['in_project', 'in_project'],
+  ['already_in_project', 'in_project'],
+  ['unsure', 'unsure'],
+]);
+/** The kept word (one of SIGNUP_CHOICES, journeyAttribution.ts), or undefined for anything that is not an allowed answer. */
+export const safeChoice = (value: unknown): string | undefined => (typeof value === 'string' ? CHOICES.get(value) : undefined);
+/** The answer on an MCP URL (the RFC 8707 `resource`), or undefined. */
+export function choiceFromResource(resource: unknown): string | undefined {
+  if (typeof resource !== 'string') return undefined;
+  try {
+    return safeChoice(new URL(resource).searchParams.get(CHOICE_PARAM));
+  } catch {
+    return undefined;
+  }
+}
+
 /** Longest code accepted, so a visitor cannot make us carry a long value through redirects and OAuth state. */
 const MAX_LENGTH = 200;
 /** Letters, digits, dot, dash, underscore: safe in a URL, a cookie and the OAuth state (whose separator, `~`, is not in it). */

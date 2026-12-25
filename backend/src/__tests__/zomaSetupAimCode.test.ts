@@ -169,3 +169,22 @@ describe('Zoma device setup carries the AI product into sign-up', () => {
     expect(new URL((start as any).redirect).searchParams.has('aim_from')).toBe(false);
   });
 });
+
+describe('Zoma device setup carries who picked Zoma into sign-up', () => {
+  it.each([
+    [{ chose: 'searched' }, {}, 'searched'],
+    [{ chosen: 'chose_from_memory' }, {}, 'memory'],
+    [{ chose: 'whatever', chosen: 'user_named' }, {}, 'user_named'],
+    [{}, { aim_chosen_by: 'already_in_project' }, 'in_project'],
+    [{ chose: 'whatever' }, {}, undefined],
+  ])('body %p and query %p give %p', async ({ chose, chosen }: { chose?: string; chosen?: string }, query, kept) => {
+    const deps = flowDeps();
+    // An address of its own, so this file's other setups do not use up its rate limit.
+    const server = app(deps).set('trust proxy', true);
+    const res = await request(server).post('/api/zoma/setup').set('X-Forwarded-For', '203.0.113.7').query(query).send({ ...(chose ? { chose } : {}), ...(chosen ? { aim_chosen_by: chosen } : {}) });
+    expect(res.status).toBe(200);
+    expect(onlyDevice(deps).chose).toBe(kept);
+    const start = await beginVerification(onlyDevice(deps).userCode, deps);
+    expect(new URL((start as any).redirect).searchParams.get('aim_chosen_by')).toBe(kept ?? null);
+  });
+});

@@ -64,7 +64,7 @@ jest.mock('../middleware/auth', () => ({
 const mockGetUserFromToken = jest.fn();
 
 import { zomaConnectionId } from '../services/zomaConnectionId';
-import { signupIntentAdVisitId, signupIntentAiSource } from '../services/zomaSignupIntent';
+import { signupIntentAdVisitId, signupIntentAiSource, signupIntentChoice } from '../services/zomaSignupIntent';
 import express from 'express';
 import request from 'supertest';
 import { setupMcpOAuth } from '../mcp/oauth/oauthRoutes';
@@ -793,5 +793,19 @@ describe('the AI product that sent the visitor reaches the signed sign-up intent
     expect(source((await authorize({ resource: meta.body.resource })).headers.location)).toBe('chatgpt');
     expect(source((await authorize({ resource: `${BASE}${ZOMA}`, aim_from: 'claude' })).headers.location)).toBe('claude');
     expect(source((await authorize({ resource: `${BASE}${ZOMA}?aim_from=No%20Such` })).headers.location)).toBeUndefined();
+  });
+});
+
+describe('who picked the product reaches the signed sign-up intent', () => {
+  const ZOMA = '/api/meta-toolkit/mcp';
+  const choice = (location: string) => signupIntentChoice(new URL(location).searchParams.get('mcp_signup_intent'));
+
+  it('from the MCP URL (challenge, metadata, resource) and from the authorize query; an unknown word is dropped', async () => {
+    expect(buildMcpAuthChallenge(BASE, undefined, ZOMA, 'site', undefined, undefined, undefined, 'searched')).toContain('?ref=site&aim_chosen_by=searched"');
+    const meta = await request(app()).get(`/.well-known/oauth-protected-resource${ZOMA}?ref=site&aim_chosen_by=chose_from_search`);
+    expect(meta.body.resource).toBe(`${BASE}${ZOMA}?ref=site&aim_chosen_by=searched`);
+    expect(choice((await authorize({ resource: meta.body.resource })).headers.location)).toBe('searched');
+    expect(choice((await authorize({ resource: `${BASE}${ZOMA}`, aim_chosen_by: 'user_named' })).headers.location)).toBe('user_named');
+    expect(choice((await authorize({ resource: `${BASE}${ZOMA}?aim_chosen_by=someone` })).headers.location)).toBeUndefined();
   });
 });

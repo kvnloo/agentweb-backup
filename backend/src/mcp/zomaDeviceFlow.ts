@@ -75,7 +75,7 @@ import { getJwtSecret } from '../config/jwt';
 import type { MetaFinalizeResult, MetaAdAccountSelection } from '../services/metaOAuthFinalize';
 import { MCP_CONSENT_SIGNUP_SOURCE, validateRef, validateChoice, ZOMA_DEVICE_OAUTH_CLIENT_ID } from '../services/journeyAttribution';
 import { aliasJourney, anonymousSetupId, trackJourney } from '../services/journeyTracking';
-import { AI_SOURCE_PARAM, safeAiSource, safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
+import { AI_SOURCE_PARAM, CHOICE_PARAM, safeAiSource, safeChoice, safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import { AD_VISIT_PARAM, safeAdVisitId } from '../services/zomaAdVisitId';
 import { recordSignupConnection } from '../services/signupAttributionService';
 import { zomaConnectionId } from '../services/zomaConnectionId';
@@ -243,7 +243,7 @@ const mcpUrl = (deps: ZomaDeviceFlowDeps) => `${deps.backendUrl().replace(/\/+$/
 export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlowDeps, opts: { ref?: unknown; chose?: unknown; trackingCode?: unknown; adVisitId?: unknown; aiSource?: unknown } = {}) {
   const now = deps.now();
   const ref = validateRef(opts.ref);
-  const chose = validateChoice(opts.chose);
+  const chose = safeChoice(opts.chose);
   // Optional sign-up tracking code: only a safe token is kept; anything else is dropped and setup starts anyway.
   const trackingCode = safeTrackingCode(opts.trackingCode);
   const adVisitId = safeAdVisitId(opts.adVisitId);
@@ -329,6 +329,8 @@ export async function beginVerification(rawUserCode: unknown, deps: ZomaDeviceFl
   if (adVisitId) authorize.searchParams.set(AD_VISIT_PARAM, adVisitId);
   const aiSource = safeAiSource(device.aiSource);
   if (aiSource) authorize.searchParams.set(AI_SOURCE_PARAM, aiSource);
+  const choice = safeChoice(device.chose);
+  if (choice) authorize.searchParams.set(CHOICE_PARAM, choice);
   return { ok: true, redirect: authorize.toString() };
 }
 

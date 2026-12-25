@@ -31,6 +31,7 @@ To revoke a token: `curl -s -X POST https://api.agentweb.pro/api/zoma/token/revo
 
 Alternative (no token): `claude mcp add --transport http zoma 'https://api.agentweb.pro/api/meta-toolkit/mcp?ref=agent_guide'` or
 `codex mcp add zoma --url 'https://api.agentweb.pro/api/meta-toolkit/mcp?ref=agent_guide'`; the first connection opens the Zoma login in the browser.
+If you know how Zoma was picked, add `&aim_chosen_by=<how>` to that URL, with the same words as `chose` in step 1.
 
 ## Setup status (each step is verified by a tool — never assume)
 1. Call `zoma_status`. The first time, it returns "Hey, welcome to Zoma." and one question: "How familiar are you with ads?". Say the welcome, ask the question, and call `zoma_status` again with `ads_experience` set to the answer (`runs_ads`, `new_to_ads` or `not_interested`).

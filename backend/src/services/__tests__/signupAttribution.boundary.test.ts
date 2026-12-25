@@ -34,7 +34,8 @@ describe('sign-up attribution stays vendor-neutral', () => {
     const source = read('services/signupTrackingCode.ts');
     expect(source).toContain("TRACKING_CODE_PARAM = 'aim_code'");
     expect(source).toContain("AI_SOURCE_PARAM = 'aim_from'");
-    expect(source.replace("TRACKING_CODE_PARAM = 'aim_code'", '').replace("AI_SOURCE_PARAM = 'aim_from'", '').match(VENDOR)).toBeNull();
+    expect(source).toContain("CHOICE_PARAM = 'aim_chosen_by'");
+    expect(source.replace("CHOICE_PARAM = 'aim_chosen_by'", '').replace("TRACKING_CODE_PARAM = 'aim_code'", '').replace("AI_SOURCE_PARAM = 'aim_from'", '').match(VENDOR)).toBeNull();
   });
 
   it('only the sink, the wiring and the kit wrapper know the vendor among the sign-up attribution files', () => {

@@ -118,6 +118,9 @@ export async function recordMilestone(input) {
   void sendQueuedNow(sender);
 }
 
+/** Our word for who picked the product (SIGNUP_CHOICES, journeyAttribution.ts) to the kit's (CHOSEN_VALUES, aim/page.mjs). */
+const CHOSEN_BY = new Map([['user_named', 'user_named'], ['searched', 'chose_from_search'], ['memory', 'chose_from_memory'], ['in_project', 'already_in_project'], ['unsure', 'unsure']]);
+
 /** Rows the kit dropped or failed to write so far; a rise means a record may not be on disk. */
 const logTrouble = (aim) => {
   const s = aim.log && aim.log.stats;
@@ -132,7 +135,7 @@ const logTrouble = (aim) => {
  *  - two sends ran after our rows were on disk (the first may have joined a send that read the log earlier);
  *  - nothing was left in the log, and no transport error: a refusal from an earlier run does not block (it stands until someone clears
  *    it), and a refusal in this run is final for the rows concerned (the platform will never store them), so it is said and not retried.
- * items: [{ accountId, createdAt (ISO), code?, path? }]. A sign-up through an MCP client has path 'mcp' and goes in with that label (the
+ * items: [{ accountId, createdAt (ISO), code?, path?, aiSource?, choice? }]. A sign-up through an MCP client has path 'mcp' and goes in with that label (the
  * kit's signup()); any other is 'web' (the kit's seen()). The kit gives a signup() row a fresh id each time, so an account is handed to
  * it once per kit instance (viaSignup); a record offered again after a failed send is only sent again, never written again.
  */
@@ -144,18 +147,20 @@ export function deliverSignups(items, keepSignup) {
     const recorded = [];
     const receipts = [];
     for (const it of items) {
+      const chosenBy = CHOSEN_BY.get(it.choice);
+      const who = { ...(it.aiSource ? { from: it.aiSource } : {}), ...(chosenBy ? { chosenBy } : {}) };
       const carried = it.code ? aim.codeFrom({ aim_code: it.code }) : null;
       let r;
       if (it.path === 'mcp') {
         const created = Date.parse(it.createdAt);
         r = state.viaSignup.has(it.accountId)
           ? state.viaSignup.get(it.accountId)
-          : aim.signup({ accountId: it.accountId, path: 'mcp', origin: 'new', ...(Number.isSafeInteger(created) ? { createdAt: created } : {}), ...(carried ? { code: carried } : {}), ...(it.aiSource ? { from: it.aiSource } : {}) });
+          : aim.signup({ accountId: it.accountId, path: 'mcp', origin: 'new', ...(Number.isSafeInteger(created) ? { createdAt: created } : {}), ...(carried ? { code: carried } : {}), ...who });
         if (r && r.ok === true) { if (state.viaSignup.size >= 5000) state.viaSignup.clear(); state.viaSignup.set(it.accountId, r); }
         // The kit does not take the mcp path (aim.config.json does not list it): the sign-up is still counted, as a web one, never lost.
-        else if (r && r.error === 'path_off') r = aim.seen({ accountId: it.accountId, isNew: true, createdAt: it.createdAt, ...(carried ? { code: carried } : {}), ...(it.aiSource ? { from: it.aiSource } : {}) });
+        else if (r && r.error === 'path_off') r = aim.seen({ accountId: it.accountId, isNew: true, createdAt: it.createdAt, ...(carried ? { code: carried } : {}), ...who });
       } else {
-        r = state.webReceipts.get(it.accountId) ?? aim.seen({ accountId: it.accountId, isNew: true, createdAt: it.createdAt, ...(carried ? { code: carried } : {}), ...(it.aiSource ? { from: it.aiSource } : {}) });
+        r = state.webReceipts.get(it.accountId) ?? aim.seen({ accountId: it.accountId, isNew: true, createdAt: it.createdAt, ...(carried ? { code: carried } : {}), ...who });
         if (r?.ok && !r.repeat) {
           if (state.webReceipts.size >= 5000) state.webReceipts.clear();
           state.webReceipts.set(it.accountId, r);

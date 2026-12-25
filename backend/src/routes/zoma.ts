@@ -34,7 +34,7 @@
 import { zomaMessageParts, zomaPageDocument, type ZomaResultIcon } from '../services/zomaBrandKit';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { rateLimiter } from '../middleware/rateLimiter';
-import { AI_SOURCE_PARAM, safeAiSource, safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
+import { AI_SOURCE_PARAM, CHOICE_PARAM, safeAiSource, safeChoice, safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import { AD_VISIT_PARAM, safeAdVisitId } from '../services/zomaAdVisitId';
 import { recordAdVisit } from '../services/zomaAdEvents';
 import {
@@ -234,7 +234,8 @@ export function createZomaRouter(
       // The tracking code (signupTrackingCode.ts) is shape-checked and dropped when malformed; it never rejects setup.
       return res.json(await startSetup(deps, {
         ref: req.body?.ref ?? req.query.ref,
-        chose: req.body?.chose ?? req.query.chose,
+        // The agent pages ask for the answer under CHOICE_PARAM, the setup steps under `chose`; an unusable one never hides a usable one.
+        chose: [req.body?.chose, req.body?.[CHOICE_PARAM], req.query.chose, req.query[CHOICE_PARAM]].map(safeChoice).find(Boolean),
         // ENG-3489: a blank or malformed body code must not hide the one the MCP link put on this URL.
         trackingCode: safeTrackingCode(req.body?.[TRACKING_CODE_PARAM]) ?? req.query[TRACKING_CODE_PARAM],
         adVisitId: safeAdVisitId(req.body?.[AD_VISIT_PARAM]) ?? req.query[AD_VISIT_PARAM],

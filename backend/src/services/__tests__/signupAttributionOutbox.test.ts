@@ -50,6 +50,16 @@ describe("SignupAttributionOutbox", () => {
     expect(calls[1].params.Item).not.toHaveProperty("signupPath");
   });
 
+  it("keeps who picked the product, and gives it back; absent when nobody said", async () => {
+    const { db, calls } = fakeDb([{}, {}, { Items: [{ accountId: "a1", createdAt: "2026-12-15T09:59:00.000Z", choice: "searched" }, { accountId: "a2", createdAt: "2026-12-15T09:59:30.000Z" }] }]);
+    const box = new SignupAttributionOutbox(db, "T", () => NOW);
+    await box.enqueue({ accountId: "a1", createdAt: "2026-12-15T09:59:00.000Z", choice: "searched" });
+    await box.enqueue({ accountId: "a2", createdAt: "2026-12-15T09:59:30.000Z" });
+    expect(calls[0].params.Item.choice).toBe("searched");
+    expect(calls[1].params.Item).not.toHaveProperty("choice");
+    expect((await box.due()).map((i) => i.choice)).toEqual(["searched", undefined]);
+  });
+
   it("says false for a sign-up already queued, and lets every other failure through", async () => {
     const { db } = fakeDb([failure("ConditionalCheckFailedException"), failure("ResourceNotFoundException")]);
     const box = new SignupAttributionOutbox(db, "T", () => NOW);

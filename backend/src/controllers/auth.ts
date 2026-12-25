@@ -1,7 +1,7 @@
 import { recordSignupAttribution } from '../services/signupAttributionService';
 import { TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import { Request, Response } from "express";
-import { hasValidZomaSignupIntent, isDatabricksSignupIntent, parseGoogleOAuthState, signupIntentAdVisitId, signupIntentAiSource } from '../services/zomaSignupIntent';
+import { hasValidZomaSignupIntent, isDatabricksSignupIntent, parseGoogleOAuthState, signupIntentAdVisitId, signupIntentAiSource, signupIntentChoice } from '../services/zomaSignupIntent';
 import { onZomaAccountCreated } from '../services/zomaAdEvents';
 import { admitZomaSignup, zomaAdmissionEnabled, waitlistedResponse } from '../services/zomaAdmission';
 import { isConditionalCheckFailed, mapCreateUserError } from "../utils/createUserError";
@@ -288,7 +288,7 @@ export const register = async (req: Request, res: Response) => {
       });
     }
 
-    if (zomaSignup) void recordSignupAttribution({ accountId: newUser.userId, zoma: true, isNew: true, code: req.body?.[TRACKING_CODE_PARAM], cookies: req.headers?.cookie, path: req.body?.signupSource === MCP_CONSENT_SIGNUP_SOURCE ? 'mcp' : 'web', aiSource: signupIntentAiSource(req.body?.signupIntent) });
+    if (zomaSignup) void recordSignupAttribution({ accountId: newUser.userId, zoma: true, isNew: true, code: req.body?.[TRACKING_CODE_PARAM], cookies: req.headers?.cookie, path: req.body?.signupSource === MCP_CONSENT_SIGNUP_SOURCE ? 'mcp' : 'web', aiSource: signupIntentAiSource(req.body?.signupIntent), choice: signupIntentChoice(req.body?.signupIntent) });
     if (adVisitId) void onZomaAccountCreated({ userId: newUser.userId, email, vid: adVisitId });
 
     // Set Free tier defaults for new registrations (subscription upgrades happen via Stripe checkout)
@@ -673,7 +673,7 @@ export const googleCallback = async (
         }
 
         // Same rule as the signupSource stamped on this account just below: a Zoma sign-up here came through an MCP client's connect page.
-        if (zomaSignup) void recordSignupAttribution({ accountId: user.userId, zoma: true, isNew: true, code: parseGoogleOAuthState(req.query.state).trackingCode, path: 'mcp', aiSource: parseGoogleOAuthState(req.query.state).aiSource });
+        if (zomaSignup) void recordSignupAttribution({ accountId: user.userId, zoma: true, isNew: true, code: parseGoogleOAuthState(req.query.state).trackingCode, path: 'mcp', aiSource: parseGoogleOAuthState(req.query.state).aiSource, choice: parseGoogleOAuthState(req.query.state).choice });
         if (adVisitId) void onZomaAccountCreated({ userId: user.userId, email, vid: adVisitId });
 
         // Set Free tier defaults for OAuth registrations. A Zoma signup is stamped like an

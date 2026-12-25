@@ -1,5 +1,5 @@
 import { SignupAttributionOutbox, type OutboxItem, type SignupOutbox, type SignupPath } from './signupAttributionOutbox';
-import { safeAiSource, safeTrackingCode } from './signupTrackingCode';
+import { safeAiSource, safeChoice, safeTrackingCode } from './signupTrackingCode';
 
 /**
  * Reporting sign-ups to an outside measurement service (ENG-3386), without depending on which service it is.
@@ -14,7 +14,7 @@ import { safeAiSource, safeTrackingCode } from './signupTrackingCode';
 
 export type { SignupPath };
 /** `path` is how the person signed up: "mcp" when an MCP client sent them through its connect page, otherwise "web" (the default). */
-export type SignupInput = { accountId: string; zoma: boolean; isNew: boolean; code?: unknown; cookies?: string; path?: SignupPath; aiSource?: string };
+export type SignupInput = { accountId: string; zoma: boolean; isNew: boolean; code?: unknown; cookies?: string; path?: SignupPath; aiSource?: string; choice?: string };
 export type SignupPayment = { accountId: string; paymentId: string; amount: number; currency: string; livemode: boolean; paidAt?: number };
 export type SignupRefund = { accountId: string; paymentId: string; refundId: string; amount: number };
 export type SignupPaymentResult = void | { ok: boolean };
@@ -148,7 +148,8 @@ export function createSignupAttributionFlow(deps: SignupFlowDeps) {
     try {
       if (!enabled() || input.zoma !== true || input.isNew !== true) return;
       const createdAt = new Date(now()).toISOString();
-      let item: OutboxItem = { accountId: input.accountId, createdAt, ...(input.path === 'mcp' ? { path: 'mcp' as const } : {}), ...(safeAiSource(input.aiSource) ? { aiSource: input.aiSource } : {}) };
+      const choice = safeChoice(input.choice);
+      let item: OutboxItem = { accountId: input.accountId, createdAt, ...(input.path === 'mcp' ? { path: 'mcp' as const } : {}), ...(safeAiSource(input.aiSource) ? { aiSource: input.aiSource } : {}), ...(choice ? { choice } : {}) };
       // Everything from here is tracked, so that shutdown waits for it; the caller does not wait for the sending.
       const queued = track((async () => {
         try {

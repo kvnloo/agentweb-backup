@@ -540,3 +540,17 @@ test('the real kit takes and sends tool totals, units, a milestone, an ended sub
   assert.equal(out.leaks, false);
   assert.match(out.page, /aim_code: aim1\./);
 });
+
+test('every answer to who picked the product reaches the kit in its own words, for web and MCP sign-ups; anything else is no answer', () => {
+  const out = runSignups(`
+    const sent = [];
+    globalThis.fetch = async (url, opts) => { sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e)); return reply(200); };
+    const said = ['user_named', 'searched', 'memory', 'in_project', 'unsure', 'someone', undefined];
+    for (const path of ['mcp', 'web']) await deliverSignups(said.map((choice, i) => ({ accountId: path + i, createdAt: new Date().toISOString(), path, choice })));
+    const rows = [...new Map(sent.map((r) => [r.event_id, r.data])).values()];
+    const of = (path) => rows.filter((d) => d.path === path).map((d) => [d.chosen_by ?? null, d.answer_state]);
+    out({ mcp: of('mcp'), web: of('web') });
+  `);
+  const want = [...['user_named', 'chose_from_search', 'chose_from_memory', 'already_in_project', 'unsure'].map((w) => [w, 'answered']), [null, 'none'], [null, 'none']];
+  assert.deepEqual(out, { mcp: want, web: want });
+});
