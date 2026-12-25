@@ -60,9 +60,9 @@ describe('price book version (ENG-1250 §5, ENG-1934)', () => {
 
   it('matches the prices it versions — bump LLM_PRICE_BOOK_VERSION and this pin together', () => {
     expect({ version: LLM_PRICE_BOOK_VERSION, fingerprint: fingerprint() }).toEqual({
-      version: '2026-12-22',
+      version: '2026-12-25',
       // Claude Opus 5.6 / Sonnet 5.6 rows added at their 5.5 rates (2026-12-21 launch).
-      fingerprint: 'b2df9574576bb63f',
+      fingerprint: '14c7d434ccfa44cd', // Catalog refresh price-book pin.
     });
   });
 });
@@ -296,7 +296,7 @@ describe('llmPricing', () => {
       // at add time (ENG-2293) — not inferred from the registry's human-editable
       // `description` field, which the draft-PR review step explicitly tells
       // reviewers to rewrite before marking a model ready.
-      const explicitCacheOverrides = new Set(['gpt-4o', 'openrouter/anthropic/claude-fable-5.1', 'gemini-3.8-flash', 'openrouter/anthropic/claude-opus-5.5', 'openrouter/x-ai/grok-4.7', 'openrouter/anthropic/claude-sonnet-5.5', 'openrouter/deepseek/deepseek-v4-pro-0813', 'openrouter/deepseek/deepseek-v4.1-flash', 'openrouter/google/gemini-3.5-flash-lite', 'openrouter/openai/gpt-6.1-sol', 'openrouter/z-ai/glm-5.3', 'openrouter/z-ai/glm-5.3-flash', 'openrouter/anthropic/claude-haiku-5.5', 'openrouter/anthropic/claude-opus-5.6', 'openrouter/anthropic/claude-sonnet-5.6']);
+      const explicitCacheOverrides = new Set(['gpt-4o', 'openrouter/anthropic/claude-fable-5.1', 'gemini-3.8-flash', 'openrouter/anthropic/claude-opus-5.5', 'openrouter/x-ai/grok-4.7', 'openrouter/anthropic/claude-sonnet-5.5', 'openrouter/deepseek/deepseek-v4-pro-0813', 'openrouter/deepseek/deepseek-v4.1-flash', 'openrouter/google/gemini-3.5-flash-lite', 'openrouter/openai/gpt-6.1-sol', 'openrouter/z-ai/glm-5.3', 'openrouter/z-ai/glm-5.3-flash', 'openrouter/anthropic/claude-haiku-5.5', 'openrouter/anthropic/claude-opus-5.6', 'openrouter/anthropic/claude-sonnet-5.6', 'openrouter/anthropic/claude-fable-5.2', 'openrouter/deepseek/deepseek-v4.1-flash-1214', 'openrouter/google/gemini-4-neon', 'openrouter/openai/gpt-6.1-terra', 'openrouter/openai/gpt-6.2-sol', 'openrouter/openai/gpt-6.3-astra', 'openrouter/qwen/qwen4-max', 'openrouter/z-ai/glm-5.4']);
       for (const [model, price] of Object.entries(MODEL_PRICING)) {
         if (price.outPerM === 0) continue; // embeddings have no cache convention
         if (explicitCacheOverrides.has(model)) continue;
