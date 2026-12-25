@@ -46,6 +46,14 @@ export function previewTokenMatches(token: unknown, secret: string, userId: stri
   return expected.length === given.length && crypto.timingSafeEqual(expected, given);
 }
 
+/** ENG-3757: why a confirm got PREVIEW_MISMATCH, for its failed-call row. A plain code, never the token. */
+export function previewMismatchReason(token: unknown, now: number): string {
+  if (token === undefined || token === null || token === '') return 'preview_token_missing';
+  if (typeof token !== 'string' || !/^v1\.\d+\.[\w-]{43}$/.test(token)) return 'preview_token_invalid';
+  // A copying mistake inside the signature looks the same as changed arguments or a changed ad account.
+  return Number(token.split('.')[1]) <= now ? 'preview_token_expired' : 'preview_changed';
+}
+
 /**
  * Mark a verified token used. Returns false when it was already consumed. Single-use per
  * process: there is no durable claim store (that would be new persistence — data-plane
