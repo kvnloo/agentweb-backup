@@ -33,7 +33,7 @@ async function call(toolName: string, args: Record<string, unknown> = {}) {
   const deps = {
     validateApiKey: jest.fn().mockResolvedValue({ userId: 'u1', keyId: 'k1' }), validateOAuthToken: jest.fn(),
     listAccounts: jest.fn().mockResolvedValue(ACCOUNTS), execute: jest.fn(), recordUsage, recordFailure, reportBillableCall,
-    metaCatalogsEnabledFor: async () => true, unavailableToolMessage: () => null,
+    metaCatalogsEnabledFor: async () => true, assertCatalogWriteReady: async () => undefined, unavailableToolMessage: () => null,
     now: () => NOW, sleep: async () => undefined, rateLimiter: { check: () => ({ allowed: true, remaining: 1, resetInMs: 0 }) },
   } as unknown as MetaToolkitGatewayDeps;
   const outcome: any = await handleMetaToolkitCall({ authorization: 'Bearer aw_k', toolName, args }, deps).catch((error) => error);

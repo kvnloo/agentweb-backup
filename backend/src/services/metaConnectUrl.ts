@@ -59,9 +59,9 @@ export async function buildMetaConnectUrl(userId: string, flow: MetaFlowType = '
   // Instagram Business Login uses its own app credentials; marketing/pages use the Facebook app.
   const creds = flow === 'instagram' ? await getInstagramCredentials() : await getMetaCredentials();
   const flowCfg = getMetaFlowConfig(flow);
-  // Zoma's own connect links (they carry the zoma state claim) ask for the catalog permissions where
-  // zomaCatalogAccess turns catalogs on; the portal's links never do.
-  const scopes = flow === 'marketing' && stateExtra.zoma !== undefined
+  // Only the link a Zoma catalog tool hands out (META_CATALOG_STATE) asks for the catalog permissions; Zoma's normal
+  // connect link and the portal's never do.
+  const scopes = flow === 'marketing' && stateExtra.zoma !== undefined && stateExtra.catalogs === 1
     ? await (await import('../mcp/zomaCatalogAccess')).metaMarketingScopesFor(userId, flowCfg.scopes)
     : flowCfg.scopes;
   return buildOAuthUrl({
