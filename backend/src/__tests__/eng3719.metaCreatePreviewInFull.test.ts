@@ -74,7 +74,7 @@ describe('ENG-3719 preview of a Meta CREATE', () => {
     const preview: any = await executeMetaToolkitWrite('u1', adSet({ targeting: LONG, daily_budget: 10 }), makeDeps());
     const row = (label: string) => preview.review.rows.find((r: any) => r.label === label)?.value;
     expect(row('Daily budget')).toBe('$10.00');
-    expect(row('Targeting')).toBe('set');
+    expect(row('Targeting')).toMatch(/^US, CA, GB, AU, NZ, IE; ages 30 to 50/);
     expect(preview.review.notes.join(' ')).not.toMatch(REPLACED);
   });
 
@@ -84,7 +84,7 @@ describe('ENG-3719 preview of a Meta CREATE', () => {
     expect(preview.preview).toContain(`- targeting: ${JSON.stringify(SHORT)} → ${JSON.stringify(LONG)}`);
     expect(preview.preview).toContain('Targeting is replaced as a whole');
     expect(preview.preview).not.toMatch(/in full/);
-    expect(preview.review.rows).toContainEqual({ label: 'Targeting', value: 'Replaced with the new targeting' });
+    expect(preview.review.rows).toContainEqual({ label: 'Targeting', value: expect.stringMatching(/^Replaced with: US, CA/) });
     expect(preview.review.notes.join(' ')).toMatch(REPLACED);
   });
 });

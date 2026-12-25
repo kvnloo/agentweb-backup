@@ -60,9 +60,9 @@ describe('metaChangeReview', () => {
   });
 
   it('keeps the warnings the user must see as notes', () => {
-    const review = metaChangeReview({ ...raise, entity: 'AD_SET', params: { targeting: { geo: 1 } }, minorParams: { targeting: { geo: 1 } }, notes: ['The new targeting replaces the current targeting completely.', ''] });
+    const review = metaChangeReview({ ...raise, entity: 'AD_SET', params: { targeting: { age_min: 30 } }, minorParams: { targeting: { age_min: 30 } }, notes: ['The new targeting replaces the current targeting completely.', ''] });
     expect(review.title).toBe('Change this ad set');
-    expect(review.rows).toContainEqual({ label: 'Targeting', value: 'Replaced with the new targeting' });
+    expect(review.rows).toContainEqual({ label: 'Targeting', value: 'Replaced with: ages 30 and up' });
     expect(review.notes).toEqual(['The new targeting replaces the current targeting completely.']);
   });
 });

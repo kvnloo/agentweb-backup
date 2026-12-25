@@ -153,6 +153,73 @@ function plain(v: unknown): string {
   return typeof v === 'object' ? 'set' : String(v);
 }
 
+const PLACE_KEYS = ['countries', 'regions', 'cities', 'zips', 'geo_markets', 'places', 'custom_locations'];
+const MAX_LISTED = 6;
+/** Room for "; also set, not shown here: 12 settings" in a targeting row. */
+const HIDDEN_ROOM = 42;
+
+/** "US, CA and 3 more" from a Meta geo object: codes and names as given, or how many when there is no name. */
+function placesText(geo: any): string {
+  return PLACE_KEYS.filter((k) => Array.isArray(geo?.[k]) && geo[k].length).map((k) => {
+    const names = geo[k].map((v: any) => clean(typeof v === 'string' ? v : v?.name)).filter(Boolean);
+    if (names.length !== geo[k].length) return `${geo[k].length} ${k.replace(/_/g, ' ')}`;
+    return names.length > MAX_LISTED ? `${names.slice(0, MAX_LISTED).join(', ')} and ${names.length - MAX_LISTED} more` : names.join(', ');
+  }).join(', ');
+}
+
+/**
+ * ENG-3720: who a Meta targeting reaches, in one row of at most `max` characters. Every setting that is not
+ * described, or doesn't fit, is named or counted as not shown, so the row never looks complete when it isn't.
+ */
+export function targetingText(targeting: any, max = MAX_VALUE): string {
+  const t = targeting && typeof targeting === 'object' && !Array.isArray(targeting) ? targeting : {};
+  const count = (v: unknown, what: string) => (Array.isArray(v) && v.length ? `${v.length} ${what} audience${v.length > 1 ? 's' : ''}` : '');
+  const geoRest = (geo: any) => Object.keys(geo ?? {}).filter((k) => !PLACE_KEYS.includes(k));
+  const ages = t.age_min !== undefined && t.age_max !== undefined ? `ages ${t.age_min} to ${t.age_max}`
+    : t.age_min !== undefined ? `ages ${t.age_min} and up` : t.age_max !== undefined ? `ages up to ${t.age_max}` : '';
+  const genders = Array.isArray(t.genders) ? [t.genders.includes(1) && 'men', t.genders.includes(2) && 'women'].filter(Boolean).join(' and ') : '';
+  const described: Array<[string, string, string[]]> = [
+    ['places', placesText(t.geo_locations), ['geo_locations']],
+    ['left-out places', placesText(t.excluded_geo_locations) && `not in ${placesText(t.excluded_geo_locations)}`, ['excluded_geo_locations']],
+    ['ages', ages, ['age_min', 'age_max']],
+    ['genders', genders, ['genders']],
+    ['included audiences', count(t.custom_audiences, 'included'), ['custom_audiences']],
+    ['excluded audiences', count(t.excluded_custom_audiences, 'excluded'), ['excluded_custom_audiences']],
+    ['placements', Array.isArray(t.publisher_platforms) && t.publisher_platforms.length ? `on ${t.publisher_platforms.join(', ')}` : '', ['publisher_platforms']],
+  ];
+  let text = '';
+  const hidden: string[] = [];
+  const known = new Set<string>();
+  for (const [name, value, keys] of described) {
+    if (!value) continue;
+    keys.forEach((k) => known.add(k));
+    const next = text ? `${text}; ${value}` : value;
+    if (next.length <= max - HIDDEN_ROOM) text = next;
+    else hidden.push(name);
+  }
+  hidden.push(
+    ...[...geoRest(t.geo_locations), ...geoRest(t.excluded_geo_locations), ...Object.keys(t).filter((k) => !known.has(k) && t[k] !== undefined)]
+      .map((k) => clean(k.replace(/_/g, ' '))),
+  );
+  const names = [...new Set(hidden)];
+  if (!names.length) return text || 'nothing set';
+  const lead = text ? `${text}; also set, not shown here: ` : 'not shown here: ';
+  const listed = `${lead}${names.join(', ')}`;
+  return listed.length <= max ? listed : `${lead}${names.length} setting${names.length > 1 ? 's' : ''}`;
+}
+
+/**
+ * At most MAX_ROWS rows. When some don't fit, the money, targeting and status rows stay and a last row says how
+ * many are missing; the cap in changeReview would drop the last ones, the status included, without a word.
+ */
+function fitRows(rows: ChangeReviewRow[]): ChangeReviewRow[] {
+  if (rows.length <= MAX_ROWS) return rows;
+  const first = new Set(['Targeting', 'Status', ...[...META_MONEY].map((f) => META_LABEL[f])]);
+  const kept = new Set<ChangeReviewRow>();
+  for (const row of [...rows.slice(0, 2), ...rows.filter((r) => first.has(r.label)), ...rows]) if (kept.size < MAX_ROWS - 1) kept.add(row);
+  return [...rows.filter((r) => kept.has(r)), { label: 'More', value: `${rows.length - kept.size} more settings are not shown here` }];
+}
+
 export interface MetaChangeReviewInput {
   entity: string;
   action: string;
@@ -179,7 +246,8 @@ export function metaChangeReview(input: MetaChangeReviewInput): ChangeReview {
   const money = (minor: unknown) => (minor === undefined || minor === null || minor === '' ? 'not set' : formatMetaMinor(minor, currency) ?? `${minor} (minor units)`);
 
   const changed = Object.keys(input.params)
-    .filter((k) => input.params[k] !== undefined && k !== 'status')
+    // A new item's name is already the first row.
+    .filter((k) => input.params[k] !== undefined && k !== 'status' && !(k === 'name' && action === 'CREATE'))
     .map((k) => (k === 'budget_amount' ? 'daily_budget' : k));
 
   const rows: ChangeReviewRow[] = [];
@@ -201,8 +269,9 @@ export function metaChangeReview(input: MetaChangeReviewInput): ChangeReview {
         if (changed.length === 1) direction = delta > 0 ? 'raise' : 'lower';
       }
       rows.push({ label, value });
-    } else if (field === 'targeting' && action === 'UPDATE') {
-      rows.push({ label, value: 'Replaced with the new targeting' });
+    } else if (field === 'targeting') {
+      const lead = action === 'UPDATE' ? 'Replaced with: ' : '';
+      rows.push({ label, value: lead + targetingText(input.params.targeting, MAX_VALUE - lead.length) });
     } else if (action === 'UPDATE') {
       rows.push({ label, value: `${prior ? plain(prior[field]) : 'current value unknown'} → ${plain(input.params[field])}` });
     } else {
@@ -242,5 +311,5 @@ export function metaChangeReview(input: MetaChangeReviewInput): ChangeReview {
       ? `Create a ${noun}`
       : `${action.charAt(0)}${action.slice(1).toLowerCase().replace(/_/g, ' ')} ${noun}`;
 
-  return changeReview(title, rows, input.notes ?? []);
+  return changeReview(title, fitRows(rows), input.notes ?? []);
 }
