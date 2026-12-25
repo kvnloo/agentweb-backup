@@ -264,11 +264,16 @@ export function resolveLanderParams(
   return { params, origins };
 }
 
+/** `encodeURIComponent` throws on half an emoji (a string cut in the middle of one); send the replacement character. */
+function encodeText(text: string): string {
+  return encodeURIComponent(text.replace(/\p{Cs}/gu, "\uFFFD"));
+}
+
 /** Percent-encodes a configured value but keeps every `{{macro}}` in it as written, so Meta still replaces it. */
 function encodeAroundMacros(value: string): string {
   return value
     .split(/(\{\{[^{}]+\}\})/)
-    .map((part, i) => (i % 2 === 1 ? part : encodeURIComponent(part)))
+    .map((part, i) => (i % 2 === 1 ? part : encodeText(part)))
     .join("");
 }
 
@@ -276,7 +281,7 @@ function encodeAroundMacros(value: string): string {
 function escapeUnsafe(pair: string): string {
   return pair.replace(
     /(\{\{[^{}]+\}\}|%[0-9a-f]{2})|[^\w\-.~!$'()*+,;=:@/?]/giu,
-    (char, keep?: string) => keep ?? encodeURIComponent(char),
+    (char, keep?: string) => keep ?? encodeText(char),
   );
 }
 

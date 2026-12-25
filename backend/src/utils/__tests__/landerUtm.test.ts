@@ -489,6 +489,12 @@ describe("ENG-3739 — a Meta creative keeps the url_tags it was given", () => {
     );
   });
 
+  it("replaces half an emoji instead of throwing, and keeps a whole one", () => {
+    expect(landerUrlTags("a=x\uD83D&b=\uDE00&c=😀", undefined, { utm_source: "cut \uD83D" })).toBe(
+      "utm_source=cut%20%EF%BF%BD&a=x%EF%BF%BD&b=%EF%BF%BD&c=%F0%9F%98%80&aw_lander=1",
+    );
+  });
+
   it("keeps the last value of a repeated UTM key, whatever its spelling", () => {
     expect(landerUrlTags("utm_campaign=spring&x=1&UTM_Campaign=summer", undefined, { utm_source: "acct" })).toBe(
       "utm_source=acct&x=1&UTM_Campaign=summer&aw_lander=1",
