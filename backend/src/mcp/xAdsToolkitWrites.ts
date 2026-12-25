@@ -268,6 +268,26 @@ const httpsUrl = (v: unknown, field: string): string => {
 };
 const chars = (s: string) => [...s].length;
 
+const X_POST_MAX = 280;
+const X_POST_LINK_CHARS = 23;
+const X_POST_LINK = /https?:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:[/?#][\w\u0400-\u04FF\-.~:/?#[\]@!$&'()*+,;=%|]*)?/gi;
+/** A flag, a keycap, or an emoji with its skin tone and joined parts: X counts each as one emoji. */
+const X_POST_EMOJI = /\p{RI}\p{RI}|[#*0-9]\uFE0F?\u20E3|(?:\p{Emoji_Presentation}\uFE0F?|\p{Extended_Pictographic}(?:\uFE0F|(?=\u200D\p{Emoji}))|\p{Emoji_Modifier_Base}(?=\p{Emoji_Modifier}))\p{Emoji_Modifier}?[\u{E0020}-\u{E007F}]*(?:\u200D\p{Emoji}\uFE0F?\p{Emoji_Modifier}?)*/gu;
+/** Code points that count 1; every other one counts 2 (twitter-text config v3). */
+const X_POST_SINGLE = /[\u0000-\u10FF\u2000-\u200D\u2010-\u201F\u2032-\u2037]/;
+/**
+ * ENG-3762: the length of a post as X counts it: a link is 23, an emoji 2, most other scripts 2 a character.
+ * A link without http(s):// is counted letter by letter. https://docs.x.com/fundamentals/counting-characters
+ */
+export function xPostLength(text: string): number {
+  const plain = text.normalize('NFC')
+    // A full stop or bracket that ends the sentence is not part of the link; a bracket opened inside the link is.
+    // The lookbehind keeps a very long run of full stops from being read again from each of its characters.
+    .replace(X_POST_LINK, (link) => '0'.repeat(X_POST_LINK_CHARS) + ((link.includes('(') ? /(?<![.,:;!?'[\]])[.,:;!?'[\]]+$/ : /(?<![.,:;!?')[\]])[.,:;!?')[\]]+$/).exec(link)?.[0] ?? ''))
+    .replace(X_POST_EMOJI, '00');
+  return [...plain].reduce((n, ch) => n + (X_POST_SINGLE.test(ch) ? 1 : 2), 0);
+}
+
 /** ENG-3732: what each write uses. Anything else was dropped without a word, so the preview left out part of what the user asked for. */
 const ACCEPTED: Record<string, readonly string[]> = {
   // The budgets have their own refusal below.
@@ -412,7 +432,7 @@ export function validateXAdsWriteShape(args: any, currency: string, media: boole
       };
     }
     case 'AD_POST CREATE': {
-      if (typeof args.text !== 'string' || !args.text.trim() || chars(args.text) > 280) throw new MetaToolkitRefusal('text must be 1-280 characters.');
+      if (typeof args.text !== 'string' || !args.text.trim() || xPostLength(args.text) > X_POST_MAX) throw new MetaToolkitRefusal('text must be 1-280 characters.');
       const mediaKeys = (() => {
         if (!Array.isArray(args.media_keys) || args.media_keys.length === 0 || args.media_keys.length > 4
           || !args.media_keys.every((k: unknown) => typeof k === 'string' && MEDIA_KEY.test(k))) {
