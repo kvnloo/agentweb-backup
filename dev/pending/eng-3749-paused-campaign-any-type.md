@@ -1,0 +1,3 @@
+## ENG-3749: A paused Performance Max campaign is reported as paused, not as unverifiable (2026-12-25)
+
+The Google Ads serving check (`mode: serving_chain`) looked at the campaign type first, so a paused Performance Max or Display campaign gave "Serving status could not be verified: Unsupported campaign type". `getServingChainStatus` now checks the status, dates and budget of every campaign type first and answers `BLOCKED_BY_CAMPAIGN` or `BLOCKED_BY_BUDGET`. A paused Search campaign without ad groups gets the same answer. A running campaign that isn't Search stays `UNVERIFIED`, because its ads are not checked. Zoma and Emma share this check.
