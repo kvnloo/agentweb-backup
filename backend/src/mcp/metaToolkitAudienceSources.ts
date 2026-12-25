@@ -11,7 +11,7 @@
  * emails/phones never leave this module: callers get counts back, Meta gets hashes only.
  */
 import crypto from 'crypto';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 
 export const AUDIENCE_SOURCE_TYPES = ['customer_list', 'website', 'engagement', 'lookalike', 'external_provider'] as const;
 export type AudienceSourceType = (typeof AUDIENCE_SOURCE_TYPES)[number];
@@ -34,6 +34,8 @@ export interface AudienceSpec {
 export interface AudienceSource {
   type: AudienceSourceType;
   available: boolean;
+  /** ENG-3734: the settings `build` uses. Any other one is refused: ignored, it made the audience wider than asked. */
+  settings: readonly string[];
   build(source: Record<string, any>): AudienceSpec;
 }
 
@@ -54,6 +56,7 @@ const retentionSeconds = (value: unknown, max: number, fallback: number): number
 const customerList: AudienceSource = {
   type: 'customer_list',
   available: true,
+  settings: [],
   build: () => ({
     type: 'customer_list',
     createParams: { subtype: 'CUSTOM', customer_file_source: 'USER_PROVIDED_ONLY' },
@@ -64,6 +67,7 @@ const customerList: AudienceSource = {
 const website: AudienceSource = {
   type: 'website',
   available: true,
+  settings: ['pixel_id', 'retention_days', 'url_contains', 'event_name'],
   build: (source) => {
     const pixelId = numericId(source.pixel_id, 'pixel_id');
     const retention = retentionSeconds(source.retention_days, 180, 30);
@@ -102,6 +106,7 @@ const ENGAGEMENT_DEFAULT_EVENT: Record<string, string> = { page: 'page_engaged',
 const engagement: AudienceSource = {
   type: 'engagement',
   available: true,
+  settings: ['source_type', 'source_id', 'event', 'retention_days'],
   build: (source) => {
     const sourceType = String(source.source_type ?? '');
     if (!ENGAGEMENT_DEFAULT_EVENT[sourceType]) throw new MetaToolkitRefusal('source.source_type must be "page" (Facebook Page) or "ig_business" (Instagram account).');
@@ -130,6 +135,7 @@ const engagement: AudienceSource = {
 const lookalike: AudienceSource = {
   type: 'lookalike',
   available: true,
+  settings: ['origin_audience_id', 'country', 'ratio_percent'],
   build: (source) => {
     const origin = numericId(source.origin_audience_id, 'origin_audience_id');
     const country = String(source.country ?? '').trim().toUpperCase();
@@ -152,6 +158,7 @@ const lookalike: AudienceSource = {
 const externalProvider: AudienceSource = {
   type: 'external_provider',
   available: false,
+  settings: [],
   build: () => {
     throw new MetaToolkitRefusal('external_provider audiences are not available yet. Use customer_list, website, engagement or lookalike.');
   },
@@ -169,6 +176,10 @@ export function buildAudienceSpec(source: unknown): AudienceSpec {
   const s = source && typeof source === 'object' && !Array.isArray(source) ? (source as Record<string, any>) : {};
   const impl = AUDIENCE_SOURCES[String(s.type) as AudienceSourceType];
   if (!impl) throw new MetaToolkitRefusal(`source.type must be one of: ${AUDIENCE_SOURCE_TYPES.join(', ')}.`);
+  const unused = impl.available ? unusedArgs(s, ['type', ...impl.settings]) : [];
+  if (unused.length) {
+    throw new MetaToolkitRefusal(`A ${impl.type} source does not accept: ${unused.join(', ')}. It takes ${impl.settings.length ? `only: ${impl.settings.join(', ')}` : 'no other settings'}.`);
+  }
   return impl.build(s);
 }
 
