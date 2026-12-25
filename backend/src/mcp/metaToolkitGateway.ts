@@ -22,7 +22,7 @@ import {
   getAccountsByUserIdIncludingOrgShared,
   type ConnectedAccount,
 } from '../services/connectedAccountsDb';
-import { recordMcpToolFailed, recordMcpToolUse, recordMcpWriteExecuted, type McpAuthMethod } from '../services/mcpUsageEventsService';
+import { recordMcpToolFailed, recordMcpToolRefused, recordMcpToolUse, recordMcpWriteExecuted, type McpAuthMethod } from '../services/mcpUsageEventsService';
 import { failedCallReason, unconfirmedReason } from './zomaWriteGuard';
 import { executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
 import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall, withMetaReadIds } from './zomaSplitAdsTools';
@@ -179,6 +179,8 @@ export interface MetaToolkitGatewayDeps {
   getOAuthClientRedirectUris?: (clientId: string) => Promise<string[] | null>;
   /** ENG-3130: audit row for a call that failed in-band (never metered); defaults to recordMcpToolFailed. */
   recordFailure?: typeof recordMcpToolFailed;
+  /** One row for a call refused or broken before it was metered; defaults to recordMcpToolRefused. */
+  recordRefusal?: typeof recordMcpToolRefused;
   /** ENG-3226: refusal for a tool no customer can use today (null = available); defaults to zomaUnavailableToolMessage. */
   unavailableToolMessage?: (toolName: string, catalogsEnabled?: boolean) => string | null;
   /** Catalog gate (zomaCatalogAccess.ts); defaults to metaCatalogsEnabledForUserId. */
@@ -584,8 +586,9 @@ export async function handleAuthenticatedMetaToolkitCall(
     const link = await (deps.catalogReconnectLink ?? defaultCatalogReconnectLink)(caller.userId).catch(() => undefined);
     return new MetaToolkitRefusal(metaCatalogReconnectMessage(link));
   };
+  const audit = { recorded: false };
   try {
-    let result: any = await runAuthenticatedMetaToolkitCall(caller, request, deps);
+    let result: any = await runAuthenticatedMetaToolkitCall(caller, request, deps, audit);
     // Databricks stage 2: a preview of a change that can raise spend carries the link where the user approves it.
     if (caller.databricksOrigin && needsDatabricksApproval(request.toolName, request.args)) {
       const executesOnApprove = await keepForApproval(caller, request.toolName, request.args, result, deps);
@@ -605,6 +608,8 @@ export async function handleAuthenticatedMetaToolkitCall(
     if (isCatalogGatedTool(request.toolName) && raw instanceof Error && isMissingCatalogPermission(raw.message)) {
       error = await reconnectRefusal();
     }
+    // A call that was refused or broke before it was metered left no trace, so the day's failure count missed it. The kind only, never the text.
+    if (!audit.recorded) auditFailedCall(caller, request, deps.recordRefusal ?? recordMcpToolRefused, { errorCode: error instanceof MetaToolkitRefusal ? 'refused' : error instanceof MetaToolkitAuthError ? 'access' : 'internal' });
     // Databricks' gateway replaces the text of every MCP tool error with a generic "The external MCP tool
     // failed" line, so the model and the user never see why a call was refused (a missing approval, Meta
     // rejecting a read, no Meta account connected). Answer those to a Databricks-origin caller as a normal
@@ -615,6 +620,31 @@ export async function handleAuthenticatedMetaToolkitCall(
     }
     throw error;
   }
+}
+
+/** One audit row for a call that failed: not metered and not counted as usage. Never delays or fails the call. */
+function auditFailedCall(
+  caller: MetaToolkitCaller,
+  request: Pick<MetaToolkitCallRequest, 'toolName' | 'sessionId' | 'userAgent'>,
+  record: typeof recordMcpToolFailed | typeof recordMcpToolRefused,
+  why: { platform?: string; errorCode?: string; httpStatus?: number },
+): void {
+  void Promise.resolve()
+    .then(() =>
+      record({
+        product: TOOLKIT_PRODUCT,
+        userId: caller.userId,
+        toolName: String(request.toolName).slice(0, 80),
+        authMethod: caller.authMethod,
+        apiKeyId: caller.apiKeyId,
+        clientId: caller.clientId,
+        ...(caller.databricksOrigin ? { clientType: 'databricks' as const } : {}),
+        sessionId: request.sessionId,
+        userAgent: request.userAgent,
+        ...why,
+      }),
+    )
+    .catch((error) => console.error('[meta-toolkit] failed-call audit failed:', error instanceof Error ? error.message : error));
 }
 
 /** JSON with object keys sorted, so the same arguments compare equal whatever their key order. */
@@ -709,7 +739,7 @@ function refusedListResult(result: any): any {
 const connectionRefusal = (error: any): unknown =>
   error?.isMetaAuthError ? new MetaToolkitRefusal(error.message, { errorCode: 'auth' }) : error;
 
-async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advertised: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>, deps: MetaToolkitGatewayDeps) {
+async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advertised: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>, deps: MetaToolkitGatewayDeps, audit: { recorded: boolean }) {
   // ENG-3463: every advertised `action` is a string enum. A non-text action (e.g. {"toString":1}) is refused here,
   // before any tool coerces it with String() and answers an internal TypeError instead of a refusal (Opslane run 3249).
   const action = advertised.args?.action;
@@ -756,29 +786,17 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   let metered = false;
   const meter = async (platform?: string, result?: unknown) => {
     metered = true;
+    audit.recorded = true;
     if (result !== undefined && !isBillableResult(result)) {
       // ENG-3673: a handler that caught the rate limit returns a failure without a reason, or with a wrong one.
       const limited = metaToolkitLimit();
       const noAnswer = platform === 'meta' && !limited ? noAnswerInReadResult(result) : undefined;
       // Not metered and not counted as usage, but still audited: any call that failed in-band (read or write) leaves a row.
-      void Promise.resolve()
-        .then(() =>
-          (deps.recordFailure ?? recordMcpToolFailed)({
-            product: TOOLKIT_PRODUCT,
-            userId: caller.userId,
-            toolName,
-            ...(platform ? { platform } : {}),
-            authMethod: caller.authMethod,
-            apiKeyId: caller.apiKeyId,
-            clientId: caller.clientId,
-            ...(caller.databricksOrigin ? { clientType: 'databricks' as const } : {}),
-            sessionId: request.sessionId,
-            userAgent: request.userAgent,
-            ...failedCallReason(limited ? { errorCode: 'rate_limit', code: limited[META_LIMITED_STATUS] } : result),
-            ...(noAnswer ? { errorCode: noAnswer } : {}),
-          }),
-        )
-        .catch((error) => console.error('[meta-toolkit] failed-call audit failed:', error instanceof Error ? error.message : error));
+      auditFailedCall(caller, advertised, deps.recordFailure ?? recordMcpToolFailed, {
+        ...(platform ? { platform } : {}),
+        ...failedCallReason(limited ? { errorCode: 'rate_limit', code: limited[META_LIMITED_STATUS] } : result),
+        ...(noAnswer ? { errorCode: noAnswer } : {}),
+      });
       return false;
     }
     void noteProductUse(caller.userId, TOOLKIT_PRODUCT);
