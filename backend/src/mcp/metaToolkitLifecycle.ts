@@ -24,6 +24,7 @@ import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '..
 import type { LifecycleEntity, MetaCopyOptions, MetaGraphContext, MetaNodeState } from '../services/agentMode/metaToolkitLifecycleGraph';
 import { isMetaOutcomeUnknown, unansweredChangeReason } from '../utils/metaErrorDetail';
 import { redactMetaToken } from '../utils/metaReadErrorClass';
+import { metaToolkitLimit } from '../utils/metaToolkitBackoff';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { assertAdsManagementGranted } from './metaToolkitWrites';
 import { LIFECYCLE_WRITE_ACTIONS } from './metaToolkitWriteSurface';
@@ -284,8 +285,10 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
       readFailed = true;
     }
   }
-  // Meta refused it, or the read-back shows nothing changed: a definite failure.
-  const unchanged = action === 'COPY' ? !readId && metaRefused : !!readBack && readBack.status === node.status;
+  // Meta refused it, or the read-back shows nothing changed: a definite failure. The rate limit that refuses an ARCHIVE or
+  // DELETE also stops the read-back, so there the refusal is the evidence (ENG-3674).
+  const unchanged = action === 'COPY' ? !readId && metaRefused
+    : readBack ? readBack.status === node.status : metaRefused && !!metaToolkitLimit();
   if (applyError && unchanged) {
     return { status: 'FAILED', success: false, message: `Meta refused the ${action}: ${applyError}. Nothing was changed.`, ...reason };
   }

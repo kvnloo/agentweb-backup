@@ -11,6 +11,7 @@ jest.mock('../../services/journeyMilestones', () => ({ noteProductUse: jest.fn()
 import axios from 'axios';
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../metaToolkitGateway';
 import { executeMetaToolkitCall } from '../metaToolkitManifest';
+import { executeMetaToolkitLifecycle } from '../metaToolkitLifecycle';
 import { executeMetaToolkitWrite, type MetaToolkitWriteDeps } from '../metaToolkitWrites';
 
 const GRAPH = 'https://graph.facebook.com/v23.0/999';
@@ -116,6 +117,38 @@ it('a confirmed change that Meta limits at the read before it is not billed: not
   writeDeps.dispatch = async () => { limited = true; await axios.get(GRAPH); throw new Error('not reached'); };
   expect(await call('meta_ads_write', { ...PAUSE, confirm: true, preview_token })).toMatchObject({ rate_limited: true, message: LIMIT });
   await expectNotBilled(400);
+});
+
+describe.each(['ARCHIVE', 'DELETE'])('a confirmed %s', (action) => {
+  const args = { action, entity_type: 'CAMPAIGN', campaign_id: '999' };
+  const confirmWith = async (change: () => Promise<void>) => {
+    const lifecycleDeps = {
+      assertReady: async () => undefined, listAccounts: async () => ACCOUNTS as any,
+      readNode: async () => (await axios.get(GRAPH)).data, recentSpend: async () => 0,
+      archive: change, remove: change, copy: async () => ({ childIds: [] }),
+      secret: () => 'test-secret', now: () => Date.now(), consumedTokens: new Map(), shadowClassify: () => undefined,
+    };
+    deps.executeLifecycle = (userId, a) => executeMetaToolkitLifecycle(userId, a, lifecycleDeps);
+    const { preview_token } = await call('meta_ads_delete', args);
+    await settle();
+    jest.clearAllMocks();
+    return call('meta_ads_delete', { ...args, confirm: true, preview_token });
+  };
+
+  it('that Meta refuses for the limit is not billed and leaves no executed change', async () => {
+    expect(await confirmWith(async () => { limited = true; await axios.post(GRAPH, {}); })).toMatchObject({ success: false, rate_limited: true });
+    await expectNotBilled(400);
+    expect(recordWrite).not.toHaveBeenCalled();
+  });
+  it('that Meta accepted stays billed when the check afterwards is limited', async () => {
+    expect(await confirmWith(async () => { await axios.post(GRAPH, {}); limited = true; })).toMatchObject({ verification: 'UNCONFIRMED' });
+    await expectBilledOnce();
+  });
+  it('without a clear answer from Meta stays UNCONFIRMED and billed', async () => {
+    await confirmWith(async () => { await axios.post(GRAPH, {}); limited = true; throw new Error('socket hang up'); });
+    expect(recordWrite.mock.calls.map(([w]) => w.verification)).toEqual(['UNCONFIRMED']);
+    await expectBilledOnce();
+  });
 });
 
 it('several creatives, one of them created, stay billed when Meta limits the rest', async () => {
