@@ -1,0 +1,3 @@
+## ENG-3752: a product feed is fetched at the approved hour, and weekly feeds work (2026-12-25)
+
+Zoma called the hour of a feed schedule UTC but sent no time zone, and Meta's default is `America/Los_Angeles`, so a feed was fetched 7 or 8 hours later than approved. `mcp/metaToolkitCatalogFeeds.ts` now sends `timezone: UTC` with the hour. WEEKLY takes `day_of_week`, which Meta requires; DAILY and WEEKLY without an hour are refused before the preview. CONFIRMED now needs Meta's stored schedule to match what was sent: before, only the name (and on an update the URL) was compared. Feeds that were scheduled earlier keep their old time zone until their schedule is changed.
