@@ -16625,13 +16625,14 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
    */
   public async toolkitMetaConversionLookup(userId: string, account_id: string) {
     const credentials = await this.getMetaCredentials(userId, account_id);
-    const { executeSignalsRead } = await import('../mcp/metaToolkitSignals');
+    const { executeSignalsRead, signalsReadFailure } = await import('../mcp/metaToolkitSignals');
     const { eventNamesFromStats } = await import('../mcp/metaToolkitConversionGate');
     const read = async (name: string, args: any) => {
-      const body: any = await executeSignalsRead(name, args, credentials);
-      if (body?.success === false) throw new Error(body.message || 'Meta read failed');
+      const answer: any = await executeSignalsRead(name, args, credentials);
       // ENG-3556: an answer without a list is a failed read, not "nothing is configured".
-      if (!Array.isArray(body?.data)) throw new Error('Meta read failed');
+      const body = answer?.success === false || Array.isArray(answer?.data) ? answer : signalsReadFailure({ response: { status: 200, data: answer } });
+      // The refusal around this text already says to try again, so a transient failure gives only its reason.
+      if (body.success === false) throw new Error((body.errorType === 'transient' ? body.error : body.message) || 'Meta read failed');
       return body;
     };
     return {

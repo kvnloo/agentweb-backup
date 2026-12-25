@@ -63,7 +63,7 @@ describe('ENG-3556 ads_boost_ig_post', () => {
 
 // The real lookup and the real signals read; only the HTTP answer and the credentials are fake.
 describe('ENG-3556 conversion check before an ad set', () => {
-  const COULD_NOT_CHECK = 'Could not check the optimisation event with Meta right now (Meta read failed). Nothing was sent; try again shortly.';
+  const COULD_NOT_CHECK = 'Could not check the optimisation event with Meta right now (Meta\'s answer could not be read.). Nothing was sent; try again shortly.';
   const conversion = { custom_conversion_id: '42' };
   const pixelEvent = { pixel_id: '9', custom_event_type: 'OTHER', custom_event_str: 'BookedCall' };
 
@@ -88,6 +88,19 @@ describe('ENG-3556 conversion check before an ad set', () => {
   it('an unreadable second page of custom conversions is a failed read', async () => {
     const first = { data: [{ id: '1' }], paging: { cursors: { after: 'c1' }, next: 'https://graph.facebook.com/next' } };
     expect(await check(conversion, (_path, params) => (params.after === 'c1' ? {} : first))).toBe(COULD_NOT_CHECK);
+  });
+
+  it('a transient failure says to try again once, and keeps Meta\'s reason', async () => {
+    const refused = (status: number, error: any) => () => { throw Object.assign(new Error('failed'), { response: { status, data: { error } } }); };
+    expect(await check(conversion, refused(500, { message: 'Service temporarily unavailable', code: 2 })))
+      .toBe('Could not check the optimisation event with Meta right now (Service temporarily unavailable). Nothing was sent; try again shortly.');
+    expect(await check(conversion, () => ({ error: { message: 'Please reduce the amount of data', code: 1 } })))
+      .toBe('Could not check the optimisation event with Meta right now (Please reduce the amount of data). Nothing was sent; try again shortly.');
+  });
+
+  it('an expired login still says to reconnect', async () => {
+    const expired = () => { throw Object.assign(new Error('failed'), { response: { status: 400, data: { error: { message: 'Session has expired', code: 190 } } } }); };
+    expect(await check(conversion, expired)).toMatch(/Session has expired .*[Rr]econnect/);
   });
 
   it('a real empty list keeps today\'s messages', async () => {
