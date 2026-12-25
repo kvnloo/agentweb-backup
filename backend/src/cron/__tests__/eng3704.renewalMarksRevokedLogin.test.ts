@@ -64,6 +64,15 @@ it('marks every ad account saved from that login, and no other login', async () 
   expect(marked()).toEqual([['u1', 'meta', '1'], ['u1', 'meta', '2']]);
 });
 
+it('asks once about a login that several due ad accounts share, and marks each account once', async () => {
+  owns(row('1'), row('2'), row('3'));
+  metaRefuses(458);
+  const summary = await runMetaTokenRefresh();
+  expect(me).toHaveBeenCalledTimes(1);
+  expect(marked()).toEqual([['u1', 'meta', '1'], ['u1', 'meta', '2'], ['u1', 'meta', '3']]);
+  expect(summary).toMatchObject({ failed: 3, handoffsRaised: 3 });
+});
+
 it('does not ask about a login that is already marked, and still counts the failure', async () => {
   owns(row('1', { needs_reconnect: true }));
   metaRefuses(458);
