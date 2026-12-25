@@ -324,8 +324,12 @@ describe('executeActivityLogRead: the page that comes back', () => {
     expect(((await read({}, graphOf({ data: [], paging }))) as any).paging).toEqual(expected);
   });
 
-  it.each([[{ data: [] }], [{ data: [{ event_type: 'x' }], summary: { total: 1 } }], [{}], [null], [''], [[]]])('a body with no paging (%j) comes back as it was', async (body) => {
+  it.each([[{ data: [] }], [{ data: [{ event_type: 'x' }], summary: { total: 1 } }], [{}], [[]]])('a body with no paging (%j) comes back as it was', async (body) => {
     expect(await read({}, graphOf(body))).toEqual(body);
+  });
+
+  it.each([null, '', '<html></html>'])('ENG-3663: a body that is not JSON (%j) is a failed read, not a result', async (body) => {
+    expect(await read({}, graphOf(body))).toMatchObject({ success: false, errorClass: 'invalid_output', message: `Meta's answer could not be read. ${TRANSIENT_SUFFIX}` });
   });
 
   it('every other field of the body is kept', async () => {
@@ -415,7 +419,7 @@ describe('executeActivityLogRead: when the read fails', () => {
     ['a 429', httpError(429), 'rate_limit', 'Request failed with status code 429'],
     ['Graph throttle code 17', httpError(400, { code: 17, message: 'User request limit reached' }), 'rate_limit', 'User request limit reached'],
     ['a timeout', Object.assign(new Error('timeout of 15000ms exceeded'), { code: 'ECONNABORTED' }), 'timeout', 'timeout of 15000ms exceeded'],
-    ['a connection reset', Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }), 'upstream_5xx', 'socket hang up'],
+    ['a connection reset', Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }), 'network_error', 'socket hang up'],
   ])('%s is reported as transient, and is not retried', async (_what, error, errorClass, base) => {
     const graph = graphOf(error);
     await expect(read({}, graph)).resolves.toEqual({ success: false, message: `${base}. ${TRANSIENT_SUFFIX}`, errorClass, errorType: 'transient' });

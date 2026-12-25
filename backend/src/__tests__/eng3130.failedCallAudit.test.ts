@@ -58,4 +58,10 @@ describe('ENG-3130 failed-call audit row', () => {
     const usage = await getMcpUserUsage('u1', RANGE, store);
     expect(usage.toolCalls).toBe(2);
   });
+
+  it('keeps the error code and HTTP status it is given (ENG-3616)', async () => {
+    const store = fakeStore();
+    await recordMcpToolFailed({ product: 'zoma', userId: 'u1', toolName: 't', now: NOW, errorCode: 'rate_limit', httpStatus: 429 }, store);
+    expect(store.items[0].dimensions).toMatchObject({ errorCode: 'rate_limit', httpStatus: 429 });
+  });
 });

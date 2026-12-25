@@ -245,7 +245,9 @@ export function shapeGoogleToolkitRead(name: string, args: any, result: any): an
       // A failed read (auth, API error, unknown campaign id) is a failure, said in one line.
       const reasons = (Array.isArray(result.report.blockers) ? result.report.blockers : [])
         .filter((b: any) => b?.state === 'UNVERIFIED').map((b: any) => String(b.reason)).slice(0, 5);
-      return { ...rest, success: false, serving_state: state, error: `Serving status could not be verified: ${reasons.join('; ') || 'no campaigns returned'}.` };
+      // ENG-3637: the failed-call record reads Google's own code and status from the top level, as for the other modes.
+      const { failure, ...report } = result.report;
+      return { ...rest, report, ...failure && { errorCode: failure.errorCode ?? rest.errorCode, code: failure.code }, success: false, serving_state: state, error: `Serving status could not be verified: ${reasons.join('; ') || 'no campaigns returned'}.` };
     }
     return { ...rest, success: true, serving_state: state, serving: state === 'DELIVERING', ready: state === 'READY' || state === 'DELIVERING' };
   }

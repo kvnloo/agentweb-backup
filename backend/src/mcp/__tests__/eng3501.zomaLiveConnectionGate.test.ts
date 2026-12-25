@@ -166,7 +166,7 @@ describe('ENG-3501 three fresh accounts in a row through the live write path (wa
       const { deps, dispatch } = world({ userId: 'user-102', step });
       expectClean(await run('user-101', deps), '101');
       const failed = (await run('user-102', deps)).pop();
-      expect(failed).toEqual({ status: 'FAILED', success: false, failed_step: `CREATE ${step}`, message: 'Invalid targeting' });
+      expect(failed).toEqual({ status: 'FAILED', success: false, failed_step: `CREATE ${step}`, message: 'Invalid targeting', errorCode: 'upstream_rejected', code: 400 });
       expectClean(await run('user-103', deps), '103');
       expect(dispatch).toHaveBeenCalledTimes(sent);
     },

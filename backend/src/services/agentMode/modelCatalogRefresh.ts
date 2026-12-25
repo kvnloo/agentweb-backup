@@ -198,13 +198,6 @@ export function refreshScores(registry: Registry, payload: unknown | undefined, 
   const feedVersion = object(payload)?.intelligence_index_version;
   const feedMajor = typeof feedVersion === 'number' || typeof feedVersion === 'string' ? /^\d+/.exec(String(feedVersion))?.[0] : undefined;
   const feedLabel = feedMajor && /^[\d.]+$/.test(String(feedVersion)) ? ` v${feedVersion}` : '';
-  if (feedMajor) {
-    const other = Object.entries(registry).filter(([, config]) => {
-      const labelled = /Intelligence Index v(\d+)/.exec(config.qualityScoreSource ?? '')?.[1];
-      return labelled !== undefined && labelled !== feedMajor;
-    }).map(([id]) => id);
-    if (other.length) reports.push(`⚠️ AA INDEX VERSION: the feed is Intelligence Index v${feedVersion}, but ${other.length} registry score(s) are labelled with a different major version (${other.slice(0, 3).join(', ')}${other.length > 3 ? ', ...' : ''}). Scores are not comparable across major versions.`);
-  }
   const scores = rows(payload).flatMap(value => {
     const row = object(value), creator = aaCreator(row), evaluations = object(row?.evaluations);
     const score = evaluations?.artificial_analysis_intelligence_index;
@@ -232,6 +225,15 @@ export function refreshScores(registry: Registry, payload: unknown | undefined, 
     changes[id] = { qualityScore: match.score, qualityScoreSource:
       // Record the feed's index version so the version-mix warning above can see this score.
       `Artificial Analysis Intelligence Index${feedLabel}, API v2, snapshot ${date}, ${match.slug} (https://artificialanalysis.ai/)` };
+  }
+  // Judge the version mix AFTER this refresh: a score rescored onto the feed's version
+  // today is no longer mixed. Only scores the refresh could not move stay a review item.
+  if (feedMajor) {
+    const other = Object.entries(registry).filter(([id, config]) => {
+      const labelled = /Intelligence Index v(\d+)/.exec(changes[id]?.qualityScoreSource ?? config.qualityScoreSource ?? '')?.[1];
+      return labelled !== undefined && labelled !== feedMajor;
+    }).map(([id]) => id);
+    if (other.length) reports.unshift(`⚠️ AA INDEX VERSION: the feed is Intelligence Index v${feedVersion}, but ${other.length} registry score(s) are labelled with a different major version (${other.slice(0, 3).join(', ')}${other.length > 3 ? ', ...' : ''}). Scores are not comparable across major versions.`);
   }
   return { changes, reports };
 }

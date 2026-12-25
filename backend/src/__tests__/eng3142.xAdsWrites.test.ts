@@ -175,6 +175,113 @@ describe('ENG-3142 X Ads guarded writes', () => {
     await expect(executeXAdsWrite('u1', { entity_type: 'LINE_ITEM', action: 'ACTIVATE', line_item_id: 'l2' }, session, 'USD', capped)).resolves.toMatchObject({ status: 'PREVIEW' });
   });
 
+  describe('ENG-3612: raising a total budget that no daily budget caps', () => {
+    const limit = { spendCeilingPolicy: () => ({ maxDailyBudget: 500000000, maxChangeRatio: 2 }) };
+    const raise = (total: number, over: object = {}) => ({ entity_type: 'LINE_ITEM', action: 'UPDATE', line_item_id: 'l3', total_budget: total, ...over });
+    /** l3 is ACTIVE; here it has only a total budget of 100. */
+    const totalOnly = () => {
+      const x = fakeX();
+      delete x.store.line_items.l3.daily_budget_amount_local_micro;
+      x.store.line_items.l3.total_budget_amount_local_micro = 100000000;
+      return x;
+    };
+
+    it('is refused above the change limit, in the account currency and naming total_budget', async () => {
+      const x = totalOnly();
+      await expect(executeXAdsWrite('u1', raise(100000), session, 'USD', deps(x, limit).d))
+        .rejects.toThrow(/^total_budget change 100\.00 USD -> 100,?000\.00 USD is 1000\.00x, above/);
+      expect(x.writes).toHaveLength(0);
+    });
+
+    it('is refused on an older campaign that has only a total budget', async () => {
+      const x = fakeX();
+      delete x.store.campaigns.c1.daily_budget_amount_local_micro;
+      x.store.campaigns.c1.total_budget_amount_local_micro = 100000000;
+      await expect(executeXAdsWrite('u1', { entity_type: 'CAMPAIGN', action: 'UPDATE', campaign_id: 'c1', total_budget: 201 }, session, 'USD', deps(x, limit).d))
+        .rejects.toThrow(/total_budget change/);
+      expect(x.writes).toHaveLength(0);
+    });
+
+    it('is refused at confirm when the daily budget went away after the preview', async () => {
+      const x = totalOnly();
+      x.store.line_items.l3.daily_budget_amount_local_micro = 15000000;
+      const { d } = deps(x, limit);
+      const preview: any = await executeXAdsWrite('u1', raise(900), session, 'USD', d);
+      expect(preview.status).toBe('PREVIEW');
+      delete x.store.line_items.l3.daily_budget_amount_local_micro;
+      await expect(executeXAdsWrite('u1', { ...raise(900), confirm: true, preview_token: preview.preview_token }, session, 'USD', d)).rejects.toThrow(/total_budget change/);
+      expect(x.writes).toHaveLength(0);
+    });
+
+    it('needs a new preview when the campaign that caps it changed after the preview', async () => {
+      const x = totalOnly();
+      x.store.campaigns.c2.daily_budget_amount_local_micro = 50000000;
+      const { d } = deps(x, limit);
+      const preview: any = await executeXAdsWrite('u1', raise(900), session, 'USD', d);
+      x.store.campaigns.c2.daily_budget_amount_local_micro = 400000000;
+      await expect(executeXAdsWrite('u1', { ...raise(900), confirm: true, preview_token: preview.preview_token }, session, 'USD', d)).rejects.toThrow(/does not match/);
+      expect(x.writes).toHaveLength(0);
+    });
+
+    it.each([
+      ['raised within the limit', totalOnly, raise(200)],
+      ['lowered', totalOnly, raise(10)],
+      ['raised together with a new daily budget', totalOnly, raise(900, { daily_budget: 20 })],
+      ['raised when the line item has a daily budget', () => { const x = totalOnly(); x.store.line_items.l3.daily_budget_amount_local_micro = 15000000; return x; }, raise(900)],
+      ['raised when its campaign has a daily budget', () => { const x = totalOnly(); x.store.campaigns.c2.daily_budget_amount_local_micro = 50000000; return x; }, raise(900)],
+    ])('is allowed when %s', async (_name, make, args) => {
+      await expect(previewThenConfirm(args, deps(make(), limit).d)).resolves.toMatchObject({ success: true, verification: 'CONFIRMED' });
+    });
+
+    it('is allowed when no limit is set', async () => {
+      await expect(previewThenConfirm(raise(100000), deps(totalOnly()).d)).resolves.toMatchObject({ verification: 'CONFIRMED' });
+    });
+  });
+
+  describe('ENG-3605: ACTIVATE of a campaign whose line items have no daily budget', () => {
+    const activate = { entity_type: 'CAMPAIGN', action: 'ACTIVATE', campaign_id: 'c2' };
+    const limit = { spendCeilingPolicy: () => ({ maxDailyBudget: 500000000, maxChangeRatio: 2 }) };
+    const totalOnly = (x: ReturnType<typeof fakeX>, id: string) => {
+      delete x.store.line_items[id].daily_budget_amount_local_micro;
+      x.store.line_items[id].total_budget_amount_local_micro = 90000000000;
+    };
+
+    it('is refused when a running line item has only a total budget, like that line item\'s own ACTIVATE', async () => {
+      const x = fakeX();
+      totalOnly(x, 'l3');
+      const { d } = deps(x, limit);
+      await expect(executeXAdsWrite('u1', activate, session, 'USD', d)).rejects.toThrow(/could not be evaluated/);
+      x.store.line_items.l3.entity_status = 'PAUSED';
+      await expect(executeXAdsWrite('u1', { entity_type: 'LINE_ITEM', action: 'ACTIVATE', line_item_id: 'l3' }, session, 'USD', d)).rejects.toThrow(/could not be evaluated/);
+      expect(x.writes).toHaveLength(0);
+    });
+
+    it('is refused at confirm when the daily budget went away after the preview', async () => {
+      const x = fakeX();
+      const { d } = deps(x, limit);
+      const preview: any = await executeXAdsWrite('u1', activate, session, 'USD', d);
+      expect(preview.status).toBe('PREVIEW');
+      totalOnly(x, 'l3');
+      await expect(executeXAdsWrite('u1', { ...activate, confirm: true, preview_token: preview.preview_token }, session, 'USD', d)).rejects.toThrow(/could not be evaluated/);
+      expect(x.writes).toHaveLength(0);
+    });
+
+    it('is allowed when only a paused line item has no daily budget', async () => {
+      const x = fakeX();
+      totalOnly(x, 'l2');
+      const { d } = deps(x, limit);
+      await expect(previewThenConfirm(activate, d)).resolves.toMatchObject({ success: true, verification: 'CONFIRMED' });
+    });
+
+    it('is allowed when every running line item has a daily budget, and when there are no line items', async () => {
+      const x = fakeX();
+      await expect(previewThenConfirm(activate, deps(x, limit).d)).resolves.toMatchObject({ verification: 'CONFIRMED' });
+      const empty = fakeX();
+      empty.store.line_items = {};
+      await expect(previewThenConfirm(activate, deps(empty, limit).d)).resolves.toMatchObject({ verification: 'CONFIRMED' });
+    });
+  });
+
   it('a preview token is single use and bound to the exact arguments', async () => {
     const { d, x } = deps();
     const args = { entity_type: 'CAMPAIGN', action: 'UPDATE', campaign_id: 'c1', daily_budget: 60 };
