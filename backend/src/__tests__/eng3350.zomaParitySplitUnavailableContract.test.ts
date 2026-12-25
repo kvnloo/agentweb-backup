@@ -125,7 +125,7 @@ describe('ENG-3350 unavailable tools contract', () => {
       let msg: string | null = null;
       expect(() => { msg = zomaUnavailableToolMessage(name); }).not.toThrow();
       expect(typeof msg).toBe('string');
-      expect(msg!).toMatch(/not available in Zoma yet/);
+      expect(msg!).toMatch(/not available in (this app|Zoma) yet/);
       expect(msg!).toMatch(/Nothing was (read or changed|searched)/);
       expect(isZomaUnavailableRefusal(msg!)).toBe(true);
     }

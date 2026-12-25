@@ -116,7 +116,7 @@ describe('flag OFF: nothing about YouTube is listed, routed or served', () => {
   });
 
   it('the advertised tool list equals the Meta + Google list', () => {
-    const expected = annotateToolkitTools(withoutUnavailableTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest()]));
+    const expected = annotateToolkitTools(withoutUnavailableTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest()], true));
     expect(JSON.stringify(toolkitManifest(false))).toBe(JSON.stringify(expected));
     expect(JSON.stringify(toolkitManifest(false))).not.toMatch(/youtube_ads/);
   });

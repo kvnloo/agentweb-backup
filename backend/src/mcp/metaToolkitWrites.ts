@@ -810,7 +810,8 @@ function verify(action: string, params: any, minor: any, readBack: Record<string
  * Meta enriches targeting on read (names, defaults, automation flags), so objects are checked
  * by containment: every key sent must be present in what Meta reports. Lists must match
  * exactly as sets (Meta does not add list items): objects by `id`/`key` when they have one,
- * primitives by value. An empty list (or null) sent means "none", matched by an absent field.
+ * primitives by value. Such an object's name is not compared: Meta answers with its own name for the id (ENG-3743).
+ * An empty list (or null) sent means "none", matched by an absent field.
  */
 export function targetingApplied(sent: any, got: any): boolean {
   if (sent === null || (Array.isArray(sent) && sent.length === 0)) {
@@ -818,11 +819,13 @@ export function targetingApplied(sent: any, got: any): boolean {
   }
   if (Array.isArray(sent)) {
     if (!Array.isArray(got) || got.length !== sent.length) return false;
+    const left = [...got]; // each item Meta answers with matches one sent item, so a repeated id can't hide another one
     return sent.every((item) => {
       if (item && typeof item === 'object') {
         const k = item.id !== undefined ? 'id' : item.key !== undefined ? 'key' : null;
-        const match = k ? got.find((g: any) => g && String(g[k]) === String(item[k])) : undefined;
-        return k ? match !== undefined && targetingApplied(item, match) : got.some((g: any) => targetingApplied(item, g));
+        if (!k) return got.some((g: any) => targetingApplied(item, g));
+        const at = left.findIndex((g: any) => g && String(g[k]) === String(item[k]) && targetingApplied({ ...item, name: undefined }, g));
+        return at >= 0 && left.splice(at, 1).length === 1;
       }
       return got.map(String).includes(String(item));
     });
