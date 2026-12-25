@@ -11,7 +11,7 @@
  * no interpolation, no nearest-category substitute.
  */
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import {
   CONVERSION_KPIS,
   type ConversionKpi,
@@ -113,6 +113,9 @@ interface ParsedBenchmarkArgs {
 
 export function parseZomaIndustryBenchmarkArgs(args: any): ParsedBenchmarkArgs {
   const a = args && typeof args === 'object' ? args : {};
+  // ENG-3732: `campaign_id` was ignored, so the comparison covered the whole account.
+  const unused = unusedArgs(a, ['limit', ...Object.keys(ZOMA_INDUSTRY_BENCHMARK_DEFINITION.inputSchema.properties)]);
+  if (unused.length) throw new MetaToolkitRefusal(`${ZOMA_INDUSTRY_BENCHMARK_TOOL} does not accept: ${unused.slice(0, 5).join(', ')}.`);
   let industry: BenchmarkIndustry | null = null;
   if (a.industry !== undefined) {
     if (!isBenchmarkIndustry(a.industry)) throw new MetaToolkitRefusal(`industry must be one of: ${BENCHMARK_INDUSTRIES.join(', ')}.`);

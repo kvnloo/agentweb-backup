@@ -49,7 +49,7 @@
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { xAdsListAll, xAdsObject, xAdsRequest, xAdsRows, XAdsApiError, xAdsFailureReason, type XAdsRequestOptions } from '../services/xAdsClient';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { formatMicros, googleSpendCeilingPolicyFromEnv, majorToMicros, spendCeilingRefusalMessage } from './googleToolkitWrites';
 import { X_MEDIA_MAX_GIF_BYTES, X_MEDIA_MAX_IMAGE_BYTES, X_MEDIA_MAX_VIDEO_BYTES, xAdsMediaEnabled, xAdsMediaEnabledForUser } from './zomaToolDefinitions';
 import { assertXAdsToolkitCall, X_ADS_LINE_ITEM_OBJECTIVES, X_ADS_MEDIA_TYPES, X_ADS_WRITE_TOOL, type XAdsSession } from './xAdsToolkitManifest';
@@ -268,6 +268,24 @@ const httpsUrl = (v: unknown, field: string): string => {
 };
 const chars = (s: string) => [...s].length;
 
+/** ENG-3732: what each write uses. Anything else was dropped without a word, so the preview left out part of what the user asked for. */
+const ACCEPTED: Record<string, readonly string[]> = {
+  // The budgets have their own refusal below.
+  'CAMPAIGN CREATE': ['name', 'funding_instrument_id', 'start_time', 'end_time', 'daily_budget', 'total_budget'],
+  'CAMPAIGN UPDATE': ['campaign_id', 'name', 'daily_budget', 'total_budget'],
+  'CAMPAIGN PAUSE': ['campaign_id'],
+  'CAMPAIGN ACTIVATE': ['campaign_id'],
+  'LINE_ITEM CREATE': ['campaign_id', 'name', 'daily_budget', 'total_budget', 'objective', 'placements', 'bid_amount', 'start_time', 'end_time', 'targeting'],
+  'LINE_ITEM UPDATE': ['line_item_id', 'name', 'bid_amount', 'daily_budget', 'total_budget'],
+  'LINE_ITEM PAUSE': ['line_item_id'],
+  'LINE_ITEM ACTIVATE': ['line_item_id'],
+  'PROMOTED_TWEET CREATE': ['line_item_id', 'tweet_ids'],
+  'MEDIA UPLOAD': ['media_type', 'media_url', 'media_key', 'name', 'as_user_id'],
+  'AD_POST CREATE': ['text', 'media_keys', 'website_url', 'headline', 'as_user_id'],
+};
+const TARGETING_KEYS = ['locations', 'keywords', 'follower_lookalike_user_ids'];
+const ENVELOPE = ['entity_type', 'action', 'account_id', 'confirm', 'preview_token'];
+
 /** media: the media tools are open to this caller (global flag or the per-user list); callers with a user id pass xAdsMediaEnabledForUser. */
 export function validateXAdsWriteShape(args: any, currency: string, media: boolean = xAdsMediaEnabled()): ValidatedXWrite {
   assertXAdsToolkitCall(X_ADS_WRITE_TOOL, args, media);
@@ -281,6 +299,11 @@ export function validateXAdsWriteShape(args: any, currency: string, media: boole
   if ('entity_status' in (args ?? {}) || 'status' in (args ?? {})) {
     throw new MetaToolkitRefusal('Status changes are their own PAUSE / ACTIVATE call; creates are always PAUSED.');
   }
+  const unused = [
+    ...unusedArgs(args, [...ENVELOPE, ...(ACCEPTED[op] ?? [])]),
+    ...(op === 'LINE_ITEM CREATE' && args.targeting && typeof args.targeting === 'object' && !Array.isArray(args.targeting) ? unusedArgs(args.targeting, TARGETING_KEYS).map((key) => `targeting.${key}`) : []),
+  ];
+  if (unused.length) throw new MetaToolkitRefusal(`${op} does not accept: ${unused.slice(0, 5).join(', ')}. Nothing was sent.`);
 
   switch (op) {
     case 'CAMPAIGN CREATE': {
