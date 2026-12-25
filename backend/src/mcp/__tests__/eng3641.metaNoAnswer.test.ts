@@ -15,6 +15,8 @@ import { noAnswerReason } from '../../utils/metaErrorDetail';
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../metaToolkitGateway';
 
 const NOW = Date.parse('2026-12-24T00:00:00Z');
+/** The start time check reads the real clock, not the gateway's `now` (ENG-3701). */
+const realSeconds = () => Math.floor(Date.now() / 1000);
 const ACCOUNTS = [{ platform: 'meta', account_id: '123', config: { account_type: 'ad_account', ad_account_id: '123', access_token: 't', granted_scopes: ['ads_read', 'ads_management', 'catalog_management'] } }];
 const realFetch = global.fetch;
 const realAdapter = axios.defaults.adapter;
@@ -40,7 +42,7 @@ async function call(toolName: string, args: Record<string, unknown> = {}, overri
 }
 
 const AB_TEST = {
-  name: 'Verify', start_time: NOW / 1000 + 86400, end_time: NOW / 1000 + 11 * 86400,
+  name: 'Verify', start_time: realSeconds() + 86400, end_time: realSeconds() + 11 * 86400,
   cells: [{ name: 'A', treatment_percentage: 50, campaign_ids: ['1201'] }, { name: 'B', treatment_percentage: 50, campaign_ids: ['1202'] }],
 };
 

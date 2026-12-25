@@ -1048,7 +1048,8 @@ describe('no credential in any output', () => {
 describe('gateway', () => {
   const account = (over: Record<string, unknown> = {}) => ({
     platform: 'linkedin_ads', account_id: '5001', account_name: 'Acme',
-    config: { account_type: 'ad_account', currency: 'USD', access_token: TOKEN, refresh_token: 'RT-SECRET', token_expires_at: NOW + 40 * 86400000, scopes: ['rw_ads'] },
+    // The gateway's token check reads the real clock, not `now` (ENG-3701).
+    config: { account_type: 'ad_account', currency: 'USD', access_token: TOKEN, refresh_token: 'RT-SECRET', token_expires_at: Date.now() + 40 * 86400000, scopes: ['rw_ads'] },
     ...over,
   });
   const gw = (accounts: any[], over: Record<string, any> = {}) => {
