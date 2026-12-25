@@ -145,7 +145,10 @@ export const unconfirmedReason = (result: any) => (result?.verification === 'CON
  * and TTL-bound like the consumed-token set (no durable store — data-plane gate).
  */
 export function rememberTokenOutcome(outcomes: Map<string, { exp: number; outcome: any }>, token: string, outcome: any): any {
-  outcomes.set(token, { exp: Number(token.split('.')[1]), outcome });
+  const exp = Number(token.split('.')[1]);
+  // Drops outcomes that had expired when this token was made; a replay alone would leave them in memory.
+  for (const [t, v] of outcomes) if (v.exp <= exp - PREVIEW_TOKEN_TTL_MS) outcomes.delete(t);
+  outcomes.set(token, { exp, outcome });
   return outcome;
 }
 

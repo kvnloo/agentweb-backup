@@ -86,8 +86,8 @@ describe('ENG-2922 Meta ARCHIVE / DELETE / COPY', () => {
     const preview: any = await executeMetaToolkitLifecycle('u1', args('COPY'), deps);
     const confirm = { ...args('COPY'), confirm: true, preview_token: preview.preview_token };
     expect(await executeMetaToolkitLifecycle('u2', confirm, deps)).toMatchObject({ status: 'PREVIEW_MISMATCH' });
-    await executeMetaToolkitLifecycle('u1', confirm, deps);
-    await expect(executeMetaToolkitLifecycle('u1', confirm, deps)).rejects.toThrow(/already used/);
+    const first: any = await executeMetaToolkitLifecycle('u1', confirm, deps);
+    expect(await executeMetaToolkitLifecycle('u1', confirm, deps)).toMatchObject({ id: first.id, replayed: true });
     expect(mock.copy).toHaveBeenCalledTimes(1);
   });
 
