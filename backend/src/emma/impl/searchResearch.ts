@@ -576,7 +576,7 @@ async function performDataAnalysisUnclassified(fileUrls: string[], analysisInstr
     // Google's documented code-execution model and reliably materializes input
     // files on the sandbox filesystem; the older gemini-2.5-flash intermittently
     // returns HTTP 500 on the same payloads.
-    const modelName = process.env.DATA_ANALYSIS_LLM_NAME || 'gemini-3.5-flash';
+    const modelName = process.env.DATA_ANALYSIS_LLM_NAME || 'gemini-3.8-flash';
 
     // Get file size limit from environment or use default (50MB)
     // 50MB in bytes. A value that is not a number must not switch the cap off (a NaN limit compares false with everything).

@@ -3310,7 +3310,7 @@ Good: "Sarah, Island's browser-isolation is one of the smarter takes on shadow I
 Reply with ONLY valid JSON: {"content": "the note text"}`;
 
       const messageCompletion = wantsLinkedInNote
-        ? await callLLM('gemini-3.5-flash', [
+        ? await callLLM('gemini-3.8-flash', [
           { role: 'user', content: messagePrompt },
         ], {
           temperature: 0.8,

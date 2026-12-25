@@ -5781,7 +5781,7 @@ Good example: "Sarah, Island's browser-isolation approach is one of the smarter 
 
 Reply with ONLY valid JSON, nothing else: {"content": "the note text"}`;
 
-    const completion = await agentModeService.callLLM('gemini-3.5-flash', [
+    const completion = await agentModeService.callLLM('gemini-3.8-flash', [
       { role: 'user', content: prompt },
     ], {
       temperature: 0.8,

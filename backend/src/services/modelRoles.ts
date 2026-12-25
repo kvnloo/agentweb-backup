@@ -126,6 +126,10 @@ export async function resolveModelForRole(orgId: string | undefined, role: Model
   const override = overrides[role];
   const options = getRoleModelOptions(role);
   if (override && options.includes(override)) return override;
+  // A pin to a retired id (LEGACY_MODEL_ALIASES) follows its alias when the alias
+  // target is itself selectable for the role; otherwise the role default applies.
+  const canonical = override && canonicalModelId(override);
+  if (canonical && canonical !== override && options.includes(canonical)) return canonical;
   const successor = override && successors.get(override)?.find(id => options.includes(id));
   return successor || getRoleDefault(role);
 }

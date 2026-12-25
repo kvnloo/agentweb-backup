@@ -145,7 +145,7 @@ export function buildAutonomousReportWorkPlan(
     welcomeMessage: AUTONOMOUS_REPORT_WORKPLAN_WELCOME_MESSAGE,
     steps: AUTONOMOUS_REPORT_WORKPLAN_STEPS,
     category: 'Paid Ads',
-    defaultModel: 'gemini-3.7-flash',
+    defaultModel: 'gemini-3.8-flash',
     visibility: 'private' as const,
     ownerId,
     showInAgentMode: false,

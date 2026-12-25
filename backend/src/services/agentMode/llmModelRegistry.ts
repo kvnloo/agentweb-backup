@@ -204,7 +204,10 @@ export const LLM_MODEL_REGISTRY: Readonly<Record<string, Readonly<LLMModelConfig
   // sampling parameters" — confirmed live 2026-09-03 for both ids). Google
   // currently ignores the param on these models (soft no-op) but states a
   // future generation will hard-400 on it, so this is set ahead of that.
-  'gemini-3.7-flash': {"name":"Gemini 3.7 Flash","family":"gemini-flash","provider":"google","tier":"cheap","description":"Fast, inexpensive Google model","client":null,"supportsTemperature":false,"maxTools":128,"supportsVision":true,"qualityScore":39.1,"qualityScoreSource":"Artificial Analysis Intelligence Index, API v2, snapshot 2026-10-07, gemini-3-7-flash (https://artificialanalysis.ai/)"},
+  // gemini-3.7-flash REMOVED 2026-12-25 (frontier scout): Google deprecated it
+  // 2026-10-08 (requests auto-route to gemini-3.8-flash) and OpenRouter expires
+  // google/gemini-3.7-flash on 2027-01-28. LEGACY_MODEL_ALIASES maps it to
+  // gemini-3.8-flash so stored session/schedule pins keep working.
   'gemini-3.8-flash': {"name":"Gemini 3.8 Flash","family":"gemini-flash","provider":"google","tier":"cheap","description":"Fast, inexpensive Google model","client":null,"supportsTemperature":false,"maxTools":128,"supportsVision":true,"qualityScore":40.9,"qualityScoreSource":"Artificial Analysis Intelligence Index, API v2, snapshot 2026-10-07, gemini-3-8-flash (https://artificialanalysis.ai/)"},
   // Gemini Live voice model — uses persistent WebSocket via liveVoiceService (no vision)
   'gemini-3.1-flash-live-preview': {"client":null,"supportsTemperature":false,"isLive":true,"family":"gemini-flash-live-preview"},
@@ -443,6 +446,9 @@ export const LEGACY_MODEL_ALIASES: Record<string, string> = {
   'gpt-5-chat-2': 'gpt-5.5',
   'gpt-5.2-chat': 'gpt-5.5',
   'gemini-2.5-flash': 'gemini-3.1-flash-lite',
+  // Retired 2026-12-25: Google-deprecated, OpenRouter expiry 2027-01-28. Same
+  // family, same price tier, higher quality; Google's own auto-route target.
+  'gemini-3.7-flash': 'gemini-3.8-flash',
   // ENG-2178: schedules created before the OpenRouter migration pin the bare
   // "gpt-4o-mini" id; the same model is now served via OpenRouter.
   'gpt-4o-mini': 'openrouter/openai/gpt-4o-mini',

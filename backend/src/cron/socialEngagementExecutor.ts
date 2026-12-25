@@ -8,9 +8,9 @@ import { isCronEnabled } from '../utils/instanceState';
 import { cronJobRegistry } from '../utils/cronJobRegistry';
 
 const INSTANCE_ID = uuidv4();
-// gemini-3.5-flash follows the "no questions / no generic openers" instructions far more
+// Gemini Flash (3.5, now 3.8 since 3.5 was deprecated 2026-10-08) follows the "no questions / no generic openers" instructions far more
 // reliably than the previous flash-lite model, which produced jargon-stuffed, templated comments.
-const COMMENT_MODEL = 'gemini-3.5-flash';
+const COMMENT_MODEL = 'gemini-3.8-flash';
 // Lowered from 0.9 — high temperature on a weak prompt produced rambling, homogeneous output.
 const COMMENT_TEMPERATURE = 0.7;
 // Posts whose fetched text is shorter than this are treated as "no content": commenting on them

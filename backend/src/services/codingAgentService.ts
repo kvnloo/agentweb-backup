@@ -1765,7 +1765,7 @@ async function callOpenRouter(
 ): Promise<Anthropic.Message> {
   const upstreamModel = resolveOpenRouterUpstreamModelId(params.model);
   const managedFallback = containsImageInput(params.messages)
-    ? 'google/gemini-3.5-flash'
+    ? 'google/gemini-3.8-flash'
     : 'deepseek/deepseek-v4-flash';
   const request = {
     ...params,

@@ -74,7 +74,7 @@ Reply with ONLY valid JSON: {"content": "the shorter note"}
 Note to shorten:
 ${best}`;
     try {
-      const completion = await (gateway || agentModeService).callLLM('gemini-3.5-flash', [
+      const completion = await (gateway || agentModeService).callLLM('gemini-3.8-flash', [
         { role: 'user', content: prompt },
       ], {
         temperature: 0.4,
