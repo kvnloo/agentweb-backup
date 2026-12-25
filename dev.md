@@ -1,3 +1,12 @@
+## ENG-3745: a Meta change that worked is not called rate limited because usage is high (2026-12-25)
+
+The backoff in `utils/metaToolkitBackoff.ts` also acts on a good answer when Meta's usage header is at 90% or more. For a
+change this threw away Meta's answer: the campaign or creative existed, its ID was lost, the check after it did not run, and
+the agent read "rate limited, may have executed". A refusal for another reason was called a rate limit too. Once a change
+was sent, only a real rate limit refusal (its error codes or HTTP 429) counts now. High usage on the reads before a change
+still stops it, and calls that only read still wait and try once more. When Meta accepted a change and then limits the read
+after it, the tool's own answer (UNCONFIRMED, with the ID) is returned instead of the general rate limit text.
+
 ## ENG-3744: A Meta creative for Instagram without an Instagram account says so (2026-12-25)
 
 Meta creates a creative with images for Instagram placements even when it has no Instagram account, and later refuses every ad made with it ("Instagram Account Is Missing"). Zoma called such a creative ready. The answer to CREATE and BULK_CREATE now adds that an ad with it is refused while the ad set can show on Instagram, and what to do. It is still created and `CONFIRMED`.
