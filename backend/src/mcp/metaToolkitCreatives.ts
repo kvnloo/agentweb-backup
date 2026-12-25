@@ -453,6 +453,10 @@ function refuseUnappliedCreativeSettings(params: any) {
   if (Object.keys(params.video_thumbnails ?? {}).length) {
     throw new MetaToolkitRefusal('video_thumbnails goes with video_ids. For a single video_id, set its thumbnail with image_hash or image_url. Nothing was created.');
   }
+  // ENG-3741: a single video carries its link only in its button. In BULK_CREATE the video can still be a video_url.
+  if ((params.video_id || params.video_url) && params.link_url && !params.call_to_action_type) {
+    throw new MetaToolkitRefusal('A video creative needs call_to_action_type (for example LEARN_MORE or SHOP_NOW): without the button, the video has no link. Nothing was created.');
+  }
   for (const [list, beside] of [['carousel_cards', ['title', 'description', 'image_hash', 'image_url']], ['placement_assets', ['image_hash', 'image_url']]] as const) {
     if (!Array.isArray(params[list]) || params[list].length === 0) continue;
     const dropped = beside.filter((key) => params[key]);
@@ -631,10 +635,10 @@ function shapeMismatches(sent: any, creative: any): string[] {
 /** One AD_CREATIVE CREATE. Throws MetaToolkitRefusal for caller errors; returns a verdict otherwise. */
 async function createCreative(userId: string, accountId: string, input: any, deps: MetaToolkitCreativeDeps): Promise<any> {
   let params = { ...input };
-  refuseUnappliedCreativeSettings(params);
   if (params.video_url !== undefined) {
     throw new MetaToolkitRefusal('AD_CREATIVE CREATE takes params.video_id. Upload the video first with UPLOAD_VIDEO (params.video_url), or use BULK_CREATE, whose items accept video_url.');
   }
+  refuseUnappliedCreativeSettings(params);
   if (MetaService.isMultiVariantCreative(params)) {
     let variants;
     try {
