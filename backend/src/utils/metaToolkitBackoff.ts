@@ -6,7 +6,7 @@ export const META_TOOLKIT_BUC_THRESHOLD_PCT = 90;
 /** Under 30 seconds, so a client that gives up at 30 still gets the answer instead of calling again (ENG-3680). */
 export const META_TOOLKIT_MAX_BACKOFF_MS = 20_000;
 const context = new AsyncLocalStorage<{
-  write: boolean; writeSent?: boolean; writeAccepted?: boolean; retried: boolean; limited?: ReturnType<typeof limitedResult>;
+  write: boolean; writeSent?: boolean; writeAccepted?: boolean; retried: boolean; limited?: ReturnType<typeof limitedResult>; limitError?: () => Error;
   sleep: (ms: number) => Promise<void>;
 }>();
 /** Meta's HTTP status for a limited call. A symbol, so it stays out of the JSON answer the agent gets (ENG-3638). */
@@ -19,6 +19,13 @@ function limitedResult(minutes: number, status?: number) {
 function refusedForLimit(data: { error?: { code?: unknown } } | undefined, status?: number) {
   const code = Number(data?.error?.code);
   return [4, 17, 32, 613].includes(code) || (code >= 80000 && code <= 80014) || status === 429;
+}
+/**
+ * ENG-3747: the limit as a refusal by Meta. Without a `response`, Meta's SDK replaces the message with its own
+ * "Something happened in setting up the request". Status 429, so no caller takes it for a change that may have been made.
+ */
+function limitError(message: string, code: unknown) {
+  return Object.assign(new Error(message), { response: { status: 429, headers: {}, data: { error: { message, code: Number(code) || 17 } } } });
 }
 function signal(headers: any, data: any, status?: number) {
   const usage = parseBusinessUseCaseUsage({ headers: { get: (name) => headers?.get?.(name) ?? headers?.[name] ?? null } });
@@ -42,7 +49,8 @@ async function retryAllowed(headers: any, data: any, status?: number, mutating =
   state.limited = state.writeSent || mutating
     ? { ...limited, message: `${limited.message} This write was not retried and may have executed; verify its state before trying again.` }
     : limited;
-  if (write || state.retried) throw new Error(limited.message);
+  state.limitError = () => limitError(limited.message, data?.error?.code);
+  if (write || state.retried) throw state.limitError();
   state.retried = true;
   await state.sleep(Math.min(META_TOOLKIT_MAX_BACKOFF_MS, limited.retryAfterSeconds * 1000));
   state.limited = undefined;
@@ -63,7 +71,7 @@ async function axiosRetry(config: { method?: string; url?: string }, response?: 
 export function attachMetaToolkitBackoff<T extends typeof axios | ReturnType<typeof axios.create>>(client: T): T {
   client.interceptors.request.use(config => {
     const state = context.getStore();
-    if (state?.limited && graph(config.url)) throw new Error(state.limited.message);
+    if (state?.limited && graph(config.url)) throw state.limitError!();
     if (state && graph(config.url) && mutates(config.method, config.url)) state.writeSent = true;
     return config;
   });
@@ -88,8 +96,8 @@ if (typeof axios?.interceptors?.request?.use === 'function' && typeof axios.inte
  * `timeoutMs` applies to each try. `onlyRefusals` keeps a good answer that comes with high usage in its header.
  */
 export async function toolkitMetaFetch(url: string, options: { timeoutMs?: number; onlyRefusals?: boolean } = {}): Promise<Response> {
-  const limited = context.getStore()?.limited;
-  if (limited && graph(url)) throw new Error(limited.message);
+  const state = context.getStore();
+  if (state?.limited && graph(url)) throw state.limitError!();
   const response = await (options.timeoutMs ? fetch(url, { signal: AbortSignal.timeout(options.timeoutMs) }) : fetch(url));
   if (!context.getStore() || !graph(url)) return response;
   let data: any;
