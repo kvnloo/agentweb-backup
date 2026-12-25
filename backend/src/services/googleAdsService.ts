@@ -234,7 +234,6 @@ export class GoogleAdsService {
         const result: GoogleAdsServingCampaign = { campaignId: campaign.id, campaign, budget: row.campaignBudget, state: 'UNVERIFIED', adGroups: [], blockers: [] };
         report.campaigns.push(result);
         try {
-          assert(campaign.advertisingChannelType === 'SEARCH', 'Unsupported campaign type: Search only');
           assert(campaign.resourceName === `customers/${customerId}/campaigns/${campaign.id}`, 'Missing campaign hierarchy');
           const budget = row.campaignBudget;
           assert(id(budget?.id) && budget.resourceName === `customers/${customerId}/campaignBudgets/${budget.id}` && campaign.campaignBudget === budget.resourceName && typeof budget.explicitlyShared === 'boolean', 'Missing attached budget');
@@ -259,7 +258,15 @@ export class GoogleAdsService {
             parentBlockers.push(blocker('BLOCKED_BY_CAMPAIGN', campaign.id, `${campaign.status}; dates=${startDay}..${endDay ?? 'indefinite'}`));
           }
           if (budget.status !== 'ENABLED' || amount === 0) parentBlockers.push(blocker('BLOCKED_BY_BUDGET', budget.id, `${budget.status}; ${amountField}=${budget[amountField]}`));
-          const groups = await read(`SELECT campaign.id, ad_group.id, ad_group.resource_name, ad_group.status FROM ad_group WHERE campaign.id = ${campaign.id} AND ad_group.status != 'REMOVED'`);
+          // ENG-3749: a campaign that can't serve is known from the checks above, for every type. Below them only Search is checked.
+          const isSearch = campaign.advertisingChannelType === 'SEARCH';
+          assert(isSearch || parentBlockers.length > 0, 'Unsupported campaign type: Search only');
+          const groups = !isSearch ? [] : await read(`SELECT campaign.id, ad_group.id, ad_group.resource_name, ad_group.status FROM ad_group WHERE campaign.id = ${campaign.id} AND ad_group.status != 'REMOVED'`);
+          if (!groups.length && parentBlockers.length) {
+            result.state = parentBlockers[0].state;
+            result.blockers = parentBlockers;
+            continue;
+          }
           assert(groups.length > 0, 'Missing ad groups');
           const groupIds = new Set<string>();
           for (const g of groups) {
