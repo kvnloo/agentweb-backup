@@ -93,6 +93,18 @@ describe('ENG-2980 experiment writes', () => {
     expect(posts).toHaveLength(0);
   });
 
+  it('the new preview after changed arguments can be confirmed too', async () => {
+    const { deps, posts } = makeDeps();
+    const at = (seconds: number, args: any) => runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', args, { ...deps, now: () => NOW_MS + seconds * 1000 }) as Promise<any>;
+    const first = await at(0, createArgs);
+    const changed = { ...createArgs, name: 'Other', confirm: true };
+    const second = await at(60, { ...changed, preview_token: first.preview_token });
+    expect(second).toMatchObject({ status: 'PREVIEW_MISMATCH', study_spec: { name: 'Other', start_time: NOW_S + 60 + DAY } });
+    expect(second.preview).toContain(iso(NOW_S + 60 + DAY));
+    expect(await at(120, { ...changed, preview_token: second.preview_token })).toMatchObject({ verification: 'CONFIRMED' });
+    expect(posts.map((p) => p.params.start_time)).toEqual([String(NOW_S + 60 + DAY)]);
+  });
+
   it('refuses a missing or invalid token and never posts', async () => {
     const { deps, posts } = makeDeps();
     const noToken: any = await runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', { ...createArgs, confirm: true }, deps);

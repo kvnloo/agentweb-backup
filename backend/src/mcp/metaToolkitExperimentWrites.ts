@@ -358,9 +358,9 @@ export async function runMetaExperimentWriteTool(
     if (Object.values(spec).every((v) => v === undefined)) throw new MetaToolkitRefusal('Nothing to update: give name, description, start_time or end_time.');
   }
 
-  const fingerprint = previewFingerprint({ userId, tool: name, accountId, studyId, spec, before: before ? { name: before.name, description: before.description, start_time: before.start_time, end_time: before.end_time } : null });
+  const fingerprintNow = () => previewFingerprint({ userId, tool: name, accountId, studyId, spec, before: before ? { name: before.name, description: before.description, start_time: before.start_time, end_time: before.end_time } : null });
   const secret = deps.secret();
-  const previewText = [
+  const previewText = () => [
     'PREVIEW — nothing has changed yet.',
     creating ? `Create ${type === 'LIFT' ? 'conversion lift study' : 'A/B split test'} "${spec.name}" on ad account ${accountNum}.` : `Update A/B split test ${studyId} ("${before?.name ?? ''}").`,
     ...(spec.name !== undefined && !creating ? [`Name: "${before?.name ?? ''}" -> "${spec.name}"`] : []),
@@ -369,7 +369,7 @@ export async function runMetaExperimentWriteTool(
     `End: ${iso(spec.end_time)}`,
     ...(creating ? (spec.cells as CellSpec[]).map((c) => `Cell "${c.name}": ${c.treatment_percentage}% — campaigns ${c.campaign_ids.join(', ')}`) : []),
   ].join('\n');
-  const freshPreview = () => ({ ...previewResponse({ secret, userId, now: nowMs, fingerprint, preview: previewText }), study_spec: spec });
+  const freshPreview = () => ({ ...previewResponse({ secret, userId, now: nowMs, fingerprint: fingerprintNow(), preview: previewText() }), study_spec: spec });
 
   if (confirm !== true) {
     // Shadow mode (ENG-3266): no standing authorization is passed; classification is telemetry only.
@@ -388,7 +388,9 @@ export async function runMetaExperimentWriteTool(
     }
     return freshPreview();
   }
-  if (!previewTokenMatches(previewToken, secret, userId, fingerprint, nowMs)) {
+  if (!previewTokenMatches(previewToken, secret, userId, fingerprintNow(), nowMs)) {
+    // The new preview gets its own token, so its default start counts from now, not from the preview it replaces.
+    if (creating) Object.assign(spec, parseWindow(args, nowS, nowS + DEFAULT_START_DELAY_S));
     return {
       ...freshPreview(),
       status: 'PREVIEW_MISMATCH',
