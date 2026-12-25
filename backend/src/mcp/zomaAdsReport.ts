@@ -13,7 +13,7 @@
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import { metaFailureReason } from '../utils/metaErrorDetail';
 import { toolkitMetaFetch } from '../utils/metaToolkitBackoff';
-import { MetaToolkitRefusal, UNUSABLE_ANSWER } from './metaToolkitErrors';
+import { MetaToolkitRefusal, UNUSABLE_ANSWER, unusedArgs } from './metaToolkitErrors';
 
 export const ZOMA_ADS_REPORT_TOOL = 'zoma_ads_report';
 export const isZomaAdsReportTool = (name: string) => name === ZOMA_ADS_REPORT_TOOL;
@@ -126,6 +126,9 @@ interface ParsedArgs {
 
 export function parseZomaAdsReportArgs(args: any): ParsedArgs {
   const a = args && typeof args === 'object' ? args : {};
+  // ENG-3731: not every client enforces the schema; `campaign_id` or `time_range` was ignored, so the report covered every campaign or 7 days.
+  const unused = unusedArgs(a, ['limit', ...Object.keys(ZOMA_ADS_REPORT_DEFINITION.inputSchema.properties)]);
+  if (unused.length) throw new MetaToolkitRefusal(`${ZOMA_ADS_REPORT_TOOL} does not take ${unused.join(', ')}.`);
   const since = optionalString(a, 'since');
   const until = optionalString(a, 'until');
   let range: ParsedArgs['range'];
