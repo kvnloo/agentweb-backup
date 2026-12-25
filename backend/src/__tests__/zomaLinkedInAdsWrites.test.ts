@@ -244,6 +244,34 @@ describe('a create is never live and never relies on the shared service defaults
     expect(li.mutations()).toBe(0);
   });
 
+  it.each([
+    ['a day that does not exist', '2027-02-30T09:00:00Z'],
+    ['29 February in a normal year', '2027-02-29T09:00:00+02:00'],
+    ['a date without a time on a day that does not exist', '2027-04-31'],
+  ])('ENG-3713: refuses a start_time or end_time on %s, with nothing read or sent', async (_what, time) => {
+    const li = fakeLinkedIn();
+    const d = deps(li);
+    const refused = async (args: object, field: string) => expect(executeLinkedInAdsWrite('u1', args, session(), d)).rejects.toThrow(`${field} must be an ISO 8601 date-time`);
+    const update = { entity_type: 'CAMPAIGN', action: 'UPDATE', campaign_id: '81123', start_time: '2026-12-15T09:00:00Z' };
+    for (const base of [GROUP_CREATE, CAMPAIGN_CREATE, update]) {
+      await refused({ ...base, start_time: time }, 'start_time');
+      await refused({ ...base, end_time: time }, 'end_time');
+    }
+    await refused({ entity_type: 'CAMPAIGN', action: 'ACTIVATE', campaign_id: '81123', start_time: time }, 'start_time');
+    expect(li.api.getCampaignGroup).not.toHaveBeenCalled();
+    expect(li.api.getCampaign).not.toHaveBeenCalled();
+    expect(li.mutations()).toBe(0);
+  });
+
+  it.each([
+    ['2027-03-05T09:00:00Z', '2027-03-05T09:00:00.000Z'],
+    ['2027-02-28T23:30:00-08:00', '2027-03-01T07:30:00.000Z'],
+    ['2028-02-29T09:00:00Z', '2028-02-29T09:00:00.000Z'],
+  ])('ENG-3713: the real time %s is sent as %s', (time, sent) => {
+    const { params } = validateLinkedInAdsWriteShape({ ...GROUP_CREATE, end_time: time }, 'USD') as any;
+    expect(new Date(params.run_schedule_end).toISOString()).toBe(sent);
+  });
+
   it('every value LinkedIn needs must be given: each missing campaign field is refused with nothing read or sent', async () => {
     const li = fakeLinkedIn();
     const d = deps(li);
@@ -1048,7 +1076,8 @@ describe('no credential in any output', () => {
 describe('gateway', () => {
   const account = (over: Record<string, unknown> = {}) => ({
     platform: 'linkedin_ads', account_id: '5001', account_name: 'Acme',
-    config: { account_type: 'ad_account', currency: 'USD', access_token: TOKEN, refresh_token: 'RT-SECRET', token_expires_at: NOW + 40 * 86400000, scopes: ['rw_ads'] },
+    // The gateway's token check reads the real clock, not `now` (ENG-3701).
+    config: { account_type: 'ad_account', currency: 'USD', access_token: TOKEN, refresh_token: 'RT-SECRET', token_expires_at: Date.now() + 40 * 86400000, scopes: ['rw_ads'] },
     ...over,
   });
   const gw = (accounts: any[], over: Record<string, any> = {}) => {

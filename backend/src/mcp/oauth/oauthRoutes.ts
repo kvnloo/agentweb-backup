@@ -39,7 +39,9 @@ import { zomaDatabricksLaunchEnabled } from '../../services/zomaOpenWindow';
 import { trackJourney } from '../../services/journeyTracking';
 import { noteProductUse, noteSignup, zomaMilestone } from '../../services/journeyMilestones';
 import { zomaDeviceSignupAnswers } from '../zomaDeviceSignupAttribution';
-import { safeTrackingCode, TRACKING_CODE_PARAM } from '../../services/signupTrackingCode';
+import { AI_SOURCE_PARAM, aiSourceFromResource, safeAiSource, safeTrackingCode, TRACKING_CODE_PARAM } from '../../services/signupTrackingCode';
+import { recordSignupConnection } from '../../services/signupAttributionService';
+import { zomaConnectionId } from '../../services/zomaConnectionId';
 import { AD_VISIT_PARAM, adVisitIdFromResource, safeAdVisitId } from '../../services/zomaAdVisitId';
 
 /**
@@ -213,7 +215,7 @@ export function setupMcpOAuth(app: express.Express) {
 
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.json({
-      resource: withRef(`${baseUrl}${resourcePath}`, validateRef(req.query.ref), safeTrackingCode(req.query[TRACKING_CODE_PARAM]), safeAdVisitId(req.query[AD_VISIT_PARAM])),
+      resource: withRef(`${baseUrl}${resourcePath}`, validateRef(req.query.ref), safeTrackingCode(req.query[TRACKING_CODE_PARAM]), safeAdVisitId(req.query[AD_VISIT_PARAM]), safeAiSource(req.query[AI_SOURCE_PARAM])),
       authorization_servers: [
         resourcePath === META_TOOLKIT_MCP_RESOURCE_PATH ? `${baseUrl}${ZOMA_AUTHORIZATION_SERVER_PATH}` : baseUrl,
       ],
@@ -428,7 +430,7 @@ export function setupMcpOAuth(app: express.Express) {
       // ENG-3489: from the authorize query, else from the resource (an MCP URL's tracking code, echoed by the metadata document).
       const trackingCode = safeTrackingCode(req.query[TRACKING_CODE_PARAM]) ?? trackingCodeFromResource(resource);
       if (trackingCode) consentUrl.searchParams.set(TRACKING_CODE_PARAM, trackingCode);
-      consentUrl.searchParams.set('mcp_signup_intent', mintZomaSignupIntent({ databricks, adVisitId: safeAdVisitId(req.query[AD_VISIT_PARAM]) ?? adVisitIdFromResource(resource) }));
+      consentUrl.searchParams.set('mcp_signup_intent', mintZomaSignupIntent({ databricks, adVisitId: safeAdVisitId(req.query[AD_VISIT_PARAM]) ?? adVisitIdFromResource(resource), aiSource: safeAiSource(req.query[AI_SOURCE_PARAM]) ?? aiSourceFromResource(resource) }));
     }
 
     return res.redirect(302, consentUrl.toString());
@@ -588,6 +590,9 @@ async function handleAuthorizationCodeGrant(req: Request, res: Response) {
     clientType,
     redirectUri: codeRecord.redirectUri,
     scope: codeRecord.scope,
+  }).then((first) => {
+    // True only the first time this account gets a token for this client, so a reconnection is not a new connection. A refresh never comes here.
+    if (first && product === 'zoma') void recordSignupConnection({ accountId: codeRecord.userId, keyId: zomaConnectionId({ userId: codeRecord.userId, clientId: codeRecord.clientId }) });
   }).catch((error) => console.error('[MCP-OAuth] Failed to record OAuth token issue:', error));
 
   return res.json({

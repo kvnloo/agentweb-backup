@@ -214,6 +214,7 @@ export interface JourneyAttribution {
   advanceZomaStage(userId: string, stage: ZomaStage, opts?: { requireZoma?: boolean }): Promise<boolean>;
   /** Write-once milestone timestamp; true only for the call that set it. */
   markZomaMilestone(userId: string, milestone: ZomaMilestone): Promise<boolean>;
+  markFirstAdAccount(userId: string, stageAdvanced: boolean): Promise<boolean>;
 }
 
 export function createJourneyAttribution(deps: JourneyAttributionDeps): JourneyAttribution {
@@ -400,6 +401,30 @@ export function createJourneyAttribution(deps: JourneyAttributionDeps): JourneyA
         if (!isConditionalFailure(error)) throw error;
         // Already set (permanent): stop writing it on every tool call.
         boundedSet(milestonesSettled, memoKey, 1);
+        return false;
+      }
+    },
+
+    /**
+     * True once per Zoma account: its first ad account. The stage alone cannot say so, because an account that saved a card first is
+     * already past `platform_connected`. When the stage did not advance, only `card_saved` counts: any later stage needs an ad
+     * account, so an account there connected one before this marker existed.
+     */
+    async markFirstAdAccount(userId, stageAdvanced) {
+      const Key = await userKey(userId);
+      if (!Key) return false;
+      try {
+        await deps.update({
+          TableName: deps.tableName,
+          Key,
+          UpdateExpression: 'SET #m = :now',
+          ConditionExpression: `attribute_exists(#email) AND attribute_not_exists(#m) AND attribute_exists(#products.#zoma)${stageAdvanced ? '' : ' AND #zomaStage = :cardSaved'}`,
+          ExpressionAttributeNames: { '#email': 'email', '#m': 'zomaFirstAdAccountAt', '#products': 'products', '#zoma': 'zoma', ...(stageAdvanced ? {} : { '#zomaStage': 'zomaStage' }) },
+          ExpressionAttributeValues: { ':now': new Date(deps.now()).toISOString(), ...(stageAdvanced ? {} : { ':cardSaved': 'card_saved' }) },
+        });
+        return true;
+      } catch (error) {
+        if (!isConditionalFailure(error)) throw error;
         return false;
       }
     },
