@@ -24,7 +24,7 @@ import {
 } from '../services/connectedAccountsDb';
 import { recordMcpToolFailed, recordMcpToolRefused, recordMcpToolUse, recordMcpWriteExecuted, type McpAuthMethod } from '../services/mcpUsageEventsService';
 import { failedCallReason, unconfirmedReason } from './zomaWriteGuard';
-import { executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
+import { assertMetaToolkitV1Call, executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
 import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall, withMetaReadIds } from './zomaSplitAdsTools';
 import { isSignalsRead } from './metaToolkitSignals';
 import { RateLimiter } from '../middleware/rateLimiter';
@@ -34,7 +34,7 @@ import { isExperimentRead } from './metaToolkitExperiments';
 import { explainMetaError, isDiagnosticsRead } from './metaToolkitDiagnostics';
 import { getMetaHelpArticles } from './metaToolkitHelp';
 import { executeMetaToolkitWrite, isGuardedWriteRequest } from './metaToolkitWrites';
-import { runZomaTool, ZomaNotReadyError } from './zomaOnboarding';
+import { assertZomaWriteReady, runZomaTool, ZomaNotReadyError } from './zomaOnboarding';
 import { googleToolkitEnabled, META_PROVIDER, resolveProviderAccount, type ConnectionRecovery } from './zomaProviders';
 import { validateZomaToken, ZOMA_TOKEN_PREFIX } from './zomaDeviceFlow';
 import { isMetaHealthTool, runMetaHealthTool } from './metaToolkitHealth';
@@ -62,7 +62,7 @@ import { defaultZomaApprovalStore, type ZomaApprovalStore } from './zomaApproval
 import { withoutPreviewInternals } from './zomaChangeReview';
 import { directoryClientOf, type ZomaDirectoryClient } from './zomaDirectoryClients';
 import { isCatalogGatedTool, zomaUnavailableToolMessage } from './zomaUnavailableTools';
-import { isMissingCatalogPermission, metaCatalogReconnectMessage, metaCatalogsEnabledForUserId } from './zomaCatalogAccess';
+import { isMissingCatalogPermission, META_CATALOG_STATE, metaCatalogReconnectMessage, metaCatalogsOfferedTo } from './zomaCatalogAccess';
 import { noteProductUse, zomaMilestone } from '../services/journeyMilestones';
 import { zomaWriteKindFor } from '../services/zomaWriteKind';
 import { isZomaAdsReportTool, runZomaAdsReport } from './zomaAdsReport';
@@ -184,7 +184,9 @@ export interface MetaToolkitGatewayDeps {
   recordRefusal?: typeof recordMcpToolRefused;
   /** ENG-3226: refusal for a tool no customer can use today (null = available); defaults to zomaUnavailableToolMessage. */
   unavailableToolMessage?: (toolName: string, catalogsEnabled?: boolean) => string | null;
-  /** Catalog gate (zomaCatalogAccess.ts); defaults to metaCatalogsEnabledForUserId. */
+  /** Readiness check before a catalog change, the same one ads and audience changes run; defaults to assertZomaWriteReady. */
+  assertCatalogWriteReady?: (userId: string) => Promise<void>;
+  /** Catalog gate (zomaCatalogAccess.ts); defaults to metaCatalogsOfferedTo the caller. */
   metaCatalogsEnabledFor?: (userId: string) => Promise<boolean>;
   /** Meta connect link offered when a catalog call lacks the catalog permissions. */
   catalogReconnectLink?: (userId: string) => Promise<string>;
@@ -562,7 +564,7 @@ function isReadableFailure(error: unknown): error is Error {
 }
 
 const defaultCatalogReconnectLink = async (userId: string) =>
-  (await import('../services/metaConnectUrl')).buildMetaConnectUrl(userId, 'marketing', (await import('./zomaSetupLinks')).zomaMcpStateClaims('meta'));
+  (await import('../services/metaConnectUrl')).buildMetaConnectUrl(userId, 'marketing', { ...(await import('./zomaSetupLinks')).zomaMcpStateClaims('meta'), ...META_CATALOG_STATE });
 
 /**
  * Full external call: authenticate → resolve account → execute → meter once on success.
@@ -747,6 +749,12 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   if (action !== undefined && action !== null && typeof action !== 'string') {
     throw new MetaToolkitRefusal(`${String(advertised.toolName).slice(0, 80)} action must be a string.`);
   }
+  // ENG-3650: the same for an entity_type that String() can't read. Any other wrong entity_type gets its tool's own refusal.
+  try {
+    String(advertised.args?.entity_type);
+  } catch {
+    throw new MetaToolkitRefusal(`${String(advertised.toolName).slice(0, 80)} entity_type must be a string.`);
+  }
   // ENG-3193: a split ads tool (meta_ads_read, google_ads_write, ...) first passes its own action-set check, then
   // runs as its legacy tool through the unchanged dispatch below. Gating, scope and metering use the advertised name.
   // Databricks stage 2: approval_code is checked here and never passed on, so it is not part of the change a
@@ -762,8 +770,9 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   const toolName = advertised.toolName;
   // ENG-3226: a tool no customer can use today (Meta permission not granted) is refused before any Meta call
   // or metering, on every client (Databricks included, so it is not told to switch clients), with the reason instead of Meta's raw permission error.
-  // Catalog tools are on only where zomaCatalogAccess says so (AgentWeb admins until Meta App Review).
-  const catalogsEnabled = isCatalogGatedTool(toolName) && (await (deps.metaCatalogsEnabledFor ?? metaCatalogsEnabledForUserId)(caller.userId));
+  // Catalog tools are on only where zomaCatalogAccess says so (not for a directory still reviewing Zoma).
+  const catalogsEnabled = isCatalogGatedTool(toolName)
+    && (await (deps.metaCatalogsEnabledFor ? deps.metaCatalogsEnabledFor(caller.userId) : metaCatalogsOfferedTo(caller)));
   const unavailable = (deps.unavailableToolMessage ?? zomaUnavailableToolMessage)(toolName, catalogsEnabled);
   if (unavailable) throw new MetaToolkitRefusal(unavailable);
   // Databricks stage 2: every tool is open, but confirming a change that can raise spend needs the approval code the
@@ -1054,6 +1063,8 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       || isLifecycleWriteRequest(request.toolName, args) || isMetaCatalogWrite(request.toolName)
       || isMetaEventSourceWrite(request.toolName) || isMetaCatalogFeedWrite(request.toolName)
         || isMetaExperimentWrite(request.toolName) || isMetaBoostTool(request.toolName);
+  // ENG-3650: a wrong entity_type or action is named before Meta is asked which ad account to use.
+  if (request.toolName === 'call_meta_marketing_api' && !metaWrite) assertMetaToolkitV1Call(request.toolName, args);
   let chosenAccount: ChosenAdAccount | undefined;
   let usedAccountId: string | undefined;
   // ENG-3623: a call Meta refused because the login is gone also marks the connection, so zoma_status asks for a reconnect.
@@ -1113,6 +1124,16 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     const health = await (deps.runHealthTool ?? runMetaHealthTool)(request.toolName, caller.userId, accountId, args);
     await meter('meta', health);
     return stripCredentials(health);
+  }
+
+  // Every catalog change, preview included, needs what other changes need (a card where one is required, a usable account).
+  if (isMetaCatalogWrite(request.toolName) || isMetaCatalogFeedWrite(request.toolName) || isMetaEventSourceWrite(request.toolName)) {
+    try {
+      await (deps.assertCatalogWriteReady ?? assertZomaWriteReady)(caller.userId);
+    } catch (error) {
+      if (error instanceof ZomaNotReadyError) throw new MetaToolkitRefusal(error.message);
+      throw error;
+    }
   }
 
   // ENG-2918: read-only catalog tools, scoped to the resolved account's business catalogs.
