@@ -55,6 +55,11 @@ instructions narrow and operational.
 - Material customer, sales, marketing, social, or press copy that Harsha has
   not reviewed stops before publish/merge. Applying already-approved copy
   mechanically is not a second review gate.
+- Zoma PRs (Harsha, 2026-12-22): Manan (`mananv-argusoft`) and Anurag
+  (`anurag-seth`) approve and merge Zoma changes, code and public copy, their
+  own PRs included. Either one's approval replaces the Harsha copy review
+  above. Ask them, never Harsha or Fangfang. Green checks and the
+  database/data-plane gate still apply.
 - A missing or failing test, evaluator, CI job, staging check, deployment check,
   attribution check, or monitor is a pipeline defect to repair—not a reason to
   add a permanent human approval.

@@ -80,11 +80,14 @@ describe('ImageService', () => {
       expect(mockMeterUserUsage).toHaveBeenCalledWith(
         expect.objectContaining({
           userId: 'user123',
-          model: 'gemini-3-pro-image-preview',
+          model: 'gemini-3-pro-image',
           feature: 'image_generation',
           costUsdOverride: 0.134, // per-image Pro rate from llmPricing
         })
       );
+      // A caller still sending the retired preview id (customer portal, saved schedules)
+      // must reach Google as the GA id.
+      expect(mockGenerateContentStream).toHaveBeenCalledWith(expect.objectContaining({ model: 'gemini-3-pro-image' }));
     });
 
     it('does not charge an image_generation cost when the model is invalid (no generation)', async () => {
@@ -102,7 +105,7 @@ describe('ImageService', () => {
   });
 
   describe('Model Selection Logic', () => {
-    it('should use gemini-3-pro-image-preview when no model specified and no input images', async () => {
+    it('should use gemini-3-pro-image when no model specified and no input images', async () => {
       const mockApiKey = 'test-api-key';
       (secretsManager.getSecret as jest.Mock).mockResolvedValue(mockApiKey);
       (s3Utils.uploadFileToS3 as jest.Mock).mockResolvedValue('s3://bucket/file.png');
@@ -149,7 +152,7 @@ describe('ImageService', () => {
       }
     });
 
-    it('should use gemini-3-pro-image-preview when 2+ input images provided (auto mode)', async () => {
+    it('should use gemini-3-pro-image when 2+ input images provided (auto mode)', async () => {
       const mockApiKey = 'test-api-key';
       (secretsManager.getSecret as jest.Mock).mockResolvedValue(mockApiKey);
       (s3Utils.uploadFileToS3 as jest.Mock).mockResolvedValue('s3://bucket/file.png');
@@ -233,7 +236,7 @@ describe('ImageService', () => {
       );
     });
 
-    it('should use gemini-3-pro-image-preview when specified', async () => {
+    it('should use gemini-3-pro-image when specified', async () => {
       const mockApiKey = 'test-api-key';
       (secretsManager.getSecret as jest.Mock).mockResolvedValue(mockApiKey);
       (s3Utils.uploadFileToS3 as jest.Mock).mockResolvedValue('s3://bucket/file.png');
@@ -1816,14 +1819,15 @@ describe('ImageService', () => {
   describe('normalizeImageModel (GA migration alias)', () => {
     it('maps the legacy preview id to the GA id', () => {
       expect(normalizeImageModel('gemini-3.1-flash-image-preview')).toBe('gemini-3.1-flash-image');
+      expect(normalizeImageModel('gemini-3-pro-image-preview')).toBe('gemini-3-pro-image');
     });
 
     it('passes the GA id through unchanged', () => {
       expect(normalizeImageModel('gemini-3.1-flash-image')).toBe('gemini-3.1-flash-image');
+      expect(normalizeImageModel('gemini-3-pro-image')).toBe('gemini-3-pro-image');
     });
 
     it('passes other known models through unchanged', () => {
-      expect(normalizeImageModel('gemini-3-pro-image-preview')).toBe('gemini-3-pro-image-preview');
       expect(normalizeImageModel('gpt-image-1')).toBe('gpt-image-1');
     });
 

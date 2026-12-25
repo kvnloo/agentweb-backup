@@ -69,11 +69,13 @@ import {
   type ZomaStateClaims,
 } from './zomaSetupLinks';
 import { isEvaluationUser, requireActiveEvaluation } from '../services/evaluationPolicy';
+import { isAccountFrozen } from '../services/frozenAccount';
 import { getJwtSecret } from '../config/jwt';
 import type { MetaFinalizeResult, MetaAdAccountSelection } from '../services/metaOAuthFinalize';
 import { MCP_CONSENT_SIGNUP_SOURCE, validateRef, validateChoice, ZOMA_DEVICE_OAUTH_CLIENT_ID } from '../services/journeyAttribution';
 import { aliasJourney, anonymousSetupId, trackJourney } from '../services/journeyTracking';
 import { safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
+import { AD_VISIT_PARAM, safeAdVisitId } from '../services/zomaAdVisitId';
 import { noteProductUse, noteSignup, zomaMilestone } from '../services/journeyMilestones';
 import { ZOMA_AGENT_CONTINUES } from './zomaPageText';
 import { clearZomaConnectFailure, defaultZomaConnectFailureStore, isSpentAuthorizationCode, noteZomaConnectFailure, type ZomaConnectFailureStore } from './zomaConnectFailure';
@@ -123,7 +125,7 @@ export interface ZomaDeviceFlowDeps {
   mintPaymentLink: (userId: string, urls: { successUrl: string; cancelUrl: string }) => Promise<string>;
   ensureClient: (redirectUri: string) => Promise<void>;
   consumeAuthCode: (code: string, redirectUri: string, verifier: string) => Promise<{ userId: string } | null>;
-  /** Fails closed for a sandbox (evaluation) principal without an active evaluation, like MCP OAuth. */
+  /** False for a frozen account and for a sandbox (evaluation) principal without an active evaluation, like MCP OAuth. */
   principalAllowed: (userId: string) => Promise<boolean>;
   links: ZomaLinkCodec;
   /** Verifies a Meta OAuth state exactly as the portal callback does; null when invalid/expired. */
@@ -156,7 +158,7 @@ export const defaultZomaDeviceFlowDeps: ZomaDeviceFlowDeps = {
   consumeAuthCode: (code, redirectUri, verifier) =>
     mcpOAuthService.consumeAuthorizationCode(code, ZOMA_DEVICE_CLIENT_ID, redirectUri, verifier),
   principalAllowed: async (userId) => {
-    if (!isEvaluationUser(userId)) return true;
+    if (!isEvaluationUser(userId)) return !(await isAccountFrozen(userId));
     try {
       await requireActiveEvaluation(userId);
       return true;
@@ -234,12 +236,13 @@ const mcpUrl = (deps: ZomaDeviceFlowDeps) => `${deps.backendUrl().replace(/\/+$/
 
 // ─── 1. Start ─────────────────────────────────────────────────────────────────
 
-export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlowDeps, opts: { ref?: unknown; chose?: unknown; trackingCode?: unknown } = {}) {
+export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlowDeps, opts: { ref?: unknown; chose?: unknown; trackingCode?: unknown; adVisitId?: unknown } = {}) {
   const now = deps.now();
   const ref = validateRef(opts.ref);
   const chose = validateChoice(opts.chose);
-  // Optional `aim_code`: only a safe token is kept; anything else is dropped and setup starts anyway.
+  // Optional sign-up tracking code: only a safe token is kept; anything else is dropped and setup starts anyway.
   const trackingCode = safeTrackingCode(opts.trackingCode);
+  const adVisitId = safeAdVisitId(opts.adVisitId);
   for (let attempt = 0; attempt < 5; attempt++) {
     const deviceCode = crypto.randomBytes(32).toString('base64url');
     const userCode = newUserCode();
@@ -256,6 +259,7 @@ export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlo
       ...(ref ? { ref } : {}),
       ...(chose ? { chose } : {}),
       ...(trackingCode ? { trackingCode } : {}),
+      ...(adVisitId ? { adVisitId } : {}),
     });
     if (!created) continue; // user_code collision
     await track(deps, deviceId, undefined, 'setup_started', 'ok');
@@ -315,6 +319,8 @@ export async function beginVerification(rawUserCode: unknown, deps: ZomaDeviceFl
   // The authorize route forwards it to the consent page, which hands it to registration (signup attribution).
   const trackingCode = safeTrackingCode(device.trackingCode);
   if (trackingCode) authorize.searchParams.set(TRACKING_CODE_PARAM, trackingCode);
+  const adVisitId = safeAdVisitId(device.adVisitId);
+  if (adVisitId) authorize.searchParams.set(AD_VISIT_PARAM, adVisitId);
   return { ok: true, redirect: authorize.toString() };
 }
 

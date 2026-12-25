@@ -14,7 +14,9 @@
  * created paused) is slice 2.
  */
 
+import { metaFailureReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { readAllPages } from './metaToolkitPaging';
 
 export const META_PAGES_TOOL_NAMES = [
   'ads_get_ad_account_pages',
@@ -151,7 +153,7 @@ export async function runMetaPagesTool(name: MetaPagesToolName, userId: string, 
       // Only Meta's "application does not have permission" (code 10) or an explicit identity message: a plain
       // missing-scope error ("Requires ads_read permission") is a different problem and gets no hint.
       const needsIdentity = path === 'ads_archive' && (meta?.code === 10 || /identity/i.test(detail));
-      throw new MetaToolkitRefusal(`Could not read from Meta: ${detail}.${needsIdentity ? AD_LIBRARY_ACCESS_HINT : ''}`);
+      throw new MetaToolkitRefusal(`Could not read from Meta: ${detail}.${needsIdentity ? AD_LIBRARY_ACCESS_HINT : ''}`, metaFailureReason(error));
     }
   };
   const acct = `act_${String(accountId).replace(/^act_/, '')}`;
@@ -211,7 +213,7 @@ export async function runMetaPagesTool(name: MetaPagesToolName, userId: string, 
     case 'ads_get_ig_media': {
       const igId = String(args?.ig_account_id ?? '');
       if (!/^\d+$/.test(igId)) throw new MetaToolkitRefusal('ig_account_id must be a numeric Instagram account id (see ads_get_ig_accounts).');
-      const owned = await read(`${acct}/instagram_accounts`, { fields: 'id', limit: '100' });
+      const owned = await readAllPages(read, `${acct}/instagram_accounts`, { fields: 'id', limit: '100' });
       if (!rows(owned).some((a: any) => String(a?.id) === igId)) {
         throw new MetaToolkitRefusal(`Instagram account ${igId} is not available to this ad account.`);
       }

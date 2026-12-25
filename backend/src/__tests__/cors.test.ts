@@ -397,3 +397,34 @@ describe('ENG-2657 /api/leads/public/:listId alias of forward-lead', () => {
     expect(res.headers['access-control-allow-origin']).toBe('*');
   });
 });
+
+// The reply digest's "stop sending me this digest" page posts a plain form, and mail programs post one-click unsubscribes with no origin at all: the signed
+// link is the credential, so the path is open to any origin. Only that exact path: the digest's settings routes keep the normal origin check.
+describe('reply digest stop link: public CORS and a small body limit', () => {
+  it('answers a POST from any origin with open CORS (an invalid token gets the plain page, not a CORS refusal)', async () => {
+    const res = await request(app)
+      .post('/api/reply-digest/stop')
+      .set('Origin', 'https://mail.example.net')
+      .type('form')
+      .send({ token: 'not-a-token' });
+    expect(res.status).toBe(400);
+    expect(res.text).not.toContain('Not allowed by CORS');
+    expect(res.headers['access-control-allow-origin']).toBe('*');
+  });
+
+  it('refuses a large body before the global parser buffers it', async () => {
+    const res = await request(app)
+      .post('/api/reply-digest/stop')
+      .type('form')
+      .send({ token: 'x'.repeat(20_000) });
+    expect(res.status).toBe(413);
+  });
+
+  it('does not open the digest settings routes to arbitrary origins', async () => {
+    const res = await request(app)
+      .options('/api/reply-digest')
+      .set('Origin', 'https://evil.example.com')
+      .set('Access-Control-Request-Method', 'PUT');
+    expect(res.headers['access-control-allow-origin']).toBeUndefined();
+  });
+});

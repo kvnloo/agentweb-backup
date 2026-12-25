@@ -23,7 +23,7 @@ import {
   summarizePartialFailure,
   type ConversionUploadFailure,
 } from '../utils/googleAdsOfflineConversions';
-import { googleAdsErrorCodes } from './googleAdsOAuthErrors';
+import { googleAdsErrorCodes, googleAdsFailureReason } from './googleAdsOAuthErrors';
 import { assertBidTargetIsAddressable } from './googleAdsBidTargets';
 import { rethrowWithoutRequest, scrubRequestSecrets } from '../utils/scrubHttpError';
 
@@ -154,6 +154,8 @@ export interface GoogleAdsServingReport {
   state: GoogleAdsServingState;
   campaigns: GoogleAdsServingCampaign[];
   blockers: GoogleAdsServingBlocker[];
+  /** ENG-3637: why Google failed a read, as its short code and HTTP status. Absent when every read was answered. */
+  failure?: { errorCode?: string; code?: number };
 }
 
 /**
@@ -168,6 +170,17 @@ export class GoogleAdsReadBackError extends Error {
   }
 }
 
+/**
+ * GAQL has no literal for these two presets (ENG-3534), so they are sent as dates in the
+ * ad account's time zone. LAST_90_DAYS ends yesterday, as Google's own LAST_30_DAYS does.
+ */
+function presetWithoutGaqlLiteral(preset: 'LAST_90_DAYS' | 'THIS_YEAR', timeZone: string): string {
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  if (preset === 'THIS_YEAR') return `BETWEEN '${today.slice(0, 4)}-01-01' AND '${today}'`;
+  const daysBefore = (days: number): string => new Date(Date.parse(`${today}T00:00:00Z`) - days * 86_400_000).toISOString().slice(0, 10);
+  return `BETWEEN '${daysBefore(90)}' AND '${daysBefore(1)}'`;
+}
+
 export class GoogleAdsService {
   /** ENG-1922: Search-only readback. Configuration and account-local TODAY metrics
    * are independent evidence. Historical delivery never overrides a blocked path.
@@ -180,6 +193,10 @@ export class GoogleAdsService {
     const blocker = (state: GoogleAdsServingState, entityId: string, reason: string, adGroupId?: string): GoogleAdsServingBlocker =>
       ({ state, entityId, reason, ...(adGroupId ? { adGroupId } : {}) });
     const assert = (condition: unknown, reason: string): void => { if (!condition) throw new Error(reason); };
+    const keepFailure = (error: unknown): void => {
+      const failure = (error as { isGoogleAdsAuthError?: boolean } | null)?.isGoogleAdsAuthError ? { errorCode: 'auth' } : googleAdsFailureReason(error);
+      if (!report.failure && Object.values(failure).some(Boolean)) report.failure = failure;
+    };
     const id = (value: unknown): value is string => typeof value === 'string' && /^\d+$/.test(value);
     const number = (value: unknown): number => {
       assert((typeof value === 'string' && /^\d+$/.test(value)) || typeof value === 'number', 'Missing or malformed numeric evidence');
@@ -208,7 +225,7 @@ export class GoogleAdsService {
       const date = ['year', 'month', 'day'].map(key => parts.find(p => p.type === key)!.value).join('-');
       report.window = { preset: 'TODAY', startDate: date, endDate: date };
       const filter = campaignIds ? `campaign.id IN (${campaignIds.join(',')})` : "campaign.status != 'REMOVED'";
-      const campaigns = await read(`SELECT campaign.id, campaign.resource_name, campaign.status, campaign.start_date_time, campaign.end_date_time, campaign.advertising_channel_type, campaign.campaign_budget, campaign_budget.id, campaign_budget.resource_name, campaign_budget.status, campaign_budget.amount_micros, campaign_budget.explicitly_shared FROM campaign WHERE ${filter}`);
+      const campaigns = await read(`SELECT campaign.id, campaign.resource_name, campaign.status, campaign.start_date_time, campaign.end_date_time, campaign.advertising_channel_type, campaign.campaign_budget, campaign_budget.id, campaign_budget.resource_name, campaign_budget.status, campaign_budget.amount_micros, campaign_budget.period, campaign_budget.total_amount_micros, campaign_budget.explicitly_shared FROM campaign WHERE ${filter}`);
       const seen = new Set<string>();
       for (const row of campaigns) {
         assert(id(row.campaign?.id) && !seen.has(row.campaign.id) && (!campaignIds || campaignIds.includes(row.campaign.id)), 'Missing, duplicate or unexpected campaign');
@@ -223,7 +240,9 @@ export class GoogleAdsService {
           assert(id(budget?.id) && budget.resourceName === `customers/${customerId}/campaignBudgets/${budget.id}` && campaign.campaignBudget === budget.resourceName && typeof budget.explicitlyShared === 'boolean', 'Missing attached budget');
           status(campaign.status, ['ENABLED', 'PAUSED', 'REMOVED']);
           status(budget.status, ['ENABLED', 'PAUSED', 'REMOVED']);
-          const amount = number(budget.amountMicros);
+          // ENG-3640: a total budget (CUSTOM_PERIOD) has one amount for the campaign's dates and no daily amount.
+          const amountField = budget.period === 'CUSTOM_PERIOD' ? 'totalAmountMicros' : 'amountMicros';
+          const amount = number(budget[amountField]);
           const parentBlockers: GoogleAdsServingBlocker[] = [];
           // ENG-2031: v23+ renamed campaign.start_date/end_date to start_date_time/end_date_time
           // ("yyyy-MM-dd HH:mm:ss" in the serving customer's timezone). GAQL returns the raw
@@ -239,7 +258,7 @@ export class GoogleAdsService {
           if (campaign.status !== 'ENABLED' || (startDay as string) > date || (endDay !== null && endDay < date)) {
             parentBlockers.push(blocker('BLOCKED_BY_CAMPAIGN', campaign.id, `${campaign.status}; dates=${startDay}..${endDay ?? 'indefinite'}`));
           }
-          if (budget.status !== 'ENABLED' || amount === 0) parentBlockers.push(blocker('BLOCKED_BY_BUDGET', budget.id, `${budget.status}; amountMicros=${budget.amountMicros}`));
+          if (budget.status !== 'ENABLED' || amount === 0) parentBlockers.push(blocker('BLOCKED_BY_BUDGET', budget.id, `${budget.status}; ${amountField}=${budget[amountField]}`));
           const groups = await read(`SELECT campaign.id, ad_group.id, ad_group.resource_name, ad_group.status FROM ad_group WHERE campaign.id = ${campaign.id} AND ad_group.status != 'REMOVED'`);
           assert(groups.length > 0, 'Missing ad groups');
           const groupIds = new Set<string>();
@@ -309,6 +328,7 @@ export class GoogleAdsService {
           result.blockers = result.adGroups.flatMap((g) => g.blockers);
           result.state = rollup(result.adGroups.map((g) => g.state));
         } catch (error) {
+          keepFailure(error);
           const reason = error instanceof Error ? error.message : 'API or permission failure';
           result.blockers.push(blocker('UNVERIFIED', campaign.id, reason));
           for (const path of result.adGroups) {
@@ -324,6 +344,7 @@ export class GoogleAdsService {
       report.blockers = report.campaigns.flatMap((c) => c.blockers);
       if (!report.campaigns.length) report.blockers.push(blocker('UNVERIFIED', customerId, 'No campaigns returned'));
     } catch (error) {
+      keepFailure(error);
       report.state = 'UNVERIFIED';
       report.blockers.push(blocker('UNVERIFIED', customerId, error instanceof Error ? error.message : 'API or permission failure'));
     }
@@ -1316,14 +1337,16 @@ export class GoogleAdsService {
     };
 
     let campaignResourceName: string;
+    const hasPmaxBrand = params.type === 'PERFORMANCE_MAX' && Boolean(params.brandBusinessName || params.brandLogoAssetResourceName);
 
-    if (params.type === 'PERFORMANCE_MAX' && (params.brandBusinessName || params.brandLogoAssetResourceName)) {
+    // ENG-3511: locations go in the same all-or-nothing request as the campaign. They used to follow in a
+    // second one, so a refused location left behind a campaign that was reported as failed, and a retry
+    // created a duplicate.
+    if (hasPmaxBrand || params.locationTargetIds.length > 0) {
       const tempCampaignName = `customers/${customerId}/campaigns/-1`;
       const mutateOps: any[] = [];
-      let textAssetIndex = -1;
 
-      if (params.brandBusinessName) {
-        textAssetIndex = mutateOps.length;
+      if (hasPmaxBrand && params.brandBusinessName) {
         mutateOps.push({
           assetOperation: {
             create: {
@@ -1336,16 +1359,17 @@ export class GoogleAdsService {
         });
       }
 
+      const campaignOpIndex = mutateOps.length;
       mutateOps.push({ campaignOperation: { create: { resourceName: tempCampaignName, ...campaignCreate } } });
 
-      if (params.brandBusinessName) {
+      if (hasPmaxBrand && params.brandBusinessName) {
         mutateOps.push({
           campaignAssetOperation: {
             create: { campaign: tempCampaignName, asset: `customers/${customerId}/assets/-2`, fieldType: 'BUSINESS_NAME' },
           },
         });
       }
-      if (params.brandLogoAssetResourceName) {
+      if (hasPmaxBrand && params.brandLogoAssetResourceName) {
         mutateOps.push({
           campaignAssetOperation: {
             create: { campaign: tempCampaignName, asset: params.brandLogoAssetResourceName, fieldType: 'LOGO' },
@@ -1353,21 +1377,19 @@ export class GoogleAdsService {
         });
       }
 
+      for (const id of params.locationTargetIds) {
+        mutateOps.push({
+          campaignCriterionOperation: {
+            create: { campaign: tempCampaignName, location: { geoTargetConstant: `geoTargetConstants/${id}` } },
+          },
+        });
+      }
+
       const batchResult = await this.batchMutate(customerId, accessToken, mutateOps, loginCustomerId);
-      const campaignOpIndex = params.brandBusinessName ? 1 : 0;
       campaignResourceName = batchResult.mutateOperationResponses[campaignOpIndex].campaignResult.resourceName;
     } else {
       const data = await this.mutate(customerId, accessToken, 'campaigns', [{ create: campaignCreate }], loginCustomerId);
       campaignResourceName = data.results[0].resourceName;
-    }
-
-    if (params.locationTargetIds.length > 0) {
-      await this.mutate(customerId, accessToken, 'campaignCriteria', params.locationTargetIds.map(id => ({
-        create: {
-          campaign: campaignResourceName,
-          location: { geoTargetConstant: `geoTargetConstants/${id}` },
-        },
-      })), loginCustomerId);
     }
 
     return { resourceName: campaignResourceName };
@@ -2802,7 +2824,10 @@ export class GoogleAdsService {
     datePreset?: string;
   }): Promise<{ campaigns: any[]; totals: any; currency: string }> {
     const { accessToken, currency, loginCustomerId } = await this.getAccountCredentials(userId, customerId);
-    const dateClause = options.datePreset ? `DURING ${options.datePreset}` : 'DURING LAST_30_DAYS';
+    const datePreset = options.datePreset || 'LAST_30_DAYS';
+    const dateClause = datePreset === 'LAST_90_DAYS' || datePreset === 'THIS_YEAR'
+      ? presetWithoutGaqlLiteral(datePreset, await this.getAccountTimeZone(userId, customerId))
+      : `DURING ${datePreset}`;
     const whereClause = options.campaignIds?.length
       ? `WHERE campaign.id IN (${options.campaignIds.join(',')}) AND segments.date ${dateClause}`
       : `WHERE segments.date ${dateClause}`;

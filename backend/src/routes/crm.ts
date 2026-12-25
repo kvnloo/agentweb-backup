@@ -40,7 +40,7 @@ import AdmZip from 'adm-zip';
 import { emailEventsDb } from '../services/emailEventsDb';
 import { dynamodb } from '../config/aws';
 import { io } from '../server';
-import { isDoNotContact, getDoNotContactReason } from '../utils/leadContactStatus';
+import { isDoNotContact, getDoNotContactReason, staleBounceReasonUpdate } from '../utils/leadContactStatus';
 import { isPushedToSmartlead } from '../services/smartleadMarkers';
 import { isPushedToLemlist } from '../services/lemlistMarkers';
 import { contactSuppressionAuditEnabled, contactSuppressionAuditEvent, guardLeadPutBody, leadWriteChannel, stripServerOwnedCreateKeys, touchesContactSuppression } from '../utils/leadWriteGuard';
@@ -294,6 +294,7 @@ import { randomUUID } from 'crypto';
 import { effectiveDailyLimit } from '../services/senderUsageTracker';
 import { senderUsageTracker } from '../services/senderUsageTrackerFactory';
 import { brandMessagingContextFromGuidelines } from '../services/brandMessagingContext';
+import { recordAdminAudit } from '../services/adminAuditLog';
 router.use(apolloSubRouter);
 
 const normalizeAlertEvents = (alertEvents: any) => {
@@ -2939,6 +2940,8 @@ router.put('/lists/:listId/leads/bulk-contact-status', async (req: Request, res:
         if (contactStatusNote) {
           updates.contactStatusNote = contactStatusNote;
         }
+        // A person marking do not contact / unsubscribed with no reason: an earlier "bounced" reason must not survive (it would read as a bounce).
+        Object.assign(updates, staleBounceReasonUpdate(existing, contactStatus, contactStatusReason, contactStatusNote));
         // When setting to active, also clear legacy unsubscribe flag
         if (contactStatus === 'active') {
           updates.unsubscribedFromGroupEmail = false;
@@ -5994,9 +5997,15 @@ const mailingAddressCaller = (req: AuthenticatedRequest) => ({
   userId: req.user!.userId,
   isSelfCall: req.isSelfCall === true,
   isDelegated: req.delegateInfo?.isDelegated === true,
+  delegateViaStaffPortal: req.delegateInfo?.viaStaffPortal === true,
+  delegateIsContractor: req.delegateInfo?.isContractor === true,
   restrictionProfile: req.restrictionProfile,
   isOutsideAgentCall: req.isOutsideAgentCall === true,
 });
+
+/** Who saved the address: the account's own user id, or the staff member's email when saved from the admin delegate session. */
+const mailingAddressUpdatedBy = (req: AuthenticatedRequest): string =>
+  req.delegateInfo?.isDelegated === true ? `staff:${req.delegateInfo.adminEmail} (${req.delegateInfo.adminUserId}) for ${req.user!.userId}` : req.user!.userId;
 
 /**
  * @route GET /api/crm/mailing-address
@@ -6029,7 +6038,8 @@ router.get('/mailing-address', async (req: Request, res: Response) => {
 /**
  * @route PUT /api/crm/mailing-address
  * @desc Set ({ address: string }) or clear ({ address: null }) the company mailing address. A person in their own session only: a solo user, or an org
- *       owner or admin. Never an agent (MCP, API key, Emma), a share-link visitor or a delegate session.
+ *       owner or admin; or AgentWeb staff in the admin delegate session (marked staff_portal) for such an account. Never an agent (MCP, API key, Emma), a
+ *       share-link visitor, a contractor or any other delegate session.
  */
 router.put('/mailing-address', mailingAddressChangeLimiter, async (req: Request, res: Response) => {
   const authReq = req as AuthenticatedRequest;
@@ -6040,12 +6050,16 @@ router.put('/mailing-address', mailingAddressChangeLimiter, async (req: Request,
     }
     const allowance = await mailingAddressEditAllowance(mailingAddressCaller(authReq));
     if (!allowance.ok) {
-      console.warn('[mailing-address] change refused', JSON.stringify({ account: authReq.user!.userId, selfCall: authReq.isSelfCall === true, delegated: authReq.delegateInfo?.isDelegated === true }));
+      console.warn('[mailing-address] change refused', JSON.stringify({ account: authReq.user!.userId, selfCall: authReq.isSelfCall === true, delegated: authReq.delegateInfo?.isDelegated === true, staffPortal: authReq.delegateInfo?.viaStaffPortal === true }));
       return res.status(allowance.status).json({ error: allowance.message, code: 'mailing_address_not_allowed' });
     }
     const checked = normalizeMailingAddress(req.body.address);
     if (!checked.ok) return res.status(400).json({ error: checked.error, code: 'invalid_mailing_address' });
-    await setMailingAddress(allowance.scope, checked.value, authReq.user!.userId);
+    await setMailingAddress(allowance.scope, checked.value, mailingAddressUpdatedBy(authReq));
+    if (authReq.delegateInfo?.isDelegated === true) {
+      // A legally required field set by staff: keep a record that outlives the next save (updatedBy is overwritten then).
+      recordAdminAudit({ actorUserId: authReq.delegateInfo.adminUserId, actorEmail: authReq.delegateInfo.adminEmail, action: checked.value === null ? 'mailing_address_clear' : 'mailing_address_set', targetUserId: authReq.user!.userId, scope: allowance.scope });
+    }
     res.json({ address: checked.value, scope: allowance.scope.kind, canEdit: true });
   } catch (error) {
     console.error('[mailing-address] change failed:', (error as Error)?.name ?? 'Error');

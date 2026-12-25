@@ -52,7 +52,7 @@ const defaultDeps: MetaAdAccountsDeps = {
       const params = new URLSearchParams({ fields, access_token: accessToken });
       // Through the toolkit fetch, not a bare fetch: a Meta rate limit must set the gateway's
       // backoff state (one retry, then the unmetered rate-limit result), like every other read.
-      const res = await toolkitMetaFetch(`${base}/act_${accountId}?${params.toString()}`, 20000);
+      const res = await toolkitMetaFetch(`${base}/act_${accountId}?${params.toString()}`, { timeoutMs: 20000 });
       // An error status may carry no JSON; a 200 must. An unparseable or non-object 200 is a
       // failed read (the per-account catch reports UNREADABLE), never an empty account.
       const body: any = await res.json().catch(() => (res.ok ? undefined : {}));

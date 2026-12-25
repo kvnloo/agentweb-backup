@@ -76,6 +76,14 @@ if [ "$sub" = "pr" ] && [ "$sub2" = "checks" ]; then
   exit "$code"
 fi
 
+# ENG-837: the deploy history of the base branch. The default is one good
+# deploy of the newest commit, so no other case has to know about it.
+if [ "$sub" = "run" ] && [ "$sub2" = "list" ]; then
+  printf '%s\n' "$*" >"${MOCK_DIR}/runlist_args"
+  emit_file runlist.json runlist_exit '[{"databaseId":1,"status":"completed","conclusion":"success","url":"https://example.test/runs/1","headSha":"c1"}]'
+  exit 0
+fi
+
 if [ "$sub" = "api" ]; then
   # Dispatch on the endpoint: the gate reads workflow runs (to learn which
   # suites are superseded) and check-runs (the evidence itself).
@@ -95,6 +103,12 @@ if [ "$sub" = "api" ]; then
       # so those fixtures would start failing for a reason they do not test.
       # Cases that mean to exercise the new rule set files.txt explicitly.
       emit_file files.txt files_exit 'partner-portal/src/App.tsx'
+      ;;
+    *issues/*/comments*)
+      emit_file comments.json comments_exit '[]'
+      ;;
+    *'/commits?sha='*)
+      emit_file trunk_commits trunk_commits_exit 'c1'
       ;;
     *compare/*)
       # ENG-1003: what the base branch gained since this PR diverged. Emitted
@@ -1119,6 +1133,34 @@ checkruns "${d}" '[
 run_gate "${d}"
 check 'ENG-3251: a near-miss could-not-verify title still blocks' 1 'Opslane (neutral)'
 
+# ENG-3627 — a sixth abstention wording, seen on #4764/#4078: Opslane ran out of time.
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" '[
+  {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+  '"$(opslane_run neutral "Opslane didn't finish verifying this commit")"'
+]'
+run_gate "${d}"
+check 'ENG-3627: Opslane did-not-finish abstention does not block' 0 'VERDICT: PASS'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" '[
+  {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+  '"$(opslane_run failure "Opslane didn't finish verifying this commit")"'
+]'
+run_gate "${d}"
+check 'ENG-3627: an Opslane failure with the did-not-finish title still blocks' 1 'Opslane (failure)'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" '[
+  {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+  '"$(opslane_run neutral "Opslane didn't finish")"'
+]'
+run_gate "${d}"
+check 'ENG-3627: a near-miss did-not-finish title still blocks' 1 'Opslane (neutral)'
+
 cr_run() { # $1 conclusion, $2 title
   printf '{"name":"CodeRabbit","app":{"slug":"coderabbitai"},"status":"completed","conclusion":"%s","output":{"title":"%s"}}' "$1" "$2"
 }
@@ -1161,10 +1203,21 @@ d="$(new_fixture_dir)"
 pr_view "${d}" 'MERGEABLE'
 checkruns "${d}" '[
   {"name":"Detect changed projects","status":"completed","conclusion":"success"},
-  '"$(opslane_live '2026-11-06T03:12:22Z')"'
+  '"$(opslane_live '2026-11-06T02:42:22Z')"'
 ]'
 MERGE_EVIDENCE_NOW="${eng2833_now}" run_gate "${d}"
 check 'ENG-2833: Opslane in_progress past the threshold does not block' 0 'VERDICT: PASS'
+check 'ENG-3509: the dropped run is logged with the 60 minute default' 0 'ignored 1 Opslane check-run(s) still running after 60m'
+
+# ENG-3509 — healthy runs take up to 39 minutes; 45 minutes is still testing.
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" '[
+  {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+  '"$(opslane_live '2026-11-06T02:57:57Z')"'
+]'
+MERGE_EVIDENCE_NOW="${eng2833_now}" run_gate "${d}"
+check 'ENG-3509: an Opslane run 45 minutes in still holds' 2 'PENDING'
 
 d="$(new_fixture_dir)"
 pr_view "${d}" 'MERGEABLE'
@@ -1677,6 +1730,21 @@ else
   printf "      skip. A path filter here, or an upstream job that can skip into it, destroys that.\n"
 fi
 
+# ENG-679: branch protection counts a skipped required check as passed, so a
+# draft run must not report this job under the required name.
+TESTS_RUN=$((TESTS_RUN + 1))
+DISCRIMINATOR_NAME="$(awk '
+  /^  detect-changes:/ { in_job = 1; next }
+  in_job && /^  [a-z]/ { exit }
+  in_job && /^    name:/ { sub(/^    name: */, ""); print; exit }
+' "${WORKFLOW}")"
+if [ "${DISCRIMINATOR_NAME}" = "\${{ github.event.pull_request.draft && 'Detect changed projects (draft)' || 'Detect changed projects' }}" ]; then
+  printf "ok    invariant: a draft run does not report the required check 'Detect changed projects'\n"
+else
+  TESTS_FAILED=$((TESTS_FAILED + 1))
+  printf "FAIL  invariant: a draft run must not report the required check 'Detect changed projects'. Found name: '%s'\n" "${DISCRIMINATOR_NAME}"
+fi
+
 # ---------------------------------------------------------------------------
 # Invariant guard — nothing may be serialized in front of the backend suites
 # ---------------------------------------------------------------------------
@@ -1917,7 +1985,7 @@ PORTAL_DRAFT_RUN_RUNS='[
 run_gate_repo() {
   local dir="$1" repo="$2"
   shift 2
-  LAST_OUTPUT="$(env -u MERGE_EVIDENCE_DRAFT_JOB "$@" \
+  LAST_OUTPUT="$(env -u MERGE_EVIDENCE_DRAFT_JOB -u MERGE_EVIDENCE_BACKEND_JOBS "$@" \
     MERGE_EVIDENCE_MOCK_DIR="${dir}" REPO="${repo}" PR_NUMBER='1364' GH_TOKEN='mock' \
     bash "${GATE_SCRIPT}" 2>&1)"
   LAST_EXIT=$?
@@ -1985,6 +2053,147 @@ run_gate_repo "${d}" "${PORTAL_REPO}" MERGE_EVIDENCE_DRAFT_JOB='Renamed job'
 check 'ENG-3481: MERGE_EVIDENCE_DRAFT_JOB overrides the portal default and fails closed' 3 "'Renamed job' is not present"
 
 # ---------------------------------------------------------------------------
+# ENG-3587 — the required build job default is per repository
+# ---------------------------------------------------------------------------
+#
+# agentweb-customer-portal#1381 changed only .github/workflows/tests.yml. That
+# path needs a build job to have passed, and the portal has no `Backend build`.
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "${PORTAL_HEALTHY_RUNS}"
+changed_files "${d}" '.github/workflows/tests.yml'
+run_gate_repo "${d}" "${PORTAL_REPO}"
+check 'ENG-3587: a green portal PR that edits tests.yml passes with no override' 0 'VERDICT: PASS'
+
+run_gate_repo "${d}" "${PORTAL_REPO}" MERGE_EVIDENCE_BACKEND_JOBS='Renamed build'
+check 'ENG-3587: MERGE_EVIDENCE_BACKEND_JOBS overrides the portal default and fails closed' 3 'Renamed build (ABSENT)'
+
+for state in skipped cancelled; do
+  d="$(new_fixture_dir)"
+  pr_view "${d}" 'MERGEABLE'
+  checkruns "${d}" "$(printf '%s' "${PORTAL_HEALTHY_RUNS}" | jq --arg s "${state}" 'map(if .name == "test-build" then .conclusion = $s else . end)')"
+  changed_files "${d}" '.github/workflows/tests.yml'
+  run_gate_repo "${d}" "${PORTAL_REPO}"
+  check "ENG-3587: a portal test-build that was ${state} is NO_EVIDENCE" 3 "test-build (${state})"
+done
+
+# `test-build` is not evidence for agentweb, and an unknown repo gets the
+# agentweb default.
+for repo in 'AgentWebPro/agentweb' 'AgentWebPro/some-other-repo'; do
+  d="$(new_fixture_dir)"
+  pr_view "${d}" 'MERGEABLE'
+  checkruns "${d}" '[
+    {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+    {"name":"test-build","status":"completed","conclusion":"success"}
+  ]'
+  changed_files "${d}" '.github/workflows/tests.yml'
+  run_gate_repo "${d}" "${repo}"
+  check "ENG-3587: ${repo} still needs Backend build" 3 'Backend build (ABSENT)'
+done
+
+# ---------------------------------------------------------------------------
+# ENG-837 — a PR does not merge onto a main whose last deploy failed
+# ---------------------------------------------------------------------------
+
+# deploy_run <id> <status> <conclusion> <commit>
+deploy_run() {
+  printf '{"databaseId":%s,"status":"%s","conclusion":"%s","url":"https://example.test/runs/%s","headSha":"%s"}' "$1" "$2" "$3" "$1" "$4"
+}
+# deploys <dir> <newest-first runs, comma separated>; main is c3, c2, c1
+deploys() {
+  printf '[%s]\n' "$2" >"$1/runlist.json"
+  printf 'c3\nc2\nc1\n' >"$1/trunk_commits"
+}
+trunk_case_pr() {
+  d="$(new_fixture_dir)"
+  pr_view "${d}" 'MERGEABLE' false OPEN "${HEAD}" CLEAN "${1:-main}"
+  checkruns "${d}" "${HEALTHY_RUNS}"
+}
+
+trunk_case_pr
+deploys "${d}" "$(deploy_run 32 completed failure c3),$(deploy_run 31 completed success c2)"
+run_gate "${d}"
+check 'ENG-837: a green PR is refused when the last deploy of main failed' 6 'VERDICT: TRUNK_BROKEN'
+check 'ENG-837: the refusal names the failed run' 6 'https://example.test/runs/32'
+
+MERGE_EVIDENCE_TRUNK_OVERRIDE_REASON='reverts the change that broke the deploy' run_gate "${d}"
+check 'ENG-837: a stated reason lets the fix through' 0 'VERDICT: PASS'
+check 'ENG-837: and the reason is printed' 0 'OVERRIDDEN: the deploy check on main did not pass'
+check 'ENG-837: with its text' 0 'reverts the change that broke the deploy'
+
+for conclusion in timed_out startup_failure; do
+  trunk_case_pr
+  deploys "${d}" "$(deploy_run 32 completed "${conclusion}" c3)"
+  run_gate "${d}"
+  check "ENG-837: a deploy that ended ${conclusion} counts as failed" 6 'TRUNK_BROKEN'
+done
+
+# The usual state right after a merge: the newest deploy runs, the one before it
+# was replaced in the queue, an older one shipped.
+trunk_case_pr
+deploys "${d}" "$(deploy_run 33 in_progress '' c3),$(deploy_run 32 completed cancelled c2),$(deploy_run 31 completed success c1)"
+run_gate "${d}"
+check 'ENG-837: a running or replaced deploy does not hold a merge' 0 'the last deploy of main that finished did not fail: https://example.test/runs/31'
+
+trunk_case_pr
+deploys "${d}" "$(deploy_run 33 in_progress '' c3),$(deploy_run 32 completed cancelled c2),$(deploy_run 31 completed failure c1)"
+run_gate "${d}"
+check 'ENG-837: a running or replaced deploy does not hide an older failure' 6 'https://example.test/runs/31'
+
+# Re-running an old good deploy makes it the newest run, not the newest commit.
+trunk_case_pr
+deploys "${d}" "$(deploy_run 31 completed success c1),$(deploy_run 32 completed failure c3)"
+run_gate "${d}"
+check 'ENG-837: a re-run of an older commit does not hide a newer failure' 6 'https://example.test/runs/32'
+
+trunk_case_pr
+deploys "${d}" "$(deploy_run 33 completed success c3),$(deploy_run 32 completed failure c2)"
+run_gate "${d}"
+check 'ENG-837: a later good deploy clears the failure' 0 'VERDICT: PASS'
+
+# Not being able to read the deploy history is an error, never a pass.
+for missing in runlist_exit trunk_commits_exit; do
+  trunk_case_pr
+  echo 1 >"${d}/${missing}"
+  run_gate "${d}"
+  check "ENG-837: ${missing} is an ERROR" 4 'could not tell whether the last deploy of main failed'
+done
+trunk_case_pr
+deploys "${d}" ''
+run_gate "${d}"
+check 'ENG-837: no finished deploy at all is an ERROR' 4 'could not tell'
+
+# The PR's own problem is reported first.
+trunk_case_pr
+pr_view "${d}" 'MERGEABLE' true
+deploys "${d}" "$(deploy_run 32 completed failure c3)"
+run_gate "${d}"
+check 'ENG-837: a draft still hears that it is a draft' 3 'is a draft'
+
+trunk_case_pr 'release-x'
+deploys "${d}" "$(deploy_run 32 completed failure c3)"
+run_gate "${d}"
+check 'ENG-837: a PR into another branch is not held by main' 0 'deploy state NOT checked'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "${PORTAL_HEALTHY_RUNS}"
+changed_files "${d}" 'src/pages/Settings.tsx'
+deploys "${d}" "$(deploy_run 32 completed failure c3)"
+run_gate_repo "${d}" "${PORTAL_REPO}"
+check 'ENG-837: the portal is held by its own failed deploy' 6 'TRUNK_BROKEN'
+LAST_OUTPUT="$(cat "${d}/runlist_args")" LAST_EXIT=0
+check 'ENG-837: and its own workflow name is asked for' 0 'workflow Deploy to AWS Elastic Beanstalk'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "${HEALTHY_RUNS}"
+deploys "${d}" "$(deploy_run 32 completed failure c3)"
+run_gate_repo "${d}" 'AgentWebPro/some-other-repo'
+check 'ENG-837: a repo with no known deploy workflow passes and says so' 0 'NOT checked: no deploy workflow is known'
+
+# ---------------------------------------------------------------------------
 # ENG-3493 — a draft-time run can have the higher check-suite id
 # ---------------------------------------------------------------------------
 #
@@ -2039,6 +2248,95 @@ workflowruns "${d}" "${RACE_WFRUNS}"
 changed_files "${d}" 'backend/src/index.ts'
 run_gate_repo "${d}" 'AgentWebPro/agentweb'
 check 'ENG-3493: two draft-time runs and no real one is NO_EVIDENCE' 3 'is a draft-time run'
+
+# ---------------------------------------------------------------------------
+# ENG-3522 — a QA Fail comment blocks the merge
+# ---------------------------------------------------------------------------
+
+# qa_comment <created_at> <author_association> <body>
+qa_comment() {
+  jq -nc --arg at "$1" --arg who "$2" --arg body "$3" \
+    '{created_at: $at, author_association: $who, body: $body, html_url: ("https://example.test/c/" + $at)}'
+}
+
+# qa_case <description> <expected exit> <expected output> <comments.json body>
+qa_case() {
+  d="$(new_fixture_dir)"
+  pr_view "${d}" 'MERGEABLE'
+  checkruns "${d}" "${HEALTHY_RUNS}"
+  printf '%s' "$4" >"${d}/comments.json"
+  run_gate "${d}"
+  check "ENG-3522: $1" "$2" "$3"
+}
+
+FAIL_1="$(qa_comment 2026-12-22T08:22:03Z MEMBER 'QA: Fail — two people get no link')"
+PASS_2="$(qa_comment 2026-12-22T09:00:00Z MEMBER 'QA: Pass — backend-only')"
+
+qa_case 'a green PR whose newest QA verdict is Fail is FAIL and links it' 1 'https://example.test/c/2026-12-22T08:22:03Z' "[${FAIL_1}]"
+qa_case 'a bold verdict is read too' 1 'VERDICT: FAIL' "[$(qa_comment 2026-12-22T08:22:03Z MEMBER '**QA: Fail** — broken')]"
+qa_case 'a later Pass clears the Fail' 0 'VERDICT: PASS' "[${FAIL_1},${PASS_2}]"
+qa_case 'a Fail on the second page is newer than a Pass on the first' 1 'VERDICT: FAIL' "[$(qa_comment 2026-12-22T07:00:00Z MEMBER 'QA: Pass')][${FAIL_1}]"
+qa_case '"QA: Running" after a Fail is not a verdict' 1 'VERDICT: FAIL' "[${FAIL_1},$(qa_comment 2026-12-22T09:00:00Z MEMBER 'QA: Running smoke test')]"
+qa_case 'a Fail from someone without repo access is ignored' 0 'VERDICT: PASS' "[$(qa_comment 2026-12-22T08:22:03Z NONE 'QA: Fail')]"
+qa_case 'text that only mentions a QA Fail is ignored' 0 'VERDICT: PASS' "[$(qa_comment 2026-12-22T08:22:03Z MEMBER 'Fixed the QA: Fail above')]"
+qa_case 'a Block is named and does not stop the merge' 0 'NOT blocking: the newest QA verdict is Block' "[$(qa_comment 2026-12-22T08:22:03Z MEMBER 'QA: Block — no preview')]"
+qa_case 'an unparseable comment list is ERROR, never PASS' 4 'VERDICT: ERROR' '{"message":"Bad credentials"}'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" "${HEALTHY_RUNS}"
+echo 1 >"${d}/comments_exit"
+run_gate "${d}"
+check 'ENG-3522: unreadable comments are ERROR, never PASS' 4 'a QA Fail cannot be ruled out'
+
+# ---------------------------------------------------------------------------
+# ENG-3604 — Opslane skipped this head, but failed an earlier one
+# ---------------------------------------------------------------------------
+
+SKIPPED="Opslane didn't verify this commit"
+
+# opslane_comment <updated_at> <text>; the texts below are cut from real comments
+opslane_comment() {
+  jq -nc --arg at "$1" --arg body "$2" \
+    '{user: {login: "opslane[bot]"}, author_association: "NONE", created_at: "2026-12-23T17:00:00Z", updated_at: $at, body: ("<!-- opslane-verify:run=1 sha=abc1234 -->\n" + $body), html_url: ("https://example.test/o/" + $at)}'
+}
+# skip_case <description> <expected exit> <expected output> <comments> [title at head] [labels]
+skip_case() {
+  d="$(new_fixture_dir)"
+  pr_view "${d}" 'MERGEABLE'
+  jq --argjson l "${6:-[]}" '.labels = $l' "${d}/pr_view.json" >"${d}/v" && mv "${d}/v" "${d}/pr_view.json"
+  checkruns "${d}" '[
+    {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+    {"name":"Backend build","status":"completed","conclusion":"success"},
+    '"$(opslane_run neutral "${5:-${SKIPPED}}")"'
+  ]'
+  printf '%s' "$4" >"${d}/comments.json"
+  run_gate "${d}"
+  check "ENG-3604: $1" "$2" "$3"
+}
+OLD_FAIL=$'\n\n---\n\n<sub>The review of `d3cd489`:</sub>\n\n## ❌ 2 problems to fix'
+O_FAIL="$(opslane_comment 2026-12-23T17:10:00Z $'\n## ❌ 2 problems to fix\n\n7 tests')"
+O_STILL="$(opslane_comment 2026-12-23T17:20:00Z $'### Re-checked `ab596c2` after your push: 0 of 1 problem fixed\n\n- ❌ Still failing: [P1] Catalog list comes back empty'"${OLD_FAIL}")"
+O_FIXED="$(opslane_comment 2026-12-23T17:30:00Z $'### Re-checked `020bce1` after your push: 2 of 2 problems fixed\n\n- ✅ Fixed: [P1] The guide'"${OLD_FAIL}")"
+O_P2="$(opslane_comment 2026-12-23T17:30:00Z $'\n## ⚠️ 1 problem worth a look')"
+O_GOOD="$(opslane_comment 2026-12-23T17:30:00Z $'\n## ✅ All looks good')"
+
+skip_case 'a skipped head after a failed review is FAIL and links it' 1 'https://example.test/o/2026-12-23T17:10:00Z' "[${O_FAIL}]"
+skip_case 'a re-check that still fails a P1 is FAIL' 1 'VERDICT: FAIL' "[${O_STILL}]"
+skip_case 'a re-check that fixed everything passes, with the old review below it' 0 'VERDICT: PASS' "[${O_FIXED}]"
+skip_case 'a P2-only review passes' 0 'VERDICT: PASS' "[${O_P2}]"
+skip_case 'a newer good review clears an older failed one' 0 'VERDICT: PASS' "[${O_GOOD},${O_FAIL}]"
+skip_case 'no Opslane review at all passes' 0 'VERDICT: PASS' '[]'
+skip_case '"nothing to verify" is an answer about this head, not a skip' 0 'VERDICT: PASS' "[${O_FAIL}]" 'Nothing to verify in this PR'
+skip_case 'a head Opslane did not finish, after a failed review, is FAIL (ENG-3627)' 1 'https://example.test/o/2026-12-23T17:10:00Z' "[${O_FAIL}]" "Opslane didn't finish verifying this commit"
+skip_case 'opslane:merge-anyway clears the hold' 0 'VERDICT: PASS' "[${O_FAIL}]" "Opslane didn't verify this commit" '[{"name":"opslane:merge-anyway"}]'
+# QA on #4775: these headings are real (#4617, #4630, #4533) and hold no test result.
+for heading in "We couldn't test this push" "We couldn't verify this push" 'Not enough to verify this PR'; do
+  O_NONE="$(opslane_comment 2026-12-23T17:40:00Z $'\n## ⚪ '"${heading}")"
+  skip_case "'${heading}' with no earlier review passes" 0 'VERDICT: PASS' "[${O_NONE}]"
+  skip_case "'${heading}' after a failed review is FAIL and links that review" 1 'https://example.test/o/2026-12-23T17:10:00Z' "[${O_FAIL},${O_NONE}]"
+done
+skip_case 'a comment in an unknown form is ERROR, never PASS' 4 'a form this gate does not know' "[$(opslane_comment 2026-12-23T17:30:00Z 'Something new')]"
 
 printf '\n%s tests, %s failed\n' "${TESTS_RUN}" "${TESTS_FAILED}"
 [ "${TESTS_FAILED}" -eq 0 ]
