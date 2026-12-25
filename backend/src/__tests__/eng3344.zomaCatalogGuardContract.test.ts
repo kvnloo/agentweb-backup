@@ -60,7 +60,7 @@ function harness(writeError?: Error) {
     }
     const [node, edge] = path.split('/');
     if (edge) { // create under a parent: on the parent's edge, and readable by its own id
-      const row = { id: String((nextId += 1)), ...params, product_catalog: { id: node } };
+      const row = { id: String((nextId += 1)), ...params, ...(params.schedule ? { schedule: JSON.parse(params.schedule) } : {}), product_catalog: { id: node } };
       nodes[path] = { data: [...(nodes[path]?.data ?? []), row] };
       nodes[row.id] = row;
       return { id: row.id };

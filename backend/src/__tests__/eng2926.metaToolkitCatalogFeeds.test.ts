@@ -45,7 +45,8 @@ function graph() {
       for (const k of Object.keys(nodes)) if (Array.isArray(nodes[k]?.data)) nodes[k] = { data: nodes[k].data.map((x: any) => (x.id === node ? { ...x, ...params } : x)) };
       return { success: true };
     }
-    nodes[path] = { data: [...(nodes[path]?.data ?? []), { id, ...params }] };
+    // Meta takes the schedule as JSON text and returns it as an object.
+    nodes[path] = { data: [...(nodes[path]?.data ?? []), { id, ...params, ...(params.schedule ? { schedule: JSON.parse(params.schedule) } : {}) }] };
     return { id };
   });
   const deps: MetaCatalogFeedDeps = { readGraph, writeGraph, secret: () => 's', now: () => NOW, consumedTokens: new Map(), tokenOutcomes: new Map() };
