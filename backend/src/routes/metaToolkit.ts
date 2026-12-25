@@ -22,13 +22,13 @@ import type { ZomaDirectoryClient } from '../mcp/zomaDirectoryClients';
 import { annotateToolkitTools } from '../mcp/toolkitToolAnnotations';
 import { databricksToolView } from '../mcp/zomaDatabricksOrigin';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
-import { recordToolListRead } from '../services/signupAttributionService';
+import { recordAgentPageRead, recordToolListRead } from '../services/signupAttributionService';
 import { recordMcpConnectionAttempt } from '../services/mcpUsageEventsService';
 import { metaCatalogsEnabledForUserId, metaCatalogsOnForEveryone } from '../mcp/zomaCatalogAccess';
 import { rateLimiter } from '../middleware/rateLimiter';
 import { buildMcpAuthChallenge, getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } from '../mcp/oauth/authChallenge';
 import { validateRef } from '../services/journeyAttribution';
-import { safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
+import { AI_SOURCE_PARAM, safeAiSource, safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import { AD_VISIT_PARAM, safeAdVisitId } from '../services/zomaAdVisitId';
 import { toZomaVoice, zomaErrorNextStep, zomaNextStep } from '../mcp/zomaNextStep';
 import { measurementReportsEnabled, measurementReportsEnabledForUserId } from '../mcp/zomaMeasurementReport';
@@ -41,11 +41,11 @@ import { describeMetaError, metaErrorFields } from '../utils/metaErrorDetail';
  * sends a caller through production sign-in. `ref` is the caller's own validated ?ref=, kept so a
  * device-flow sign-up is credited to the listing it came from.
  */
-export function zomaNotConnectedMessage(ref?: string | null, trackingCode?: string, adVisitId?: string): string {
+export function zomaNotConnectedMessage(ref?: string | null, trackingCode?: string, adVisitId?: string, aiSource?: string): string {
   const api = getBackendUrl().replace(/\/+$/, '');
   // ENG-3489: a valid tracking code on the MCP URL is kept on the setup URL, so the sign-up it starts carries it.
   const code = safeTrackingCode(trackingCode);
-  const start = `${api}/api/zoma/setup?ref=${encodeURIComponent(ref || 'connect_error')}${code ? `&${TRACKING_CODE_PARAM}=${encodeURIComponent(code)}` : ''}${adVisitId ? `&${AD_VISIT_PARAM}=${adVisitId}` : ''}`;
+  const start = `${api}/api/zoma/setup?ref=${encodeURIComponent(ref || 'connect_error')}${code ? `&${TRACKING_CODE_PARAM}=${encodeURIComponent(code)}` : ''}${adVisitId ? `&${AD_VISIT_PARAM}=${adVisitId}` : ''}${aiSource ? `&${AI_SOURCE_PARAM}=${aiSource}` : ''}`;
   const poll = `${api}/api/zoma/setup/poll`;
   return [
     'Zoma is not connected. If your MCP client has its own Connect or Sign in button for Zoma, ask the user to use that. Otherwise:',
@@ -70,7 +70,7 @@ export function sendMetaToolkitError(res: Response, error: unknown) {
     if (error.retryAfterSeconds) res.setHeader('Retry-After', String(error.retryAfterSeconds));
     if (error.status === 403) return res.status(403).json({ error: toZomaVoice(error.message), next_step: zomaErrorNextStep(error.message) });
     if (isNotConnected(error, res.req.headers.authorization)) {
-      return res.status(401).json({ error: error.message, next_step: zomaNotConnectedMessage(validateRef(res.req.query.ref), safeTrackingCode(res.req.query[TRACKING_CODE_PARAM]), safeAdVisitId(res.req.query[AD_VISIT_PARAM])) });
+      return res.status(401).json({ error: error.message, next_step: zomaNotConnectedMessage(validateRef(res.req.query.ref), safeTrackingCode(res.req.query[TRACKING_CODE_PARAM]), safeAdVisitId(res.req.query[AD_VISIT_PARAM]), safeAiSource(res.req.query[AI_SOURCE_PARAM])) });
     }
     return res.status(error.status).json({ error: error.message });
   }
@@ -221,11 +221,18 @@ router.use((req: Request, res: Response, next) => {
 });
 
 /** ENG-2303 P5 — public agent guide for the toolkit (served from backend/docs, like /skill.md). */
-router.get('/skill.md', (_req: Request, res: Response) => {
+/** Sends a guide with the page-read text (a new tracking code for the agent to pass on) at its end. Not cached: each read has its own code. */
+async function sendAgentPage(req: Request, res: Response, kind: 'agent' | 'docs', doc: string): Promise<void> {
+  const text = await recordAgentPageRead({ kind, page: `${req.baseUrl}${req.path}`, headers: req.headers });
+  if (text) res.setHeader('Cache-Control', 'no-store');
+  res.type('text/markdown').send(text ? `${doc.trimEnd()}\n\n${text}\n` : doc);
+}
+
+router.get('/skill.md', async (req: Request, res: Response) => {
   try {
     const doc = fs.readFileSync(path.join(__dirname, '../../docs/zoma-agent-skill.md'), 'utf-8');
     const names = toolkitManifest(measurementReportsEnabled()).map((tool) => `\`${tool.name}\``).join(', ');
-    res.type('text/markdown').send(doc
+    await sendAgentPage(req, res, 'agent', doc
       .replace('{{when_to_use}}', zomaWhenToUse(googleToolkitEnabled(), xAdsToolkitEnabled()))
       .replace('{{setup_guide}}', ZOMA_SETUP_GUIDE)
       .replace('{{tool_names}}', names));
@@ -234,10 +241,10 @@ router.get('/skill.md', (_req: Request, res: Response) => {
   }
 });
 
-router.get('/reference.md', (_req: Request, res: Response) => {
+router.get('/reference.md', async (req: Request, res: Response) => {
   try {
     const doc = fs.readFileSync(path.join(__dirname, '../../docs/meta-toolkit-skill.md'), 'utf-8');
-    res.type('text/markdown').send(zomaSkillDoc(doc));
+    await sendAgentPage(req, res, 'docs', zomaSkillDoc(doc));
   } catch {
     res.status(404).json({ error: 'Documentation not found' });
   }
@@ -489,13 +496,14 @@ router.post('/mcp', async (req: Request, res: Response) => {
             validateRef(req.query.ref), // ENG-2906: carry ?ref= into the resource metadata
             safeTrackingCode(req.query[TRACKING_CODE_PARAM]), // ENG-3489: and the tracking code
             safeAdVisitId(req.query[AD_VISIT_PARAM]),
+            safeAiSource(req.query[AI_SOURCE_PARAM]),
           ),
         );
       }
       // ENG-3134: a 403 is about the caller's own setup ("No usable Meta ad account is connected"); say the fix.
       const message = error.status === 403 ? `${toZomaVoice(error.message)} Next step: ${zomaErrorNextStep(error.message)}` : error.message;
       if (isNotConnected(error, req.headers.authorization)) {
-        return rpcError(res, id, -32001, zomaNotConnectedMessage(validateRef(req.query.ref), safeTrackingCode(req.query[TRACKING_CODE_PARAM]), safeAdVisitId(req.query[AD_VISIT_PARAM])), 401);
+        return rpcError(res, id, -32001, zomaNotConnectedMessage(validateRef(req.query.ref), safeTrackingCode(req.query[TRACKING_CODE_PARAM]), safeAdVisitId(req.query[AD_VISIT_PARAM]), safeAiSource(req.query[AI_SOURCE_PARAM])), 401);
       }
       return rpcError(res, id, -32001, message, error.status);
     }

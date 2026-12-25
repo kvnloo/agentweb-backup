@@ -236,9 +236,10 @@ import { resolvePinnedPublicAddress } from '../../utils/ssrfGuard';
 // actually intercepts the internal call — the cluster-10 lesson.
 import * as self from './adsApis';
 import * as linkedInAdsService from '../../services/linkedInAdsService';
-import { normalizeMetaInsightsFiltering, describeMetaGraphApiError } from '../../utils/metaInsightsFiltering';
+import { normalizeMetaInsightsFiltering, describeMetaGraphApiError, namesFromArg, periodFromArg } from '../../utils/metaInsightsFiltering';
 import { sandboxAwarePollDelayMs } from '../../services/agentMode/sandboxPolling';
 import { normalizeMetaCampaignIds } from '../../utils/metaCampaignIds';
+import { validDate } from '../../mcp/zomaAdsReport';
 import { summarizeBreakdownSections } from '../../services/agentMode/metaBreakdownStatus';
 import {
   ALLOWED_NODE_TYPES,
@@ -486,15 +487,15 @@ export async function callMetaAdsInsightsApiWrapper(
       account_id,
       object_type,
       object_id,
-      fields,
       date_preset,
-      time_range,
       level,
-      breakdowns,
-      action_breakdowns,
       filtering,
       client_id,
     } = args;
+    const fields = typeof args.fields === "string" || Array.isArray(args.fields) ? namesFromArg(args.fields) : args.fields;
+    const breakdowns = namesFromArg(args.breakdowns);
+    const action_breakdowns = namesFromArg(args.action_breakdowns);
+    const time_range = periodFromArg(args.time_range);
 
     if (!ALLOWED_NODE_TYPES.includes(object_type)) {
       throw failedReport("invalid_args", `Invalid object_type: ${object_type}`);
@@ -579,12 +580,12 @@ export async function callMetaAdsInsightsApiWrapper(
 
     // Validate time_range format and logic
     if (time_range) {
-      const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
-      if (!time_range.since || !dateRegex.test(time_range.since)) {
-        throw failedReport("invalid_args", `time_range.since must be in YYYY-MM-DD format (got "${time_range.since}").`);
-      }
-      if (!time_range.until || !dateRegex.test(time_range.until)) {
-        throw failedReport("invalid_args", `time_range.until must be in YYYY-MM-DD format (got "${time_range.until}").`);
+      // ENG-3710: Meta moves a day that doesn't exist (2026-02-30 becomes 2 March) and reports on that period instead.
+      for (const end of ["since", "until"] as const) {
+        const day: unknown = time_range[end];
+        if (!validDate(day)) {
+          throw failedReport("invalid_args", `time_range.${end} must be in YYYY-MM-DD format (got "${typeof day === "object" ? JSON.stringify(day) : day}").`);
+        }
       }
       if (time_range.since > time_range.until) {
         throw failedReport("invalid_args", `time_range.since (${time_range.since}) must be on or before time_range.until (${time_range.until}).`);
@@ -658,11 +659,13 @@ export async function callMetaAdsInsightsApiWrapper(
 
       // Polling Engine
       let attempts = 0;
-      const maxAttempts = 60;
+      // ENG-3694: Meta often finishes in 3 to 5 seconds, so check at 2, 5 and 10 seconds, then every 10 for up to 10 minutes.
+      const firstDelaysMs = [2000, 3000, 5000];
+      const maxAttempts = 62;
       // ENG-1908: see sandboxAwarePollDelayMs — a sandbox account's report is
       // already complete the instant it's created, so it never waits the real delay.
-      const pollDelayMs = sandboxAwarePollDelayMs(accessToken, 10000);
       while (attempts < maxAttempts) {
+        const pollDelayMs = sandboxAwarePollDelayMs(accessToken, firstDelaysMs[attempts] ?? 10000);
         attempts++;
         await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
         const statusRes = await axios.get(`${baseUrl}/${rid}`, {

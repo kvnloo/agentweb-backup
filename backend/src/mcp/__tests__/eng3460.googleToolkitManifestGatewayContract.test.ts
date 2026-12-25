@@ -237,11 +237,18 @@ describe('ENG-3460 Google manifest: surface', () => {
   });
 
   it('the reporting tool accepts any mode and is never a write', () => {
-    for (const args of [undefined, {}, { mode: 'dashboard' }, { mode: 'serving_chain' }, { entity_type: 'BUDGET', action: 'CREATE' }, { entity_type: 'ASSET', action: 'UPLOAD' }]) {
+    for (const args of [undefined, {}, { mode: 'dashboard' }, { mode: 'serving_chain' }]) {
       expect(() => assertGoogleToolkitCall(REPORTING, args)).not.toThrow();
       expect(isGoogleToolkitWrite(REPORTING, args)).toBe(false);
       expect(isGoogleGuardedWrite(REPORTING, args)).toBe(false);
     }
+  });
+
+  // ENG-3723: write arguments on a report used to be ignored; now the call is refused.
+  it.each([['BUDGET', 'CREATE'], ['ASSET', 'UPLOAD']])('the reporting tool refuses %s %s and never sees it as a write', (entity_type, action) => {
+    expect(() => assertGoogleToolkitCall(REPORTING, { entity_type, action })).toThrow(MetaToolkitRefusal);
+    expect(isGoogleToolkitWrite(REPORTING, { entity_type, action })).toBe(false);
+    expect(isGoogleGuardedWrite(REPORTING, { entity_type, action })).toBe(false);
   });
 });
 
@@ -395,10 +402,10 @@ describe('ENG-3460 Google gateway', () => {
     expect(g.raw.meter).toHaveBeenCalledWith(out);
   });
 
-  it.each([['BUDGET', 'CREATE'], ['ASSET', 'UPLOAD']])('a reporting call carrying %s %s still runs as a read', async (entity_type, action) => {
+  it.each([['BUDGET', 'CREATE'], ['ASSET', 'UPLOAD']])('a reporting call carrying %s %s is refused before anything runs', async (entity_type, action) => {
     const g = gateway();
-    await call(g, REPORTING, { entity_type, action, mode: 'dashboard' });
-    expect(g.order).toEqual(['listAccounts', 'executeRead', 'meter']);
+    await expect(call(g, REPORTING, { entity_type, action, mode: 'dashboard' })).rejects.toThrow('does not take entity_type, action.');
+    expect(g.order).toEqual([]);
   });
 
   it('a read whose result carries a verification field records no write', async () => {

@@ -47,6 +47,7 @@
 
 import { isConversionOptimisedObjective } from './metaTrackingMonitor';
 import { META_GRAPH_TIMEOUT_MS } from '../utils/metaApiFetch';
+import { metaErrorForLog } from '../utils/metaReadErrorClass';
 
 /**
  * Upper bound on destinations fetched per ad account per sweep.
@@ -527,7 +528,7 @@ export async function fetchDestinationInputs(
       }
     }
   } catch (error: any) {
-    return { status: 'fetch_error', ...empty, error: error?.message || 'request failed' };
+    return { status: 'fetch_error', ...empty, error: metaErrorForLog(error?.message || 'request failed') };
   }
 
   const { urls, urlsNotChecked } = collectCheckableUrls(ads);
