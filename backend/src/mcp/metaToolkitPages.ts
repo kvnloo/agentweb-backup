@@ -16,6 +16,7 @@
 
 import { metaFailureReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
+import { readAllPages } from './metaToolkitPaging';
 
 export const META_PAGES_TOOL_NAMES = [
   'ads_get_ad_account_pages',
@@ -213,7 +214,7 @@ export async function runMetaPagesTool(name: MetaPagesToolName, userId: string, 
     case 'ads_get_ig_media': {
       const igId = String(args?.ig_account_id ?? '');
       if (!/^\d+$/.test(igId)) throw new MetaToolkitRefusal('ig_account_id must be a numeric Instagram account id (see ads_get_ig_accounts).');
-      const owned = await read(`${acct}/instagram_accounts`, { fields: 'id', limit: '100' });
+      const owned = await readAllPages(read, `${acct}/instagram_accounts`, { fields: 'id', limit: '100' });
       if (!rows(owned).some((a: any) => String(a?.id) === igId)) {
         throw new MetaToolkitRefusal(`Instagram account ${igId} is not available to this ad account.`);
       }

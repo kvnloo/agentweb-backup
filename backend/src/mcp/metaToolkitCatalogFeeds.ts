@@ -26,8 +26,9 @@
  * confirm. Every write is read back from Meta; only CONFIRMED is success.
  */
 import { getJwtSecret } from '../config/jwt';
+import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { readAllPages } from './metaToolkitPaging';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
 import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
@@ -164,7 +165,7 @@ const defaultDeps: MetaCatalogFeedDeps = {
 
 const metaMessage = (error: any) => String(error?.metaError?.message || error?.message || 'Meta request failed');
 const numericId = (v: unknown) => /^\d+$/.test(String(v ?? ''));
-const list = (res: any): any[] => (Array.isArray(res?.data) ? res.data : []);
+const list = (res: any): any[] => requireMetaRows(res, 'Could not read from Meta: Meta request failed. Nothing was changed.');
 
 function assertOnlyKeys(args: any, allowed: string[]) {
   const extra = Object.keys(args).filter((k) => args[k] !== undefined && !allowed.includes(k));
@@ -231,7 +232,7 @@ export async function runMetaCatalogFeedTool(
     if (forWrite && c.access !== 'owned') throw new MetaToolkitRefusal(`Catalog ${id} is shared with this business, not owned by it; only its owner can change it. Nothing was changed.`);
     return id;
   };
-  const feedsOf = async (catalogId: string) => list(await read(`${catalogId}/product_feeds`, { fields: FEED_FIELDS, limit: '100' }));
+  const feedsOf = async (catalogId: string) => list(await readAllPages(read, `${catalogId}/product_feeds`, { fields: FEED_FIELDS, limit: '100' }));
   const ownedFeed = async (catalogId: string, raw: unknown) => {
     const id = String(raw ?? '');
     if (!numericId(id)) throw new MetaToolkitRefusal('feed_id must be a numeric Meta product feed id.');
@@ -239,7 +240,7 @@ export async function runMetaCatalogFeedTool(
     if (!feed) throw new MetaToolkitRefusal(`Feed ${id} is not a feed of catalog ${catalogId}. Nothing was changed.`);
     return { id, feed };
   };
-  const rulesOf = async (feedId: string) => list(await read(`${feedId}/rules`, { fields: RULE_FIELDS, limit: '100' }));
+  const rulesOf = async (feedId: string) => list(await readAllPages(read, `${feedId}/rules`, { fields: RULE_FIELDS, limit: '100' }));
 
   /** Execute one write and verify it by read-back; never throws for a Meta outcome. */
   const write = async (
