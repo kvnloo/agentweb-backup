@@ -16,6 +16,8 @@ import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../metaToolk
 
 const service = agentModeService as any;
 const NOW = Date.parse('2026-12-24T00:00:00Z');
+/** The start time check reads the real clock, not the gateway's `now` (ENG-3701). */
+const realSeconds = () => Math.floor(Date.now() / 1000);
 const ACCOUNTS = [{ platform: 'meta', account_id: '123', config: { account_type: 'ad_account', ad_account_id: '123', access_token: 't', granted_scopes: ['ads_read', 'ads_management', 'catalog_management'] } }];
 const realFetch = global.fetch;
 afterEach(() => { global.fetch = realFetch; jest.resetAllMocks(); });
@@ -69,7 +71,7 @@ it.each([
 it('records an A/B test change whose first read Meta refused', async () => {
   service.toolkitMetaExperimentGraph.mockRejectedValue(refusal(100, 400));
   const { outcome, rows } = await call('ads_experiment_abtest_create_test', {
-    name: 'Verify', start_time: NOW / 1000 + 86400, end_time: NOW / 1000 + 11 * 86400,
+    name: 'Verify', start_time: realSeconds() + 86400, end_time: realSeconds() + 11 * 86400,
     cells: [{ name: 'A', treatment_percentage: 50, campaign_ids: ['1201'] }, { name: 'B', treatment_percentage: 50, campaign_ids: ['1202'] }],
   });
   expect(outcome.message).toMatch(/^Could not read from Meta: Summer sale\..* Nothing was changed\.$/);
