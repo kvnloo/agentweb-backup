@@ -1,3 +1,7 @@
+## ENG-3761: a responsive search ad's dynamic text counts as the text shown, not the tag (2026-12-25)
+
+`google_ads_write` counted `{KeyWord:default}` letter by letter, so `Buy {KeyWord:Dark Chocolate Bars}` (23 characters when shown) was refused as 33. `searchAdChars` in `googleToolkitWrites.ts` now counts the default text of a keyword, location or customizer tag, and 8 characters for a countdown, as Google documents. Only responsive search ads use it; a tag in any other form still counts in full. Not tried on a live Google account.
+
 ## ENG-3758: A product price change is checked before it is called confirmed (2026-12-25)
 
 After `meta_update_product` changed a price, the read-back compared every field except the price, because Meta returns it as text. The answer said "confirmed" even when Meta still showed the old price. It is now `MISMATCH` when the price text didn't change and its digits aren't the price that was sent. Not covered: the price of a new product, because we haven't seen Meta's exact format on a real one.
