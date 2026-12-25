@@ -196,19 +196,30 @@ function placeText(v: any, noun: string): string {
   return `${name} within ${clean(`${v.radius} ${v.distance_unit ? `${v.distance_unit}${Number(v.radius) === 1 ? '' : 's'}` : ''}`)}`;
 }
 
-/** "US, CA and 3 more" from a Meta geo object. */
-function placesText(geo: any): string {
+/** "US, CA and 3 more" from a Meta geo object, naming at most `listed` places of each kind. */
+function placesText(geo: any, listed: number): string {
   return PLACE_KEYS.filter((k) => Array.isArray(geo?.[k]) && geo[k].length).map((k) => {
     const names = geo[k].map((v: any) => placeText(v, PLACE_NOUN[k]));
-    return names.length > MAX_LISTED ? `${names.slice(0, MAX_LISTED).join(', ')} and ${names.length - MAX_LISTED} more` : names.join(', ');
+    return names.length > listed ? `${names.slice(0, listed).join(', ')} and ${names.length - listed} more` : names.join(', ');
   }).join(', ');
 }
 
 /**
  * ENG-3720: who a Meta targeting reaches, in one row of at most `max` characters. Every setting that is not
  * described, or doesn't fit, is named or counted as not shown, so the row never looks complete when it isn't.
+ * When everything doesn't fit, fewer places are named ("and 3 more") before a whole setting is left out.
  */
 export function targetingText(targeting: any, max = MAX_VALUE): string {
+  let best = targetingRow(targeting, max, MAX_LISTED);
+  for (let listed = MAX_LISTED - 1; listed > 0 && best.hidden; listed -= 1) {
+    const row = targetingRow(targeting, max, listed);
+    if (row.hidden < best.hidden) best = row;
+  }
+  return best.text;
+}
+
+/** The row with at most `listed` places of each kind, and how many settings it leaves out. */
+function targetingRow(targeting: any, max: number, listed: number): { text: string; hidden: number } {
   const t = targeting && typeof targeting === 'object' && !Array.isArray(targeting) ? targeting : {};
   const count = (v: unknown, what: string) => (Array.isArray(v) && v.length ? `${v.length} ${what} audience${v.length > 1 ? 's' : ''}` : '');
   const geoRest = (geo: any) => Object.keys(geo ?? {}).filter((k) => !PLACE_KEYS.includes(k));
@@ -216,8 +227,8 @@ export function targetingText(targeting: any, max = MAX_VALUE): string {
     : t.age_min !== undefined ? `ages ${t.age_min} and up` : t.age_max !== undefined ? `ages up to ${t.age_max}` : '';
   const genders = Array.isArray(t.genders) ? [t.genders.includes(1) && 'men', t.genders.includes(2) && 'women'].filter(Boolean).join(' and ') : '';
   const described: Array<[string, string, string[]]> = [
-    ['places', placesText(t.geo_locations), ['geo_locations']],
-    ['left-out places', placesText(t.excluded_geo_locations) && `not in ${placesText(t.excluded_geo_locations)}`, ['excluded_geo_locations']],
+    ['places', placesText(t.geo_locations, listed), ['geo_locations']],
+    ['left-out places', placesText(t.excluded_geo_locations, listed) && `not in ${placesText(t.excluded_geo_locations, listed)}`, ['excluded_geo_locations']],
     ['ages', ages, ['age_min', 'age_max']],
     ['genders', genders, ['genders']],
     ['included audiences', count(t.custom_audiences, 'included'), ['custom_audiences']],
@@ -239,10 +250,10 @@ export function targetingText(targeting: any, max = MAX_VALUE): string {
       .map((k) => clean(k.replace(/_/g, ' '))),
   );
   const names = [...new Set(hidden)];
-  if (!names.length) return text || 'nothing set';
+  if (!names.length) return { text: text || 'nothing set', hidden: 0 };
   const lead = text ? `${text}; also set, not shown here: ` : 'not shown here: ';
-  const listed = `${lead}${names.join(', ')}`;
-  return listed.length <= max ? listed : `${lead}${names.length} setting${names.length > 1 ? 's' : ''}`;
+  const named = `${lead}${names.join(', ')}`;
+  return { text: named.length <= max ? named : `${lead}${names.length} setting${names.length > 1 ? 's' : ''}`, hidden: names.length };
 }
 
 export interface MetaChangeReviewInput {

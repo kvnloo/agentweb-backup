@@ -47,6 +47,17 @@ describe('ENG-3720 targeting on the approval page', () => {
     expect(targetingText({ genders: [], custom_audiences: 'x' })).toBe('not shown here: genders, custom audiences');
   });
 
+  it('names fewer places before it leaves out a setting', () => {
+    const city = (name: string) => ({ key: '1', name, radius: 25, distance_unit: 'mile' });
+    const cities = ['San Francisco', 'Los Angeles', 'San Diego', 'Sacramento', 'Fresno'].map(city);
+    const text = targetingText({ geo_locations: { cities }, age_min: 25 });
+    expect(text).toBe('San Francisco within 25 miles, Los Angeles within 25 miles, San Diego within 25 miles and 2 more; ages 25 and up');
+    // A changed ad set has less room, because the row starts with "Replaced with: ".
+    const short = targetingText({ geo_locations: { cities: cities.slice(0, 4) }, age_min: 25 }, 145);
+    expect(short).toBe('San Francisco within 25 miles, Los Angeles within 25 miles and 2 more; ages 25 and up');
+    expect(short.length).toBeLessThanOrEqual(145);
+  });
+
   it('says how much is missing when it does not fit, and is never cut in the middle', () => {
     const cities = ['a', 'b', 'c', 'd', 'e'].map((c) => ({ key: c, name: c.repeat(30) }));
     const many = { ...FULL, geo_locations: { cities, countries: ['US'] }, flexible_spec: [{}], targeting_automation: {}, facebook_positions: ['feed'], user_os: ['iOS'], device_platforms: ['mobile'] };
