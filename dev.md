@@ -1,3 +1,23 @@
+## ENG-3747: a step stopped by Meta's rate limit after an accepted change says so (2026-12-25)
+
+When Meta accepted one creative of a BULK_CREATE and then limited the rest, the other items said "Something happened in setting up the request that triggered an Error". The error thrown in `utils/metaToolkitBackoff.ts` had no `response`, and Meta's SDK then writes its own text. `limitError` now gives it one, with HTTP 429 and Meta's code, so every handler sees a refusal for the rate limit, with the minutes to wait. A request stopped before it is sent no longer says it "may have executed". The same applies to the member upload of a new audience.
+
+## ENG-3650: Two Zoma read failures answer 400 instead of 500 (2026-12-24)
+
+Over plain HTTPS, an A/B test or lift study read that Meta never answers is now refused like the catalog reads: 400 with a next step. `meta_ads_read` with an unknown `entity_type` is a 400 that names the accepted values. Both were a 500 that said not to retry. Failed-call rows and billing are unchanged. An `entity_type` that cannot be read as text, such as `{"toString":1}`, is a 400 on every tool. The type check now runs before the ad account is picked, so a caller with several accounts sees it first.
+
+## ENG-3603: A Databricks approval_code sent beside `args` is used (2026-12-23)
+
+`approval_code` is advertised only to Databricks callers (`databricksToolView`), so the route's check of names beside `args` (ENG-3600) did not know it and dropped it: a spend-raising confirm was refused although the user's code was valid. The check now uses the Databricks view of the tools. The gateway already removes the field for other callers.
+
+## ENG-3558: Zoma's catalog reads no longer say "empty" when Meta's answer can't be read (2026-12-22)
+
+- An answer from Meta without a list was read as an empty list by `meta_list_products`, `meta_list_product_sets`, `meta_list_product_feeds`, `meta_get_catalog_data_sources`, `meta_list_dpa_eligible_catalogs` and `meta_get_suggested_filter`. They now give their existing "Could not read catalogs from Meta" or "Meta could not evaluate this filter" error. A real empty list still means none.
+
+## ENG-3553: Zoma's Page, Instagram and Ad Library reads no longer say "none" when Meta's answer can't be read (2026-12-22)
+
+- An answer from Meta without a list was read as an empty list, so an agent could tell a user they have no Facebook Pages. These reads now give their existing "Could not read from Meta" error (`requireMetaRows`, from ENG-3543).
+
 ## ENG-3749: A paused Performance Max campaign is reported as paused, not as unverifiable (2026-12-25)
 
 The Google Ads serving check (`mode: serving_chain`) looked at the campaign type first, so a paused Performance Max or Display campaign gave "Serving status could not be verified: Unsupported campaign type". `getServingChainStatus` now checks the status, dates and budget of every campaign type first and answers `BLOCKED_BY_CAMPAIGN` or `BLOCKED_BY_BUDGET`. A paused Search campaign without ad groups gets the same answer. A running campaign that isn't Search stays `UNVERIFIED`, because its ads are not checked. Zoma and Emma share this check.
