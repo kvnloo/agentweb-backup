@@ -190,7 +190,8 @@ const sha256 = (v: string) => crypto.createHash('sha256').update(v).digest('hex'
 /** Meta normalization: trimmed, lowercased email. Null when not an email. */
 export function normalizeEmail(raw: unknown): string | null {
   const v = String(raw ?? '').trim().toLowerCase();
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) && v.length <= 254 ? v : null;
+  // ENG-3763: the length comes first, because the pattern takes seconds on a very long value.
+  return v.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) ? v : null;
 }
 
 /** Country codes where the first 0 is part of the number abroad too: Italy, San Marino, Vatican City, Ivory Coast, Gabon, Congo. */
