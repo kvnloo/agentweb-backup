@@ -30,7 +30,7 @@ import AWS from 'aws-sdk';
 import { TABLE_PREFIX } from '../config/constants';
 import { getJwtSecret } from '../config/jwt';
 import { getBackendUrl } from './oauth/authChallenge';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import {
   type LoadMeasurementReportsSubject,
   type MeasurementReport,
@@ -482,6 +482,9 @@ export async function runZomaReportScheduleTool(
   const nowIso = new Date(nowMs).toISOString();
   const action = String(args?.action ?? 'GET').toUpperCase();
   if (!(SCHEDULE_ACTIONS as readonly string[]).includes(action)) throw new MetaToolkitRefusal(`action must be one of: ${SCHEDULE_ACTIONS.join(', ')}.`);
+  // ENG-3742: `ad_account_id` was ignored, so STOP for one ad account stopped the report of all of them.
+  const unused = unusedArgs(args, ['action', 'account_id', ...(action === 'UPDATE' ? ['cadence'] : action === 'SET_INDUSTRY' ? ['industry'] : [])]);
+  if (unused.length) throw new MetaToolkitRefusal(`${action} does not accept: ${unused.slice(0, 5).join(', ')}.`);
   const accountId = args?.account_id === undefined ? undefined : String(args.account_id).replace(/^act_/, '');
   // ENG-3564: an empty id must not turn a change to one schedule into a change to all of them.
   if (accountId !== undefined && !/^\d{1,32}$/.test(accountId)) throw new MetaToolkitRefusal('account_id must be a Meta ad account id (digits, optionally prefixed act_).');
