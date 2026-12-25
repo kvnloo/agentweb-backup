@@ -20,7 +20,7 @@
  */
 import { ZOMA_BODY_FONT, ZOMA_COLORS, ZOMA_DISPLAY_FONT, ZOMA_MARK_SVG } from '../services/zomaBrandKit';
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { kpiOfConversionEvent, optionalString, runZomaAdsReport, validDate, type ZomaAdsReport, type ZomaAdsReportDeps } from './zomaAdsReport';
 import { BENCHMARK_NA, type BenchmarkFigure, compareCpa } from './zomaIndustryBenchmark';
 import {
@@ -531,6 +531,9 @@ export async function buildZomaMeasurementReport(
   args: unknown,
   deps: MeasurementReportDeps = defaultMeasurementReportDeps(),
 ): Promise<MeasurementReport> {
+  // ENG-3742: `time_range` or `campaign_ids` was ignored, so the report covered 30 days or every campaign.
+  const unused = unusedArgs(args, ['limit', ...Object.keys(ZOMA_MEASUREMENT_REPORT_DEFINITION.inputSchema.properties)]);
+  if (unused.length) throw new MetaToolkitRefusal(`${ZOMA_MEASUREMENT_REPORT_TOOL} does not accept: ${unused.slice(0, 5).join(', ')}.`);
   const nowMs = deps.now();
   const range = measurementRange(args, nowMs);
   const industry = measurementIndustry(args);
