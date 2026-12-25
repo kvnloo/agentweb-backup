@@ -1,3 +1,77 @@
+## ENG-3745: a Meta change that worked is not called rate limited because usage is high (2026-12-25)
+
+The backoff in `utils/metaToolkitBackoff.ts` also acts on a good answer when Meta's usage header is at 90% or more. For a
+change this threw away Meta's answer: the campaign or creative existed, its ID was lost, the check after it did not run, and
+the agent read "rate limited, may have executed". A refusal for another reason was called a rate limit too. Once a change
+was sent, only a real rate limit refusal (its error codes or HTTP 429) counts now. High usage on the reads before a change
+still stops it, and calls that only read still wait and try once more. When Meta accepted a change and then limits the read
+after it, the tool's own answer (UNCONFIRMED, with the ID) is returned instead of the general rate limit text.
+
+## ENG-3744: A Meta creative for Instagram without an Instagram account says so (2026-12-25)
+
+Meta creates a creative with images for Instagram placements even when it has no Instagram account, and later refuses every ad made with it ("Instagram Account Is Missing"). Zoma called such a creative ready. The answer to CREATE and BULK_CREATE now adds that an ad with it is refused while the ad set can show on Instagram, and what to do. It is still created and `CONFIRMED`.
+
+## ENG-3743: A Meta targeting change is no longer a MISMATCH because of an interest's name (2026-12-25)
+
+After a targeting change, Zoma compared the names of interests, places and audiences too. Meta answers with its own name for an id ("Digital marketing" for "Digital marketing (marketing)"), so a change that worked was reported as `MISMATCH`. Items matched by id or key are now compared without their name. A missing, extra or different id is still a `MISMATCH`.
+
+## ENG-3741: a Meta video creative without a button is refused (2026-12-25)
+
+`metaService.createAdCreative` puts a single video's `link_url` only inside `call_to_action`, so without `call_to_action_type` the creative was sent to Meta without its link. Zoma's AD_CREATIVE CREATE and BULK_CREATE now refuse that and ask for `call_to_action_type`, before any upload. The check is in `refuseUnappliedCreativeSettings` (`metaToolkitCreatives.ts`). Emma calls `metaService` directly and is unchanged.
+
+## ENG-3736: Zoma catalog, Page and learning phase reads refuse an argument they don't take (2026-12-25)
+
+`meta_learning_phase` with `campaign_ids`, or `meta_list_products` with `product_set_id`, ignored the argument and answered for the whole account or catalog. The catalog, Page, Instagram, Ad Library, account health and learning phase reads now refuse it by name before an ad account is looked up. The check is `assertMetaAccountReadArgs` in `metaToolkitReadArgs.ts`; empty values and `limit` still pass.
+
+Over plain HTTPS, such an argument sent beside `args` was dropped by the route before any tool could check it. `argumentsBesideArgs` in `routes/metaToolkit.ts` now passes it on when some Zoma tool takes an argument of that name, or when the body has no `args` at all. A client's own fields beside `args` (`client_id`, `request_id`) and the tool's name still stay out. This applies to every tool on that route.
+
+## ENG-3735: a new Meta creative refuses a setting it can't apply (2026-12-25)
+
+`metaService.createAdCreative` builds a creative from a fixed list of settings. Zoma's AD_CREATIVE CREATE and BULK_CREATE passed anything on, so `lead_gen_form_id` or a carousel card's own `call_to_action_type` was dropped and the answer still said CONFIRMED. `CREATIVE_PARAMS`, `CARD_PARAMS` and `PLACEMENT_PARAMS` in `metaToolkitCreatives.ts` list what is applied; anything else is refused before Meta is asked. A top-level headline, description or image beside `carousel_cards`, and a top-level image beside `placement_assets`, are refused too, and so are `placements` or `customization_spec` on the default placement image. The lists are typed against the service's params, so a new setting there doesn't compile until it is listed. Zoma only; Emma is unchanged.
+
+## ENG-3742: A report schedule change and the measurement report refuse an argument they don't use (2026-12-25)
+
+`zoma_report_schedule_write` STOP with `ad_account_id` instead of `account_id` stopped the report email of every ad account; UPDATE dropped an `industry` sent with it. Each action now refuses what it doesn't use, before any schedule is read or changed. `zoma_measurement_report` refuses `time_range`, `campaign_ids` and other arguments it doesn't take instead of answering for 30 days and every campaign. Both use `unusedArgs`, so empty values still pass. A `limit` on the two reads is still accepted and ignored, as on the other Zoma reads: some clients add it to every call.
+
+## ENG-3737: X Ads stats by day have one entry per day (2026-12-25)
+
+`x_ads_read` GET_STATS asks X for 6 days at a time. X answers `null` for a part without delivery, and `mergeStatsWindows` added one empty entry for it, so the numbers of later days landed on earlier dates. It now gets the number of days in each part and fills every missing day with `null`. `granularity: TOTAL` is unchanged.
+
+## ENG-3734: a Meta audience call refuses a setting it doesn't use (2026-12-25)
+
+`zoma_audiences_write` CREATE ignored a `source` or `params` setting it doesn't know. A website source with `event: "Purchase"` (it is `event_name` there) was previewed as "any page visit". Each source type now lists its `settings` in `metaToolkitAudienceSources.ts`, and each action its arguments in `ACTION_ARGS`; anything else is refused and named. A new setting goes in the list and in `build`. `params` and `source` sent as JSON text are read instead of dropped.
+
+## ENG-3733: the preview for a new Meta ad set showed settings that were never sent (2026-12-25)
+
+- `metaService.createAdSet` and `createAd` copy a fixed list of settings. `spend_cap` and `frequency_control_specs` on an ad set were previewed, approved and then dropped. `CREATE_FIELDS` in `metaToolkitWrites.ts` now refuses anything else before the preview; a test compares the list with what `createAdSet` hands to Meta, so add a new setting in both.
+- `createMetaAdsAdSet` removes an ad set's own budget when its campaign has one. The Zoma guard reads the campaign first and refuses instead. If that read fails, the preview still shows the budget.
+
+## ENG-3732: X Ads changes dropped an argument they couldn't apply (2026-12-25)
+
+- Seen live on X account 18ce55wnt03: a LINE_ITEM UPDATE with `name` and `end_time` previewed only the rename, and LIST_CAMPAIGNS with `line_item_ids` listed every campaign.
+- `ACCEPTED` in `xAdsToolkitWrites.ts` and the `*_READ_ARGS` tables in the X and LinkedIn manifests name what each action uses. Anything else is refused by name; empty values are not. When an action learns a new argument, add it there too, or the call is refused.
+- `zoma_industry_benchmark` refuses what its schema doesn't list.
+
+## ENG-3731: zoma_ads_report refuses an argument it doesn't take (2026-12-25)
+
+An AI client that doesn't enforce the tool's schema could send `campaign_id` or `time_range` to `zoma_ads_report` and get the report for every campaign or the last 7 days. `parseZomaAdsReportArgs` now refuses the call and names the argument, with the same `unusedArgs` check as ENG-3730. Empty values and `limit` are still accepted.
+
+## ENG-3730: Meta reports and Google Ads lists refuse an argument they don't use (2026-12-25)
+
+`call_meta_ads_insights_api`, `get_meta_ads_metrics`, `list_meta_ads_campaigns` and the `google_ads_read` lists ignored an argument they don't use, such as `campaign_id`, `since` or `status`, and answered for the whole account or other days. They now refuse the call and name the argument, before Meta or Google is asked. `unusedArgs` in `metaToolkitErrors.ts` does the check, and the Google Ads report (ENG-3723) uses it too. An account report also refuses an `object_id` that is not the account. Empty values and `limit` are still accepted. Zoma only; Emma and the write tools are unchanged.
+
+## ENG-3729: a Meta list refuses a filter it doesn't apply (2026-12-25)
+
+`meta_ads_read` ignored `status`, `effective_status`, `configured_status` and `filtering` on a list and called the answer a "complete list". `withMetaReadIds` in `zomaSplitAdsTools.ts` now refuses such a call before Meta is asked. `fields` and `limit` work as before. Zoma only; Emma and the write tools are unchanged.
+
+## ENG-3728: Meta's error text inside a successful Zoma answer no longer shows an access token (2026-12-25)
+
+The gateway cuts a token out of prose only in a failed answer. `ads_get_user_pages`, the pixel's health read, and an archive, delete or copy that threw but reads back as done put Meta's error text into a successful one. They now use `redactMetaToken` themselves.
+
+## ENG-3727: a Meta read no longer ignores an id and answers for the whole account (2026-12-25)
+
+`meta_ads_read` still listed the whole account for `campaign_ids`, `params.id`, `params` sent as text, and an id that list doesn't use (`ad_id` on an ad list, `ad_set_id` on a campaign list). `withMetaReadIds` in `zomaSplitAdsTools.ts` now uses the id when it is clear and otherwise refuses the call before Meta is asked. Zoma only; Emma and the write tools are unchanged.
+
 ## ENG-3724: a Meta read uses the campaign or ad set id wherever the client put it (2026-12-25)
 
 `meta_ads_read` ignored `campaign_id` inside `params` and `adset_id` (Meta's own name), and listed the whole account as "complete list". `withMetaReadIds` in `zomaSplitAdsTools.ts` now moves these ids to where the read looks for them, and refuses two different ids for the same thing. Zoma only; Emma and the write tools are unchanged.

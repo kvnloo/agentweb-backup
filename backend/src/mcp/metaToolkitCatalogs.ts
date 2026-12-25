@@ -21,7 +21,7 @@
  */
 
 import { MetaToolkitRefusal, UNUSABLE_ANSWER, requireMetaRows } from './metaToolkitErrors';
-import { readAllPages, readForEach } from './metaToolkitPaging';
+import { hasRowsAfter, readAllPages, readForEach } from './metaToolkitPaging';
 import { metaFailureReason } from '../utils/metaErrorDetail';
 
 export const META_CATALOG_TOOL_NAMES = [
@@ -240,5 +240,8 @@ export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: stri
   const edge = name === 'meta_list_products' ? 'products' : name === 'meta_list_product_sets' ? 'product_sets' : 'product_feeds';
   const fields = edge === 'products' ? PRODUCT_FIELDS : edge === 'product_sets' ? PRODUCT_SET_FIELDS : FEED_FIELDS;
   const res = await read(`${catalogId}/${edge}`, { fields, limit });
-  return { account_id: accountId, catalog_id: catalogId, [edge]: catalogRows(res), ...(res?.paging?.next ? { truncated: true, note: `Only the first ${limit} rows were read.` } : {}) };
+  const data = catalogRows(res);
+  // Meta sends a next page for a catalog that has none (one product, limit 25), so a page that is not full is checked.
+  const more = Boolean(res?.paging?.next) && (data.length >= Number(limit) || await hasRowsAfter(read, `${catalogId}/${edge}`, res.paging));
+  return { account_id: accountId, catalog_id: catalogId, [edge]: data, ...(more ? { truncated: true, note: `Only the first ${limit} rows were read.` } : {}) };
 }

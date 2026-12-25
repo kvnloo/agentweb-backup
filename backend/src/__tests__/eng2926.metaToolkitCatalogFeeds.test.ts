@@ -52,6 +52,16 @@ function graph() {
   return { deps, nodes, writes };
 }
 
+/** Previews a change, then confirms that preview, as an agent does after the user approves. */
+async function approved(run: (...a: any[]) => Promise<any>, name: string, args: Record<string, unknown>, deps: any): Promise<any> {
+  deps.consumedTokens.clear(); // the clock is fixed, so a second identical preview would get the same token
+  const writesBefore = deps.writeGraph.mock.calls.length;
+  const preview = await run(name, 'u', '111', args, deps);
+  expect(preview).toMatchObject({ status: 'PREVIEW', success: false });
+  expect(deps.writeGraph.mock.calls.length).toBe(writesBefore);
+  return run(name, 'u', '111', { ...args, confirm: true, preview_token: preview.preview_token }, deps);
+}
+
 describe('ENG-2926 catalog feeds', () => {
   it('advertises the tools; reads are not writes', () => {
     const names = getMetaToolkitManifest().map((d: any) => d.name);
@@ -73,10 +83,10 @@ describe('ENG-2926 catalog feeds', () => {
 
   it('creates and renames a catalog, verified by read-back', async () => {
     const g = graph();
-    const created: any = await runMetaCatalogFeedTool('meta_catalog_create', 'u', '111', { name: 'New' }, g.deps);
+    const created: any = await approved(runMetaCatalogFeedTool, 'meta_catalog_create', { name: 'New' }, g.deps);
     expect(created).toMatchObject({ success: true, verification: 'CONFIRMED', id: '5001' });
     expect(g.writes[0]).toEqual({ method: 'POST', path: '900/owned_product_catalogs', params: { name: 'New' } });
-    const renamed: any = await runMetaCatalogFeedTool('meta_catalog_update', 'u', '111', { catalog_id: '501', name: 'Main 2' }, g.deps);
+    const renamed: any = await approved(runMetaCatalogFeedTool, 'meta_catalog_update', { catalog_id: '501', name: 'Main 2' }, g.deps);
     expect(renamed).toMatchObject({ success: true, verification: 'CONFIRMED', id: '501' });
   });
 
@@ -91,10 +101,10 @@ describe('ENG-2926 catalog feeds', () => {
 
   it('creates a scheduled feed and an upload session; get redacts the URL query', async () => {
     const g = graph();
-    const feed: any = await runMetaCatalogFeedTool('meta_product_feed_create', 'u', '111', { catalog_id: '501', name: 'Hourly', url: 'https://x.com/f.csv', interval: 'HOURLY' }, g.deps);
+    const feed: any = await approved(runMetaCatalogFeedTool, 'meta_product_feed_create', { catalog_id: '501', name: 'Hourly', url: 'https://x.com/f.csv', interval: 'HOURLY' }, g.deps);
     expect(feed).toMatchObject({ success: true, verification: 'CONFIRMED' });
     expect(JSON.parse(g.writes[0].params.schedule)).toEqual({ url: 'https://x.com/f.csv', interval: 'HOURLY' });
-    const up: any = await runMetaCatalogFeedTool('meta_feed_upload_create', 'u', '111', { catalog_id: '501', feed_id: '71', url: 'https://x.com/f.csv?sig=k' }, g.deps);
+    const up: any = await approved(runMetaCatalogFeedTool, 'meta_feed_upload_create', { catalog_id: '501', feed_id: '71', url: 'https://x.com/f.csv?sig=k' }, g.deps);
     expect(up).toMatchObject({ success: true, verification: 'CONFIRMED', url: 'https://x.com/f.csv?…' });
     const got: any = await runMetaCatalogFeedTool('meta_feed_upload_get', 'u', '111', { catalog_id: '501', feed_id: '71', upload_id: '3001' }, g.deps);
     expect(got.upload.url).toBe('https://feeds.example.com/f.csv?…');
@@ -119,10 +129,10 @@ describe('ENG-2926 catalog feeds', () => {
 
   it('rule create is read back; MISMATCH when Meta accepts but the rule is absent', async () => {
     const g = graph();
-    const ok: any = await runMetaCatalogFeedTool('meta_feed_rule_create', 'u', '111', { catalog_id: '501', feed_id: '71', attribute: 'brand', rule_type: 'fallback_rule', params: { value: 'Acme' } }, g.deps);
+    const ok: any = await approved(runMetaCatalogFeedTool, 'meta_feed_rule_create', { catalog_id: '501', feed_id: '71', attribute: 'brand', rule_type: 'fallback_rule', params: { value: 'Acme' } }, g.deps);
     expect(ok).toMatchObject({ success: true, verification: 'CONFIRMED' });
     g.deps.writeGraph = jest.fn().mockResolvedValue({ id: '424242' });
-    const bad: any = await runMetaCatalogFeedTool('meta_feed_rule_create', 'u', '111', { catalog_id: '501', feed_id: '71', attribute: 'brand', rule_type: 'fallback_rule', params: { value: 'Acme' } }, g.deps);
+    const bad: any = await approved(runMetaCatalogFeedTool, 'meta_feed_rule_create', { catalog_id: '501', feed_id: '71', attribute: 'brand', rule_type: 'fallback_rule', params: { value: 'Acme' } }, g.deps);
     expect(bad).toMatchObject({ success: false, verification: 'MISMATCH' });
   });
 });
@@ -141,6 +151,7 @@ describe('ENG-2926 gateway: scope + metering', () => {
       rateLimiter: { check: () => ({ allowed: true, remaining: 1, resetInMs: 0 }) },
       // ENG-3226 hides these tools until Meta grants business_management; this suite covers their gating for when it does.
       unavailableToolMessage: () => null,
+      assertCatalogWriteReady: jest.fn().mockResolvedValue(undefined),
       runCatalogFeedTool: jest.fn().mockResolvedValue({ success: true, verification: 'CONFIRMED', id: '71' }),
     };
     return { raw, deps: raw as unknown as MetaToolkitGatewayDeps };

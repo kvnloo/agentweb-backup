@@ -44,6 +44,8 @@ export interface ZomaDeviceRecord {
   trackingCode?: string;
   /** Ad visitor ID (zomaAdVisitId.ts) from POST /api/zoma/setup; carried like the tracking code. */
   adVisitId?: string;
+  /** The AI product that sent the visitor (AI_SOURCE_PARAM), such as "chatgpt"; carried like the tracking code. */
+  aiSource?: string;
 }
 
 export interface ZomaTokenRecord {

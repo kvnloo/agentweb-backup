@@ -47,6 +47,8 @@ export interface ZomaStateClaims {
   zomaPlatform?: unknown;
   iat?: unknown;
   chainIat?: unknown;
+  /** 1 on a link that also asks for the product catalog permissions (zomaCatalogAccess.ts META_CATALOG_STATE). */
+  catalogs?: unknown;
 }
 
 /** Signed claims of an MCP connect state: every one is minted through here. `chainIat` only on a re-issued one. */

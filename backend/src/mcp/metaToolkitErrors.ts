@@ -27,3 +27,12 @@ export function requireMetaRows(res: any, refusal: string): any[] {
   if (!Array.isArray(res?.data)) throw new MetaToolkitRefusal(refusal, UNUSABLE_ANSWER);
   return res.data;
 }
+
+/** An argument that says nothing: a client's leftover default, not a wish the answer would ignore. */
+const saysNothing = (value: unknown): boolean =>
+  value === undefined || value === null || value === '' || value === false || (typeof value === 'object' && Object.keys(value as object).length === 0);
+
+/** ENG-3723, ENG-3730: the arguments a call sends that `known` doesn't have. Ignored, they made the answer cover other days or the whole account. */
+export function unusedArgs(args: any, known: readonly string[]): string[] {
+  return Object.keys(args ?? {}).filter((key) => !known.includes(key) && !saysNothing(args[key]));
+}

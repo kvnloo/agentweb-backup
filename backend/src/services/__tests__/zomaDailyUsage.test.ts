@@ -1,3 +1,5 @@
+import { zomaConnectionId } from '../zomaConnectionId';
+import { zomaListedToolNames } from '../../mcp/zomaListedTools';
 import { usageDayDue, reportZomaDailyUsage, DAILY_CALLS_CAP_PER_KEY, MAX_KEYS_PER_ACCOUNT, MAX_KEYS_PER_DAY } from '../zomaDailyUsage';
 
 const keyId = 'a55f4b5b-af64-4d3d-a7c6-4f45dfb90123';
@@ -22,7 +24,7 @@ test('sends one whole previous-day count per verified database key', async () =>
     row, { ...row, ts: '2025-12-31T23:59:59.999Z' },
     { ...row, ts: '2026-01-01T00:00:00.000Z' },
     { ...row, subjectId: 'wrong-owner' }, { ...row, eventType: 'mcp_write_executed' },
-    ...['oauth', 'zoma_token'].map(authMethod => ({ ...row, dimensions: { ...row.dimensions, authMethod } })),
+    ...['unknown', 'internal_token'].map(authMethod => ({ ...row, dimensions: { ...row.dimensions, authMethod } })),
     ...['sk_x', 'rk_x', 'PK-x', 'mySecret', 'myToken', 'Bearer-thing', 'x'.repeat(65), 'missing-key'].map(apiKeyId => ({ ...row, dimensions: { ...row.dimensions, apiKeyId } })),
     { ...row, dimensions: { ...row.dimensions, product: 'emma_mcp' } },
   ]);
@@ -30,7 +32,7 @@ test('sends one whole previous-day count per verified database key', async () =>
   await reportZomaDailyUsage(now, { usage }, { rows, owner });
   expect(rows).toHaveBeenCalledWith('2025-12-31T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
   expect(owner.mock.calls).toEqual([[keyId], ['missing-key']]);
-  expect(usage.mock.calls).toEqual([[{ accountId, keyId, day: '2025-12-31', calls: 2 }]]);
+  expect(usage.mock.calls).toEqual([[{ accountId, keyId, day: '2025-12-31', calls: 2, units: 2 }]]);
 });
 
 test('does not send guesses on a database failure, and a subsequent run can read a fresh total', async () => {
@@ -58,7 +60,7 @@ test('replaying a day sends the same whole total, not a delta', async () => {
   const data = { rows: jest.fn().mockResolvedValue([row, row]), owner: jest.fn().mockResolvedValue(accountId) };
   await reportZomaDailyUsage(now, { usage }, data);
   await reportZomaDailyUsage(now, { usage }, data);
-  const expected = { accountId, keyId, day: '2025-12-31', calls: 2 };
+  const expected = { accountId, keyId, day: '2025-12-31', calls: 2, units: 2 };
   expect(usage.mock.calls).toEqual([[expected], [expected]]);
 });
 
@@ -71,29 +73,79 @@ test('a throwing sink does not block the next used key or log identifiers', asyn
       rows: jest.fn().mockResolvedValue([row, { ...row, dimensions: { ...row.dimensions, apiKeyId: secondId } }]),
       owner: jest.fn().mockResolvedValue(accountId),
     });
-    expect(usage).toHaveBeenNthCalledWith(2, { accountId, keyId: secondId, day: '2025-12-31', calls: 1 });
+    expect(usage).toHaveBeenNthCalledWith(2, { accountId, keyId: secondId, day: '2025-12-31', calls: 1, units: 1 });
     expect(warn.mock.calls).toEqual([['[zoma-daily-usage] sink failed:', 'Error']]);
   } finally {
     warn.mockRestore();
   }
 });
 
-test('calls of tools that need no ad account are not counted, so a free account cannot make the count up with them', async () => {
+test('a key that only called tools that need no ad account is not reported; once it did real work, its totals are whole-day totals', async () => {
   const usage = jest.fn();
   const withTool = (toolName: string) => ({ ...row, dimensions: { ...row.dimensions, toolName } });
-  const rows = jest.fn().mockResolvedValue([
-    row, withTool('ads_get_errors'), withTool('ads_get_help_article'), withTool('zoma_status'), withTool('zoma_usage'),
-    withTool('meta_ads_read'),
+  const idle = [withTool('ads_get_errors'), withTool('ads_get_help_article'), withTool('zoma_status'), withTool('zoma_usage')];
+  const owner = jest.fn().mockResolvedValue(accountId);
+  await reportZomaDailyUsage(now, { usage }, { rows: jest.fn().mockResolvedValue(idle), owner });
+  expect(usage).not.toHaveBeenCalled();
+  await reportZomaDailyUsage(now, { usage }, { rows: jest.fn().mockResolvedValue([...idle, withTool('meta_ads_read')]), owner });
+  expect(usage.mock.calls).toEqual([[{ accountId, keyId, day: '2025-12-31', calls: 5, units: 5 }]]);
+});
+
+test('every OAuth and device connection is reported under the id its connection event has; failed calls count as calls, not units', async () => {
+  const usage = jest.fn();
+  const owner = jest.fn();
+  const via = (subjectId: string, authMethod: string, clientId?: string, eventType = 'mcp_tool_used') =>
+    ({ ...row, subjectId, eventType, dimensions: { product: 'zoma', authMethod, toolName: 'meta_ads_read', ...(clientId ? { clientId } : {}) } });
+  await reportZomaDailyUsage(now, { usage }, { owner, rows: jest.fn().mockResolvedValue([
+    via('u1', 'oauth', 'client-a'), via('u1', 'oauth', 'client-a'), via('u1', 'oauth', 'client-a', 'mcp_tool_failed'),
+    via('u1', 'oauth', 'client-b'), via('u2', 'oauth', 'client-a'), // the same client with another account is another connection
+    via('u3', 'zoma_token'), via('u4', 'oauth'), // no client id: cannot be named
+  ]) });
+  const day = '2025-12-31';
+  expect(owner).not.toHaveBeenCalled();
+  expect(usage.mock.calls.map(([u]) => u)).toEqual(expect.arrayContaining([
+    { accountId: 'u1', keyId: zomaConnectionId({ userId: 'u1', clientId: 'client-a' }), day, calls: 3, units: 2 },
+    { accountId: 'u1', keyId: zomaConnectionId({ userId: 'u1', clientId: 'client-b' }), day, calls: 1, units: 1 },
+    { accountId: 'u2', keyId: zomaConnectionId({ userId: 'u2', clientId: 'client-a' }), day, calls: 1, units: 1 },
+    { accountId: 'u3', keyId: zomaConnectionId({ userId: 'u3' }), day, calls: 1, units: 1 },
+  ]));
+  expect(usage).toHaveBeenCalledTimes(4);
+});
+
+test('each tool goes out once with the day\'s calls and failures over every account, and a made-up name counts as other', async () => {
+  const toolUsage = jest.fn();
+  const call = (toolName: string, eventType = 'mcp_tool_used') => ({ ...row, eventType, dimensions: { product: 'zoma', authMethod: 'oauth', clientId: 'c', toolName } });
+  const queued = await reportZomaDailyUsage(now, { usage: jest.fn(), toolUsage }, {
+    owner: jest.fn(), listedTools: async () => new Set(['meta_ads_read', 'zoma_status']),
+    rows: jest.fn().mockResolvedValue([
+      call('meta_ads_read'), call('meta_ads_read'), call('meta_ads_read', 'mcp_tool_failed'), call('zoma_status'),
+      call('drop table', 'mcp_tool_refused'), call('someone@example.com', 'mcp_tool_failed'),
+      { ...call('meta_ads_read'), dimensions: { ...call('meta_ads_read').dimensions, product: 'emma_mcp' } },
+    ]),
+  });
+  const day = '2025-12-31';
+  expect(toolUsage.mock.calls.map(([t]) => t)).toEqual([
+    { tool: 'meta_ads_read', day, calls: 3, failed: 1 }, { tool: 'other', day, calls: 2, failed: 2 }, { tool: 'zoma_status', day, calls: 1, failed: 0 },
   ]);
-  await reportZomaDailyUsage(now, { usage }, { rows, owner: jest.fn().mockResolvedValue(accountId) });
-  expect(usage.mock.calls).toEqual([[{ accountId, keyId, day: '2025-12-31', calls: 2 }]]); // the untagged row and meta_ads_read
+  expect(queued).toBe(4);
+});
+
+test('the listed names cover each platform and Zoma\'s own tools', () => {
+  expect([...zomaListedToolNames()]).toEqual(expect.arrayContaining(['zoma_status', 'zoma_prepare_upload', 'meta_ads_write', 'google_ads_write', 'x_ads_write', 'linkedin_ads_write', 'youtube_ads_write']));
+});
+
+test('a connection id is stable, differs per account and client, and passes the service\'s id rules', () => {
+  const id = zomaConnectionId({ userId: 'u1', clientId: 'c1' });
+  expect(id).toBe(zomaConnectionId({ userId: 'u1', clientId: 'c1' }));
+  expect(new Set([id, zomaConnectionId({ userId: 'u2', clientId: 'c1' }), zomaConnectionId({ userId: 'u1', clientId: 'c2' }), zomaConnectionId({ userId: 'u1' })]).size).toBe(4);
+  expect(id).toMatch(/^conn_[0-9a-f]{40}$/);
 });
 
 test('one key can make the reported day count at most the cap', async () => {
   const usage = jest.fn();
   const many = Array.from({ length: DAILY_CALLS_CAP_PER_KEY + 500 }, () => row);
   await reportZomaDailyUsage(now, { usage }, { rows: jest.fn().mockResolvedValue(many), owner: jest.fn().mockResolvedValue(accountId) });
-  expect(usage).toHaveBeenCalledWith({ accountId, keyId, day: '2025-12-31', calls: DAILY_CALLS_CAP_PER_KEY });
+  expect(usage).toHaveBeenCalledWith({ accountId, keyId, day: '2025-12-31', calls: DAILY_CALLS_CAP_PER_KEY, units: DAILY_CALLS_CAP_PER_KEY });
 });
 
 test('reporting only queues the rows and says how many, so the caller can send again without queueing twice', async () => {
