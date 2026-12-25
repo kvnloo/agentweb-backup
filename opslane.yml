@@ -61,26 +61,36 @@ verify_setup:
     Zoma tool calls (POST /api/meta-toolkit/tools/<name>/call): the body is {"args": {...}} and every
     tool argument goes inside "args", `confirm` and `preview_token` included. An argument the tool lists
     also works next to "args"; when both have it, the one in "args" is used.
+    Broken Meta answers (no list, an HTML page, an error, a slow or dropped connection): don't use a
+    /__twin/scenario rule for them. Write a JSON list of rules to /tmp/meta-answers.json in the app container
+    (container_exec), for example:
+      [{"path": "/act_3000000000000001/customaudiences", "status": 200, "body": {}}]
+    The first rule whose `path` is part of the Graph URL path (without the query) answers instead of Meta.
+    Optional: "method", "status" (200), "body" (JSON, or text for an HTML page; {} when left out), "delay_ms",
+    "disconnect": true, and "times" to stop after that many answers. For an error, send Meta's own shape:
+      {"path": "/campaigns", "status": 400, "body": {"error": {"message": "...", "code": 190, "error_subcode": 458}}}
+    The file is read on every Graph request, so no restart is needed. Requests without a matching rule go to the
+    twin as usual. Delete the file when the check is done. This works when the app log has the line
+    "[opslane] Meta answers can be replaced" from its start; if it is missing, say so in the report. Each replaced answer is a line in the app log,
+    "[opslane] Meta answer replaced: GET /v25.0/... -> ...". Look for it before you judge the app: without
+    that line the broken answer was never sent, and the check is something you couldn't test.
     Meta answers without a list: when a check needs the Meta twin to answer a Graph read with no `data`
     list, fetch that same path from the twin yourself first (the app sends query parameters too, e.g.
     /v25.0/act_<id>/customaudiences?fields=...&limit=200) and read the body it returns. `{"data":[]}` is
     a readable empty list, and "0 custom audience(s)" is then the right answer. A /__twin/scenario
     rule that sets only a status, 200 or 204, did not change the answer in runs 3421, 3429, 3433, 3438,
-    3450 and 3506: the rule has to set the body as well, if the twin supports that. If the
-    twin still sends a list, report the check as something you couldn't test, not as a problem in the app.
+    3450, 3506 and 3598: use /tmp/meta-answers.json as above.
     Slow or dropped Meta answers: the app gives up on an ad_studies read after 15 seconds and does not
     ask again, so a normal list from ads_experiment_list_tests means that Meta answered in time. In runs 3547
-    (disconnect) and 3577 (delay_ms 60000, contains "ad_studies") the app got a normal list, so the rule
-    probably never applied. First request the same path from the twin yourself and check that this request
-    is slow or dropped. If the rule has "times": 1, that check uses it up: set it again before you call the
-    app. If you can't make the twin slow, report the check as something you couldn't test, not as a problem in the app.
+    (disconnect) and 3577 (delay_ms 60000, contains "ad_studies") the app got a normal list, so the twin's rule
+    probably never applied: use "delay_ms" or "disconnect" in /tmp/meta-answers.json as above.
     Revoked ad logins (needs_reconnect): the app marks a connection only on the platform's exact answer.
     Google Ads and LinkedIn Ads: to renew a login the app first reads its own client id from AWS Secrets
     Manager (dev/AgentWeb/Google/Ads, dev/AgentWeb/LinkedIn/Ads). Here that read fails, so the platform is
     never asked and the connection correctly stays connected (probably run 3522). The check needs that secret and a
     token endpoint that answers HTTP 400 {"error":"invalid_grant"}. Meta: the app asks GET /me again and
     marks only when that answer is code 190 with error_subcode 458, 460, 463 or 467. A twin rule
-    {"error":"190"} sent no error_subcode (run 3519), so read the twin's body first. If you can't produce
+    {"error":"190"} sent no error_subcode (run 3519), so send that answer with /tmp/meta-answers.json as above. If you can't produce
     these answers, report the check as something you couldn't test, not as a problem in the app.
     Budget cuts from a Databricks client: a budget change gets an approval_code, not an approval link, only when the
     app can read a current budget of the same field and the new one is not above it. Without a current budget
