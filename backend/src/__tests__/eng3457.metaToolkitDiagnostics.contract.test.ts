@@ -282,7 +282,7 @@ describe('executeActivityLogRead: what is asked of Graph', () => {
     expect(paramsOf(graph).limit).toBe(limit);
   });
 
-  it.each(['0', '1', '1794336000', '9999999999', '2026-11-01', '2026-11-01T10:00', '2026-11-01T10:00:00Z', '2026-11-01T10:00:00.000Z', '2026-11-01T10:00:00+05:30', '2026-11-01T10:00:00-0800'])(
+  it.each(['0', '1', '1794336000', '9999999999', '2026-11-01', '2026-11-01T10:00', '2026-11-01T10:00:00Z', '2026-11-01T10:00:00.000Z', '2026-11-01T10:00:00+05:30', '2026-11-01T10:00:00-0800', '2028-02-29'])(
     'a time of %p is accepted',
     async (time) => {
       const graph = graphOf({ data: [] });
@@ -295,12 +295,6 @@ describe('executeActivityLogRead: what is asked of Graph', () => {
     const graph = graphOf({ data: [] });
     await read({ since: '1767225600', until: '2026-01-01T00:00:00Z' }, graph);
     expect(graph.get).toHaveBeenCalledTimes(1);
-  });
-
-  it('a date that matches the pattern but is not a real date is passed to Graph, not judged here', async () => {
-    const graph = graphOf({ data: [] });
-    await read({ since: '2026-13-45', until: '2026-01-01' }, graph);
-    expect(paramsOf(graph)).toMatchObject({ since: '2026-13-45', until: '2026-01-01' });
   });
 });
 
@@ -373,6 +367,7 @@ describe('executeActivityLogRead: refusals before any Graph call', () => {
   it.each([
     'yesterday', 'now', '2026/11/01', '11-01-2026', '2026-11-1', '2026-11-01 10:00', '12345678901', '-1794336000', '1794336000.5',
     '2026-11-01T', '2026-11-01T10:00:00 UTC', '2026-11-01; DROP', '2026-11-01&access_token=x',
+    '2026-13-45', '2026-11-31', '2026-02-29', '2026-11-31T10:00:00Z', // ENG-3714: Meta moves these to another day
   ])('a time of %p', async (time) => {
     await refused({ since: time }, 'since must be an ISO date or unix seconds.');
     await refused({ until: time }, 'until must be an ISO date or unix seconds.');

@@ -82,6 +82,24 @@ describe('ENG-3142 executeXAdsRead', () => {
     expect(result).toMatchObject({ success: true, windows: 2, data: [{ id: 'c1', metrics: { impressions: 14 } }] });
   });
 
+  it.each([
+    ['an end day that does not exist', '2026-02-01', '2026-02-30'],
+    ['a start day that does not exist', '2026-02-30', '2026-03-05'],
+    ['29 February in a normal year', '2026-02-01', '2026-02-29'],
+    ['a month that does not exist', '2026-02-01', '2026-13-01'],
+  ])('ENG-3711: GET_STATS refuses %s before calling X', async (_what, start_date, end_date) => {
+    const fetchImpl = jest.fn().mockResolvedValue(ok({ data: [] }));
+    await expect(executeXAdsRead(
+      { action: 'GET_STATS', entity: 'CAMPAIGN', entity_ids: ['c1'], start_date, end_date },
+      { accountId: 'acc1', credentials, fetchImpl },
+    )).rejects.toThrow('start_date and end_date must be YYYY-MM-DD.');
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('ENG-3711: 29 February in a leap year still goes to X as it is', () => {
+    expect(chunkDateRange('2024-02-29', '2024-03-01')).toEqual([{ start: '2024-02-29', end: '2024-03-01' }]);
+  });
+
   it('GET_STATS refuses more than 20 ids before calling X', async () => {
     const fetchImpl = jest.fn();
     await expect(executeXAdsRead(

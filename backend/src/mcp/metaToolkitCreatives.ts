@@ -40,10 +40,10 @@ import dns from 'dns/promises';
 import net from 'net';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { assertAdsManagementGranted, assertMetaPageAccessForCreate } from './metaToolkitWrites';
-import { MetaService } from '../services/metaService';
+import { MetaService, type MetaAdsAdCreativeParams, type MetaPlacementAsset } from '../services/metaService';
 import { probePublicMediaUrl, SsrfBlockedError } from '../utils/ssrfGuard';
 import { googleToolkitEnabled, X_MEDIA_MAX_GIF_BYTES, X_MEDIA_MAX_IMAGE_BYTES, X_MEDIA_MAX_VIDEO_BYTES, xAdsMediaEnabledForUser, xAdsToolkitEnabled } from './zomaToolDefinitions';
 import { isOutcomeUnknownFailure } from './zomaWriteGuard';
@@ -414,6 +414,56 @@ function refuseForbidden(params: any) {
   }
 }
 
+/**
+ * ENG-3735: the settings `createAdCreative` applies, per creative, carousel card and placement asset. It builds the creative
+ * from these alone, so anything else (a lead form, a card's own button) was dropped and the answer still said CONFIRMED.
+ * Typed as full records: a setting added to the service must be added here too.
+ */
+const CREATIVE_PARAMS: Record<keyof MetaAdsAdCreativeParams | 'lander_id', true> = {
+  name: true, page_id: true, instagram_user_id: true, image_hash: true, image_url: true, video_id: true, carousel_cards: true, placement_assets: true,
+  body: true, title: true, description: true, link_url: true, call_to_action_type: true, url_tags: true, lander_id: true,
+  headlines: true, bodies: true, descriptions: true, image_hashes: true, video_ids: true, video_thumbnails: true,
+};
+const CARD_PARAMS: Record<keyof NonNullable<MetaAdsAdCreativeParams['carousel_cards']>[number], true> = {
+  image_hash: true, image_url: true, video_id: true, title: true, description: true, link_url: true,
+};
+const PLACEMENT_PARAMS: Record<keyof MetaPlacementAsset, true> = { image_hash: true, image_url: true, placements: true, is_default: true, customization_spec: true };
+
+function refuseUnappliedCreativeSettings(params: any) {
+  const check = (value: any, known: Record<string, true>, where: string, tolerated: string[] = []) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return; // the shape checks name this one
+    const unused = unusedArgs(value, [...Object.keys(known), ...tolerated]);
+    if (unused.length) throw new MetaToolkitRefusal(`${where} can set only: ${Object.keys(known).join(', ')}. Not allowed: ${unused.join(', ')}. Nothing was created.`);
+  };
+  // `video_url` has its own refusal, and a creative has no status: it can't run without an ad, which is always created PAUSED.
+  check(params, CREATIVE_PARAMS, 'A creative', ['video_url', 'status']);
+  if (Array.isArray(params.carousel_cards)) params.carousel_cards.forEach((card: any, i: number) => check(card, CARD_PARAMS, `carousel_cards[${i}]`));
+  if (Array.isArray(params.placement_assets)) params.placement_assets.forEach((asset: any, i: number) => {
+    check(asset, PLACEMENT_PARAMS, `placement_assets[${i}]`);
+    // The service makes an asset without placements the default image, for every placement no other asset names.
+    if (!asset || typeof asset !== 'object' || !(asset.is_default || !asset.placements?.length)) return;
+    const dropped = unusedArgs(asset, ['image_hash', 'image_url', 'is_default']);
+    if (dropped.length) {
+      throw new MetaToolkitRefusal(`placement_assets[${i}] is the default image${asset.is_default ? '' : ' (it has no placements)'}, so it can't also set: ${dropped.join(', ')}. The default image runs in every placement the other entries don't name. To limit this image, set placements and leave out is_default. Nothing was created.`);
+    }
+  });
+
+  // These two shapes take their media (and a carousel its headlines) per card or asset; the same setting beside them was dropped.
+  if (MetaService.isMultiVariantCreative(params)) return; // refuses such a mix itself
+  if (Object.keys(params.video_thumbnails ?? {}).length) {
+    throw new MetaToolkitRefusal('video_thumbnails goes with video_ids. For a single video_id, set its thumbnail with image_hash or image_url. Nothing was created.');
+  }
+  // ENG-3741: a single video carries its link only in its button. In BULK_CREATE the video can still be a video_url.
+  if ((params.video_id || params.video_url) && params.link_url && !params.call_to_action_type) {
+    throw new MetaToolkitRefusal('A video creative needs call_to_action_type (for example LEARN_MORE or SHOP_NOW): without the button, the video has no link. Nothing was created.');
+  }
+  for (const [list, beside] of [['carousel_cards', ['title', 'description', 'image_hash', 'image_url']], ['placement_assets', ['image_hash', 'image_url']]] as const) {
+    if (!Array.isArray(params[list]) || params[list].length === 0) continue;
+    const dropped = beside.filter((key) => params[key]);
+    if (dropped.length) throw new MetaToolkitRefusal(`A creative with ${list} can't also set: ${dropped.join(', ')}. Set it on each entry of ${list} instead. Nothing was created.`);
+  }
+}
+
 /** Video status as a refusal the agent can read, not an opaque 500. */
 async function readVideoStatus(userId: string, accountId: string, videoId: string, deps: MetaToolkitCreativeDeps, justUploaded: boolean) {
   try {
@@ -582,12 +632,23 @@ function shapeMismatches(sent: any, creative: any): string[] {
   return out;
 }
 
+/** ENG-3744: Meta creates a creative with images for Instagram placements without an Instagram account, then refuses each ad made with it (1772103). */
+function missingInstagramNote(creative: any): string {
+  const spec = creative.object_story_spec;
+  if (spec?.instagram_user_id || spec?.instagram_actor_id) return '';
+  const rules = creative.asset_feed_spec?.asset_customization_rules;
+  if (!Array.isArray(rules) || !rules.some((rule) => rule?.customization_spec?.publisher_platforms?.includes?.('instagram'))) return '';
+  return ' But it has images for Instagram and no Instagram account, so Meta refuses an ad with it while the ad set can show on Instagram. ' +
+    'Tell the user before making the ad: link an Instagram account to the Page in Meta and create the creative again, or use it in an ad set that shows on Facebook only.';
+}
+
 /** One AD_CREATIVE CREATE. Throws MetaToolkitRefusal for caller errors; returns a verdict otherwise. */
 async function createCreative(userId: string, accountId: string, input: any, deps: MetaToolkitCreativeDeps): Promise<any> {
   let params = { ...input };
   if (params.video_url !== undefined) {
     throw new MetaToolkitRefusal('AD_CREATIVE CREATE takes params.video_id. Upload the video first with UPLOAD_VIDEO (params.video_url), or use BULK_CREATE, whose items accept video_url.');
   }
+  refuseUnappliedCreativeSettings(params);
   if (MetaService.isMultiVariantCreative(params)) {
     let variants;
     try {
@@ -746,7 +807,7 @@ async function createCreative(userId: string, accountId: string, input: any, dep
     id: createdId,
     creative_id: createdId,
     creative: summary,
-    message: `Creative ${createdId} created and read back. To use it, run AD CREATE with ad_set_id and params.creative_id = "${createdId}" (preview → approval; the ad is created PAUSED).`,
+    message: `Creative ${createdId} created and read back. To use it, run AD CREATE with ad_set_id and params.creative_id = "${createdId}" (preview → approval; the ad is created PAUSED).${missingInstagramNote(creative)}`,
   };
 }
 
@@ -773,6 +834,7 @@ async function bulkCreateCreatives(userId: string, accountId: string, params: an
     if (item.items !== undefined) return { error: new MetaToolkitRefusal(`items[${i}] cannot contain items.`) };
     try {
       refuseForbidden(item);
+      refuseUnappliedCreativeSettings({ ...shared, ...item });
     } catch (error) {
       return { error };
     }

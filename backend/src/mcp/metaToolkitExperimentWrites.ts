@@ -16,7 +16,7 @@
  */
 import { getJwtSecret } from '../config/jwt';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { explainMetaError } from './metaToolkitDiagnostics';
 import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
@@ -263,6 +263,8 @@ export async function runMetaExperimentWriteTool(
     const seen = new Set<string>();
     for (let page = 0; page < 50; page += 1) {
       const res = await get(`${account}/ad_studies`, { fields, limit: '100', ...(after ? { after } : {}) });
+      // ENG-3543: no list is a failed read, not "no campaign is in a study" or "not this account's study".
+      requireMetaRows(res, 'Could not read from Meta: Meta request failed. Nothing was changed.');
       yield res;
       const next = res?.paging?.next ? res?.paging?.cursors?.after : undefined;
       if (typeof next !== 'string' || !next || seen.has(next)) return;

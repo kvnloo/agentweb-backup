@@ -57,7 +57,7 @@ describe('ENG-3482 GET_STATS covers all three placements', () => {
       ALL_ON_TWITTER: () => ({ data: [row('c1', { impressions: [10, null], clicks: [1, 2], likes: null })] }),
       TREND: () => ({ data: [row('c1', { impressions: [5, 7], clicks: null, likes: null })] }),
     });
-    expect((await stats(fetchImpl)).data).toEqual([{ id: 'c1', metrics: { impressions: [15, 7], clicks: [1, 2], likes: [null] } }]);
+    expect((await stats(fetchImpl)).data).toEqual([{ id: 'c1', metrics: { impressions: [15, 7], clicks: [1, 2], likes: [null, null] } }]);
     expect((await stats(fetchImpl, { granularity: 'TOTAL' })).data).toEqual([{ id: 'c1', metrics: { impressions: 22, clicks: 3, likes: null } }]);
   });
 
@@ -85,7 +85,7 @@ describe('ENG-3482 GET_STATS covers all three placements', () => {
     });
     const args = { metric_groups: ['WEB_CONVERSION'], end_date: '2026-11-11' };
     expect((await stats(fetchImpl, args)).data).toEqual([{ id: 'c1', metrics: { conversion_purchases: {
-      metric: [1, 4, 2, 0, 0, 1, 4], sale_amount: [100, null, 50, null, null, null, 20],
+      metric: [1, 4, 2, 0, 0, 1, 4, null, null, null], sale_amount: [100, null, 50, null, null, null, 20, null, null, null],
     } } }]);
     expect((await stats(fetchImpl, { ...args, granularity: 'TOTAL' })).data).toEqual([{ id: 'c1', metrics: { conversion_purchases: { metric: 12, sale_amount: 170 } } }]);
   });

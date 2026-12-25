@@ -98,7 +98,7 @@ jobs:
         run: npm ci
       - name: Production build
         working-directory: backend
-        run: NODE_OPTIONS="--max-old-space-size=4096" npm run build
+        run: npm run build
       - name: MCP registry and public response contracts
         working-directory: backend
         run: >-

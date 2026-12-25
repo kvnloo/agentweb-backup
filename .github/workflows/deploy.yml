@@ -154,7 +154,7 @@ jobs:
 
       - name: Build
         working-directory: backend
-        run: NODE_OPTIONS="--max-old-space-size=4096" npm run build --if-present
+        run: npm run build --if-present
 
       # Resolved once and reused by every later step. Previously the date and PR
       # suffix were recomputed in three places, so a run crossing midnight could
