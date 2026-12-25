@@ -15,7 +15,7 @@
 import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, metaGraphCode, redactMetaToken } from '../utils/metaReadErrorClass';
 import { noteMetaLoginGone } from './metaLogin';
 import { describeMetaError, metaErrorFields, metaFailureReason, noAnswerInReadResult, noAnswerReason, readableReadFailure } from '../utils/metaErrorDetail';
-import { META_LIMITED_STATUS, metaToolkitLimit, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
+import { META_LIMITED_STATUS, metaToolkitLimit, metaToolkitWriteSent, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { mcpOAuthService } from './oauth/oauthService';
 import {
@@ -91,9 +91,12 @@ function journeyAfterCall(userId: string, event: 'first_read' | 'first_write', p
   void zomaMilestone(userId, event, { emit: 'if_advanced', props: { product: TOOLKIT_PRODUCT, ...props } });
 }
 
-/** A change was sent to Meta: the result, or one item of a bulk result, carries a read-back verdict. */
+/**
+ * A change was sent to Meta: the call made such a request, and the result, or one item of a bulk result, carries a read-back
+ * verdict. The verdict alone is not enough: an ARCHIVE stopped at the read before it is UNCONFIRMED too.
+ */
 const reachedMeta = (result: any): boolean =>
-  [result, ...(Array.isArray(result?.results) ? result.results : [])].some((write) => typeof write?.verification === 'string');
+  metaToolkitWriteSent() && [result, ...(Array.isArray(result?.results) ? result.results : [])].some((write) => typeof write?.verification === 'string');
 
 /** Says on an executed write (or each write of a bulk result) that it is missing from usage. Reads and previews are left alone. */
 function markWriteNotRecorded(result: any): void {

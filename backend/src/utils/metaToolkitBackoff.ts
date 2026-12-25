@@ -106,6 +106,8 @@ export async function toolkitMetaFetch(url: string, options: { timeoutMs?: numbe
 export function inMetaToolkitBackoffContext() { return !!context.getStore(); }
 /** ENG-3673: the rate limit that will be this call's answer, whatever the handler made of the error. */
 export function metaToolkitLimit() { return context.getStore()?.limited; }
+/** ENG-3674: whether this call sent Meta a request that changes something. */
+export function metaToolkitWriteSent() { return !!context.getStore()?.writeSent; }
 export async function withMetaToolkitBackoff<T>(write: boolean, sleep: ((ms: number) => Promise<void>) | undefined, run: () => Promise<T>) {
   const state = { write, retried: false, writeAccepted: false, sleep: sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))), limited: undefined as ReturnType<typeof limitedResult> | undefined };
   return context.run(state, async () => {

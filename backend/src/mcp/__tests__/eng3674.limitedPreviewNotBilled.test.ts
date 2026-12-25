@@ -45,6 +45,8 @@ const expectBilledOnce = async () => {
 };
 /** A read the handler can do without: it goes on when Meta limits it. */
 const optionalRead = () => axios.get(GRAPH).catch(() => null);
+/** A change that Meta accepts, then a limited read. */
+const changeThenLimitedRead = async () => { limited = false; await axios.post(GRAPH, {}); limited = true; await optionalRead(); };
 
 let limitStatus = 400;
 beforeEach(() => {
@@ -102,29 +104,36 @@ it('a change Meta accepted stays UNCONFIRMED and billed when the check afterward
   const { dispatch } = writeDeps;
   writeDeps.dispatch = async (u, d) => { const sent = await dispatch(u, d); limited = true; return sent; };
   const answer = await call('meta_ads_write', { ...PAUSE, confirm: true, preview_token });
-  expect(answer.message).toContain('may have executed');
+  expect(answer.message).toContain('the read-back could not confirm it');
   expect(recordWrite.mock.calls.map(([w]) => w.verification)).toEqual(['UNCONFIRMED']);
   await expectBilledOnce();
 });
 
+it('a confirmed change that Meta limits at the read before it is not billed: nothing was sent', async () => {
+  const { preview_token } = await call('meta_ads_write', PAUSE);
+  await settle();
+  jest.clearAllMocks();
+  writeDeps.dispatch = async () => { limited = true; await axios.get(GRAPH); throw new Error('not reached'); };
+  expect(await call('meta_ads_write', { ...PAUSE, confirm: true, preview_token })).toMatchObject({ rate_limited: true, message: LIMIT });
+  await expectNotBilled(400);
+});
+
 it('several creatives, one of them created, stay billed when Meta limits the rest', async () => {
-  limited = true;
-  deps.executeCreative = async () => { await optionalRead(); return { success: true, results: [{ success: true, verification: 'CONFIRMED', id: '1' }, { success: false, status: 'FAILED' }] }; };
+  deps.executeCreative = async () => { await changeThenLimitedRead(); return { success: true, results: [{ success: true, verification: 'CONFIRMED', id: '1' }, { success: false, status: 'FAILED' }] }; };
   await call('meta_ads_write', { action: 'BULK_CREATE', entity_type: 'AD_CREATIVE', params: { creatives: [{}, {}] } });
   expect(recordWrite).toHaveBeenCalledTimes(1);
   await expectBilledOnce();
 });
 
 describe('a boost', () => {
-  const boost = (result: any) => { deps.runBoostTool = (async () => { await optionalRead(); return result; }) as any; return call('ads_boost_ig_post', {}); };
+  const boost = (result: any, before = optionalRead) => { deps.runBoostTool = (async () => { await before(); return result; }) as any; return call('ads_boost_ig_post', {}); };
   it('preview that Meta limits is not billed', async () => {
     limited = true;
     await boost({ status: 'PREVIEW', success: false, preview_token: 'p' });
     await expectNotBilled(400);
   });
   it('that Meta accepted stays billed when the check afterwards is limited', async () => {
-    limited = true;
-    await boost({ success: false, verification: 'UNCONFIRMED', id: '1' });
+    await boost({ success: false, verification: 'UNCONFIRMED', id: '1' }, changeThenLimitedRead as any);
     await expectBilledOnce();
   });
 });
