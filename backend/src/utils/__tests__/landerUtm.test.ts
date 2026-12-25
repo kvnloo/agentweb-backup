@@ -480,4 +480,18 @@ describe("ENG-3739 — a Meta creative keeps the url_tags it was given", () => {
       "utm_source=acct&a=1&a=2&flag&b=&c=x%20y+z&aw_lander=1",
     );
   });
+
+  it("encodes what would break the URL, but not macros or existing escapes", () => {
+    expect(
+      landerUrlTags("utm_campaign=spring#sale {{campaign.id}}&off=100% off&a=x%20y&n=1\n\t2&é=😀", undefined, { utm_source: "acct" }),
+    ).toBe(
+      "utm_source=acct&utm_campaign=spring%23sale%20{{campaign.id}}&off=100%25%20off&a=x%20y&n=1%0A%092&%C3%A9=%F0%9F%98%80&aw_lander=1",
+    );
+  });
+
+  it("keeps the last value of a repeated UTM key, whatever its spelling", () => {
+    expect(landerUrlTags("utm_campaign=spring&x=1&UTM_Campaign=summer", undefined, { utm_source: "acct" })).toBe(
+      "utm_source=acct&x=1&UTM_Campaign=summer&aw_lander=1",
+    );
+  });
 });
