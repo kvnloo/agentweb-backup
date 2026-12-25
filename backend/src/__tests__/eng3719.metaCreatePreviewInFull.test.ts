@@ -70,6 +70,12 @@ describe('ENG-3719 preview of a Meta CREATE', () => {
     expect(preview.preview).not.toMatch(REPLACED);
   });
 
+  it('does not call an empty value cut off', async () => {
+    const preview: any = await executeMetaToolkitWrite('u1', adSet({ targeting: SHORT, destination_type: '' }), makeDeps());
+    expect(preview.preview).toContain('destination_type → ');
+    expect(preview.preview).not.toMatch(/in full/);
+  });
+
   it('the approval page shows the new budget alone and no replaced targeting', async () => {
     const preview: any = await executeMetaToolkitWrite('u1', adSet({ targeting: LONG, daily_budget: 10 }), makeDeps());
     const row = (label: string) => preview.review.rows.find((r: any) => r.label === label)?.value;

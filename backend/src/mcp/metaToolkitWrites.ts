@@ -584,7 +584,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   // ENG-3719: the summary cuts a long value (targeting, usually). An UPDATE shows it in full in its diff; a CREATE has no diff.
   const summary = String(preview.summary ?? '');
   const cutInSummary = action !== 'CREATE' ? [] : Object.keys(params)
-    .filter((k) => summary.includes(`${k} → `) && ['string', 'object'].includes(typeof params[k]) && params[k] !== null && !summary.includes(show(params[k])))
+    .filter((k) => summary.includes(`${k} → `) && params[k] && ['string', 'object'].includes(typeof params[k]) && !summary.includes(show(params[k])))
     .map((k) => `${k} in full: ${show(params[k])}`);
   const replacesTargeting = action === 'UPDATE' && params.targeting !== undefined;
   const previewText = [
