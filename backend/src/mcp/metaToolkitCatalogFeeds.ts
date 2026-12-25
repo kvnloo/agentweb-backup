@@ -26,8 +26,8 @@
  * confirm. Every write is read back from Meta; only CONFIRMED is success.
  */
 import { getJwtSecret } from '../config/jwt';
+import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { readAllPages } from './metaToolkitPaging';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
 import {
@@ -165,7 +165,7 @@ const defaultDeps: MetaCatalogFeedDeps = {
 
 const metaMessage = (error: any) => String(error?.metaError?.message || error?.message || 'Meta request failed');
 const numericId = (v: unknown) => /^\d+$/.test(String(v ?? ''));
-const list = (res: any): any[] => (Array.isArray(res?.data) ? res.data : []);
+const list = (res: any): any[] => requireMetaRows(res, 'Could not read from Meta: Meta request failed. Nothing was changed.');
 
 function assertOnlyKeys(args: any, allowed: string[]) {
   const extra = Object.keys(args).filter((k) => args[k] !== undefined && !allowed.includes(k));
