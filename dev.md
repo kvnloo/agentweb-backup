@@ -1,3 +1,7 @@
+## ENG-3734: a Meta audience call refuses a setting it doesn't use (2026-12-25)
+
+`zoma_audiences_write` CREATE ignored a `source` or `params` setting it doesn't know. A website source with `event: "Purchase"` (it is `event_name` there) was previewed as "any page visit". Each source type now lists its `settings` in `metaToolkitAudienceSources.ts`, and each action its arguments in `ACTION_ARGS`; anything else is refused and named. A new setting goes in the list and in `build`. `params` and `source` sent as JSON text are read instead of dropped.
+
 ## ENG-3733: the preview for a new Meta ad set showed settings that were never sent (2026-12-25)
 
 - `metaService.createAdSet` and `createAd` copy a fixed list of settings. `spend_cap` and `frequency_control_specs` on an ad set were previewed, approved and then dropped. `CREATE_FIELDS` in `metaToolkitWrites.ts` now refuses anything else before the preview; a test compares the list with what `createAdSet` hands to Meta, so add a new setting in both.
