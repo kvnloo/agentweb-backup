@@ -23,7 +23,7 @@ import {
   type ConnectedAccount,
 } from '../services/connectedAccountsDb';
 import { recordMcpToolFailed, recordMcpToolRefused, recordMcpToolUse, recordMcpWriteExecuted, type McpAuthMethod } from '../services/mcpUsageEventsService';
-import { failedCallReason, unconfirmedReason } from './zomaWriteGuard';
+import { failedCallReason, previewMismatchReason, unconfirmedReason } from './zomaWriteGuard';
 import { assertMetaToolkitV1Call, executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
 import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall, withMetaReadIds } from './zomaSplitAdsTools';
 import { isSignalsRead } from './metaToolkitSignals';
@@ -814,6 +814,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
         ...(platform ? { platform } : {}),
         ...failedCallReason(limited ? { errorCode: 'rate_limit', code: limited[META_LIMITED_STATUS] } : result),
         ...(noAnswer ? { errorCode: noAnswer } : {}),
+        ...(!limited && (result as any)?.status === 'PREVIEW_MISMATCH' ? { errorCode: previewMismatchReason(request.args?.preview_token, deps.now()) } : {}),
       });
       return false;
     }
