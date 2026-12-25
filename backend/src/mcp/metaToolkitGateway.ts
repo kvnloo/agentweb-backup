@@ -24,7 +24,7 @@ import {
 } from '../services/connectedAccountsDb';
 import { recordMcpToolFailed, recordMcpToolRefused, recordMcpToolUse, recordMcpWriteExecuted, type McpAuthMethod } from '../services/mcpUsageEventsService';
 import { failedCallReason, unconfirmedReason } from './zomaWriteGuard';
-import { executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
+import { assertMetaToolkitV1Call, executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
 import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall, withMetaReadIds } from './zomaSplitAdsTools';
 import { isSignalsRead } from './metaToolkitSignals';
 import { RateLimiter } from '../middleware/rateLimiter';
@@ -752,6 +752,12 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   if (action !== undefined && action !== null && typeof action !== 'string') {
     throw new MetaToolkitRefusal(`${String(advertised.toolName).slice(0, 80)} action must be a string.`);
   }
+  // ENG-3650: the same for an entity_type that String() can't read. Any other wrong entity_type gets its tool's own refusal.
+  try {
+    String(advertised.args?.entity_type);
+  } catch {
+    throw new MetaToolkitRefusal(`${String(advertised.toolName).slice(0, 80)} entity_type must be a string.`);
+  }
   // ENG-3193: a split ads tool (meta_ads_read, google_ads_write, ...) first passes its own action-set check, then
   // runs as its legacy tool through the unchanged dispatch below. Gating, scope and metering use the advertised name.
   // Databricks stage 2: approval_code is checked here and never passed on, so it is not part of the change a
@@ -1063,6 +1069,8 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   // Account selection itself can read Graph insights on a cold cache. The raw args are checked:
   // the copy above turns an array into a plain object, which would hide it from the parser.
   if (isMetaAssetLibraryTool(request.toolName)) parseAssetLibraryArgs(request.args);
+  // ENG-3650: a wrong entity_type or action is named before Meta is asked which ad account to use.
+  if (request.toolName === 'call_meta_marketing_api' && !metaWrite) assertMetaToolkitV1Call(request.toolName, args);
   let chosenAccount: ChosenAdAccount | undefined;
   let usedAccountId: string | undefined;
   // ENG-3623: a call Meta refused because the login is gone also marks the connection, so zoma_status asks for a reconnect.

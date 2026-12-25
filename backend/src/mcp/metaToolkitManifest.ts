@@ -300,7 +300,12 @@ export function assertMetaToolkitV1Call(name: string, args: any): void {
   if (args?.params && args.params.override_tracking_check !== undefined) {
     throw new MetaToolkitRefusal('override_tracking_check is not available to external Meta Toolkit callers.');
   }
-  if (READ_ACTIONS.has(action)) return;
+  if (READ_ACTIONS.has(action)) {
+    // ENG-3650: the shared handler throws a plain error for an unknown entity_type, which reads as a Zoma outage (500).
+    const entities: string[] = metaToolRegistry.getTool(name)?.definition.inputSchema.properties.entity_type.enum ?? [];
+    if (!entities.includes(args.entity_type)) throw new MetaToolkitRefusal(`entity_type must be one of ${entities.join(', ')}.`);
+    return;
+  }
   throw new MetaToolkitRefusal(`${entity} ${action} is not part of the Meta Toolkit v1 surface.`);
 }
 

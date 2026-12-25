@@ -1,6 +1,6 @@
 import axios from 'axios';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
-import { graphReadData } from '../utils/metaErrorDetail';
+import { graphReadData, metaFailureReason, noAnswerReason } from '../utils/metaErrorDetail';
 
 /**
  * ENG-2919 slice 1: read-only Meta experiment (ad study) tools. A/B tests and conversion
@@ -54,6 +54,8 @@ export async function executeExperimentRead(...args: Parameters<typeof readExper
   try {
     return await readExperiment(...args);
   } catch (error: any) {
+    // ENG-3650: Meta not answering is refused like the catalog reads (400 with a next step), not thrown as an internal error.
+    if (noAnswerReason(error)) throw new MetaToolkitRefusal('Could not read experiments from Meta: Meta request failed.', metaFailureReason(error));
     if (!error?.response || error instanceof MetaToolkitRefusal) throw error;
     return signalsReadFailure(error);
   }
