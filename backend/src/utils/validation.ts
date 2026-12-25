@@ -1,7 +1,9 @@
-export const validateEmail = (email: string): boolean => {
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  return emailRegex.test(email);
-};
+/** An email address may have at most 254 characters (RFC 5321). */
+const MAX_EMAIL_LENGTH = 254;
+
+/** ENG-3768: the length comes first. On a very long wrong address the pattern alone holds up the server for seconds. */
+export const validateEmail = (email: unknown): boolean =>
+  typeof email === 'string' && email.length <= MAX_EMAIL_LENGTH && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 
 const PERSONAL_EMAIL_DOMAINS = new Set([
   'gmail.com', 'googlemail.com',
