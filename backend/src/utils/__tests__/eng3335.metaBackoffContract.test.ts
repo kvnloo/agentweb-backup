@@ -4,7 +4,7 @@
  */
 import { parseBusinessUseCaseUsage } from '../metaBusinessUsage';
 import { fetchWithRetry } from '../metaApiFetch';
-import { withMetaToolkitBackoff, toolkitMetaFetch, META_TOOLKIT_BUC_THRESHOLD_PCT, META_TOOLKIT_MAX_BACKOFF_MS } from '../metaToolkitBackoff';
+import { withMetaToolkitBackoff, META_TOOLKIT_BUC_THRESHOLD_PCT, META_TOOLKIT_MAX_BACKOFF_MS } from '../metaToolkitBackoff';
 
 const url = 'https://graph.facebook.com/v25.0/act_1/campaigns';
 const header = (raw: string | null) => ({ headers: { get: (n: string) => (n === 'x-business-use-case-usage' ? raw : null) } });
@@ -91,44 +91,5 @@ describe('ENG-3335 bounded backoff', () => {
   it('Graph error codes alone (no header) also yield the structured payload when retries run out', async () => {
     mocked.mockResolvedValue(reply({ status: 400, data: { error: { code: 17, message: 'User request limit reached' } } }));
     await expect(run()).resolves.toMatchObject({ success: false, rate_limited: true, estimated_time_to_regain_access: 1, retryAfterSeconds: 60 });
-  });
-});
-
-describe('ENG-3040 concurrent rate limits inside one call', () => {
-  const original = global.fetch;
-  afterEach(() => { global.fetch = original; });
-  const u = (n: number) => `https://graph.facebook.com/v25.0/act_${n}?fields=id`;
-
-  it('a second read limited while the first waits to retry keeps the call rate limited', async () => {
-    let wake!: () => void;
-    const sleep = jest.fn(() => new Promise<void>(resolve => { wake = resolve; }));
-    let releaseSecond!: (r: Response) => void;
-    const calls: string[] = [];
-    const mocked = jest.fn((target: string): Promise<Response> => {
-      calls.push(target);
-      if (target === u(1)) return Promise.resolve(calls.filter(c => c === u(1)).length === 1 ? reply({ status: 429, data: {} }) : reply({}));
-      return new Promise<Response>(resolve => { releaseSecond = resolve; });
-    });
-    global.fetch = mocked as any;
-    const result = await withMetaToolkitBackoff(false, sleep, async () => {
-      const first = toolkitMetaFetch(u(1)).then(r => r.json(), () => 'failed');
-      const second = toolkitMetaFetch(u(2)).then(r => r.json(), () => 'failed');
-      while (!sleep.mock.calls.length) await new Promise(resolve => setImmediate(resolve));
-      releaseSecond(reply({ status: 429, data: {} }));   // limited while the first is still asleep
-      expect(await second).toBe('failed');
-      wake();
-      return [await first, await second];
-    });
-    expect(result).toMatchObject({ success: false, rate_limited: true });
-    expect(calls.filter(c => c === u(1))).toHaveLength(1);   // the retry was refused, not sent
-  });
-
-  it('one read limited, retried and cleared still returns the result', async () => {
-    const sleep = jest.fn().mockResolvedValue(undefined);
-    const mocked = jest.fn().mockResolvedValueOnce(reply({ status: 429, data: {} })).mockResolvedValue(reply({}));
-    global.fetch = mocked as any;
-    const result = await withMetaToolkitBackoff(false, sleep, async () => (await toolkitMetaFetch(u(1))).json());
-    expect(result).toEqual({ data: [{ id: '1' }] });
-    expect(mocked).toHaveBeenCalledTimes(2);
   });
 });

@@ -291,6 +291,10 @@ export interface User {
   zomaSignupReceipt?: { path: 'web' | 'mcp'; codeId: string | null };
   /** How many of this account's API keys were reported to the measurement service (capped, so a loop of mints cannot inflate the count). */
   zomaLiveKeysReported?: number;
+  /** Set once, when a new Zoma account's first OAuth or device connection is reported. */
+  zomaFirstConnectionReportedAt?: string | null;
+  /** Set once, when an account's first device setup is reported. */
+  zomaDeviceConnectionReportedAt?: string | null;
   userId: string;
   email: string;
   password: string;

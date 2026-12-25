@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'crypto';
 import { getJwtSecret } from '../config/jwt';
 import { zomaDatabricksLaunchEnabled } from './zomaOpenWindow';
-import { safeTrackingCode } from './signupTrackingCode';
+import { safeAiSource, safeTrackingCode } from './signupTrackingCode';
 import { safeAdVisitId } from './zomaAdVisitId';
 
 // Domain-separated from login tokens. The consent page already forwards signupIntent.
@@ -14,15 +14,14 @@ const signature = (payload: string) => createHmac('sha256', getJwtSecret()).upda
 const DATABRICKS_MARKER = 'db';
 /** An ad visitor's intent is `<expiry>.v<visitor ID without dashes>.<mac>` (zomaAdVisitId.ts), the mac covering the marker. */
 const AD_VISIT_MARKER = /^v([0-9a-f]{8})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{12})$/;
-export function mintZomaSignupIntent(opts: { databricks?: boolean; adVisitId?: string } = {}): string {
+/** The AI product that sent the visitor, as a last segment before the mac: `f<word>`. Absent from every other intent, whose form is unchanged. */
+const AI_SOURCE_MARKER = /^f([a-z]{2,10})$/;
+export function mintZomaSignupIntent(opts: { databricks?: boolean; adVisitId?: string; aiSource?: string } = {}): string {
   const expiry = String(Math.floor(Date.now() / 1000) + 3600);
   const adVisitId = safeAdVisitId(opts.adVisitId);
-  if (!opts.databricks && adVisitId) {
-    const payload = `${expiry}.v${adVisitId.replace(/-/g, '')}`;
-    return `${payload}.${signature(payload)}`;
-  }
-  if (!opts.databricks) return `${expiry}.${signature(expiry)}`;
-  const payload = `${expiry}.${DATABRICKS_MARKER}`;
+  const aiSource = safeAiSource(opts.aiSource);
+  const marker = opts.databricks ? DATABRICKS_MARKER : adVisitId ? `v${adVisitId.replace(/-/g, '')}` : undefined;
+  const payload = [expiry, ...(marker ? [marker] : []), ...(aiSource ? [`f${aiSource}`] : [])].join('.');
   return `${payload}.${signature(payload)}`;
 }
 
@@ -41,9 +40,13 @@ export function mintSignupIntent(product: SignupProduct): string {
 }
 
 /** The signed intent's content, or null when it is forged, malformed, expired or an unknown product. */
-function readSignupIntent(intent: unknown): { product: SignupProduct; databricks: boolean; adVisitId?: string } | null {
+function readSignupIntent(intent: unknown): { product: SignupProduct; databricks: boolean; adVisitId?: string; aiSource?: string } | null {
   if (typeof intent !== 'string' || intent.length > 100) return null;
   const parts = intent.split('.');
+  // The AI source segment is taken out first; what is left has the forms described above. The mac covers all of it.
+  const source = parts.length >= 3 ? parts[parts.length - 2].match(AI_SOURCE_MARKER)?.[1] : undefined;
+  const payload = parts.slice(0, -1).join('.');
+  if (source) parts.splice(-2, 1);
   const marker = parts.length === 3 ? parts[1] : undefined;
   const adVisit = marker?.match(AD_VISIT_MARKER);
   if (parts.length !== 2 && marker !== DATABRICKS_MARKER && marker !== AGENTSUITE_MARKER && !adVisit) return null;
@@ -53,11 +56,11 @@ function readSignupIntent(intent: unknown): { product: SignupProduct; databricks
   const expiry = parts[0];
   const mac = parts[parts.length - 1];
   if (!/^\d+$/.test(expiry) || !mac || Number(expiry) <= Date.now() / 1000) return null;
-  const expected = Buffer.from(signature(marker ? `${expiry}.${marker}` : expiry));
+  const expected = Buffer.from(signature(payload));
   const actual = Buffer.from(mac);
   if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
   const adVisitId = adVisit ? safeAdVisitId(adVisit.slice(1).join('-')) : undefined;
-  return { product: marker === AGENTSUITE_MARKER ? 'agentsuite' : 'zoma', databricks, ...(adVisitId ? { adVisitId } : {}) };
+  return { product: marker === AGENTSUITE_MARKER ? 'agentsuite' : 'zoma', databricks, ...(adVisitId ? { adVisitId } : {}), ...(source ? { aiSource: source } : {}) };
 }
 
 function readZomaSignupIntent(intent: unknown): { databricks: boolean } | null {
@@ -88,6 +91,11 @@ export function signupIntentAdVisitId(intent: unknown): string | undefined {
   return readSignupIntent(intent)?.adVisitId;
 }
 
+/** The AI product a valid signed Zoma intent carries, or undefined. */
+export function signupIntentAiSource(intent: unknown): string | undefined {
+  return readSignupIntent(intent)?.aiSource;
+}
+
 export function isZomaSignup(body: { signupProduct?: unknown; signupIntent?: unknown }): boolean {
   if (body.signupProduct === 'zoma') return true;
   return hasValidZomaSignupIntent(body.signupIntent);
@@ -106,13 +114,14 @@ export function encodeGoogleOAuthState(portal: GooglePortal, signupIntent?: unkn
   return portal;
 }
 
-export function parseGoogleOAuthState(state: unknown): { portal: GooglePortal; zomaSignup: boolean; databricksSignup?: true; trackingCode?: string; adVisitId?: string } {
+export function parseGoogleOAuthState(state: unknown): { portal: GooglePortal; zomaSignup: boolean; databricksSignup?: true; trackingCode?: string; adVisitId?: string; aiSource?: string } {
   const raw = typeof state === 'string' ? state : '';
   const [head, intent, code, extra] = raw.split(STATE_SEPARATOR);
   const portal: GooglePortal = head === 'customer' || head === 'genius' ? head : 'partner';
   const trackingCode = safeTrackingCode(code);
   const zomaSignup = portal === 'customer' && extra === undefined && (code === undefined || !!trackingCode) && hasValidZomaSignupIntent(intent);
   const adVisitId = zomaSignup ? signupIntentAdVisitId(intent) : undefined;
+  const aiSource = zomaSignup ? signupIntentAiSource(intent) : undefined;
   // ENG-2781: only present when true, so every other state parses to exactly what it always did.
-  return { portal, zomaSignup, ...(zomaSignup && trackingCode ? { trackingCode } : {}), ...(zomaSignup && isDatabricksSignupIntent(intent) ? { databricksSignup: true as const } : {}), ...(adVisitId ? { adVisitId } : {}) };
+  return { portal, zomaSignup, ...(zomaSignup && trackingCode ? { trackingCode } : {}), ...(zomaSignup && isDatabricksSignupIntent(intent) ? { databricksSignup: true as const } : {}), ...(adVisitId ? { adVisitId } : {}), ...(aiSource ? { aiSource } : {}) };
 }

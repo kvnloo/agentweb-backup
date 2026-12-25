@@ -14,6 +14,7 @@ import {
   type ZomaStage,
 } from './journeyAttribution';
 import { identifyJourney, trackJourney, type JourneyEvent } from './journeyTracking';
+import { recordSignupMilestone } from './signupAttributionService';
 
 function warn(op: string, error: unknown) {
   console.warn(`[journey] ${op} failed (ignored):`, error instanceof Error ? error.message : String(error));
@@ -51,6 +52,15 @@ const STAGE_FOR_EVENT: Partial<Record<JourneyEvent, ZomaStage>> = {
   first_write: 'first_write',
   // ENG-2902: only from verifyZomaFirstAds, after the provider check proves a Zoma-approved go-live + lifetime impressions >= 1.
   ad_live: 'ad_live',
+};
+
+/** The steps the measurement service is told about, in its words. Sent the first time an account gets there, from now on only. */
+const REPORTED_MILESTONES: Partial<Record<JourneyEvent, string>> = {
+  meta_connected: 'ad_account_connected',
+  google_connected: 'ad_account_connected',
+  first_read: 'first_report_run',
+  first_write: 'first_change_made',
+  ad_live: 'first_ad_live',
 };
 
 /**
@@ -91,6 +101,16 @@ export async function zomaMilestone(
       warn(`milestone ${event}`, error);
     }
   }
+  if (event === 'meta_connected' || event === 'google_connected') {
+    firstTime = false;
+    try {
+      firstTime = await journeyAttribution.markFirstAdAccount(userId, advanced);
+    } catch (error) {
+      warn(`first ad account ${event}`, error);
+    }
+  }
+  const reported = REPORTED_MILESTONES[event];
+  if (reported && firstTime) void recordSignupMilestone({ accountId: userId, name: reported });
   if (opts.emit === 'always' || (opts.emit === 'if_advanced' && firstTime)) await trackJourney({ userId }, event, opts.props);
 }
 

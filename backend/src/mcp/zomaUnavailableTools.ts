@@ -1,14 +1,13 @@
 /**
- * ENG-3226: Zoma tools that cannot work for a customer today, on any client (Claude, ChatGPT, Codex,
- * Cursor, Databricks). They are left off tools/list and refused before any Meta call or metering.
+ * ENG-3226: Zoma tools a caller cannot use today. They are left off tools/list and refused before any Meta call or
+ * metering.
  *
  *   - Product catalogs, feeds, product sets, catalog event sources and business Pages: every one of
  *     these first reads the ad account's Business portfolio (readBusinessCatalogs, or the business's
  *     owned_pages), which Meta allows only with the business_management permission; product and catalog
- *     writes also need catalog_management. Both are at Standard access on the AgentWeb Meta app (only people
- *     with a role on the app can grant them) until Meta App Review grants Advanced access. So these tools are
- *     on only where zomaCatalogAccess.ts says so: AgentWeb admins (who record the App Review screencast), or
- *     everyone once ZOMA_META_CATALOGS=on. For everyone else they stay hidden and refused.
+ *     writes also need catalog_management. Meta App Review granted both on 2026-12-25. zomaCatalogAccess.ts
+ *     decides who gets them: everyone, except callers from an app directory still reviewing Zoma, and only
+ *     admins and flagged users while ZOMA_META_CATALOGS=off.
  *   - ads_library_search: Meta refuses it unless the person calling has a role on the Meta app
  *     ("App role required", code 10, subcode 2332004), and the Ad Library API only covers political/issue ads
  *     and ads delivered to the UK/EU. No customer can use it, so it is always unavailable.
@@ -67,13 +66,13 @@ export function isCatalogGatedTool(toolName: string): boolean {
 }
 
 const CATALOG_UNAVAILABLE =
-  'Product catalogs, product feeds and business Pages are not available in Zoma yet: Meta has not given Zoma ' +
-  'the permission they need. Nothing was read or changed. Campaigns, ad sets, ads, audiences, pixels and reports work as usual.';
+  'Product catalogs, product feeds and business Pages are not available in this app yet. ' +
+  'Nothing was read or changed. Campaigns, ad sets, ads, audiences, pixels and reports work as usual.';
 const AD_LIBRARY_UNAVAILABLE = 'Meta Ad Library search (competitor ads) is not available in Zoma yet. Nothing was searched.';
 
 /**
  * The refusal for a call to an unavailable tool (null when the tool is available). `catalogsEnabled` is
- * metaCatalogsEnabledForUserId for the caller; without it the catalog tools are unavailable.
+ * metaCatalogsOfferedTo for the caller; without it the catalog tools are unavailable.
  */
 export function zomaUnavailableToolMessage(toolName: string, catalogsEnabled = false): string | null {
   if (CATALOG_SET.has(toolName)) return catalogsEnabled ? null : CATALOG_UNAVAILABLE;

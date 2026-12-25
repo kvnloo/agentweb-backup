@@ -17,7 +17,7 @@ import { SIGNAL_READ_DEFINITIONS } from './metaToolkitSignals';
 import { metaToolRegistry } from '../emma/metaTools';
 import type { McpToolRegistry } from './server/registry';
 import { isZomaTool, zomaToolDefinitions } from './zomaToolDefinitions';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { isMetaAccountScopeRefusal } from '../services/metaService';
 import { GUARDED_WRITE_ACTIONS, GUARDED_WRITE_ENTITIES, LIFECYCLE_WRITE_ACTIONS } from './metaToolkitWriteSurface';
 import { isMetaHealthTool, META_HEALTH_TOOL_DEFINITIONS } from './metaToolkitHealth';
@@ -280,7 +280,16 @@ export function assertMetaToolkitV1Call(name: string, args: any): void {
   if (args && args.client_id !== undefined) {
     throw new MetaToolkitRefusal('client_id is not available to external Meta Toolkit callers.');
   }
-  if (name !== 'call_meta_marketing_api') return;
+  if (name !== 'call_meta_marketing_api') {
+    // ENG-3730: `since` or `campaign_id` was ignored, so the answer covered other days or the whole account.
+    const unused = unusedArgs(args, ['limit', ...Object.keys(metaToolRegistry.getTool(name)?.definition.inputSchema.properties ?? {})]);
+    if (unused.length) throw new MetaToolkitRefusal(`${name} does not take ${unused.join(', ')}.`);
+    const bareId = (id: unknown) => String(id ?? '').trim().replace(/^act_/, '');
+    if (args?.object_type === 'account' && args.object_id && bareId(args.object_id) !== bareId(args.account_id)) {
+      throw new MetaToolkitRefusal('object_type account reports on the whole account. For one campaign, ad set or ad, send its object_type with object_id.');
+    }
+    return;
+  }
 
   const entity = String(args?.entity_type ?? '');
   const action = String(args?.action ?? '');

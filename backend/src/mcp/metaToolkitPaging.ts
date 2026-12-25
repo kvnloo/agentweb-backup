@@ -30,6 +30,20 @@ export async function readAllPages(
   return { ...first, data, paging: last.paging };
 }
 
+/** Whether the next page Meta offers has any rows. True when that cannot be told: a list is never called complete on a guess. */
+export async function hasRowsAfter(
+  read: (path: string, params: Record<string, string>) => Promise<any>, path: string, paging: any,
+): Promise<boolean> {
+  const after = paging?.cursors?.after || cursorOf(paging?.next);
+  if (typeof after !== 'string' || !after) return true;
+  try {
+    const next = await read(path, { fields: 'id', limit: '1', after });
+    return !Array.isArray(next?.data) || next.data.length > 0;
+  } catch {
+    return true;
+  }
+}
+
 /** ENG-3712: one Meta read per catalog of the business, for every catalog it has. */
 const READS_AT_A_TIME = 5;
 /** Leaves room for the reads before it: many agents stop waiting for a tool after 60 seconds. */

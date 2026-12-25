@@ -256,7 +256,7 @@ describe('AD_CREATIVE CREATE', () => {
   it('refuses a creative with no media and an unready video', async () => {
     await expect(executeMetaToolkitCreative(USER, call('CREATE', base), deps())).rejects.toThrow(/needs the media/);
     const d = deps({ videoStatus: jest.fn().mockResolvedValue({ status: 'processing' }) });
-    const r = await executeMetaToolkitCreative(USER, call('CREATE', { ...base, video_id: '1', image_url: 'https://cdn.x/t.jpg' }), d);
+    const r = await executeMetaToolkitCreative(USER, call('CREATE', { ...base, video_id: '1', image_url: 'https://cdn.x/t.jpg', call_to_action_type: 'LEARN_MORE' }), d);
     expect((r as any).status).toBe('VIDEO_NOT_READY');
     expect(d.dispatch).not.toHaveBeenCalled();
   });

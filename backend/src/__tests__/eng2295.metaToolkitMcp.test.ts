@@ -15,8 +15,9 @@ const mockAuthenticate = jest.fn();
 const mockHandle = jest.fn();
 const mockManifest = jest.fn((..._args: any[]) => [{ name: 'meta_get_insights', inputSchema: { type: 'object' } }]);
 
+const mockPageRead = jest.fn().mockResolvedValue('');
 const mockToolListRead = jest.fn(async (..._args: any[]) => undefined);
-jest.mock('../services/signupAttributionService', () => ({ recordToolListRead: (...a: any[]) => mockToolListRead(...a) }));
+jest.mock('../services/signupAttributionService', () => ({ recordToolListRead: (...a: any[]) => mockToolListRead(...a), recordAgentPageRead: (...a: any[]) => mockPageRead(...a) }));
 
 jest.mock('../mcp/metaToolkitGateway', () => ({
   authenticateMetaToolkitCaller: (...a: any[]) => mockAuthenticate(...a),
@@ -248,10 +249,11 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
       { name: 'list_meta_ads_campaigns', inputSchema: { type: 'object' } },
       { name: 'meta_ads_write', inputSchema: { type: 'object', properties: { confirm: { type: 'boolean' } } } as { type: string } },
       { name: 'meta_list_catalogs', inputSchema: { type: 'object' } },
+      { name: 'ads_library_search', inputSchema: { type: 'object' } },
     ]);
     const res = await rpc({ jsonrpc: '2.0', id: 9, method: 'tools/list' }, 'Bearer t').expect(200);
     // Every tool other clients get (minus ones no customer can use); confirming tools also take approval_code.
-    expect(res.body.result.tools.map((t: { name: string }) => t.name)).toEqual(['list_meta_ads_campaigns', 'meta_ads_write']);
+    expect(res.body.result.tools.map((t: { name: string }) => t.name)).toEqual(['list_meta_ads_campaigns', 'meta_ads_write', 'meta_list_catalogs']);
     expect(res.body.result.tools[0].annotations.readOnlyHint).toBe(true);
     expect(res.body.result.tools[1].inputSchema.properties.approval_code).toEqual(expect.objectContaining({ type: 'string' }));
   });
@@ -327,6 +329,18 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     expect(res.body.error.code).toBe(-32602);
     expect(mockHandle).not.toHaveBeenCalled();
     await request(app).get('/api/meta-toolkit/mcp').expect(405);
+  });
+
+  it('records a read of each agent guide and adds the returned text at its end, uncached; with no text the guide is unchanged', async () => {
+    const plain = await request(app).get('/api/meta-toolkit/skill.md').expect(200);
+    mockPageRead.mockClear();
+    mockPageRead.mockResolvedValueOnce('CODE-1').mockResolvedValueOnce('CODE-2');
+    const skill = await request(app).get('/api/meta-toolkit/skill.md').expect(200);
+    const reference = await request(app).get('/api/meta-toolkit/reference.md').expect(200);
+    expect(mockPageRead.mock.calls.map(([c]) => [c.kind, c.page])).toEqual([['agent', '/api/meta-toolkit/skill.md'], ['docs', '/api/meta-toolkit/reference.md']]);
+    expect(skill.text).toBe(`${plain.text.trimEnd()}\n\nCODE-1\n`);
+    expect(skill.headers['cache-control']).toBe('no-store');
+    expect(reference.text.endsWith('\n\nCODE-2\n')).toBe(true);
   });
 
   it('ENG-2303 P5: serves the agent skill guide publicly as markdown', async () => {

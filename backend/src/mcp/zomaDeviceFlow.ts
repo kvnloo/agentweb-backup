@@ -29,6 +29,7 @@
  */
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
+import { META_CATALOG_STATE } from './zomaCatalogAccess';
 import { v4 as uuidv4 } from 'uuid';
 import { mcpOAuthService } from './oauth/oauthService';
 import { getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } from './oauth/authChallenge';
@@ -74,8 +75,10 @@ import { getJwtSecret } from '../config/jwt';
 import type { MetaFinalizeResult, MetaAdAccountSelection } from '../services/metaOAuthFinalize';
 import { MCP_CONSENT_SIGNUP_SOURCE, validateRef, validateChoice, ZOMA_DEVICE_OAUTH_CLIENT_ID } from '../services/journeyAttribution';
 import { aliasJourney, anonymousSetupId, trackJourney } from '../services/journeyTracking';
-import { safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
+import { AI_SOURCE_PARAM, safeAiSource, safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import { AD_VISIT_PARAM, safeAdVisitId } from '../services/zomaAdVisitId';
+import { recordSignupConnection } from '../services/signupAttributionService';
+import { zomaConnectionId } from '../services/zomaConnectionId';
 import { noteProductUse, noteSignup, zomaMilestone } from '../services/journeyMilestones';
 import { ZOMA_AGENT_CONTINUES } from './zomaPageText';
 import { clearZomaConnectFailure, defaultZomaConnectFailureStore, isSpentAuthorizationCode, noteZomaConnectFailure, type ZomaConnectFailureStore } from './zomaConnectFailure';
@@ -100,11 +103,12 @@ export const ZOMA_ADS_EXPERIENCE_PATH = '/api/zoma/ads-experience';
 /**
  * ENG-3134: the Meta connect link zoma_status hands an MCP-connected user. Its callback finishes
  * on Zoma's own pages (completeMetaConnect), not the AgentWeb portal. `chainIat` (ENG-2840) is
- * passed only when one of those pages re-issues the link.
+ * passed only when one of those pages re-issues the link. `catalogs`: the link also asks for the product catalog
+ * permissions (a catalog tool's reconnect link).
  */
-export async function buildZomaMcpMetaConnectUrl(userId: string, chainIat?: number): Promise<string> {
+export async function buildZomaMcpMetaConnectUrl(userId: string, chainIat?: number, catalogs = false): Promise<string> {
   const { buildMetaConnectUrl } = await import('../services/metaConnectUrl');
-  return buildMetaConnectUrl(userId, 'marketing', zomaMcpStateClaims('meta', chainIat));
+  return buildMetaConnectUrl(userId, 'marketing', { ...zomaMcpStateClaims('meta', chainIat), ...(catalogs ? META_CATALOG_STATE : {}) });
 }
 
 /** ENG-3134: what to say to the agent once a browser step is finished. */
@@ -121,7 +125,7 @@ export interface ZomaDeviceFlowDeps {
   /** Meta connect URL whose signed state carries `zoma: deviceId` (routes the callback to Zoma). */
   mintMetaLink: (userId: string, deviceId: string) => Promise<string>;
   /** ENG-3134: Meta connect URL for an MCP-connected user (state `zoma: ZOMA_MCP_SETUP`); defaults to buildZomaMcpMetaConnectUrl. */
-  mintMcpMetaLink?: (userId: string, chainIat?: number) => Promise<string>;
+  mintMcpMetaLink?: (userId: string, chainIat?: number, catalogs?: boolean) => Promise<string>;
   mintPaymentLink: (userId: string, urls: { successUrl: string; cancelUrl: string }) => Promise<string>;
   ensureClient: (redirectUri: string) => Promise<void>;
   consumeAuthCode: (code: string, redirectUri: string, verifier: string) => Promise<{ userId: string } | null>;
@@ -151,7 +155,7 @@ export const defaultZomaDeviceFlowDeps: ZomaDeviceFlowDeps = {
     const { buildMetaConnectUrl } = await import('../services/metaConnectUrl');
     return buildMetaConnectUrl(userId, 'marketing', { zoma: deviceId });
   },
-  mintMcpMetaLink: (userId, chainIat) => buildZomaMcpMetaConnectUrl(userId, chainIat),
+  mintMcpMetaLink: buildZomaMcpMetaConnectUrl,
   connectFailures: defaultZomaConnectFailureStore,
   mintPaymentLink: (userId, urls) => createZomaPaymentSetupLink(userId, urls),
   ensureClient: (redirectUri) => mcpOAuthService.ensureFirstPartyClient(ZOMA_DEVICE_CLIENT_ID, ZOMA_DEVICE_CLIENT_NAME, redirectUri),
@@ -236,13 +240,14 @@ const mcpUrl = (deps: ZomaDeviceFlowDeps) => `${deps.backendUrl().replace(/\/+$/
 
 // ─── 1. Start ─────────────────────────────────────────────────────────────────
 
-export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlowDeps, opts: { ref?: unknown; chose?: unknown; trackingCode?: unknown; adVisitId?: unknown } = {}) {
+export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlowDeps, opts: { ref?: unknown; chose?: unknown; trackingCode?: unknown; adVisitId?: unknown; aiSource?: unknown } = {}) {
   const now = deps.now();
   const ref = validateRef(opts.ref);
   const chose = validateChoice(opts.chose);
   // Optional sign-up tracking code: only a safe token is kept; anything else is dropped and setup starts anyway.
   const trackingCode = safeTrackingCode(opts.trackingCode);
   const adVisitId = safeAdVisitId(opts.adVisitId);
+  const aiSource = safeAiSource(opts.aiSource);
   for (let attempt = 0; attempt < 5; attempt++) {
     const deviceCode = crypto.randomBytes(32).toString('base64url');
     const userCode = newUserCode();
@@ -260,6 +265,7 @@ export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlo
       ...(chose ? { chose } : {}),
       ...(trackingCode ? { trackingCode } : {}),
       ...(adVisitId ? { adVisitId } : {}),
+      ...(aiSource ? { aiSource } : {}),
     });
     if (!created) continue; // user_code collision
     await track(deps, deviceId, undefined, 'setup_started', 'ok');
@@ -321,6 +327,8 @@ export async function beginVerification(rawUserCode: unknown, deps: ZomaDeviceFl
   if (trackingCode) authorize.searchParams.set(TRACKING_CODE_PARAM, trackingCode);
   const adVisitId = safeAdVisitId(device.adVisitId);
   if (adVisitId) authorize.searchParams.set(AD_VISIT_PARAM, adVisitId);
+  const aiSource = safeAiSource(device.aiSource);
+  if (aiSource) authorize.searchParams.set(AI_SOURCE_PARAM, aiSource);
   return { ok: true, redirect: authorize.toString() };
 }
 
@@ -611,7 +619,12 @@ export async function completeMetaConnect(
   const claims = deps.verifyMetaState(params.state);
   if (claims?.zoma === ZOMA_MCP_SETUP && typeof claims.userId === 'string' && claims.userId) {
     if (!zomaStateIsFor('meta', claims)) return refusedMetaState('other_platform_state', claims.userId);
-    return completeMcpMetaConnect(claims.userId, zomaChainIat(claims), params, deps);
+    // A link that asked for catalogs is re-issued as one, so trying again does not lose the catalog permissions.
+    const mint = deps.mintMcpMetaLink ?? buildZomaMcpMetaConnectUrl;
+    const linkDeps = claims.catalogs === META_CATALOG_STATE.catalogs
+      ? { ...deps, mintMcpMetaLink: (userId: string, chainIat?: number) => mint(userId, chainIat, true) }
+      : deps;
+    return completeMcpMetaConnect(claims.userId, zomaChainIat(claims), params, linkDeps);
   }
   const deviceId = typeof claims?.zoma === 'string' && /^[0-9a-f]{64}$/.test(claims.zoma) ? claims.zoma : null;
   if (!claims || !deviceId || typeof claims.userId !== 'string' || !claims.userId) {
@@ -1077,7 +1090,8 @@ async function pollDevice(device: ZomaDeviceRecord, deps: ZomaDeviceFlowDeps, an
     await noteProductUse(userId, 'zoma');
     await zomaMilestone(userId, 'card_saved', { emit: 'if_advanced', requireZoma: true, props: { product: 'zoma', source: 'readiness' } });
     await zomaMilestone(userId, 'connected', { emit: 'always', props: { product: 'zoma', path: 'zoma_device' } });
-  })();
+    await recordSignupConnection({ accountId: userId, keyId: zomaConnectionId({ userId }), firstDevice: true });
+  })().catch((error) => console.warn('[zoma] connection bookkeeping failed:', error instanceof Error ? error.name : 'UnknownError'));
   return {
     status: 200,
     body: {

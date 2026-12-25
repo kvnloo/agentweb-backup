@@ -30,8 +30,8 @@ jest.mock('../services/db', () => ({ userDb: {
 } }));
 import { metaCatalogsEnabledForUserId } from '../mcp/zomaCatalogAccess';
 test('catalog access is scoped to the linked user', async () => {
-  await expect(metaCatalogsEnabledForUserId('u1', {})).resolves.toBe(true);
-  await expect(metaCatalogsEnabledForUserId('other', {})).resolves.toBe(false);
+  await expect(metaCatalogsEnabledForUserId('u1', { ZOMA_META_CATALOGS: 'off' })).resolves.toBe(true);
+  await expect(metaCatalogsEnabledForUserId('other', { ZOMA_META_CATALOGS: 'off' })).resolves.toBe(false);
 });
 jest.mock('../services/connectedAccountsDb', () => ({
   getAccountsByUserId: async () => [],

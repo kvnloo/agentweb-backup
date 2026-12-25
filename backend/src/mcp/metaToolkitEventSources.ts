@@ -18,6 +18,7 @@
  */
 import { getJwtSecret } from '../config/jwt';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
+import { redactMetaToken } from '../utils/metaReadErrorClass';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { readAllPages, readForEach } from './metaToolkitPaging';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
@@ -143,7 +144,8 @@ const defaultDeps: MetaEventSourceDeps = {
   tokenOutcomes: new Map(),
 };
 
-const metaMessage = (error: any) => String(error?.metaError?.message || error?.message || 'Meta request failed');
+// Redacted here: some of these texts go into an answer with success true, where the gateway doesn't (ENG-3728).
+const metaMessage = (error: any) => redactMetaToken(String(error?.metaError?.message || error?.message || 'Meta request failed'));
 const numericId = (v: unknown) => /^\d+$/.test(String(v ?? ''));
 const list = (res: any): any[] => requireMetaRows(res, 'Could not read from Meta: Meta request failed. Nothing was changed.');
 

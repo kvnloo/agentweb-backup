@@ -124,27 +124,65 @@ export function resolveSplitAdsToolCall(name: string, args: any): string | null 
 
 /** Where a client may put the id a Meta read is about: its own argument, or Meta's name for it (our answers use that too). */
 const META_READ_IDS: Array<[id: string, names: string[]]> = [
-  ['campaign_id', ['campaign_id']],
-  ['ad_set_id', ['ad_set_id', 'adset_id']],
-  ['ad_id', ['ad_id']],
+  ['campaign_id', ['campaign_id', 'campaign_ids']],
+  ['ad_set_id', ['ad_set_id', 'adset_id', 'ad_set_ids', 'adset_ids']],
+  ['ad_id', ['ad_id', 'ad_ids']],
 ];
+/** The id a GET or PREVIEW of this entity is about, so a plain `id` can only mean this one. */
+const META_OWN_ID: Record<string, string> = { CAMPAIGN: 'campaign_id', AD_SET: 'ad_set_id', AD: 'ad_id' };
+/** The ids a LIST looks at (agentModeService.ts manageMetaAds*). An AD_CREATIVE LIST answers campaign_id with a warning. */
+const META_LIST_IDS: Record<string, string[]> = {
+  CAMPAIGN: ['campaign_id'], AD_SET: ['campaign_id', 'ad_set_id'], AD: ['campaign_id', 'ad_set_id'], AD_CREATIVE: ['campaign_id', 'ad_set_id'],
+};
+/** Filters a client may expect from a LIST, which has none (ENG-3729). `limit` and `fields` don't change which rows are meant. */
+const META_LIST_NO_FILTERS = ['status', 'effective_status', 'configured_status', 'filtering'];
+
+/** A read's params as an object. Some clients send it as JSON text, which the read ignored (ENG-3727). */
+function metaReadParams(params: unknown): Record<string, any> {
+  let value = params;
+  if (typeof value === 'string' && value.trim()) {
+    try { value = JSON.parse(value); } catch { value = []; }
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new MetaToolkitRefusal('params must be an object, such as {"creative_id": "123"}, not text.');
+  }
+  return value && typeof value === 'object' ? value : {};
+}
 
 /**
- * ENG-3724: the arguments of a Meta read with campaign_id, ad_set_id and ad_id where the read looks for them. An id inside
- * params, or named adset_id, was ignored, so the answer covered the whole account. Any other tool or action is unchanged.
+ * ENG-3724, ENG-3727: the arguments of a Meta read with campaign_id, ad_set_id and ad_id where the read looks for them. An id
+ * it doesn't look at was ignored, so the answer covered the whole account. So was a filter (ENG-3729). Any other tool or action is unchanged.
  */
 export function withMetaReadIds<T extends Record<string, any> | undefined>(legacyTool: string, args: T): T {
   if (legacyTool !== META_MARKETING_API_TOOL || !args || !BY_NAME.get(META_ADS_READ_TOOL)?.actions.includes(String(args.action ?? ''))) return args;
-  const params = args.params && typeof args.params === 'object' ? args.params : {};
-  const found: Record<string, string> = {};
-  for (const [id, names] of META_READ_IDS) {
+  const params = metaReadParams(args.params);
+  const entity = String(args.entity_type ?? '');
+  const ownId = args.action === 'GET' || args.action === 'PREVIEW' ? META_OWN_ID[entity] : undefined;
+  const sentIds = (id: string, names: string[]): string[] => {
     const sent = names.flatMap((n) => [args[n], params[n]]).flat().filter((v) => v !== undefined && v !== null && v !== '' && v !== false);
     if (!sent.every((v) => typeof v === 'string' || typeof v === 'number')) throw new MetaToolkitRefusal(`${id} must be one id, as text.`);
-    const ids = [...new Set(sent.map((v) => String(v).trim()))];
+    return [...new Set(sent.map((v) => String(v).trim()))];
+  };
+  const found: Record<string, string> = {};
+  for (const [id, names] of META_READ_IDS) {
+    const ids = sentIds(id, id === ownId ? [...names, 'id'] : names);
     if (ids.length > 1) throw new MetaToolkitRefusal(`A Meta read takes one ${id}, and this call has ${ids.length} different ones. Make one call for each.`);
     if (ids.length) [found[id]] = ids;
   }
-  return { ...args, ...found };
+  const listIds = args.action === 'LIST' ? META_LIST_IDS[entity] : undefined;
+  const filter = listIds && META_LIST_NO_FILTERS.find((name) => [args[name], params[name]].flat().some((v) => v !== undefined && v !== null && v !== '' && v !== false));
+  if (filter) throw new MetaToolkitRefusal(`${entity} LIST doesn't filter by ${filter}. Send it without ${filter} and pick from the answer.`);
+  // Without an id it looks at, the list is the whole account's.
+  if (listIds && !listIds.some((id) => id in found)) {
+    const [unused] = Object.keys(found);
+    if (unused) {
+      const owner = Object.keys(META_OWN_ID).find((e) => META_OWN_ID[e] === unused);
+      throw new MetaToolkitRefusal(`${entity} LIST can't be narrowed by ${unused}. To read that one, use entity_type ${owner} with action GET.`);
+    }
+    const bare = (id: unknown) => String(id ?? '').replace(/^act_/, '');
+    if (sentIds('id', ['id']).some((id) => bare(id) !== bare(args.account_id))) {
+      throw new MetaToolkitRefusal(`${entity} LIST can't tell what id is. Send it as ${listIds.join(' or ')}.`);
+    }
+  }
+  return { ...args, ...(typeof args.params === 'string' ? { params } : {}), ...found };
 }
 
 /**
