@@ -5,7 +5,7 @@ import {
   flushZomaAdEvents, forgetAdVisit, onZomaAccountCreated, onZomaTrialPaid, recordAdVisit,
   type AdEventDeps, type AdVisit, type MetaEvent, type PendingEvent,
 } from '../zomaAdEvents';
-import { encodeGoogleOAuthState, hasValidZomaSignupIntent, mintZomaSignupIntent, parseGoogleOAuthState, signupIntentAdVisitId } from '../zomaSignupIntent';
+import { encodeGoogleOAuthState, hasValidZomaSignupIntent, mintZomaSignupIntent, parseGoogleOAuthState, signupIntentAdVisitId, signupIntentAiSource } from '../zomaSignupIntent';
 
 const VID = '3f2a9c1e-5b7d-4e8a-9c21-7d4e5f6a8b90';
 const DAY = 24 * 3600 * 1000;
@@ -23,7 +23,7 @@ function setup(enabled = true) {
   const user: { email: string; zomaAdVisit?: any } = { email: account.email };
   const clock = { now: Date.parse('2026-12-23T12:00:00Z') };
   const deps: AdEventDeps = {
-    enabled: () => enabled, now: () => clock.now,
+    enabled: () => enabled, now: () => clock.now, wait: async (ms) => { clock.now += ms; },
     users: { getUser: async () => user, setVisit: async (_id, v) => { user.zomaAdVisit = v; } },
     store: {
       saveVisit: async (v) => { visits.set(v.vid, v); },
@@ -96,6 +96,31 @@ describe('ZOMA ad events', () => {
     await expect(onZomaAccountCreated(account, t.deps)).resolves.toBe('error');
   });
 
+  it('saves the visit when the new account is not in the user index yet, and queues the sign-up once', async () => {
+    const t = setup();
+    await recordAdVisit(visitBody, req, t.deps);
+    const save = t.deps.users.setVisit;
+    const setVisit = jest.fn(save).mockRejectedValueOnce(new Error('not found')).mockRejectedValueOnce(new Error('not found'));
+    t.deps.users.setVisit = setVisit;
+    expect(await onZomaAccountCreated(account, t.deps)).toBe('queued');
+    expect(setVisit).toHaveBeenCalledTimes(3);
+    expect(t.box.size).toBe(1);
+    expect(await onZomaTrialPaid('42', 100, t.deps)).toBe('queued');
+  });
+
+  it('gives up on the visit after four tries, logs it, and keeps the sign-up event', async () => {
+    const t = setup();
+    await recordAdVisit(visitBody, req, t.deps);
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const setVisit = jest.fn(async () => { throw new Error('not found'); });
+    t.deps.users.setVisit = setVisit;
+    expect(await onZomaAccountCreated(account, t.deps)).toBe('error');
+    expect(setVisit).toHaveBeenCalledTimes(4);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(t.box.has('zoma_reg_42')).toBe(true);
+    warn.mockRestore();
+  });
+
   it('retries a Meta outage or a bad token later, sends once, and keeps the token out of the URL', async () => {
     const t = setup();
     await recordAdVisit(visitBody, req, t.deps);
@@ -151,6 +176,18 @@ describe('the signed sign-up intent carries the ad visitor ID', () => {
     const [expiry, marker, mac] = intent.split('.');
     expect(hasValidZomaSignupIntent(`${expiry}.${marker.replace('3f', '4f')}.${mac}`)).toBe(false);
     expect(hasValidZomaSignupIntent(`${expiry}.${mac}`)).toBe(false);
+  });
+  it('also carries the AI product that sent the visitor, alone or with the visitor ID, within the size limit', () => {
+    for (const opts of [{ aiSource: 'perplexity' }, { aiSource: 'perplexity', adVisitId: VID }]) {
+      const intent = mintZomaSignupIntent(opts);
+      expect(intent.length).toBeLessThanOrEqual(100);
+      expect(signupIntentAiSource(intent)).toBe('perplexity');
+      expect(signupIntentAdVisitId(intent)).toBe('adVisitId' in opts ? VID : undefined);
+      expect(parseGoogleOAuthState(encodeGoogleOAuthState('customer', intent))).toMatchObject({ zomaSignup: true, aiSource: 'perplexity' });
+      expect(hasValidZomaSignupIntent(intent.replace('fperplexity', 'fchatgpt'))).toBe(false);
+      expect(hasValidZomaSignupIntent(intent.replace('.fperplexity', ''))).toBe(false);
+    }
+    expect(mintZomaSignupIntent({ aiSource: 'not a word' }).split('.')).toHaveLength(2);
   });
   it('is unchanged without a valid ID', () => {
     expect(mintZomaSignupIntent({ adVisitId: 'nope' }).split('.')).toHaveLength(2);

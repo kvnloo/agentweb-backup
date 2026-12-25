@@ -53,4 +53,20 @@ describe('toolkitMetaExperimentGraph create target', () => {
     await expect(svc.toolkitMetaExperimentGraph('u1', '123', 'POST', 'act_456/ad_studies', {})).rejects.toThrow('Account mismatch.');
     expect(mockedAxios.request).not.toHaveBeenCalled();
   });
+
+  // ENG-3638: the failed-call row needs Meta's HTTP status; the axios error itself holds the token and is never passed on.
+  it.each([
+    ['toolkitMetaExperimentGraph', ['GET', '777', {}]],
+    ['writeToolkitMetaCatalogGraph', ['POST', '777', {}]],
+    ['readToolkitMetaCatalogGraph', ['777', {}]],
+    ['readToolkitMetaPagesGraph', ['me/accounts', {}]],
+    ['readToolkitMetaAccountGraph', ['', {}]],
+  ])('%s keeps the HTTP status of a refusal', async (method, args) => {
+    const refused = Object.assign(new Error('axios'), { config: { params: { access_token: 'tok' } }, response: { status: 403, data: { error: { code: 200, message: 'No permission' } } } });
+    (mockedAxios.get as any) = jest.fn().mockRejectedValue(refused);
+    (mockedAxios.request as any) = jest.fn().mockRejectedValue(refused);
+    const error = await svc[method]('u1', '123', ...args).catch((e: any) => e);
+    expect(error).toMatchObject({ message: 'No permission', status: 403, metaError: { code: 200 } });
+    expect(JSON.stringify({ ...error })).not.toContain('tok');
+  });
 });

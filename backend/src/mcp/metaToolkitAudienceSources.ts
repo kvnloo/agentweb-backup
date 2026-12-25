@@ -11,7 +11,7 @@
  * emails/phones never leave this module: callers get counts back, Meta gets hashes only.
  */
 import crypto from 'crypto';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 
 export const AUDIENCE_SOURCE_TYPES = ['customer_list', 'website', 'engagement', 'lookalike', 'external_provider'] as const;
 export type AudienceSourceType = (typeof AUDIENCE_SOURCE_TYPES)[number];
@@ -34,6 +34,8 @@ export interface AudienceSpec {
 export interface AudienceSource {
   type: AudienceSourceType;
   available: boolean;
+  /** ENG-3734: the settings `build` uses. Any other one is refused: ignored, it made the audience wider than asked. */
+  settings: readonly string[];
   build(source: Record<string, any>): AudienceSpec;
 }
 
@@ -54,6 +56,7 @@ const retentionSeconds = (value: unknown, max: number, fallback: number): number
 const customerList: AudienceSource = {
   type: 'customer_list',
   available: true,
+  settings: [],
   build: () => ({
     type: 'customer_list',
     createParams: { subtype: 'CUSTOM', customer_file_source: 'USER_PROVIDED_ONLY' },
@@ -64,6 +67,7 @@ const customerList: AudienceSource = {
 const website: AudienceSource = {
   type: 'website',
   available: true,
+  settings: ['pixel_id', 'retention_days', 'url_contains', 'event_name'],
   build: (source) => {
     const pixelId = numericId(source.pixel_id, 'pixel_id');
     const retention = retentionSeconds(source.retention_days, 180, 30);
@@ -102,6 +106,7 @@ const ENGAGEMENT_DEFAULT_EVENT: Record<string, string> = { page: 'page_engaged',
 const engagement: AudienceSource = {
   type: 'engagement',
   available: true,
+  settings: ['source_type', 'source_id', 'event', 'retention_days'],
   build: (source) => {
     const sourceType = String(source.source_type ?? '');
     if (!ENGAGEMENT_DEFAULT_EVENT[sourceType]) throw new MetaToolkitRefusal('source.source_type must be "page" (Facebook Page) or "ig_business" (Instagram account).');
@@ -130,6 +135,7 @@ const engagement: AudienceSource = {
 const lookalike: AudienceSource = {
   type: 'lookalike',
   available: true,
+  settings: ['origin_audience_id', 'country', 'ratio_percent'],
   build: (source) => {
     const origin = numericId(source.origin_audience_id, 'origin_audience_id');
     const country = String(source.country ?? '').trim().toUpperCase();
@@ -152,6 +158,7 @@ const lookalike: AudienceSource = {
 const externalProvider: AudienceSource = {
   type: 'external_provider',
   available: false,
+  settings: [],
   build: () => {
     throw new MetaToolkitRefusal('external_provider audiences are not available yet. Use customer_list, website, engagement or lookalike.');
   },
@@ -169,6 +176,10 @@ export function buildAudienceSpec(source: unknown): AudienceSpec {
   const s = source && typeof source === 'object' && !Array.isArray(source) ? (source as Record<string, any>) : {};
   const impl = AUDIENCE_SOURCES[String(s.type) as AudienceSourceType];
   if (!impl) throw new MetaToolkitRefusal(`source.type must be one of: ${AUDIENCE_SOURCE_TYPES.join(', ')}.`);
+  const unused = impl.available ? unusedArgs(s, ['type', ...impl.settings]) : [];
+  if (unused.length) {
+    throw new MetaToolkitRefusal(`A ${impl.type} source does not accept: ${unused.join(', ')}. It takes ${impl.settings.length ? `only: ${impl.settings.join(', ')}` : 'no other settings'}.`);
+  }
   return impl.build(s);
 }
 
@@ -182,9 +193,20 @@ export function normalizeEmail(raw: unknown): string | null {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) && v.length <= 254 ? v : null;
 }
 
+/** Country codes where the first 0 is part of the number abroad too: Italy, San Marino, Vatican City, Ivory Coast, Gabon, Congo. */
+const KEEPS_ZERO = /^(?:00)?(?:39|378|379|225|241|242)$/;
+
 /** Meta normalization: digits only, with country code, no leading zeros or '+'. Null when implausible. */
 export function normalizePhone(raw: unknown): string | null {
-  const v = String(raw ?? '').replace(/\D/g, '').replace(/^0+/, '');
+  const given = String(raw ?? '').trim();
+  if (given.length > 64) return null; // not a phone number; also keeps the patterns below fast
+  // ENG-3648: drop an extension, and the "(0)" of +44 (0)20 7946 0958, which is only dialled inside the country.
+  const text = given.replace(/\s*(?:ext(?:ension)?\.?|x|#)\s*\d{1,6}\s*$/i, '')
+    .replace(/^(.*\d.*?)\(0\)/, (all, before) => (KEEPS_ZERO.test(before.replace(/\D/g, '')) ? all : before));
+  const digits = text.replace(/\D/g, '');
+  // One leading 0 without + or 00 is a national number: Meta would never match it without the country code.
+  if (/^0(?!0)/.test(digits) && !text.includes('+')) return null;
+  const v = digits.replace(/^0+/, '');
   return v.length >= 8 && v.length <= 15 ? v : null;
 }
 
@@ -193,6 +215,8 @@ export interface HashedIdentifiers {
   PHONE: string[];
   invalid: number;
   duplicates: number;
+  /** How many of `invalid` are phones. */
+  invalidPhones?: number;
 }
 
 /**
@@ -217,6 +241,7 @@ export function hashIdentifiers(emails: unknown, phones: unknown): HashedIdentif
       })();
       if (!hash) {
         out.invalid += 1;
+        if (schema === 'PHONE') out.invalidPhones = (out.invalidPhones ?? 0) + 1;
         continue;
       }
       if (seen.has(hash)) {

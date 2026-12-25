@@ -24,11 +24,11 @@
  * that ad account yet (see linkedInAdsErrors.ts). Writes are explained in linkedInAdsToolkitWrites.ts.
  */
 import * as linkedInAdsService from '../services/linkedInAdsService';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { linkedInAdsWritesEnabled } from './zomaToolDefinitions';
 import { withUseWhen } from './zomaUseWhen';
 import {
-  callLinkedIn, classifyLinkedInFailure, linkedInNotEnabledReadResult, linkedInRateLimitedResult, redactLinkedInText, type LinkedInAdsSession,
+  callLinkedIn, classifyLinkedInFailure, linkedInFailureReason, linkedInNotEnabledReadResult, linkedInRateLimitedResult, redactLinkedInText, type LinkedInAdsSession,
   type LinkedInCallResult,
 } from './linkedInAdsCall';
 
@@ -133,6 +133,16 @@ const WRITE_PROPERTIES: Record<string, any> = {
   image_urn: { type: 'string', description: 'CREATIVE CREATE text ad: optional image URN (urn:li:image:...).' },
   confirm: { type: 'boolean', description: 'Omit to get a PREVIEW (nothing changes). Set true only after the user explicitly approved that preview, together with its preview_token.' },
   preview_token: { type: 'string', description: 'The preview_token returned by the preview the user approved. Single use, 15 minutes; the call must repeat the previewed arguments exactly.' },
+};
+
+/** ENG-3732: what each read uses besides the account. `fields`, `time_granularity` and the locale don't change which rows are meant, so they never cause a refusal. */
+const READ_ARGS: Record<string, readonly string[]> = {
+  LIST_CAMPAIGN_GROUPS: ['status'],
+  LIST_CAMPAIGNS: ['status', 'campaign_group_id'],
+  LIST_CREATIVES: ['campaign_id'],
+  SEARCH_TARGETING_ENTITIES: ['facet_urn', 'query'],
+  ESTIMATE_AUDIENCE: ['targeting_include', 'targeting_exclude'],
+  GET_ANALYTICS: ['pivot', 'start_date', 'end_date', 'campaign_group_ids', 'campaign_ids', 'creative_ids'],
 };
 
 const READ_KEYS = new Set(Object.keys(READ_PROPERTIES));
@@ -285,6 +295,9 @@ const FIELD_NAME = /^[A-Za-z][A-Za-z0-9]{0,60}$/;
 /** Execute one linkedin_ads_read call against the resolved account. */
 export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSession, api: LinkedInAdsReadApi = linkedInAdsService) {
   assertLinkedInAdsToolkitCall(LINKEDIN_ADS_READ_TOOL, args);
+  // A filter of another action was ignored, so the answer covered the whole account.
+  const unused = unusedArgs(args, ['action', 'account_id', 'fields', 'time_granularity', 'locale_language', 'locale_country', ...(READ_ARGS[args.action] ?? [])]);
+  if (unused.length) throw new MetaToolkitRefusal(`${args.action} does not accept: ${unused.slice(0, 5).join(', ')}.`);
   const account = { success: true, account_id: session.accountId };
 
   /**
@@ -300,7 +313,7 @@ export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSess
     const kind = classifyLinkedInFailure(result);
     if (kind === 'not_enabled') return { ok: false, body: linkedInNotEnabledReadResult(endpoint) };
     if (kind === 'rate_limited') return { ok: false, body: linkedInRateLimitedResult(`the ${what} read`, false) };
-    throw new MetaToolkitRefusal(`LinkedIn could not ${what}: ${redactLinkedInText(result.error || 'no details', [session.accessToken])}`);
+    throw new MetaToolkitRefusal(`LinkedIn could not ${what}: ${redactLinkedInText(result.error || 'no details', [session.accessToken])}`, linkedInFailureReason(result));
   };
 
   /** ENG-3552: a success without a list is a failed read. As an empty list it would tell the user they have no campaigns. */

@@ -12,10 +12,12 @@
  *     from uploaded media, guarded preview; spends nothing until promoted on an ACTIVE line item).
  * Everything else is refused before any account or X call.
  */
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
+import { validDate } from './zomaAdsReport';
 import { xAdsMediaEnabled } from './zomaToolDefinitions';
+import { X_ADS_PROVIDER } from './zomaProviders';
 import { withUseWhen } from './zomaUseWhen';
-import { xAdsListAll, xAdsRequest, xAdsRows, type XFetch } from '../services/xAdsClient';
+import { xAdsListPages, xAdsRequest, xAdsRows, type XFetch } from '../services/xAdsClient';
 import type { OAuth1Credentials } from '../utils/oauth1';
 
 export const X_ADS_READ_TOOL = 'x_ads_read';
@@ -26,6 +28,14 @@ export type XAdsToolName = (typeof X_ADS_TOOL_NAMES)[number];
 export const X_ADS_READ_ACTIONS = [
   'LIST_ACCOUNTS', 'LIST_FUNDING_INSTRUMENTS', 'LIST_CAMPAIGNS', 'LIST_LINE_ITEMS', 'LIST_PROMOTED_TWEETS', 'GET_STATS',
 ] as const;
+
+/** ENG-3732: what each read uses besides the account. `granularity`, `metric_groups` and `limit` don't change which rows are meant, so they never cause a refusal. */
+const X_ADS_READ_ARGS: Record<string, readonly string[]> = {
+  LIST_CAMPAIGNS: ['campaign_ids'],
+  LIST_LINE_ITEMS: ['campaign_ids', 'line_item_ids'],
+  LIST_PROMOTED_TWEETS: ['line_item_ids'],
+  GET_STATS: ['entity', 'entity_ids', 'start_date', 'end_date'],
+};
 
 export const X_ADS_WRITES: Record<string, readonly string[]> = {
   CAMPAIGN: ['CREATE', 'UPDATE', 'PAUSE', 'ACTIVATE'],
@@ -77,6 +87,9 @@ export function assertXAdsToolkitCall(name: string, args: any, media: boolean = 
     if (!(X_ADS_READ_ACTIONS as readonly string[]).includes(String(args?.action))) {
       throw new MetaToolkitRefusal(`x_ads_read action must be one of ${X_ADS_READ_ACTIONS.join(', ')}.`);
     }
+    // A filter the action doesn't use was ignored, so the answer covered the whole account.
+    const unused = unusedArgs(args, ['action', 'account_id', 'granularity', 'metric_groups', 'limit', ...(X_ADS_READ_ARGS[String(args.action)] ?? [])]);
+    if (unused.length) throw new MetaToolkitRefusal(`${args.action} does not accept: ${unused.slice(0, 5).join(', ')}.`);
     return;
   }
   const entity = String(args?.entity_type ?? '');
@@ -101,7 +114,7 @@ export function getXAdsToolkitManifest(media: boolean = xAdsMediaEnabled()) {
     {
       name: X_ADS_READ_TOOL,
       description:
-        'X (Twitter) Ads reads on the connected X Ads account. LIST_ACCOUNTS (ad accounts this X login can manage); ' +
+        'X (Twitter) Ads reads on the connected X Ads account. LIST_ACCOUNTS (the connected ad accounts this X login can manage); ' +
         'LIST_FUNDING_INSTRUMENTS; LIST_CAMPAIGNS (campaign_ids?); LIST_LINE_ITEMS (campaign_ids? | line_item_ids?); ' +
         'LIST_PROMOTED_TWEETS (line_item_ids?); GET_STATS (entity, entity_ids 1-20, start_date, end_date as YYYY-MM-DD in the account time zone, ' +
         'granularity DAY|TOTAL, metric_groups default ENGAGEMENT+BILLING). Ranges longer than 7 days are fetched in 7-day windows and merged (max 90 days). ' +
@@ -217,6 +230,11 @@ export interface XAdsSession {
   accountId: string;
   credentials: OAuth1Credentials;
   fetchImpl?: XFetch;
+  /**
+   * Ad account ids the caller has connected (own and org-shared). LIST_ACCOUNTS shows only these: the login of an
+   * org-shared connection belongs to a teammate and can see that teammate's other accounts.
+   */
+  connectedAccountIds?: string[];
 }
 
 const ID = /^[A-Za-z0-9]{1,32}$/;
@@ -229,15 +247,15 @@ function idList(raw: unknown, field: string, max: number): string[] | undefined 
   return raw as string[];
 }
 
-const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Split [start, end) into consecutive windows of at most `maxDays` days (dates as YYYY-MM-DD). */
 export function chunkDateRange(startDate: string, endDate: string, maxDays = X_ADS_SYNC_STATS_MAX_DAYS): Array<{ start: string; end: string }> {
-  if (!DATE.test(startDate) || !DATE.test(endDate)) throw new MetaToolkitRefusal('start_date and end_date must be YYYY-MM-DD.');
+  // ENG-3711: Date.parse turns a day that doesn't exist (2026-02-30) into another one.
+  if (!validDate(startDate) || !validDate(endDate)) throw new MetaToolkitRefusal('start_date and end_date must be YYYY-MM-DD.');
   const start = Date.parse(`${startDate}T00:00:00Z`);
   const end = Date.parse(`${endDate}T00:00:00Z`);
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) throw new MetaToolkitRefusal('end_date must be after start_date.');
+  if (end <= start) throw new MetaToolkitRefusal('end_date must be after start_date.');
   if ((end - start) / DAY_MS > X_ADS_STATS_MAX_RANGE_DAYS) {
     throw new MetaToolkitRefusal(`GET_STATS covers at most ${X_ADS_STATS_MAX_RANGE_DAYS} days per call; split the range.`);
   }
@@ -267,10 +285,16 @@ const sumSeries = (series: StatsSeries): StatsTotal => {
  * sale_amount, order_quantity }). Each inner series is merged the same way and the object shape is
  * kept. A window where such a metric is null adds one null to each inner series, as it does for a
  * bare series.
+ *
+ * ENG-3737: `days` is the number of days in each window. With it every series gets one entry per day:
+ * X answers null for a whole window without delivery, and one null for it moved later days to an earlier date.
  */
-export function mergeStatsWindows(responses: any[], granularity: 'DAY' | 'TOTAL'): Array<{ id: string; metrics: Record<string, StatsSeries | StatsSeriesGroup | StatsTotal | Record<string, StatsTotal>> }> {
+export function mergeStatsWindows(responses: any[], granularity: 'DAY' | 'TOTAL', days?: number[]): Array<{ id: string; metrics: Record<string, StatsSeries | StatsSeriesGroup | StatsTotal | Record<string, StatsTotal>> }> {
   const byId = new Map<string, Record<string, StatsSeries | StatsSeriesGroup>>();
-  for (const body of responses) {
+  let daysBefore = 0;
+  const padded = (series: StatsSeries): StatsSeries => [...series, ...Array<null>(Math.max(0, daysBefore - series.length)).fill(null)];
+  for (const [index, body] of responses.entries()) {
+    const noData = Array<null>(days?.[index] ?? 1).fill(null);
     for (const row of xAdsRows(body)) {
       const merged = byId.get(row.id) ?? {};
       const metrics = row?.id_data?.[0]?.metrics ?? {};
@@ -278,21 +302,28 @@ export function mergeStatsWindows(responses: any[], granularity: 'DAY' | 'TOTAL'
         const prior = merged[key];
         if (isSeriesGroup(value)) {
           // Nulls collected before the first object window become the head of every inner series.
-          const head = Array.isArray(prior) ? prior : [];
+          const head = padded(Array.isArray(prior) ? prior : []);
           const group: StatsSeriesGroup = Array.isArray(prior) || !prior ? {} : prior;
           const length = Math.max(0, ...Object.values(group).map((inner) => inner.length));
           for (const [innerKey, inner] of Object.entries(value)) {
             const before = group[innerKey] ?? (Array.isArray(prior) ? head : Array<null>(length).fill(null));
-            group[innerKey] = [...before, ...(Array.isArray(inner) ? inner as StatsSeries : [null])];
+            group[innerKey] = [...padded(before), ...(Array.isArray(inner) ? inner as StatsSeries : noData)];
           }
           merged[key] = group;
         } else if (prior && !Array.isArray(prior)) {
-          for (const innerKey of Object.keys(prior)) prior[innerKey] = [...prior[innerKey], null];
+          for (const innerKey of Object.keys(prior)) prior[innerKey] = [...padded(prior[innerKey]), ...noData];
         } else {
-          merged[key] = [...(prior ?? []), ...(Array.isArray(value) ? value as StatsSeries : [null])];
+          merged[key] = [...padded(prior ?? []), ...(Array.isArray(value) ? value as StatsSeries : noData)];
         }
       }
       byId.set(row.id, merged);
+    }
+    daysBefore += days?.[index] ?? 0;
+  }
+  // A window that leaves out the entity or the metric at the end of the range.
+  for (const metrics of byId.values()) {
+    for (const [key, series] of Object.entries(metrics)) {
+      metrics[key] = Array.isArray(series) ? padded(series) : Object.fromEntries(Object.entries(series).map(([innerKey, inner]) => [innerKey, padded(inner)]));
     }
   }
   return [...byId.entries()].map(([id, metrics]) => ({
@@ -308,19 +339,24 @@ export function mergeStatsWindows(responses: any[], granularity: 'DAY' | 'TOTAL'
   }));
 }
 
+const cutOff = (read: number) => `X has more than the first ${read} rows read here, so this list is not complete. Narrow it with the id filters where the action takes them.`;
+
 /** Execute one x_ads_read call against the resolved account. */
 export async function executeXAdsRead(args: any, session: XAdsSession) {
   assertXAdsToolkitCall(X_ADS_READ_TOOL, args);
   const acct = encodeURIComponent(session.accountId);
   const base = { credentials: session.credentials, fetchImpl: session.fetchImpl };
   const list = async (path: string, query: Record<string, unknown> = {}) => {
-    const data = await xAdsListAll({ ...base, path, query });
-    return { success: true, account_id: session.accountId, count: data.length, data };
+    const { rows: data, truncated } = await xAdsListPages({ ...base, path, query });
+    return { success: true, account_id: session.accountId, count: data.length, ...(truncated ? { truncated, note: cutOff(data.length) } : {}), data };
   };
 
   switch (args.action) {
-    case 'LIST_ACCOUNTS':
-      return { success: true, data: await xAdsListAll({ ...base, path: '/accounts' }) };
+    case 'LIST_ACCOUNTS': {
+      const mine = new Set(session.connectedAccountIds ?? [session.accountId]);
+      const { rows, truncated } = await xAdsListPages({ ...base, path: '/accounts' });
+      return { success: true, ...(truncated ? { truncated, note: cutOff(rows.length) } : {}), data: rows.filter((a) => mine.has(X_ADS_PROVIDER.normalizeId(a?.id))) };
+    }
     case 'LIST_FUNDING_INSTRUMENTS':
       return list(`/accounts/${acct}/funding_instruments`);
     case 'LIST_CAMPAIGNS':
@@ -364,7 +400,7 @@ export async function executeXAdsRead(args: any, session: XAdsSession) {
         start_date: windows[0].start,
         end_date: windows[windows.length - 1].end,
         windows: windows.length,
-        data: mergeStatsWindows(responses, granularity),
+        data: mergeStatsWindows(responses, granularity, granularity === 'DAY' ? windows.map((w) => (Date.parse(w.end) - Date.parse(w.start)) / DAY_MS) : undefined),
       };
     }
     default:

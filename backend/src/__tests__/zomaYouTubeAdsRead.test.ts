@@ -319,6 +319,48 @@ describe('delivery diagnosis names the first blocker and never guesses', () => {
     expect(diagnoseFromRows(input({ adRows: [video], assets })).blockers).toEqual([expect.objectContaining({ state: 'BLOCKED_BY_POLICY' })]);
   });
 
+  it.each([undefined, '0'])('ENG-3640: a total budget is judged on its total, not on a daily amount of %s', (amountMicros) => {
+    const run = (over: Record<string, unknown>) => {
+      const i = input();
+      Object.assign(i.campaignRow.campaignBudget, { period: 'CUSTOM_PERIOD', amountMicros, totalAmountMicros: '3000000000', ...over });
+      return diagnoseFromRows(i);
+    };
+    expect(run({})).toMatchObject({ state: 'READY', blockers: [] });
+    expect(run({ totalAmountMicros: '0' }).blockers).toEqual([expect.objectContaining({ state: 'BLOCKED_BY_BUDGET', reason: 'total budget is 0' })]);
+    expect(run({ status: 'REMOVED' }).state).toBe('BLOCKED_BY_BUDGET');
+  });
+
+  it.each([['daily', {}], ['total', { period: 'CUSTOM_PERIOD', amountMicros: '0' }]])('ENG-3642: a %s budget returned without its amount is not a budget of 0', (_kind, budget) => {
+    const run = (over: any = {}, status = 'ENABLED') => {
+      const i = input(over);
+      i.campaignRow.campaignBudget = { status, ...budget } as any;
+      return diagnoseFromRows(i);
+    };
+    const unread = run();
+    expect(unread).toMatchObject({ success: false, state: 'UNVERIFIED', ready: false, serving: false, blockers: [] });
+    expect(unread.error).toMatch(/did not return the campaign's budget amount/);
+    // Delivery today is proof on its own, and the other blockers are still reported.
+    expect(run({ todayRow: { metrics: { impressions: '5', costMicros: '0' } } })).toMatchObject({ success: true, state: 'DELIVERING' });
+    expect(run({ adRows: [] })).toMatchObject({ success: true, state: 'BLOCKED_BY_AD' });
+    expect(run({}, 'REMOVED').blockers).toEqual([expect.objectContaining({ state: 'BLOCKED_BY_BUDGET', reason: 'budget REMOVED' })]);
+  });
+
+  it('ENG-3642: a daily budget Google returns as 0 still blocks', () => {
+    const i = input();
+    i.campaignRow.campaignBudget.amountMicros = '0';
+    expect(diagnoseFromRows(i).blockers).toEqual([expect.objectContaining({ state: 'BLOCKED_BY_BUDGET', reason: 'daily budget is 0' })]);
+  });
+
+  it('ENG-3640: CAMPAIGN LIST gives a total budget as total_budget, never as a daily one', async () => {
+    const list = (campaignBudget: any) => listYouTubeCampaigns({
+      query: async (q: string) => (q.includes('bidding_strategy_type') ? [{ ...campaignRows[0], campaignBudget }] : routeSearch(q)),
+    } as any);
+    expect((await list({ period: 'CUSTOM_PERIOD', amountMicros: '0', totalAmountMicros: '3000000000' })).campaigns[0]).toMatchObject({ daily_budget: null, total_budget: 3000 });
+    const daily = (await list({ period: 'DAILY', amountMicros: '10000000' })).campaigns[0];
+    expect(daily.daily_budget).toBe(10);
+    expect(daily).not.toHaveProperty('total_budget');
+  });
+
   it('a rejected video blocks the campaign only when no enabled ad can still serve', () => {
     const adWith = (id: string, asset: string) => ({
       adGroup: { id: '21' },

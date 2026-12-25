@@ -17,7 +17,8 @@ import { SIGNAL_READ_DEFINITIONS } from './metaToolkitSignals';
 import { metaToolRegistry } from '../emma/metaTools';
 import type { McpToolRegistry } from './server/registry';
 import { isZomaTool, zomaToolDefinitions } from './zomaToolDefinitions';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
+import { isMetaAccountScopeRefusal } from '../services/metaService';
 import { GUARDED_WRITE_ACTIONS, GUARDED_WRITE_ENTITIES, LIFECYCLE_WRITE_ACTIONS } from './metaToolkitWriteSurface';
 import { isMetaHealthTool, META_HEALTH_TOOL_DEFINITIONS } from './metaToolkitHealth';
 import { isMetaCatalogTool, META_CATALOG_TOOL_DEFINITIONS } from './metaToolkitCatalogs';
@@ -87,6 +88,19 @@ export type MetaToolkitToolName = (typeof META_TOOLKIT_V1_TOOL_NAMES)[number];
 export const META_TOOLKIT_V1_ACTIONS = ['LIST', 'GET', 'PREVIEW', 'SEARCH', 'GET_MATCH_QUALITY'] as const;
 
 const READ_ACTIONS = new Set<string>(META_TOOLKIT_V1_ACTIONS);
+
+/**
+ * ENG-3652: the read actions each entity_type has in AgentModeService. TARGETING and PAGE are left out: their handlers
+ * ignore the action, so any read action works there.
+ */
+const ENTITY_READ_ACTIONS = new Map<string, readonly string[]>([
+  ['CAMPAIGN', ['LIST', 'GET']],
+  ['AD_SET', ['LIST', 'GET']],
+  ['AD_CREATIVE', ['LIST', 'GET', 'PREVIEW']],
+  ['AD', ['LIST', 'GET', 'PREVIEW']],
+  ['CUSTOM_AUDIENCE', ['LIST']],
+  ['DATASET', ['LIST', 'GET_MATCH_QUALITY']],
+]);
 
 export { MetaToolkitRefusal };
 
@@ -263,10 +277,23 @@ export function assertMetaToolkitV1Call(name: string, args: any): void {
   if (args && args.client_id !== undefined) {
     throw new MetaToolkitRefusal('client_id is not available to external Meta Toolkit callers.');
   }
-  if (name !== 'call_meta_marketing_api') return;
+  if (name !== 'call_meta_marketing_api') {
+    // ENG-3730: `since` or `campaign_id` was ignored, so the answer covered other days or the whole account.
+    const unused = unusedArgs(args, ['limit', ...Object.keys(metaToolRegistry.getTool(name)?.definition.inputSchema.properties ?? {})]);
+    if (unused.length) throw new MetaToolkitRefusal(`${name} does not take ${unused.join(', ')}.`);
+    const bareId = (id: unknown) => String(id ?? '').trim().replace(/^act_/, '');
+    if (args?.object_type === 'account' && args.object_id && bareId(args.object_id) !== bareId(args.account_id)) {
+      throw new MetaToolkitRefusal('object_type account reports on the whole account. For one campaign, ad set or ad, send its object_type with object_id.');
+    }
+    return;
+  }
 
   const entity = String(args?.entity_type ?? '');
   const action = String(args?.action ?? '');
+  const entityReads = ENTITY_READ_ACTIONS.get(entity);
+  if (entityReads && READ_ACTIONS.has(action) && !entityReads.includes(action)) {
+    throw new MetaToolkitRefusal(`${entity} read action must be one of ${entityReads.join(', ')}.`);
+  }
   if (args?.params && args.params.override_tracking_check !== undefined) {
     throw new MetaToolkitRefusal('override_tracking_check is not available to external Meta Toolkit callers.');
   }
@@ -288,5 +315,11 @@ export async function executeMetaToolkitCall(
 ) {
   if (!context?.userId) throw new MetaToolkitRefusal('Meta Toolkit calls require an authenticated user.');
   assertMetaToolkitV1Call(name, args);
-  return registry.execute(name, args, { ...context, externalMcp: true });
+  try {
+    return await registry.execute(name, args, { ...context, externalMcp: true });
+  } catch (error) {
+    // ENG-3654: an object from another ad account is the caller's to fix, and the message says how; it never names the owner.
+    if (isMetaAccountScopeRefusal(error)) throw new MetaToolkitRefusal((error as Error).message);
+    throw error;
+  }
 }

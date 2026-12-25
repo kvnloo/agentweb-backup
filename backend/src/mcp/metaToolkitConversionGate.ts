@@ -14,6 +14,7 @@
  * A failed Meta lookup is "could not check", never a verdict either way: it refuses with a
  * retry message rather than letting an unverified event through.
  */
+import { metaFailureReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 
 export interface ConversionLookup {
@@ -23,14 +24,18 @@ export interface ConversionLookup {
   listPixelEventNames: (pixelId: string) => Promise<string[]>;
 }
 
-class LookupFailed extends Error {}
+class LookupFailed extends Error {
+  constructor(readonly reason: unknown) {
+    super(reason instanceof Error ? reason.message : String(reason));
+  }
+}
 
 async function attempt<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (error) {
     if (error instanceof MetaToolkitRefusal) throw error;
-    throw new LookupFailed(error instanceof Error ? error.message : String(error));
+    throw new LookupFailed(error);
   }
 }
 
@@ -66,7 +71,7 @@ export async function assertOptimisationEventConfigured(promoted: any, lookup: C
     }
   } catch (error) {
     if (error instanceof LookupFailed) {
-      throw new MetaToolkitRefusal(`Could not check the optimisation event with Meta right now (${error.message}). Nothing was sent; try again shortly.`);
+      throw new MetaToolkitRefusal(`Could not check the optimisation event with Meta right now (${error.message}). Nothing was sent; try again shortly.`, metaFailureReason(error.reason));
     }
     throw error;
   }

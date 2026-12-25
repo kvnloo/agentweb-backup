@@ -145,4 +145,22 @@ describe('ENG-3600 arguments beside `args`', () => {
       expect(mockDispatch).not.toHaveBeenCalled();
     });
   });
+
+  // ENG-3736 (Opslane run 3629): a filter the tool doesn't take was dropped here, so the answer covered the whole account.
+  it.each([
+    ['with no args at all', { campaign_ids: ['999'] }],
+    ['with no args at all, under a name no tool takes', { campain: '999' }],
+    ['beside args', { args: { account_id: '222' }, campaign_ids: ['999'] }],
+  ])('an argument the tool does not take is refused by name, sent %s', async (_name, body) => {
+    const res = await call('meta_learning_phase', body).expect(400);
+    expect(res.body.error).toMatch(/^meta_learning_phase does not accept: (campaign_ids|campain)\.$/);
+  });
+
+  it.each([
+    ['its own fields beside args', { args: {}, client_id: 'client-x', request_id: 'r1', session_id: 's1' }],
+    ['the tool name', { name: 'ads_get_user_pages', tool: 'ads_get_user_pages' }],
+  ])('a client that adds %s is not refused for them', async (_name, body) => {
+    const res = await call('ads_get_user_pages', body);
+    expect(JSON.stringify(res.body)).not.toContain('does not accept');
+  });
 });

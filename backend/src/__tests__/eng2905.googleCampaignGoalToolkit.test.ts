@@ -28,7 +28,7 @@ it('advertises only campaign goal LIST/UPDATE and narrowed goal arguments', () =
   }
   expect(read.inputSchema.properties.campaign_id).toBeDefined();
   for (const key of ['resource_name', 'biddable']) expect(api.inputSchema.properties[key]).toBeDefined();
-  expect(() => assertGoogleToolkitCall('call_google_ads_api', { ...args, action: 'LIST' })).not.toThrow();
+  expect(() => assertGoogleToolkitCall('call_google_ads_api', { customer_id: cid, entity_type: args.entity_type, action: 'LIST', campaign_id: '77' })).not.toThrow();
   expect(isGoogleGuardedWrite('call_google_ads_api', args)).toBe(true);
   expect(() => assertGoogleToolkitCall('call_google_ads_api', { ...args, entity_type: 'CUSTOMER_CONVERSION_GOAL' })).toThrow();
 });
