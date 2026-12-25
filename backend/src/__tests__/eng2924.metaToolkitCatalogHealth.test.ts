@@ -73,3 +73,58 @@ describe('ENG-2924 meta catalog health reads', () => {
     expect(bad.warnings[0]).toMatch(/event source/);
   });
 });
+
+describe('ENG-3765 catalog reads past the first page', () => {
+  /** Edges of catalog 501 served in pages of the asked size; `emptyNext` adds the link to an empty page that Meta sends. */
+  const paged = (edges: Record<string, any[]>, emptyNext = false) => {
+    const { d } = deps();
+    return {
+      readGraph: async (u: string, a: string, path: string, params: Record<string, string>) => {
+        const rows = edges[path];
+        if (!rows) return d.readGraph(u, a, path, params);
+        const from = Number(params.after ?? 0);
+        const to = from + Number(params.limit);
+        const next = to < rows.length || (emptyNext && from < rows.length);
+        return { data: rows.slice(from, to), paging: next ? { cursors: { after: String(to) }, next: `https://graph.facebook.com/x?after=${to}` } : {} };
+      },
+    };
+  };
+  const rows = (n: number, row: (i: number) => any = (i) => ({ id: String(i) })) => Array.from({ length: n }, (_, i) => row(i));
+  const run = (name: any, d: any, args: any = {}) => runMetaCatalogTool(name, 'u', '111', { catalog_id: '501', ...args }, d) as Promise<any>;
+
+  it('diagnostics say when there are more issues than were returned', async () => {
+    const d = paged({ '501/diagnostics': rows(40) });
+    const cut = await run('meta_get_catalog_diagnostics', d);
+    expect(cut.diagnostics).toHaveLength(25);
+    expect(cut).toMatchObject({ truncated: true, note: 'Only the first 25 rows were read.' });
+    const all = await run('meta_get_catalog_diagnostics', d, { limit: 40 });
+    expect(all.diagnostics).toHaveLength(40);
+    expect(all).not.toHaveProperty('truncated');
+    expect(await run('meta_get_catalog_diagnostics', paged({ '501/diagnostics': rows(3) }, true))).not.toHaveProperty('truncated');
+  });
+
+  it('health counts every page and finds a failed feed and a must-fix issue past the first 100', async () => {
+    const out = await run('meta_get_dynamic_ads_health', paged({
+      '501/product_sets': rows(140),
+      '501/product_feeds': rows(130, (i) => ({ id: `f${i}`, name: `Feed ${i}`, latest_upload: { error_count: i === 120 ? 7 : 0 } })),
+      '501/external_event_sources': rows(101),
+      '501/diagnostics': rows(110, (i) => ({ type: 'T', severity: i === 105 ? 'MUST_FIX' : 'OPPORTUNITY' })),
+    }));
+    expect(out).toMatchObject({
+      ready: true, product_set_count: 140, feed_count: 130, event_source_count: 101,
+      feed_errors: [{ feed_id: 'f120', name: 'Feed 120', error_count: 7 }], must_fix_diagnostics: [{ type: 'T', severity: 'MUST_FIX' }],
+    });
+    expect(out).not.toHaveProperty('truncated');
+  });
+
+  it('data sources return every feed, and a list that cannot be read to the end is named', async () => {
+    const out = await run('meta_get_catalog_data_sources', paged({ '501/product_feeds': rows(130), '501/external_event_sources': rows(2) }, true));
+    expect(out.product_feeds).toHaveLength(130);
+    expect(out).not.toHaveProperty('truncated');
+    // A next link without a cursor: the rest cannot be asked for.
+    const { d } = deps({ '501/product_feeds': { data: rows(100), paging: { next: 'https://graph.facebook.com/x' } } });
+    expect(await run('meta_get_catalog_data_sources', d)).toMatchObject({
+      truncated: true, note: 'Not everything was read, so counts can be too low: product_feeds (first 100).',
+    });
+  });
+});
