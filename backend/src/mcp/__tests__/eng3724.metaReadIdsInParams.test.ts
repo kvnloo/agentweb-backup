@@ -1,5 +1,5 @@
 /**
- * ENG-3724, ENG-3727: a Meta read uses campaign_id, ad_set_id and ad_id wherever the client put them, instead of ignoring them and
+ * ENG-3724, ENG-3727, ENG-3729: a Meta read uses campaign_id, ad_set_id and ad_id wherever the client put them, instead of ignoring them and
  * answering for the whole account. Real route and gateway; the last test also runs the real handlers against a local server.
  */
 jest.mock('../../services/agentApiKeyService', () => ({ agentApiKeyService: { validateKey: jest.fn() } }));
@@ -69,6 +69,9 @@ describe('ENG-3724 ids of a Meta read', () => {
     ['an id that could be anything', { entity_type: 'AD_SET', params: { id: '999' } }, "AD_SET LIST can't tell what id is. Send it as campaign_id or ad_set_id."],
     ['ad_id on an ad list', { entity_type: 'AD', ad_id: '5' }, "AD LIST can't be narrowed by ad_id. To read that one, use entity_type AD with action GET."],
     ['ad_set_id on a campaign list', { entity_type: 'CAMPAIGN', ad_set_id: '7' }, "CAMPAIGN LIST can't be narrowed by ad_set_id. To read that one, use entity_type AD_SET with action GET."],
+    ['a status filter', { entity_type: 'AD_SET', campaign_id: '9', params: { status: 'ACTIVE' } }, "AD_SET LIST doesn't filter by status. Send it without status and pick from the answer."],
+    ['an effective_status filter beside params', { entity_type: 'CAMPAIGN', effective_status: ['ACTIVE'] }, "CAMPAIGN LIST doesn't filter by effective_status. Send it without effective_status and pick from the answer."],
+    ["Meta's own filter", { entity_type: 'AD', params: { filtering: [{ field: 'ad.name', operator: 'CONTAIN', value: 'x' }] } }, "AD LIST doesn't filter by filtering. Send it without filtering and pick from the answer."],
     ['params that is not JSON', { entity_type: 'AD_SET', params: 'campaign_id=9' }, 'params must be an object, such as {"creative_id": "123"}, not text.'],
     ['params that is a list as text', { entity_type: 'AD_SET', params: '[{"campaign_id":"9"}]' }, 'params must be an object, such as {"creative_id": "123"}, not text.'],
   ])('refuses %s before Meta is asked', async (_what, args, message) => {
@@ -83,6 +86,7 @@ describe('ENG-3724 ids of a Meta read', () => {
       { action: 'LIST', entity_type: 'AD', params: { limit: 5 }, ad_set_id: '' },
       { action: 'LIST', entity_type: 'CAMPAIGN', account_id: 'act_123', id: '123' },
       { action: 'LIST', entity_type: 'AD', ad_set_id: '7', ad_id: '5', id: '5' },
+      { action: 'LIST', entity_type: 'AD_SET', params: { fields: 'id,name', limit: 5, status: '', filtering: [] } },
       { action: 'LIST', entity_type: 'DATASET', ad_id: '5', id: '6' },
       { action: 'UPDATE', entity_type: 'AD_SET', ad_set_id: '7', params: '{"id":"9"}' },
       { action: 'COPY', entity_type: 'AD_SET', ad_set_id: '7', params: { campaign_id: '9' } },
