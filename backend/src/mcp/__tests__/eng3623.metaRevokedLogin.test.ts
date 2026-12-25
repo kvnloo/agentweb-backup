@@ -121,3 +121,42 @@ it('a marked login is not usable and is offered for a reconnect, even when the a
   await expect(call(execute, [marked])).rejects.toMatchObject({ status: 403, connectionRecovery: { error: 'authorization_expired', platform: 'meta' } });
   expect(execute).not.toHaveBeenCalled();
 });
+
+describe('ads_get_ad_accounts (ENG-3040), which reads every connected account', () => {
+  const list = (accounts: unknown[]) => handleMetaToolkitCall(
+    { authorization: 'Bearer aw_k', toolName: 'ads_get_ad_accounts', args: {} },
+    {
+      validateApiKey: jest.fn().mockResolvedValue({ userId: 'u1', keyId: 'k1' }),
+      validateOAuthToken: jest.fn(),
+      listAccounts: jest.fn().mockResolvedValue(accounts),
+      execute: jest.fn(),
+      recordUsage: jest.fn().mockResolvedValue(true),
+      recordFailure: jest.fn().mockResolvedValue(true),
+      reportBillableCall: jest.fn(),
+      now: () => NOW,
+      rateLimiter: { check: () => ({ allowed: true, remaining: 1, resetInMs: 0 }) },
+    } as unknown as MetaToolkitGatewayDeps,
+  );
+  const answer = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+  const EXPIRED = { error: { code: 190, error_subcode: 463, message: 'Error validating access token: Session has expired' } };
+  /** Account 222 uses another login (t2), which still works. */
+  const graphAnswers = (limitedOrRefused: unknown, status = 400) => me.mockImplementation(async (url: unknown) => (
+    /\/me\?|act_123/.test(String(url)) ? answer(limitedOrRefused, status)
+      : answer({ name: 'B', account_status: 1, currency: 'USD', timezone_name: 'UTC' })));
+  const accounts = () => [row(), row('222', { access_token: 't2' })];
+
+  it('marks only the login Meta refused, and leaves the list as it was', async () => {
+    (getAccountsByUserId as jest.Mock).mockResolvedValue(accounts());
+    graphAnswers(EXPIRED);
+    const out: any = await list(accounts());
+    expect(out.accounts.map((a: any) => [a.account_id, a.status])).toEqual([['123', 'UNREADABLE'], ['222', 'ACTIVE']]);
+    expect(mark.mock.calls.map((c) => [c[0], c[2]])).toEqual([['u1', '123']]);
+  });
+
+  it('marks nothing when the read failed for another reason', async () => {
+    graphAnswers({ error: { code: 2, message: 'Service temporarily unavailable' } }, 500);
+    const out: any = await list(accounts());
+    expect(out.accounts[0]).toMatchObject({ account_id: '123', status: 'UNREADABLE' });
+    expect(mark).not.toHaveBeenCalled();
+  });
+});

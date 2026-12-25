@@ -1080,6 +1080,14 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       const unusableReason = own.length === 1 ? META_PROVIDER.unusableMessage?.(own[0], now) : undefined;
       return stripCredentials(await (deps.runAdAccountsTool ?? runMetaAdAccountsTool)(caller.userId, connected, args, undefined, unusableReason));
     });
+    // ENG-3623: as on the other reads, a login Meta says is gone is marked, so zoma_status asks for a reconnect.
+    for (const row of ((outcome as any)?.accounts ?? []) as Array<{ account_id: string; read_error?: string }>) {
+      if (!row.read_error) continue;
+      await noteMetaLoginGone({ success: false, error: row.read_error }, caller.userId, async () => {
+        const used = resolveProviderAccount(META_PROVIDER, await deps.listAccounts(caller.userId), row.account_id, deps.now(), caller.userId);
+        return used.ok ? used.account : undefined;
+      });
+    }
     // An empty list read nothing from Meta, so it is not a metered call.
     if ((outcome as any)?.count !== 0) await meter('meta', outcome);
     return outcome;
