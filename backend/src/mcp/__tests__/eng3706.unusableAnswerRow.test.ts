@@ -5,10 +5,11 @@
 jest.mock('../../services/agentApiKeyService', () => ({ agentApiKeyService: { validateKey: jest.fn() } }));
 jest.mock('../oauth/oauthService', () => ({ mcpOAuthService: { validateAccessToken: jest.fn() } }));
 jest.mock('../../services/connectedAccountsDb', () => ({ getAccountsByUserIdIncludingOrgShared: jest.fn() }));
-jest.mock('../../services/agentModeService', () => ({ agentModeService: { readToolkitMetaCatalogGraph: jest.fn(), readToolkitMetaPagesGraph: jest.fn() } }));
+jest.mock('../../services/agentModeService', () => ({ agentModeService: { readToolkitMetaCatalogGraph: jest.fn(), readToolkitMetaPagesGraph: jest.fn(), toolkitMetaGraphRequest: jest.fn(), toolkitMetaExperimentGraph: jest.fn() } }));
 jest.mock('../../services/journeyMilestones', () => ({ noteProductUse: jest.fn(), zomaMilestone: jest.fn() }));
 jest.mock('../zomaOnboarding', () => ({ ...jest.requireActual('../zomaOnboarding'), assertZomaWriteReady: jest.fn().mockResolvedValue(undefined) }));
 
+import { getAccountsByUserIdIncludingOrgShared } from '../../services/connectedAccountsDb';
 import { agentModeService } from '../../services/agentModeService';
 import { metaFailureReason } from '../../utils/metaErrorDetail';
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../metaToolkitGateway';
@@ -20,7 +21,7 @@ const NO_LIST = 'Could not read from Meta: Meta request failed. Nothing was chan
 const realFetch = global.fetch;
 afterEach(() => { global.fetch = realFetch; jest.resetAllMocks(); });
 
-async function call(toolName: string, args: Record<string, unknown> = {}) {
+async function call(toolName: string, args: Record<string, unknown> = {}, unbilled = true) {
   const recordFailure = jest.fn().mockResolvedValue(true);
   const recordUsage = jest.fn();
   const reportBillableCall = jest.fn();
@@ -32,8 +33,10 @@ async function call(toolName: string, args: Record<string, unknown> = {}) {
   } as unknown as MetaToolkitGatewayDeps;
   const outcome: any = await handleMetaToolkitCall({ authorization: 'Bearer aw_k', toolName, args }, deps).catch((error) => error);
   await new Promise((r) => setImmediate(r));
-  expect(recordUsage).not.toHaveBeenCalled();
-  expect(reportBillableCall).not.toHaveBeenCalled();
+  if (unbilled) {
+    expect(recordUsage).not.toHaveBeenCalled();
+    expect(reportBillableCall).not.toHaveBeenCalled();
+  }
   return { message: outcome.message, rows: recordFailure.mock.calls.map(([r]) => [r.toolName, r.errorCode, r.httpStatus]) };
 }
 const catalog = (rest: () => unknown) => service.readToolkitMetaCatalogGraph.mockImplementation(async (_u: string, _a: string, path: string) => {
@@ -52,6 +55,30 @@ it.each([
   service.readToolkitMetaPagesGraph.mockResolvedValue({});
   catalog(() => ({}));
   expect(await call(toolName, args)).toEqual({ message, rows: [[toolName, 'invalid_output', undefined]] });
+});
+
+// ENG-3708
+const SPLIT = { name: 'T', end_time: Math.floor(Date.now() / 1000) + 15 * 86_400, cells: [{ name: 'A', treatment_percentage: 50, campaign_ids: ['11'] }, { name: 'B', treatment_percentage: 50, campaign_ids: ['12'] }] };
+const accountGraph = (list: unknown) => {
+  (getAccountsByUserIdIncludingOrgShared as jest.Mock).mockResolvedValue(ACCOUNTS);
+  const read = async (_u: string, _a: string, _m: string, path: string) => (
+    /customaudiences|adsets|ad_studies/.test(path) ? list : { id: path, name: 'Visitors', subtype: 'WEBSITE', account_id: '123', effective_status: 'ACTIVE' });
+  service.toolkitMetaGraphRequest.mockImplementation(read);
+  service.toolkitMetaExperimentGraph.mockImplementation(read);
+};
+const CHECKS: Array<[string, Record<string, unknown>, string]> = [
+  ['zoma_audiences_read', { action: 'LIST' }, 'Could not list custom audiences: Meta request failed'],
+  ['zoma_audiences_delete', { action: 'DELETE', audience_id: '502' }, 'Could not list ad sets: Meta request failed'],
+  ['ads_experiment_check_eligibility', { campaign_ids: ['11', '12'] }, NO_LIST],
+  ['ads_experiment_abtest_create_test', SPLIT, NO_LIST],
+];
+it.each(CHECKS)('%s records an account list without a list', async (toolName, args, message) => {
+  accountGraph({});
+  expect(await call(toolName, args)).toEqual({ message, rows: [[toolName, 'invalid_output', undefined]] });
+});
+it.each(CHECKS)('%s takes an empty account list as an answer', async (toolName, args) => {
+  accountGraph({ data: [] });
+  expect((await call(toolName, args, false)).rows).toEqual([]);
 });
 
 it.each([
