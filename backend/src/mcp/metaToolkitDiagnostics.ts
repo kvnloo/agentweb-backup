@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { validDate } from './zomaAdsReport';
 import { META_RECONNECT_MESSAGE, META_PERMISSION_MESSAGE, redactMetaToken } from '../utils/metaReadErrorClass';
 import { classifyThrownMetaRead, graphReadData } from '../utils/metaErrorDetail';
 import { META_ADS_NO_PAGES_MESSAGE } from '../utils/metaAdsScope';
@@ -121,7 +122,8 @@ export async function executeActivityLogRead(
     if (args[k] !== undefined && typeof args[k] !== 'string') throw new MetaToolkitRefusal(`${k} must be a string.`);
   }
   for (const k of ['since', 'until']) {
-    if (args[k] !== undefined && !TIME.test(args[k])) throw new MetaToolkitRefusal(`${k} must be an ISO date or unix seconds.`);
+    // ENG-3714: Meta reads a day that doesn't exist (2026-11-31) as another one.
+    if (args[k] !== undefined && !(TIME.test(args[k]) && (/^\d+$/.test(args[k]) || validDate(args[k].slice(0, 10))))) throw new MetaToolkitRefusal(`${k} must be an ISO date or unix seconds.`);
   }
   // ENG-3336: an inverted window is refused rather than sent to Graph (an unparseable pair compares false and passes through).
   const timeMs = (v: string) => (/^\d+$/.test(v) ? Number(v) * 1000 : Date.parse(v));
