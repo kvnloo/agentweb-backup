@@ -26,6 +26,7 @@ import { recordMcpToolFailed, recordMcpToolRefused, recordMcpToolUse, recordMcpW
 import { failedCallReason, unconfirmedReason } from './zomaWriteGuard';
 import { assertMetaToolkitV1Call, executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
 import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall, withMetaReadIds } from './zomaSplitAdsTools';
+import { pagedCreativeList } from './metaToolkitCreativeList';
 import { isSignalsRead } from './metaToolkitSignals';
 import { RateLimiter } from '../middleware/rateLimiter';
 import { effectiveApiKeyScopes, findScopeDenial } from './server/apiKeyScopes';
@@ -1224,7 +1225,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   else if (creativeAsset) result = await (deps.executeCreative ?? executeMetaToolkitCreative)(caller.userId, args);
   else if (lifecycle) result = await (deps.executeLifecycle ?? executeMetaToolkitLifecycle)(caller.userId, args);
   else if (guardedWrite) result = await (deps.executeWrite ?? executeMetaToolkitWrite)(caller.userId, args);
-  else result = refusedListResult(readableReadFailure(await deps.execute(request.toolName, args, { userId: caller.userId, sessionId: request.sessionId })));
+  else result = pagedCreativeList(args, refusedListResult(readableReadFailure(await deps.execute(request.toolName, args, { userId: caller.userId, sessionId: request.sessionId }))));
 
   // ENG-2915: a BULK_CREATE result carries one verdict per creative; each is its own write event.
   if (guardedWrite) {

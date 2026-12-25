@@ -97,7 +97,7 @@ describe('read and delete split tools advertise only their own inputs', () => {
   ];
 
   it('meta_ads_read: ids, entity, action and the read-only params', () => {
-    expect(props('meta_ads_read')).toEqual(['account_id', 'action', 'ad_id', 'ad_set_id', 'campaign_id', 'entity_type', 'params']);
+    expect(props('meta_ads_read')).toEqual(['account_id', 'action', 'ad_id', 'ad_set_id', 'after', 'campaign_id', 'entity_type', 'params']);
     expect(paramsProps('meta_ads_read')).toEqual(['ad_format', 'creative_id', 'dataset_id', 'location_types', 'q', 'type']);
     for (const p of META_WRITE_PARAMS) expect([p, paramsProps('meta_ads_read').includes(p)]).toEqual([p, false]);
   });
