@@ -819,11 +819,13 @@ export function targetingApplied(sent: any, got: any): boolean {
   }
   if (Array.isArray(sent)) {
     if (!Array.isArray(got) || got.length !== sent.length) return false;
+    const left = [...got]; // each item Meta answers with matches one sent item, so a repeated id can't hide another one
     return sent.every((item) => {
       if (item && typeof item === 'object') {
         const k = item.id !== undefined ? 'id' : item.key !== undefined ? 'key' : null;
-        const match = k ? got.find((g: any) => g && String(g[k]) === String(item[k])) : undefined;
-        return k ? match !== undefined && targetingApplied({ ...item, name: undefined }, match) : got.some((g: any) => targetingApplied(item, g));
+        if (!k) return got.some((g: any) => targetingApplied(item, g));
+        const at = left.findIndex((g: any) => g && String(g[k]) === String(item[k]) && targetingApplied({ ...item, name: undefined }, g));
+        return at >= 0 && left.splice(at, 1).length === 1;
       }
       return got.map(String).includes(String(item));
     });

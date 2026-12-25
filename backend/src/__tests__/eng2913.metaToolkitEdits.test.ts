@@ -296,6 +296,8 @@ describe('ENG-2913 post-launch edits', () => {
     const sent = cities({ key: '777', name: 'New York, NY', radius: 10 });
     expect(targetingApplied(sent, cities({ key: '777', name: 'New York', radius: 10 }))).toBe(true);
     expect(targetingApplied(sent, cities({ key: '777', name: 'New York', radius: 25 }))).toBe(false);
+    const excluded = (...items: any[]) => ({ excluded_custom_audiences: items });
+    expect(targetingApplied(excluded({ id: '1', name: 'A' }, { id: '1', name: 'B' }), excluded({ id: '1', name: 'A' }, { id: '2', name: 'X' }))).toBe(false);
     expect(targetingApplied({ custom_locations: [{ name: 'Office' }] }, { custom_locations: [{ name: 'Shop' }] })).toBe(false);
   });
 
