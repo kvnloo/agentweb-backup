@@ -1,3 +1,15 @@
+## ENG-3729: a Meta list refuses a filter it doesn't apply (2026-12-25)
+
+`meta_ads_read` ignored `status`, `effective_status`, `configured_status` and `filtering` on a list and called the answer a "complete list". `withMetaReadIds` in `zomaSplitAdsTools.ts` now refuses such a call before Meta is asked. `fields` and `limit` work as before. Zoma only; Emma and the write tools are unchanged.
+
+## ENG-3728: Meta's error text inside a successful Zoma answer no longer shows an access token (2026-12-25)
+
+The gateway cuts a token out of prose only in a failed answer. `ads_get_user_pages`, the pixel's health read, and an archive, delete or copy that threw but reads back as done put Meta's error text into a successful one. They now use `redactMetaToken` themselves.
+
+## ENG-3727: a Meta read no longer ignores an id and answers for the whole account (2026-12-25)
+
+`meta_ads_read` still listed the whole account for `campaign_ids`, `params.id`, `params` sent as text, and an id that list doesn't use (`ad_id` on an ad list, `ad_set_id` on a campaign list). `withMetaReadIds` in `zomaSplitAdsTools.ts` now uses the id when it is clear and otherwise refuses the call before Meta is asked. Zoma only; Emma and the write tools are unchanged.
+
 ## ENG-3724: a Meta read uses the campaign or ad set id wherever the client put it (2026-12-25)
 
 `meta_ads_read` ignored `campaign_id` inside `params` and `adset_id` (Meta's own name), and listed the whole account as "complete list". `withMetaReadIds` in `zomaSplitAdsTools.ts` now moves these ids to where the read looks for them, and refuses two different ids for the same thing. Zoma only; Emma and the write tools are unchanged.
