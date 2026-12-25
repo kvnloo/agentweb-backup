@@ -1,6 +1,7 @@
 /**
- * tools/list over the MCP route applies the per-user catalog gate (zomaCatalogAccess.ts): a customer's list
- * has no catalog tools, an AgentWeb admin's has them, and neither has ads_library_search.
+ * tools/list over the MCP route applies the per-caller catalog gate (zomaCatalogAccess.ts): everyone gets the
+ * catalog tools, except a customer in a directory still reviewing Zoma or with ZOMA_META_CATALOGS=off. Nobody
+ * gets ads_library_search.
  */
 import request from 'supertest';
 import express from 'express';
@@ -48,8 +49,22 @@ describe('tools/list applies the catalog gate per caller', () => {
     else process.env.ZOMA_META_CATALOGS = saved;
   });
 
-  it('customer: no catalog tools', async () => {
+  it('customer, and a request without sign-in: catalog tools, no Ad Library', async () => {
     mockAuthenticate.mockResolvedValue({ userId: 'c1' });
+    mockGetUser.mockResolvedValue({ userId: 'c1', isAdmin: false });
+    const anonymous = (await request(app).post('/api/meta-toolkit/mcp').send({ jsonrpc: '2.0', id: 1, method: 'tools/list' }).expect(200)).body.result.tools.map((t: any) => t.name);
+    for (const names of [await listFor(), anonymous]) {
+      expect(names).toEqual(expect.arrayContaining(['meta_list_catalogs', 'meta_catalog_create', 'meta_product_create']));
+      expect(names).not.toContain('ads_library_search');
+    }
+  });
+
+  it.each([
+    ['in a directory still reviewing Zoma', { directoryClient: 'chatgpt' }, undefined],
+    ['with catalogs switched off', {}, 'off'],
+  ])('customer %s: no catalog tools', async (_label, extra, flag) => {
+    if (flag) process.env.ZOMA_META_CATALOGS = flag;
+    mockAuthenticate.mockResolvedValue({ userId: 'c1', ...extra });
     mockGetUser.mockResolvedValue({ userId: 'c1', isAdmin: false });
     const names = await listFor();
     expect(names).toContain('meta_ads_read');
@@ -59,6 +74,7 @@ describe('tools/list applies the catalog gate per caller', () => {
   });
 
   it('AgentWeb admin: catalog tools, still no Ad Library', async () => {
+    process.env.ZOMA_META_CATALOGS = 'off';
     mockAuthenticate.mockResolvedValue({ userId: 'a1' });
     mockGetUser.mockResolvedValue({ userId: 'a1', isAdmin: true });
     const names = await listFor();
@@ -67,6 +83,7 @@ describe('tools/list applies the catalog gate per caller', () => {
   });
 
   it('the admin read failing: no catalog tools (fails closed)', async () => {
+    process.env.ZOMA_META_CATALOGS = 'off';
     mockAuthenticate.mockResolvedValue({ userId: 'a2' });
     mockGetUser.mockRejectedValue(new Error('dynamo down'));
     const spy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
