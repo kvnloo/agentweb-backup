@@ -236,7 +236,7 @@ import { resolvePinnedPublicAddress } from '../../utils/ssrfGuard';
 // actually intercepts the internal call — the cluster-10 lesson.
 import * as self from './adsApis';
 import * as linkedInAdsService from '../../services/linkedInAdsService';
-import { normalizeMetaInsightsFiltering, describeMetaGraphApiError, namesFromArg } from '../../utils/metaInsightsFiltering';
+import { normalizeMetaInsightsFiltering, describeMetaGraphApiError, namesFromArg, periodFromArg } from '../../utils/metaInsightsFiltering';
 import { sandboxAwarePollDelayMs } from '../../services/agentMode/sandboxPolling';
 import { normalizeMetaCampaignIds } from '../../utils/metaCampaignIds';
 import { summarizeBreakdownSections } from '../../services/agentMode/metaBreakdownStatus';
@@ -487,7 +487,6 @@ export async function callMetaAdsInsightsApiWrapper(
       object_type,
       object_id,
       date_preset,
-      time_range,
       level,
       filtering,
       client_id,
@@ -495,6 +494,7 @@ export async function callMetaAdsInsightsApiWrapper(
     const fields = typeof args.fields === "string" ? namesFromArg(args.fields) : args.fields;
     const breakdowns = namesFromArg(args.breakdowns);
     const action_breakdowns = namesFromArg(args.action_breakdowns);
+    const time_range = periodFromArg(args.time_range);
 
     if (!ALLOWED_NODE_TYPES.includes(object_type)) {
       throw failedReport("invalid_args", `Invalid object_type: ${object_type}`);
