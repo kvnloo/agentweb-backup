@@ -1,3 +1,22 @@
+## ENG-3724: a Meta read uses the campaign or ad set id wherever the client put it (2026-12-25)
+
+`meta_ads_read` ignored `campaign_id` inside `params` and `adset_id` (Meta's own name), and listed the whole account as "complete list". `withMetaReadIds` in `zomaSplitAdsTools.ts` now moves these ids to where the read looks for them, and refuses two different ids for the same thing. Zoma only; Emma and the write tools are unchanged.
+
+## ENG-3723: a Google Ads report refuses an argument it doesn't take (2026-12-25)
+
+`call_google_ads_reporting_api` ignored arguments it doesn't have. `campaign_id: "999"` gave every campaign, and `since`/`until` gave the last 30 days, with nothing in the answer to show it. The Zoma check in `googleToolkitManifest.ts` now refuses them with the sentence `youtube_ads_read` uses. The allowed names come from the tool's own schema, so a new argument needs no second list.
+
+## ENG-3722: a Google Ads report takes campaign_ids as text or numbers (2026-12-25)
+
+AI clients send `campaign_ids` to `call_google_ads_reporting_api` as a list, as `"1,2"`, as `'["1","2"]'` or as a number. `handleCallGoogleAdsReportingApi` now reads all of these with `namesFromArg`, as the Meta report does. Before, text failed with "campaignIds.join is not a function", and a bare number was dropped, so the dashboard covered every campaign in the account.
+
+Don't pass a tool's list argument to a query as it came: `value?.length` is undefined for a number or an object, which reads as "no filter".
+
+## ENG-3714: Meta answers for another day when asked for one that doesn't exist (2026-12-25)
+
+- Meta's pixel stats and `activities` reads accept 2026-11-31 and answer from 2026-12-01, without an error (seen in production). `Date.parse` does the same with 2026-02-30. Check a day with `validDate` (`backend/src/mcp/zomaAdsReport.ts`) before it is parsed or sent.
+- Don't mark a PR ready within seconds of a push. The draft run and the ready run then start together, and GitHub refused to merge #4903 ("base branch policy") although `merge-evidence.sh` passed.
+
 ## ENG-3712: Zoma's reads of every catalog have a time limit (2026-12-25)
 
 `meta_event_source_get_catalogs`, `meta_event_source_get_health` and `meta_list_dpa_eligible_catalogs` read each catalog of

@@ -15,6 +15,7 @@
  */
 
 import { metaFailureReason } from '../utils/metaErrorDetail';
+import { redactMetaToken } from '../utils/metaReadErrorClass';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { readAllPages } from './metaToolkitPaging';
 
@@ -193,7 +194,7 @@ export async function runMetaPagesTool(name: MetaPagesToolName, userId: string, 
       try {
         granted = await deps.readGrantedPages(userId, accountId, Number(limit));
       } catch (error: any) {
-        const detail = String(error?.message || 'Meta request failed').slice(0, 300);
+        const detail = redactMetaToken(String(error?.message || 'Meta request failed')).slice(0, 300);
         return { account_id: accountId, pages: [], source: 'granular_scopes', incomplete: true, note: `me/accounts returned no Pages and the Business Manager Page lookup failed (${detail}), so Page access is unknown.` };
       }
       const fallbackPages = (Array.isArray(granted?.pages) ? granted.pages : []).map(({ access_token: _t, ...p }: any) => p);
