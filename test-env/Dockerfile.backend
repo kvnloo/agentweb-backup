@@ -34,6 +34,11 @@ RUN NODE_OPTIONS=--max-old-space-size=4096 npm run build
 # Copy non-TS assets to dist (templates, scripts, etc.)
 RUN cp -r src/templates dist/templates 2>/dev/null || true
 
+# Lets Opslane's tester make Meta send a broken answer (ENG-3703). Loaded from the first line of the built
+# server, because Opslane sets its own NODE_OPTIONS. Does nothing without DYNAMODB_ENDPOINT.
+COPY .opslane/meta-answers.cjs ./dist/meta-answers.cjs
+RUN sed -i '1a require("./meta-answers.cjs");' dist/server.js && node --check dist/server.js
+
 # Copy user-data script (needed by devEnvService to launch EC2 instances)
 COPY test-env/user-data-dev-auto.sh ./dist/user-data-dev-auto.sh
 
