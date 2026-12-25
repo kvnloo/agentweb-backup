@@ -52,6 +52,8 @@ describe('ENG-3735 creative settings are applied or refused, never dropped', () 
     ['a headline beside carousel cards', { ...IMAGE, image_hash: undefined, carousel_cards: CARDS }, /carousel_cards can't also set: title\. Set it on each entry/],
     ['a description and an image beside carousel cards', { ...IMAGE, title: undefined, description: 'd1', carousel_cards: CARDS }, /can't also set: description, image_hash\./],
     ['an image beside placement assets', { ...IMAGE, placement_assets: PLACEMENTS }, /placement_assets can't also set: image_hash\./],
+    ["a placement image's own rule without placements", { ...IMAGE, image_hash: undefined, placement_assets: [{ image_hash: 'p1', customization_spec: { publisher_platforms: ['instagram'] } }, PLACEMENTS[1]] }, /placement_assets\[0\] is the default image \(it has no placements\), so it can't also set: customization_spec\./],
+    ['placements on the default image', { ...IMAGE, image_hash: undefined, placement_assets: [{ ...PLACEMENTS[0], placements: ['feed'] }, PLACEMENTS[1]] }, /placement_assets\[0\] is the default image, so it can't also set: placements\./],
     ['a thumbnail list beside a single video', { ...IMAGE, video_id: '998', video_thumbnails: { 998: 'https://cdn.example.com/own.jpg' } }, /video_thumbnails goes with video_ids\./],
   ])('refuses %s and sends nothing to Meta', async (_what, params, message) => {
     const { call } = setup();
@@ -73,6 +75,7 @@ describe('ENG-3735 creative settings are applied or refused, never dropped', () 
     ['video', { ...IMAGE, video_id: '998' }, ['998', 'h1', 't1']],
     ['carousel', { ...IMAGE, image_hash: undefined, title: undefined, carousel_cards: CARDS }, ['c1', 'c2', 'ct1', 'cd1', 'shop.example.com/1']],
     ['placements', { ...IMAGE, image_hash: undefined, placement_assets: PLACEMENTS }, ['p1', 'p2', 'story']],
+    ["a placement's own rule", { ...IMAGE, image_hash: undefined, placement_assets: [PLACEMENTS[0], { ...PLACEMENTS[1], customization_spec: { publisher_platforms: ['audience_network'] } }] }, ['p1', 'p2', 'audience_network']],
     ['multi-variant', { name: 'n1', page_id: '42', link_url: 'https://shop.example.com', headlines: ['H1', 'H2'], bodies: ['B1'], descriptions: ['D1'], image_hashes: ['ih1'], video_ids: ['998'], video_thumbnails: { 998: 'https://cdn.example.com/own.jpg' } }, ['H1', 'H2', 'B1', 'D1', 'ih1', '998', 'own.jpg']],
   ])('%s: what is allowed reaches Meta', async (_what, params, texts) => {
     const { call, deps } = setup();

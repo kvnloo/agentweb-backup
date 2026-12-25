@@ -438,7 +438,15 @@ function refuseUnappliedCreativeSettings(params: any) {
   // `video_url` has its own refusal, and a creative has no status: it can't run without an ad, which is always created PAUSED.
   check(params, CREATIVE_PARAMS, 'A creative', ['video_url', 'status']);
   if (Array.isArray(params.carousel_cards)) params.carousel_cards.forEach((card: any, i: number) => check(card, CARD_PARAMS, `carousel_cards[${i}]`));
-  if (Array.isArray(params.placement_assets)) params.placement_assets.forEach((asset: any, i: number) => check(asset, PLACEMENT_PARAMS, `placement_assets[${i}]`));
+  if (Array.isArray(params.placement_assets)) params.placement_assets.forEach((asset: any, i: number) => {
+    check(asset, PLACEMENT_PARAMS, `placement_assets[${i}]`);
+    // The service makes an asset without placements the default image, for every placement no other asset names.
+    if (!asset || typeof asset !== 'object' || !(asset.is_default || !asset.placements?.length)) return;
+    const dropped = unusedArgs(asset, ['image_hash', 'image_url', 'is_default']);
+    if (dropped.length) {
+      throw new MetaToolkitRefusal(`placement_assets[${i}] is the default image${asset.is_default ? '' : ' (it has no placements)'}, so it can't also set: ${dropped.join(', ')}. The default image runs in every placement the other entries don't name. To limit this image, set placements and leave out is_default. Nothing was created.`);
+    }
+  });
 
   // These two shapes take their media (and a carousel its headlines) per card or asset; the same setting beside them was dropped.
   if (MetaService.isMultiVariantCreative(params)) return; // refuses such a mix itself
