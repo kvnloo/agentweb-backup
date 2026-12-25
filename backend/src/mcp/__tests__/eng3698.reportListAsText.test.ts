@@ -76,6 +76,8 @@ describe.each(LISTS)('%s', (name, one, two) => {
     ['a list with one text', [`${one}, ${two}`], [one, two]],
     ['a JSON list with one text', JSON.stringify([`${one},${two}`]), [one, two]],
     ['a list with a JSON list', [JSON.stringify([one, two])], [one, two]],
+    ['a list with a JSON list of one name', [JSON.stringify([one])], [one]],
+    ['a list with a name and a JSON list of one name', [one, JSON.stringify([two])], [one, two]],
   ])('sent as %s asks Meta for the same report as a list', async (_how, text, list) => {
     const asText = await report({ [name]: text });
     const asList = await report({ [name]: list });
@@ -92,6 +94,7 @@ describe.each(LISTS)('%s', (name, one, two) => {
     ['only a comma', ',', ','],
     ['a broken JSON list', '["age"', '[\\"age\\"'],
     ['a list with only a comma', [','], ','],
+    ['a list with a broken JSON list', ['["age"'], '[\\"age\\"'],
     ['a list with a number', [7], '7'],
     ['a list with an empty name', [''], ''],
   ])('sent as %s is refused like a list', async (_how, text, shown) => {
