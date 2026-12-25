@@ -15,7 +15,8 @@
  */
 
 import { metaFailureReason } from '../utils/metaErrorDetail';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
+import { readAllPages } from './metaToolkitPaging';
 
 export const META_PAGES_TOOL_NAMES = [
   'ads_get_ad_account_pages',
@@ -127,7 +128,8 @@ function parseLimit(raw: unknown): string {
   return String(n);
 }
 
-const rows = (res: any) => (Array.isArray(res?.data) ? res.data : []);
+/** ENG-3553: an answer without a list is a failed read, not an account without Pages. */
+const rows = (res: any) => requireMetaRows(res, 'Could not read from Meta: Meta request failed.');
 const truncation = (res: any, limit: string) => (res?.paging?.next ? { truncated: true, note: `Only the first ${limit} rows were read.` } : {});
 
 function idList(raw: unknown, field: string, re: RegExp): string[] | undefined {
@@ -212,7 +214,7 @@ export async function runMetaPagesTool(name: MetaPagesToolName, userId: string, 
     case 'ads_get_ig_media': {
       const igId = String(args?.ig_account_id ?? '');
       if (!/^\d+$/.test(igId)) throw new MetaToolkitRefusal('ig_account_id must be a numeric Instagram account id (see ads_get_ig_accounts).');
-      const owned = await read(`${acct}/instagram_accounts`, { fields: 'id', limit: '100' });
+      const owned = await readAllPages(read, `${acct}/instagram_accounts`, { fields: 'id', limit: '100' });
       if (!rows(owned).some((a: any) => String(a?.id) === igId)) {
         throw new MetaToolkitRefusal(`Instagram account ${igId} is not available to this ad account.`);
       }

@@ -16,11 +16,14 @@ export class MetaToolkitRefusal extends Error {
   }
 }
 
+/** ENG-3706: Meta answered, but not in a way we can use. The platform failed the call, so it leaves a failed-call row. */
+export const UNUSABLE_ANSWER: PlatformFailure = { errorCode: 'invalid_output' };
+
 /**
  * ENG-3543: the rows of a Graph list answer. An answer with no list is a failed read, not an empty
  * list, so a caller that asks "is this in use?" or "is it gone?" can never take it for a no.
  */
 export function requireMetaRows(res: any, refusal: string): any[] {
-  if (!Array.isArray(res?.data)) throw new MetaToolkitRefusal(refusal);
+  if (!Array.isArray(res?.data)) throw new MetaToolkitRefusal(refusal, UNUSABLE_ANSWER);
   return res.data;
 }
