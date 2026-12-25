@@ -263,6 +263,8 @@ export async function runMetaExperimentWriteTool(
     const seen = new Set<string>();
     for (let page = 0; page < 50; page += 1) {
       const res = await get(`${account}/ad_studies`, { fields, limit: '100', ...(after ? { after } : {}) });
+      // ENG-3543: no list is a failed read, not "no campaign is in a study" or "not this account's study".
+      if (!Array.isArray(res?.data)) throw graphRefusal(new Error('Meta request failed'), 'read from Meta');
       yield res;
       const next = res?.paging?.next ? res?.paging?.cursors?.after : undefined;
       if (typeof next !== 'string' || !next || seen.has(next)) return;
