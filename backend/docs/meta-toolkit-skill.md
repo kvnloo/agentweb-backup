@@ -64,7 +64,7 @@ Use this when the user has creatives made elsewhere (Higgsfield, Midjourney, Can
 2. **Upload to the ad account's media library** with `meta_ads_write`, `entity_type: AD_CREATIVE`:
    - Image: `action: UPLOAD_IMAGE`, `params.image_url`. This returns an `image_hash`.
    - Video: `action: UPLOAD_VIDEO`, `params.video_url`. Zoma waits for Meta to process the video and returns a `video_id` and a `thumbnail_url`. If it says `processing`, call `UPLOAD_VIDEO` again in a minute with only `params.video_id`.
-3. **Build the creative.** Call `action: CREATE` with `params`: `name`, `page_id` (from `PAGE LIST`), `body` (primary text), `title` (headline), `link_url`, an optional `call_to_action_type` (e.g. LEARN_MORE, SHOP_NOW), and the media:
+3. **Build the creative.** Call `action: CREATE` with `params`: `name`, `page_id` (from `PAGE LIST`), `body` (primary text), `title` (headline), `link_url`, `call_to_action_type` (e.g. LEARN_MORE, SHOP_NOW; required for a single video, otherwise optional), and the media:
    - Image: `image_hash`.
    - Video: `video_id`, optionally with your own thumbnail (`image_url` or `image_hash`); without one, Meta's processed thumbnail is used.
    - Carousel: `carousel_cards` (2–10 cards, each with its own `image_hash`, `image_url` or `video_id`, plus `title` and `link_url`). No top-level image is needed.
