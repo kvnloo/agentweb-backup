@@ -19,7 +19,7 @@ import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDet
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { explainMetaError } from './metaToolkitDiagnostics';
 import {
-  consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
+  consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewedAt, previewResponse, previewTokenMatches,
   rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
 } from './zomaWriteGuard';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
@@ -207,15 +207,16 @@ function parseCells(raw: unknown): CellSpec[] {
   return cells;
 }
 
-function parseWindow(args: any, nowS: number, required: boolean): { start_time?: number; end_time?: number } {
+/** `defaultStart` is given for a create, which needs a full window; an update changes only what it names. */
+function parseWindow(args: any, nowS: number, defaultStart?: number): { start_time?: number; end_time?: number } {
   const out: { start_time?: number; end_time?: number } = {};
   for (const k of ['start_time', 'end_time'] as const) {
     if (args[k] === undefined) continue;
     if (!Number.isInteger(args[k])) throw new MetaToolkitRefusal(`${k} must be Unix seconds.`);
     out[k] = args[k];
   }
-  if (required) {
-    out.start_time ??= nowS + DEFAULT_START_DELAY_S;
+  if (defaultStart !== undefined) {
+    out.start_time ??= defaultStart;
     if (out.end_time === undefined) throw new MetaToolkitRefusal('end_time is required.');
   }
   if (out.start_time !== undefined && out.start_time <= nowS) {
@@ -324,7 +325,9 @@ export async function runMetaExperimentWriteTool(
     if (typeof args.name !== 'string' || !args.name.trim() || args.name.length > 200) throw new MetaToolkitRefusal('name is required (1-200 characters).');
     if (args.description !== undefined && (typeof args.description !== 'string' || args.description.length > 1000)) throw new MetaToolkitRefusal('description must be a string up to 1000 characters.');
     const cells = parseCells(args.cells);
-    const window = parseWindow(args, nowS, true);
+    // ENG-3764: counted from the preview, also on its confirm. Counted from the confirm it would never match the token.
+    const defaultStart = Math.floor(previewedAt(confirm === true ? previewToken : undefined, nowMs) / 1000) + DEFAULT_START_DELAY_S;
+    const window = parseWindow(args, nowS, defaultStart);
     await campaignsOf(cells.flatMap((c) => c.campaign_ids));
     const busy = await campaignsInStudies();
     const clash = cells.flatMap((c) => c.campaign_ids).filter((id) => busy.has(id));
@@ -341,7 +344,7 @@ export async function runMetaExperimentWriteTool(
     }
     if (args.name !== undefined && (typeof args.name !== 'string' || !args.name.trim() || args.name.length > 200)) throw new MetaToolkitRefusal('name must be 1-200 characters.');
     if (args.description !== undefined && (typeof args.description !== 'string' || args.description.length > 1000)) throw new MetaToolkitRefusal('description must be a string up to 1000 characters.');
-    const window = parseWindow(args, nowS, false);
+    const window = parseWindow(args, nowS);
     if (window.start_time !== undefined || window.end_time !== undefined) {
       // The side that is not being changed comes from the study itself.
       const start = window.start_time ?? Date.parse(String(before?.start_time ?? '')) / 1000;

@@ -70,6 +70,29 @@ describe('ENG-2980 experiment writes', () => {
       expect(JSON.parse(posts[0].params.cells)[0]).toEqual({ name: 'A', treatment_percentage: 50, campaigns: ['11'] });
     });
 
+  // ENG-3764: the default start used to be counted again on the confirm, so no confirm after the preview's own second matched.
+  it.each([['ads_experiment_abtest_create_test', 61_500], ['ads_experiment_lift_create_test', 14 * 60_000]] as const)(
+    '%s without a start_time is created on a confirm %i ms later, at the start the preview showed', async (tool, later) => {
+      const { deps, posts } = makeDeps();
+      const preview: any = await runMetaExperimentWriteTool(tool, 'u1', '123', createArgs, { ...deps, now: () => NOW_MS + 700 });
+      const done: any = await runMetaExperimentWriteTool(tool, 'u1', '123', { ...createArgs, confirm: true, preview_token: preview.preview_token }, { ...deps, now: () => NOW_MS + 700 + later });
+      expect(done).toMatchObject({ success: true, verification: 'CONFIRMED', id: '900' });
+      expect(posts).toHaveLength(1);
+      expect(posts[0].params.start_time).toBe(String(preview.study_spec.start_time));
+    });
+
+  it('a token that is expired, for another user or with an altered time creates nothing, and the new preview starts 24 hours from now', async () => {
+    const { deps, posts } = makeDeps();
+    const preview: any = await runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', createArgs, deps);
+    const [v, exp, mac] = preview.preview_token.split('.');
+    const confirm = (user: string, token: string, now: number) => runMetaExperimentWriteTool('ads_experiment_abtest_create_test', user, '123', { ...createArgs, confirm: true, preview_token: token }, { ...deps, now: () => now }) as Promise<any>;
+    const expired = await confirm('u1', preview.preview_token, NOW_MS + 16 * 60_000);
+    expect(expired).toMatchObject({ status: 'PREVIEW_MISMATCH', study_spec: { start_time: NOW_S + 16 * 60 + DAY } });
+    expect((await confirm('u2', preview.preview_token, NOW_MS + 5_000)).status).toBe('PREVIEW_MISMATCH');
+    expect((await confirm('u1', `${v}.${Number(exp) + 3_000}.${mac}`, NOW_MS + 5_000)).status).toBe('PREVIEW_MISMATCH');
+    expect(posts).toHaveLength(0);
+  });
+
   it('refuses a missing or invalid token and never posts', async () => {
     const { deps, posts } = makeDeps();
     const noToken: any = await runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', { ...createArgs, confirm: true }, deps);
