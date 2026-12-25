@@ -1,3 +1,11 @@
+## ENG-3744: A Meta creative for Instagram without an Instagram account says so (2026-12-25)
+
+Meta creates a creative with images for Instagram placements even when it has no Instagram account, and later refuses every ad made with it ("Instagram Account Is Missing"). Zoma called such a creative ready. The answer to CREATE and BULK_CREATE now adds that an ad with it is refused while the ad set can show on Instagram, and what to do. It is still created and `CONFIRMED`.
+
+## ENG-3743: A Meta targeting change is no longer a MISMATCH because of an interest's name (2026-12-25)
+
+After a targeting change, Zoma compared the names of interests, places and audiences too. Meta answers with its own name for an id ("Digital marketing" for "Digital marketing (marketing)"), so a change that worked was reported as `MISMATCH`. Items matched by id or key are now compared without their name. A missing, extra or different id is still a `MISMATCH`.
+
 ## ENG-3741: a Meta video creative without a button is refused (2026-12-25)
 
 `metaService.createAdCreative` puts a single video's `link_url` only inside `call_to_action`, so without `call_to_action_type` the creative was sent to Meta without its link. Zoma's AD_CREATIVE CREATE and BULK_CREATE now refuse that and ask for `call_to_action_type`, before any upload. The check is in `refuseUnappliedCreativeSettings` (`metaToolkitCreatives.ts`). Emma calls `metaService` directly and is unchanged.
