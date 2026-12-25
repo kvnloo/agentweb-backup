@@ -12,6 +12,7 @@
  */
 import { ACCOUNT_STATUS } from './metaToolkitHealth';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { redactMetaToken } from '../utils/metaReadErrorClass';
 import { toolkitMetaFetch } from '../utils/metaToolkitBackoff';
 
 export const AD_ACCOUNTS_TOOL_NAME = 'ads_get_ad_accounts';
@@ -120,7 +121,9 @@ export async function runMetaAdAccountsTool(
         timezone: text(raw?.timezone_name),
       };
     } catch (error: any) {
-      const message = String(error?.metaError?.message || error?.message || 'Meta request failed');
+      // Meta can repeat the access token in its error text. A partly failed list still counts as a
+      // success, so the gateway's stripCredentials (failed results only) would not cut it out.
+      const message = redactMetaToken(String(error?.metaError?.message || error?.message || 'Meta request failed'));
       firstError ||= message;
       // Still list the connection (from what Zoma stored) so the caller can see it exists.
       return { account_id: a.accountId, name: a.name, status: 'UNREADABLE', currency: a.currency, read_error: message };

@@ -224,6 +224,17 @@ describe('ENG-3040 ads_get_ad_accounts', () => {
       expect(out.accounts[1]).toMatchObject({ status: 'UNREADABLE', read_error: 'HTTP 502' });
     });
 
+    it('an access token in the Meta error text of one unreadable account is not returned', async () => {
+      const token = 'EAASECRETabcdefghijklmnop22';
+      fetchSpy.mockImplementation(async (url: any) => (String(url).includes('act_222')
+        ? { ok: false, status: 400, json: async () => ({ error: { code: 190, message: `Malformed access token ${token}` } }) }
+        : { ok: true, status: 200, json: async () => GRAPH }) as any);
+      const out: any = await call(makeDeps());
+      expect(out.accounts.map((a: any) => a.status)).toEqual(['ACTIVE', 'UNREADABLE']);
+      expect(out.accounts[1].read_error).toBe('Malformed access token [redacted]');
+      expect(JSON.stringify(out)).not.toContain(token);
+    });
+
     it('a rate limit the runner swallowed on one account returns the rate-limit result and is not charged', async () => {
       // Graph answers 429 on every read; the runner catches the per-account throw and returns normally.
       fetchSpy.mockImplementation(async () => new Response(JSON.stringify({ error: { code: 17, message: 'limit' } }), { status: 429 }));

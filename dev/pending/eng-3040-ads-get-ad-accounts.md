@@ -6,3 +6,4 @@
 - `ads_get_field_context` is unchanged: still `gap`, owner ENG-3040. Meta describes it as field metadata (type, filterability, enum values, entity levels) for `ads_get_ad_entities`. Whether a public Graph endpoint backs it was not established (Meta's Graph reference pages returned HTTP 400 to this box).
 - Customer-visible: new tool name and description. Held for Harsha's wording answer before merge.
 - Totals from `summarizeParity`: covered 72 / gap 13 / n/a 3 (of 88). Main was 71 / 14 / 3.
+- A `read_error` goes through `redactMetaToken`: Meta can repeat the access token in its error text, and a list where only some accounts failed is a success, which `stripCredentials` does not touch (QA, 2026-12-25).
