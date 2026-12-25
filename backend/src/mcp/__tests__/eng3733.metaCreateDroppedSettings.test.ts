@@ -89,6 +89,20 @@ describe("ENG-3733 a new ad set's own budget", () => {
     expect(await executeMetaToolkitWrite('u1', adSet({ daily_budget: 5 }), deps(campaign))).toMatchObject({ status: 'PREVIEW' });
   });
 
+  it('a repeat confirm answers with the ad set that was created, also when the campaign got a budget since', async () => {
+    const d = deps();
+    const args = adSet({ daily_budget: 5 });
+    const { preview_token } = await executeMetaToolkitWrite('u1', args, d) as any;
+    d.dispatch.mockResolvedValue({ result: { success: true, message: 'created' }, createdId: '999' });
+    d.readBack.mockImplementation(async (_u: string, _a: string, entity: string) => (entity === 'CAMPAIGN' ? { id: '10' } : { id: '999', status: 'PAUSED', daily_budget: 5 }));
+    const first = await executeMetaToolkitWrite('u1', { ...args, confirm: true, preview_token }, d);
+    d.readBack.mockResolvedValue({ id: '10', daily_budget: '30000' });
+    const again = await executeMetaToolkitWrite('u1', { ...args, confirm: true, preview_token }, d);
+    expect(first).toMatchObject({ id: '999' });
+    expect(again).toMatchObject({ id: '999' });
+    expect(d.dispatch).toHaveBeenCalledTimes(1);
+  });
+
   it('does not read the campaign when the ad set has none', async () => {
     const d = deps({ id: '10', daily_budget: '30000' });
     expect(await executeMetaToolkitWrite('u1', adSet(), d)).toMatchObject({ status: 'PREVIEW' });

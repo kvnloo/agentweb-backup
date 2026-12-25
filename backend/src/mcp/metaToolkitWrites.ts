@@ -435,10 +435,9 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   }
   const accounts = await deps.listAccounts(userId);
   assertAdsManagementGranted(accounts, accountId);
-  // Only an AD needs a Page here (creatives are gated in metaToolkitCreatives); CAMPAIGN / AD_SET carry none.
-  if (action === 'CREATE' && entity === 'AD') {
+  if (action === 'CREATE') {
     // A repeat confirm of a CREATE that already ran gets its recorded outcome, not a
-    // "nothing was sent" Page refusal; only new CREATE dispatch is gated.
+    // "nothing was sent" refusal from the Page or budget check; only new CREATE dispatch is gated.
     // The replay is bound to the request that recorded it: the same token with changed
     // arguments falls through to the gate (and later PREVIEW_MISMATCH), never a stale success.
     if (confirm === true && typeof previewToken === 'string') {
@@ -446,7 +445,8 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
       const replay = replayTokenOutcome(outcomes, previewToken, deps.now());
       if (replay && outcomes.get(previewToken)?.requestKey === createRequestKey(userId, args)) return replay;
     }
-    await assertMetaPageAccessForCreate(accounts, accountId, { connectLink: deps.connectLink && (() => deps.connectLink!(userId)) });
+    // Only an AD needs a Page here (creatives are gated in metaToolkitCreatives); CAMPAIGN / AD_SET carry none.
+    if (entity === 'AD') await assertMetaPageAccessForCreate(accounts, accountId, { connectLink: deps.connectLink && (() => deps.connectLink!(userId)) });
   }
 
   // ENG-3733: Meta takes a budget on the campaign or on its ad sets, not both, so the create drops this one. Say so before the preview promises it.
