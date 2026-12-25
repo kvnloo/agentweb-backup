@@ -30,6 +30,8 @@ function signal(headers: any, data: any, status?: number) {
 async function retryAllowed(headers: any, data: any, status?: number, mutating = false): Promise<boolean> {
   const state = context.getStore();
   if (!state) return false;
+  // ENG-3745: once a change was sent, high usage alone is no refusal. Meta's answer, with the new ID or the real error, is kept.
+  if ((state.writeSent || mutating) && !refusedForLimit(data, status)) return false;
   const limited = signal(headers, data, status);
   if (!limited) return false;
   const write = state.write || mutating;
