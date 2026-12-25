@@ -270,9 +270,9 @@ const chars = (s: string) => [...s].length;
 
 const X_POST_MAX = 280;
 const X_POST_LINK_CHARS = 23;
-const X_POST_LINK = /https?:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:[/?#][\w\-.~:/?#[\]@!$&'()*+,;=%|]*)?/gi;
+const X_POST_LINK = /https?:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:[/?#][\w\u0400-\u04FF\-.~:/?#[\]@!$&'()*+,;=%|]*)?/gi;
 /** A flag, a keycap, or an emoji with its skin tone and joined parts: X counts each as one emoji. */
-const X_POST_EMOJI = /\p{RI}\p{RI}|[#*0-9]\uFE0F?\u20E3|(?:\p{Emoji_Presentation}\uFE0F?|\p{Extended_Pictographic}\uFE0F|\p{Emoji_Modifier_Base}(?=\p{Emoji_Modifier}))\p{Emoji_Modifier}?[\u{E0020}-\u{E007F}]*(?:\u200D\p{Emoji}\uFE0F?\p{Emoji_Modifier}?)*/gu;
+const X_POST_EMOJI = /\p{RI}\p{RI}|[#*0-9]\uFE0F?\u20E3|(?:\p{Emoji_Presentation}\uFE0F?|\p{Extended_Pictographic}(?:\uFE0F|(?=\u200D\p{Emoji}))|\p{Emoji_Modifier_Base}(?=\p{Emoji_Modifier}))\p{Emoji_Modifier}?[\u{E0020}-\u{E007F}]*(?:\u200D\p{Emoji}\uFE0F?\p{Emoji_Modifier}?)*/gu;
 /** Code points that count 1; every other one counts 2 (twitter-text config v3). */
 const X_POST_SINGLE = /[\u0000-\u10FF\u2000-\u200D\u2010-\u201F\u2032-\u2037]/;
 /**
@@ -281,8 +281,8 @@ const X_POST_SINGLE = /[\u0000-\u10FF\u2000-\u200D\u2010-\u201F\u2032-\u2037]/;
  */
 export function xPostLength(text: string): number {
   const plain = text.normalize('NFC')
-    // A full stop or bracket that ends the sentence is not part of the link.
-    .replace(X_POST_LINK, (link) => '0'.repeat(X_POST_LINK_CHARS) + (/[.,:;!?'()[\]]*$/.exec(link)?.[0] ?? ''))
+    // A full stop or bracket that ends the sentence is not part of the link; a bracket opened inside the link is.
+    .replace(X_POST_LINK, (link) => '0'.repeat(X_POST_LINK_CHARS) + ((link.includes('(') ? /[.,:;!?'[\]]*$/ : /[.,:;!?')[\]]*$/).exec(link)?.[0] ?? ''))
     .replace(X_POST_EMOJI, '00');
   return [...plain].reduce((n, ch) => n + (X_POST_SINGLE.test(ch) ? 1 : 2), 0);
 }
