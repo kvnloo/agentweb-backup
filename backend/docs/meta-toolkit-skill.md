@@ -67,7 +67,7 @@ Use this when the user has creatives made elsewhere (Higgsfield, Midjourney, Can
 3. **Build the creative.** Call `action: CREATE` with `params`: `name`, `page_id` (from `PAGE LIST`), `body` (primary text), `title` (headline), `link_url`, `call_to_action_type` (e.g. LEARN_MORE, SHOP_NOW; required for a single video, otherwise optional), and the media:
    - Image: `image_hash`.
    - Video: `video_id`, optionally with your own thumbnail (`image_url` or `image_hash`); without one, Meta's processed thumbnail is used.
-   - Carousel: `carousel_cards` (2–10 cards, each with its own `image_hash`, `image_url` or `video_id`, plus `title` and `link_url`). No top-level image is needed.
+   - Carousel: `carousel_cards` (2–10 cards, each with its own `image_hash`, `image_url` or `video_id`, plus `title`, `link_url` and an optional `description`). Set these on each card: a top-level `title`, `description` or image beside the cards is refused.
    - Different image per placement: `placement_assets`. No top-level image is needed.
    It returns a `creative_id` once Meta reads it back (`verification: CONFIRMED`). `MISMATCH` means Meta stored something different from what was sent: do not use that creative.
 
