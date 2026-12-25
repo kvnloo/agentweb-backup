@@ -1,3 +1,23 @@
+## ENG-3758: A product price change is checked before it is called confirmed (2026-12-25)
+
+After `meta_update_product` changed a price, the read-back compared every field except the price, because Meta returns it as text. The answer said "confirmed" even when Meta still showed the old price. It is now `MISMATCH` when the price text didn't change and its digits aren't the price that was sent. Not covered: the price of a new product, because we haven't seen Meta's exact format on a real one.
+
+## ENG-3757: A confirm that doesn't match its preview is recorded with a reason (2026-12-25)
+
+A Zoma confirm that didn't match its preview (`PREVIEW_MISMATCH`) left a failed-call row without a reason. The row now has `preview_token_missing`, `preview_token_invalid`, `preview_token_expired` or `preview_changed` (the arguments or the ad account changed, or the token was copied wrongly). The answer, the billing and the check are the same.
+
+## ENG-3750: One running Performance Max campaign no longer fails the Google serving check for the whole account (2026-12-25)
+
+The serving check (`mode: serving_chain`) looks at the ads of Search campaigns only. In Zoma, one running campaign of another type made the answer for the account a failure, also when a Search campaign was serving. Zoma now answers with the state of the checked campaigns and lists the others in `not_checked` as unknown. It stays a failure when nothing could be checked, or when a campaign couldn't be checked for another reason. Emma's answer is unchanged.
+
+## ENG-3752: a product feed is fetched at the approved hour, and weekly feeds work (2026-12-25)
+
+Zoma called the hour of a feed schedule UTC but sent no time zone, and Meta's default is `America/Los_Angeles`, so a feed was fetched 7 or 8 hours later than approved. `mcp/metaToolkitCatalogFeeds.ts` now sends `timezone: UTC` with the hour. WEEKLY takes `day_of_week`, which Meta requires; DAILY and WEEKLY without an hour are refused before the preview. CONFIRMED now needs Meta's stored schedule to match what was sent: before, only the name (and on an update the URL) was compared. Feeds that were scheduled earlier keep their old time zone until their schedule is changed.
+
+## ENG-3751: a bulk create no longer says to retry creatives that may exist (2026-12-25)
+
+When Meta gave no definite answer for a creative in a BULK_CREATE, the item said to look before retrying, but the summary counted it as failed and said to retry it. `bulkCreateCreatives` in `mcp/metaToolkitCreatives.ts` now counts these items as `unconfirmed`, and the summary and `next_step` say to list the account's creatives first. The status is `UNCONFIRMED` instead of `NONE_CREATED` when nothing else was created. An item that fails after its `video_url` was uploaded now gives the `video_id`, so a retry doesn't upload the file again.
+
 ## ENG-3747: a step stopped by Meta's rate limit after an accepted change says so (2026-12-25)
 
 When Meta accepted one creative of a BULK_CREATE and then limited the rest, the other items said "Something happened in setting up the request that triggered an Error". The error thrown in `utils/metaToolkitBackoff.ts` had no `response`, and Meta's SDK then writes its own text. `limitError` now gives it one, with HTTP 429 and Meta's code, so every handler sees a refusal for the rate limit, with the minutes to wait. A request stopped before it is sent no longer says it "may have executed". The same applies to the member upload of a new audience.

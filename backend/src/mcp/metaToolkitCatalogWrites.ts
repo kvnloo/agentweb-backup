@@ -64,7 +64,7 @@ const AVAILABILITY = ['in stock', 'out of stock', 'preorder', 'available for ord
 const CONDITION = ['new', 'refurbished', 'used'];
 const PRODUCT_FIELDS = ['retailer_id', 'name', 'description', 'price', 'currency', 'availability', 'condition', 'url', 'image_url', 'brand'] as const;
 const PRODUCT_REQUIRED = ['retailer_id', 'name', 'price', 'currency', 'url', 'image_url'];
-/** Fields compared on read-back. price is reformatted by Meta and image_url is re-hosted, so they are not. */
+/** Fields compared on read-back. image_url is re-hosted by Meta, so it is not; price is reformatted, see priceStillOld. */
 const PRODUCT_VERIFIED = ['retailer_id', 'name', 'description', 'availability', 'condition', 'url', 'brand', 'currency'];
 const PRODUCT_READ_FIELDS = 'id,retailer_id,name,description,price,currency,availability,condition,url,image_url,brand,product_catalog{id}';
 const SET_READ_FIELDS = 'id,name,filter,product_count,product_catalog{id}';
@@ -324,6 +324,17 @@ function verifyProduct(sent: Record<string, string>, got: any, catalogId: string
   return 'CONFIRMED';
 }
 
+/**
+ * Whether Meta still shows the old price after a change to another one. Meta returns the price as text in a format we don't
+ * rely on ($12.99), so only an unchanged text counts, and not when its digits are the price that was sent.
+ */
+function priceStillOld(sent: Record<string, string>, before: any, got: any): boolean {
+  if (sent.price === undefined || typeof got?.price !== 'string' || got.price !== before?.price) return false;
+  if (sent.currency !== undefined && sent.currency !== before?.currency) return false;
+  const digits = Number(got.price.replace(/\D/g, ''));
+  return digits !== Number(sent.price) && digits * 100 !== Number(sent.price);
+}
+
 function verifySet(sent: Record<string, string>, got: any, catalogId: string): WriteVerification {
   if (!got) return 'UNCONFIRMED';
   if (got.product_catalog?.id !== undefined && String(got.product_catalog.id) !== catalogId) return 'MISMATCH';
@@ -486,7 +497,9 @@ export async function runMetaCatalogWriteTool(
         } catch (error) {
           return writeFailure(error, 'product update', id);
         }
-        const verification = verifyProduct(params, await readBack(id, PRODUCT_READ_FIELDS), catalogId);
+        const got = await readBack(id, PRODUCT_READ_FIELDS);
+        const checked = verifyProduct(params, got, catalogId);
+        const verification = checked === 'CONFIRMED' && priceStillOld(params, node, got) ? 'MISMATCH' : checked;
         return { success: verification === 'CONFIRMED', verification, id, catalog_id: catalogId, message: writeMessage(verification, 'product update', id) };
       });
     }
