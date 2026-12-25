@@ -1,0 +1,3 @@
+## ENG-3760: A Zoma confirm that is sent twice is billed and recorded once (2026-12-25)
+
+A client that loses an answer can send the same confirm again. For Meta, Zoma then returns the stored answer and sends nothing, but it billed and recorded the repeat as a second change. It no longer does (`mcp/metaToolkitGateway.ts`). Copies, archives, deletes and audience changes now store their answer too, so a repeated `COPY` or audience `CREATE` returns the first ID. Before, the repeat asked for a new preview, which made a duplicate. A refused change is not stored. Not covered: a repeat while the first confirm is still running, and Google, LinkedIn, X and YouTube.

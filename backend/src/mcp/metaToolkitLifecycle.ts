@@ -30,7 +30,7 @@ import { LIFECYCLE_WRITE_ACTIONS } from './metaToolkitWriteSurface';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
-  consumePreviewToken, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
+  consumePreviewToken, previewFingerprint, previewResponse, previewTokenMatches, rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
 } from './zomaWriteGuard';
 
 type LifecycleAction = (typeof LIFECYCLE_WRITE_ACTIONS)[number];
@@ -48,6 +48,8 @@ export interface MetaToolkitLifecycleDeps {
   secret: () => string;
   now: () => number;
   consumedTokens: Map<string, number>;
+  /** ENG-3760: outcome per consumed preview token, returned on a repeat confirm. */
+  tokenOutcomes?: Map<string, { exp: number; outcome: any }>;
   /** ENG-3262: shadow-only risk telemetry on PREVIEW. Never affects the response. */
   shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void;
 }
@@ -164,6 +166,13 @@ function validateShape(entity: LifecycleEntity, action: LifecycleAction, args: a
  * resolved, ownership-checked ad account (the gateway does that before calling here).
  */
 export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, deps: MetaToolkitLifecycleDeps = defaultDeps) {
+  const outcomes = (deps.tokenOutcomes ??= new Map());
+  const result: any = await runLifecycle(userId, rawArgs, deps, outcomes);
+  // Only a change that was sent has a verdict. A repeat of its confirm gets this answer; a new preview would make a second copy.
+  return typeof result?.verification === 'string' && !result.replayed ? rememberTokenOutcome(outcomes, rawArgs.preview_token, result) : result;
+}
+
+async function runLifecycle(userId: string, rawArgs: any, deps: MetaToolkitLifecycleDeps, outcomes: NonNullable<MetaToolkitLifecycleDeps['tokenOutcomes']>) {
   const { confirm, preview_token: previewToken, confirm_recent_spend: confirmRecentSpend, ...args } = rawArgs ?? {};
   const entity = String(args.entity_type) as LifecycleEntity;
   const action = String(args.action) as LifecycleAction;
@@ -255,6 +264,8 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
     };
   }
   if (!consumePreviewToken(deps.consumedTokens, previewToken, now)) {
+    const replay = replayTokenOutcome(outcomes, previewToken, now);
+    if (replay) return replay;
     throw new MetaToolkitRefusal('This preview_token was already used. Run a new preview for another change.');
   }
 

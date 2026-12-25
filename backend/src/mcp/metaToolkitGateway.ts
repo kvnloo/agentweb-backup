@@ -794,9 +794,12 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   // ENG-3527: neither does a usage row that cannot be saved. The change is already applied by then,
   // and an error would invite a retry and a duplicate.
   let metered = false;
+  // ENG-3760: a repeated confirm got the stored outcome of the first one, which was already recorded and billed.
+  let replayed = false;
   const meter = async (platform?: string, result?: unknown) => {
     metered = true;
     audit.recorded = true;
+    if (replayed) return true;
     if (result !== undefined && !isBillableResult(result)) {
       // ENG-3673: a handler that caught the rate limit returns a failure without a reason, or with a wrong one.
       const limited = metaToolkitLimit();
@@ -857,7 +860,8 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   // A metering failure must not make an executed write look failed (that invites a retry
   // and a duplicate), so it is logged and surfaced on the result instead of thrown.
   const recordExecutedWrite = async (entityType: string, action: string, result: any, params?: unknown) => {
-    if (typeof result?.verification !== 'string') return;
+    if (result?.replayed === true) replayed = true;
+    if (replayed || typeof result?.verification !== 'string') return;
     await (deps.recordWrite ?? recordMcpWriteExecuted)({
       product: TOOLKIT_PRODUCT,
       userId: caller.userId,
