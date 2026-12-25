@@ -1,3 +1,7 @@
+## ENG-3737: X Ads stats by day have one entry per day (2026-12-25)
+
+`x_ads_read` GET_STATS asks X for 6 days at a time. X answers `null` for a part without delivery, and `mergeStatsWindows` added one empty entry for it, so the numbers of later days landed on earlier dates. It now gets the number of days in each part and fills every missing day with `null`. `granularity: TOTAL` is unchanged.
+
 ## ENG-3734: a Meta audience call refuses a setting it doesn't use (2026-12-25)
 
 `zoma_audiences_write` CREATE ignored a `source` or `params` setting it doesn't know. A website source with `event: "Purchase"` (it is `event_name` there) was previewed as "any page visit". Each source type now lists its `settings` in `metaToolkitAudienceSources.ts`, and each action its arguments in `ACTION_ARGS`; anything else is refused and named. A new setting goes in the list and in `build`. `params` and `source` sent as JSON text are read instead of dropped.
