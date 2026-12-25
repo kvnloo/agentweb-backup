@@ -56,6 +56,7 @@ import { assertXAdsToolkitCall, X_ADS_LINE_ITEM_OBJECTIVES, X_ADS_MEDIA_TYPES, X
 import {
   xUploadMedia, pollXMediaStatus, XMediaUploadError, type XMediaCategory, type XMediaSource, type XMediaUploadOptions, type XMediaUploadResult,
 } from '../services/xMediaUpload';
+import { validDate } from './zomaAdsReport';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
@@ -224,7 +225,8 @@ export const X_ADS_LINE_ITEM_DEFAULT_DAYS = 30;
 export const toXTime = (ms: number): string => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 const optionalIso = (v: unknown, field: string): string | undefined => {
   if (v === undefined) return undefined;
-  if (typeof v !== 'string' || !Number.isFinite(Date.parse(v))) throw new MetaToolkitRefusal(`${field} must be an ISO 8601 date-time.`);
+  // ENG-3713: Date.parse turns a day that doesn't exist (2027-02-30) into another one, and reads "March 5 2027" in the server's time zone.
+  if (typeof v !== 'string' || !validDate(v.slice(0, 10)) || !Number.isFinite(Date.parse(v))) throw new MetaToolkitRefusal(`${field} must be an ISO 8601 date-time.`);
   return toXTime(Date.parse(v));
 };
 const stringList = (v: unknown, field: string, max: number, re: RegExp): string[] => {
@@ -539,6 +541,9 @@ export async function executeXAdsWrite(
     state = { parent: pick(fi, STABLE.funding_instrument) };
     lines.push(`Create campaign "${v.fields.name}" on funding instrument ${fi.id}${fi.description ? ` (${fi.description})` : ''}.`);
     lines.push('Budget: set per line item (budget_optimization=LINE_ITEM); the campaign itself has no budget. Add line items with a daily_budget next.');
+    // Only what is sent: a campaign gets no default start or end (a line item does).
+    const schedule = [v.fields.start_time && `starts ${v.fields.start_time}`, v.fields.end_time && `ends ${v.fields.end_time}`].filter(Boolean);
+    if (schedule.length) lines.push(`Schedule: ${schedule.join(', ')}.`);
     lines.push('It is created PAUSED: nothing delivers or spends until you approve a separate ACTIVATE.');
   } else if (v.op === 'LINE_ITEM CREATE') {
     const campaign = await mustRead('campaign', v.parent!.id);

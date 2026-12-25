@@ -1,3 +1,55 @@
+## ENG-3724: a Meta read uses the campaign or ad set id wherever the client put it (2026-12-25)
+
+`meta_ads_read` ignored `campaign_id` inside `params` and `adset_id` (Meta's own name), and listed the whole account as "complete list". `withMetaReadIds` in `zomaSplitAdsTools.ts` now moves these ids to where the read looks for them, and refuses two different ids for the same thing. Zoma only; Emma and the write tools are unchanged.
+
+## ENG-3723: a Google Ads report refuses an argument it doesn't take (2026-12-25)
+
+`call_google_ads_reporting_api` ignored arguments it doesn't have. `campaign_id: "999"` gave every campaign, and `since`/`until` gave the last 30 days, with nothing in the answer to show it. The Zoma check in `googleToolkitManifest.ts` now refuses them with the sentence `youtube_ads_read` uses. The allowed names come from the tool's own schema, so a new argument needs no second list.
+
+## ENG-3722: a Google Ads report takes campaign_ids as text or numbers (2026-12-25)
+
+AI clients send `campaign_ids` to `call_google_ads_reporting_api` as a list, as `"1,2"`, as `'["1","2"]'` or as a number. `handleCallGoogleAdsReportingApi` now reads all of these with `namesFromArg`, as the Meta report does. Before, text failed with "campaignIds.join is not a function", and a bare number was dropped, so the dashboard covered every campaign in the account.
+
+Don't pass a tool's list argument to a query as it came: `value?.length` is undefined for a number or an object, which reads as "no filter".
+
+## ENG-3714: Meta answers for another day when asked for one that doesn't exist (2026-12-25)
+
+- Meta's pixel stats and `activities` reads accept 2026-11-31 and answer from 2026-12-01, without an error (seen in production). `Date.parse` does the same with 2026-02-30. Check a day with `validDate` (`backend/src/mcp/zomaAdsReport.ts`) before it is parsed or sent.
+- Don't mark a PR ready within seconds of a push. The draft run and the ready run then start together, and GitHub refused to merge #4903 ("base branch policy") although `merge-evidence.sh` passed.
+
+## ENG-3712: Zoma's reads of every catalog have a time limit (2026-12-25)
+
+`meta_event_source_get_catalogs`, `meta_event_source_get_health` and `meta_list_dpa_eligible_catalogs` read each catalog of
+the business one after another. Since ENG-3597 lists every catalog, that could take minutes. `readForEach` in
+`metaToolkitPaging.ts` now reads 5 at a time and starts no new catalog after 30 seconds. An answer that is cut short says
+`truncated: true` and how many catalogs were checked, and `healthy` is `null` if no connected catalog was found by then.
+Use `readForEach` for any new tool that makes one Meta read per catalog.
+
+## ENG-3708: audience and split-test checks leave a failed-call row when Meta sends no list (2026-12-25)
+
+ENG-3543 made these two checks refuse on an answer without a list, but with a plain error, so the call was never recorded.
+Both now carry `invalid_output`, like the other Meta reads (ENG-3706). The audience list throws an error with
+`status: 200` because its four callers word the refusal themselves and take the reason from `metaFailureReason`.
+
+## ENG-3706: a Meta answer Zoma can't use leaves a failed-call row (2026-12-25)
+
+A `MetaToolkitRefusal` only leaves a failed-call row when it is given a `failure`. The refusals for "Meta answered, but
+without a list" had none, so boost, event source, catalog diagnostics, dynamic ads health and `zoma_ads_report` calls
+that ended there were never recorded. They now pass `UNUSABLE_ANSWER` (`invalid_output`). `requireMetaRows` does it for
+every caller, so a new read gets it for free.
+
+`metaFailureReason` called an HTTP 200 without a Meta error `upstream_rejected`. It is now `invalid_output`. Only the
+response status counts for this: a failed result's own `code` can be Meta's error 200, which means no permission.
+
+The boost tool's reads also dropped the reason when Meta refused or never answered.
+
+## ENG-3597: Zoma accepts Pages, catalogs and pixels past an ad account's first 100 (2026-12-23)
+
+- Before using a Page, Instagram account, catalog, feed, feed rule or pixel, Zoma checks that the ad account has it. Those checks read only Meta's first 100, so an agency with more got a wrong refusal. They now read every page, and `meta_list_catalogs` lists every catalog.
+- An account with fewer than 100 costs no extra reads.
+- For a new check of this kind, use `readAllPages` in `backend/src/mcp/metaToolkitPaging.ts`.
+- A catalog list answer without a list is now a failed read, not "no catalogs" (same check as ENG-3543 in #4713).
+
 ## ENG-3543: Zoma delete checks no longer take an unreadable Meta answer for "not in use" (2026-12-22)
 
 Before a delete, Zoma asks Meta whether active ads use the product set, catalog or audience, and before a split test whether a campaign is already in a study. A Meta answer with no list in it was read as an empty list, so the check passed. It now gives the error the tool already gives when a read fails. The same answer after a catalog or feed delete is reported as UNCONFIRMED instead of confirmed.

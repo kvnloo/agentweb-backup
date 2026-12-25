@@ -21,7 +21,7 @@
  */
 
 import { MetaToolkitRefusal, UNUSABLE_ANSWER, requireMetaRows } from './metaToolkitErrors';
-import { readAllPages } from './metaToolkitPaging';
+import { readAllPages, readForEach } from './metaToolkitPaging';
 import { metaFailureReason } from '../utils/metaErrorDetail';
 
 export const META_CATALOG_TOOL_NAMES = [
@@ -100,6 +100,7 @@ export const CATALOG_PATH_RE = /^(act_\d+|\d+\/(owned_product_catalogs|client_pr
 export interface MetaCatalogDeps {
   /** Read-only Graph GET of an allow-listed path (CATALOG_PATH_RE) with the account's own token. */
   readGraph: (userId: string, accountId: string, path: string, params: Record<string, string>) => Promise<any>;
+  now?: () => number;
 }
 
 const defaultDeps: MetaCatalogDeps = {
@@ -175,13 +176,17 @@ export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: stri
   if (name === 'meta_list_dpa_eligible_catalogs') {
     const eligible: any[] = [];
     const ineligible: any[] = [];
-    for (const c of catalogs.values()) {
-      if (!(Number(c.product_count) > 0)) { ineligible.push({ ...c, reason: 'Catalog has no products.' }); continue; }
+    const rows = [...catalogs.values()];
+    const { results, complete } = await readForEach(rows, async (c) => {
+      if (!(Number(c.product_count) > 0)) return 'Catalog has no products.';
       const sets = await read(`${c.catalog_id}/product_sets`, { fields: 'id', limit: '1' });
-      if (Array.isArray(sets?.data) && sets.data.length > 0) eligible.push(c);
-      else ineligible.push({ ...c, reason: 'Catalog has no product set; Advantage+ catalog ads target a product set.' });
-    }
-    return { account_id: accountId, business_id: businessId, eligible, ineligible };
+      return Array.isArray(sets?.data) && sets.data.length > 0 ? null : 'Catalog has no product set; Advantage+ catalog ads target a product set.';
+    }, deps.now);
+    results.forEach((reason, i) => (reason === null ? eligible.push(rows[i]) : ineligible.push({ ...rows[i], reason })));
+    return {
+      account_id: accountId, business_id: businessId, eligible, ineligible,
+      ...(complete && !truncated ? {} : { truncated: true, note: `Only the first ${results.length} catalogs were checked.` }),
+    };
   }
 
   const catalogId = String(args?.catalog_id ?? '');
