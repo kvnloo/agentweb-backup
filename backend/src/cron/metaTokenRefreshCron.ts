@@ -32,6 +32,7 @@ import { syncMetaAdsCapability } from '../services/metaAdsCapabilitySync';
 import { reconcilePendingConversionsForUser } from '../services/metaConversionReconcile';
 import { isEvaluationUser } from '../services/evaluationPolicy';
 import { raiseMetaConnectionHandoff } from '../services/metaConnectionHandoff';
+import { noteMetaLoginGone } from '../mcp/metaLogin';
 
 const TAG = '[metaTokenRefreshCron]';
 
@@ -135,6 +136,11 @@ export async function runMetaTokenRefresh(): Promise<MetaTokenRefreshCronSummary
             error: result.error || 'unknown error',
           });
           if (raised) summary.handoffsRaised++;
+          // ENG-3704: Meta may have ended the login before its stored end date. Mark it, so the account lists and
+          // zoma_status ask for a reconnect now instead of on that date.
+          if (!(account.config as { needs_reconnect?: boolean }).needs_reconnect) {
+            await noteMetaLoginGone({ success: false, error: result.error }, user.userId, async () => account);
+          }
         }
       } catch (error) {
         // ensureFreshMetaAdAccountToken does not throw, but guard anyway.
