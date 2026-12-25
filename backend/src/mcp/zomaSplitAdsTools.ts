@@ -134,6 +134,8 @@ const META_OWN_ID: Record<string, string> = { CAMPAIGN: 'campaign_id', AD_SET: '
 const META_LIST_IDS: Record<string, string[]> = {
   CAMPAIGN: ['campaign_id'], AD_SET: ['campaign_id', 'ad_set_id'], AD: ['campaign_id', 'ad_set_id'], AD_CREATIVE: ['campaign_id', 'ad_set_id'],
 };
+/** Filters a client may expect from a LIST, which has none (ENG-3729). `limit` and `fields` don't change which rows are meant. */
+const META_LIST_NO_FILTERS = ['status', 'effective_status', 'configured_status', 'filtering'];
 
 /** A read's params as an object. Some clients send it as JSON text, which the read ignored (ENG-3727). */
 function metaReadParams(params: unknown): Record<string, any> {
@@ -147,7 +149,7 @@ function metaReadParams(params: unknown): Record<string, any> {
 
 /**
  * ENG-3724, ENG-3727: the arguments of a Meta read with campaign_id, ad_set_id and ad_id where the read looks for them. An id
- * it doesn't look at was ignored, so the answer covered the whole account. Any other tool or action is unchanged.
+ * it doesn't look at was ignored, so the answer covered the whole account. So was a filter (ENG-3729). Any other tool or action is unchanged.
  */
 export function withMetaReadIds<T extends Record<string, any> | undefined>(legacyTool: string, args: T): T {
   if (legacyTool !== META_MARKETING_API_TOOL || !args || !BY_NAME.get(META_ADS_READ_TOOL)?.actions.includes(String(args.action ?? ''))) return args;
@@ -166,6 +168,8 @@ export function withMetaReadIds<T extends Record<string, any> | undefined>(legac
     if (ids.length) [found[id]] = ids;
   }
   const listIds = args.action === 'LIST' ? META_LIST_IDS[entity] : undefined;
+  const filter = listIds && META_LIST_NO_FILTERS.find((name) => [args[name], params[name]].flat().some((v) => v !== undefined && v !== null && v !== '' && v !== false));
+  if (filter) throw new MetaToolkitRefusal(`${entity} LIST doesn't filter by ${filter}. Send it without ${filter} and pick from the answer.`);
   // Without an id it looks at, the list is the whole account's.
   if (listIds && !listIds.some((id) => id in found)) {
     const [unused] = Object.keys(found);
