@@ -13,6 +13,7 @@
  * Everything else is refused before any account or X call.
  */
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { validDate } from './zomaAdsReport';
 import { xAdsMediaEnabled } from './zomaToolDefinitions';
 import { X_ADS_PROVIDER } from './zomaProviders';
 import { withUseWhen } from './zomaUseWhen';
@@ -235,15 +236,15 @@ function idList(raw: unknown, field: string, max: number): string[] | undefined 
   return raw as string[];
 }
 
-const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Split [start, end) into consecutive windows of at most `maxDays` days (dates as YYYY-MM-DD). */
 export function chunkDateRange(startDate: string, endDate: string, maxDays = X_ADS_SYNC_STATS_MAX_DAYS): Array<{ start: string; end: string }> {
-  if (!DATE.test(startDate) || !DATE.test(endDate)) throw new MetaToolkitRefusal('start_date and end_date must be YYYY-MM-DD.');
+  // ENG-3711: Date.parse turns a day that doesn't exist (2026-02-30) into another one.
+  if (!validDate(startDate) || !validDate(endDate)) throw new MetaToolkitRefusal('start_date and end_date must be YYYY-MM-DD.');
   const start = Date.parse(`${startDate}T00:00:00Z`);
   const end = Date.parse(`${endDate}T00:00:00Z`);
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) throw new MetaToolkitRefusal('end_date must be after start_date.');
+  if (end <= start) throw new MetaToolkitRefusal('end_date must be after start_date.');
   if ((end - start) / DAY_MS > X_ADS_STATS_MAX_RANGE_DAYS) {
     throw new MetaToolkitRefusal(`GET_STATS covers at most ${X_ADS_STATS_MAX_RANGE_DAYS} days per call; split the range.`);
   }

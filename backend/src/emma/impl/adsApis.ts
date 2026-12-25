@@ -239,6 +239,7 @@ import * as linkedInAdsService from '../../services/linkedInAdsService';
 import { normalizeMetaInsightsFiltering, describeMetaGraphApiError, namesFromArg, periodFromArg } from '../../utils/metaInsightsFiltering';
 import { sandboxAwarePollDelayMs } from '../../services/agentMode/sandboxPolling';
 import { normalizeMetaCampaignIds } from '../../utils/metaCampaignIds';
+import { validDate } from '../../mcp/zomaAdsReport';
 import { summarizeBreakdownSections } from '../../services/agentMode/metaBreakdownStatus';
 import {
   ALLOWED_NODE_TYPES,
@@ -579,12 +580,12 @@ export async function callMetaAdsInsightsApiWrapper(
 
     // Validate time_range format and logic
     if (time_range) {
-      const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
-      if (!time_range.since || !dateRegex.test(time_range.since)) {
-        throw failedReport("invalid_args", `time_range.since must be in YYYY-MM-DD format (got "${time_range.since}").`);
-      }
-      if (!time_range.until || !dateRegex.test(time_range.until)) {
-        throw failedReport("invalid_args", `time_range.until must be in YYYY-MM-DD format (got "${time_range.until}").`);
+      // ENG-3710: Meta moves a day that doesn't exist (2026-02-30 becomes 2 March) and reports on that period instead.
+      for (const end of ["since", "until"] as const) {
+        const day: unknown = time_range[end];
+        if (!validDate(day)) {
+          throw failedReport("invalid_args", `time_range.${end} must be in YYYY-MM-DD format (got "${typeof day === "object" ? JSON.stringify(day) : day}").`);
+        }
       }
       if (time_range.since > time_range.until) {
         throw failedReport("invalid_args", `time_range.since (${time_range.since}) must be on or before time_range.until (${time_range.until}).`);
