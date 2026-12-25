@@ -1,3 +1,7 @@
+## ENG-3730: Meta reports and Google Ads lists refuse an argument they don't use (2026-12-25)
+
+`call_meta_ads_insights_api`, `get_meta_ads_metrics`, `list_meta_ads_campaigns` and the `google_ads_read` lists ignored an argument they don't use, such as `campaign_id`, `since` or `status`, and answered for the whole account or other days. They now refuse the call and name the argument, before Meta or Google is asked. `unusedArgs` in `metaToolkitErrors.ts` does the check, and the Google Ads report (ENG-3723) uses it too. An account report also refuses an `object_id` that is not the account. Empty values and `limit` are still accepted. Zoma only; Emma and the write tools are unchanged.
+
 ## ENG-3729: a Meta list refuses a filter it doesn't apply (2026-12-25)
 
 `meta_ads_read` ignored `status`, `effective_status`, `configured_status` and `filtering` on a list and called the answer a "complete list". `withMetaReadIds` in `zomaSplitAdsTools.ts` now refuses such a call before Meta is asked. `fields` and `limit` work as before. Zoma only; Emma and the write tools are unchanged.
