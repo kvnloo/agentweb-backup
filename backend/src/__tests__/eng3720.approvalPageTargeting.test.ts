@@ -24,11 +24,20 @@ describe('ENG-3720 targeting on the approval page', () => {
     ['only a highest age', { age_max: 40 }, 'ages up to 40'],
     ['both genders', { genders: [1, 2] }, 'men and women'],
     ['named cities and left-out places', { geo_locations: { cities: [{ key: '1', name: 'Austin' }] }, excluded_geo_locations: { countries: ['MX'] } }, 'Austin; not in MX'],
-    ['a city with a radius', { geo_locations: { cities: [{ key: '1', name: 'Austin', radius: 10, distance_unit: 'mile' }] } }, 'Austin within 10 mile'],
-    ['places without a name', { geo_locations: { zips: [{ key: 'US:1' }, { key: 'US:2' }] } }, '2 zips'],
+    ['a city with a radius', { geo_locations: { cities: [{ key: '1', name: 'Austin', radius: 10, distance_unit: 'mile' }] } }, 'Austin within 10 miles'],
+    ['a city sent with only its key', { geo_locations: { cities: [{ key: '777934', radius: 50, distance_unit: 'mile' }] } }, 'city 777934 within 50 miles'],
+    ['pins', { geo_locations: { custom_locations: [{ latitude: 30.2, longitude: -97.7, radius: 1, distance_unit: 'mile' }, { address_string: '1 Main St', radius: 5, distance_unit: 'kilometer' }] } }, 'pin 30.2, -97.7 within 1 mile, pin 1 Main St within 5 kilometers'],
+    ['a place with nothing to name it', { geo_locations: { places: [{ radius: 5 }, null] } }, 'unnamed place within 5, unnamed place'],
+    ['the whole world', { geo_locations: { country_groups: ['worldwide'] } }, 'worldwide'],
+    ['zips', { geo_locations: { zips: [{ key: 'US:1' }, { key: 'US:2' }] } }, 'zip US:1, zip US:2'],
     ['many countries', { geo_locations: { countries: ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'] } }, 'A, B, C, D, E, F and 2 more'],
     ['nothing', {}, 'nothing set'],
   ])('%s', (_what, targeting, text) => expect(targetingText(targeting)).toBe(text));
+
+  it('says "an ad set" and "a campaign" in the title', () => {
+    expect(review('CREATE', { name: 'Leads' }).title).toBe('Create an ad set');
+    expect(metaChangeReview({ ...base, entity: 'CAMPAIGN', action: 'CREATE', params: {}, minorParams: {} }).title).toBe('Create a campaign');
+  });
 
   it('names what it does not describe', () => {
     expect(targetingText({ geo_locations: { countries: ['US'], location_types: ['home'] }, flexible_spec: [{}], targeting_automation: { advantage_audience: 1 } }))

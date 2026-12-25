@@ -153,19 +153,28 @@ function plain(v: unknown): string {
   return typeof v === 'object' ? 'set' : String(v);
 }
 
-const PLACE_KEYS = ['countries', 'regions', 'cities', 'zips', 'geo_markets', 'places', 'custom_locations'];
+/** How each kind of place is named when Meta was given only its key. */
+const PLACE_NOUN: Record<string, string> = {
+  countries: 'country', country_groups: 'country group', regions: 'region', cities: 'city', zips: 'zip', geo_markets: 'market', places: 'place', custom_locations: 'pin',
+};
+const PLACE_KEYS = Object.keys(PLACE_NOUN);
 const MAX_LISTED = 6;
 /** Room for "; also set, not shown here: 12 settings" in a targeting row. */
 const HIDDEN_ROOM = 42;
 
-/** "US, CA and 3 more" from a Meta geo object: codes and names as given, or how many when there is no name. */
+/** "Austin within 50 miles", "city 777934 within 50 miles" or "pin 30.2, -97.7": one place, always with its radius. */
+function placeText(v: any, noun: string): string {
+  if (typeof v !== 'object' || v === null) return clean(String(v ?? '')) || `unnamed ${noun}`;
+  const id = v.address_string ?? v.key ?? (v.latitude !== undefined && v.longitude !== undefined ? `${v.latitude}, ${v.longitude}` : undefined);
+  const name = clean(v.name) || (id === undefined ? `unnamed ${noun}` : `${noun} ${clean(String(id))}`);
+  if (v.radius === undefined) return name;
+  return `${name} within ${clean(`${v.radius} ${v.distance_unit ? `${v.distance_unit}${Number(v.radius) === 1 ? '' : 's'}` : ''}`)}`;
+}
+
+/** "US, CA and 3 more" from a Meta geo object. */
 function placesText(geo: any): string {
   return PLACE_KEYS.filter((k) => Array.isArray(geo?.[k]) && geo[k].length).map((k) => {
-    const names = geo[k].map((v: any) => {
-      const name = clean(typeof v === 'string' ? v : v?.name);
-      return name && v.radius !== undefined ? `${name} within ${v.radius}${v.distance_unit ? ` ${v.distance_unit}` : ''}` : name;
-    }).filter(Boolean);
-    if (names.length !== geo[k].length) return `${geo[k].length} ${k.replace(/_/g, ' ')}`;
+    const names = geo[k].map((v: any) => placeText(v, PLACE_NOUN[k]));
     return names.length > MAX_LISTED ? `${names.slice(0, MAX_LISTED).join(', ')} and ${names.length - MAX_LISTED} more` : names.join(', ');
   }).join(', ');
 }
@@ -311,7 +320,7 @@ export function metaChangeReview(input: MetaChangeReviewInput): ChangeReview {
           ? `Change the ${(META_LABEL[moneyField] ?? humanField(moneyField)).toLowerCase()}`
           : `Change this ${noun}`
     : action === 'CREATE'
-      ? `Create a ${noun}`
+      ? `Create ${/^[aeiou]/.test(noun) ? 'an' : 'a'} ${noun}`
       : `${action.charAt(0)}${action.slice(1).toLowerCase().replace(/_/g, ' ')} ${noun}`;
 
   return changeReview(title, fitRows(rows), input.notes ?? []);
