@@ -24,22 +24,47 @@ const MAX_TITLE = 120;
 const MAX_LABEL = 40;
 // Capped so a full review still fits in the approval link (zomaDatabricksApproval.ts).
 const MAX_VALUE = 160;
-const MAX_ROWS = 10;
-const MAX_NOTES = 3;
-const MAX_NOTE = 220;
+const MAX_NOTE = 350;
+const MAX_ROWS_BYTES = 2800;
+const MAX_NOTES_BYTES = 1000;
 
 const cut = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s);
 const clean = (s: unknown) => (typeof s === 'string' ? s.replace(/\s+/g, ' ').trim() : '');
+
+/**
+ * The items that fit in `max` bytes of the approval link, in their own order. When some don't fit, they are kept in the order
+ * `rank` gives (lowest first) and `more` says how many are missing, so nothing is left out without a word.
+ */
+function fit<T>(items: T[], max: number, rank: (item: T, i: number) => number, more: (missing: number) => T): T[] {
+  const size = (item: T) => Buffer.byteLength(JSON.stringify(item)) + 1;
+  if (items.reduce((sum, item) => sum + size(item), 0) <= max) return items;
+  let left = max - size(more(items.length));
+  const kept = items
+    .map((item, i) => ({ item, i, rank: rank(item, i) }))
+    .sort((a, b) => a.rank - b.rank || a.i - b.i)
+    .filter(({ item }) => size(item) <= left && ((left -= size(item)), true))
+    .sort((a, b) => a.i - b.i);
+  return [...kept.map(({ item }) => item), more(items.length - kept.length)];
+}
+
+/** What a person must see before approving: the item, the money, who it reaches and whether it runs. */
+const KEY_ROW = /budget|spend|limit|bid|cost|target|location|status/i;
 
 /** A review with every part trimmed and capped (it travels inside the approval link). */
 export function changeReview(title: string, rows: ChangeReviewRow[], notes: string[] = []): ChangeReview {
   return {
     title: cut(clean(title) || 'Change your ads', MAX_TITLE),
-    rows: rows
-      .map((r) => ({ label: cut(clean(r.label), MAX_LABEL), value: cut(clean(r.value), MAX_VALUE) }))
-      .filter((r) => r.label && r.value)
-      .slice(0, MAX_ROWS),
-    notes: notes.map((n) => cut(clean(n), MAX_NOTE)).filter(Boolean).slice(0, MAX_NOTES),
+    rows: fit(
+      rows.map((r) => ({ label: cut(clean(r.label), MAX_LABEL), value: cut(clean(r.value), MAX_VALUE) })).filter((r) => r.label && r.value),
+      MAX_ROWS_BYTES, (r, i) => (i < 2 || KEY_ROW.test(r.label) ? 0 : 1),
+      (n) => ({ label: 'More', value: `${n} more setting${n === 1 ? ' is' : 's are'} not shown here` }),
+    ),
+    // The first note, then from the last one up: a list of campaigns ends with what they can spend together.
+    notes: fit(
+      notes.map((n) => cut(clean(n), MAX_NOTE)).filter(Boolean),
+      MAX_NOTES_BYTES, (_n, i) => (i === 0 ? -Infinity : -i),
+      (n) => `${n} more line${n === 1 ? ' is' : 's are'} not shown here. Ask your assistant for the full preview.`,
+    ),
   };
 }
 
@@ -220,18 +245,6 @@ export function targetingText(targeting: any, max = MAX_VALUE): string {
   return listed.length <= max ? listed : `${lead}${names.length} setting${names.length > 1 ? 's' : ''}`;
 }
 
-/**
- * At most MAX_ROWS rows. When some don't fit, the money, targeting and status rows stay and a last row says how
- * many are missing; the cap in changeReview would drop the last ones, the status included, without a word.
- */
-function fitRows(rows: ChangeReviewRow[]): ChangeReviewRow[] {
-  if (rows.length <= MAX_ROWS) return rows;
-  const first = new Set(['Targeting', 'Status', ...[...META_MONEY].map((f) => META_LABEL[f])]);
-  const kept = new Set<ChangeReviewRow>();
-  for (const row of [...rows.slice(0, 2), ...rows.filter((r) => first.has(r.label)), ...rows]) if (kept.size < MAX_ROWS - 1) kept.add(row);
-  return [...rows.filter((r) => kept.has(r)), { label: 'More', value: `${rows.length - kept.size} more settings are not shown here` }];
-}
-
 export interface MetaChangeReviewInput {
   entity: string;
   action: string;
@@ -323,5 +336,5 @@ export function metaChangeReview(input: MetaChangeReviewInput): ChangeReview {
       ? `Create ${/^[aeiou]/.test(noun) ? 'an' : 'a'} ${noun}`
       : `${action.charAt(0)}${action.slice(1).toLowerCase().replace(/_/g, ' ')} ${noun}`;
 
-  return changeReview(title, fitRows(rows), input.notes ?? []);
+  return changeReview(title, rows, input.notes ?? []);
 }

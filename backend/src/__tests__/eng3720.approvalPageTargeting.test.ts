@@ -1,7 +1,7 @@
 /**
  * ENG-3720 — the approval page (Databricks) says who a Meta targeting reaches, and says so when it can't show all of it.
  */
-import { asChangeReview, metaChangeReview, targetingText } from '../mcp/zomaChangeReview';
+import { asChangeReview, metaChangeReview, reviewFromPreviewLines, targetingText } from '../mcp/zomaChangeReview';
 import { openApprovalRequest, sealApprovalRequest } from '../mcp/zomaDatabricksApproval';
 
 const FULL = {
@@ -58,26 +58,42 @@ describe('ENG-3720 targeting on the approval page', () => {
     }
   });
 
-  it('keeps budget, targeting and status when there are more rows than fit, and says how many are missing', () => {
-    const params = {
+  it('shows every row of a long ad set, and drops none without a word when they do not fit', () => {
+    const params: any = {
       name: 'Leads', optimization_goal: 'LINK_CLICKS', billing_event: 'IMPRESSIONS', bid_strategy: 'COST_CAP', start_time: '2027-02-01', end_time: '2027-02-28',
       promoted_object: { pixel_id: '1' }, destination_type: 'WEBSITE', pacing_type: ['standard'], bid_amount: 2, daily_budget: 10, targeting: FULL,
     };
-    const r = review('CREATE', params, { ...params, bid_amount: 200, daily_budget: 1000 } as any);
-    expect(r.rows).toHaveLength(10);
+    const minor = { ...params, bid_amount: 200, daily_budget: 1000 };
+    const all = review('CREATE', params, minor);
+    expect(all.rows).toHaveLength(14);
+    expect(row(all, 'Name')).toBeUndefined(); // the first row already has it
+
+    const extra = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`setting_${i}`, 'x'.repeat(150)]));
+    const r = review('CREATE', { ...extra, ...params }, { ...extra, ...minor });
     expect(row(r, 'Daily budget')).toBe('$10.00');
     expect(row(r, 'Targeting')).toMatch(/^US, CA/);
     expect(row(r, 'Status')).toMatch(/^Created paused/);
-    expect(r.rows[9]).toEqual({ label: 'More', value: '5 more settings are not shown here' });
-    expect(row(r, 'Name')).toBeUndefined(); // the first row already has it
+    expect(r.rows[r.rows.length - 1]).toEqual({ label: 'More', value: `${26 - (r.rows.length - 1)} more settings are not shown here` });
     expect(asChangeReview(r)).toEqual(r);
   });
 
+  it('keeps what a LinkedIn campaign group can spend, however many campaigns the preview lists', () => {
+    const campaigns = Array.from({ length: 20 }, (_, i) => `Campaign ${60000 + i} "Extra ${i}": ACTIVE, daily budget 1.00 USD`);
+    const total = 'Its 20 ACTIVE campaign(s) can start delivering and can spend up to 92.00 USD/day together; DRAFT or PAUSED ones spend only after their own ACTIVATE.';
+    const r = reviewFromPreviewLines(['PREVIEW — nothing has changed yet.', 'Activate campaign group "Launch" (id 7): PAUSED → ACTIVE', ...campaigns, total]);
+    expect(r.notes[0]).toBe(campaigns[0]);
+    expect(r.notes).toContain(total);
+    expect(r.notes[r.notes.length - 1]).toBe(`${21 - (r.notes.length - 1)} more lines are not shown here. Ask your assistant for the full preview.`);
+    expect(asChangeReview(r)).toEqual(r);
+    // Four short notes all fit; before, the fourth was dropped.
+    expect(reviewFromPreviewLines(['Title', 'one', 'two', 'three', 'four']).notes).toEqual(['one', 'two', 'three', 'four']);
+  });
+
   it('the approval link still opens with the longest review', () => {
-    const long = 'é'.repeat(200);
+    const long = '中'.repeat(400);
     const params: any = { name: long, targeting: { geo_locations: { countries: ['US'] }, [long]: 1 } };
-    for (let i = 0; i < 12; i += 1) params[`${long}${i}`] = long;
-    const r = metaChangeReview({ ...base, accountName: long, action: 'UPDATE', params, minorParams: params, notes: [long, long, long] });
+    for (let i = 0; i < 30; i += 1) params[`${long}${i}`] = long;
+    const r = metaChangeReview({ ...base, accountName: long, action: 'UPDATE', params, minorParams: params, notes: Array(9).fill(long) });
     const now = 1_800_000_000_000;
     const sealed = sealApprovalRequest('s', { userId: 'u'.repeat(36), previewToken: 'v1.1800000900000.' + 'x'.repeat(43), preview: '', review: r, toolName: 'meta_ads_write', exp: now + 900_000 });
     expect(openApprovalRequest('s', sealed, now)?.review).toEqual(r);
