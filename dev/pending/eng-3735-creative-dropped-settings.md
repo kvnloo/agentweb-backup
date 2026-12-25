@@ -1,0 +1,3 @@
+## ENG-3735: a new Meta creative refuses a setting it can't apply (2026-12-25)
+
+`metaService.createAdCreative` builds a creative from a fixed list of settings. Zoma's AD_CREATIVE CREATE and BULK_CREATE passed anything on, so `lead_gen_form_id` or a carousel card's own `call_to_action_type` was dropped and the answer still said CONFIRMED. `CREATIVE_PARAMS`, `CARD_PARAMS` and `PLACEMENT_PARAMS` in `metaToolkitCreatives.ts` list what is applied; anything else is refused before Meta is asked. They are typed against the service's params, so a new setting there doesn't compile until it is listed. Zoma only; Emma is unchanged.

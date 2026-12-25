@@ -40,10 +40,10 @@ import dns from 'dns/promises';
 import net from 'net';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { assertAdsManagementGranted, assertMetaPageAccessForCreate } from './metaToolkitWrites';
-import { MetaService } from '../services/metaService';
+import { MetaService, type MetaAdsAdCreativeParams, type MetaPlacementAsset } from '../services/metaService';
 import { probePublicMediaUrl, SsrfBlockedError } from '../utils/ssrfGuard';
 import { googleToolkitEnabled, X_MEDIA_MAX_GIF_BYTES, X_MEDIA_MAX_IMAGE_BYTES, X_MEDIA_MAX_VIDEO_BYTES, xAdsMediaEnabledForUser, xAdsToolkitEnabled } from './zomaToolDefinitions';
 import { isOutcomeUnknownFailure } from './zomaWriteGuard';
@@ -414,6 +414,33 @@ function refuseForbidden(params: any) {
   }
 }
 
+/**
+ * ENG-3735: the settings `createAdCreative` applies, per creative, carousel card and placement asset. It builds the creative
+ * from these alone, so anything else (a lead form, a card's own button) was dropped and the answer still said CONFIRMED.
+ * Typed as full records: a setting added to the service must be added here too.
+ */
+const CREATIVE_PARAMS: Record<keyof MetaAdsAdCreativeParams | 'lander_id', true> = {
+  name: true, page_id: true, instagram_user_id: true, image_hash: true, image_url: true, video_id: true, carousel_cards: true, placement_assets: true,
+  body: true, title: true, description: true, link_url: true, call_to_action_type: true, url_tags: true, lander_id: true,
+  headlines: true, bodies: true, descriptions: true, image_hashes: true, video_ids: true, video_thumbnails: true,
+};
+const CARD_PARAMS: Record<keyof NonNullable<MetaAdsAdCreativeParams['carousel_cards']>[number], true> = {
+  image_hash: true, image_url: true, video_id: true, title: true, description: true, link_url: true,
+};
+const PLACEMENT_PARAMS: Record<keyof MetaPlacementAsset, true> = { image_hash: true, image_url: true, placements: true, is_default: true, customization_spec: true };
+
+function refuseUnappliedCreativeSettings(params: any) {
+  const check = (value: any, known: Record<string, true>, where: string, tolerated: string[] = []) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return; // the shape checks name this one
+    const unused = unusedArgs(value, [...Object.keys(known), ...tolerated]);
+    if (unused.length) throw new MetaToolkitRefusal(`${where} can set only: ${Object.keys(known).join(', ')}. Not allowed: ${unused.join(', ')}. Nothing was created.`);
+  };
+  // `video_url` has its own refusal, and a creative has no status: it can't run without an ad, which is always created PAUSED.
+  check(params, CREATIVE_PARAMS, 'A creative', ['video_url', 'status']);
+  if (Array.isArray(params.carousel_cards)) params.carousel_cards.forEach((card: any, i: number) => check(card, CARD_PARAMS, `carousel_cards[${i}]`));
+  if (Array.isArray(params.placement_assets)) params.placement_assets.forEach((asset: any, i: number) => check(asset, PLACEMENT_PARAMS, `placement_assets[${i}]`));
+}
+
 /** Video status as a refusal the agent can read, not an opaque 500. */
 async function readVideoStatus(userId: string, accountId: string, videoId: string, deps: MetaToolkitCreativeDeps, justUploaded: boolean) {
   try {
@@ -585,6 +612,7 @@ function shapeMismatches(sent: any, creative: any): string[] {
 /** One AD_CREATIVE CREATE. Throws MetaToolkitRefusal for caller errors; returns a verdict otherwise. */
 async function createCreative(userId: string, accountId: string, input: any, deps: MetaToolkitCreativeDeps): Promise<any> {
   let params = { ...input };
+  refuseUnappliedCreativeSettings(params);
   if (params.video_url !== undefined) {
     throw new MetaToolkitRefusal('AD_CREATIVE CREATE takes params.video_id. Upload the video first with UPLOAD_VIDEO (params.video_url), or use BULK_CREATE, whose items accept video_url.');
   }
@@ -773,6 +801,7 @@ async function bulkCreateCreatives(userId: string, accountId: string, params: an
     if (item.items !== undefined) return { error: new MetaToolkitRefusal(`items[${i}] cannot contain items.`) };
     try {
       refuseForbidden(item);
+      refuseUnappliedCreativeSettings({ ...shared, ...item });
     } catch (error) {
       return { error };
     }
