@@ -231,6 +231,19 @@ export function namesFromArg(raw: unknown): string[] | undefined {
   return names.length || !text ? names : [text];
 }
 
+/**
+ * ENG-3707: a period as the caller meant it. AI clients also send it as JSON text. Other text stays as it is, so the
+ * caller's own date check refuses it instead of reporting on another period.
+ */
+export function periodFromArg(raw: any): { since: string; until: string } | undefined {
+  if (typeof raw !== 'string') return raw;
+  let parsed: any;
+  try {
+    parsed = JSON.parse(raw);
+  } catch { /* not JSON: refused by the date check */ }
+  return (isPlainObject(parsed) ? parsed : raw) as any;
+}
+
 /** Meta echoes credentials into error text; never pass one through verbatim. */
 function redactSecrets(text: string): string {
   return text
