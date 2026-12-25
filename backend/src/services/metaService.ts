@@ -12,7 +12,7 @@ import * as crypto from 'crypto';
 import { MetaAdAccount, MetaPage } from '../types/meta';
 import { INTEGRATION_CONFIG } from '../config/integrations';
 import { getMetaCredentials } from '../utils/secretsManager';
-import { markUnreadableMetaAnswer, metaErrorFields, UNREADABLE_ANSWER_TEXT } from '../utils/metaErrorDetail';
+import { errorWithReadReason, markUnreadableMetaAnswer, metaErrorFields, UNREADABLE_ANSWER_TEXT } from '../utils/metaErrorDetail';
 import { classifyMetaReadFailure, metaErrorForLog, redactMetaToken } from '../utils/metaReadErrorClass';
 import { buildUtmSpec, readUtmKeys, utmQueryString, mergeUtmIntoQueryString, utmKeysInQueryString } from '../utils/adUtm';
 
@@ -1362,7 +1362,7 @@ export class MetaService {
 
       if (!Array.isArray(body?.data)) {
         console.warn(
-          `[MetaService] classifyAdsRefusalTier: /me/permissions returned an unexpected shape: ${body?.error?.message ?? 'no data array'}`
+          `[MetaService] classifyAdsRefusalTier: /me/permissions returned an unexpected shape: ${metaErrorForLog(body?.error?.message ?? 'no data array')}`
         );
         return 'unknown';
       }
@@ -2678,9 +2678,10 @@ export class MetaService {
         `[MetaService] scope ownership unverifiable for ${nodeLabel} ${nodeId}: ` +
         `${(lastError as any)?.message ?? 'unknown error'}`,
       );
-      throw new Error(
+      throw errorWithReadReason(
         `Could not verify the requested ${nodeLabel.toLowerCase()} against the selected ad account; ` +
         `please retry.`,
+        lastError,
       );
     }
 
@@ -3693,7 +3694,8 @@ export class MetaService {
       if (data.error) {
         throw Object.assign(new Error(data.error.message || 'Failed to search geo locations'), { response: { ...data.error, status: response.status }, status: response.status });
       }
-      return data.data || [];
+      if (!Array.isArray(data.data)) throw new Error(`${UNREADABLE_ANSWER_TEXT}. Try the read again shortly.`);
+      return data.data;
     } catch (error) {
       return this.handleError(error, 'searchGeoLocations');
     }
@@ -3917,7 +3919,7 @@ export class MetaService {
       } catch (error: any) {
         console.warn(
           `[Meta] Stored Calendly attribution account ${stored.accountId} has no usable credentials ` +
-          `(${error?.message}) — falling back to auto-resolution`,
+          `(${metaErrorForLog(error?.message)}) — falling back to auto-resolution`,
         );
         return false;
       }
@@ -3931,14 +3933,14 @@ export class MetaService {
       } catch (error: any) {
         console.warn(
           `[Meta] Could not reach Meta to verify stored pixel ${stored.pixelId} ` +
-          `(keeping the customer's choice): ${error?.message}`,
+          `(keeping the customer's choice): ${metaErrorForLog(error?.message)}`,
         );
         return true;
       }
     } catch (error: any) {
       // The cache lookup or module import failed — nothing learned about the pair either way.
       console.warn(
-        `[Meta] Could not verify stored pixel ${stored.pixelId} (keeping the customer's choice): ${error?.message}`,
+        `[Meta] Could not verify stored pixel ${stored.pixelId} (keeping the customer's choice): ${metaErrorForLog(error?.message)}`,
       );
       return true;
     }
@@ -4170,7 +4172,8 @@ export class MetaService {
       const usage = parseBusinessUseCaseUsage(response);
 
       if (!response.ok || data.error) {
-        const message = data?.error?.message || `CAPI send failed with HTTP ${response.status}`;
+        // Callers log and store this text, so the token is cut out here and not at each of them.
+        const message = metaErrorForLog(data?.error?.message || `CAPI send failed with HTTP ${response.status}`);
         console.error(`[MetaService] sendCapiLeadEvent failed for pixel ${pixelId}: ${message}`);
         return { success: false, error: message, usage };
       }
@@ -4224,8 +4227,9 @@ export class MetaService {
 
       return { success: true, fbtraceId: data.fbtrace_id, usage };
     } catch (error: any) {
-      console.error(`[MetaService] sendCapiLeadEvent threw for pixel ${pixelId}: ${error?.message}`);
-      return { success: false, error: error?.message || 'Unknown error sending CAPI event' };
+      const message = metaErrorForLog(error?.message || 'Unknown error sending CAPI event');
+      console.error(`[MetaService] sendCapiLeadEvent threw for pixel ${pixelId}: ${message}`);
+      return { success: false, error: message };
     }
   }
 }

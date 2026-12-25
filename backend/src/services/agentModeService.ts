@@ -12099,7 +12099,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
        */
       const hasPartialRows = Array.isArray(campaignsData.data) && campaignsData.data.length > 0;
       if (campaignsData.error && !(hasPartialRows && campaignsData.pagingTruncated)) {
-        console.error('AgentMode: Campaigns API Error:', campaignsData.error);
+        console.error('AgentMode: Campaigns API Error:', metaErrorForLog(campaignsData.error));
         return {
           success: false,
           // Masked like the paging sibling below: Graph error text can name the object
@@ -13219,6 +13219,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       if (error.isMetaAuthError) throw error;
       console.error('AgentMode: Error fetching Meta ad sets:', metaErrorForLog(error));
       return {
+        ...metaReadRefusal(error),
         success: false,
         message: error.message || 'Failed to fetch Meta ad sets.',
         error: error.message,
@@ -13663,6 +13664,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       if (error.isMetaAuthError) throw error;
       console.error('AgentMode: Error fetching Meta ad creatives:', metaErrorForLog(error));
       return {
+        ...metaReadRefusal(error),
         success: false,
         message: error.message || 'Failed to fetch Meta ad creatives.',
         error: error.message,
@@ -13798,7 +13800,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         } catch (err: unknown) {
           readbackUnavailable = true;
           console.warn(`AgentMode: creative field read-back failed for ${creative.id}:`,
-            err instanceof Error ? err.message : err);
+            metaErrorForLog(err instanceof Error ? err.message : err));
         }
       }
       // Meta has been observed rewriting some CTAs on video creatives (BOOK_NOW → BOOK_TRAVEL); say so up front so a
@@ -13864,6 +13866,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       if (error.isMetaAuthError) throw error;
       console.error('AgentMode: Error fetching Meta ads:', metaErrorForLog(error));
       return {
+        ...metaReadRefusal(error),
         success: false,
         message: error.message || 'Failed to fetch Meta ads.',
         error: error.message,
@@ -14357,7 +14360,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       } catch (err: unknown) {
         // Best-effort, like verifyCreativeSwap: an unreadable creative is not proof of a stale image.
         console.warn(`AgentMode: image read-back failed for new creative ${newCreativeId}:`,
-          err instanceof Error ? err.message : err);
+          metaErrorForLog(err instanceof Error ? err.message : err));
       }
       imageVerdict = judgeImageSwap(imageSwap, liveImage);
       if (imageVerdict === 'stale' && liveImage) {
@@ -14538,7 +14541,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       // Verification is best-effort. If the read-back itself fails we can't prove the swap
       // failed, so don't block — treat the swap as successful but flag verified:false so the
       // caller never claims a confirmation that didn't happen.
-      console.warn(`AgentMode: creative-swap verification read-back failed for ad ${adId}:`, err?.message);
+      console.warn(`AgentMode: creative-swap verification read-back failed for ad ${adId}:`, metaErrorForLog(err?.message));
       return { attached: true, verified: false, liveCreativeId: newCreativeId };
     }
   }
@@ -16622,11 +16625,14 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
    */
   public async toolkitMetaConversionLookup(userId: string, account_id: string) {
     const credentials = await this.getMetaCredentials(userId, account_id);
-    const { executeSignalsRead } = await import('../mcp/metaToolkitSignals');
+    const { executeSignalsRead, signalsReadFailure } = await import('../mcp/metaToolkitSignals');
     const { eventNamesFromStats } = await import('../mcp/metaToolkitConversionGate');
     const read = async (name: string, args: any) => {
-      const body: any = await executeSignalsRead(name, args, credentials);
-      if (body?.success === false) throw new Error(body.message || 'Meta read failed');
+      const answer: any = await executeSignalsRead(name, args, credentials);
+      // ENG-3556: an answer without a list is a failed read, not "nothing is configured".
+      const body = answer?.success === false || Array.isArray(answer?.data) ? answer : signalsReadFailure({ response: { status: 200, data: answer } });
+      // The refusal around this text already says to try again, so a transient failure gives only its reason.
+      if (body.success === false) throw new Error((body.errorType === 'transient' ? body.error : body.message) || 'Meta read failed');
       return body;
     };
     return {
@@ -16635,7 +16641,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         let after: string | undefined;
         for (let pages = 0; pages < 20; pages += 1) {
           const body = await read('ads_get_customconversions', after ? { after } : {});
-          all.push(...(Array.isArray(body?.data) ? body.data : []));
+          all.push(...body.data);
           const next = body?.paging?.has_next ? body?.paging?.cursors?.after : undefined;
           if (typeof next !== 'string' || !next) break;
           after = next;
@@ -17949,8 +17955,9 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       if (error.isMetaAuthError) throw error;
       // ENG-2914: never log the error object. A Meta SDK error carries the request (URL with the
       // access token, and for user uploads the hashed member payload); log Meta's fields only.
+      // ENG-3676: Meta can repeat the token in its message.
       console.error('AgentMode: Error managing custom audiences:', {
-        message: error?.message,
+        message: metaErrorForLog(error?.message),
         code: error?.structuredError?.code,
         error_subcode: error?.structuredError?.error_subcode,
       });

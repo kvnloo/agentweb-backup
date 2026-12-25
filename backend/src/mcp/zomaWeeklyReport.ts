@@ -25,6 +25,7 @@ import crypto from 'crypto';
 import { getJwtSecret } from '../config/jwt';
 import { accountFlag } from '../services/journeyProductBackfill';
 import { getMcpUsageByUser, hasZomaFunnelRow, recordZomaBillingFunnel, type McpUserUsage } from '../services/mcpUsageEventsService';
+import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import type { ZomaUserRecord } from '../services/zomaScoreboard';
 import { withLinkedInRequestTimeout } from '../services/linkedInRequestTimeout';
 import { getBackendUrl } from './oauth/authChallenge';
@@ -999,6 +1000,21 @@ export function linkedInTopCampaigns(elements: any[], campaigns: any[]): TopCamp
   return topThree([...byId.values()]);
 }
 
+/**
+ * ENG-3626: the email sends the reader of an unreadable account to zoma_status, which offers a reconnect only for a marked
+ * connection. So a read that failed because the login is gone marks it, by the same rules as a failed tool call. Never throws.
+ */
+async function noteLoginGone(platform: AdPlatform, error: unknown, userId: string, account: ConnectedAccount & { userId?: string }): Promise<void> {
+  if (platform === 'google_ads') {
+    // Asks Google about this row's own login: the failed read may have used another saved copy of the same ad account.
+    await (await import('./googleAdsLogin')).assertGoogleLoginAlive(userId, account, { accessError: (message) => new Error(message) }).catch(() => undefined);
+  }
+  else if (platform === 'meta') await (await import('./metaLogin')).noteMetaLoginGone(error, userId, async () => account);
+  else if (platform === 'linkedin_ads' && (error as { loginGone?: boolean } | null)?.loginGone) {
+    await (await import('./linkedInAdsToolkitGateway')).markLinkedInLoginGone(String(account.userId ?? userId), account);
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Production wiring
 // ---------------------------------------------------------------------------------------------
@@ -1056,6 +1072,7 @@ export const defaultZomaWeeklyReportDeps: ZomaWeeklyReportDeps = {
         try {
           results.push(await run(t.account, t.id));
         } catch (error) {
+          await noteLoginGone(platform, error, userId, t.account);
           // Transient: let the next hourly tick try again, until the window's last tick.
           if (!opts.final && !isPermanentReadError(error)) throw error;
           console.error(`[zoma-weekly-report] ${platform} read failed:`, error instanceof Error ? error.message : error);

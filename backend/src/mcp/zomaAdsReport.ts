@@ -12,7 +12,8 @@
  */
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import { metaFailureReason } from '../utils/metaErrorDetail';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { toolkitMetaFetch } from '../utils/metaToolkitBackoff';
+import { MetaToolkitRefusal, UNUSABLE_ANSWER, unusedArgs } from './metaToolkitErrors';
 
 export const ZOMA_ADS_REPORT_TOOL = 'zoma_ads_report';
 export const isZomaAdsReportTool = (name: string) => name === ZOMA_ADS_REPORT_TOOL;
@@ -22,6 +23,7 @@ export const ZOMA_REPORT_DATE_PRESETS = [
 ] as const;
 const LEVELS = ['campaign', 'account'] as const;
 const MAX_PAGES = 10;
+const READ_TIMEOUT_MS = 20_000;
 const MAX_CAMPAIGN_IDS = 50;
 
 /** Conversion actions tried in order when the caller does not name one. Each group is one concept. */
@@ -95,12 +97,13 @@ export interface ZomaAdsReportDeps {
 }
 
 const defaultDeps = (): ZomaAdsReportDeps => ({
-  fetch: (url, init) => fetch(url, init),
+  // ENG-3680: inside a tool call a rate limited read is tried once more, then says when to retry. Elsewhere it is a plain fetch.
+  fetch: (url) => toolkitMetaFetch(url, { timeoutMs: READ_TIMEOUT_MS, onlyRefusals: true }),
   graphBaseUrl: `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}`,
 });
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
-export const validDate = (v: string) => DATE.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v);
+export const validDate = (v: unknown) => typeof v === 'string' && DATE.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v);
 
 /** ENG-3336: a supplied argument must already be a string; String() would turn ['last_7d'] into a valid value. */
 export function optionalString(a: Record<string, unknown>, key: string): string | undefined {
@@ -123,6 +126,9 @@ interface ParsedArgs {
 
 export function parseZomaAdsReportArgs(args: any): ParsedArgs {
   const a = args && typeof args === 'object' ? args : {};
+  // ENG-3731: not every client enforces the schema; `campaign_id` or `time_range` was ignored, so the report covered every campaign or 7 days.
+  const unused = unusedArgs(a, ['limit', ...Object.keys(ZOMA_ADS_REPORT_DEFINITION.inputSchema.properties)]);
+  if (unused.length) throw new MetaToolkitRefusal(`${ZOMA_ADS_REPORT_TOOL} does not take ${unused.join(', ')}.`);
   const since = optionalString(a, 'since');
   const until = optionalString(a, 'until');
   let range: ParsedArgs['range'];
@@ -252,7 +258,7 @@ export async function runZomaAdsReport(
     if (page >= MAX_PAGES) {
       throw new MetaToolkitRefusal(`This report has more than ${MAX_PAGES * 500} rows. Narrow it with campaign_ids or a shorter date range, or use level "account".`);
     }
-    const res = await deps.fetch(url, { signal: AbortSignal.timeout(20000) });
+    const res = await deps.fetch(url);
     let body: any;
     try {
       body = await res.json();
@@ -260,7 +266,7 @@ export async function runZomaAdsReport(
       throw new MetaToolkitRefusal(`Meta returned an unreadable report (HTTP ${res.status}). Nothing was changed; try again shortly.`, metaFailureReason({ status: res.status }));
     }
     if (!res.ok || body?.error) throw graphError(res.status, body);
-    if (!Array.isArray(body?.data)) throw new MetaToolkitRefusal('Meta returned a report without data rows. Nothing was changed; try again shortly.');
+    if (!Array.isArray(body?.data)) throw new MetaToolkitRefusal('Meta returned a report without data rows. Nothing was changed; try again shortly.', UNUSABLE_ANSWER);
     // ENG-3353: a null or non-object row is dropped rather than crashing the whole report.
     raw.push(...body.data.filter((r: unknown) => r !== null && typeof r === 'object'));
     url = typeof body?.paging?.next === 'string' ? body.paging.next : undefined;
@@ -354,7 +360,7 @@ export async function runZomaAdsDaily(
   let url: string | undefined = `${deps.graphBaseUrl.replace(/\/+$/, '')}/act_${accountId}/insights?${params.toString()}`;
   for (let page = 0; url; page++) {
     if (page >= MAX_PAGES) throw new MetaToolkitRefusal('Meta returned more daily rows than expected. Nothing was changed; try again shortly.');
-    const res = await deps.fetch(url, { signal: AbortSignal.timeout(20000) });
+    const res = await deps.fetch(url);
     let body: any;
     try {
       body = await res.json();
@@ -362,7 +368,7 @@ export async function runZomaAdsDaily(
       throw new MetaToolkitRefusal(`Meta returned an unreadable report (HTTP ${res.status}). Nothing was changed; try again shortly.`, metaFailureReason({ status: res.status }));
     }
     if (!res.ok || body?.error) throw graphError(res.status, body);
-    if (!Array.isArray(body?.data)) throw new MetaToolkitRefusal('Meta returned a report without data rows. Nothing was changed; try again shortly.');
+    if (!Array.isArray(body?.data)) throw new MetaToolkitRefusal('Meta returned a report without data rows. Nothing was changed; try again shortly.', UNUSABLE_ANSWER);
     // ENG-3353: a null or non-object row is dropped rather than crashing the whole report.
     raw.push(...body.data.filter((r: unknown) => r !== null && typeof r === 'object'));
     url = typeof body?.paging?.next === 'string' ? body.paging.next : undefined;

@@ -50,6 +50,7 @@ import {
   type LinkedInAdsSession, type LinkedInCallResult,
 } from './linkedInAdsCall';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { validDate } from './zomaAdsReport';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { linkedInAdsWritesEnabled } from './zomaToolDefinitions';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
@@ -319,7 +320,8 @@ export const PREVIEW_MAX_CHARS = 20_000;
 export const PREVIEW_MAX_LISTED_CAMPAIGNS = 20;
 const isoToMs = (v: unknown, field: string): number => {
   const ms = typeof v === 'string' ? Date.parse(v) : NaN;
-  if (!Number.isFinite(ms) || !/\d{4}-\d{2}-\d{2}/.test(String(v))) throw new MetaToolkitRefusal(`${field} must be an ISO 8601 date-time, e.g. 2026-12-01T09:00:00Z.`);
+  // ENG-3713: Date.parse turns a day that doesn't exist (2027-02-30) into another one.
+  if (!Number.isFinite(ms) || !validDate(String(v).slice(0, 10))) throw new MetaToolkitRefusal(`${field} must be an ISO 8601 date-time, e.g. 2026-12-01T09:00:00Z.`);
   return ms;
 };
 const pickEnum = <T extends string>(v: unknown, allowed: readonly T[], field: string): T => {

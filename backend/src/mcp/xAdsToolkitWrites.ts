@@ -49,13 +49,14 @@
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { xAdsListAll, xAdsObject, xAdsRequest, xAdsRows, XAdsApiError, xAdsFailureReason, type XAdsRequestOptions } from '../services/xAdsClient';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { formatMicros, googleSpendCeilingPolicyFromEnv, majorToMicros, spendCeilingRefusalMessage } from './googleToolkitWrites';
 import { X_MEDIA_MAX_GIF_BYTES, X_MEDIA_MAX_IMAGE_BYTES, X_MEDIA_MAX_VIDEO_BYTES, xAdsMediaEnabled, xAdsMediaEnabledForUser } from './zomaToolDefinitions';
 import { assertXAdsToolkitCall, X_ADS_LINE_ITEM_OBJECTIVES, X_ADS_MEDIA_TYPES, X_ADS_WRITE_TOOL, type XAdsSession } from './xAdsToolkitManifest';
 import {
   xUploadMedia, pollXMediaStatus, XMediaUploadError, type XMediaCategory, type XMediaSource, type XMediaUploadOptions, type XMediaUploadResult,
 } from '../services/xMediaUpload';
+import { validDate } from './zomaAdsReport';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
@@ -224,7 +225,8 @@ export const X_ADS_LINE_ITEM_DEFAULT_DAYS = 30;
 export const toXTime = (ms: number): string => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 const optionalIso = (v: unknown, field: string): string | undefined => {
   if (v === undefined) return undefined;
-  if (typeof v !== 'string' || !Number.isFinite(Date.parse(v))) throw new MetaToolkitRefusal(`${field} must be an ISO 8601 date-time.`);
+  // ENG-3713: Date.parse turns a day that doesn't exist (2027-02-30) into another one, and reads "March 5 2027" in the server's time zone.
+  if (typeof v !== 'string' || !validDate(v.slice(0, 10)) || !Number.isFinite(Date.parse(v))) throw new MetaToolkitRefusal(`${field} must be an ISO 8601 date-time.`);
   return toXTime(Date.parse(v));
 };
 const stringList = (v: unknown, field: string, max: number, re: RegExp): string[] => {
@@ -266,6 +268,24 @@ const httpsUrl = (v: unknown, field: string): string => {
 };
 const chars = (s: string) => [...s].length;
 
+/** ENG-3732: what each write uses. Anything else was dropped without a word, so the preview left out part of what the user asked for. */
+const ACCEPTED: Record<string, readonly string[]> = {
+  // The budgets have their own refusal below.
+  'CAMPAIGN CREATE': ['name', 'funding_instrument_id', 'start_time', 'end_time', 'daily_budget', 'total_budget'],
+  'CAMPAIGN UPDATE': ['campaign_id', 'name', 'daily_budget', 'total_budget'],
+  'CAMPAIGN PAUSE': ['campaign_id'],
+  'CAMPAIGN ACTIVATE': ['campaign_id'],
+  'LINE_ITEM CREATE': ['campaign_id', 'name', 'daily_budget', 'total_budget', 'objective', 'placements', 'bid_amount', 'start_time', 'end_time', 'targeting'],
+  'LINE_ITEM UPDATE': ['line_item_id', 'name', 'bid_amount', 'daily_budget', 'total_budget'],
+  'LINE_ITEM PAUSE': ['line_item_id'],
+  'LINE_ITEM ACTIVATE': ['line_item_id'],
+  'PROMOTED_TWEET CREATE': ['line_item_id', 'tweet_ids'],
+  'MEDIA UPLOAD': ['media_type', 'media_url', 'media_key', 'name', 'as_user_id'],
+  'AD_POST CREATE': ['text', 'media_keys', 'website_url', 'headline', 'as_user_id'],
+};
+const TARGETING_KEYS = ['locations', 'keywords', 'follower_lookalike_user_ids'];
+const ENVELOPE = ['entity_type', 'action', 'account_id', 'confirm', 'preview_token'];
+
 /** media: the media tools are open to this caller (global flag or the per-user list); callers with a user id pass xAdsMediaEnabledForUser. */
 export function validateXAdsWriteShape(args: any, currency: string, media: boolean = xAdsMediaEnabled()): ValidatedXWrite {
   assertXAdsToolkitCall(X_ADS_WRITE_TOOL, args, media);
@@ -279,6 +299,11 @@ export function validateXAdsWriteShape(args: any, currency: string, media: boole
   if ('entity_status' in (args ?? {}) || 'status' in (args ?? {})) {
     throw new MetaToolkitRefusal('Status changes are their own PAUSE / ACTIVATE call; creates are always PAUSED.');
   }
+  const unused = [
+    ...unusedArgs(args, [...ENVELOPE, ...(ACCEPTED[op] ?? [])]),
+    ...(op === 'LINE_ITEM CREATE' && args.targeting && typeof args.targeting === 'object' && !Array.isArray(args.targeting) ? unusedArgs(args.targeting, TARGETING_KEYS).map((key) => `targeting.${key}`) : []),
+  ];
+  if (unused.length) throw new MetaToolkitRefusal(`${op} does not accept: ${unused.slice(0, 5).join(', ')}. Nothing was sent.`);
 
   switch (op) {
     case 'CAMPAIGN CREATE': {
@@ -539,6 +564,9 @@ export async function executeXAdsWrite(
     state = { parent: pick(fi, STABLE.funding_instrument) };
     lines.push(`Create campaign "${v.fields.name}" on funding instrument ${fi.id}${fi.description ? ` (${fi.description})` : ''}.`);
     lines.push('Budget: set per line item (budget_optimization=LINE_ITEM); the campaign itself has no budget. Add line items with a daily_budget next.');
+    // Only what is sent: a campaign gets no default start or end (a line item does).
+    const schedule = [v.fields.start_time && `starts ${v.fields.start_time}`, v.fields.end_time && `ends ${v.fields.end_time}`].filter(Boolean);
+    if (schedule.length) lines.push(`Schedule: ${schedule.join(', ')}.`);
     lines.push('It is created PAUSED: nothing delivers or spends until you approve a separate ACTIVATE.');
   } else if (v.op === 'LINE_ITEM CREATE') {
     const campaign = await mustRead('campaign', v.parent!.id);

@@ -88,11 +88,12 @@ export function classifyMetaReadFailure(error: any): MetaReadFailure {
   return { kind: 'handler', errorClass: 'upstream_rejected' };
 }
 
-/** Why Meta refused a read, for Zoma's failed-call row. A symbol, so it stays out of the JSON answer (ENG-3677). */
+/** Why a read failed (Meta refused it, or since ENG-3693 we did), for Zoma's failed-call row. A symbol, so it stays out of the JSON answer (ENG-3677). */
 export const META_READ_REFUSAL = Symbol('metaReadRefusal');
 
 /** ENG-3677: spread into a failed read result whose answer has no reason of its own; empty unless Meta answered with an HTTP error. */
-export function metaReadRefusal(error: any): { [META_READ_REFUSAL]?: { errorClass: string; status: number } } {
+export function metaReadRefusal(error: any): { [META_READ_REFUSAL]?: { errorClass: string; status?: number } } {
+  if (error?.[META_READ_REFUSAL]) return { [META_READ_REFUSAL]: error[META_READ_REFUSAL] };
   // Not `statusCode`: an AWS error has that, and it says nothing about Meta.
   const status = error?.status ?? error?.response?.status;
   return typeof status === 'number' && status >= 400 && status <= 599 ? { [META_READ_REFUSAL]: { errorClass: classifyMetaReadFailure(error).errorClass, status } } : {};
