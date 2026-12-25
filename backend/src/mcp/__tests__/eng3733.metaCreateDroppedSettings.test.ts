@@ -3,7 +3,7 @@
  * with its own budget, a daily budget were previewed, approved and then dropped.
  */
 import { executeMetaToolkitWrite, type MetaToolkitWriteDeps } from '../metaToolkitWrites';
-import { MetaService } from '../../services/metaService';
+import { metaService } from '../../services/metaService';
 
 const account = { platform: 'meta', account_id: 'act_111', config: { account_type: 'ad_account', access_token: 'tok', ad_account_id: '111', granted_scopes: ['ads_read', 'ads_management'] } };
 
@@ -63,7 +63,7 @@ describe('ENG-3733 a new ad set or ad with a setting that is never sent', () => 
     const sdk = jest.requireActual('facebook-nodejs-business-sdk');
     const spy = jest.spyOn(sdk.AdAccount.prototype, 'createAdSet').mockImplementation(sent as any);
     try {
-      await new MetaService().createAdSet('111', 'tok', { ...adSet(ALL_AD_SET).params, campaign_id: '10' } as any);
+      await metaService.createAdSet('111', 'tok', { ...adSet(ALL_AD_SET).params, campaign_id: '10' } as any);
     } finally {
       spy.mockRestore();
     }
@@ -93,10 +93,10 @@ describe("ENG-3733 a new ad set's own budget", () => {
     const d = deps();
     const args = adSet({ daily_budget: 5 });
     const { preview_token } = await executeMetaToolkitWrite('u1', args, d) as any;
-    d.dispatch.mockResolvedValue({ result: { success: true, message: 'created' }, createdId: '999' });
-    d.readBack.mockImplementation(async (_u: string, _a: string, entity: string) => (entity === 'CAMPAIGN' ? { id: '10' } : { id: '999', status: 'PAUSED', daily_budget: 5 }));
+    jest.mocked(d.dispatch).mockResolvedValue({ result: { success: true, message: 'created' }, createdId: '999' });
+    jest.mocked(d.readBack).mockImplementation(async (_u: string, _a: string, entity: string) => (entity === 'CAMPAIGN' ? { id: '10' } : { id: '999', status: 'PAUSED', daily_budget: 5 }));
     const first = await executeMetaToolkitWrite('u1', { ...args, confirm: true, preview_token }, d);
-    d.readBack.mockResolvedValue({ id: '10', daily_budget: '30000' });
+    jest.mocked(d.readBack).mockResolvedValue({ id: '10', daily_budget: '30000' });
     const again = await executeMetaToolkitWrite('u1', { ...args, confirm: true, preview_token }, d);
     expect(first).toMatchObject({ id: '999' });
     expect(again).toMatchObject({ id: '999' });
