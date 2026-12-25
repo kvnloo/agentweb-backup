@@ -190,6 +190,9 @@ export function metaFailureReason(failure: any): { errorCode?: string; code?: nu
     const noAnswer = noAnswerReason(failure);
     return noAnswer ? { errorCode: noAnswer } : {};
   }
+  // ENG-3706: a 2xx without a Meta error is an answer we couldn't read, not a refusal. A result's own `code` can be Meta's 200 (no permission).
+  const answered = httpStatusIn(failure?.status, failure?.response?.status);
+  if (code === undefined && answered !== undefined && answered < 300) return { errorCode: 'invalid_output' };
   const { errorClass } = classifyMetaReadFailure({ status, structuredError: { code } });
   return { errorCode: errorClass === 'upstream_rejected' && code !== undefined && code < 1000 ? `meta_${code}` : errorClass, ...(status ? { code: status } : {}) };
 }

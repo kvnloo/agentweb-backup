@@ -13,7 +13,7 @@
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import { metaFailureReason } from '../utils/metaErrorDetail';
 import { toolkitMetaFetch } from '../utils/metaToolkitBackoff';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, UNUSABLE_ANSWER } from './metaToolkitErrors';
 
 export const ZOMA_ADS_REPORT_TOOL = 'zoma_ads_report';
 export const isZomaAdsReportTool = (name: string) => name === ZOMA_ADS_REPORT_TOOL;
@@ -263,7 +263,7 @@ export async function runZomaAdsReport(
       throw new MetaToolkitRefusal(`Meta returned an unreadable report (HTTP ${res.status}). Nothing was changed; try again shortly.`, metaFailureReason({ status: res.status }));
     }
     if (!res.ok || body?.error) throw graphError(res.status, body);
-    if (!Array.isArray(body?.data)) throw new MetaToolkitRefusal('Meta returned a report without data rows. Nothing was changed; try again shortly.');
+    if (!Array.isArray(body?.data)) throw new MetaToolkitRefusal('Meta returned a report without data rows. Nothing was changed; try again shortly.', UNUSABLE_ANSWER);
     // ENG-3353: a null or non-object row is dropped rather than crashing the whole report.
     raw.push(...body.data.filter((r: unknown) => r !== null && typeof r === 'object'));
     url = typeof body?.paging?.next === 'string' ? body.paging.next : undefined;
@@ -365,7 +365,7 @@ export async function runZomaAdsDaily(
       throw new MetaToolkitRefusal(`Meta returned an unreadable report (HTTP ${res.status}). Nothing was changed; try again shortly.`, metaFailureReason({ status: res.status }));
     }
     if (!res.ok || body?.error) throw graphError(res.status, body);
-    if (!Array.isArray(body?.data)) throw new MetaToolkitRefusal('Meta returned a report without data rows. Nothing was changed; try again shortly.');
+    if (!Array.isArray(body?.data)) throw new MetaToolkitRefusal('Meta returned a report without data rows. Nothing was changed; try again shortly.', UNUSABLE_ANSWER);
     // ENG-3353: a null or non-object row is dropped rather than crashing the whole report.
     raw.push(...body.data.filter((r: unknown) => r !== null && typeof r === 'object'));
     url = typeof body?.paging?.next === 'string' ? body.paging.next : undefined;

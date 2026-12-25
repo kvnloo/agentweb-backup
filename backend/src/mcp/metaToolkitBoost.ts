@@ -21,6 +21,7 @@
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
+import { metaFailureReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { readAllPages } from './metaToolkitPaging';
 import { assertAdsManagementGranted, spendCeilingPolicyFromEnv } from './metaToolkitWrites';
@@ -199,7 +200,7 @@ export async function runMetaBoostTool(
     try {
       return await deps.readGraph(userId, accountId, path, params);
     } catch (error: any) {
-      throw new MetaToolkitRefusal(`Could not read from Meta: ${errorText(error)}. Nothing was changed.`);
+      throw new MetaToolkitRefusal(`Could not read from Meta: ${errorText(error)}. Nothing was changed.`, metaFailureReason(error));
     }
   };
 
