@@ -24,7 +24,7 @@ const recordUsage = jest.fn();
 let listAdCreatives: jest.SpyInstance;
 
 const creatives = (count: number) => Array.from({ length: count }, (_, i) => ({
-  id: String(120250000000000000n + BigInt(i)), name: `Spring sale "${i}"`, status: 'ACTIVE', title: 'Save 20%', object_type: 'VIDEO',
+  id: `120250${String(i).padStart(12, '0')}`, name: `Spring sale "${i}"`, status: 'ACTIVE', title: 'Save 20%', object_type: 'VIDEO',
   body: 'b'.repeat(400), thumbnail_url: `https://cdn.example/${i}`, object_story_spec: { page_id: '1', link_data: { message: 'm'.repeat(500) } },
 }));
 const metaHas = (rows: any[], truncated = false, scope = {}) => listAdCreatives.mockResolvedValue({ creatives: rows, truncated, pagesFetched: 1, scope });
