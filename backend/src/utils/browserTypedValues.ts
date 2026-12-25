@@ -30,8 +30,8 @@ const MASK = '[redacted]';
 
 export interface MaskedBrowserArgs {
   args: unknown;
-  /** Removes the same typed text from the call's error message. */
-  maskText: (text: string) => string;
+  /** Removes the same typed text from the call's error message. `isCut`: the text was cut, so it can end in the start of a typed value. */
+  maskText: (text: string, isCut?: boolean) => string;
 }
 
 /** True for the browser tools whose arguments can hold text the agent typed. */
@@ -94,7 +94,7 @@ export function maskBrowserTypedValues(toolName: string, args: unknown): MaskedB
   const masked = mask(args, true);
   const maskTyped = typedValuesMasker(typed);
   // The parser can cut its quote in the middle of a word, so that quote goes first and whole.
-  const maskText = hasBrokenJson ? (text: string) => maskTyped(maskParserQuote(text)) : maskTyped;
+  const maskText = hasBrokenJson ? (text: string, isCut?: boolean) => maskTyped(maskParserQuote(text), isCut) : maskTyped;
   // Models also repeat the typed text in the description: "Password field, type hunter2".
   for (const { holder, key, text } of descriptions) holder[key] = maskText(text);
   return { args: masked, maskText };
@@ -111,7 +111,7 @@ function maskParserQuote(text: string): string {
 }
 
 /** Finds typed values in a text, also where they are quoted as JSON or as a Playwright locator call. */
-function typedValuesMasker(typedValues: Iterable<string>): (text: string) => string {
+function typedValuesMasker(typedValues: Iterable<string>): (text: string, isCut?: boolean) => string {
   const forms = new Set<string>();
   for (const value of typedValues) {
     for (const form of [value, value.trim()]) {
@@ -132,11 +132,14 @@ function typedValuesMasker(typedValues: Iterable<string>): (text: string) => str
     else byStart.set(start, [form]);
   }
   // One pass, longest first: a value that contains another is masked whole, and masks are not masked again.
-  return (text) => {
+  return (text, isCut = false) => {
+    const cutStart = isCut ? startOfCutValue(text, forms) : text.length;
     let out = '';
     let copied = 0;
     for (let at = 0; at < text.length; ) {
-      const length = typedLengthAt(text, at, byStart);
+      let length = typedLengthAt(text, at, byStart);
+      // Also when a whole value runs into the cut one: the rest of the text is typed.
+      if (at + (length || 1) > cutStart) length = text.length - at;
       if (length > 0) {
         out += text.slice(copied, at) + MASK;
         copied = at + length;
@@ -145,6 +148,17 @@ function typedValuesMasker(typedValues: Iterable<string>): (text: string) => str
     }
     return out + text.slice(copied);
   };
+}
+
+/** Where the longest ending of the text that is the start of a typed value begins, or the text's length. */
+function startOfCutValue(text: string, forms: Set<string>): number {
+  // A cut through a surrogate pair leaves half of it, which is stored as U+FFFD.
+  const whole = text.replace(/[\uD800-\uDBFF\uFFFD]$/, '');
+  for (let at = 0; at < whole.length; at++) {
+    const ending = whole.slice(at);
+    for (const form of forms) if (form.startsWith(ending)) return at;
+  }
+  return text.length;
 }
 
 /** Values up to this long are masked only on their own, so typing "a" does not blank every "a" in the message. */

@@ -34,8 +34,8 @@ const OTHER_NEXT = 'Fix what the error above names, then retry once. Only if it 
 
 /** Meta's invalid / expired token: a reconnect, so a setup problem even when Meta words it as a request error. */
 const META_TOKEN_ERROR = /\bcode (190|102)\b|error validating access token|session has expired/i;
-/** A Graph error from Meta itself, including its permission codes (10, 2xx). */
-const META_GRAPH_ERROR = /\(#\d+\)|OAuthException|\bcode (10|2\d\d)\b/i;
+/** A Graph error from Meta itself, including its permission codes (10, 2xx). ENG-3665: "Permissions error" is Meta's text for code 200. */
+const META_GRAPH_ERROR = /\(#\d+\)|OAuthException|\bcode (10|2\d\d)\b|\bPermissions error\b/i;
 /**
  * Within a Meta error, a permission refusal. ads_management is the one zoma_status checks (a
  * reconnect fixes it); any other ("(#200) Requires business_management permission", "(#10) ...")
@@ -43,6 +43,11 @@ const META_GRAPH_ERROR = /\(#\d+\)|OAuthException|\bcode (10|2\d\d)\b/i;
  */
 const META_PERMISSION_ERROR = /permission|\(#(10|2\d\d)\)|\bcode (10|2\d\d)\b/i;
 const ADS_MANAGEMENT = /\bads_management\b/i;
+/**
+ * ENG-3671: Meta's one text for an ID it can't load, whether the ID is wrong or the login has no access to it. The
+ * ID is a field the agent chose, so it is the first thing to correct. An ad account (act_...) comes from the connection.
+ */
+const META_UNKNOWN_OBJECT = /\bObject with ID '?(act_)?[^\s']*'? does not exist, cannot be loaded due to missing permissions/i;
 /** Meta (or our own pre-validation) refused the request's content. */
 const META_VALIDATION = /Invalid parameter|Meta refused|PARAM_VALIDATION_ERROR|subcode \d+|\(code \d+|\bcode 100\b|error_user_msg|fbtrace_id/i;
 /** Connection / auth / onboarding: the only failures zoma_status can actually fix. */
@@ -161,6 +166,8 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
   if (META_NO_PAYMENT_METHOD.test(message)) return META_BILLING_NEXT;
   if (/payment method/i.test(message)) return 'Call zoma_status to see how to add a payment method, then retry.';
   if (META_TOKEN_ERROR.test(message)) return SETUP_NEXT;
+  const unknownObject = META_UNKNOWN_OBJECT.exec(message);
+  if (unknownObject) return unknownObject[1] ? META_PERMISSION_NEXT : META_FIX_NEXT;
   if (META_GRAPH_ERROR.test(message) || META_VALIDATION.test(message)) {
     if (!META_PERMISSION_ERROR.test(message)) return META_FIX_NEXT;
     return ADS_MANAGEMENT.test(message) ? SETUP_NEXT : META_PERMISSION_NEXT;

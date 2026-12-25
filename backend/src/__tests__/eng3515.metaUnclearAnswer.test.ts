@@ -22,6 +22,8 @@ const UNCLEAR: Array<[string, () => Error]> = [
   ['an HTML 502', () => httpError(502)],
   ['a 500 with a Meta error body', () => httpError(500, { code: 1, message: 'An unknown error occurred' })],
   ['a 408', () => httpError(408)],
+  // ENG-3658: what axios throws when the connection drops or stalls halfway through an answer.
+  ['a cut-off answer', () => Object.assign(new Error('stream has been aborted'), { code: 'ERR_BAD_RESPONSE', status: 200, response: { status: 200, data: undefined } })],
 ];
 const refused = () => httpError(400, { code: 100, message: 'Invalid parameter' });
 
@@ -90,7 +92,7 @@ describe('ENG-3515 audience writes', () => {
     it('a clear refusal is still FAILED with Meta\'s reason', async () => {
       mockAxios[method].mockRejectedValue(refused());
       const r = await confirm(args);
-      expect(r).toMatchObject({ success: false, status: 'FAILED' });
+      expect(r).toMatchObject({ success: false, status: 'FAILED', errorCode: 'meta_100', code: 400 }); // ENG-3635: why, for the failed-call row
       expect(r.verification).toBeUndefined();
       expect(r.message).toContain('Invalid parameter');
     });
@@ -198,6 +200,6 @@ describe('ENG-3515 COPY', () => {
   });
 
   it('a clear refusal is still FAILED', async () => {
-    expect(await copy(refused())).toMatchObject({ status: 'FAILED', message: expect.stringContaining('Nothing was changed') });
+    expect(await copy(refused())).toMatchObject({ status: 'FAILED', errorCode: 'meta_100', code: 400, message: expect.stringContaining('Nothing was changed') });
   });
 });

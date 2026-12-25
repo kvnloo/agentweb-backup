@@ -120,6 +120,51 @@ describe('Diagnostics, for rows saved before typed text was masked', () => {
     expect(JSON.stringify(failed({ failedArgsJson: JSON.stringify(fill), errorMessage: stored }))).not.toContain('made');
   });
 
+  describe('ENG-3601: a stored message of 300 characters, cut inside the typed text', () => {
+    const PHRASE = 'correct horse battery staple';
+    /** What Diagnostics shows when the stored message keeps only `kept` of the typed text, or of the quoted form of it. */
+    const shown = (kept: string, typed: unknown = PHRASE, length = 300) => {
+      const errorMessage = `${'x '.repeat(150).slice(0, length - 11 - kept.length)} fill with ${kept}`;
+      expect(errorMessage).toHaveLength(length);
+      return failed({ failedArgsJson: JSON.stringify({ element: 'Password', text: typed }), errorMessage }).outcomes[0].errorMessage;
+    };
+
+    it.each(Array.from({ length: PHRASE.length }, (_, i) => PHRASE.slice(0, i + 1)))('shows no part of "%s"', (kept) => {
+      expect(shown(kept)).toMatch(/ fill with \[redacted\]$/);
+    });
+
+    it('hides a start that holds another typed value, a quoted form, and half an emoji', () => {
+      expect(shown('correct horse ba', ['correct', PHRASE])).toMatch(/ fill with \[redacted\]$/);
+      expect(shown('say \\"open ses', 'say "open sesame"')).toMatch(/ fill with \[redacted\]$/);
+      // The table stores half a surrogate pair as U+FFFD.
+      expect(shown('blue \uFFFD', 'blue \u{1F600} sky')).toMatch(/ fill with \[redacted\]$/);
+      expect(shown('blue \uD83D', 'blue \u{1F600} sky')).toMatch(/ fill with \[redacted\]$/);
+    });
+
+    // The end can also hold typed text in a form the masker does not know.
+    it.each([
+      ['in another case', 'hunter22x', 'Hunter22x'],
+      ['URL-encoded', 'hunter22x%40acme.com', 'hunter22x@acme.com'],
+    ])('hides the last word when it is the typed text %s', (_label, kept, typed) => {
+      expect(shown(kept, typed)).toMatch(/ fill with …$/);
+    });
+
+    it('hides the last word when the typed text was saved only as the label of the field', () => {
+      const errorMessage = `${'x '.repeat(145)} hunter22x`;
+      expect(errorMessage).toHaveLength(300);
+      const run = failed({ failedArgsJson: JSON.stringify({ fields: [{ label: 'hunter22x', ref: 'e1' }] }), errorMessage });
+      expect(run.outcomes[0].errorMessage).toMatch(/ x {2}…$/);
+    });
+
+    it('keeps a message that was cut somewhere else, up to its last word', () => {
+      expect(shown('a locator')).toMatch(/ fill with a …$/);
+    });
+
+    it('leaves a shorter message as it is', () => {
+      expect(shown('correct horse', PHRASE, 299)).toMatch(/ fill with correct horse$/);
+    });
+  });
+
   it('hides it in the arguments of a decision', () => {
     const preview = JSON.stringify([{ tool: FILL, args: fill }, { tool: 'list_leads', args: { status: 'ACTIVE' } }]);
     const run = row('agent_decision', { toolNames: `${FILL},list_leads`, toolArgsPreview: preview });

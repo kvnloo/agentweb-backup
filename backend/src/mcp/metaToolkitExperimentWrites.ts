@@ -15,6 +15,7 @@
  * Every write is read back from the study node and compared field by field; only CONFIRMED is success.
  */
 import { getJwtSecret } from '../config/jwt';
+import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { explainMetaError } from './metaToolkitDiagnostics';
 import {
@@ -178,7 +179,7 @@ function graphRefusal(error: any, doing: string): MetaToolkitRefusal {
       if (explained?.known && typeof explained.action === 'string') hint = ` ${explained.action}`;
     }
   } catch { /* explainer is advisory */ }
-  return new MetaToolkitRefusal(`Could not ${doing}: ${metaMessage(error)}.${hint} Nothing was changed.`);
+  return new MetaToolkitRefusal(`Could not ${doing}: ${metaMessage(error)}.${hint} Nothing was changed.`, metaFailureReason(error));
 }
 
 interface CellSpec { name: string; treatment_percentage: number; campaign_ids: string[] }
@@ -411,8 +412,8 @@ export async function runMetaExperimentWriteTool(
     } catch (error: any) {
       const unknown = error?.outcomeUnknown === true || (error?.outcomeUnknown === undefined && !error?.metaError);
       return unknown
-        ? { success: false, verification: 'UNCONFIRMED' as WriteVerification, id: studyId ?? null, message: `UNCONFIRMED: the ${what} failed without a definite answer from Meta (${metaMessage(error)}). Check ads_experiment_list_tests before retrying.` }
-        : { status: 'FAILED', success: false, id: studyId ?? null, message: graphRefusal(error, `apply the ${what}`).message.replace(' Nothing was changed.', ' Meta refused it; nothing was changed.') };
+        ? { success: false, verification: 'UNCONFIRMED' as WriteVerification, id: studyId ?? null, message: `UNCONFIRMED: the ${what} failed without a definite answer from Meta (${metaMessage(error)}). Check ads_experiment_list_tests before retrying.`, ...unansweredChangeReason(error) }
+        : { status: 'FAILED', success: false, id: studyId ?? null, message: graphRefusal(error, `apply the ${what}`).message.replace(' Nothing was changed.', ' Meta refused it; nothing was changed.'), ...metaFailureReason(error) };
     }
     if (!id) return { success: false, verification: 'UNCONFIRMED' as WriteVerification, id: null, message: `UNCONFIRMED: Meta accepted the ${what} but returned no study id. Check ads_experiment_list_tests before retrying.` };
     let verification: WriteVerification;

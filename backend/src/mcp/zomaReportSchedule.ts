@@ -545,7 +545,7 @@ export interface MeasurementRunnerDeps {
   enabledFor: (user: { userId: string; email?: string; orgId?: string }) => boolean;
   maxPerPass: () => number;
   store: () => ZomaReportScheduleStore;
-  /** Fresh user read right before the send; undefined when the account cannot be resolved. */
+  /** Fresh user read right before the send; undefined when the account cannot be resolved or is frozen. */
   getUser: (userId: string) => Promise<(Pick<ZomaUserRecord, 'email' | 'isAdmin' | 'zomaAdsExperience'> & { userId: string; orgId?: string }) | undefined>;
   /** Account spend over the last `days` complete days; throws when the account cannot be read. */
   recentSpend: (userId: string, adAccountId: string, days: number) => Promise<number>;
@@ -690,6 +690,7 @@ export const defaultMeasurementRunnerDeps: MeasurementRunnerDeps = {
   async getUser(userId) {
     const { userDb } = await import('../services/db');
     const user = await userDb.getUserByIdConsistent(userId);
+    if (user?.isActive === false) return undefined; // ENG-3625: frozen; the schedule is left as it is and goes on after an unfreeze
     return user?.email ? { userId, email: user.email, isAdmin: user.isAdmin, zomaAdsExperience: (user as any).zomaAdsExperience, orgId: (user as any).orgId } : undefined;
   },
   async recentSpend(userId, adAccountId, days) {

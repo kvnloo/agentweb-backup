@@ -274,7 +274,7 @@ trap 'rm -f "${stderr_file}"' EXIT
 # ---------------------------------------------------------------------------
 
 pr_json="$(gh pr view "${PR_NUMBER}" --repo "${REPO}" \
-  --json number,state,isDraft,mergeable,headRefOid,baseRefName,author,headRefName \
+  --json number,state,isDraft,mergeable,headRefOid,baseRefName,author,headRefName,labels \
   2>"${stderr_file}")"
 gh_exit=$?
 
@@ -659,7 +659,10 @@ fi
 # rerequest endpoint 404s for it, so nothing but a push could clear it.
 # #4343/#4141/#4344 got "Opslane couldn't verify this commit" ("This check
 # doesn't block the merge.") — a fifth wording (ENG-3251).
-OPSLANE_NOOP_TITLES='["Nothing Opslane can verify here","Nothing to verify in this PR","Opslane couldn'"'"'t test this commit","Opslane didn'"'"'t verify this commit","Opslane couldn'"'"'t verify this commit"]'
+# #4764/#4078 got "Opslane didn't finish verifying this commit" ("Opslane
+# didn't finish in time. This check doesn't block the merge.") — a sixth
+# wording (ENG-3627).
+OPSLANE_NOOP_TITLES='["Nothing Opslane can verify here","Nothing to verify in this PR","Opslane couldn'"'"'t test this commit","Opslane didn'"'"'t verify this commit","Opslane couldn'"'"'t verify this commit","Opslane didn'"'"'t finish verifying this commit"]'
 # shellcheck disable=SC2016 # $t is a jq variable, not a shell expansion
 opslane_filter='select((.app.slug // "") == "opslane" and .name == "Opslane"
   and .conclusion == "neutral" and ((.output.title // "") as $x | $t | index($x) != null))'
@@ -667,6 +670,46 @@ opslane_noop="$(printf '%s' "${runs_json}" | jq -r --argjson t "${OPSLANE_NOOP_T
   "[ .check_runs[] | ${opslane_filter} ] | length" 2>/dev/null)"
 if ! grep -qE '^[0-9]+$' <<<"${opslane_noop}"; then
   hard_fail "failed to identify Opslane nothing-to-verify check-runs at ${head_sha}"
+fi
+# ENG-3604: a skipped head says nothing, so Opslane's last real verdict on this
+# PR still stands. #4768 passed here with an open P1, because Opslane failed one
+# head and skipped the next (daily limit). The failed check-run cannot be read
+# back: Opslane rewrites it to neutral "Superseded" on the next push. Its PR
+# comment keeps the verdict. After a re-check the old review stays below a `---`
+# line, so only the part above it counts. A `## ⚪` comment holds no test result
+# ("couldn't test this push", "not enough to verify"), so the one before it
+# decides. Only the titles that mean "no test
+# finished" count: "nothing to verify" is Opslane's own answer about this head.
+# `opslane:merge-anyway` is the human override and clears the hold.
+OPSLANE_UNTESTED_TITLES='["Opslane couldn'"'"'t test this commit","Opslane didn'"'"'t verify this commit","Opslane couldn'"'"'t verify this commit","Opslane didn'"'"'t finish verifying this commit"]'
+if ! opslane_untested="$(printf '%s' "${runs_json}" | jq -r --argjson t "${OPSLANE_UNTESTED_TITLES}" \
+  "[ .check_runs[] | ${opslane_filter} ] | length" 2>/dev/null)" \
+  || ! grep -qE '^[0-9]+$' <<<"${opslane_untested}"; then
+  hard_fail "failed to identify skipped Opslane check-runs at ${head_sha}"
+fi
+opslane_override="$(printf '%s' "${pr_json}" | jq -r '[ .labels[]?.name ] | index("opslane:merge-anyway") != null' 2>/dev/null)"
+if [ "${opslane_untested}" -gt 0 ] && [ "${opslane_override}" != 'true' ]; then
+  if ! opslane_last="$(printf '%s' "${comments_json}" | jq -rs '
+      add | [ .[] | select(.user.login == "opslane[bot]" and ((.body // "") | startswith("<!-- opslane-verify:"))
+          and ((.body // "") | gsub("\r"; "") | split("\n---\n")[0] | test("(^|\n)## ⚪") | not)) ]
+      | (max_by(.updated_at // .created_at) // null)
+      | if . == null then ["none", ""] else
+          ((.body | gsub("\r"; "") | split("\n---\n")[0]) as $top
+          | [ (if ($top | test("(^|\n)## ❌|Still failing: \\[P[01]\\]")) then "fail"
+               elif ($top | test("(^|\n)(## (✅|⚠)|### Re-checked )")) then "pass"
+               else "unknown" end), .html_url ]) end
+      | join("\u001f")' 2>/dev/null)" || [ -z "${opslane_last}" ]; then
+    hard_fail "Opslane skipped ${head_sha}, and its comments on ${REPO}#${PR_NUMBER} cannot be parsed, so an earlier failure cannot be ruled out"
+  fi
+  IFS="${SEP}" read -r opslane_verdict opslane_url <<<"${opslane_last}"
+  case "${opslane_verdict}" in
+    none | pass) ;;
+    fail)
+      verdict 'FAIL' "Opslane skipped head ${head_sha}, and its last real test of ${REPO}#${PR_NUMBER} failed: ${opslane_url} — push again when Opslane is testing, or a human adds the opslane:merge-anyway label."
+      exit 1
+      ;;
+    *) hard_fail "Opslane skipped ${head_sha}, and its last comment has a form this gate does not know, so an earlier failure cannot be ruled out: ${opslane_url}" ;;
+  esac
 fi
 if [ "${opslane_noop}" -gt 0 ]; then
   if ! runs_json="$(printf '%s' "${runs_json}" | jq -c --argjson t "${OPSLANE_NOOP_TITLES}" \
