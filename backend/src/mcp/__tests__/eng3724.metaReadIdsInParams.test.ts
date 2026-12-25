@@ -1,5 +1,5 @@
 /**
- * ENG-3724: a Meta read uses campaign_id, ad_set_id and ad_id wherever the client put them, instead of ignoring them and
+ * ENG-3724, ENG-3727: a Meta read uses campaign_id, ad_set_id and ad_id wherever the client put them, instead of ignoring them and
  * answering for the whole account. Real route and gateway; the last test also runs the real handlers against a local server.
  */
 jest.mock('../../services/agentApiKeyService', () => ({ agentApiKeyService: { validateKey: jest.fn() } }));
@@ -48,6 +48,11 @@ describe('ENG-3724 ids of a Meta read', () => {
     ['a list with one id', { entity_type: 'AD_SET', campaign_id: ['9'] }, { campaign_id: '9' }],
     ['the same id twice', { entity_type: 'AD_SET', campaign_id: '9', params: { campaign_id: 9 } }, { campaign_id: '9' }],
     ['ad_id inside params', { entity_type: 'AD', action: 'GET', params: { ad_id: '5' } }, { ad_id: '5' }],
+    ['campaign_ids with one id', { entity_type: 'AD_SET', campaign_ids: ['9'] }, { campaign_id: '9' }],
+    ['adset_ids inside params', { entity_type: 'AD', params: { adset_ids: ['7'] } }, { ad_set_id: '7' }],
+    ['params sent as text', { entity_type: 'AD_SET', params: '{"campaign_id":"9"}' }, { campaign_id: '9', params: { campaign_id: '9' } }],
+    ['the id of the ad set to get', { entity_type: 'AD_SET', action: 'GET', params: { id: '7' } }, { ad_set_id: '7' }],
+    ['the id of the ad to preview', { entity_type: 'AD', action: 'PREVIEW', id: '5' }, { ad_id: '5' }],
   ])('uses %s', async (_what, args, ids) => {
     for (const tool of ['meta_ads_read', 'call_meta_marketing_api']) {
       execute.mockClear();
@@ -60,6 +65,12 @@ describe('ENG-3724 ids of a Meta read', () => {
     ['two different ids', { entity_type: 'AD_SET', campaign_id: '9', params: { campaign_id: '8' } }, 'A Meta read takes one campaign_id, and this call has 2 different ones. Make one call for each.'],
     ['a list of ids', { entity_type: 'AD', params: { adset_id: ['7', '8', '9'] } }, 'A Meta read takes one ad_set_id, and this call has 3 different ones. Make one call for each.'],
     ['an object', { entity_type: 'AD_SET', campaign_id: { id: '9' } }, 'campaign_id must be one id, as text.'],
+    ['several campaign_ids', { entity_type: 'AD_SET', campaign_ids: ['9', '8'] }, 'A Meta read takes one campaign_id, and this call has 2 different ones. Make one call for each.'],
+    ['an id that could be anything', { entity_type: 'AD_SET', params: { id: '999' } }, "AD_SET LIST can't tell what id is. Send it as campaign_id or ad_set_id."],
+    ['ad_id on an ad list', { entity_type: 'AD', ad_id: '5' }, "AD LIST can't be narrowed by ad_id. To read that one, use entity_type AD with action GET."],
+    ['ad_set_id on a campaign list', { entity_type: 'CAMPAIGN', ad_set_id: '7' }, "CAMPAIGN LIST can't be narrowed by ad_set_id. To read that one, use entity_type AD_SET with action GET."],
+    ['params that is not JSON', { entity_type: 'AD_SET', params: 'campaign_id=9' }, 'params must be an object, such as {"creative_id": "123"}, not text.'],
+    ['params that is a list as text', { entity_type: 'AD_SET', params: '[{"campaign_id":"9"}]' }, 'params must be an object, such as {"creative_id": "123"}, not text.'],
   ])('refuses %s before Meta is asked', async (_what, args, message) => {
     const res = await read(args);
     expect([res.status, res.body.error]).toEqual([400, message]);
@@ -70,6 +81,10 @@ describe('ENG-3724 ids of a Meta read', () => {
     for (const args of [
       { action: 'LIST', entity_type: 'AD_SET', campaign_id: '9' },
       { action: 'LIST', entity_type: 'AD', params: { limit: 5 }, ad_set_id: '' },
+      { action: 'LIST', entity_type: 'CAMPAIGN', account_id: 'act_123', id: '123' },
+      { action: 'LIST', entity_type: 'AD', ad_set_id: '7', ad_id: '5', id: '5' },
+      { action: 'LIST', entity_type: 'DATASET', ad_id: '5', id: '6' },
+      { action: 'UPDATE', entity_type: 'AD_SET', ad_set_id: '7', params: '{"id":"9"}' },
       { action: 'COPY', entity_type: 'AD_SET', ad_set_id: '7', params: { campaign_id: '9' } },
       { action: 'COPY', entity_type: 'AD', ad_id: '5', params: { adset_id: '7' } },
     ]) expect(withMetaReadIds('call_meta_marketing_api', args)).toEqual(args);
