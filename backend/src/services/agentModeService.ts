@@ -16,7 +16,8 @@ import { enforceEvaluationTool, isEvaluationUser, shouldOfferEvaluationWorkspace
 import { restrictionRefusal, ToolRestrictionDenied, SHARE_VISITOR_SCHEDULE_PROFILE, scheduleProvenanceUnverifiableRefusal, isSensitiveToolCall, isSensitiveInVisitorScheduleCall, isServerSideBrowserCodeTool, browserCallTouchesServerFiles, sensitiveActionScheduleRefusal, scheduleContentEditTarget, isSensitiveWholeTool, isFullControlGatedWholeTool, isRefusedByScheduleBlockList, sensitiveActionRefusal, sensitiveActionUnverifiableRefusal, normalizeRestrictionClaim, type RestrictionProfileId } from './toolRestrictionProfiles';
 import { readScheduleProvenance, SCHEDULE_WRITE_TOOL_NAMES } from '../utils/scheduleProvenance';
 import { normalizeEmailList } from '../utils/validation';
-import { describeMetaError, isMetaOutcomeUnknown } from '../utils/metaErrorDetail';
+import { describeMetaError, isMetaOutcomeUnknown, metaErrorFields, rethrownMetaError } from '../utils/metaErrorDetail';
+import { metaErrorForLog, metaReadRefusal } from '../utils/metaReadErrorClass';
 import { applyEvaluationWorkspaceListing } from './agentMode/evaluationWorkspaceListing';
 import { sandboxAwarePollDelayMs } from './agentMode/sandboxPolling';
 import { markSandboxRun, forgetSandboxRun, isSandboxRun, releaseSandboxRun } from './agentMode/sandboxTelemetry';
@@ -51,6 +52,7 @@ import { shouldForceScheduledAutocomplete } from './agentMode/core/scheduledAuto
 import { rankMemoriesByRelevance, buildMemoryContextMessage } from '../utils/memoryRanking';
 import { embedText } from '../utils/embeddings';
 import { toolResultError } from '../utils/toolResultError';
+import { maskBrowserTypedValues } from '../utils/browserTypedValues';
 import { buildIterationLimitReport } from './agentMode/core/iterationLimitReport';
 import { requiredToolsBudgetNote, uncalledRequiredTools } from './agentMode/core/stepBudgetRequiredTools';
 import { recordSessionBreakerShadowTurn, shadowTurnCostUsd } from './sessionBreakerShadow';
@@ -911,10 +913,10 @@ function summarizeToolArgKeys(
 function summarizeToolArgs(
   toolResults: Array<{ toolCall: any; functionArgs?: any }>,
 ): string {
-  const safe = toolResults.map((r) => ({
-    tool: r.toolCall?.function?.name ?? 'unknown',
-    args: redactTelemetryValue(r.functionArgs),
-  }));
+  const safe = toolResults.map((r) => {
+    const tool = r.toolCall?.function?.name ?? 'unknown';
+    return { tool, args: redactTelemetryValue(maskBrowserTypedValues(tool, r.functionArgs).args) };
+  });
   const json = JSON.stringify(safe);
   return json.length > AGENT_RUNTIME_ARG_PREVIEW_MAX_CHARS
     ? `${json.slice(0, AGENT_RUNTIME_ARG_PREVIEW_MAX_CHARS - 3)}...`
@@ -2175,9 +2177,9 @@ export class AgentModeService {
   }
 
   // Supported image API models (must match SUPPORTED_MODELS in imageGeneration.ts).
-  // 'gemini-3.1-flash-image-preview' is retained as an accepted alias of the GA id
-  // 'gemini-3.1-flash-image' so persisted settings/sessions don't fail validation.
-  static readonly IMAGE_API_MODELS = ['gemini-3-pro-image-preview', 'gemini-3.1-flash-image', 'gemini-3.1-flash-image-preview', 'gpt-image-1', 'gpt-image-2', 'gemini-2.5-flash-image'];
+  // The '-preview' ids are retained as accepted aliases of their GA ids (see
+  // imageModelRegistry.ts) so persisted settings/sessions don't fail validation.
+  static readonly IMAGE_API_MODELS = ['gemini-3-pro-image', 'gemini-3-pro-image-preview', 'gemini-3.1-flash-image', 'gemini-3.1-flash-image-preview', 'gpt-image-1', 'gpt-image-2', 'gemini-2.5-flash-image'];
 
   async getImageApiDefaultModel(): Promise<string | undefined> {
     try {
@@ -12065,7 +12067,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       try {
         accessToken = await getMetaAccessToken();
       } catch (error: any) {
-        console.error('AgentMode: Error fetching Meta access token:', error);
+        console.error('AgentMode: Error fetching Meta access token:', metaErrorForLog(error));
         return {
           success: false,
           message: 'Meta access token not configured. Please contact your administrator.',
@@ -12097,7 +12099,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
        */
       const hasPartialRows = Array.isArray(campaignsData.data) && campaignsData.data.length > 0;
       if (campaignsData.error && !(hasPartialRows && campaignsData.pagingTruncated)) {
-        console.error('AgentMode: Campaigns API Error:', campaignsData.error);
+        console.error('AgentMode: Campaigns API Error:', metaErrorForLog(campaignsData.error));
         return {
           success: false,
           // Masked like the paging sibling below: Graph error text can name the object
@@ -12159,7 +12161,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         totalCount: campaigns.length
       };
     } catch (error) {
-      console.error('AgentMode: Error fetching Meta ad campaigns:', error);
+      console.error('AgentMode: Error fetching Meta ad campaigns:', metaErrorForLog(error));
       return {
         success: false,
         message: 'Failed to fetch Meta ad campaigns. Please ensure your Meta ad account is properly configured.',
@@ -12572,7 +12574,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         } catch (error: any) {
           if (error?.isMetaAuthError) throw error;
           const detail = describeMetaError(error, `Could not read ad ${ad_id}.`);
-          return { success: false, message: detail, error: detail } as any;
+          return { success: false, message: detail, error: detail, details: error?.structuredError, code: error?.status ?? error?.response?.status } as any;
         }
       }
       case 'LIST':
@@ -12782,7 +12784,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       };
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error copying Meta ad:', error);
+      console.error('AgentMode: Error copying Meta ad:', metaErrorForLog(error));
       // ENG-1300: metaService's handleError rethrows the SDK's FacebookRequestError
       // unchanged (only attaching structuredError), so its own `.status` (the real
       // HTTP status) survives — never structuredError.code, which is Meta's business
@@ -12821,11 +12823,12 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       };
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error fetching Meta pages:', error);
+      console.error('AgentMode: Error fetching Meta pages:', metaErrorForLog(error));
       return {
         success: false,
         message: error.message || 'Failed to fetch Meta pages.',
         error: error.message,
+        details: error?.structuredError,
         // ENG-1300: SDK-shaped error — metaService's handleError rethrows the
         // original FacebookRequestError, so its `.status` is the real HTTP status.
         code: error?.status ?? error?.response?.status
@@ -12974,11 +12977,12 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       }
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error managing Meta datasets:', error);
+      console.error('AgentMode: Error managing Meta datasets:', metaErrorForLog(error));
       return {
         success: false,
         message: error.message || 'Failed to manage Meta datasets.',
         error: error.message,
+        details: error?.structuredError,
         // ENG-1300: SDK-shaped error — metaService's handleError rethrows the
         // original FacebookRequestError, so its `.status` is the real HTTP status.
         code: error?.status ?? error?.response?.status
@@ -13153,7 +13157,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       };
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error creating Meta ad campaign:', error);
+      console.error('AgentMode: Error creating Meta ad campaign:', metaErrorForLog(error));
       return {
         success: false,
         message: this.enrichMetaError(error, 'create Meta ad campaign'),
@@ -13213,11 +13217,13 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       });
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error fetching Meta ad sets:', error);
+      console.error('AgentMode: Error fetching Meta ad sets:', metaErrorForLog(error));
       return {
+        ...metaReadRefusal(error),
         success: false,
         message: error.message || 'Failed to fetch Meta ad sets.',
         error: error.message,
+        details: error?.structuredError,
         // ENG-1300: SDK-shaped error — never a Meta business code.
         code: error?.status ?? error?.response?.status
       };
@@ -13547,7 +13553,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       return { ...base, readBack, readBackVerified: true, readBackMismatches };
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error creating Meta ad set:', error);
+      console.error('AgentMode: Error creating Meta ad set:', metaErrorForLog(error));
       return {
         success: false,
         message: this.enrichMetaError(error, 'create Meta ad set'),
@@ -13656,11 +13662,13 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       });
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error fetching Meta ad creatives:', error);
+      console.error('AgentMode: Error fetching Meta ad creatives:', metaErrorForLog(error));
       return {
+        ...metaReadRefusal(error),
         success: false,
         message: error.message || 'Failed to fetch Meta ad creatives.',
         error: error.message,
+        details: error?.structuredError,
         // ENG-1300: SDK-shaped error — never a Meta business code.
         code: error?.status ?? error?.response?.status
       };
@@ -13792,7 +13800,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         } catch (err: unknown) {
           readbackUnavailable = true;
           console.warn(`AgentMode: creative field read-back failed for ${creative.id}:`,
-            err instanceof Error ? err.message : err);
+            metaErrorForLog(err instanceof Error ? err.message : err));
         }
       }
       // Meta has been observed rewriting some CTAs on video creatives (BOOK_NOW → BOOK_TRAVEL); say so up front so a
@@ -13821,7 +13829,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       };
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error creating Meta ad creative:', error);
+      console.error('AgentMode: Error creating Meta ad creative:', metaErrorForLog(error));
       return {
         success: false,
         message: this.enrichMetaError(error, 'create Meta ad creative'),
@@ -13856,11 +13864,13 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       });
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error fetching Meta ads:', error);
+      console.error('AgentMode: Error fetching Meta ads:', metaErrorForLog(error));
       return {
+        ...metaReadRefusal(error),
         success: false,
         message: error.message || 'Failed to fetch Meta ads.',
         error: error.message,
+        details: error?.structuredError,
         // ENG-1300: SDK-shaped error — never a Meta business code.
         code: error?.status ?? error?.response?.status
       };
@@ -13883,7 +13893,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       };
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error creating Meta ad:', error);
+      console.error('AgentMode: Error creating Meta ad:', metaErrorForLog(error));
       return {
         success: false,
         message: this.enrichMetaError(error, 'create Meta ad'),
@@ -13964,7 +13974,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       });
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error updating Meta ad campaign:', error);
+      console.error('AgentMode: Error updating Meta ad campaign:', metaErrorForLog(error));
       return {
         success: false,
         message: this.enrichMetaError(error, 'update Meta ad campaign'),
@@ -13985,7 +13995,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       };
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error deleting Meta ad campaign:', error);
+      console.error('AgentMode: Error deleting Meta ad campaign:', metaErrorForLog(error));
       return {
         success: false,
         message: error.message || 'Failed to delete Meta ad campaign.',
@@ -14022,7 +14032,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       };
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error updating Meta ad set:', error);
+      console.error('AgentMode: Error updating Meta ad set:', metaErrorForLog(error));
       return {
         success: false,
         message: this.enrichMetaError(error, 'update Meta ad set'),
@@ -14043,7 +14053,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       };
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error deleting Meta ad set:', error);
+      console.error('AgentMode: Error deleting Meta ad set:', metaErrorForLog(error));
       return {
         success: false,
         message: error.message || 'Failed to delete Meta ad set.',
@@ -14153,7 +14163,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       };
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error updating Meta ad:', error);
+      console.error('AgentMode: Error updating Meta ad:', metaErrorForLog(error));
       return {
         success: false,
         message: this.enrichMetaError(error, 'update Meta ad'),
@@ -14350,7 +14360,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       } catch (err: unknown) {
         // Best-effort, like verifyCreativeSwap: an unreadable creative is not proof of a stale image.
         console.warn(`AgentMode: image read-back failed for new creative ${newCreativeId}:`,
-          err instanceof Error ? err.message : err);
+          metaErrorForLog(err instanceof Error ? err.message : err));
       }
       imageVerdict = judgeImageSwap(imageSwap, liveImage);
       if (imageVerdict === 'stale' && liveImage) {
@@ -14531,7 +14541,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       // Verification is best-effort. If the read-back itself fails we can't prove the swap
       // failed, so don't block — treat the swap as successful but flag verified:false so the
       // caller never claims a confirmation that didn't happen.
-      console.warn(`AgentMode: creative-swap verification read-back failed for ad ${adId}:`, err?.message);
+      console.warn(`AgentMode: creative-swap verification read-back failed for ad ${adId}:`, metaErrorForLog(err?.message));
       return { attached: true, verified: false, liveCreativeId: newCreativeId };
     }
   }
@@ -14589,7 +14599,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       };
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error deleting Meta ad:', error);
+      console.error('AgentMode: Error deleting Meta ad:', metaErrorForLog(error));
       return {
         success: false,
         message: error.message || 'Failed to delete Meta ad.',
@@ -14660,7 +14670,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       return await this.updateMetaAdsAd(userId, adId, { url_tags: urlTags }, account_id);
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error retagging Meta ad UTMs:', error);
+      console.error('AgentMode: Error retagging Meta ad UTMs:', metaErrorForLog(error));
       return {
         success: false,
         message: error.message || 'Failed to retag Meta ad UTMs.',
@@ -14718,7 +14728,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       };
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error uploading Meta ad image:', error);
+      console.error('AgentMode: Error uploading Meta ad image:', metaErrorForLog(error));
       // metaService.handleError attaches a structuredError ({ code, error_subcode,
       // error_user_msg, ... }) so callers see Meta's actual reason instead of the bare
       // "Invalid parameter". Surface it so the agent knows e.g. an image is too large.
@@ -14761,7 +14771,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       };
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error uploading Meta ad video:', error);
+      console.error('AgentMode: Error uploading Meta ad video:', metaErrorForLog(error));
       return {
         success: false,
         message: error.message || 'Failed to upload Meta ad video. Ensure the URL is publicly accessible.',
@@ -16341,11 +16351,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       return data;
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
-      const meta = error?.response?.data?.error;
-      const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
-      wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
-      throw wrapped;
+      throw Object.assign(rethrownMetaError(error), { outcomeUnknown: isMetaOutcomeUnknown(error) });
     }
   }
 
@@ -16429,13 +16435,10 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       return data;
     } catch (error: any) {
       const meta = error?.response?.data?.error;
-      const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
-      wrapped.metaError = meta
-        ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message, error_user_msg: meta.error_user_msg }
-        : null;
-      wrapped.status = error?.response?.status;
-      wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
-      throw wrapped;
+      throw Object.assign(rethrownMetaError(error), {
+        outcomeUnknown: isMetaOutcomeUnknown(error),
+        ...(meta ? { metaError: { code: meta.code, error_subcode: meta.error_subcode, message: meta.message, error_user_msg: meta.error_user_msg } } : {}),
+      });
     }
   }
 
@@ -16460,10 +16463,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       return data;
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
-      const meta = error?.response?.data?.error;
-      const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
-      wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      throw wrapped;
+      throw rethrownMetaError(error);
     }
   }
 
@@ -16495,10 +16495,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       return data;
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
-      const meta = error?.response?.data?.error;
-      const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
-      wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      throw wrapped;
+      throw rethrownMetaError(error);
     }
   }
 
@@ -16530,11 +16527,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       return data;
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
-      const meta = error?.response?.data?.error;
-      const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
-      wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
-      throw wrapped;
+      throw Object.assign(rethrownMetaError(error), { outcomeUnknown: isMetaOutcomeUnknown(error) });
     }
   }
 
@@ -16561,10 +16554,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       return data;
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
-      const meta = error?.response?.data?.error;
-      const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
-      wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      throw wrapped;
+      throw rethrownMetaError(error);
     }
   }
 
@@ -16605,11 +16595,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       return { id: data?.id ? String(data.id) : undefined };
     } catch (error: any) {
       // The axios error carries the access token in its config/URL; re-throw Meta's fields only.
-      const meta = error?.response?.data?.error;
-      const wrapped: any = new Error(String(meta?.error_user_msg || meta?.message || 'Meta request failed.'));
-      wrapped.metaError = meta ? { code: meta.code, error_subcode: meta.error_subcode, message: meta.message } : null;
-      wrapped.outcomeUnknown = isMetaOutcomeUnknown(error);
-      throw wrapped;
+      throw Object.assign(rethrownMetaError(error), { outcomeUnknown: isMetaOutcomeUnknown(error) });
     }
   }
 
@@ -16626,6 +16612,8 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       if (code === 100) throw error;
       const failed: any = new Error(String(error?.structuredError?.error_user_msg || error?.message || 'Meta request failed'));
       failed.creativeLookupFailed = true;
+      failed.metaError = metaErrorFields(error);
+      failed.status = error?.status ?? error?.response?.status;
       throw failed;
     }
     MetaService.assertOwnedByAccount(creative?.account_id, creativeId, 'Ad creative', accountId);
@@ -17966,8 +17954,9 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       if (error.isMetaAuthError) throw error;
       // ENG-2914: never log the error object. A Meta SDK error carries the request (URL with the
       // access token, and for user uploads the hashed member payload); log Meta's fields only.
+      // ENG-3676: Meta can repeat the token in its message.
       console.error('AgentMode: Error managing custom audiences:', {
-        message: error?.message,
+        message: metaErrorForLog(error?.message),
         code: error?.structuredError?.code,
         error_subcode: error?.structuredError?.error_subcode,
       });
@@ -17983,6 +17972,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
           : structured.error_user_msg;
       }
       return {
+        ...metaReadRefusal(error),
         success: false,
         message,
         error: error.message,
@@ -18145,11 +18135,12 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       };
     } catch (error: any) {
       if (error.isMetaAuthError) throw error;
-      console.error('AgentMode: Error searching ad targeting:', error);
+      console.error('AgentMode: Error searching ad targeting:', metaErrorForLog(error));
       return {
         success: false,
         message: error.message || 'Failed to search ad targeting.',
         error: error.message,
+        details: error?.structuredError,
         // ENG-1300: SDK-shaped error — never a Meta business code.
         code: error?.status ?? error?.response?.status
       };

@@ -6,6 +6,7 @@
  *                                     optional `ref` (body or query, /^[a-z0-9_-]{1,64}$/) for attribution
  *                                     optional `chose` (user_named|searched|memory|in_project|unsure): how the assistant picked Zoma
  *                                     optional TRACKING_CODE_PARAM (body or query): signup tracking code, carried unchanged into sign-up
+ *   POST /api/zoma/attribution        a measurable zomamcp.com visit (services/zomaAdEvents.ts); CORS for that site only, set in app.ts
  *   POST /api/zoma/setup/poll         {device_code[, ads_experience]} -> RFC errors, then next_step + link, then the token once
  *   POST /api/zoma/ads-experience     ENG-3128 "How familiar are you with ads?" form submit
  *   GET  /api/zoma/activate           verification page; ?user_code= -> AgentWeb sign-in + consent
@@ -34,6 +35,8 @@ import { zomaMessageParts, zomaPageDocument, type ZomaResultIcon } from '../serv
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { rateLimiter } from '../middleware/rateLimiter';
 import { safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
+import { AD_VISIT_PARAM, safeAdVisitId } from '../services/zomaAdVisitId';
+import { recordAdVisit } from '../services/zomaAdEvents';
 import {
   answerAdsExperience,
   beginVerification,
@@ -82,6 +85,7 @@ import { MEASUREMENT_UNSUBSCRIBE_CONTEXT, stopAllReportSchedules } from '../mcp/
 
 export const ZOMA_SETUP_MAX_PER_MINUTE = 10;
 export const ZOMA_POLL_MAX_PER_MINUTE = 60;
+export const ZOMA_ATTRIBUTION_MAX_PER_MINUTE = 30;
 export const ZOMA_ACTIVATE_MAX_PER_MINUTE = 20;
 
 function throttle(bucket: string, maxPerMinute: number) {
@@ -233,10 +237,20 @@ export function createZomaRouter(
         chose: req.body?.chose ?? req.query.chose,
         // ENG-3489: a blank or malformed body code must not hide the one the MCP link put on this URL.
         trackingCode: safeTrackingCode(req.body?.[TRACKING_CODE_PARAM]) ?? req.query[TRACKING_CODE_PARAM],
+        adVisitId: safeAdVisitId(req.body?.[AD_VISIT_PARAM]) ?? req.query[AD_VISIT_PARAM],
       }));
     } catch (error) {
       logZomaSetup({ step: 'setup_started', outcome: 'error', reason: error });
       return res.status(500).json({ error: 'server_error', error_description: 'Could not start Zoma setup.' });
+    }
+  });
+
+  router.post('/attribution', throttle('attribution', ZOMA_ATTRIBUTION_MAX_PER_MINUTE), async (req: Request, res: Response) => {
+    try {
+      return res.status(await recordAdVisit(req.body, { ip: req.ip, userAgent: req.get('user-agent'), gpc: req.get('sec-gpc') === '1' })).end();
+    } catch (error) {
+      console.warn('[zoma-ad-events] visit not recorded:', error instanceof Error ? error.name : 'UnknownError');
+      return res.status(503).end();
     }
   });
 

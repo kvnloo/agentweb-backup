@@ -28,7 +28,7 @@ import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { linkedInAdsWritesEnabled } from './zomaToolDefinitions';
 import { withUseWhen } from './zomaUseWhen';
 import {
-  callLinkedIn, classifyLinkedInFailure, linkedInNotEnabledReadResult, linkedInRateLimitedResult, redactLinkedInText, type LinkedInAdsSession,
+  callLinkedIn, classifyLinkedInFailure, linkedInFailureReason, linkedInNotEnabledReadResult, linkedInRateLimitedResult, redactLinkedInText, type LinkedInAdsSession,
   type LinkedInCallResult,
 } from './linkedInAdsCall';
 
@@ -300,7 +300,7 @@ export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSess
     const kind = classifyLinkedInFailure(result);
     if (kind === 'not_enabled') return { ok: false, body: linkedInNotEnabledReadResult(endpoint) };
     if (kind === 'rate_limited') return { ok: false, body: linkedInRateLimitedResult(`the ${what} read`, false) };
-    throw new MetaToolkitRefusal(`LinkedIn could not ${what}: ${redactLinkedInText(result.error || 'no details', [session.accessToken])}`);
+    throw new MetaToolkitRefusal(`LinkedIn could not ${what}: ${redactLinkedInText(result.error || 'no details', [session.accessToken])}`, linkedInFailureReason(result));
   };
 
   /** ENG-3552: a success without a list is a failed read. As an empty list it would tell the user they have no campaigns. */

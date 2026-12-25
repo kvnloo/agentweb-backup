@@ -17,6 +17,7 @@ const DEAD_LOGIN_MESSAGE: Readonly<Record<string, string>> = {
   lemlist: 'Reconnect required — Lemlist rejected the API key',
   google_ads: 'Disconnected — please reconnect',
   linkedin_ads: 'Disconnected — please reconnect',
+  meta: 'Disconnected — please reconnect',
 };
 
 /** The row status of a connection whose login the platform refused; undefined when this does not decide it. */

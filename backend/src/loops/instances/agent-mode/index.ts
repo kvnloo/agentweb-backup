@@ -99,8 +99,12 @@ export function getAgentRunRecorder(): AgentRunRecorder | null {
 }
 
 export function isAgentRuntimeSpineEnabled(): boolean {
-  return process.env.AGENT_RUNTIME_SPINE_ENABLED === 'true'
-    || process.env.AGENT_MODE_LOOP_ENABLED === 'true';
+  const spineFlag = process.env.AGENT_RUNTIME_SPINE_ENABLED;
+  return spineFlag === 'true'
+    || process.env.AGENT_MODE_LOOP_ENABLED === 'true'
+    // Opslane's test environment runs on a local DynamoDB and passes DYNAMODB_ENDPOINT, but none of our own
+    // settings (ENG-3585). Production has no DYNAMODB_ENDPOINT. An explicit flag, "false" included, wins.
+    || (spineFlag === undefined && Boolean(process.env.DYNAMODB_ENDPOINT));
 }
 
 /**

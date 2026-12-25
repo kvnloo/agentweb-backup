@@ -46,7 +46,7 @@ import {
   LINKEDIN_POLITICAL_INTENTS, linkedInId, validateTargetingClauses,
 } from './linkedInAdsToolkitManifest';
 import {
-  callLinkedIn, classifyLinkedInFailure, LINKEDIN_WRITE_NOT_ENABLED, LINKEDIN_WRITES_NOT_AVAILABLE, linkedInRateLimitedResult, redactLinkedInText,
+  callLinkedIn, classifyLinkedInFailure, linkedInFailureReason, LINKEDIN_WRITE_NOT_ENABLED, LINKEDIN_WRITES_NOT_AVAILABLE, linkedInRateLimitedResult, redactLinkedInText,
   type LinkedInAdsSession, type LinkedInCallResult,
 } from './linkedInAdsCall';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
@@ -609,10 +609,11 @@ export async function executeLinkedInAdsWrite(
     const result = await callLinkedIn(session, call, { changedNothing: true });
     if (result.success) return result;
     const kind = classifyLinkedInFailure(result);
-    if (kind === 'not_enabled') throw new MetaToolkitRefusal(LINKEDIN_WRITE_NOT_ENABLED);
-    if (kind === 'rate_limited') throw new MetaToolkitRefusal(linkedInRateLimitedResult(what, true).message);
-    if (result.status === 404 && notFound) throw new MetaToolkitRefusal(`${notFound} was not found on LinkedIn Ads account ${acct}. Nothing was sent.`);
-    throw new MetaToolkitRefusal(`LinkedIn could not ${what}, so nothing was sent: ${scrub(result.error || 'no details')}`);
+    const failure = linkedInFailureReason(result);
+    if (kind === 'not_enabled') throw new MetaToolkitRefusal(LINKEDIN_WRITE_NOT_ENABLED, failure);
+    if (kind === 'rate_limited') throw new MetaToolkitRefusal(linkedInRateLimitedResult(what, true).message, failure);
+    if (result.status === 404 && notFound) throw new MetaToolkitRefusal(`${notFound} was not found on LinkedIn Ads account ${acct}. Nothing was sent.`, failure);
+    throw new MetaToolkitRefusal(`LinkedIn could not ${what}, so nothing was sent: ${scrub(result.error || 'no details')}`, failure);
   };
   const readEntity = async (kind: Kind, id: string) => {
     const result = await before(
@@ -623,7 +624,7 @@ export async function executeLinkedInAdsWrite(
     const row = result.data;
     // An answer that is not the entity asked for is not something a preview may describe.
     if (!row || typeof row !== 'object' || trailingId(row.id) !== id || (kind === 'creative' ? typeof row.intendedStatus !== 'string' : typeof row.status !== 'string')) {
-      throw new MetaToolkitRefusal(`LinkedIn returned an unexpected answer for the ${ID_ARG[kind]} ${id}, so nothing was sent.`);
+      throw new MetaToolkitRefusal(`LinkedIn returned an unexpected answer for the ${ID_ARG[kind]} ${id}, so nothing was sent.`, linkedInFailureReason(result));
     }
     return row;
   };
@@ -700,7 +701,7 @@ export async function executeLinkedInAdsWrite(
             const post = await callLinkedIn(session, (tok) => api.getPost(tok, c.reference), { changedNothing: true });
             const body: any = post.data;
             if (!post.success || !body || typeof body !== 'object' || typeof body.commentary !== 'string') {
-              throw new MetaToolkitRefusal(`LinkedIn would not give Zoma the text of the post this creative runs (${c.reference}), so it cannot be shown to you and is not activated from here. Nothing was sent.`);
+              throw new MetaToolkitRefusal(`LinkedIn would not give Zoma the text of the post this creative runs (${c.reference}), so it cannot be shown to you and is not activated from here. Nothing was sent.`, linkedInFailureReason(post));
             }
             lines.push(`Post text: ${t(body.commentary, 1500)}`);
             if (typeof body.contentLandingPage === 'string') lines.push(`Post landing page: ${t(body.contentLandingPage, 1000)}`);
@@ -906,7 +907,10 @@ export async function executeLinkedInAdsWrite(
   } catch (error) {
     // A reconnect or similar refusal means nothing was sent; anything else gave no answer, so it may have applied.
     if (error instanceof MetaToolkitRefusal) throw error;
-    return unconfirmed(`The call to LinkedIn failed without an answer (${scrub(error instanceof Error ? error.message : 'unknown error')}). The change may have applied: re-read with linkedin_ads_read before retrying so nothing is duplicated.`);
+    return {
+      ...unconfirmed(`The call to LinkedIn failed without an answer (${scrub(error instanceof Error ? error.message : 'unknown error')}). The change may have applied: re-read with linkedin_ads_read before retrying so nothing is duplicated.`),
+      ...linkedInFailureReason({ success: false }),
+    };
   }
   let createdId: string | undefined;
   if (!applied.success) {
@@ -921,12 +925,15 @@ export async function executeLinkedInAdsWrite(
       return { ...unconfirmed(`${v.op} was accepted by LinkedIn but the read-back request failed, so it is not confirmed. Re-read before retrying so nothing is duplicated.`), id: v.target?.id };
     }
     const kind = classifyLinkedInFailure(applied);
-    if (kind === 'not_enabled') throw new MetaToolkitRefusal(LINKEDIN_WRITE_NOT_ENABLED);
+    if (kind === 'not_enabled') throw new MetaToolkitRefusal(LINKEDIN_WRITE_NOT_ENABLED, linkedInFailureReason(applied));
     if (kind === 'rate_limited') return linkedInRateLimitedResult('this change', true);
     if (kind === 'outcome_unknown') {
-      return unconfirmed(`LinkedIn did not give a definite answer (${scrub(applied.error || 'no response')}). The change may have applied: re-read with linkedin_ads_read before retrying so nothing is duplicated.`);
+      return {
+        ...unconfirmed(`LinkedIn did not give a definite answer (${scrub(applied.error || 'no response')}). The change may have applied: re-read with linkedin_ads_read before retrying so nothing is duplicated.`),
+        ...linkedInFailureReason(applied),
+      };
     }
-    throw new MetaToolkitRefusal(`LinkedIn rejected the change, so nothing was changed: ${scrub(applied.error || 'no details')}`);
+    throw new MetaToolkitRefusal(`LinkedIn rejected the change, so nothing was changed: ${scrub(applied.error || 'no details')}`, linkedInFailureReason(applied));
   }
   if (v.action === 'CREATE') {
     const rawId = typeof applied.data?.id === 'string' || typeof applied.data?.id === 'number' ? String(applied.data.id) : '';
