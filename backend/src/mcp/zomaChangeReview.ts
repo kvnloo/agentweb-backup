@@ -210,6 +210,8 @@ function placesText(geo: any, listed: number): string {
  * When everything doesn't fit, fewer places are named ("and 3 more") before a whole setting is left out.
  */
 export function targetingText(targeting: any, max = MAX_VALUE): string {
+  // Text, a number or a filled list is not a targeting we can describe; '', null, [] and {} are really empty.
+  if (targeting && (typeof targeting !== 'object' || (Array.isArray(targeting) && targeting.length))) return 'not shown here: targeting';
   let best = targetingRow(targeting, max, MAX_LISTED);
   for (let listed = MAX_LISTED - 1; listed > 0 && best.hidden; listed -= 1) {
     const row = targetingRow(targeting, max, listed);

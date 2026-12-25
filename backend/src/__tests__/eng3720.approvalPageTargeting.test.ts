@@ -32,6 +32,10 @@ describe('ENG-3720 targeting on the approval page', () => {
     ['zips', { geo_locations: { zips: [{ key: 'US:1' }, { key: 'US:2' }] } }, 'zip US:1, zip US:2'],
     ['many countries', { geo_locations: { countries: ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'] } }, 'A, B, C, D, E, F and 2 more'],
     ['nothing', {}, 'nothing set'],
+    ['an empty list', [], 'nothing set'],
+    ['empty text', '', 'nothing set'],
+    ['targeting sent as text', '{"geo_locations":{"countries":["US"]}}', 'not shown here: targeting'],
+    ['targeting sent as a list', [{ age_min: 25 }], 'not shown here: targeting'],
   ])('%s', (_what, targeting, text) => expect(targetingText(targeting)).toBe(text));
 
   it('says "an ad set" and "a campaign" in the title', () => {
