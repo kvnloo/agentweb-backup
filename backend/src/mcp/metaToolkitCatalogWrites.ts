@@ -434,7 +434,7 @@ export async function runMetaCatalogWriteTool(
       } catch (error: any) {
         throw new MetaToolkitRefusal(`Meta could not evaluate this filter: ${metaMessage(error)}.`, metaFailureReason(error));
       }
-      const matches = Array.isArray(res?.data) ? res.data : [];
+      const matches = requireMetaRows(res, 'Meta could not evaluate this filter: Meta request failed.');
       return {
         account_id: accountId, catalog_id: catalogId, filter, sample_matches: matches,
         ...(res?.paging?.next ? { more_matches: true } : {}),

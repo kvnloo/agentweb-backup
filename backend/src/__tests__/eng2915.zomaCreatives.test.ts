@@ -302,6 +302,54 @@ describe('BULK_CREATE', () => {
     expect(r.status).toBe('PARTIAL');
   });
 
+  // ENG-3751: a creative that may exist is not one to retry, and an uploaded video is not lost.
+  describe('an item without a definite answer from Meta', () => {
+    const timeout = () => Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+
+    it('is counted apart from failed items, and the summary says to look before creating it again', async () => {
+      const dispatch = jest.fn()
+        .mockResolvedValueOnce({ result: { success: true }, createdId: '700' })
+        .mockRejectedValueOnce(timeout())
+        .mockResolvedValueOnce({ result: { success: false, error: 'Bad image' } });
+      const r = await executeMetaToolkitCreative(USER, call('BULK_CREATE', { ...shared, items: [{ image_hash: 'h1' }, { image_hash: 'h2' }, { image_hash: 'h3' }] }), deps({ dispatch }));
+      expect(r).toMatchObject({ success: true, status: 'PARTIAL', requested: 3, created: 1, unconfirmed: 1, failed: 1 });
+      expect(r.message).toMatch(/1 may or may not have been created: list the account's creatives/);
+      expect(r.message).toMatch(/Retry only the failed items/);
+      expect(r.message).not.toMatch(/retry the others/);
+      expect(r.next_step).toMatch(/AD_CREATIVE LIST/);
+    });
+
+    it.each([
+      ['no answer', () => jest.fn().mockRejectedValue(timeout())],
+      ['an accepted request without an ID', () => jest.fn().mockResolvedValue({ result: { success: true }, createdId: null })],
+    ])('never answers NONE_CREATED (%s)', async (_name, dispatch) => {
+      const r = await executeMetaToolkitCreative(USER, call('BULK_CREATE', { ...shared, items: [{ image_hash: 'h1' }] }), deps({ dispatch: dispatch() }));
+      expect(r).toMatchObject({ success: false, status: 'UNCONFIRMED', created: 0, unconfirmed: 1, failed: 0 });
+      expect(r.next_step).toMatch(/before creating them again/);
+    });
+
+    it('names the uploaded video on an item that fails after the upload', async () => {
+      const dispatch = jest.fn().mockResolvedValue({ result: { success: false, error: 'Bad text' } });
+      const r = await executeMetaToolkitCreative(USER, call('BULK_CREATE', { ...shared, items: [{ video_url: 'https://ugc.example/1.mp4' }, { image_hash: 'h' }] }), deps({ dispatch }));
+      expect(r).toMatchObject({ status: 'NONE_CREATED', created: 0, failed: 2 });
+      expect(r.results[0]).toMatchObject({ status: 'FAILED', video_id: '998877' });
+      expect(r.results[1]).not.toHaveProperty('video_id');
+      expect(r).not.toHaveProperty('unconfirmed');
+      expect(r.message).toMatch(/retry the others on their own with CREATE \(with their video_id/);
+    });
+
+    it("names the uploaded video when its status can't be read or the creative is refused, but not one Meta can't process", async () => {
+      const items = [{ video_url: 'https://ugc.example/1.mp4' }];
+      const broken = await executeMetaToolkitCreative(USER, call('BULK_CREATE', { ...shared, items }), deps({ videoStatus: jest.fn().mockRejectedValue(new Error('down')) }));
+      expect(broken.results[0]).toMatchObject({ status: 'REFUSED', video_id: '998877' });
+      const refused = await executeMetaToolkitCreative(USER, call('BULK_CREATE', { ...shared, items }), deps({ previewCreative: jest.fn().mockRejectedValue(new Error('no')) }));
+      expect(refused.results[0]).toMatchObject({ status: 'FAILED', video_id: '998877' });
+      const unusable = await executeMetaToolkitCreative(USER, call('BULK_CREATE', { ...shared, items }), deps({ videoStatus: jest.fn().mockResolvedValue({ status: 'error' }) }));
+      expect(unusable.results[0]).toMatchObject({ status: 'REFUSED', message: expect.stringMatching(/upload it again/) });
+      expect(unusable.results[0]).not.toHaveProperty('video_id');
+    });
+  });
+
   it(`refuses more than ${MAX_BULK_CREATIVES} items, no items, and gate-only params on an item`, async () => {
     const d = deps();
     const items = Array.from({ length: MAX_BULK_CREATIVES + 1 }, (_, i) => ({ image_hash: `h${i}` }));
