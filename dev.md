@@ -1,3 +1,22 @@
+## Zoma: feed rule delete retired, Meta refuses it (2026-12-26)
+
+Found in the production test after catalogs opened to customers (#4939). `meta_feed_rule_delete` previewed
+fine, but the confirmed `DELETE /{rule id}` always failed: `Accesssing Deprecated Platform API Endpoint -
+GraphProductFeedRuleDelete` (code 100, HTTP 400, v25.0). Same answer on two feeds. Meta's support page and its
+published API spec (facebook-business-sdk-codegen `ProductFeedRule.json`) still list the call, and no changelog
+page we could read mentions the removal, so only a live call shows it.
+
+- The tool is no longer listed, and a client with an old tool list gets a refusal that says why and what works
+  (`zomaUnavailableTools.ts`). Zoma lists 80 tools to a signed-out caller, was 81.
+- `meta_feed_rule_create` says in its description and its preview that the rule cannot be removed later without
+  deleting the whole feed. A rule only acts on its own feed, and deleting the feed works (checked in production).
+- The code stays, as for `ads_library_search`: if Meta restores the call, remove the check in
+  `zomaUnavailableToolMessage` and the warning.
+
+## ENG-3762: an X ad post is measured the way X measures it (2026-12-25)
+
+`x_ads_write` AD_POST CREATE counted code points, so a post with a long tracking link was refused, and one with many emoji or Chinese characters passed the preview and could only fail at X. `xPostLength` in `xAdsToolkitWrites.ts` follows twitter-text config v3: a link is 23, an emoji 2, most other scripts 2 a character. Compared once with the twitter-text 3 package, which is not a dependency. Known differences: a link without `http(s)://` or with a non-Latin host is still counted letter by letter.
+
 ## ENG-3761: a responsive search ad's dynamic text counts as the text shown, not the tag (2026-12-25)
 
 `google_ads_write` counted `{KeyWord:default}` letter by letter, so `Buy {KeyWord:Dark Chocolate Bars}` (23 characters when shown) was refused as 33. `searchAdChars` in `googleToolkitWrites.ts` now counts the default text of a keyword, location or customizer tag, and 8 characters for a countdown, as Google documents. Only responsive search ads use it; a tag in any other form still counts in full. Not tried on a live Google account.
