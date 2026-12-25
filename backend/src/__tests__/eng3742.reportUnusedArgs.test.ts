@@ -36,6 +36,7 @@ describe('report schedule', () => {
   it.each([
     [{ action: 'STOP', account_id: 'act_111' }, 1],
     [{ action: 'stop' }, 2],
+    [{ limit: 10 }, 0],
     [{ action: 'UPDATE', account_id: '111', cadence: 'monthly', industry: '' }, 1],
   ])('%j still works', async (args, changed) => {
     const { store, run } = setup();

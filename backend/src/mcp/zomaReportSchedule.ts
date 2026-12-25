@@ -390,6 +390,8 @@ export function scheduleNoticeText(n: ScheduleNotice): string {
 // ---------------------------------------------------------------------------------------------
 
 const SCHEDULE_ACTIONS = ['GET', 'UPDATE', 'PAUSE', 'RESUME', 'STOP', 'SET_INDUSTRY'] as const;
+/** What each action takes besides `action` and `account_id`. Clients add `limit` to any read, as on the other Zoma reads. */
+const ACTION_ARGS: Record<string, string[]> = { GET: ['limit'], UPDATE: ['cadence'], SET_INDUSTRY: ['industry'] };
 const SCHEDULE_WRITE_ACTIONS = SCHEDULE_ACTIONS.filter((a) => a !== 'GET');
 export const isReportScheduleWrite = (args: any) => String(args?.action ?? 'GET').toUpperCase() !== 'GET';
 
@@ -483,7 +485,7 @@ export async function runZomaReportScheduleTool(
   const action = String(args?.action ?? 'GET').toUpperCase();
   if (!(SCHEDULE_ACTIONS as readonly string[]).includes(action)) throw new MetaToolkitRefusal(`action must be one of: ${SCHEDULE_ACTIONS.join(', ')}.`);
   // ENG-3742: `ad_account_id` was ignored, so STOP for one ad account stopped the report of all of them.
-  const unused = unusedArgs(args, ['action', 'account_id', ...(action === 'UPDATE' ? ['cadence'] : action === 'SET_INDUSTRY' ? ['industry'] : [])]);
+  const unused = unusedArgs(args, ['action', 'account_id', ...(ACTION_ARGS[action] ?? [])]);
   if (unused.length) throw new MetaToolkitRefusal(`${action} does not accept: ${unused.slice(0, 5).join(', ')}.`);
   const accountId = args?.account_id === undefined ? undefined : String(args.account_id).replace(/^act_/, '');
   // ENG-3564: an empty id must not turn a change to one schedule into a change to all of them.
