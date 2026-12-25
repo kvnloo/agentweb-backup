@@ -1,3 +1,28 @@
+## ENG-3708: audience and split-test checks leave a failed-call row when Meta sends no list (2026-12-25)
+
+ENG-3543 made these two checks refuse on an answer without a list, but with a plain error, so the call was never recorded.
+Both now carry `invalid_output`, like the other Meta reads (ENG-3706). The audience list throws an error with
+`status: 200` because its four callers word the refusal themselves and take the reason from `metaFailureReason`.
+
+## ENG-3706: a Meta answer Zoma can't use leaves a failed-call row (2026-12-25)
+
+A `MetaToolkitRefusal` only leaves a failed-call row when it is given a `failure`. The refusals for "Meta answered, but
+without a list" had none, so boost, event source, catalog diagnostics, dynamic ads health and `zoma_ads_report` calls
+that ended there were never recorded. They now pass `UNUSABLE_ANSWER` (`invalid_output`). `requireMetaRows` does it for
+every caller, so a new read gets it for free.
+
+`metaFailureReason` called an HTTP 200 without a Meta error `upstream_rejected`. It is now `invalid_output`. Only the
+response status counts for this: a failed result's own `code` can be Meta's error 200, which means no permission.
+
+The boost tool's reads also dropped the reason when Meta refused or never answered.
+
+## ENG-3597: Zoma accepts Pages, catalogs and pixels past an ad account's first 100 (2026-12-23)
+
+- Before using a Page, Instagram account, catalog, feed, feed rule or pixel, Zoma checks that the ad account has it. Those checks read only Meta's first 100, so an agency with more got a wrong refusal. They now read every page, and `meta_list_catalogs` lists every catalog.
+- An account with fewer than 100 costs no extra reads.
+- For a new check of this kind, use `readAllPages` in `backend/src/mcp/metaToolkitPaging.ts`.
+- A catalog list answer without a list is now a failed read, not "no catalogs" (same check as ENG-3543 in #4713).
+
 ## ENG-3543: Zoma delete checks no longer take an unreadable Meta answer for "not in use" (2026-12-22)
 
 Before a delete, Zoma asks Meta whether active ads use the product set, catalog or audience, and before a split test whether a campaign is already in a study. A Meta answer with no list in it was read as an empty list, so the check passed. It now gives the error the tool already gives when a read fails. The same answer after a catalog or feed delete is reported as UNCONFIRMED instead of confirmed.
