@@ -213,12 +213,15 @@ function normalizeFilterEntry(entry: unknown, index: number): MetaInsightsFilter
  */
 export function namesFromArg(raw: unknown): string[] | undefined {
   if (raw === undefined || raw === null) return undefined;
-  if (Array.isArray(raw)) return raw;
+  // ENG-3705: some clients put the whole text in a list, ["age,gender"]. No name Meta takes here has a comma in it.
+  if (Array.isArray(raw)) {
+    return raw.flatMap((item) => (typeof item === 'string' && item.includes(',') ? namesFromArg(item)! : [item]));
+  }
   if (typeof raw !== 'string') return [JSON.stringify(raw)];
   const text = raw.trim();
   if (text.startsWith('[')) {
     try {
-      return JSON.parse(text);
+      return namesFromArg(JSON.parse(text));
     } catch {
       return [text];
     }
