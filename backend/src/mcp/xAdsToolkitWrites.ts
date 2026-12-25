@@ -56,6 +56,7 @@ import { assertXAdsToolkitCall, X_ADS_LINE_ITEM_OBJECTIVES, X_ADS_MEDIA_TYPES, X
 import {
   xUploadMedia, pollXMediaStatus, XMediaUploadError, type XMediaCategory, type XMediaSource, type XMediaUploadOptions, type XMediaUploadResult,
 } from '../services/xMediaUpload';
+import { validDate } from './zomaAdsReport';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
@@ -224,7 +225,8 @@ export const X_ADS_LINE_ITEM_DEFAULT_DAYS = 30;
 export const toXTime = (ms: number): string => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 const optionalIso = (v: unknown, field: string): string | undefined => {
   if (v === undefined) return undefined;
-  if (typeof v !== 'string' || !Number.isFinite(Date.parse(v))) throw new MetaToolkitRefusal(`${field} must be an ISO 8601 date-time.`);
+  // ENG-3713: Date.parse turns a day that doesn't exist (2027-02-30) into another one, and reads "March 5 2027" in the server's time zone.
+  if (typeof v !== 'string' || !validDate(v.slice(0, 10)) || !Number.isFinite(Date.parse(v))) throw new MetaToolkitRefusal(`${field} must be an ISO 8601 date-time.`);
   return toXTime(Date.parse(v));
 };
 const stringList = (v: unknown, field: string, max: number, re: RegExp): string[] => {
