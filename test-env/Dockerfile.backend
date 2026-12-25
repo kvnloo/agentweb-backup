@@ -29,7 +29,7 @@ COPY backend/tsconfig.json ./
 COPY backend/tsconfig.build.json ./
 COPY backend/src ./src
 COPY backend/docs ./docs
-RUN NODE_OPTIONS=--max-old-space-size=4096 npm run build
+RUN npm run build
 
 # Copy non-TS assets to dist (templates, scripts, etc.)
 RUN cp -r src/templates dist/templates 2>/dev/null || true

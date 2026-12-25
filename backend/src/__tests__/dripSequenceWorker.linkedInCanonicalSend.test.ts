@@ -228,7 +228,7 @@ describe('the LinkedIn reply-exit resolves the same canonical URL', () => {
     const stats = await processDueEnrollments();
 
     expect(unipileIdentifier(mockLi.resolveProviderId.mock.calls[0][0])).toBe('ada');
-    expect(mockDb.exitEnrollment).toHaveBeenCalledWith('enroll-1', 'engagement');
+    expect(mockDb.exitEnrollment).toHaveBeenCalledWith('enroll-1', 'engagement', undefined, undefined, { cause: 'reply', at: expect.any(String), channel: 'linkedin' });
     expect(stats.exited).toBe(1);
     expect(mockLi.sendMessage).not.toHaveBeenCalled();
   });
@@ -239,7 +239,7 @@ describe('the LinkedIn reply-exit resolves the same canonical URL', () => {
 
     await processDueEnrollments();
 
-    expect(mockDb.exitEnrollment).toHaveBeenCalledWith('enroll-1', 'engagement');
+    expect(mockDb.exitEnrollment).toHaveBeenCalledWith('enroll-1', 'engagement', undefined, undefined, { cause: 'reply', at: expect.any(String), channel: 'linkedin' });
   });
 
   it('does not attempt a reply-check for a lead with no profile at all', async () => {

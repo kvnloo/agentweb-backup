@@ -1,3 +1,634 @@
+## ENG-3745: a Meta change that worked is not called rate limited because usage is high (2026-12-25)
+
+The backoff in `utils/metaToolkitBackoff.ts` also acts on a good answer when Meta's usage header is at 90% or more. For a
+change this threw away Meta's answer: the campaign or creative existed, its ID was lost, the check after it did not run, and
+the agent read "rate limited, may have executed". A refusal for another reason was called a rate limit too. Once a change
+was sent, only a real rate limit refusal (its error codes or HTTP 429) counts now. High usage on the reads before a change
+still stops it, and calls that only read still wait and try once more. When Meta accepted a change and then limits the read
+after it, the tool's own answer (UNCONFIRMED, with the ID) is returned instead of the general rate limit text.
+
+## ENG-3744: A Meta creative for Instagram without an Instagram account says so (2026-12-25)
+
+Meta creates a creative with images for Instagram placements even when it has no Instagram account, and later refuses every ad made with it ("Instagram Account Is Missing"). Zoma called such a creative ready. The answer to CREATE and BULK_CREATE now adds that an ad with it is refused while the ad set can show on Instagram, and what to do. It is still created and `CONFIRMED`.
+
+## ENG-3743: A Meta targeting change is no longer a MISMATCH because of an interest's name (2026-12-25)
+
+After a targeting change, Zoma compared the names of interests, places and audiences too. Meta answers with its own name for an id ("Digital marketing" for "Digital marketing (marketing)"), so a change that worked was reported as `MISMATCH`. Items matched by id or key are now compared without their name. A missing, extra or different id is still a `MISMATCH`.
+
+## ENG-3741: a Meta video creative without a button is refused (2026-12-25)
+
+`metaService.createAdCreative` puts a single video's `link_url` only inside `call_to_action`, so without `call_to_action_type` the creative was sent to Meta without its link. Zoma's AD_CREATIVE CREATE and BULK_CREATE now refuse that and ask for `call_to_action_type`, before any upload. The check is in `refuseUnappliedCreativeSettings` (`metaToolkitCreatives.ts`). Emma calls `metaService` directly and is unchanged.
+
+## ENG-3736: Zoma catalog, Page and learning phase reads refuse an argument they don't take (2026-12-25)
+
+`meta_learning_phase` with `campaign_ids`, or `meta_list_products` with `product_set_id`, ignored the argument and answered for the whole account or catalog. The catalog, Page, Instagram, Ad Library, account health and learning phase reads now refuse it by name before an ad account is looked up. The check is `assertMetaAccountReadArgs` in `metaToolkitReadArgs.ts`; empty values and `limit` still pass.
+
+Over plain HTTPS, such an argument sent beside `args` was dropped by the route before any tool could check it. `argumentsBesideArgs` in `routes/metaToolkit.ts` now passes it on when some Zoma tool takes an argument of that name, or when the body has no `args` at all. A client's own fields beside `args` (`client_id`, `request_id`) and the tool's name still stay out. This applies to every tool on that route.
+
+## ENG-3735: a new Meta creative refuses a setting it can't apply (2026-12-25)
+
+`metaService.createAdCreative` builds a creative from a fixed list of settings. Zoma's AD_CREATIVE CREATE and BULK_CREATE passed anything on, so `lead_gen_form_id` or a carousel card's own `call_to_action_type` was dropped and the answer still said CONFIRMED. `CREATIVE_PARAMS`, `CARD_PARAMS` and `PLACEMENT_PARAMS` in `metaToolkitCreatives.ts` list what is applied; anything else is refused before Meta is asked. A top-level headline, description or image beside `carousel_cards`, and a top-level image beside `placement_assets`, are refused too, and so are `placements` or `customization_spec` on the default placement image. The lists are typed against the service's params, so a new setting there doesn't compile until it is listed. Zoma only; Emma is unchanged.
+
+## ENG-3742: A report schedule change and the measurement report refuse an argument they don't use (2026-12-25)
+
+`zoma_report_schedule_write` STOP with `ad_account_id` instead of `account_id` stopped the report email of every ad account; UPDATE dropped an `industry` sent with it. Each action now refuses what it doesn't use, before any schedule is read or changed. `zoma_measurement_report` refuses `time_range`, `campaign_ids` and other arguments it doesn't take instead of answering for 30 days and every campaign. Both use `unusedArgs`, so empty values still pass. A `limit` on the two reads is still accepted and ignored, as on the other Zoma reads: some clients add it to every call.
+
+## ENG-3737: X Ads stats by day have one entry per day (2026-12-25)
+
+`x_ads_read` GET_STATS asks X for 6 days at a time. X answers `null` for a part without delivery, and `mergeStatsWindows` added one empty entry for it, so the numbers of later days landed on earlier dates. It now gets the number of days in each part and fills every missing day with `null`. `granularity: TOTAL` is unchanged.
+
+## ENG-3734: a Meta audience call refuses a setting it doesn't use (2026-12-25)
+
+`zoma_audiences_write` CREATE ignored a `source` or `params` setting it doesn't know. A website source with `event: "Purchase"` (it is `event_name` there) was previewed as "any page visit". Each source type now lists its `settings` in `metaToolkitAudienceSources.ts`, and each action its arguments in `ACTION_ARGS`; anything else is refused and named. A new setting goes in the list and in `build`. `params` and `source` sent as JSON text are read instead of dropped.
+
+## ENG-3733: the preview for a new Meta ad set showed settings that were never sent (2026-12-25)
+
+- `metaService.createAdSet` and `createAd` copy a fixed list of settings. `spend_cap` and `frequency_control_specs` on an ad set were previewed, approved and then dropped. `CREATE_FIELDS` in `metaToolkitWrites.ts` now refuses anything else before the preview; a test compares the list with what `createAdSet` hands to Meta, so add a new setting in both.
+- `createMetaAdsAdSet` removes an ad set's own budget when its campaign has one. The Zoma guard reads the campaign first and refuses instead. If that read fails, the preview still shows the budget.
+
+## ENG-3732: X Ads changes dropped an argument they couldn't apply (2026-12-25)
+
+- Seen live on X account 18ce55wnt03: a LINE_ITEM UPDATE with `name` and `end_time` previewed only the rename, and LIST_CAMPAIGNS with `line_item_ids` listed every campaign.
+- `ACCEPTED` in `xAdsToolkitWrites.ts` and the `*_READ_ARGS` tables in the X and LinkedIn manifests name what each action uses. Anything else is refused by name; empty values are not. When an action learns a new argument, add it there too, or the call is refused.
+- `zoma_industry_benchmark` refuses what its schema doesn't list.
+
+## ENG-3731: zoma_ads_report refuses an argument it doesn't take (2026-12-25)
+
+An AI client that doesn't enforce the tool's schema could send `campaign_id` or `time_range` to `zoma_ads_report` and get the report for every campaign or the last 7 days. `parseZomaAdsReportArgs` now refuses the call and names the argument, with the same `unusedArgs` check as ENG-3730. Empty values and `limit` are still accepted.
+
+## ENG-3730: Meta reports and Google Ads lists refuse an argument they don't use (2026-12-25)
+
+`call_meta_ads_insights_api`, `get_meta_ads_metrics`, `list_meta_ads_campaigns` and the `google_ads_read` lists ignored an argument they don't use, such as `campaign_id`, `since` or `status`, and answered for the whole account or other days. They now refuse the call and name the argument, before Meta or Google is asked. `unusedArgs` in `metaToolkitErrors.ts` does the check, and the Google Ads report (ENG-3723) uses it too. An account report also refuses an `object_id` that is not the account. Empty values and `limit` are still accepted. Zoma only; Emma and the write tools are unchanged.
+
+## ENG-3729: a Meta list refuses a filter it doesn't apply (2026-12-25)
+
+`meta_ads_read` ignored `status`, `effective_status`, `configured_status` and `filtering` on a list and called the answer a "complete list". `withMetaReadIds` in `zomaSplitAdsTools.ts` now refuses such a call before Meta is asked. `fields` and `limit` work as before. Zoma only; Emma and the write tools are unchanged.
+
+## ENG-3728: Meta's error text inside a successful Zoma answer no longer shows an access token (2026-12-25)
+
+The gateway cuts a token out of prose only in a failed answer. `ads_get_user_pages`, the pixel's health read, and an archive, delete or copy that threw but reads back as done put Meta's error text into a successful one. They now use `redactMetaToken` themselves.
+
+## ENG-3727: a Meta read no longer ignores an id and answers for the whole account (2026-12-25)
+
+`meta_ads_read` still listed the whole account for `campaign_ids`, `params.id`, `params` sent as text, and an id that list doesn't use (`ad_id` on an ad list, `ad_set_id` on a campaign list). `withMetaReadIds` in `zomaSplitAdsTools.ts` now uses the id when it is clear and otherwise refuses the call before Meta is asked. Zoma only; Emma and the write tools are unchanged.
+
+## ENG-3724: a Meta read uses the campaign or ad set id wherever the client put it (2026-12-25)
+
+`meta_ads_read` ignored `campaign_id` inside `params` and `adset_id` (Meta's own name), and listed the whole account as "complete list". `withMetaReadIds` in `zomaSplitAdsTools.ts` now moves these ids to where the read looks for them, and refuses two different ids for the same thing. Zoma only; Emma and the write tools are unchanged.
+
+## ENG-3723: a Google Ads report refuses an argument it doesn't take (2026-12-25)
+
+`call_google_ads_reporting_api` ignored arguments it doesn't have. `campaign_id: "999"` gave every campaign, and `since`/`until` gave the last 30 days, with nothing in the answer to show it. The Zoma check in `googleToolkitManifest.ts` now refuses them with the sentence `youtube_ads_read` uses. The allowed names come from the tool's own schema, so a new argument needs no second list.
+
+## ENG-3722: a Google Ads report takes campaign_ids as text or numbers (2026-12-25)
+
+AI clients send `campaign_ids` to `call_google_ads_reporting_api` as a list, as `"1,2"`, as `'["1","2"]'` or as a number. `handleCallGoogleAdsReportingApi` now reads all of these with `namesFromArg`, as the Meta report does. Before, text failed with "campaignIds.join is not a function", and a bare number was dropped, so the dashboard covered every campaign in the account.
+
+Don't pass a tool's list argument to a query as it came: `value?.length` is undefined for a number or an object, which reads as "no filter".
+
+## ENG-3714: Meta answers for another day when asked for one that doesn't exist (2026-12-25)
+
+- Meta's pixel stats and `activities` reads accept 2026-11-31 and answer from 2026-12-01, without an error (seen in production). `Date.parse` does the same with 2026-02-30. Check a day with `validDate` (`backend/src/mcp/zomaAdsReport.ts`) before it is parsed or sent.
+- Don't mark a PR ready within seconds of a push. The draft run and the ready run then start together, and GitHub refused to merge #4903 ("base branch policy") although `merge-evidence.sh` passed.
+
+## ENG-3712: Zoma's reads of every catalog have a time limit (2026-12-25)
+
+`meta_event_source_get_catalogs`, `meta_event_source_get_health` and `meta_list_dpa_eligible_catalogs` read each catalog of
+the business one after another. Since ENG-3597 lists every catalog, that could take minutes. `readForEach` in
+`metaToolkitPaging.ts` now reads 5 at a time and starts no new catalog after 30 seconds. An answer that is cut short says
+`truncated: true` and how many catalogs were checked, and `healthy` is `null` if no connected catalog was found by then.
+Use `readForEach` for any new tool that makes one Meta read per catalog.
+
+## ENG-3708: audience and split-test checks leave a failed-call row when Meta sends no list (2026-12-25)
+
+ENG-3543 made these two checks refuse on an answer without a list, but with a plain error, so the call was never recorded.
+Both now carry `invalid_output`, like the other Meta reads (ENG-3706). The audience list throws an error with
+`status: 200` because its four callers word the refusal themselves and take the reason from `metaFailureReason`.
+
+## ENG-3706: a Meta answer Zoma can't use leaves a failed-call row (2026-12-25)
+
+A `MetaToolkitRefusal` only leaves a failed-call row when it is given a `failure`. The refusals for "Meta answered, but
+without a list" had none, so boost, event source, catalog diagnostics, dynamic ads health and `zoma_ads_report` calls
+that ended there were never recorded. They now pass `UNUSABLE_ANSWER` (`invalid_output`). `requireMetaRows` does it for
+every caller, so a new read gets it for free.
+
+`metaFailureReason` called an HTTP 200 without a Meta error `upstream_rejected`. It is now `invalid_output`. Only the
+response status counts for this: a failed result's own `code` can be Meta's error 200, which means no permission.
+
+The boost tool's reads also dropped the reason when Meta refused or never answered.
+
+## ENG-3597: Zoma accepts Pages, catalogs and pixels past an ad account's first 100 (2026-12-23)
+
+- Before using a Page, Instagram account, catalog, feed, feed rule or pixel, Zoma checks that the ad account has it. Those checks read only Meta's first 100, so an agency with more got a wrong refusal. They now read every page, and `meta_list_catalogs` lists every catalog.
+- An account with fewer than 100 costs no extra reads.
+- For a new check of this kind, use `readAllPages` in `backend/src/mcp/metaToolkitPaging.ts`.
+- A catalog list answer without a list is now a failed read, not "no catalogs" (same check as ENG-3543 in #4713).
+
+## ENG-3543: Zoma delete checks no longer take an unreadable Meta answer for "not in use" (2026-12-22)
+
+Before a delete, Zoma asks Meta whether active ads use the product set, catalog or audience, and before a split test whether a campaign is already in a study. A Meta answer with no list in it was read as an empty list, so the check passed. It now gives the error the tool already gives when a read fails. The same answer after a catalog or feed delete is reported as UNCONFIRMED instead of confirmed.
+
+A real empty list is unchanged.
+
+## ENG-3556: Zoma's boost and conversion checks no longer blame the customer's setup when Meta's answer can't be read (2026-12-22)
+
+- An answer from Meta without a list was read as an empty list, so `ads_boost_ig_post` said the Instagram account, Page or post was not available. It now gives its existing "Could not read from Meta" error. Nothing was sent to Meta before, and nothing is sent now.
+- The conversion check before an ad set did the same for custom conversions and pixel events. It now gives its existing "Could not check the optimisation event with Meta right now" error. The text in brackets is Meta's own reason when there is one, and a temporary failure is no longer told to try again twice.
+
+## ENG-3698: a Meta report takes its lists as text too (2026-12-24)
+
+`call_meta_ads_insights_api` accepts `fields`, `breakdowns` and `action_breakdowns` as `"age,gender"` or `'["age"]'`. A breakdown
+that is neither a list nor text is refused; before, an object was dropped and the report came back without the split.
+Emma's argument check (`validateAndRepairToolArgs`) turns the text into a list too, because it refused text before the handler ran.
+
+## ENG-3695: Meta monitoring keeps access tokens out of the log and the alert email (2026-12-24)
+
+When Meta refuses a call and repeats the access token in its message, the tracking monitor, the conversion checks, the alert context and the launch check now cut the token out with `metaErrorForLog`. The "Meta connection expired" email and the text of a blocked launch do the same. The rest of Meta's message stays.
+
+## ENG-3694: a Meta report is checked after 2, 5 and 10 seconds, then every 10 (2026-12-24)
+
+`call_meta_ads_insights_api` waited 10 seconds before its first status check, while Meta finished three real reports in 2.5
+to 5 seconds. The time limit stays 10 minutes. A slow report costs two more requests to Meta.
+
+## ENG-3693: a Meta report that fails without an HTTP error records why (2026-12-24)
+
+`call_meta_ads_insights_api` left a failed-call row without a reason when Zoma refused an argument or when Meta accepted
+the report and then failed it. `failedReport` (`emma/impl/adsApis.ts`) now puts `invalid_args`, `report_failed`, `timeout`
+or `invalid_output` on the error under the `META_READ_REFUSAL` symbol, which never reaches the caller.
+
+A finished report whose result page has no list (an HTML page, an empty body) was answered as "0 rows", and a later page like
+that was skipped, so the totals were too low. Both are now a failed read and are not billed.
+`get_meta_ads_metrics` and the place search (`adgeolocation`) did the same when Meta's answer had no list, and fail now too.
+
+## ENG-3692: Stripe's portal can open for a Zoma plan (2026-12-24)
+
+`POST /api/stripe/create-customer-portal-session` with `{"plan": "zoma"}` opens the Stripe customer that holds the signed-in user's Zoma plan. Without a plan it answers 404 and never opens another customer. Requests without that field work as before. The button on Settings > Subscription follows separately.
+
+## ENG-3626: the weekly email marks a revoked login (2026-12-23)
+
+When the Zoma weekly email can't read a Meta, Google or LinkedIn ad account because the saved login is gone, the connection is marked `needs_reconnect`, as after a failed tool call. The email sends the reader to `zoma_status`, which now has a reconnect link for them. The rules are the ones the tools use: Google's `invalid_grant` and LinkedIn's refused refresh token. For Meta, Meta itself must confirm that the login is gone (ENG-3623).
+
+## ENG-3623: a revoked Meta login asks for a reconnect (2026-12-23)
+
+When a Zoma Meta call fails because Meta refused the login, `mcp/metaLogin.ts` asks Meta for `/me` with the same token. If Meta answers code 190 with subcode 458, 460, 463 or 467, the connection is marked `needs_reconnect`, so `zoma_status` gives a connect link. Subcodes 459 and 464 are not marked: the user clears those on Facebook and the token works again. The scheduled Meta token refresh does not set the mark.
+
+## ENG-3686: billing-summary reports the Zoma plan (2026-12-24)
+
+`GET /api/stripe/billing-summary` adds `zomaPlan` (status, monthly price, end of the trial or period, cancelled or not) for a user who holds a Zoma plan. Without a plan the answer is unchanged. A Stripe error stays a 503. Settings > Subscription in the customer portal needs this to stop showing "Free" to those users; the page changes in its own PR.
+
+## ENG-3691: a Meta list by campaign or ad set keeps the reason of a failed lookup (2026-12-24)
+
+`assertNodeInAccount` in `services/metaService.ts` answers "please retry" when Meta can't be asked who owns the ID. That
+new error dropped Meta's own, so the failed-call row had no reason. `errorWithReadReason` (`utils/metaErrorDetail.ts`)
+keeps it under the `META_READ_REFUSAL` symbol, which never reaches the caller. Use it when a Meta read error is replaced
+by our own text.
+
+## ENG-3680: a report that Meta rate limits says when to retry (2026-12-24)
+
+`utils/metaToolkitBackoff.ts` treats every request that isn't a GET as a change: it isn't retried, and its rate limit
+answer warns that the write may have executed. Meta starts an insights report with `POST /<id>/insights`, which changes
+nothing, so that one path now counts as a read. It is sent again only when Meta refuses it for a rate limit, not when an
+accepted start comes with high usage. A new Meta read that uses POST needs the same exception.
+
+`zoma_ads_report` used plain `fetch`, which the backoff can't see. It now goes through `toolkitMetaFetch` with
+`onlyRefusals`: the backoff also fires on a good answer when Meta's usage header is at 90% or more, and a finished
+report would be thrown away for it. Outside a tool call (weekly email) `toolkitMetaFetch` is a plain fetch.
+
+The wait before the second try is now at most 20 seconds for every Meta read, not 30. A client that gave up at 30
+seconds never saw the answer, and calling again sent Meta two more requests.
+
+## ENG-3676: A refused custom audience call no longer logs the Meta access token (2026-12-24)
+
+Meta can repeat the access token in its error message. The custom audience log line and ten other Meta log lines that print only that message now cut the token out. They keep Meta's message, and the answer to the caller is the same. The error that `sendCapiLeadEvent` returns has the token cut out too, because the lead form, the CRM relay, the Calendly webhook and the signup log it.
+
+## ENG-3672: a refused owner lookup is not a temporary failure (2026-12-24)
+
+`assertNodeInAccount` in `metaService.ts` reads who owns a campaign or ad set before it lists anything in it. It answered "please retry" for every failed lookup, also when Meta had given a final answer (unknown ID, expired login, missing permission). Those now go up with Meta's message and code. Any other code keeps its one retry, e.g. 368, which is a temporary block, and so does any HTTP 5xx. Nothing is listed in either case. The Meta SDK puts Meta's error code on `error.response.code`; `metaGraphCode` does not read that place, so pass `error.response` as `structuredError`.
+
+## ENG-3679: A Meta or Instagram login no longer logs the access token when a later call fails (2026-12-24)
+
+When the login works and the next call to Meta fails, the log lines in `metaOAuthFinalize.ts` and `InstagramService.handleError` keep the reason and cut the access token out. The error that `InstagramService` throws has it cut out too, and `redactMetaToken` now also knows Instagram tokens. The answer of `/finalize` is the same.
+
+## ENG-3677: A refused report or custom audience list records why Meta refused it (2026-12-24)
+
+When Meta refused `call_meta_ads_insights_api` or a custom audience list, the failed-call row had no reason, and a report with a bad field also had no HTTP status. The row now has the reason a campaign list leaves for the same answer. It travels on a symbol key (`META_READ_REFUSAL`), so the answer to the caller doesn't change.
+
+## ENG-3673: A Meta read that ends in the rate limit records that reason (2026-12-24)
+
+When Meta rate limits a read, the failed-call row now has `rate_limit` and Meta's HTTP status. Before, a targeting search or a list of Pages or datasets left no reason, and a campaign list left `upstream_rejected`, because the handler caught the limit and returned a failure of its own. The answer to the caller is the same.
+
+## ENG-3671: Meta says "missing permissions" for a wrong ID too (2026-12-24)
+
+Meta answers an ID it can't load with one text (code 100, subcode 33): "Object with ID ... does not exist, cannot be loaded due to missing permissions, ...". `zomaNextStep.ts` matched the word "permission" and told the agent that no field was wrong. It now says to correct the field, except for an ad account ID (`act_...`), which comes from the connection.
+
+## ENG-3668: Meta access tokens stay out of the backend log (2026-12-24)
+
+When Meta refused a call, some log lines printed the whole error. An SDK error holds its request URL and an axios error its request settings, and both have the access token in them. The Meta log lines in `agentModeService.ts`, `emma/impl/adsApis.ts` and `metaService.ts` now go through `metaErrorForLog`, which cuts the token out and keeps the rest of the error. Use it for any new line that logs a Meta error.
+
+## ENG-3666: Four more Meta reads say why Meta refused them (2026-12-24)
+
+When Meta refuses `meta_ads_read` GET on `AD`, LIST on `PAGE`, SEARCH on `TARGETING` or LIST on `DATASET`, the failed-call row now has a reason and Meta's HTTP status. The answer says what to do (reconnect, ask for the permission, or try again), as a campaign list does. Before, the row had no reason.
+
+## ENG-3664: The record of an unconfirmed Google, YouTube, X or LinkedIn change says why (2026-12-24)
+
+When one of these platforms gives no definite answer to a Zoma change, the UNCONFIRMED write row now holds the same short code and HTTP status a failed-call row holds for that platform, as Meta changes do since ENG-3645. The verdict, message and billing are unchanged. A change the platform accepted but that we could not read back still has no reason.
+
+## ENG-3662: A creative read or ad preview that Meta refuses answers with a next step (2026-12-24)
+
+`meta_ads_read` GET and PREVIEW on `AD_CREATIVE` answered 500 without a next step when Meta refused them. They now answer 400 with Meta's message and a next step; an expired login asks the user to reconnect Meta, and a temporary Meta failure says to try again. A Meta read that needs the user to fix the connection, such as a campaign read without the `ads_read` permission, also said "internal error, report it rather than retrying". It now gives the fix, and leaves a failed-call row with `auth`. A list of creatives, ad sets or ads that Meta refuses now says what to do too (reconnect, ask for the permission, or try again), as a campaign list does, and its failed-call row has a reason. The `[MetaAdsError] Structured Data` log line no longer shows an access token that Meta repeats in its message.
+
+## ENG-3665: A Meta read refused with "Permissions error" says who can fix it (2026-12-24)
+
+When Meta refused a read with "Permissions error" (its text for code 200), the next step sent the agent to `zoma_status`, which checks only the ads permission and can answer that everything is set. The next step now says to tell the user what has to be granted in Meta. A refusal that names `ads_management`, and an expired login, still point to `zoma_status`, because a reconnect fixes those.
+
+## ENG-3663: A Meta read that gets an HTML page with status 200 says so (2026-12-24)
+
+When Meta answered a Zoma read with status 200 and an HTML page, the pixel, conversion, activity log and experiment lists handed the page to the agent as the result and billed the call; campaign lists gave parser text, and the A/B test and lift reads said the experiment was not in the ad account. They now say that Meta's answer could not be read and to try again; the failed-call row says `invalid_output` and the call is not billed. In `metaService.initApi` every Meta SDK read (GET) whose answer is not JSON now fails, for Emma too.
+
+## ENG-3661: Pixel, conversion and activity log reads record why Meta gave no answer (2026-12-24)
+
+When Meta dropped or refused the connection on these six Zoma reads, the failed-call row said `upstream_5xx` or `upstream_rejected`. It now says `network_error`, like the other Meta reads. An answer that stops halfway is `invalid_output` without a 200 status, and the caller is told that Meta's answer could not be read. The A/B test and lift study reads get the same for a cut-off answer.
+
+## ENG-3659: A Meta read whose answer is cut off or not JSON says so (2026-12-24)
+
+When Meta's answer to a `meta_ads_read` or `list_meta_ads_campaigns` call stopped halfway, or was an HTML error page, the agent got the Meta SDK's parser text, such as `Cannot read properties of undefined (reading 'error')`. It now gets "Meta's answer could not be read. Try the read again shortly.", and the failed-call row says `invalid_output`. Creative reads and ad previews, which throw, answer 400 in that case and when Meta gives no answer, not 500. `metaService.handleError` puts "Meta's answer could not be read:" in front of the parser's text for Emma's calls too.
+
+## ENG-3660: X Ads LIST_ACCOUNTS shows connected accounts only, and a cut-off list says so (2026-12-24)
+
+`x_ads_read` LIST_ACCOUNTS returned every ad account the X login can manage. With an account a teammate shared, that included the teammate's other accounts. It now returns only the ad accounts the caller has connected, as LinkedIn's does. X lists stop after 5 pages of 200 rows; a list that X had more of now carries `truncated: true` and a note.
+
+## ENG-3658: a Meta or Google change whose answer is cut off is UNCONFIRMED (2026-12-24)
+
+When the connection drops or stalls halfway through an answer, axios throws an error that carries the status that already arrived, 200, and Meta's SDK throws its own TypeError ("reading 'error'"). Zoma's write tools took both for a refusal and said nothing was changed. They now answer UNCONFIRMED and say to check before retrying. A failed call with a 2xx status always means a cut-off answer (`isCutOffStatus`).
+
+## ENG-3657: Zoma's X and LinkedIn Ads requests give up after 30 seconds (2026-12-24)
+
+A request that X or LinkedIn never answered had no limit of ours: LinkedIn waited forever, X five minutes (Node's default). Each request now ends after 30 seconds, also when the answer stops halfway. The outcome is then unknown: a change answers UNCONFIRMED. A LinkedIn change whose answer stopped halfway used to say LinkedIn rejected it and nothing was changed. The login renewal and the LinkedIn part of the weekly email have the same limit. `withLinkedInRequestTimeout` sets it, so Emma's own LinkedIn calls still have none.
+
+## ENG-3655: the ad visit is saved even when the new account isn't in the user index yet (2026-12-24)
+
+- `onZomaAccountCreated` tries the `zomaAdVisit` write up to four times over about 21 seconds. `updateUser` finds the account through `UserIdIndex`, which can lag behind a new account. When the write was lost, the later `StartTrial` event was never sent.
+
+## ENG-3654: Reading a creative or ad from another ad account says so (2026-12-24)
+
+`meta_ads_read` AD_CREATIVE GET, AD_CREATIVE PREVIEW and AD PREVIEW with an object from another connected ad account now answer that it is not available in the selected ad account and to select the right one: 400 over HTTPS, a tool error over MCP. It was "internal error, report it rather than retrying". The owning account is not named and the call is not billed.
+
+## ENG-3653: Zoma records when Meta never answers an ads read (2026-12-24)
+
+`meta_ads_read`, `list_meta_ads_campaigns`, `get_meta_ads_metrics` and `call_meta_ads_insights_api` return a failed result when Meta never answers. Their failed-call row had no reason, or said Meta refused the read. It now says `timeout`, `network_error`, or `no_response` where Meta's SDK doesn't say how the call ended. A failed insights read also returns that `errorCode` to the caller. Messages and billing are unchanged.
+
+## ENG-3652: meta_ads_read refuses an action the entity_type doesn't have (2026-12-24)
+
+Over plain HTTPS, `meta_ads_read` with an action its `entity_type` doesn't have, such as SEARCH on CAMPAIGN, is now a 400 that names the actions it has. It was a 500 that said not to retry; on CUSTOM_AUDIENCE and DATASET it was a 200 with `success: false`. Nothing is sent to Meta and nothing is billed. PAGE and TARGETING ignore the action, so they still take any read action.
+
+## ENG-3648: customer-list phones are normalized the way Meta matches them (2026-12-24)
+
+- `normalizePhone` (Zoma custom audiences) drops an extension and the `(0)` in `+44 (0)20 7946 0958`. The zero stays for Italy and the few other countries where it is part of the number.
+- A number with a single leading 0 and no `+` or `00` has no country code. It is now counted as invalid instead of being hashed and sent, and the preview says phones need the country code.
+
+## ENG-3645: Zoma saves why a Meta change was not confirmed (2026-12-24)
+
+When Meta gives no definite answer to a change, its `mcp_write_executed` row now has `errorCode` (`timeout`, `network_error`, `upstream_5xx`, or `no_response` when Meta's SDK doesn't say how the call ended) and Meta's `httpStatus` when there is one. The verdict, the message and billing are unchanged. Boosts, Google, YouTube, X and LinkedIn are not covered.
+
+## ENG-3647: Zoma uploads accept a link with a stray % and a file name without Latin letters (2026-12-24)
+
+- A public media link such as `https://cdn.example.com/50%off.png` no longer ends in an internal error. `stagedKeyFromUrl` compares a path it can't decode as written. Meta, Google Ads and X Ads media share this check.
+- `zoma_prepare_upload` accepts `图片.png` and stores it as `file.png`; before, it said the name had no image extension.
+- A link with a stray `%` into our own storage gets the usual refusals.
+
+## ENG-3641: Meta reads that never get an answer are recorded (2026-12-24)
+
+A Zoma report, catalog, Page, account-health or A/B test read that Meta never answers now leaves one `mcp_tool_failed` row: `timeout` or `network_error`, without an HTTP status. The Graph helpers in `agentModeService.ts` rebuild their errors through one function, `rethrownMetaError` (`metaErrorDetail.ts`), which keeps how the call ended but not the request, because that holds the access token.
+
+## ENG-3642: a Google budget that comes back without its amount (2026-12-24)
+
+- `youtube_ads_read` DIAGNOSE read a missing amount as 0 and said "daily budget is 0". It now says UNVERIFIED, unless the campaign delivered today or something else blocks it.
+- `google_ads_write` refuses CAMPAIGN CREATE on such a budget, and turning anything on that spends from it. The preview showed "NaN USD/day" before.
+- A budget read-back without the amount no longer adds `amount: "NaN USD"` to the UNCONFIRMED result.
+
+## ENG-3638: Meta reads that Meta refuses are recorded (2026-12-24)
+
+A Zoma report, catalog, Page, Instagram or account-health read that Meta refuses now leaves one `mcp_tool_failed` row with a short code and Meta's HTTP status. These reads throw, so ENG-3616 missed them. The Meta gateway records them in one place (`metaToolkitGateway.ts`), from the `failure` that each `MetaToolkitRefusal` carries. A call Zoma itself refuses still leaves no row. The checks a change makes before its preview (A/B tests, audiences, catalog filters, a creative swap, a custom conversion) are covered too.
+
+## ENG-3640: reads of a Google campaign with a total budget (2026-12-24)
+
+- `youtube_ads_read` DIAGNOSE and `serving_chain` read only `campaign_budget.amount_micros`. A total budget (`period` CUSTOM_PERIOD) keeps its amount in `total_amount_micros`, so DIAGNOSE said "daily budget is 0" and `serving_chain` said UNVERIFIED or BLOCKED_BY_BUDGET. Both now use the total.
+- `youtube_ads_read` CAMPAIGN LIST gives `total_budget` for such a campaign and `daily_budget: null`.
+- Not changed: `getCampaignDelivery` in `googleAdsService.ts` still counts a total budget as no budget, so the zero-delivery check skips that campaign.
+
+## ENG-3639: a Google total budget is not a daily budget (2026-12-24)
+
+- Google Ads has daily budgets (`period` DAILY, `amount_micros`) and total budgets for the campaign's dates (`period` CUSTOM_PERIOD, `total_amount_micros`). Zoma read only `amount_micros`. For a total budget that is missing, so enabling was refused with an unclear message, or 0, so enabling passed the spend limit.
+- `google_ads_write` and `youtube_ads_write` now read both. Enabling is allowed only when the whole total is within the daily limit; the preview says the amount is a total. BUDGET UPDATE and CAMPAIGN CREATE on a total budget are refused.
+- Not seen live: no total budget exists in AgentWeb's own account. The two new fields were read there without an error. Which of the two forms Google returns is not known, so tests cover both.
+- Not changed: the reads (`serving_chain`, `youtube_ads_read`, the measurement report) still show only the daily amount.
+
+## ENG-3635: a Meta change that Meta refuses is recorded with a reason (2026-12-24)
+
+The Zoma change tools for Meta answered a refusal with a message only, so the `mcp_tool_failed` row had no reason. `metaFailureReason` (`backend/src/utils/metaErrorDetail.ts`) now adds a short code (`auth`, `rate_limit`, or Meta's own number such as `meta_100`) and Meta's HTTP status to campaign, ad set, ad, creative, archive, delete, copy, audience, catalog, feed, event source and A/B test refusals. A refused boost is not included (ENG-3530).
+
+## ENG-3637: a Google serving check that Google refuses is recorded with Google's reason (2026-12-24)
+
+When Google refused a read inside `call_google_ads_reporting_api` with `mode: serving_chain`, the `mcp_tool_failed` row said only `UNVERIFIED`. `getServingChainStatus` now keeps the first failed read's code and HTTP status in `report.failure`, and the Zoma reply moves them to `errorCode` and `code`, as the other two modes do. The message to the customer is unchanged. A blocked or paused campaign is still an answer and leaves no row.
+
+## ENG-3634: LinkedIn Ads calls that LinkedIn refuses are recorded (2026-12-24)
+
+A Zoma call that LinkedIn refused, or that stopped because the saved login was refused, left no `mcp_tool_failed` row, because the error is thrown before the meter runs. It now leaves one row with a short code (`rejected`, `not_enabled`, `unauthorized`, ...) and LinkedIn's HTTP status. A YouTube Ads `DIAGNOSE` read that Google refused left a row without a reason, and now has one. Calls that Zoma refuses still leave no row.
+
+## ENG-3636: a lead we can't read on `/api/leads/public/:listId` gets the 500 and the alert, like forward-lead (2026-12-23)
+
+- `/api/leads/public/:listId` is another address for `/api/webhooks/forward-lead`, but the unreadable-body rule from ENG-3628 only looked for `/webhook` in the path, so it answered 400 with no alert. The global error handler in `app.ts` now also matches a POST to `PUBLIC_LEAD_ALIAS_PATH` or to `/api/crm/public/leads/:listId`, the other public address for leads.
+
+## ENG-3630: failed X and YouTube Ads calls are recorded with a reason (2026-12-24)
+
+A Zoma call that X failed left no `mcp_tool_failed` row, because X errors are thrown before the meter runs. A YouTube Ads change that Google refused left a row without a reason. Both now leave one row with the platform's short code and HTTP status. When a refusal comes from the platform and not from Zoma, `MetaToolkitRefusal.failure` holds that code. LinkedIn's `error_type` is read too. Calls that Zoma refuses still leave no row.
+
+## ENG-3628: a request body the server can't read gets 400, 413 or 415, not 500 (2026-12-23)
+
+- The global error handler in `app.ts` treated body-parser errors like crashes: a 500, plus an error alert that could quote the body. Now they get their own status and one log line with the error type. Matched on body-parser's error types, so another error that carries a 4xx status is still a crash. Incoming webhooks (`/webhook`, `/webhooks/`, `/api/slack/events`) keep the 500 and the alert, so a sender resends the event (Opslane run 3525).
+
+## ENG-3627: an Opslane run that ran out of time no longer fails the merge gate (2026-12-23)
+
+- `merge-evidence.sh` treats Opslane's `neutral` "Opslane didn't finish verifying this commit" as no verdict, like the five other wordings. It counts as "not tested", so an earlier Opslane failure on the PR still stops the merge (ENG-3604).
+
+## ENG-3625: a frozen account gets no Zoma report emails (2026-12-23)
+
+The measurement report job and the weekly email job treat an account with `isActive: false` like one that can't be found: nothing is sent, claimed or changed, and the reports go on after an unfreeze.
+
+## ENG-3624: a revoked Meta login shows as disconnected in every account list (2026-12-23)
+
+`meta` is now in `DEAD_LOGIN_MESSAGE` (`utils/deadLoginStatus.ts`), so a Meta connection marked `needs_reconnect` (ENG-3623) reads "Disconnected — please reconnect" in Settings and in the org's shared accounts, and `isTokenValid` is false for it. The org list keeps `ads_capable` on such a row: the portal shows an org-only Meta row as active when that field is missing.
+
+## ENG-3622: failed Google Ads calls return Google's error code (2026-12-23)
+
+`handleCallGoogleAdsApi` and `handleCallGoogleAdsReportingApi` put Google's own code (`CUSTOMER_NOT_ENABLED`), or the connection's code when Google never answered (`ETIMEDOUT`), in `errorCode`. A delivery check that finds a problem returns its state there (`BLOCKED_BY_AD`). Zoma Google writes pass the code and the HTTP status on, so `mcp_tool_failed` records say why a call failed.
+
+## ENG-3620: Freezing an account ends its open logins (2026-12-23)
+
+- `getUserFromToken` (`backend/src/middleware/auth.ts`) and the socket handshake (`backend/src/server.ts`) refuse a login whose account has `isActive: false`. Before, only a new login was refused and an open one lasted up to 90 days.
+- Google sign-in (`googleCallback`) never checked `isActive`, so a frozen account could log in that way. It now gets the same `account_deactivated` answer as a password login.
+- The freeze route also drops the account's open sockets, with the function a password change uses.
+- Support can still open a frozen account through delegated access. A frozen contractor can't use theirs.
+- The same login works again after an unfreeze.
+
+## ENG-3617: Freezing an account stops its agents (2026-12-23)
+
+- `backend/src/services/frozenAccount.ts`: `isAccountFrozen` reads `isActive`. OAuth access and refresh tokens, `aw_` keys and `zoma_` tokens check it on every use, so a frozen account's agents are refused from the next call. Before, only the portal login checked it.
+- Nothing is revoked or used up, so the same sign-in works again after an unfreeze if it hasn't expired.
+- If the account can't be read, Zoma answers 503 "try again shortly" and never signs the agent out. This now also covers a key or token that can't be read.
+- One more read of the users table per agent request.
+
+## ENG-3619: token signer list includes the reply digest stop link (2026-12-23)
+
+- `security.loginToken.test.ts` failed on main because `services/replyDigestStopLink.ts` wasn't on its lists. It signs with its own derived key, so it is listed there. Test only.
+
+## ENG-3616: failed Zoma calls are recorded with a reason (2026-12-23)
+
+- `recordMcpToolFailed` (`backend/src/services/mcpUsageEventsService.ts`) now saves the result's short error code (`errorCode`: from `errorClass`, `errorCode` or `errorType`, or `auth`) and HTTP status (`httpStatus`) on the `mcp_tool_failed` row. Error text and arguments are still never saved (ENG-3130).
+- Rows written before this have neither field. A result without a code or status still leaves a row without a reason.
+
+## ENG-3613: outgoing calls get 2 s per address to connect, not 250 ms (2026-12-23)
+
+- Node gives each address of an IPv4 + IPv6 host 250 ms to connect. Our servers have no IPv6 route, so a short stall failed calls to hosts that were up. `allowSlowConnects()` in `backend/src/server.ts` sets 2 s for the whole process.
+- A Google Ads report that fails with an empty message now names the code (`ETIMEDOUT`), not "Unknown error". Google Ads writes are unchanged.
+
+## ENG-3612: raising an X total budget that no daily budget caps gets the 2x limit (2026-12-23)
+
+- `x_ads_write` UPDATE with `total_budget` skipped the spend limit. It now applies the limit's change ratio when neither the line item, its campaign nor the same call has a daily budget. Meta and LinkedIn already do this for lifetime budgets.
+- Nothing changes when a daily budget caps the spend. The refusal reuses the existing text with `total_budget` as the field name.
+
+## ENG-3610: Opening many Zoma sessions no longer uses up the limit for tool calls (2026-12-23)
+
+- `initialize`, `tools/list` and `GET /tools` now count in their own per-credential bucket (`meta-toolkit:connect:…`); tool calls count in `meta-toolkit:call:…`. Both keep the same number (60 a minute, or the API key's own limit).
+- Why: each new agent session costs two requests, so 30 sessions a minute on one credential left nothing for tool calls.
+- Unchanged: the per-IP limit, sign-in checks, and the 429 answer.
+
+## ENG-3601: Diagnostics hides typed text that a stored error message was cut inside (2026-12-23)
+
+The recorder cuts an error message at 300 characters. For rows saved before ENG-3533, that cut can fall inside text the agent typed. The admin page then removed only the last word, so a typed phrase kept its first words. `maskText` in `backend/src/utils/browserTypedValues.ts` now takes `isCut` and hides the longest ending that is the start of a typed value. A cut message that ends in something else still loses its last word, because that word can be typed text in another case or URL-encoded. No stored row changes.
+
+## ZOMA sign-ups from our own ads are reported to Meta, off by default (2026-12-23)
+
+- `services/zomaAdEvents.ts` + `zomaAdEventStore.ts` (new table `AW-ZomaAdEvents`, 30-day TTL): a measurable zomamcp.com visit is stored by `POST /api/zoma/attribution`; a new ZOMA account from that visit queues one `CompleteRegistration`, and the paid trial fee one `StartTrial`. Sent every minute with retries.
+- The visitor ID (`?vid=` on the MCP URL) travels like the tracking code and ends inside the signed sign-up intent, so the customer portal needs no change to carry it.
+- Off unless `ZOMA_META_EVENTS_ENABLED=true`. Also needs `ZOMA_META_DATASET_ID` and `ZOMA_META_CAPI_TOKEN`. Staging only: `ZOMA_META_TEST_EVENT_CODE`. Rollback: set the switch to anything else.
+- The older server-side `CompleteRegistration` in `controllers/auth.ts` no longer fires for ZOMA sign-ups.
+- Opt-out by email: `src/scripts/zoma-forget-ad-visit.ts`.
+
+## ENG-3608: Zoma health reads refuse an answer they can't read (2026-12-23)
+
+- `runMetaHealthTool` in `backend/src/mcp/metaToolkitHealth.ts` turned an empty answer, or an error body with HTTP 200, into "ads will not deliver", "0 ad sets" or "0 recommendations". It now gives the existing "Could not read ... from Meta" refusal.
+
+## ENG-3607: A pixel list that can't be read is a failed read, not a missing pixel (2026-12-23)
+
+- The pixel reads in `backend/src/mcp/metaToolkitSignals.ts` first look for the pixel in the ad account's list. An answer without a list gave "That pixel is not in the selected ad account." It now gives the existing failed-read result. When Meta's answer carries an error, its message and code are passed on, so a temporary error says to try again shortly.
+
+## ENG-3605: Turning on an X campaign is refused when a running line item has no daily budget (2026-12-23)
+
+- An X line item can have only a total budget. X then spreads it over the flight, so its daily spend is unknown. Zoma counted it as 0 when a campaign was turned on, so the spend limit passed and the preview could say "up to 0.00 USD/day".
+- `CAMPAIGN ACTIVATE` in `backend/src/mcp/xAdsToolkitWrites.ts` now leaves the unlocked spend undefined in that case, and `evaluateMetaSpendCeiling` refuses an undefined amount. In a spend check, never turn a missing budget into 0.
+
+## ENG-3604: A commit Opslane skipped no longer hides its earlier failure (2026-12-23)
+
+- `merge-evidence.sh` ignored an Opslane run that never happened ("Opslane didn't verify this commit"), so a PR it had failed could pass after one more push (#4768). The gate now also reads Opslane's last comment on the PR. A failure there stops the merge until Opslane passes a newer commit or a human adds `opslane:merge-anyway`.
+- Opslane rewrites its check on older commits to neutral "Superseded" after a push, so an old failure can't be found in the checks. Only the comment keeps it.
+
+## ENG-3602: Deleting a Meta audience sees ad sets that use it through flexible targeting (2026-12-23)
+
+- Meta keeps an ad set's audiences in four places: `custom_audiences`, `excluded_custom_audiences`, `flexible_spec[]` and `exclusions`. Zoma's audience tool read only the first two, so it could say "No ad sets in this account use it." about an audience that an active ad set targets.
+- `DELETE`, `LIST_AD_SETS` and `EXCLUDE_CUSTOMERS` now read all four. Use `targetedAudienceIds` and `excludedAudienceIds` in `backend/src/mcp/metaToolkitAudiences.ts` for a new check of this kind.
+
+## ENG-3600: Zoma over HTTPS uses arguments sent beside `args` (2026-12-23)
+
+`POST /api/meta-toolkit/tools/<name>/call` read tool arguments only from `args` and dropped anything beside it without saying so. A `confirm` there answered with a new preview every time, and an `account_id` there could read the default account. The route now uses a field beside `args` when the tool advertises an argument of that name. `args` wins when both carry it. MCP is unchanged.
+
+## ENG-3596: Zoma's A/B test checks read every study and check a new start time (2026-12-23)
+
+- The "campaign is already in a study" check read only the ad account's first 100 studies, so a running study further down was missed. It now reads every page.
+- An A/B test update with only a new start time is now held to the 4 to 90 day rule, like one with only a new end time.
+- Code: `backend/src/mcp/metaToolkitExperimentWrites.ts`.
+
+## ENG-3585: the agent run recorder is on when the app uses a local DynamoDB (2026-12-23)
+
+Opslane found no agent run records on #4744. Its run 3482 looked inside the container: `AGENT_RUNTIME_SPINE_ENABLED` is not in
+the app's environment, although `opslane.yml` sets it, and `/opslane/aws-local.cjs` is Opslane's own copy, not the file in our repo.
+`DYNAMODB_ENDPOINT` is there. So `isAgentRuntimeSpineEnabled()` now also returns true when `DYNAMODB_ENDPOINT` is set and
+`AGENT_RUNTIME_SPINE_ENABLED` is not. An explicit value wins, so `test-env/docker-compose.yml` still turns the recorder off (ENG-3589).
+Production has no `DYNAMODB_ENDPOINT`, so nothing changes there. The Dockerfile line from #4754 did not help and is removed.
+
+## ENG-3576: the admin agent run page no longer shows passwords the agent typed into a web form (2026-12-23)
+
+`backend/src/services/agentRunTrace.ts` builds the page, and the text for the task success judge, from chat history. It masked arguments by key name only, and a form field arrives as `{ name, ref, value }`. It now uses `maskBrowserTypedValues` (ENG-3533), so the typed text is `[redacted]` in the call's arguments, result and error. The result matters because Playwright's answer repeats the code it ran, typed text included.
+
+Chat history itself is unchanged. A later page snapshot, or the agent's own message, can still repeat the typed text.
+
+The Diagnostics panel reads the run events instead, and rows saved before ENG-3533 still hold typed text. `agentRunInspectorService.ts` now masks failed calls and argument previews when it reads them. If a row doesn't show what was typed (arguments missing, cut or nested too deeply), the whole message is hidden. The stored rows are unchanged.
+
+## ENG-3533: text the agent types into a web page is masked in run telemetry (2026-12-23)
+
+`Dev-AW-LoopEvents` stored what the agent typed with `playwright_browser_fill_form` and `playwright_browser_type`, passwords included. The recorder masked by key name, and a form field arrives as `{ name, ref, value }`. Two rows held it: `agent_tool_failed` (`failedArgsJson`, sometimes `errorMessage`) and `agent_decision` (`toolArgsPreview`), which is written for successful calls too.
+
+`backend/src/utils/browserTypedValues.ts` now masks both. It keeps the keys that describe a field and masks everything else, because models invent argument names. Typed text repeated in a field's description is masked too. When the arguments are not valid JSON, the part of them that the parser quotes in its message is dropped. The same applies to `playwright_browser_press_key` (named keys such as `Enter` stay readable), `playwright_browser_select_option` and the prompt answer of `playwright_browser_handle_dialog`. Rows written before this change are not altered. Code passed to `playwright_browser_run_code` or `playwright_browser_evaluate` is still stored as sent.
+
+## ENG-3591: google_ads_write refuses changes to removed Google Ads objects before the preview (2026-12-23)
+
+- Google still returns a removed campaign, ad group, ad, keyword, asset group or budget when it is read by resource name, with status `REMOVED`, but refuses every change to it. `google_ads_write` previewed such a change as normal, so the user approved something that could only fail. It is now refused first, with the sentence `youtube_ads_write` already used.
+- Not covered: an edit, pause or new ad under an ad group whose campaign is removed. Those calls don't read the campaign.
+- Code: `refuseRemoved` in `backend/src/mcp/googleToolkitWrites.ts`.
+
+## ENG-3590: Unsubscribing from the Zoma measurement report also covers new ad accounts (2026-12-23)
+
+- The unsubscribe link and STOP only changed schedules that existed. A launch in an ad account without a schedule created a new active one, so the emails came back. When every schedule a user has is stopped, the new one is now saved as stopped, and RESUME turns it on.
+- A user with one ad account who stops only that account's report is treated the same way: the launch answer says the report is stopped and how to resume it.
+- Code: `enrollReportSchedule` in `backend/src/mcp/zomaReportSchedule.ts`. Measurement reports are still off in production.
+
+## ENG-3589: Docker test environments don't record agent runs (2026-12-23)
+
+#4754 (ENG-3585) turned the agent run recorder on in `test-env/Dockerfile.backend` so Opslane has run records.
+`test-env/docker-compose.yml` builds the same image, but those environments use production's AWS account, so their
+runs would have been saved in `Dev-AW-LoopEvents`, which production's daily agent-mode job reads. The compose file
+now sets `AGENT_RUNTIME_SPINE_ENABLED` to false. To record runs in one environment, set it to `true` in the
+shell on the instance where you run `docker compose up`; a value in `.env.test-env` has no effect, because `environment` wins over `env_file`.
+
+## ENG-3585: Opslane ignores new `env` entries in opslane.yml (2026-12-23)
+
+`opslane.yml` has set `AGENT_RUNTIME_SPINE_ENABLED: "true"` since #4217, but Opslane's later reports on #4283
+and #4352 say it is unset, and #4744 failed because no agent run records were written. Opslane seems to run from
+a saved copy of the `env` section. It does build `test-env/Dockerfile.backend`, so the setting is now an `ENV`
+default there too. Whether that reaches Opslane's app is unproven until a new run reads agent run records.
+
+## ENG-865: a failed deploy alerts even when GitHub loses the run (2026-12-23)
+
+- On 2026-11-29 GitHub had an internal error during a production deploy (run 46217555022). It closed the run as failed and never created the alert job, so nobody was told.
+- `deploy-alert-backstop.yml` now runs after every failed Deploy run and sends the same Slack alert if the run did not send one. Deploys that alert by themselves still send one message.
+
+## ENG-679: a draft run no longer satisfies the required check (2026-12-23)
+
+- GitHub counts a skipped required check as passed. A draft run skipped `Detect changed projects`, so a PR just marked ready could merge before its real run started.
+- On a draft, the job now reports as `Detect changed projects (draft)`. The required check stays missing until the ready run executes it.
+
+## ENG-3582: Altered-link tests always alter the link (2026-12-23)
+
+Three Zoma tests replaced the last two characters of a random signed link with a fixed pair, which sometimes left the link valid, so the test failed at random. They now change a character that is always part of the signature. Test-only.
+
+## ENG-3575: Stripe checkout reads the price's plan label (2026-12-23)
+
+`checkout.session.completed` now sets the plan from `metadata.plan` on the price or its product, through the same `resolveSubscriptionTypeForPrice` that subscription updates use (ENG-2724). Before, only the Starter and Pro price ids were known, so a new customer on a Max or custom price kept their old plan when `customer.subscription.created` arrived before the account was linked.
+
+The account is linked first and the plan is written second. If the product lookup fails, the webhook answers 500 and Stripe sends it again. The label is required: a price without a valid one leaves the plan as it is and logs the price and customer ids. Labels match tier names in any case. If the plan settings cannot be read, the webhook also answers 500; if the product was deleted in Stripe, it answers 200 and the plan stays as it is. Subscription updates follow the same rules.
+
+## ENG-3568: image results name the model that made the image (2026-12-23)
+
+When a request or the admin default still names a retired Gemini preview id, `generate_image` calls Google with the current id (#4527) but the result, the human review summary and the creative lineage record still named the old one. They now name the current id. The image and its cost were already right. Old records are not changed.
+
+## ENG-1281: agent-engine no longer calls Google Custom Search (2026-12-23)
+
+Google switches the Custom Search JSON API off in January 2027. #3873 moved the backend to You.com but missed one caller: the browser agent's `search_web` action in `agent-engine/web_agent.py`. That action is deleted, together with `get_google_search_api_key`, `GOOGLE_SEARCH_ENGINE_ID` and the README and `.env.example` setup steps. The browser agent keeps `search_google`, which opens Google in the browser. The "no Google Custom Search" test now covers `agent-engine` as well as `backend/src`.
+
+Takes effect on the VM only after an agent-engine deploy (`agent-engine/deploy/RUNBOOK.md`).
+
+## ENG-3574: A wrong action on a Zoma read tool no longer asks for a change preview (2026-12-22)
+
+`zomaErrorNextStep` (`backend/src/mcp/zomaNextStep.ts`) took any message with "PREVIEW" or "preview_token" for a change preview that had
+expired. An unknown action, or `confirm` / `preview_token` sent to a tool without a preview, now gets the general next step.
+The same goes for arguments refused before any preview is made, such as activating a campaign and changing its budget in one call.
+
+## ENG-3572: the pre-push typecheck waits when its memory group is short (2026-12-23)
+
+On Atem all background jobs share `batch.slice`, which Linux slows down above 4.5 GB. A typecheck started while the group is already short stalls past its time limit, and every other job in the group stalls with it. The hook now reads `memory.pressure` of its own cgroup and its parents (only those with a memory limit). At 15% or more of the last 10 seconds it waits up to 3 minutes (`AGENTWEB_PREPUSH_MEMORY_WAIT_MS`), then refuses the push. It never skips the typecheck. If a check runs out of time while memory is short, the message says so. Machines without a limited cgroup (macOS, Windows) behave as before.
+
+`GOGC=30 GOMEMLIMIT=3000MiB` is not the fix: it saved about 0.2 GB and used about five times the processor time.
+
+## ENG-3569: The Zoma measurement report doesn't judge a campaign it couldn't read (2026-12-23)
+
+- The report reads each campaign's objective and start date in a separate Meta call. When that call failed, a campaign launched yesterday no longer counted as new, and the report could advise pausing it. Such a campaign is now listed under "Not judged on conversions" with the reason, and its numbers are still shown.
+- An answer without a list is now a failed read. Before, the report could say an engagement campaign had "no destination URL" when it did not know.
+- Code: `backend/src/mcp/zomaMeasurementReport.ts`. Measurement reports stay behind `ZOMA_MEASUREMENT_REPORTS_ENABLED` or the allowlist.
+
+## ENG-3564: A stopped Zoma report email stays stopped, and an empty account_id is refused (2026-12-23)
+
+- The hourly report job set schedules without spend to `dormant` without checking that they were still active. A pause, stop or unsubscribe made during the job's Meta call was lost, and the next launch turned the emails back on. The write now only applies to an active schedule (`markDormant`).
+- `zoma_report_schedule` with `account_id: ""` or `"act_"` changed every schedule. It is now refused. Leaving `account_id` out still means every schedule.
+- Code: `backend/src/mcp/zomaReportSchedule.ts`. Measurement reports stay behind `ZOMA_MEASUREMENT_REPORTS_ENABLED` or the allowlist.
+
+## ENG-3571: A Meta video that is not ready gets its own next step again (2026-12-22)
+
+After ENG-3565, a video Meta was still processing (or could not process) came with "re-read the object before retrying". `videoResult` in
+`backend/src/mcp/metaToolkitCreatives.ts` now sets `next_step` to the instruction already in its message: re-check with the video id, or
+check the file and upload it again.
+
+## ENG-3566: An X Ads change doesn't say "was not found" when X's answer has no data (2026-12-22)
+
+Before an X Ads change, Zoma reads the campaign, line item or media item. An answer without that object is now a failed
+read (`xAdsObject` in `backend/src/services/xAdsClient.ts`), as lists already were since ENG-3555. "Not found" is only said
+for a 404 or a deleted object. After a change was sent, such an answer makes the result UNCONFIRMED instead of MISMATCH.
+
+## ENG-3565: After an unconfirmed ad change, Zoma's next step is to look before retrying (2026-12-22)
+
+When an ad platform gave no clear answer to a confirmed change, Zoma's message said to check first, but `next_step` said
+"retry once", which could create a duplicate. A failed result with `verification` UNCONFIRMED or MISMATCH now gets the
+existing "re-read the object before retrying" text. The rule is in `backend/src/mcp/zomaNextStep.ts`.
+
+## ENG-3563: Zoma asks which Meta ad account to use when their spend is in different currencies (2026-12-23)
+
+- With several Meta ad accounts and no `account_id`, Zoma runs on the biggest spender. It compared plain numbers, so 30,000 JPY beat 5,000 USD.
+- It now also reads `account_currency`. If the accounts that spent money use different currencies, it asks for `account_id` with the existing message. Accounts that spent nothing don't count.
+- Code: `pickActiveMetaAccount` in `backend/src/mcp/metaToolkitGateway.ts`.
+
+## ENG-3559: POST /mcp takes a full 1 MiB knowledge base file, and says 413 when a request is too large (2026-12-22)
+
+- `/mcp` parsed its body with Express's default limit (100 KB), before the 50 MB parser in `app.ts`. Larger calls got HTTP 500, although `create_knowledge_base_file` and `update_knowledge_base_file_content` promise 1,048,576 bytes.
+- Now the credential is checked first and the body parsed after it, up to `MCP_MAX_BODY_BYTES` (six times the file limit, because JSON can write one byte as `\u0022`, plus 256 KB). A bad key gets 401 with none of its body parsed. A request with no Authorization header is still parsed first, at 100 KB, because anonymous discovery depends on the method it names.
+- Over the limit: HTTP 413 with a JSON-RPC error that names the limit.
+- A test that mocks `apiTools` as `{}` has no size limit on `/mcp` (the constant is missing there); use the real module to test sizes.
+
+## ENG-3555: X Ads reads no longer say "nothing there" when X's answer can't be read (2026-12-22)
+
+When X answers with success but without a list, `x_ads_read`, the checks around an X Ads write and connecting X Ads
+now treat it as a failed read. Before, it counted as an empty list: activating a campaign could say it had no line
+items and skip the spend limit, and `GET_STATS` could leave out part of the date range. A real empty list still means "none".
+
+## ENG-3554: Zoma no longer picks an ad account when Meta didn't say what another one spent (2026-12-22)
+
+With several Meta ad accounts and no `account_id`, Zoma runs on the biggest spender. A timeout, rate limit, server
+error or unreadable answer from Meta counted as $0, so Zoma could pick a smaller account and keep it for 10 minutes.
+Now it asks for `account_id`, as it already does when no account stands out, and asks Meta again on the next call.
+An account Meta refuses for a known lasting reason (no permission, bad token, no such account) still counts as $0;
+any other refusal does not. An account with two connection rows is named once and no longer ties with itself.
+
+## ENG-3552: Zoma's LinkedIn reads and weekly report no longer say "nothing there" when LinkedIn's answer can't be read (2026-12-22)
+
+- `linkedin_ads_read` turned a LinkedIn answer without a list into `count: 0`. Its list actions and `GET_ANALYTICS` now give the existing "LinkedIn could not ..." error.
+- In the weekly report such an answer counted as a week without delivery. It is now a failed read: retried on the next tick, and shown as unreadable on the last one.
+
+## ENG-3550: Zoma refuses to activate a LinkedIn campaign group when its campaigns can't be read (2026-12-22)
+
+- An answer from LinkedIn without a campaign list was read as an empty list, so the spend limit was checked against 0.
+- `fetchAllPages` in `linkedInAdsService.ts` now marks such a result `unreadable`, and the group ACTIVATE is refused with the existing "could not list" error. Other callers get the same elements as before.
+
+## ENG-3548: Zoma no longer confirms an event source disconnect it could not check (2026-12-22)
+
+After `meta_event_source_disconnect`, Zoma reads the catalog's event sources to check that the pixel is gone. A Meta answer with no list in it was read as an empty list, so the disconnect was reported as confirmed. It is now reported as UNCONFIRMED. The same answer before a connect or disconnect stops the tool before it writes, and `meta_event_source_get` gives an error instead of an empty list.
+
+A real empty list is unchanged. Unreadable catalog diagnostics are still ignored in `meta_event_source_get_recommendations`.
+
+## ENG-3547: The pre-push hook starts only as many jest workers as fit in memory (2026-12-22)
+
+- It used half the cores: 8 workers on Atem, up to 1.55 GB each, on a 9.7 GB machine whose agents' background commands may use only 4 GB. The kernel killed some, and the push failed although no test had failed.
+- It now also counts what fits in half of the machine's memory and, on Linux, in the memory the push may still use, including such a limit: at most 3 on Atem, 2 in a 4 GB background command. A machine with enough memory still gets half its cores.
+- The hook prints the number it chose. The suites it picks and the pass/fail rule have not changed.
+
+## ENG-3546: Opslane tester notes for Zoma go in on main (2026-12-22)
+
+- Opslane's setup PR (#3294) says it reads `opslane.yml` from the base branch, so a tester note that is only in a PR may not reach the tester. Merge the note to `main` first, then take `main` into the PR.
+- Added the notes from #4713 (check what the Meta stand-in returns before testing an answer without a list) and #4695 (which `zoma_ads_report` field shows that the campaign read was made).
+
+## ENG-3544: the pre-push hook stops everything it started when a check times out (2026-12-22)
+
+After the 240 s budget the hook stopped only `npx`; the TypeScript process below it kept running with up to 3 GB, so the
+next push ran out of memory too. Each check now runs in its own process group and the whole group is stopped. Pushes on
+one machine also take turns for the typecheck, and waiting does not use up the budget.
+
 ## ENG-3541: The pre-push hook no longer tests all of main when an old branch merges main in (2026-12-22)
 
 When a push takes in newer `main`, the hook now compares with `main` instead of the branch's old commit on GitHub. It tests everything the branch changes and skips the files only `main` changed. PR #4313 changes 3 files and had 1,337 suites selected.

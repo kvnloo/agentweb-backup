@@ -180,6 +180,39 @@ describe('carousel_cards and placement_assets need no top-level media', () => {
   });
 });
 
+describe('ENG-3744: a placement creative for Instagram without an Instagram account', () => {
+  // Shape as Meta reads it back (creative 1307152534960798, 2026-12-25).
+  const readBack = (spec: any, platforms: string[]) => jest.fn(async (_u: string, _a: string, id: string) => ({ success: true, creative: {
+    id, object_story_spec: { page_id: '42', ...spec }, asset_feed_spec: { images: [{}, {}], asset_customization_rules: [
+      { priority: 1, customization_spec: { age_min: 13, publisher_platforms: platforms } }, { priority: 2, customization_spec: { age_min: 13 } },
+    ] },
+  } }));
+  const params = {
+    name: 'P', page_id: '42', body: 'b', title: 't', link_url: 'https://x.com',
+    placement_assets: [{ image_hash: 'sq', is_default: true }, { image_hash: 'tall', placements: ['story', 'reels'] }],
+  };
+  const note = /no Instagram account, so Meta refuses an ad with it while the ad set can show on Instagram/;
+
+  it('is CONFIRMED, and the answer says its ads will be refused', async () => {
+    const d = deps({ readCreative: readBack({}, ['facebook', 'instagram']) });
+    const r = await executeMetaToolkitCreative(USER, call('CREATE', params), d);
+    expect(r).toMatchObject({ success: true, verification: 'CONFIRMED', message: expect.stringMatching(note) });
+    expect(d.readCreative).toHaveBeenCalledTimes(1);
+    const { name: _n, placement_assets, ...shared } = params;
+    const bulk = await executeMetaToolkitCreative(USER, call('BULK_CREATE', { ...shared, name: 'P', items: [{ placement_assets }] }), d);
+    expect(bulk.results[0]).toMatchObject({ verification: 'CONFIRMED', message: expect.stringMatching(note) });
+  });
+
+  it.each([
+    ['with an Instagram account', { instagram_user_id: '17' }, ['facebook', 'instagram']],
+    ['for Facebook placements only', {}, ['facebook']],
+  ])('%s there is no such notice', async (_l, spec, platforms) => {
+    const r = await executeMetaToolkitCreative(USER, call('CREATE', params), deps({ readCreative: readBack(spec, platforms) }));
+    expect(r.verification).toBe('CONFIRMED');
+    expect(r.message).not.toMatch(/Instagram/);
+  });
+});
+
 describe('video ingest from a public URL', () => {
   it('uploads the post-redirect URL the probe validated', async () => {
     const d = deps({ probeUrl: jest.fn(async () => ({ finalUrl: 'https://cdn.ugc.example/final.mp4', status: 200, contentType: 'video/mp4' })) });

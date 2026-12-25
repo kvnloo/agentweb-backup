@@ -192,6 +192,20 @@ describe('ENG-3130 only successful calls are billable', () => {
     expect(thrown.recordFailure).not.toHaveBeenCalled();
   });
 
+  it('a refused call writes one refusal row with the kind, never the text, and is neither used nor billed; a failed one writes no refusal row too', async () => {
+    const recordRefusal = jest.fn().mockResolvedValue(true);
+    const thrown = gatewayDeps({ executeWrite: jest.fn().mockRejectedValue(new MetaToolkitRefusal('nope')), recordRefusal: recordRefusal as any });
+    await expect(write(thrown, { name: 'x' })).rejects.toThrow('nope');
+    expect(recordRefusal).toHaveBeenCalledTimes(1);
+    expect(recordRefusal).toHaveBeenCalledWith(expect.objectContaining({ userId: 'u1', toolName: 'call_meta_marketing_api', errorCode: 'refused' }));
+    expect(JSON.stringify(recordRefusal.mock.calls[0][0])).not.toContain('nope');
+    expect(thrown.recordUsage).not.toHaveBeenCalled();
+    expect(thrown.reportBillableCall).not.toHaveBeenCalled();
+    recordRefusal.mockClear();
+    await write(gatewayDeps({ executeWrite: jest.fn().mockResolvedValue({ success: false, message: 'Meta said no' }), recordFailure: jest.fn().mockResolvedValue(true) as any, recordRefusal: recordRefusal as any }), { name: 'x' });
+    expect(recordRefusal).not.toHaveBeenCalled();
+  });
+
   it('a failure-audit error never fails the call', async () => {
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
     const d = gatewayDeps({

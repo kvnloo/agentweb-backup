@@ -169,8 +169,8 @@ describe('ENG-2282 Meta Toolkit manifest', () => {
     }
   });
 
-  it.each(['LIST', 'GET', 'PREVIEW', 'SEARCH', 'GET_MATCH_QUALITY'])('allows marketing read %s', async action => {
-    await executeMetaToolkitCall('call_meta_marketing_api', { entity_type: 'AD', action, account_id: 'act_1' }, ctx);
+  it.each([['LIST', 'AD'], ['GET', 'AD'], ['PREVIEW', 'AD'], ['SEARCH', 'TARGETING'], ['GET_MATCH_QUALITY', 'DATASET']])('allows marketing read %s', async (action, entity_type) => {
+    await executeMetaToolkitCall('call_meta_marketing_api', { entity_type, action, account_id: 'act_1' }, ctx);
     expect(agentModeService.callMetaMarketingApi).toHaveBeenCalled();
   });
 

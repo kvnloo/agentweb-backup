@@ -48,14 +48,15 @@
  */
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
-import { xAdsListAll, xAdsRequest, XAdsApiError, type XAdsRequestOptions } from '../services/xAdsClient';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { xAdsListAll, xAdsObject, xAdsRequest, xAdsRows, XAdsApiError, xAdsFailureReason, type XAdsRequestOptions } from '../services/xAdsClient';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { formatMicros, googleSpendCeilingPolicyFromEnv, majorToMicros, spendCeilingRefusalMessage } from './googleToolkitWrites';
 import { X_MEDIA_MAX_GIF_BYTES, X_MEDIA_MAX_IMAGE_BYTES, X_MEDIA_MAX_VIDEO_BYTES, xAdsMediaEnabled, xAdsMediaEnabledForUser } from './zomaToolDefinitions';
 import { assertXAdsToolkitCall, X_ADS_LINE_ITEM_OBJECTIVES, X_ADS_MEDIA_TYPES, X_ADS_WRITE_TOOL, type XAdsSession } from './xAdsToolkitManifest';
 import {
   xUploadMedia, pollXMediaStatus, XMediaUploadError, type XMediaCategory, type XMediaSource, type XMediaUploadOptions, type XMediaUploadResult,
 } from '../services/xMediaUpload';
+import { validDate } from './zomaAdsReport';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
@@ -224,7 +225,8 @@ export const X_ADS_LINE_ITEM_DEFAULT_DAYS = 30;
 export const toXTime = (ms: number): string => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
 const optionalIso = (v: unknown, field: string): string | undefined => {
   if (v === undefined) return undefined;
-  if (typeof v !== 'string' || !Number.isFinite(Date.parse(v))) throw new MetaToolkitRefusal(`${field} must be an ISO 8601 date-time.`);
+  // ENG-3713: Date.parse turns a day that doesn't exist (2027-02-30) into another one, and reads "March 5 2027" in the server's time zone.
+  if (typeof v !== 'string' || !validDate(v.slice(0, 10)) || !Number.isFinite(Date.parse(v))) throw new MetaToolkitRefusal(`${field} must be an ISO 8601 date-time.`);
   return toXTime(Date.parse(v));
 };
 const stringList = (v: unknown, field: string, max: number, re: RegExp): string[] => {
@@ -266,6 +268,24 @@ const httpsUrl = (v: unknown, field: string): string => {
 };
 const chars = (s: string) => [...s].length;
 
+/** ENG-3732: what each write uses. Anything else was dropped without a word, so the preview left out part of what the user asked for. */
+const ACCEPTED: Record<string, readonly string[]> = {
+  // The budgets have their own refusal below.
+  'CAMPAIGN CREATE': ['name', 'funding_instrument_id', 'start_time', 'end_time', 'daily_budget', 'total_budget'],
+  'CAMPAIGN UPDATE': ['campaign_id', 'name', 'daily_budget', 'total_budget'],
+  'CAMPAIGN PAUSE': ['campaign_id'],
+  'CAMPAIGN ACTIVATE': ['campaign_id'],
+  'LINE_ITEM CREATE': ['campaign_id', 'name', 'daily_budget', 'total_budget', 'objective', 'placements', 'bid_amount', 'start_time', 'end_time', 'targeting'],
+  'LINE_ITEM UPDATE': ['line_item_id', 'name', 'bid_amount', 'daily_budget', 'total_budget'],
+  'LINE_ITEM PAUSE': ['line_item_id'],
+  'LINE_ITEM ACTIVATE': ['line_item_id'],
+  'PROMOTED_TWEET CREATE': ['line_item_id', 'tweet_ids'],
+  'MEDIA UPLOAD': ['media_type', 'media_url', 'media_key', 'name', 'as_user_id'],
+  'AD_POST CREATE': ['text', 'media_keys', 'website_url', 'headline', 'as_user_id'],
+};
+const TARGETING_KEYS = ['locations', 'keywords', 'follower_lookalike_user_ids'];
+const ENVELOPE = ['entity_type', 'action', 'account_id', 'confirm', 'preview_token'];
+
 /** media: the media tools are open to this caller (global flag or the per-user list); callers with a user id pass xAdsMediaEnabledForUser. */
 export function validateXAdsWriteShape(args: any, currency: string, media: boolean = xAdsMediaEnabled()): ValidatedXWrite {
   assertXAdsToolkitCall(X_ADS_WRITE_TOOL, args, media);
@@ -279,6 +299,11 @@ export function validateXAdsWriteShape(args: any, currency: string, media: boole
   if ('entity_status' in (args ?? {}) || 'status' in (args ?? {})) {
     throw new MetaToolkitRefusal('Status changes are their own PAUSE / ACTIVATE call; creates are always PAUSED.');
   }
+  const unused = [
+    ...unusedArgs(args, [...ENVELOPE, ...(ACCEPTED[op] ?? [])]),
+    ...(op === 'LINE_ITEM CREATE' && args.targeting && typeof args.targeting === 'object' && !Array.isArray(args.targeting) ? unusedArgs(args.targeting, TARGETING_KEYS).map((key) => `targeting.${key}`) : []),
+  ];
+  if (unused.length) throw new MetaToolkitRefusal(`${op} does not accept: ${unused.slice(0, 5).join(', ')}. Nothing was sent.`);
 
   switch (op) {
     case 'CAMPAIGN CREATE': {
@@ -478,9 +503,8 @@ export async function executeXAdsWrite(
 
   const read = async (kind: 'funding_instrument' | 'campaign' | 'line_item', id: string) => {
     try {
-      const body = await call({ path: `/accounts/${acct}/${PATH[kind]}/${encodeURIComponent(id)}` });
-      const row = body?.data;
-      return row && !row.deleted ? row : null;
+      const row = xAdsObject(await call({ path: `/accounts/${acct}/${PATH[kind]}/${encodeURIComponent(id)}` }));
+      return row.deleted ? null : row;
     } catch (error) {
       if (error instanceof XAdsApiError && error.status === 404) return null;
       throw error;
@@ -495,8 +519,8 @@ export async function executeXAdsWrite(
   /** A media library entry, or null when this account's library does not have it. */
   const readMedia = async (key: string) => {
     try {
-      const row = (await call({ path: `/accounts/${acct}/media_library/${encodeURIComponent(key)}` }))?.data;
-      return row && !row.deleted ? row : null;
+      const row = xAdsObject(await call({ path: `/accounts/${acct}/media_library/${encodeURIComponent(key)}` }));
+      return row.deleted ? null : row;
     } catch (error) {
       if (error instanceof XAdsApiError && error.status === 404) return null;
       throw error;
@@ -540,6 +564,9 @@ export async function executeXAdsWrite(
     state = { parent: pick(fi, STABLE.funding_instrument) };
     lines.push(`Create campaign "${v.fields.name}" on funding instrument ${fi.id}${fi.description ? ` (${fi.description})` : ''}.`);
     lines.push('Budget: set per line item (budget_optimization=LINE_ITEM); the campaign itself has no budget. Add line items with a daily_budget next.');
+    // Only what is sent: a campaign gets no default start or end (a line item does).
+    const schedule = [v.fields.start_time && `starts ${v.fields.start_time}`, v.fields.end_time && `ends ${v.fields.end_time}`].filter(Boolean);
+    if (schedule.length) lines.push(`Schedule: ${schedule.join(', ')}.`);
     lines.push('It is created PAUSED: nothing delivers or spends until you approve a separate ACTIVATE.');
   } else if (v.op === 'LINE_ITEM CREATE') {
     const campaign = await mustRead('campaign', v.parent!.id);
@@ -606,7 +633,10 @@ export async function executeXAdsWrite(
             })).filter((li) => !li.deleted);
             state = { ...state, line_items: items.map((li) => pick(li, STABLE.line_item)) };
             const sum = items.reduce((total, li) => total + (typeof li.daily_budget_amount_local_micro === 'number' ? li.daily_budget_amount_local_micro : 0), 0);
-            activateBudgetMicros = sum;
+            // ENG-3605: X spends a running line item without a daily budget from its total budget, so the daily spend is
+            // unknown, not 0. Left undefined, the spend limit below refuses it, as it does for that line item's own ACTIVATE.
+            const unbounded = items.some((li) => li.entity_status === 'ACTIVE' && typeof li.daily_budget_amount_local_micro !== 'number');
+            activateBudgetMicros = unbounded ? undefined : sum;
             const active = items.filter((li) => li.entity_status === 'ACTIVE').length;
             lines.push(items.length
               ? `It will start delivering and can spend up to ${money(sum)}/day: the sum of its ${items.length} line item daily budget(s) (${active} ACTIVE now; paused ones spend only after their own ACTIVATE).`
@@ -645,6 +675,23 @@ export async function executeXAdsWrite(
     const prior = (state.prior as any)?.daily_budget_amount_local_micro;
     const verdict = evaluateMetaSpendCeiling(policy, { field: 'daily_budget', proposed: v.fields.daily_budget_amount_local_micro, prior });
     if (!verdict.allowed) throw new MetaToolkitRefusal(spendCeilingRefusalMessage(verdict, policy, v.fields.daily_budget_amount_local_micro, prior, currency));
+  }
+  if (policy && v.target && v.fields.total_budget_amount_local_micro !== undefined && v.fields.daily_budget_amount_local_micro === undefined) {
+    // ENG-3612: without a daily budget the total is all that limits the spend, so raising it gets the same
+    // change limit as a daily budget. A line item's campaign can hold the daily budget (older campaigns).
+    const prior = state.prior as any;
+    let capped = typeof prior.daily_budget_amount_local_micro === 'number';
+    if (!capped && v.target.kind === 'line_item') {
+      const campaign = await mustRead('campaign', prior.campaign_id);
+      state = { ...state, campaign: pick(campaign, STABLE.campaign) };
+      capped = typeof campaign.daily_budget_amount_local_micro === 'number';
+    }
+    if (!capped) {
+      const proposed = v.fields.total_budget_amount_local_micro;
+      const before = prior.total_budget_amount_local_micro;
+      const verdict = evaluateMetaSpendCeiling(policy, { field: 'lifetime_budget', proposed, prior: before });
+      if (!verdict.allowed) throw new MetaToolkitRefusal(spendCeilingRefusalMessage(verdict, policy, proposed, before, currency, 'total_budget'));
+    }
   }
   if (policy && v.fields.entity_status === 'ACTIVE') {
     const verdict = evaluateMetaSpendCeiling(policy, { field: 'daily_budget', proposed: activateBudgetMicros });
@@ -737,7 +784,7 @@ export async function executeXAdsWrite(
       // The website card failed before the post was sent: no post exists, whatever X answered.
       throw new MetaToolkitRefusal(`${outcomeUnknown(error) ? 'X did not give a definite answer creating the website card' : 'X rejected the website card'} `
         + `(${(error as Error).message}), so the post was not sent and no post was created. Nothing can show or spend `
-        + `(if X did make the card, it is unused and shows nowhere). Get a fresh PREVIEW to try again.`);
+        + `(if X did make the card, it is unused and shows nowhere). Get a fresh PREVIEW to try again.`, xAdsFailureReason(error));
     }
     if (outcomeUnknown(error)) {
       return {
@@ -748,13 +795,14 @@ export async function executeXAdsWrite(
           : `X did not give a definite answer (${(error as Error).message}). The change may have applied: re-read with x_ads_read before retrying so nothing is duplicated.`,
         // An explicit next step, so zomaNextStep's generic PREVIEW / "retry once" text is never appended.
         ...(v.op === 'AD_POST CREATE' ? { next_step: AD_POST_UNKNOWN_NEXT } : {}),
+        ...xAdsFailureReason(error),
       };
     }
     if (cardUri) {
       throw new MetaToolkitRefusal(`X rejected the post, so no post was created: ${(error as Error).message}. `
-        + `An unused website card (${cardUri}) was created; it shows nowhere and spends nothing.`);
+        + `An unused website card (${cardUri}) was created; it shows nowhere and spends nothing.`, xAdsFailureReason(error));
     }
-    throw new MetaToolkitRefusal(`X rejected the change, so nothing was changed: ${(error as Error).message}`);
+    throw new MetaToolkitRefusal(`X rejected the change, so nothing was changed: ${(error as Error).message}`, xAdsFailureReason(error));
   }
 
   // Targeting for a new line item (one batch request); a failure leaves a PAUSED line item without it.
@@ -775,6 +823,8 @@ export async function executeXAdsWrite(
 
   // Independent read-back.
   const result: Record<string, unknown> = { success: false, op: v.op };
+  // Set before the read-back, which can fail: X already refused the targeting.
+  if (targetingRejected) result.targeting_error = `The line item was created PAUSED but its targeting was not set: ${targetingError}`;
   let verification: WriteVerification = 'UNCONFIRMED';
   try {
     if (v.op === 'PROMOTED_TWEET CREATE') {
@@ -789,10 +839,10 @@ export async function executeXAdsWrite(
       result.post_id = createdId;
       if (cardUri) result.card_uri = cardUri;
       if (createdId) {
-        const rows = (await call({
+        const rows = xAdsRows(await call({
           path: `/accounts/${acct}/tweets`, query: { tweet_type: 'PUBLISHED', timeline_type: 'NULLCAST', tweet_ids: createdId },
-        }))?.data;
-        const row = (Array.isArray(rows) ? rows : []).find((r: any) => String(r?.id_str ?? r?.id) === createdId);
+        }));
+        const row = rows.find((r: any) => String(r?.id_str ?? r?.id) === createdId);
         const textOk = row && postText(row.full_text ?? row.text) === postText(v.fields.text);
         // A website card must show on the post: a row without card_uri is unconfirmed, not a match.
         const cardMissing = !!cardUri && !!row && (row.card_uri === undefined || row.card_uri === null);
@@ -825,7 +875,6 @@ export async function executeXAdsWrite(
       if (v.op === 'LINE_ITEM CREATE' && v.targeting.length && id) {
         if (targetingRejected) {
           verification = 'MISMATCH';
-          result.targeting_error = `The line item was created PAUSED but its targeting was not set: ${targetingError}`;
         } else {
           const criteria = await deps.listAll({ credentials: session.credentials, fetchImpl: session.fetchImpl, path: `/accounts/${acct}/targeting_criteria`, query: { line_item_ids: id } });
           const have = new Set(criteria.filter((c) => !c.deleted).map((c) => `${c.targeting_type}:${String(c.targeting_value).toLowerCase()}`));
@@ -882,7 +931,7 @@ async function assertCardImage(row: any, deps: XAdsWriteDeps): Promise<void> {
   try {
     info = await (deps.inspectImage ?? defaultInspectImage)(url);
   } catch (error) {
-    throw new MetaToolkitRefusal(`Could not check image ${row.media_key} against the website card rules (${(error as Error).message}). Try again shortly. Nothing was sent.`);
+    throw new MetaToolkitRefusal(`Could not check image ${row.media_key} against the website card rules (${(error as Error).message}). Try again shortly. Nothing was sent.`, xAdsFailureReason(error));
   }
   const problems = [
     !X_CARD_IMAGE_FORMATS.includes(info.format) ? `it is ${info.format === 'unknown' ? 'not a JPG, PNG or BMP' : info.format.toUpperCase()}, not JPG, PNG or BMP` : '',
@@ -996,7 +1045,7 @@ async function uploadXMedia(
       const status = error instanceof XAdsApiError ? error.status : 0;
       // A 401 is about the login, so it does not show that X lost the file.
       if (status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429) {
-        throw new MetaToolkitRefusal(`X no longer has an upload for media_key ${mediaKey} (${(error as Error).message}). Upload the file again with media_url. Nothing was added to the media library.`);
+        throw new MetaToolkitRefusal(`X no longer has an upload for media_key ${mediaKey} (${(error as Error).message}). Upload the file again with media_url. Nothing was added to the media library.`, xAdsFailureReason(error));
       }
       return resumable(mediaKey, `X returned an error while checking this ${noun} (${(error as Error).message}).`);
     }
@@ -1068,7 +1117,7 @@ async function uploadXMedia(
               ? `The upload finished, but X returned an error while processing the ${noun} (${error.message}).`
               : `X did not give a definite answer finishing the upload (${error.message}).`);
           }
-          throw new MetaToolkitRefusal(`The upload did not complete (${(error as Error).message}). Nothing was added to the media library; try again.`);
+          throw new MetaToolkitRefusal(`The upload did not complete (${(error as Error).message}). Nothing was added to the media library; try again.`, xAdsFailureReason(error));
         }
       } finally {
         stream.close();
@@ -1105,10 +1154,11 @@ async function uploadXMedia(
           success: false, op, id: mediaKey, media_key: mediaKey, verification: 'UNCONFIRMED' as WriteVerification,
           message: `X did not give a definite answer adding ${mediaKey} to the media library (${(error as Error).message}); it may already be there.`,
           next_step: `Re-check (it never adds the file twice): ${recheck(mediaKey)}.`,
+          ...xAdsFailureReason(error),
         };
       }
       throw new MetaToolkitRefusal(`X processed the ${noun} as media_key ${mediaKey} but would not add it to the account media library: ${(error as Error).message}. `
-        + `Nothing needs uploading again; re-check later with ${recheck(mediaKey)}.`);
+        + `Nothing needs uploading again; re-check later with ${recheck(mediaKey)}.`, xAdsFailureReason(error));
     }
   }
 

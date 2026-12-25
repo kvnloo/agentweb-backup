@@ -3,33 +3,43 @@ import axios from 'axios';
 import { parseBusinessUseCaseUsage } from './metaBusinessUsage';
 
 export const META_TOOLKIT_BUC_THRESHOLD_PCT = 90;
-export const META_TOOLKIT_MAX_BACKOFF_MS = 30_000;
+/** Under 30 seconds, so a client that gives up at 30 still gets the answer instead of calling again (ENG-3680). */
+export const META_TOOLKIT_MAX_BACKOFF_MS = 20_000;
 const context = new AsyncLocalStorage<{
-  write: boolean; writeSent?: boolean; retried: boolean; limited?: ReturnType<typeof limitedResult>;
+  write: boolean; writeSent?: boolean; writeAccepted?: boolean; retried: boolean; limited?: ReturnType<typeof limitedResult>;
   sleep: (ms: number) => Promise<void>;
 }>();
-function limitedResult(minutes: number) {
-  return { success: false, rate_limited: true, estimated_time_to_regain_access: minutes,
+/** Meta's HTTP status for a limited call. A symbol, so it stays out of the JSON answer the agent gets (ENG-3638). */
+export const META_LIMITED_STATUS = Symbol('metaLimitedStatus');
+function limitedResult(minutes: number, status?: number) {
+  return { ...(status && status >= 400 ? { [META_LIMITED_STATUS]: status } : {}), success: false, rate_limited: true, estimated_time_to_regain_access: minutes,
     retryAfterSeconds: Math.ceil(minutes * 60),
     message: `Meta rate limited this call. Estimated time to regain access: ${minutes} minute(s). Retry later.` };
 }
+function refusedForLimit(data: { error?: { code?: unknown } } | undefined, status?: number) {
+  const code = Number(data?.error?.code);
+  return [4, 17, 32, 613].includes(code) || (code >= 80000 && code <= 80014) || status === 429;
+}
 function signal(headers: any, data: any, status?: number) {
   const usage = parseBusinessUseCaseUsage({ headers: { get: (name) => headers?.get?.(name) ?? headers?.[name] ?? null } });
-  const code = Number(data?.error?.code);
   if (!(usage && Math.max(usage.callCountPct, usage.totalCpuTimePct, usage.totalTimePct) >= META_TOOLKIT_BUC_THRESHOLD_PCT)
-      && ![4, 17, 32, 613].includes(code) && !(code >= 80000 && code <= 80014) && status !== 429) return;
+      && !refusedForLimit(data, status)) return;
   const estimate = usage?.estimatedMinutesToRegainAccess;
-  return limitedResult(typeof estimate === 'number' && Number.isFinite(estimate) && estimate >= 0 ? estimate : 1);
+  return limitedResult(typeof estimate === 'number' && Number.isFinite(estimate) && estimate >= 0 ? estimate : 1, status);
 }
-async function retryAllowed(headers: any, data: any, status?: number, method = 'get'): Promise<boolean> {
+async function retryAllowed(headers: any, data: any, status?: number, mutating = false): Promise<boolean> {
   const state = context.getStore();
   if (!state) return false;
+  // ENG-3745: once a change was sent, high usage alone is no refusal. Meta's answer, with the new ID or the real error, is kept.
+  if ((state.writeSent || mutating) && !refusedForLimit(data, status)) {
+    if (mutating && status !== undefined && status < 400) state.writeAccepted = true;
+    return false;
+  }
   const limited = signal(headers, data, status);
   if (!limited) return false;
-  const nonGet = method.toUpperCase() !== 'GET';
-  const write = state.write || nonGet;
+  const write = state.write || mutating;
   // Warn only when a mutating request actually reached Meta; a throttled preview read changed nothing.
-  state.limited = state.writeSent || nonGet
+  state.limited = state.writeSent || mutating
     ? { ...limited, message: `${limited.message} This write was not retried and may have executed; verify its state before trying again.` }
     : limited;
   if (write || state.retried) throw new Error(limited.message);
@@ -39,20 +49,29 @@ async function retryAllowed(headers: any, data: any, status?: number, method = '
   return true;
 }
 function graph(url?: string) { try { return new URL(url ?? '').hostname === 'graph.facebook.com'; } catch { return false; } }
+/** Meta starts an insights report with a POST that changes nothing in the account, so it counts as a read (ENG-3680). */
+function startsReport(method = 'get', url = '') {
+  return method.toUpperCase() === 'POST' && /^\/v[\d.]+\/(act_)?\d+\/insights\/?$/.test(new URL(url).pathname);
+}
+function mutates(method = 'get', url = '') { return method.toUpperCase() !== 'GET' && !startsReport(method, url); }
+/** Whether to send an axios request again. A report that Meta accepted is not started twice because usage is high. */
+async function axiosRetry(config: { method?: string; url?: string }, response?: { headers?: unknown; data?: { error?: { code?: unknown } }; status?: number }) {
+  if (!graph(config.url) || (startsReport(config.method, config.url) && !refusedForLimit(response?.data, response?.status))) return false;
+  return retryAllowed(response?.headers, response?.data, response?.status, mutates(config.method, config.url));
+}
 /** Attach toolkit backoff to an axios instance; requests outside toolkit context are untouched. */
 export function attachMetaToolkitBackoff<T extends typeof axios | ReturnType<typeof axios.create>>(client: T): T {
   client.interceptors.request.use(config => {
     const state = context.getStore();
     if (state?.limited && graph(config.url)) throw new Error(state.limited.message);
-    if (state && graph(config.url) && (config.method ?? 'get').toUpperCase() !== 'GET') state.writeSent = true;
+    if (state && graph(config.url) && mutates(config.method, config.url)) state.writeSent = true;
     return config;
   });
   client.interceptors.response.use(async response => {
-    if (graph(response.config.url) && await retryAllowed(response.headers, response.data, response.status, response.config.method)) return client.request(response.config);
+    if (await axiosRetry(response.config, response)) return client.request(response.config);
     return response;
   }, async error => {
-    const response = error?.response;
-    if (graph(error?.config?.url) && await retryAllowed(response?.headers, response?.data, response?.status, error.config.method)) return client.request(error.config);
+    if (error?.config && await axiosRetry(error.config, error.response)) return client.request(error.config);
     throw error;
   });
   return client;
@@ -64,22 +83,29 @@ if (typeof axios?.interceptors?.request?.use === 'function' && typeof axios.inte
   attachMetaToolkitBackoff(axios);
 }
 
-/** Toolkit fetch path bypasses the legacy helper's independent retry budget. */
-export async function toolkitMetaFetch(url: string): Promise<Response> {
+/**
+ * Toolkit fetch path bypasses the legacy helper's independent retry budget.
+ * `timeoutMs` applies to each try. `onlyRefusals` keeps a good answer that comes with high usage in its header.
+ */
+export async function toolkitMetaFetch(url: string, options: { timeoutMs?: number; onlyRefusals?: boolean } = {}): Promise<Response> {
   const limited = context.getStore()?.limited;
   if (limited && graph(url)) throw new Error(limited.message);
-  const response = await fetch(url);
+  const response = await (options.timeoutMs ? fetch(url, { signal: AbortSignal.timeout(options.timeoutMs) }) : fetch(url));
   if (!context.getStore() || !graph(url)) return response;
   let data: any;
   try { data = await response.clone().json(); } catch { /* Header/status still usable. */ }
-  if (await retryAllowed(response.headers, data, response.status)) return toolkitMetaFetch(url);
+  if (options.onlyRefusals && !refusedForLimit(data, response.status)) return response;
+  if (await retryAllowed(response.headers, data, response.status)) return toolkitMetaFetch(url, options);
   return response;
 }
 export function inMetaToolkitBackoffContext() { return !!context.getStore(); }
+/** ENG-3673: the rate limit that will be this call's answer, whatever the handler made of the error. */
+export function metaToolkitLimit() { return context.getStore()?.limited; }
 export async function withMetaToolkitBackoff<T>(write: boolean, sleep: ((ms: number) => Promise<void>) | undefined, run: () => Promise<T>) {
-  const state = { write, retried: false, sleep: sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))), limited: undefined as ReturnType<typeof limitedResult> | undefined };
+  const state = { write, retried: false, writeAccepted: false, sleep: sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))), limited: undefined as ReturnType<typeof limitedResult> | undefined };
   return context.run(state, async () => {
-    try { const result = await run(); return state.limited ?? result; }
+    // ENG-3745: when Meta accepted a change and limited what came after it, the tool's own answer names the change and its ID.
+    try { const result = await run(); return state.writeAccepted ? result : state.limited ?? result; }
     catch (error) { if (state.limited) return state.limited; throw error; }
   });
 }

@@ -17,7 +17,8 @@
  *    redactLinkedInText.
  */
 import { LinkedInConnectionError } from '../services/linkedInAdsCredentials';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { withLinkedInRequestTimeout } from '../services/linkedInRequestTimeout';
+import { MetaToolkitRefusal, type PlatformFailure } from './metaToolkitErrors';
 
 export const LINKEDIN_ALLOWLIST_PATTERN = /not configured to access the related advertiser account/i;
 
@@ -34,16 +35,22 @@ export interface LinkedInCallResult {
 
 /**
  * Classify a failed linkedInAdsService result. A failure with no definite answer (no response, 5xx,
- * 408) is `outcome_unknown`: a write may have applied, so it is UNCONFIRMED, never "did not apply".
+ * 408, or a 2xx whose answer stopped halfway) is `outcome_unknown`: a write may have applied, so it is UNCONFIRMED, never "did not apply".
  */
 export function classifyLinkedInFailure(result: LinkedInCallResult): LinkedInFailureKind {
   const status = result.status;
   if (status === 403 && LINKEDIN_ALLOWLIST_PATTERN.test(result.error ?? '')) return 'not_enabled';
   if (status === 429) return 'rate_limited';
   if (status === 401) return 'unauthorized';
-  if (status === undefined || status === 0 || status >= 500 || status === 408) return 'outcome_unknown';
+  if (status === undefined || status < 300 || status >= 500 || status === 408) return 'outcome_unknown';
   return 'rejected';
 }
+
+/** ENG-3634: why LinkedIn failed a call, as the short code and HTTP status a failed-call row holds. Never LinkedIn's text. */
+export const linkedInFailureReason = (result: LinkedInCallResult): PlatformFailure => ({
+  // A success without what was asked for is no usable answer.
+  errorCode: result.success ? 'outcome_unknown' : classifyLinkedInFailure(result), code: result.status || undefined,
+});
 
 /** Read mode (ZOMA_LINKEDIN_ADS_ENABLED=read): changes are not offered at all. */
 export const LINKEDIN_WRITES_NOT_AVAILABLE =
@@ -63,7 +70,7 @@ export const linkedInReconnectMessage = (changedNothing: boolean) =>
 /** The saved login was refused. `loginGone`: LinkedIn said so definitely, so the gateway may mark the connection. */
 export class LinkedInReconnectRefusal extends MetaToolkitRefusal {
   constructor(changedNothing: boolean, readonly loginGone: boolean) {
-    super(linkedInReconnectMessage(changedNothing));
+    super(linkedInReconnectMessage(changedNothing), { errorCode: 'unauthorized', code: 401 });
   }
 }
 
@@ -77,6 +84,7 @@ export function linkedInRateLimitedResult(what: string, changedNothing: boolean,
   return {
     success: false as const,
     error_type: 'rate_limited' as const,
+    code: 429,
     retry_after_seconds: retryAfterSeconds,
     message:
       `LinkedIn is rate limiting this app right now, so ${what} was not done${changedNothing ? ' and nothing was changed' : ''}. ` +
@@ -99,6 +107,7 @@ export function linkedInNotEnabledReadResult(endpoint: string) {
   return {
     success: false as const,
     error_type: 'ad_account_not_enabled' as const,
+    code: 403,
     endpoint,
     reporting_available: true,
     message: linkedInReadNotEnabled(endpoint),
@@ -158,22 +167,23 @@ export async function callLinkedIn<T extends LinkedInCallResult>(
   // never retried (a second POST) and never told to the customer as "nothing was changed".
   const writeRejected = (r: T) => !r.success && r.status === 401 && r.errorType === undefined;
   const mayThrow = (opts.unauthorized ?? 'throw') === 'throw';
-  let result = await fn(session.accessToken);
+  const call = () => withLinkedInRequestTimeout(() => fn(session.accessToken));
+  let result = await call();
   if (writeRejected(result) && !session.freshToken && session.renewToken && mayThrow) {
     try {
       session.accessToken = await session.renewToken();
     } catch (error) {
       if (!(error instanceof LinkedInConnectionError)) throw error;
       if (error.kind === 'reconnect') throw new LinkedInReconnectRefusal(opts.changedNothing ?? false, error.loginGone);
-      throw new MetaToolkitRefusal(error.message);
+      throw new MetaToolkitRefusal(error.message, { errorCode: 'login_temporary' });
     }
     session.freshToken = true;
-    result = await fn(session.accessToken);
+    result = await call();
   }
   if (writeRejected(result) && session.freshToken) {
     console.warn('[linkedin-ads-toolkit] 401 on a freshly minted token; retrying once');
     await (session.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(session.authRetryDelayMs ?? LINKEDIN_AUTH_RETRY_DELAY_MS);
-    result = await fn(session.accessToken);
+    result = await call();
   }
   if (writeRejected(result) && mayThrow) {
     // A token that can be renewed, or was minted moments ago, may be refused while the login is fine.

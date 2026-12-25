@@ -31,6 +31,7 @@ import {
   type MetaToolkitGatewayDeps,
 } from '../mcp/metaToolkitGateway';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitManifest';
+import { RateLimiter } from '../middleware/rateLimiter';
 
 const NOW = Date.parse('2026-12-18T00:00:00Z');
 const KEY_TOKEN = 'aw_fixture';
@@ -163,16 +164,40 @@ describe('ENG-3452 API key expiry boundary', () => {
 
 describe('ENG-3452 per-credential rate limit', () => {
   it.each([
-    ['API key with its own limit', KEY_TOKEN, { validateApiKey: jest.fn().mockResolvedValue({ userId: 'user-key', keyId: 'key-1', rateLimitPerMin: 7 }) }, 'meta-toolkit:key:key-1', 7],
-    ['API key with no limit set', KEY_TOKEN, {}, 'meta-toolkit:key:key-1', META_TOOLKIT_OAUTH_MAX_PER_MINUTE],
-    ['Zoma token', ZOMA_TOKEN, {}, 'meta-toolkit:zoma:ztok-1', META_TOOLKIT_OAUTH_MAX_PER_MINUTE],
-    ['OAuth token', OAUTH_TOKEN, {}, 'meta-toolkit:oauth:user-oauth', META_TOOLKIT_OAUTH_MAX_PER_MINUTE],
-  ])('%s is counted once in its own bucket', async (_label, token, overrides, bucket, limit) => {
+    ['API key with its own limit', KEY_TOKEN, { validateApiKey: jest.fn().mockResolvedValue({ userId: 'user-key', keyId: 'key-1', rateLimitPerMin: 7 }) }, 'key:key-1', 7],
+    ['API key with no limit set', KEY_TOKEN, {}, 'key:key-1', META_TOOLKIT_OAUTH_MAX_PER_MINUTE],
+    ['Zoma token', ZOMA_TOKEN, {}, 'zoma:ztok-1', META_TOOLKIT_OAUTH_MAX_PER_MINUTE],
+    ['OAuth token', OAUTH_TOKEN, {}, 'oauth:user-oauth', META_TOOLKIT_OAUTH_MAX_PER_MINUTE],
+  ])('%s is counted once in its own bucket', async (_label, token, overrides, credential, limit) => {
     const { raw, deps } = gateway(overrides);
     await authenticateMetaToolkitCaller(`Bearer ${token}`, deps);
     expect(raw.rateLimiter.check).toHaveBeenCalledTimes(1);
-    expect(raw.rateLimiter.check).toHaveBeenCalledWith(bucket, limit);
+    expect(raw.rateLimiter.check).toHaveBeenCalledWith(`meta-toolkit:connect:${credential}`, limit);
+
+    raw.rateLimiter.check.mockClear();
+    await handleMetaToolkitCall({ authorization: `Bearer ${token}`, toolName: 'list_meta_ads_campaigns', args: {} }, deps);
+    expect(raw.rateLimiter.check).toHaveBeenCalledTimes(1);
+    expect(raw.rateLimiter.check).toHaveBeenCalledWith(`meta-toolkit:call:${credential}`, limit);
   });
+
+  // ENG-3610: 30 agent sessions opened in one minute (initialize + tools/list each) used up all 60 requests, and tool calls were refused.
+  it.each([['API key', KEY_TOKEN], ['Zoma token', ZOMA_TOKEN], ['OAuth token', OAUTH_TOKEN]])(
+    '%s: opening sessions up to the limit leaves every tool call, and the other way round',
+    async (_label, token) => {
+      const limiter = new RateLimiter();
+      try {
+        const { deps } = gateway({ rateLimiter: limiter });
+        const connect = () => authenticateMetaToolkitCaller(`Bearer ${token}`, deps);
+        const call = () => handleMetaToolkitCall({ authorization: `Bearer ${token}`, toolName: 'list_meta_ads_campaigns', args: {} }, deps);
+        for (let i = 0; i < META_TOOLKIT_OAUTH_MAX_PER_MINUTE; i++) await connect();
+        await expect(connect()).rejects.toMatchObject({ status: 429 });
+        for (let i = 0; i < META_TOOLKIT_OAUTH_MAX_PER_MINUTE; i++) await call();
+        await expect(call()).rejects.toMatchObject({ status: 429, message: 'Rate limit exceeded for this credential. Try again shortly.' });
+      } finally {
+        limiter.destroy();
+      }
+    },
+  );
 
   it('the shared ceiling is 60 a minute', () => {
     expect(META_TOOLKIT_OAUTH_MAX_PER_MINUTE).toBe(60);

@@ -18,6 +18,9 @@ export const EVT_MCP_WRITE_EXECUTED = 'mcp_write_executed';
 /** ENG-3130: a call that failed in-band. Audit only: never counted as a tool call and never billed. */
 export const EVT_MCP_TOOL_FAILED = 'mcp_tool_failed';
 
+/** A call that was refused or broke before it was metered (it answered with an error). Its own type, so what `mcp_tool_failed` means is unchanged. Never usage, never billed. */
+export const EVT_MCP_TOOL_REFUSED = 'mcp_tool_refused';
+
 export type McpAuthMethod = 'api_key' | 'oauth' | 'internal_token' | 'zoma_token' | 'unknown';
 export type McpClientType =
   | 'claude_ai'
@@ -111,6 +114,9 @@ export interface McpWriteExecutedInput extends McpToolUseInput {
   objectId?: string;
   /** ENG-2902: create | edit | pause | approve (status→ACTIVE go-live); scoreboard input. */
   writeKind?: string;
+  /** ENG-3645: why a change was not confirmed, as in a failed-call row. Never the platform's text. */
+  errorCode?: string;
+  httpStatus?: number;
 }
 
 export interface McpUserUsage {
@@ -358,21 +364,22 @@ export async function recordMcpToolUse(
  * ENG-3130: audit row for a call that finished but reported failure in-band (`success:false`).
  * Same table and key shape as tool use, but a different event type: it is not in
  * MCP_USAGE_EVENT_TYPES and `getMcpUserUsage` counts only `mcp_tool_used`, so a failed call is
- * never counted as usage and never billed. Tool name, platform and client only, no arguments or
- * error text (they can hold ad copy and ids).
+ * never counted as usage and never billed. Tool name, platform, client and the result's short error
+ * code only, no arguments or error text (they can hold ad copy and ids).
  */
 export async function recordMcpToolFailed(
-  input: McpToolUseInput,
+  input: McpToolUseInput & { errorCode?: string; httpStatus?: number },
   store: McpUsageEventStore = defaultStore,
+  eventType: typeof EVT_MCP_TOOL_FAILED | typeof EVT_MCP_TOOL_REFUSED = EVT_MCP_TOOL_FAILED,
 ): Promise<boolean> {
   if (!input.userId) return false;
 
   const ts = (input.now ?? new Date()).toISOString();
   const item = eventItem({
-    eventType: EVT_MCP_TOOL_FAILED,
+    eventType,
     subjectId: input.userId,
     ts,
-    tsSession: `${ts}#${input.userId}#${EVT_MCP_TOOL_FAILED}#${Math.random().toString(36).slice(2, 10)}`,
+    tsSession: `${ts}#${input.userId}#${eventType}#${Math.random().toString(36).slice(2, 10)}`,
     dimensions: {
       product: normalizeProduct(input.product),
       outcome: 'failed',
@@ -384,6 +391,8 @@ export async function recordMcpToolFailed(
       toolName: input.toolName,
       userAgent: cleanString(input.userAgent),
       platform: cleanString(input.platform),
+      errorCode: input.errorCode,
+      httpStatus: input.httpStatus,
     },
   });
 
@@ -422,6 +431,8 @@ export async function recordMcpWriteExecuted(
       verification: input.verification,
       objectId: cleanString(input.objectId),
       writeKind: cleanString(input.writeKind),
+      errorCode: input.errorCode,
+      httpStatus: input.httpStatus,
     },
   });
   await store.put(item);
@@ -763,6 +774,23 @@ const MCP_USAGE_EVENT_TYPES = new Set([
   EVT_MCP_TOOL_USED,
   EVT_MCP_FIRST_TOOL_USED,
 ]);
+
+/** Rows in this table never expire, so a client that retries a refused call in a loop must not write one for each. */
+export const REFUSED_ROWS_PER_ACCOUNT_PER_DAY = 50;
+let refusedToday = { day: '', byAccount: new Map<string, number>() };
+/**
+ * One row for a call that answered with an error before it was metered: the tool, the caller and the kind of refusal, never its text.
+ * At most REFUSED_ROWS_PER_ACCOUNT_PER_DAY for each account, on each server; later ones that day are not stored or counted.
+ */
+export async function recordMcpToolRefused(input: McpToolUseInput & { errorCode?: string }, store: McpUsageEventStore = defaultStore): Promise<boolean> {
+  if (!input.userId) return false;
+  const day = (input.now ?? new Date()).toISOString().slice(0, 10);
+  if (refusedToday.day !== day) refusedToday = { day, byAccount: new Map() };
+  const count = refusedToday.byAccount.get(input.userId) ?? 0;
+  if (count >= REFUSED_ROWS_PER_ACCOUNT_PER_DAY) return false;
+  refusedToday.byAccount.set(input.userId, count + 1);
+  return recordMcpToolFailed(input, store, EVT_MCP_TOOL_REFUSED);
+}
 
 async function recordMcpUserEvent(
   eventType: typeof EVT_MCP_OAUTH_AUTHORIZED | typeof EVT_MCP_OAUTH_TOKEN_ISSUED,

@@ -15,7 +15,8 @@
  * Every write is read back from the study node and compared field by field; only CONFIRMED is success.
  */
 import { getJwtSecret } from '../config/jwt';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
+import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { explainMetaError } from './metaToolkitDiagnostics';
 import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
@@ -178,7 +179,7 @@ function graphRefusal(error: any, doing: string): MetaToolkitRefusal {
       if (explained?.known && typeof explained.action === 'string') hint = ` ${explained.action}`;
     }
   } catch { /* explainer is advisory */ }
-  return new MetaToolkitRefusal(`Could not ${doing}: ${metaMessage(error)}.${hint} Nothing was changed.`);
+  return new MetaToolkitRefusal(`Could not ${doing}: ${metaMessage(error)}.${hint} Nothing was changed.`, metaFailureReason(error));
 }
 
 interface CellSpec { name: string; treatment_percentage: number; campaign_ids: string[] }
@@ -256,27 +257,36 @@ export async function runMetaExperimentWriteTool(
     }
     return out;
   };
+  /** The account's studies, page by page. */
+  const studyPages = async function* (fields: string) {
+    let after: string | undefined;
+    const seen = new Set<string>();
+    for (let page = 0; page < 50; page += 1) {
+      const res = await get(`${account}/ad_studies`, { fields, limit: '100', ...(after ? { after } : {}) });
+      // ENG-3543: no list is a failed read, not "no campaign is in a study" or "not this account's study".
+      requireMetaRows(res, 'Could not read from Meta: Meta request failed. Nothing was changed.');
+      yield res;
+      const next = res?.paging?.next ? res?.paging?.cursors?.after : undefined;
+      if (typeof next !== 'string' || !next || seen.has(next)) return;
+      seen.add(next); after = next;
+    }
+  };
   /** Campaigns already in a running or scheduled study on this account. */
   const campaignsInStudies = async () => {
     const nowS = Math.floor(deps.now() / 1000);
     const busy = new Map<string, string>();
-    const studies = await get(`${account}/ad_studies`, { fields: 'id,end_time,cells{campaigns}', limit: '100' });
-    for (const s of list(studies)) {
-      const end = Date.parse(String(s?.end_time ?? '')) / 1000;
-      if (Number.isFinite(end) && end <= nowS) continue;
-      for (const cell of list(s?.cells)) for (const camp of list(cell?.campaigns)) busy.set(String(camp?.id ?? camp), String(s.id));
+    for await (const studies of studyPages('id,end_time,cells{campaigns}')) {
+      for (const s of list(studies)) {
+        const end = Date.parse(String(s?.end_time ?? '')) / 1000;
+        if (Number.isFinite(end) && end <= nowS) continue;
+        for (const cell of list(s?.cells)) for (const camp of list(cell?.campaigns)) busy.set(String(camp?.id ?? camp), String(s.id));
+      }
     }
     return busy;
   };
   const ownedStudy = async (studyId: string) => {
-    let after: string | undefined;
-    const seen = new Set<string>();
-    for (let page = 0; page < 50; page += 1) {
-      const owned = await get(`${account}/ad_studies`, { fields: 'id', limit: '100', ...(after ? { after } : {}) });
+    for await (const owned of studyPages('id')) {
       if (list(owned).some((s: any) => String(s?.id) === studyId)) return;
-      const next = owned?.paging?.next ? owned?.paging?.cursors?.after : undefined;
-      if (typeof next !== 'string' || !next || seen.has(next)) break;
-      seen.add(next); after = next;
     }
     throw new MetaToolkitRefusal(`Study ${studyId} is not in the selected ad account. Nothing was changed.`);
   };
@@ -332,10 +342,12 @@ export async function runMetaExperimentWriteTool(
     if (args.name !== undefined && (typeof args.name !== 'string' || !args.name.trim() || args.name.length > 200)) throw new MetaToolkitRefusal('name must be 1-200 characters.');
     if (args.description !== undefined && (typeof args.description !== 'string' || args.description.length > 1000)) throw new MetaToolkitRefusal('description must be a string up to 1000 characters.');
     const window = parseWindow(args, nowS, false);
-    if (window.start_time === undefined && window.end_time !== undefined) {
-      const start = Date.parse(String(before?.start_time ?? '')) / 1000;
-      if (Number.isFinite(start)) {
-        const d = window.end_time - start;
+    if (window.start_time !== undefined || window.end_time !== undefined) {
+      // The side that is not being changed comes from the study itself.
+      const start = window.start_time ?? Date.parse(String(before?.start_time ?? '')) / 1000;
+      const end = window.end_time ?? Date.parse(String(before?.end_time ?? '')) / 1000;
+      if (Number.isFinite(start) && Number.isFinite(end)) {
+        const d = end - start;
         if (d < MIN_DURATION_S || d > MAX_DURATION_S) throw new MetaToolkitRefusal('A study must run 4 to 90 days (end_time - start_time).');
       }
     }
@@ -400,8 +412,8 @@ export async function runMetaExperimentWriteTool(
     } catch (error: any) {
       const unknown = error?.outcomeUnknown === true || (error?.outcomeUnknown === undefined && !error?.metaError);
       return unknown
-        ? { success: false, verification: 'UNCONFIRMED' as WriteVerification, id: studyId ?? null, message: `UNCONFIRMED: the ${what} failed without a definite answer from Meta (${metaMessage(error)}). Check ads_experiment_list_tests before retrying.` }
-        : { status: 'FAILED', success: false, id: studyId ?? null, message: graphRefusal(error, `apply the ${what}`).message.replace(' Nothing was changed.', ' Meta refused it; nothing was changed.') };
+        ? { success: false, verification: 'UNCONFIRMED' as WriteVerification, id: studyId ?? null, message: `UNCONFIRMED: the ${what} failed without a definite answer from Meta (${metaMessage(error)}). Check ads_experiment_list_tests before retrying.`, ...unansweredChangeReason(error) }
+        : { status: 'FAILED', success: false, id: studyId ?? null, message: graphRefusal(error, `apply the ${what}`).message.replace(' Nothing was changed.', ' Meta refused it; nothing was changed.'), ...metaFailureReason(error) };
     }
     if (!id) return { success: false, verification: 'UNCONFIRMED' as WriteVerification, id: null, message: `UNCONFIRMED: Meta accepted the ${what} but returned no study id. Check ads_experiment_list_tests before retrying.` };
     let verification: WriteVerification;

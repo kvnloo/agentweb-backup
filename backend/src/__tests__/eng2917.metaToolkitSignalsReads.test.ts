@@ -50,8 +50,8 @@ describe('ENG-2917 signals reads', () => {
   });
   it('passes stats aggregation and time range', async () => {
     const get = jest.fn().mockResolvedValue({ data: { data: [{ id: '456' }] } });
-    await executeSignalsRead('ads_get_dataset_stats', { pixel_id: '456', aggregation: 'event', start_time: '123', end_time: '234' }, credentials, { get } as any);
-    expect(get.mock.calls[1][1].params).toEqual({ access_token: 'secret', aggregation: 'event', start_time: '123', end_time: '234' });
+    await executeSignalsRead('ads_get_dataset_stats', { pixel_id: '456', aggregation: 'event', start_time: '1767139200', end_time: '1767225600' }, credentials, { get } as any);
+    expect(get.mock.calls[1][1].params).toEqual({ access_token: 'secret', aggregation: 'event', start_time: '1767139200', end_time: '1767225600' });
   });
   it('paginates ownership with cursors rather than untrusted next URLs', async () => {
     const get = jest.fn().mockResolvedValueOnce({ data: { data: [], paging: { next: 'https://untrusted.invalid', cursors: { after: 'next-page' } } } }).mockResolvedValue({ data: { data: [{ id: '456' }] } });

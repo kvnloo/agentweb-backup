@@ -170,6 +170,15 @@ describe('GET /connected-accounts — HubSpot revoked refresh token', () => {
     expect(await listAccounts()).toMatchObject({ status, expiry_message: message });
   });
 
+  // ENG-3624: Meta has no refresh token, and its stored end date can still be weeks away.
+  it.each([[true, 'disconnected', 'Disconnected — please reconnect'], [undefined, 'active', 'Expires in 30 days']])('Meta with needs_reconnect=%s reads %s', async (flag, status, message) => {
+    (connectedAccountsDb.getAccountsWithOwnerIncludingOrgShared as jest.Mock).mockResolvedValue([
+      { ...hubspotAccount({ needs_reconnect: flag, account_type: 'ad_account', refresh_token: undefined, token_expires_at: Date.now() + 20 * 86_400_000 }), platform: 'meta' },
+    ]);
+
+    expect(await listAccounts()).toMatchObject({ status, expiry_message: message });
+  });
+
   /*
    * Scope guard: the flag is read per-platform, so the new branch must not fire for a
    * provider that merely carries the same key.

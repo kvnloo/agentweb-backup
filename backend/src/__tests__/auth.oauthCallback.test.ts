@@ -58,6 +58,15 @@ describe('OAuth Callback - Customer Role Addition for Invited Users', () => {
     return doneFn;
   };
 
+  it('refuses a frozen account with the answer a password login gives, and writes nothing (ENG-3620)', async () => {
+    mockUserDb.getUserByEmail.mockResolvedValue({ userId: 'u1', email: 'frozen@company.com', roles: ['customer'], isActive: false } as any);
+    const done = createMockDone();
+    await googleCallback(createMockRequest() as Request, 'access', 'refresh', createMockProfile('frozen@company.com'), done);
+    expect(done).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 403, code: 'account_deactivated' }), null);
+    expect(mockUserDb.updateUser).not.toHaveBeenCalled();
+    expect(mockJwt.sign).not.toHaveBeenCalled();
+  });
+
   it('should sign OAuth token with 90d expiration', async () => {
     const email = 'partner@example.com';
     const existingUser = {
