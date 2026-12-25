@@ -209,7 +209,13 @@ export function assertGoogleToolkitCall(name: string, args: any): void {
   if (args?.override_tracking_check !== undefined || args?.tracking_override_token !== undefined) {
     throw new MetaToolkitRefusal('override_tracking_check is not available to external Google Ads toolkit callers.');
   }
-  if (name === 'call_google_ads_reporting_api') return;
+  if (name === 'call_google_ads_reporting_api') {
+    // ENG-3723: `since` or `campaign_id` was ignored, so the answer covered other days or every campaign. Empty values change nothing.
+    const known = googleAdsToolRegistry.getTool(name)?.definition.inputSchema.properties ?? {};
+    const unknown = Object.keys(args ?? {}).filter((key) => !Object.prototype.hasOwnProperty.call(known, key) && ![undefined, null, '', false].includes(args[key]));
+    if (unknown.length) throw new MetaToolkitRefusal(`${name} does not take ${unknown.join(', ')}.`);
+    return;
+  }
   const entity = String(args?.entity_type ?? '');
   const action = String(args?.action ?? '');
   if (ownActions(GOOGLE_READ_ACTIONS, entity).includes(action)) return;
