@@ -52,6 +52,11 @@ it('stays a failure when only campaigns of another type run', async () => {
   expect(await check([campaign('9', 'PERFORMANCE_MAX')])).toMatchObject({ success: false, serving_state: 'UNVERIFIED' });
 });
 
+it('stays a failure when the budget of the Performance Max campaign is missing from the answer', async () => {
+  const { campaignBudget: _missing, ...noBudget } = campaign('9', 'PERFORMANCE_MAX');
+  expect(await check([campaign('1', 'SEARCH'), noBudget])).toMatchObject({ success: false, serving_state: 'UNVERIFIED' });
+});
+
 it('stays a failure when a read of the Search campaign fails', async () => {
   expect(await check([campaign('1', 'SEARCH'), campaign('8', 'SEARCH', 'PAUSED'), campaign('9', 'PERFORMANCE_MAX')], { ad_group_ad: new Error('PERMISSION_DENIED') }))
     .toMatchObject({ success: false, serving_state: 'UNVERIFIED' });

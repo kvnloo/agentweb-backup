@@ -261,8 +261,11 @@ const servingFields = (state: string) => ({ serving_state: state, serving: state
 function servingOfCheckedCampaigns(report: any) {
   const campaigns: any[] = Array.isArray(report.campaigns) ? report.campaigns : [];
   const checked = campaigns.filter((c) => c?.state && c.state !== 'UNVERIFIED');
-  const others = campaigns.filter((c) => !checked.includes(c)).map((c) => ({ campaign_id: c?.campaignId, type: c?.campaign?.advertisingChannelType }));
-  if (report.failure || !checked.length || others.some((c) => typeof c.type !== 'string' || c.type === 'SEARCH')) return undefined;
+  const unchecked = campaigns.filter((c) => !checked.includes(c));
+  // The reason getServingChainStatus gives a campaign that isn't Search; any other one means a read or its data was incomplete.
+  const onlyUnsupported = unchecked.every((c) => c?.blockers?.[0]?.reason === 'Unsupported campaign type: Search only');
+  if (report.failure || !checked.length || !onlyUnsupported) return undefined;
+  const others = unchecked.map((c) => ({ campaign_id: c.campaignId, type: c.campaign?.advertisingChannelType }));
   const state = ['DELIVERING', 'READY'].find((s) => checked.some((c) => c.state === s)) ?? checked[0].state;
   return {
     ...servingFields(state), not_checked: others,
