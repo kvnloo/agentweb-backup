@@ -276,6 +276,29 @@ describe('ENG-2913 post-launch edits', () => {
     expect(((await previewThenConfirm(deps, args)) as any).verification).toBe('CONFIRMED');
   });
 
+  it('ENG-3743: a targeting change is CONFIRMED when Meta answers with its own name for an interest id (production, 2026-12-25)', async () => {
+    const spec = (marketing: any[], ai: any[]) => ({ age_max: 55, age_min: 25, flexible_spec: [{ interests: marketing }, { interests: ai }], geo_locations: { countries: ['US'] }, publisher_platforms: ['facebook'] });
+    const sent = spec([{ id: '6003127206524', name: 'Digital marketing (marketing)' }, { id: '6003526234370', name: 'Online advertising (marketing)' }], [{ id: '6002898176962', name: 'Artificial intelligence (computing)' }]);
+    const kept = spec([{ id: '6003127206524', name: 'Digital marketing' }, { id: '6003526234370', name: 'Online advertising' }], [{ id: '6002898176962', name: 'Artificial intelligence' }]);
+    const other = spec([{ id: '6003127206524', name: 'Digital marketing' }, { id: '1', name: 'Online advertising (marketing)' }], [{ id: '6002898176962', name: 'Artificial intelligence' }]);
+    const prior = { id: '5', status: 'PAUSED', targeting: { geo_locations: { countries: ['US'] } } };
+    const verification = async (targeting: any) => {
+      const deps = makeDeps({ readBack: jest.fn().mockResolvedValueOnce(prior).mockResolvedValueOnce(prior).mockResolvedValue({ ...prior, targeting }) });
+      return ((await previewThenConfirm(deps, upd('AD_SET', { targeting: sent }, { ad_set_id: '5' }))) as any).verification;
+    };
+    expect(await verification(kept)).toBe('CONFIRMED');
+    expect(await verification(other)).toBe('MISMATCH');
+    expect(await verification({ ...kept, age_max: 65 })).toBe('MISMATCH');
+  });
+
+  it('ENG-3743: only the name of an item matched by id or key is ignored', () => {
+    const cities = (city: any) => ({ geo_locations: { cities: [city] } });
+    const sent = cities({ key: '777', name: 'New York, NY', radius: 10 });
+    expect(targetingApplied(sent, cities({ key: '777', name: 'New York', radius: 10 }))).toBe(true);
+    expect(targetingApplied(sent, cities({ key: '777', name: 'New York', radius: 25 }))).toBe(false);
+    expect(targetingApplied({ custom_locations: [{ name: 'Office' }] }, { custom_locations: [{ name: 'Shop' }] })).toBe(false);
+  });
+
   it('targetingApplied is containment, matching object lists by id', () => {
     expect(targetingApplied({ excluded_custom_audiences: [{ id: '1' }], age_min: 25 }, { excluded_custom_audiences: [{ id: '1', name: 'x' }], age_min: 25, age_max: 65 })).toBe(true);
     expect(targetingApplied({ excluded_custom_audiences: [{ id: '1' }] }, { excluded_custom_audiences: [{ id: '2' }] })).toBe(false);
