@@ -38,6 +38,7 @@ import { runZomaTool, ZomaNotReadyError } from './zomaOnboarding';
 import { googleToolkitEnabled, META_PROVIDER, resolveProviderAccount, type ConnectionRecovery } from './zomaProviders';
 import { validateZomaToken, ZOMA_TOKEN_PREFIX } from './zomaDeviceFlow';
 import { isMetaHealthTool, runMetaHealthTool } from './metaToolkitHealth';
+import { assertMetaAccountReadArgs } from './metaToolkitReadArgs';
 import { isMetaCatalogTool, runMetaCatalogTool } from './metaToolkitCatalogs';
 import { EXPERIMENT_WRITE_KIND, isMetaExperimentWrite, isMetaExperimentWriteTool, runMetaExperimentWriteTool } from './metaToolkitExperimentWrites';
 import { EVENT_SOURCE_WRITE_KIND, isMetaEventSourceTool, isMetaEventSourceWrite, runMetaEventSourceTool } from './metaToolkitEventSources';
@@ -1041,6 +1042,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
         || isMetaEventSourceWrite(request.toolName) || isMetaCatalogFeedWrite(request.toolName)
         || isMetaExperimentWrite(request.toolName) || isMetaBoostTool(request.toolName),
   );
+  assertMetaAccountReadArgs(request.toolName, args);
   // ENG-2921: the error explainer is pure (static table) and needs no ad account.
   if (request.toolName === 'ads_get_errors' || request.toolName === 'ads_get_help_article') {
     const result = request.toolName === 'ads_get_errors' ? explainMetaError(args) : getMetaHelpArticles(args);
