@@ -6,7 +6,7 @@ export const META_TOOLKIT_BUC_THRESHOLD_PCT = 90;
 /** Under 30 seconds, so a client that gives up at 30 still gets the answer instead of calling again (ENG-3680). */
 export const META_TOOLKIT_MAX_BACKOFF_MS = 20_000;
 const context = new AsyncLocalStorage<{
-  write: boolean; writeSent?: boolean; retried: boolean; waiting?: Promise<void>; limited?: ReturnType<typeof limitedResult>;
+  write: boolean; writeSent?: boolean; writeAccepted?: boolean; retried: boolean; waiting?: Promise<void>; limited?: ReturnType<typeof limitedResult>;
   sleep: (ms: number) => Promise<void>;
 }>();
 /** Meta's HTTP status for a limited call. A symbol, so it stays out of the JSON answer the agent gets (ENG-3638). */
@@ -30,6 +30,11 @@ function signal(headers: any, data: any, status?: number) {
 async function retryAllowed(headers: any, data: any, status?: number, mutating = false): Promise<boolean> {
   const state = context.getStore();
   if (!state) return false;
+  // ENG-3745: once a change was sent, high usage alone is no refusal. Meta's answer, with the new ID or the real error, is kept.
+  if ((state.writeSent || mutating) && !refusedForLimit(data, status)) {
+    if (mutating && status !== undefined && status < 400) state.writeAccepted = true;
+    return false;
+  }
   const limited = signal(headers, data, status);
   if (!limited) return false;
   const write = state.write || mutating;
@@ -102,9 +107,10 @@ export function inMetaToolkitBackoffContext() { return !!context.getStore(); }
 /** ENG-3673: the rate limit that will be this call's answer, whatever the handler made of the error. */
 export function metaToolkitLimit() { return context.getStore()?.limited; }
 export async function withMetaToolkitBackoff<T>(write: boolean, sleep: ((ms: number) => Promise<void>) | undefined, run: () => Promise<T>) {
-  const state = { write, retried: false, sleep: sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))), limited: undefined as ReturnType<typeof limitedResult> | undefined };
+  const state = { write, retried: false, writeAccepted: false, sleep: sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))), limited: undefined as ReturnType<typeof limitedResult> | undefined };
   return context.run(state, async () => {
-    try { const result = await run(); return state.limited ?? result; }
+    // ENG-3745: when Meta accepted a change and limited what came after it, the tool's own answer names the change and its ID.
+    try { const result = await run(); return state.writeAccepted ? result : state.limited ?? result; }
     catch (error) { if (state.limited) return state.limited; throw error; }
   });
 }

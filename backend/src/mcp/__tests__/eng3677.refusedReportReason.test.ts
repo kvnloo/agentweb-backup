@@ -98,7 +98,7 @@ it("a report that our own database stops, or that Zoma refuses, doesn't blame Me
   jest.spyOn(agentModeService as any, 'getMetaCredentials').mockRejectedValue(Object.assign(new Error('Too many requests'), { code: 'ThrottlingException', statusCode: 400 }));
   await report();
   await report({ time_range: { since: '2026-12-02', until: '2026-12-01' } });
-  expect(rows()).toEqual([[undefined, undefined], [undefined, undefined]]);
+  expect(rows()).toEqual([[undefined, undefined], ['invalid_args', undefined]]); // ENG-3693: the second one is Zoma's refusal
   expect(asked).toBe(0);
 });
 

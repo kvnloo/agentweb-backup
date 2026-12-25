@@ -313,6 +313,70 @@ describe('ENG-3142 X Ads guarded writes', () => {
     expect(x.writes).toHaveLength(0);
   });
 
+  describe('ENG-3713: start_time and end_time', () => {
+    const CREATES = {
+      CAMPAIGN: { entity_type: 'CAMPAIGN', action: 'CREATE', name: 'n', funding_instrument_id: 'fi1' },
+      LINE_ITEM: { entity_type: 'LINE_ITEM', action: 'CREATE', campaign_id: 'c2', name: 'n', objective: 'WEBSITE_CLICKS', daily_budget: 10 },
+    };
+
+    it.each([
+      ['a day that does not exist', '2027-02-30T09:00:00Z'],
+      ['29 February in a normal year', '2027-02-29T09:00:00+02:00'],
+      ['a date without a time on a day that does not exist', '2027-04-31'],
+      ['text that is not ISO 8601', 'March 5 2027'],
+      ['a day and month without leading zeros', '2027-3-5'],
+    ])('refuses %s in the preview, before reading or sending anything', async (_what, time) => {
+      const { d, x } = deps();
+      for (const create of Object.values(CREATES)) {
+        for (const field of ['start_time', 'end_time']) {
+          await expect(executeXAdsWrite('u1', { ...create, [field]: time }, session, 'USD', d)).rejects.toThrow(`${field} must be an ISO 8601 date-time.`);
+        }
+      }
+      expect(x.request).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['2027-03-05T09:00:00Z', '2027-03-05T09:00:00Z'],
+      ['2027-02-28T23:30:00-08:00', '2027-03-01T07:30:00Z'],
+      ['2028-02-29T09:00:00.000Z', '2028-02-29T09:00:00Z'],
+      ['2027-03-05', '2027-03-05T00:00:00Z'],
+    ])('sends %s as %s', (time, sent) => {
+      for (const create of Object.values(CREATES)) {
+        expect(validateXAdsWriteShape({ ...create, start_time: time, end_time: time }, 'USD').fields).toMatchObject({ start_time: sent, end_time: sent });
+      }
+    });
+  });
+
+  describe('ENG-3715: the CAMPAIGN CREATE preview shows the schedule that will be sent', () => {
+    const create = { entity_type: 'CAMPAIGN', action: 'CREATE', name: 'n', funding_instrument_id: 'fi1' };
+    const start = '2027-02-01T09:00:00Z';
+    const end = '2027-02-28T09:00:00Z';
+
+    it.each([
+      ['both times', { start_time: start, end_time: end }, `Schedule: starts ${start}, ends ${end}.`],
+      ['only a start', { start_time: start }, `Schedule: starts ${start}.`],
+      ['only an end', { end_time: end }, `Schedule: ends ${end}.`],
+      ['a time in another time zone, as it is sent', { end_time: '2027-02-27T23:30:00-08:00' }, 'Schedule: ends 2027-02-28T07:30:00Z.'],
+    ])('names %s', async (_what, times, line) => {
+      const { d } = deps();
+      const preview: any = await executeXAdsWrite('u1', { ...create, ...times }, session, 'USD', d);
+      expect(preview.preview.split('\n').filter((l: string) => l.startsWith('Schedule:'))).toEqual([line]);
+    });
+
+    it('has no schedule line without either time', async () => {
+      const { d } = deps();
+      const preview: any = await executeXAdsWrite('u1', create, session, 'USD', d);
+      expect(preview.preview).not.toMatch(/Schedule/);
+    });
+
+    it('sends only the times that were given', async () => {
+      const { d, x } = deps();
+      await previewThenConfirm({ ...create, end_time: end }, d);
+      expect(x.writes[0].query).toMatchObject({ end_time: end });
+      expect(x.writes[0].query).not.toHaveProperty('start_time');
+    });
+  });
+
   it('LINE_ITEM CREATE: PAUSED, automatic bid by default, targeting applied in one batch and read back', async () => {
     const { d, x } = deps();
     const done: any = await previewThenConfirm({
