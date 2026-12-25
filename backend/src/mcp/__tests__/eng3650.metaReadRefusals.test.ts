@@ -80,6 +80,15 @@ it.each(['campaigns', 'constructor', ['CAMPAIGN'], undefined])('meta_ads_read wi
   expect(recordUsage).not.toHaveBeenCalled();
 });
 
+it.each([
+  ['meta_ads_read', { toString: 1 }], ['meta_ads_read', [{ toString: 1 }]], ['meta_ads_write', { toString: 1 }], ['google_ads_read', { toString: 1 }],
+])('%s with entity_type %j, which cannot be read as text, is a 400', async (tool, entity_type) => {
+  const res = await call(tool, { action: tool.endsWith('write') ? 'UPDATE' : 'LIST', entity_type });
+  expect([res.status, res.body.error]).toEqual([400, `${tool} entity_type must be a string.`]);
+  expect(marketingApi).not.toHaveBeenCalled();
+  expect(recordUsage).not.toHaveBeenCalled();
+});
+
 it('with two ad accounts and no spend answer from Meta, a wrong entity_type is named before the account question', async () => {
   const second = { ...ACCOUNTS[0], account_id: '456', config: { ...ACCOUNTS[0].config, ad_account_id: '456' } };
   listAccounts.mockResolvedValue([ACCOUNTS[0], second]);

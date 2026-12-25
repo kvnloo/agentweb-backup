@@ -746,6 +746,12 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   if (action !== undefined && action !== null && typeof action !== 'string') {
     throw new MetaToolkitRefusal(`${String(advertised.toolName).slice(0, 80)} action must be a string.`);
   }
+  // ENG-3650: the same for an entity_type that String() can't read. Any other wrong entity_type gets its tool's own refusal.
+  try {
+    String(advertised.args?.entity_type);
+  } catch {
+    throw new MetaToolkitRefusal(`${String(advertised.toolName).slice(0, 80)} entity_type must be a string.`);
+  }
   // ENG-3193: a split ads tool (meta_ads_read, google_ads_write, ...) first passes its own action-set check, then
   // runs as its legacy tool through the unchanged dispatch below. Gating, scope and metering use the advertised name.
   // Databricks stage 2: approval_code is checked here and never passed on, so it is not part of the change a
