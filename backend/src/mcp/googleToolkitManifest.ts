@@ -251,6 +251,29 @@ export async function executeGoogleToolkitRead(
   return shapeGoogleToolkitRead(name, args, await registry.execute(name, args, { ...context, externalMcp: true }));
 }
 
+const servingFields = (state: string) => ({ serving_state: state, serving: state === 'DELIVERING', ready: state === 'READY' || state === 'DELIVERING' });
+
+/**
+ * ENG-3750: the serving check covers Search only, and one running Performance Max campaign made the answer for the whole
+ * account a failure. When that is the only thing missing, this gives the state of the campaigns that were checked and names
+ * the others. Undefined when nothing was checked, or when a campaign is unverified for any other reason.
+ */
+function servingOfCheckedCampaigns(report: any) {
+  const campaigns: any[] = Array.isArray(report.campaigns) ? report.campaigns : [];
+  const checked = campaigns.filter((c) => c?.state && c.state !== 'UNVERIFIED');
+  const unchecked = campaigns.filter((c) => !checked.includes(c));
+  // The reason getServingChainStatus gives a campaign that isn't Search; any other one means a read or its data was incomplete.
+  const onlyUnsupported = unchecked.every((c) => c?.blockers?.[0]?.reason === 'Unsupported campaign type: Search only');
+  if (report.failure || !checked.length || !onlyUnsupported) return undefined;
+  const others = unchecked.map((c) => ({ campaign_id: c.campaignId, type: c.campaign?.advertisingChannelType }));
+  const state = ['DELIVERING', 'READY'].find((s) => checked.some((c) => c.state === s)) ?? checked[0].state;
+  return {
+    ...servingFields(state), not_checked: others,
+    message: `serving_state covers ${checked.length} of ${campaigns.length} campaigns. Not checked, so their status is unknown: `
+      + `${others.map((c) => `${c.campaign_id} (${c.type})`).join(', ')}. This check covers running Search campaigns only.`,
+  };
+}
+
 /**
  * Zoma-facing shape of a few reads:
  *  - serving_chain: a paused or blocked campaign is an answer, not a failure (the shared
@@ -263,6 +286,8 @@ export function shapeGoogleToolkitRead(name: string, args: any, result: any): an
     const { error: _repeated, ...rest } = result;
     const state = String(result.report.state ?? 'UNVERIFIED');
     if (state === 'UNVERIFIED') {
+      const partial = servingOfCheckedCampaigns(result.report);
+      if (partial) return { ...rest, errorCode: undefined, success: true, ...partial };
       // A failed read (auth, API error, unknown campaign id) is a failure, said in one line.
       const reasons = (Array.isArray(result.report.blockers) ? result.report.blockers : [])
         .filter((b: any) => b?.state === 'UNVERIFIED').map((b: any) => String(b.reason)).slice(0, 5);
@@ -270,7 +295,7 @@ export function shapeGoogleToolkitRead(name: string, args: any, result: any): an
       const { failure, ...report } = result.report;
       return { ...rest, report, ...failure && { errorCode: failure.errorCode ?? rest.errorCode, code: failure.code }, success: false, serving_state: state, error: `Serving status could not be verified: ${reasons.join('; ') || 'no campaigns returned'}.` };
     }
-    return { ...rest, success: true, serving_state: state, serving: state === 'DELIVERING', ready: state === 'READY' || state === 'DELIVERING' };
+    return { ...rest, success: true, ...servingFields(state) };
   }
   if (name === 'call_google_ads_api' && args?.entity_type === 'CONVERSION_ACTION' && Array.isArray(result?.conversionActions)) {
     return { ...result, conversionActions: result.conversionActions.map(({ tagSnippets: _tags, ...a }: any) => a) };
