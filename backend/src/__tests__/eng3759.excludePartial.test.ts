@@ -47,6 +47,13 @@ describe('after the customer list was created', () => {
     expect(await run(args)).toMatchObject({ success: false, verification: 'MISMATCH', id: '600', message: expect.stringContaining('reconnect') });
   });
 
+  it.each([['EXCLUDE_CUSTOMERS', EXCLUDE], ['CREATE', CREATE]])('%s says how many members arrived when the phone numbers fail after the emails', async (_n, args) => {
+    const { run } = setup({ users: async (_u, _a, _id, schema) => { if (schema === 'PHONE') throw loginGone(); return { success: true, received: 1 } as any; } });
+    const { message } = await run({ ...args, params: { ...args.params, phones: ['14155550123'] } });
+    expect(message).toMatch(/Meta received (only )?1 of 2 identifier/);
+    expect(message).not.toMatch(/not added/i);
+  });
+
   it('an upload that threw without an answer is UNCONFIRMED', async () => {
     const { run } = setup({ users: async () => { throw new Error('socket hang up'); } });
     expect(await run(EXCLUDE)).toMatchObject({ verification: 'UNCONFIRMED', id: '600' });

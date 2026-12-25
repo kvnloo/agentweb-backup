@@ -462,7 +462,7 @@ async function createAudience(ctx: Ctx, args: any, params: any) {
         verdicts.push(sent.unknown ? 'UNCONFIRMED' : 'MISMATCH');
         usersNote = sent.unknown
           ? ` Meta gave no definite answer when the members were added (${sent.failed}), so some or all of them may be in the audience.`
-          : ` Members were NOT added: ${sent.failed}`;
+          : sent.received > 0 ? ` Meta received ${sent.received} of ${sent.sent} identifier(s), then failed: ${sent.failed}` : ` Members were NOT added: ${sent.failed}`;
       } else {
         verdicts.push(sent.verification);
         usersNote = ` ${usersMessage(false, sent, id)}`;
@@ -750,7 +750,7 @@ async function excludeCustomers(ctx: Ctx, args: any, params: any) {
             audience_id: audienceId, steps,
           };
         }
-        return { success: false, verification: 'MISMATCH' as const, id: audienceId, audience_id: audienceId, steps, message: `Customer list ${audienceId} is ready but its members were not added (${sent.failed}); no ad set was changed.` };
+        return { success: false, verification: 'MISMATCH' as const, id: audienceId, audience_id: audienceId, steps, message: `Customer list ${audienceId} is ready but ${sent.received > 0 ? `Meta received only ${sent.received} of ${sent.sent} identifier(s)` : 'its members were not added'} (${sent.failed}); no ad set was changed.` };
       }
       verdicts.push(sent.verification);
       steps.push({ step: 'add_users', audience_id: audienceId, sent: sent.sent, received: sent.received, verification: sent.verification });
