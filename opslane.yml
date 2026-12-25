@@ -74,6 +74,8 @@ verify_setup:
     probably never applied. First request the same path from the twin yourself and check that this request
     is slow or dropped. If the rule has "times": 1, that check uses it up: set it again before you call the
     app. If you can't make the twin slow, report the check as something you couldn't test, not as a problem in the app.
+    Don't count requests in a disconnect check: in run 3586 the app answered the dropped read with the right
+    400, and /__twin/requests?contains=ad_studies still showed count 0. The app's answer is the proof.
     Revoked ad logins (needs_reconnect): the app marks a connection only on the platform's exact answer.
     Google Ads and LinkedIn Ads: to renew a login the app first reads its own client id from AWS Secrets
     Manager (dev/AgentWeb/Google/Ads, dev/AgentWeb/LinkedIn/Ads). Here that read fails, so the platform is

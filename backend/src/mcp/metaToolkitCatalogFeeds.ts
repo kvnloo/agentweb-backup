@@ -64,10 +64,11 @@ export function isMetaCatalogFeedWrite(name: string): boolean {
   return isMetaCatalogFeedTool(name) && CATALOG_FEED_WRITE_KIND[name] !== undefined;
 }
 
-const FEED_FIELDS = 'id,name,schedule,update_schedule,product_count';
+const FEED_FIELDS = 'id,name,schedule{url,interval,day_of_week,hour,timezone},product_count';
 const UPLOAD_FIELDS = 'id,start_time,end_time,url,num_detected_items,num_invalid_items,num_persisted_items,error_count,warning_count';
 const RULE_FIELDS = 'id,attribute,rule_type,params';
 const INTERVALS = ['HOURLY', 'DAILY', 'WEEKLY'] as const;
+const DAYS = ['MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY', 'SUNDAY'] as const;
 const RULE_TYPES = ['mapping_rule', 'value_mapping_rule', 'letter_case_rule', 'fallback_rule', 'regex_replace_rule'] as const;
 const VERTICALS = ['commerce', 'hotels', 'flights', 'destinations', 'home_listings', 'vehicles'] as const;
 
@@ -77,7 +78,8 @@ const FEED_PROP = { feed_id: { type: 'string', description: 'Numeric product fee
 const SCHEDULE_PROPS = {
   url: { type: 'string', description: 'https URL Meta fetches the feed file from. No embedded user:password.' },
   interval: { type: 'string', enum: [...INTERVALS], description: 'How often Meta fetches the URL.' },
-  hour: { type: 'integer', minimum: 0, maximum: 23, description: 'Hour of day (UTC) for DAILY / WEEKLY fetches.' },
+  hour: { type: 'integer', minimum: 0, maximum: 23, description: 'Hour of day (UTC). Required for DAILY and WEEKLY.' },
+  day_of_week: { type: 'string', enum: [...DAYS], description: 'Day of the fetch (UTC). Required for WEEKLY, not used otherwise.' },
 };
 const obj = (properties: Record<string, unknown>, required: string[]) => ({ type: 'object', properties, required, additionalProperties: false });
 
@@ -186,15 +188,26 @@ export function validateFeedUrl(raw: unknown): { url: string; display: string } 
 }
 
 function scheduleParam(args: any): string | undefined {
-  if (args.url === undefined && args.interval === undefined && args.hour === undefined) return undefined;
+  if (args.url === undefined && args.interval === undefined && args.hour === undefined && args.day_of_week === undefined) return undefined;
   if (args.url === undefined || args.interval === undefined) throw new MetaToolkitRefusal('A schedule needs both url and interval.');
   const { url } = validateFeedUrl(args.url);
   if (!(INTERVALS as readonly string[]).includes(String(args.interval))) throw new MetaToolkitRefusal(`interval must be one of ${INTERVALS.join(', ')}.`);
-  const schedule: Record<string, unknown> = { url, interval: String(args.interval) };
+  const interval = String(args.interval);
+  const schedule: Record<string, unknown> = { url, interval };
+  // Meta requires these (ENG-3752); asked for here, so the user doesn't approve a schedule that Meta then refuses.
+  if (interval !== 'HOURLY' && args.hour === undefined) throw new MetaToolkitRefusal(`A ${interval} schedule needs hour (0-23, UTC).`);
+  if ((interval === 'WEEKLY') !== (args.day_of_week !== undefined)) {
+    throw new MetaToolkitRefusal(interval === 'WEEKLY' ? `A WEEKLY schedule needs day_of_week: ${DAYS.join(', ')}.` : 'day_of_week applies only to a WEEKLY schedule.');
+  }
+  if (interval === 'WEEKLY') {
+    if (!(DAYS as readonly string[]).includes(String(args.day_of_week))) throw new MetaToolkitRefusal(`day_of_week must be one of ${DAYS.join(', ')}.`);
+    schedule.day_of_week = String(args.day_of_week);
+  }
   if (args.hour !== undefined) {
     const hour = Number(args.hour);
     if (!Number.isInteger(hour) || hour < 0 || hour > 23) throw new MetaToolkitRefusal('hour must be an integer 0-23.');
     schedule.hour = hour;
+    schedule.timezone = 'UTC'; // Meta's default is America/Los_Angeles (ENG-3752)
   }
   return JSON.stringify(schedule);
 }
@@ -207,10 +220,20 @@ function scheduleText(schedule: any): string {
   } catch {
     /* an old feed can have an http or credentialed URL, which is not echoed */
   }
-  return `${where} ${String(schedule?.interval ?? '').toLowerCase()}${schedule?.hour === undefined ? '' : ` at ${schedule.hour}:00 UTC`}`;
+  const day = schedule?.day_of_week ? ` on ${shown(schedule.day_of_week)}` : '';
+  const hour = schedule?.hour === undefined ? '' : ` at ${shown(schedule.hour)}:00${schedule.timezone ? ` ${shown(schedule.timezone)}` : ''}`;
+  return `${where} ${String(schedule?.interval ?? '').toLowerCase()}${day}${hour}`;
 }
 
-const scheduleUrl = (feed: any): string | undefined => feed?.schedule?.url ?? feed?.update_schedule?.url;
+/** ENG-3752: whether Meta stored the schedule that was sent. Throws when a sent setting can't be read, which is UNCONFIRMED. */
+function scheduleStored(sent: string | undefined, feed: any): boolean {
+  if (!sent) return true;
+  const plain = (v: unknown) => (v === 'Etc/UTC' ? 'UTC' : String(v));
+  const pairs = Object.entries(JSON.parse(sent)).map(([key, value]) => ({ got: feed?.schedule?.[key], value, key }));
+  if (pairs.some(({ got, value, key }) => got !== undefined && got !== null && (key === 'url' ? got !== value : plain(got).toUpperCase() !== plain(value).toUpperCase()))) return false;
+  if (pairs.some(({ got }) => got === undefined || got === null)) throw new Error('Meta did not return the whole schedule.');
+  return true;
+}
 
 /** Run one ENG-2926 tool. `accountId` is the resolved, ownership-checked ad account. */
 export async function runMetaCatalogFeedTool(
@@ -373,7 +396,7 @@ export async function runMetaCatalogFeedTool(
     }
 
     case 'meta_product_feed_create': {
-      assertOnlyKeys(args, ['account_id', 'catalog_id', 'name', 'url', 'interval', 'hour']);
+      assertOnlyKeys(args, ['account_id', 'catalog_id', 'name', 'url', 'interval', 'hour', 'day_of_week']);
       const catalogId = ownedCatalog(args.catalog_id, true);
       const feedName = requireName(args.name, 'Feed');
       const schedule = scheduleParam(args);
@@ -386,12 +409,12 @@ export async function runMetaCatalogFeedTool(
       return guarded({ catalogId, params }, preview, () => write('product feed create', 'POST', `${catalogId}/product_feeds`, params, async (res) => {
         const id = String(res?.id ?? '');
         const feed = (await feedsOf(catalogId)).find((f) => String(f?.id) === id);
-        return { ok: !!feed && feed.name === feedName, id };
+        return { ok: !!feed && feed.name === feedName && scheduleStored(schedule, feed), id };
       }, { catalog_id: catalogId }));
     }
 
     case 'meta_product_feed_update': {
-      assertOnlyKeys(args, ['account_id', 'catalog_id', 'feed_id', 'name', 'url', 'interval', 'hour']);
+      assertOnlyKeys(args, ['account_id', 'catalog_id', 'feed_id', 'name', 'url', 'interval', 'hour', 'day_of_week']);
       const catalogId = ownedCatalog(args.catalog_id, true);
       const { id: feedId, feed: current } = await ownedFeed(catalogId, args.feed_id);
       const params: Record<string, string> = {};
@@ -401,7 +424,7 @@ export async function runMetaCatalogFeedTool(
       if (!Object.keys(params).length) throw new MetaToolkitRefusal('Nothing to update: pass name and/or url + interval.');
       if (!schedule && params.name === current?.name) return noCatalogChange('product feed', { id: feedId, catalog_id: catalogId });
       const now = current?.schedule;
-      const before = { name: current?.name ?? null, schedule: now ? { url: now.url, interval: now.interval, hour: now.hour } : null };
+      const before = { name: current?.name ?? null, schedule: now ? { url: now.url, interval: now.interval, day_of_week: now.day_of_week, hour: now.hour, timezone: now.timezone } : null };
       const preview = [
         PREVIEW_HEADER,
         `Change feed ${feedId} ("${before.name ?? ''}") on ${catalogLabel(catalogId)}.`,
@@ -411,8 +434,7 @@ export async function runMetaCatalogFeedTool(
       return guarded({ catalogId, feedId, params, before }, preview, () => write('product feed update', 'POST', feedId, params, async () => {
         const feed = (await feedsOf(catalogId)).find((f) => String(f?.id) === feedId);
         const nameOk = params.name === undefined || feed?.name === params.name;
-        const urlOk = !schedule || scheduleUrl(feed) === undefined || scheduleUrl(feed) === JSON.parse(schedule).url;
-        return { ok: !!feed && nameOk && urlOk };
+        return { ok: !!feed && nameOk && scheduleStored(schedule, feed) };
       }, { id: feedId, catalog_id: catalogId }));
     }
 

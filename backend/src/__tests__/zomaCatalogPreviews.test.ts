@@ -20,7 +20,7 @@ function harness() {
     '900/client_product_catalogs': { data: [{ id: '502', name: 'Partner' }] },
     '601': { id: '601', retailer_id: 'sku1', name: 'Shoe', price: '$12.99', currency: 'USD', url: 'https://x.test/', image_url: 'https://cdn.test/1?sig=a', product_catalog: { id: '501' } },
     '701': { id: '701', name: 'Sale', filter: '{"brand":{"i_contains":"acme"}}', product_catalog: { id: '501' } },
-    '501/product_feeds': { data: [{ id: '71', name: 'Daily', product_count: 10, schedule: { url: 'https://x.test/old.csv?token=OLDSECRET', interval: 'DAILY', hour: 3 } }] },
+    '501/product_feeds': { data: [{ id: '71', name: 'Daily', product_count: 10, schedule: { url: 'https://x.test/old.csv?token=OLDSECRET', interval: 'DAILY', hour: 3, timezone: 'America/New_York' } }] },
   };
   const readGraph = jest.fn(async (_u: string, _a: string, path: string, _p?: Record<string, string>) => {
     if (nodes[path] === undefined) throw Object.assign(new Error('not found'), { metaError: { code: 100, message: 'not found' } });
@@ -65,10 +65,10 @@ describe('previews', () => {
   it('feed previews never show the query string of a feed URL, old or new', async () => {
     const h = harness();
     const change = await h.feed('meta_product_feed_update', { feed_id: '71', url: 'https://x.test/new.csv?token=NEWSECRET', interval: 'HOURLY' });
-    expect(change.preview).toContain('schedule: https://x.test/old.csv?… daily at 3:00 UTC → https://x.test/new.csv?… hourly');
+    expect(change.preview).toContain('schedule: https://x.test/old.csv?… daily at 3:00 America/New_York → https://x.test/new.csv?… hourly');
     const upload = await h.feed('meta_feed_upload_create', { feed_id: '71', url: 'https://x.test/new.csv?token=NEWSECRET' });
     expect(upload.preview).toMatch(/can add, change and delete products/);
-    const create = await h.feed('meta_product_feed_create', { name: 'F', url: 'https://x.test/new.csv?token=NEWSECRET', interval: 'DAILY' });
+    const create = await h.feed('meta_product_feed_create', { name: 'F', url: 'https://x.test/new.csv?token=NEWSECRET', interval: 'DAILY', hour: 6 });
     expect(JSON.stringify([change, upload, create])).not.toMatch(/SECRET/);
   });
 });

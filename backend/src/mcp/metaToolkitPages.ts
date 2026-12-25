@@ -16,7 +16,7 @@
 
 import { metaFailureReason } from '../utils/metaErrorDetail';
 import { redactMetaToken } from '../utils/metaReadErrorClass';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { readAllPages } from './metaToolkitPaging';
 
 export const META_PAGES_TOOL_NAMES = [
@@ -129,7 +129,8 @@ function parseLimit(raw: unknown): string {
   return String(n);
 }
 
-const rows = (res: any) => (Array.isArray(res?.data) ? res.data : []);
+/** ENG-3553: an answer without a list is a failed read, not an account without Pages. */
+const rows = (res: any) => requireMetaRows(res, 'Could not read from Meta: Meta request failed.');
 const truncation = (res: any, limit: string) => (res?.paging?.next ? { truncated: true, note: `Only the first ${limit} rows were read.` } : {});
 
 function idList(raw: unknown, field: string, re: RegExp): string[] | undefined {

@@ -860,6 +860,8 @@ async function bulkCreateCreatives(userId: string, accountId: string, params: an
       entry.error = error;
     }
   }
+  // ENG-3751: an item that fails after its upload names the video, so a retry uses it instead of uploading the file again.
+  const uploaded = new Map(pending.map((p) => [p.index, { video_id: p.videoId }]));
   const deadline = deps.now() + deps.videoWaitMs;
   let waiting = [...pending];
   while (waiting.length > 0) {
@@ -868,7 +870,10 @@ async function bulkCreateCreatives(userId: string, accountId: string, params: an
       try {
         const st = await readVideoStatus(userId, accountId, p.videoId, deps, true);
         if (st.status === 'processing') still.push(p);
-        else if (st.status !== 'ready') merged[p.index].error = new MetaToolkitRefusal(videoResult(p.videoId, st).message);
+        else if (st.status !== 'ready') {
+          uploaded.delete(p.index); // Meta can't use this video; its message says to upload it again.
+          merged[p.index].error = new MetaToolkitRefusal(videoResult(p.videoId, st).message);
+        }
       } catch (error) {
         merged[p.index].error = error;
       }
@@ -885,7 +890,7 @@ async function bulkCreateCreatives(userId: string, accountId: string, params: an
     const name = entry.params?.name;
     if (entry.error) {
       const refused = entry.error instanceof MetaToolkitRefusal;
-      results.push({ index: i, ...(name ? { name } : {}), success: false, status: refused ? 'REFUSED' : 'FAILED', message: entry.error instanceof Error ? entry.error.message : String(entry.error) });
+      results.push({ index: i, ...(name ? { name } : {}), ...uploaded.get(i), success: false, status: refused ? 'REFUSED' : 'FAILED', message: entry.error instanceof Error ? entry.error.message : String(entry.error) });
       continue;
     }
     if (processing.has(i)) {
@@ -897,28 +902,35 @@ async function bulkCreateCreatives(userId: string, accountId: string, params: an
       continue;
     }
     try {
-      results.push({ index: i, ...(name ? { name } : {}), ...(await createCreative(userId, accountId, entry.params, deps)) });
+      const result = await createCreative(userId, accountId, entry.params, deps);
+      results.push({ index: i, ...(name ? { name } : {}), ...(result.creative_id ? {} : uploaded.get(i)), ...result });
     } catch (error) {
       const refused = error instanceof MetaToolkitRefusal;
-      results.push({ index: i, ...(name ? { name } : {}), success: false, status: refused ? 'REFUSED' : 'FAILED', message: error instanceof Error ? error.message : String(error) });
+      results.push({ index: i, ...(name ? { name } : {}), ...uploaded.get(i), success: false, status: refused ? 'REFUSED' : 'FAILED', message: error instanceof Error ? error.message : String(error) });
     }
   }
 
   const confirmed = results.filter((r) => r.verification === 'CONFIRMED').length;
   const created = results.filter((r) => r.creative_id).length;
-  const status = confirmed === results.length ? 'ALL_CONFIRMED' : created > 0 ? 'PARTIAL' : 'NONE_CREATED';
+  // ENG-3751: Meta gave no definite answer and no ID, so the creative may exist: neither created nor failed.
+  const unknown = results.filter((r) => r.verification === 'UNCONFIRMED' && !r.creative_id).length;
+  const status = confirmed === results.length ? 'ALL_CONFIRMED' : created > 0 ? 'PARTIAL' : unknown > 0 ? 'UNCONFIRMED' : 'NONE_CREATED';
+  const lookFirst = `${unknown} may or may not have been created: list the account's creatives (AD_CREATIVE LIST) and look for them before creating them again.`;
   return {
     success: created > 0,
     status,
     requested: results.length,
     created,
     confirmed,
-    failed: results.length - created,
+    failed: results.length - created - unknown,
+    ...(unknown > 0 ? { unconfirmed: unknown, next_step: `${lookFirst} Then check the other items in results.` } : {}),
     results,
     message:
       `${created} of ${results.length} creatives created (${confirmed} read back CONFIRMED).` +
       (status === 'ALL_CONFIRMED'
         ? ' Use each creative_id in AD CREATE (preview → approval; ads are created PAUSED).'
-        : ' Check each item: only items with verification CONFIRMED are ready to use. Do not re-create items that have a creative_id; retry the others on their own with CREATE.'),
+        : ' Check each item: only items with verification CONFIRMED are ready to use. Do not re-create items that have a creative_id; ' +
+          (unknown > 0 ? `${lookFirst} Retry only the failed items` : 'retry the others') +
+          ' on their own with CREATE (with their video_id, if they have one).'),
   };
 }
