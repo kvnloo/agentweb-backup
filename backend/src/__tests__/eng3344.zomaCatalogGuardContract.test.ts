@@ -11,9 +11,10 @@
  */
 jest.mock('../services/agentModeService', () => ({ agentModeService: {} }));
 
-import { runMetaCatalogWriteTool } from '../mcp/metaToolkitCatalogWrites';
-import { runMetaCatalogFeedTool } from '../mcp/metaToolkitCatalogFeeds';
-import { runMetaEventSourceTool } from '../mcp/metaToolkitEventSources';
+import { isMetaCatalogWrite, runMetaCatalogWriteTool } from '../mcp/metaToolkitCatalogWrites';
+import { isMetaCatalogFeedWrite, runMetaCatalogFeedTool } from '../mcp/metaToolkitCatalogFeeds';
+import { isMetaEventSourceWrite, runMetaEventSourceTool } from '../mcp/metaToolkitEventSources';
+import { getMetaToolkitManifest } from '../mcp/metaToolkitManifest';
 
 const NOW = Date.parse('2026-12-11T12:00:00Z');
 const notFound = () => Object.assign(new Error('not found'), { metaError: { code: 100, message: 'not found' } });
@@ -28,6 +29,9 @@ function harness(writeError?: Error) {
     'act_111/adsets': { data: [] },
     '501/product_feeds': { data: [{ id: '71', name: 'Daily' }] },
     '502/product_feeds': { data: [] },
+    '502/product_sets': { data: [] },
+    'act_111/campaigns': { data: [] },
+    '71/uploads': { data: [] },
     '71/rules': { data: [{ id: '9001', attribute: 'price', rule_type: 'fallback_rule' }] },
     'act_111/adspixels': { data: [{ id: '41', name: 'Live', last_fired_time: '2026-12-11T10:00:00Z' }] },
     '501/external_event_sources': { data: [{ id: '41', name: 'Live' }] },
@@ -35,6 +39,7 @@ function harness(writeError?: Error) {
   };
   const writes: string[] = [];
   const deleted = new Set<string>();
+  let nextId = 8000;
   const readGraph = jest.fn(async (_u: string, _a: string, path: string) => {
     if (deleted.has(path) || nodes[path] === undefined) throw notFound();
     return nodes[path];
@@ -51,7 +56,17 @@ function harness(writeError?: Error) {
     if (method === 'DELETE') {
       deleted.add(path);
       for (const k of Object.keys(nodes)) if (Array.isArray(nodes[k]?.data)) nodes[k] = { data: nodes[k].data.filter((x: any) => x.id !== path) };
+      return { success: true };
     }
+    const [node, edge] = path.split('/');
+    if (edge) { // create under a parent: on the parent's edge, and readable by its own id
+      const row = { id: String((nextId += 1)), ...params, product_catalog: { id: node } };
+      nodes[path] = { data: [...(nodes[path]?.data ?? []), row] };
+      nodes[row.id] = row;
+      return { id: row.id };
+    }
+    if (nodes[node]) nodes[node] = { ...nodes[node], ...params };
+    for (const k of Object.keys(nodes)) if (Array.isArray(nodes[k]?.data)) nodes[k] = { data: nodes[k].data.map((x: any) => (x.id === node ? { ...x, ...params } : x)) };
     return { success: true };
   });
   const deps = { readGraph, writeGraph, secret: () => 'test-secret', now: () => NOW, consumedTokens: new Map(), tokenOutcomes: new Map(), shadowClassify: () => undefined };
@@ -64,11 +79,29 @@ const GUARDED: Array<[string, Run, Record<string, unknown>]> = [
   ['meta_product_set_delete', (d, a) => runMetaCatalogWriteTool('meta_product_set_delete', 'u', '111', a, d), { product_set_id: '701' }],
   ['meta_product_feed_delete', (d, a) => runMetaCatalogFeedTool('meta_product_feed_delete', 'u', '111', a, d), { catalog_id: '501', feed_id: '71' }],
   ['meta_feed_rule_delete', (d, a) => runMetaCatalogFeedTool('meta_feed_rule_delete', 'u', '111', a, d), { catalog_id: '501', feed_id: '71', rule_id: '9001' }],
+  ['meta_product_create', (d, a) => runMetaCatalogWriteTool('meta_product_create', 'u', '111', a, d), { catalog_id: '501', retailer_id: 'sku9', name: 'Boot', price: 1299, currency: 'USD', url: 'https://x.test/boot', image_url: 'https://x.test/boot.png' }],
+  ['meta_update_product', (d, a) => runMetaCatalogWriteTool('meta_update_product', 'u', '111', a, d), { product_id: '601', name: 'Shoe v2' }],
+  ['meta_product_set_create', (d, a) => runMetaCatalogWriteTool('meta_product_set_create', 'u', '111', a, d), { catalog_id: '501', name: 'Hero', filter: { retailer_id: { is_any: ['sku1'] } } }],
+  ['meta_product_set_update', (d, a) => runMetaCatalogWriteTool('meta_product_set_update', 'u', '111', a, d), { product_set_id: '701', name: 'Renamed' }],
+  ['meta_catalog_create', (d, a) => runMetaCatalogFeedTool('meta_catalog_create', 'u', '111', a, d), { name: 'New shop' }],
+  ['meta_catalog_update', (d, a) => runMetaCatalogFeedTool('meta_catalog_update', 'u', '111', a, d), { catalog_id: '501', name: 'Main 2' }],
+  ['meta_product_feed_create', (d, a) => runMetaCatalogFeedTool('meta_product_feed_create', 'u', '111', a, d), { catalog_id: '501', name: 'Hourly', url: 'https://x.test/f.csv?token=s3cret', interval: 'HOURLY' }],
+  ['meta_product_feed_update', (d, a) => runMetaCatalogFeedTool('meta_product_feed_update', 'u', '111', a, d), { catalog_id: '501', feed_id: '71', name: 'Nightly' }],
+  ['meta_feed_upload_create', (d, a) => runMetaCatalogFeedTool('meta_feed_upload_create', 'u', '111', a, d), { catalog_id: '501', feed_id: '71', url: 'https://x.test/f.csv?token=s3cret' }],
+  ['meta_feed_rule_create', (d, a) => runMetaCatalogFeedTool('meta_feed_rule_create', 'u', '111', a, d), { catalog_id: '501', feed_id: '71', attribute: 'brand', rule_type: 'fallback_rule', params: { value: 'Acme' } }],
+  ['meta_catalog_delete', (d, a) => runMetaCatalogFeedTool('meta_catalog_delete', 'u', '111', a, d), { catalog_id: '502' }],
   ['meta_event_source_connect', (d, a) => runMetaEventSourceTool('meta_event_source_connect', 'u', '111', a, d), { catalog_id: '502', pixel_id: '41' }],
   ['meta_event_source_disconnect', (d, a) => runMetaEventSourceTool('meta_event_source_disconnect', 'u', '111', a, d), { catalog_id: '501', pixel_id: '41' }],
 ];
 
 describe('ENG-3344 Zoma catalog/feed/event-source guard contract', () => {
+  it('covers every catalog tool that changes something, and each takes confirm + preview_token', () => {
+    const writes = getMetaToolkitManifest().filter((t: any) => isMetaCatalogWrite(t.name) || isMetaCatalogFeedWrite(t.name) || isMetaEventSourceWrite(t.name));
+    expect(GUARDED.map(([n]) => n).sort()).toEqual(writes.map((t: any) => t.name).sort());
+    expect(writes).toHaveLength(17);
+    for (const t of writes as any[]) expect(Object.keys(t.inputSchema.properties)).toEqual(expect.arrayContaining(['confirm', 'preview_token']));
+  });
+
   it.each(GUARDED)('%s: no confirm returns PREVIEW and never writes', async (_n, run, args) => {
     const h = harness();
     const out = await run(h.deps, args);

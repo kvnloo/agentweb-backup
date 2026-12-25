@@ -24,7 +24,7 @@ import { databricksToolView } from '../mcp/zomaDatabricksOrigin';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
 import { recordAgentPageRead, recordToolListRead } from '../services/signupAttributionService';
 import { recordMcpConnectionAttempt } from '../services/mcpUsageEventsService';
-import { metaCatalogsEnabledForUserId, metaCatalogsOnForEveryone } from '../mcp/zomaCatalogAccess';
+import { metaCatalogsOfferedTo, metaCatalogsOnForEveryone } from '../mcp/zomaCatalogAccess';
 import { rateLimiter } from '../middleware/rateLimiter';
 import { buildMcpAuthChallenge, getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } from '../mcp/oauth/authChallenge';
 import { validateRef } from '../services/journeyAttribution';
@@ -146,7 +146,7 @@ export function toolkitManifest(
  * ENG-3155: the measurement report tools are listed when the flag is on or this caller is allowlisted.
  */
 async function toolsFor(caller: { userId: string; databricksOrigin?: boolean; directoryClient?: ZomaDirectoryClient }) {
-  const [reports, catalogs] = await Promise.all([measurementReportsEnabledForUserId(caller.userId), metaCatalogsEnabledForUserId(caller.userId)]);
+  const [reports, catalogs] = await Promise.all([measurementReportsEnabledForUserId(caller.userId), metaCatalogsOfferedTo(caller)]);
   const tools = toolkitManifest(reports, catalogs, xAdsMediaEnabledForUser(caller.userId), linkedInAdsOfferedTo(caller));
   return caller?.databricksOrigin ? databricksToolView(tools) : tools;
 }
@@ -260,16 +260,23 @@ router.get('/tools', async (req: Request, res: Response) => {
 });
 
 /**
- * ENG-3600: arguments the tool advertises that were sent beside `args` instead of inside it. Dropped silently, a
- * `confirm` there answered with a new preview every time and an `account_id` there read the default account.
- * `args` wins when both carry one. Every other field, `session_id` included, stays out of the tool's arguments.
+ * ENG-3600: arguments sent beside `args` instead of inside it. Dropped silently, a `confirm` there answered with a new
+ * preview every time and an `account_id` there read the default account. `args` wins when both carry one.
+ * ENG-3736: an argument this tool doesn't take is passed on too, so the tool's own check refuses it by name; dropped, a
+ * filter there was ignored and the answer covered the whole account. Without `args` the body is the arguments. Beside
+ * `args`, a name no Zoma tool takes is the client's own field and stays out, as do `session_id` and the tool's own name.
  */
 function argumentsBesideArgs(toolName: string, body: Record<string, unknown>): Record<string, unknown> {
-  const { args: _args, session_id: _sessionId, ...beside } = body;
+  const { args, session_id: _sessionId, ...beside } = body;
   if (!Object.keys(beside).length) return {};
   // Every tool any caller can be offered: this only names arguments, the gateway still decides who may call what.
-  const advertised = toolkitManifest(true, true, true).find((tool) => tool.name === toolName)?.inputSchema?.properties ?? {};
-  return Object.fromEntries(Object.entries(beside).filter(([key]) => Object.prototype.hasOwnProperty.call(advertised, key)));
+  const tools = toolkitManifest(true, true, true);
+  const advertised = tools.find((tool) => tool.name === toolName)?.inputSchema?.properties ?? {};
+  const known = new Set(tools.flatMap((tool) => Object.keys(tool.inputSchema?.properties ?? {})));
+  const bodyIsArguments = !args || typeof args !== 'object';
+  return Object.fromEntries(Object.entries(beside).filter(([key, value]) => (
+    Object.prototype.hasOwnProperty.call(advertised, key) || (value !== toolName && (bodyIsArguments || known.has(key)))
+  )));
 }
 
 router.post('/tools/:name/call', async (req: Request, res: Response) => {
