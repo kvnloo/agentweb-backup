@@ -103,7 +103,7 @@ const defaultDeps = (): ZomaAdsReportDeps => ({
 });
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
-export const validDate = (v: string) => DATE.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v);
+export const validDate = (v: unknown) => typeof v === 'string' && DATE.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v);
 
 /** ENG-3336: a supplied argument must already be a string; String() would turn ['last_7d'] into a valid value. */
 export function optionalString(a: Record<string, unknown>, key: string): string | undefined {

@@ -29,3 +29,35 @@ export async function readAllPages(
   }
   return { ...first, data, paging: last.paging };
 }
+
+/** ENG-3712: one Meta read per catalog of the business, for every catalog it has. */
+const READS_AT_A_TIME = 5;
+/** Leaves room for the reads before it: many agents stop waiting for a tool after 60 seconds. */
+export const CATALOG_READS_MS = 30_000;
+
+/**
+ * Runs `read` for each item, a few at a time, and keeps the order. After CATALOG_READS_MS no new item is started, so
+ * `results` can be shorter than `items`; it always covers the first ones, without gaps.
+ */
+export async function readForEach<T, R>(
+  items: readonly T[], read: (item: T) => Promise<R>, now: () => number = Date.now,
+): Promise<{ results: R[]; complete: boolean }> {
+  const deadline = now() + CATALOG_READS_MS;
+  const results: R[] = [];
+  let next = 0;
+  let failed = false;
+  const worker = async () => {
+    while (!failed && next < items.length && now() < deadline) {
+      const i = next;
+      next += 1;
+      try {
+        results[i] = await read(items[i]);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: READS_AT_A_TIME }, worker));
+  return { results, complete: results.length === items.length };
+}
