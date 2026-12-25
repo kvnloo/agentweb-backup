@@ -24,6 +24,7 @@ describe('ENG-3720 targeting on the approval page', () => {
     ['only a highest age', { age_max: 40 }, 'ages up to 40'],
     ['both genders', { genders: [1, 2] }, 'men and women'],
     ['named cities and left-out places', { geo_locations: { cities: [{ key: '1', name: 'Austin' }] }, excluded_geo_locations: { countries: ['MX'] } }, 'Austin; not in MX'],
+    ['a city with a radius', { geo_locations: { cities: [{ key: '1', name: 'Austin', radius: 10, distance_unit: 'mile' }] } }, 'Austin within 10 mile'],
     ['places without a name', { geo_locations: { zips: [{ key: 'US:1' }, { key: 'US:2' }] } }, '2 zips'],
     ['many countries', { geo_locations: { countries: ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'] } }, 'A, B, C, D, E, F and 2 more'],
     ['nothing', {}, 'nothing set'],

@@ -161,7 +161,10 @@ const HIDDEN_ROOM = 42;
 /** "US, CA and 3 more" from a Meta geo object: codes and names as given, or how many when there is no name. */
 function placesText(geo: any): string {
   return PLACE_KEYS.filter((k) => Array.isArray(geo?.[k]) && geo[k].length).map((k) => {
-    const names = geo[k].map((v: any) => clean(typeof v === 'string' ? v : v?.name)).filter(Boolean);
+    const names = geo[k].map((v: any) => {
+      const name = clean(typeof v === 'string' ? v : v?.name);
+      return name && v.radius !== undefined ? `${name} within ${v.radius}${v.distance_unit ? ` ${v.distance_unit}` : ''}` : name;
+    }).filter(Boolean);
     if (names.length !== geo[k].length) return `${geo[k].length} ${k.replace(/_/g, ' ')}`;
     return names.length > MAX_LISTED ? `${names.slice(0, MAX_LISTED).join(', ')} and ${names.length - MAX_LISTED} more` : names.join(', ');
   }).join(', ');
