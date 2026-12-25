@@ -1,3 +1,11 @@
+## ENG-3752: a product feed is fetched at the approved hour, and weekly feeds work (2026-12-25)
+
+Zoma called the hour of a feed schedule UTC but sent no time zone, and Meta's default is `America/Los_Angeles`, so a feed was fetched 7 or 8 hours later than approved. `mcp/metaToolkitCatalogFeeds.ts` now sends `timezone: UTC` with the hour. WEEKLY takes `day_of_week`, which Meta requires; DAILY and WEEKLY without an hour are refused before the preview. CONFIRMED now needs Meta's stored schedule to match what was sent: before, only the name (and on an update the URL) was compared. Feeds that were scheduled earlier keep their old time zone until their schedule is changed.
+
+## ENG-3751: a bulk create no longer says to retry creatives that may exist (2026-12-25)
+
+When Meta gave no definite answer for a creative in a BULK_CREATE, the item said to look before retrying, but the summary counted it as failed and said to retry it. `bulkCreateCreatives` in `mcp/metaToolkitCreatives.ts` now counts these items as `unconfirmed`, and the summary and `next_step` say to list the account's creatives first. The status is `UNCONFIRMED` instead of `NONE_CREATED` when nothing else was created. An item that fails after its `video_url` was uploaded now gives the `video_id`, so a retry doesn't upload the file again.
+
 ## ENG-3747: a step stopped by Meta's rate limit after an accepted change says so (2026-12-25)
 
 When Meta accepted one creative of a BULK_CREATE and then limited the rest, the other items said "Something happened in setting up the request that triggered an Error". The error thrown in `utils/metaToolkitBackoff.ts` had no `response`, and Meta's SDK then writes its own text. `limitError` now gives it one, with HTTP 429 and Meta's code, so every handler sees a refusal for the rate limit, with the minutes to wait. A request stopped before it is sent no longer says it "may have executed". The same applies to the member upload of a new audience.
