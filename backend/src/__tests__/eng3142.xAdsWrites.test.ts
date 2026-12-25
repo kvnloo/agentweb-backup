@@ -347,6 +347,36 @@ describe('ENG-3142 X Ads guarded writes', () => {
     });
   });
 
+  describe('ENG-3715: the CAMPAIGN CREATE preview shows the schedule that will be sent', () => {
+    const create = { entity_type: 'CAMPAIGN', action: 'CREATE', name: 'n', funding_instrument_id: 'fi1' };
+    const start = '2027-02-01T09:00:00Z';
+    const end = '2027-02-28T09:00:00Z';
+
+    it.each([
+      ['both times', { start_time: start, end_time: end }, `Schedule: starts ${start}, ends ${end}.`],
+      ['only a start', { start_time: start }, `Schedule: starts ${start}.`],
+      ['only an end', { end_time: end }, `Schedule: ends ${end}.`],
+      ['a time in another time zone, as it is sent', { end_time: '2027-02-27T23:30:00-08:00' }, 'Schedule: ends 2027-02-28T07:30:00Z.'],
+    ])('names %s', async (_what, times, line) => {
+      const { d } = deps();
+      const preview: any = await executeXAdsWrite('u1', { ...create, ...times }, session, 'USD', d);
+      expect(preview.preview.split('\n').filter((l: string) => l.startsWith('Schedule:'))).toEqual([line]);
+    });
+
+    it('has no schedule line without either time', async () => {
+      const { d } = deps();
+      const preview: any = await executeXAdsWrite('u1', create, session, 'USD', d);
+      expect(preview.preview).not.toMatch(/Schedule/);
+    });
+
+    it('sends only the times that were given', async () => {
+      const { d, x } = deps();
+      await previewThenConfirm({ ...create, end_time: end }, d);
+      expect(x.writes[0].query).toMatchObject({ end_time: end });
+      expect(x.writes[0].query).not.toHaveProperty('start_time');
+    });
+  });
+
   it('LINE_ITEM CREATE: PAUSED, automatic bid by default, targeting applied in one batch and read back', async () => {
     const { d, x } = deps();
     const done: any = await previewThenConfirm({
