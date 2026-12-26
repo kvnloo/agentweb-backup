@@ -59,6 +59,14 @@ describe('beginZomaPlanStart', () => {
     expect(d.ensureClient).toHaveBeenCalledWith('https://api.example.com/api/zoma/plan/callback');
   });
 
+  it('keeps the tracking code and AI product the website passes, and drops malformed ones', async () => {
+    const code = 'aim1.w.0123456789abcdef.123.0123456789abcdef01234567';
+    const kept = new URL((await beginZomaPlanStart(deps(), { trackingCode: code, aiSource: 'chatgpt' })).redirect).searchParams;
+    expect([kept.get('aim_code'), kept.get('aim_from')]).toEqual([code, 'chatgpt']);
+    const dropped = new URL((await beginZomaPlanStart(deps(), { trackingCode: 'a@b.c', aiSource: ['x'] })).redirect).searchParams;
+    expect([dropped.has('aim_code'), dropped.has('aim_from')]).toEqual([false, false]);
+  });
+
   it('each start gets a fresh state', async () => {
     const d = deps();
     expect((await beginZomaPlanStart(d)).state).not.toBe((await beginZomaPlanStart(d)).state);

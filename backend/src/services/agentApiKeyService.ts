@@ -1,5 +1,6 @@
 import { writeWithEvaluationGuard } from './evaluationPersistence';
 import { isEvaluationUser, requireActiveEvaluation } from './evaluationPolicy';
+import { isAccountFrozen } from './frozenAccount';
 import AWS from "aws-sdk";
 import crypto from "crypto";
 import { v4 as uuidv4 } from "uuid";
@@ -126,6 +127,8 @@ export class AgentApiKeyService {
         try { await requireActiveEvaluation(key.userId); } catch { return null; }
       }
 
+      if (await isAccountFrozen(key.userId)) return null;
+
       // Fire-and-forget lastUsedAt update
       this.updateLastUsed(key.keyId, key.userId);
 
@@ -138,7 +141,7 @@ export class AgentApiKeyService {
 
   /**
    * Whether this key, as stored right now, still belongs to this user, would still pass `validateKey` (active, unexpired, a live
-   * evaluation) and holds the scope. For a last-moment check before something that cannot be taken back. A strongly consistent read; a
+   * evaluation, an account that isn't frozen) and holds the scope. For a last-moment check before something that cannot be taken back. A strongly consistent read; a
    * read failure throws.
    */
   async keyStillHoldsScope(keyId: string, userId: string, scope: string): Promise<boolean> {
@@ -148,7 +151,7 @@ export class AgentApiKeyService {
 
   /**
    * The key as stored right now when it still belongs to this user and would still pass `validateKey` (active, unexpired, a live
-   * evaluation), else null. A strongly consistent read; a read failure throws.
+   * evaluation, an account that isn't frozen), else null. A strongly consistent read; a read failure throws.
    */
   async getUsableKey(keyId: string, userId: string): Promise<AgentApiKey | null> {
     const result = await dynamodb.get({ TableName: this.tableName, Key: { keyId }, ConsistentRead: true }).promise();
@@ -158,6 +161,7 @@ export class AgentApiKeyService {
     if (isEvaluationUser(userId)) {
       try { await requireActiveEvaluation(userId); } catch { return null; }
     }
+    if (await isAccountFrozen(userId)) return null;
     return key;
   }
 

@@ -1188,6 +1188,30 @@ describe('the production wiring', () => {
       await expect(read()).resolves.toEqual([{ platform: 'meta', status: 'unreadable' }]);
     });
 
+    describe('ENG-3806: a copy of an ad account whose login has expired', () => {
+      const expiredCopy = (of: any, record: string) => ({ ...of, account_id: record, config: { ...of.config, token_expires_at: Date.now() - 1000 } });
+
+      it('does not count when another copy has a working login', async () => {
+        accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([expiredCopy(metaAccount, 'teammate-record'), metaAccount]);
+        mockRunReport.mockResolvedValue({ rows: [] });
+        mockRunDaily.mockImplementation(async () => metaDaily([mrow('2026-11-16', 40, 2)]));
+        const [w] = (await read()) as any[];
+        expect(w.ads.spend).toBe(40);
+        expect(w.ads.notIncluded).toBeUndefined();
+
+        mockRunDaily.mockImplementation(async () => metaDaily([]));
+        await expect(read()).resolves.toEqual([{ platform: 'meta', status: 'no_delivery' }]);
+      });
+
+      it('counts once when every copy has expired', async () => {
+        accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([metaAccount, expiredCopy(second, 'record-1'), expiredCopy(second, 'record-2')]);
+        mockRunReport.mockResolvedValue({ rows: [] });
+        byAccount({ '1339': [mrow('2026-11-16', 40, 2)] });
+        const [w] = (await read()) as any[];
+        expect(w.ads).toMatchObject({ spend: 40, notIncluded: 1 });
+      });
+    });
+
     it('a permanent failure on one account does not hide another that delivered, and is counted', async () => {
       accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([metaAccount, second]);
       mockRunDaily.mockImplementation(async (_a: any, id: string) => {

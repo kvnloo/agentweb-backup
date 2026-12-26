@@ -22,8 +22,9 @@ const BASE = { pixel_id: '41', test_event_code: 'TEST123', event_name: 'Purchase
 
 function graph(response: any = { events_received: 1, messages: [], fbtrace_id: 'trace1' }) {
   const writes: Array<{ method: string; path: string; params: Record<string, string> }> = [];
-  const readGraph = jest.fn(async (_u: string, _a: string, path: string) => {
-    if (path === 'act_111/adspixels') return { data: [{ id: '41', name: 'Live' }] };
+  const readGraph = jest.fn(async (_u: string, _a: string, path: string, params: Record<string, string>) => {
+    // Two pages: the dataset is on the second one (ENG-3597).
+    if (path === 'act_111/adspixels') return params.after ? { data: [{ id: '41', name: 'Live' }] } : { data: [{ id: '40', name: 'Old' }], paging: { cursors: { after: 'p2' }, next: 'https://graph.facebook.com/next' } };
     throw Object.assign(new Error('not found'), { metaError: { code: 100, message: 'not found' } });
   });
   const writeGraph = jest.fn(async (_u: string, _a: string, method: 'POST' | 'DELETE', path: string, params: Record<string, string>) => {
@@ -115,7 +116,7 @@ describe('ENG-3060 Conversions API test event', () => {
 
   it('passes a Meta error through as FAILED and an unanswered send as UNCONFIRMED', async () => {
     const refused = graph(Object.assign(new Error('Invalid parameter'), { metaError: { code: 100, error_subcode: 2804050, message: 'Invalid parameter' }, outcomeUnknown: false }));
-    await expect(confirmed(BASE, refused)).resolves.toMatchObject({ status: 'FAILED', success: false, message: expect.stringContaining('Invalid parameter'), meta_error: { code: 100, error_subcode: 2804050 } });
+    await expect(confirmed(BASE, refused)).resolves.toMatchObject({ status: 'FAILED', success: false, message: expect.stringContaining('Invalid parameter'), errorCode: 'meta_100' });
     const lost = graph(Object.assign(new Error('timeout'), { metaError: null, outcomeUnknown: true }));
     await expect(confirmed(BASE, lost)).resolves.toMatchObject({ success: false, verification: 'UNCONFIRMED' });
   });
@@ -148,6 +149,7 @@ describe('ENG-3060 gateway: scope, 403 and metering', () => {
       now: () => NOW,
       rateLimiter: { check: () => ({ allowed: true, remaining: 1, resetInMs: 0 }) },
       runEventSourceTool,
+      assertCatalogWriteReady: jest.fn().mockResolvedValue(undefined),
     };
     return { raw, deps: raw as unknown as MetaToolkitGatewayDeps };
   }

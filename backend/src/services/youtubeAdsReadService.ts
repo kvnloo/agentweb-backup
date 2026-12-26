@@ -10,6 +10,7 @@
  * Demand Gen guides (which are written for v26); nothing has run against a live v24 account yet, so anything not
  * listed in the dev note as live-checked is unverified.
  */
+import { googleAdsFailureReason } from './googleAdsOAuthErrors';
 import { googleAdsService } from './googleAdsService';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 
@@ -83,7 +84,7 @@ export const youtubeQueries = {
 
   campaigns: () =>
     'SELECT campaign.id, campaign.name, campaign.status, campaign.primary_status, campaign.advertising_channel_type, campaign.bidding_strategy_type, ' +
-    'campaign.start_date_time, campaign.end_date_time, campaign_budget.amount_micros, campaign_budget.explicitly_shared FROM campaign ' +
+    'campaign.start_date_time, campaign.end_date_time, campaign_budget.amount_micros, campaign_budget.period, campaign_budget.total_amount_micros, campaign_budget.explicitly_shared FROM campaign ' +
     `WHERE campaign.advertising_channel_type IN (${TYPE_LIST}) AND campaign.status != 'REMOVED' ORDER BY campaign.id LIMIT ${YOUTUBE_LIST_LIMIT}`,
 
   /** Channel controls of every Demand Gen ad group, to label each campaign (Video campaigns have none). */
@@ -123,8 +124,11 @@ export const youtubeQueries = {
 
   diagnoseCampaign: (campaignId: string) =>
     'SELECT campaign.id, campaign.name, campaign.status, campaign.primary_status, campaign.primary_status_reasons, campaign.serving_status, ' +
-    'campaign.advertising_channel_type, campaign.start_date_time, campaign.end_date_time, campaign_budget.status, campaign_budget.amount_micros FROM campaign ' +
+    'campaign.advertising_channel_type, campaign.start_date_time, campaign.end_date_time, campaign_budget.status, campaign_budget.amount_micros, campaign_budget.period, campaign_budget.total_amount_micros FROM campaign ' +
     `WHERE campaign.id = ${requireNumericId(campaignId, 'campaign_id')} AND campaign.status != 'REMOVED'`,
+
+  campaignType: (campaignId: string) =>
+    `SELECT campaign.id, campaign.advertising_channel_type FROM campaign WHERE campaign.id = ${requireNumericId(campaignId, 'campaign_id')}`,
 
   today: (campaignId: string, day: string) => {
     if (!validDay(day)) throw new MetaToolkitRefusal('Invalid date.');
@@ -152,6 +156,17 @@ export async function openYouTubeAdsSource(userId: string, customerId: string): 
   };
 }
 
+const notYouTube = (campaignId: string, type: string) => `Campaign ${campaignId} is a ${type} campaign, not a YouTube one.`;
+const isYouTubeType = (type: string) => (YOUTUBE_CAMPAIGN_TYPES as readonly string[]).includes(type);
+
+/** ENG-3821: Google gives the same empty answer for a campaign that isn't in the account, or isn't a YouTube one, as for an empty one. */
+async function refuseUnlessYouTubeCampaign(src: YouTubeAdsSource, campaignId: string): Promise<void> {
+  const [row] = await src.query(youtubeQueries.campaignType(campaignId));
+  if (!row) throw new MetaToolkitRefusal(`Campaign ${campaignId} was not found in this Google Ads account.`);
+  const type = String(row.campaign?.advertisingChannelType);
+  if (!isYouTubeType(type)) throw new MetaToolkitRefusal(notYouTube(campaignId, type));
+}
+
 // ── Shaping ──────────────────────────────────────────────────────────────────
 
 const micros = (value: unknown): number | null => {
@@ -162,6 +177,8 @@ const num = (value: unknown): number => {
   const n = Number(value);
   return Number.isFinite(n) ? n : 0;
 };
+/** ENG-3640: a campaign's budget can be one total for its dates (CUSTOM_PERIOD, total_amount_micros) instead of a daily amount. */
+const isTotalBudget = (budget: any): boolean => budget?.period === 'CUSTOM_PERIOD';
 const idOf = (value: unknown): string => String(value ?? '');
 
 const YOUTUBE_CHANNELS = [['youtubeInStream', 'YOUTUBE_IN_STREAM'], ['youtubeInFeed', 'YOUTUBE_IN_FEED'], ['youtubeShorts', 'YOUTUBE_SHORTS']] as const;
@@ -247,7 +264,8 @@ export async function listYouTubeCampaigns(src: YouTubeAdsSource) {
       status: r.campaign?.status ?? null,
       primary_status: r.campaign?.primaryStatus ?? null,
       bidding_strategy: r.campaign?.biddingStrategyType ?? null,
-      daily_budget: micros(r.campaignBudget?.amountMicros),
+      daily_budget: isTotalBudget(r.campaignBudget) ? null : micros(r.campaignBudget?.amountMicros),
+      ...(isTotalBudget(r.campaignBudget) ? { total_budget: micros(r.campaignBudget.totalAmountMicros) } : {}),
       budget_shared: r.campaignBudget?.explicitlyShared === true,
       start: r.campaign?.startDateTime ?? null,
       end: r.campaign?.endDateTime || null,
@@ -260,6 +278,7 @@ export async function listYouTubeCampaigns(src: YouTubeAdsSource) {
 
 export async function listYouTubeAdGroups(src: YouTubeAdsSource, campaignId: string) {
   const rows = await src.query(youtubeQueries.adGroups(campaignId));
+  if (!rows.length) await refuseUnlessYouTubeCampaign(src, campaignId);
   const ad_groups = rows.map((r: any) => {
     const channels = String(r.campaign?.advertisingChannelType) === 'DEMAND_GEN' ? summarizeChannels(r) : undefined;
     return {
@@ -318,6 +337,7 @@ function shapeAd(row: any, assets: Map<string, any>) {
 
 export async function listYouTubeAds(src: YouTubeAdsSource, campaignId: string) {
   const rows = await src.query(youtubeQueries.ads(campaignId));
+  if (!rows.length) await refuseUnlessYouTubeCampaign(src, campaignId);
   const assets = await readVideoAssets(src, rows);
   const ads = rows.map((r: any) => shapeAd(r, assets));
   return { success: true, campaign_id: campaignId, ads, count: ads.length, ...(ads.length >= YOUTUBE_LIST_LIMIT ? { truncated: true } : {}) };
@@ -327,6 +347,7 @@ export async function listYouTubeAds(src: YouTubeAdsSource, campaignId: string) 
 
 export async function reportYouTubeCampaigns(src: YouTubeAdsSource, args: { range: YouTubeReportRange; split: boolean; campaignId?: string }) {
   const [customerRows, rows] = await Promise.all([src.query(youtubeQueries.customer()), src.query(youtubeQueries.report(args.range, args.split, args.campaignId))]);
+  if (args.campaignId !== undefined && !rows.length) await refuseUnlessYouTubeCampaign(src, args.campaignId);
   const currency = customerRows[0]?.customer?.currencyCode ?? null;
   const totals = { impressions: 0, clicks: 0, cost: 0, conversions: 0, trueview_views: 0 };
   const lines = rows.map((r: any) => {
@@ -376,6 +397,7 @@ export interface YouTubeBlocker { state: YouTubeServingState; entity_id: string;
 
 const dayOf = (value: unknown): string | null => (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value) ? value.slice(0, 10) : null);
 const DIAGNOSE_CUT_NOTE = `This campaign has ${YOUTUBE_LIST_LIMIT} or more ad groups or ads, more than Zoma can read in full, so its ad group, ad and channel state is not judged. Check it in Google Ads.`;
+const BUDGET_UNREAD_NOTE = "Google Ads did not return the campaign's budget amount, so the budget is not judged. Check it in Google Ads.";
 /** CampaignPrimaryStatus values (Google Ads API v24) under which a campaign does not serve. */
 const BLOCKING_PRIMARY_STATUSES = ['MISCONFIGURED', 'NOT_ELIGIBLE', 'PENDING', 'ENDED', 'PAUSED', 'REMOVED'];
 const APPROVED = ['APPROVED', 'APPROVED_LIMITED', 'AREA_OF_INTEREST_ONLY'];
@@ -405,7 +427,10 @@ export function diagnoseFromRows(input: {
     block('BLOCKED_BY_CAMPAIGN', input.campaignId, `Google reports the campaign as ${campaign.primaryStatus}${why}`);
   }
   if (budget.status !== undefined && budget.status !== 'ENABLED') block('BLOCKED_BY_BUDGET', input.campaignId, `budget ${budget.status}`);
-  if (num(budget.amountMicros) === 0) block('BLOCKED_BY_BUDGET', input.campaignId, 'daily budget is 0');
+  const total = isTotalBudget(budget);
+  // ENG-3642: Google can answer without the amount. That is an unread budget, not a budget of 0.
+  const budgetAmount = micros(total ? budget.totalAmountMicros : budget.amountMicros);
+  if (budgetAmount === 0) block('BLOCKED_BY_BUDGET', input.campaignId, `${total ? 'total' : 'daily'} budget is 0`);
 
   const groups = adGroupRows.map((r) => ({
     id: idOf(r.adGroup?.id), name: r.adGroup?.name ?? null, status: r.adGroup?.status ?? null,
@@ -437,11 +462,12 @@ export function diagnoseFromRows(input: {
 
   const impressions = num(input.todayRow?.metrics?.impressions);
   const cost = micros(input.todayRow?.metrics?.costMicros) ?? 0;
-  const state: YouTubeServingState = blockers[0]?.state ?? (cut ? 'UNVERIFIED' : impressions > 0 || cost > 0 ? 'DELIVERING' : 'READY');
+  const state: YouTubeServingState = blockers[0]?.state ?? (cut ? 'UNVERIFIED' : impressions > 0 || cost > 0 ? 'DELIVERING' : budgetAmount === null ? 'UNVERIFIED' : 'READY');
 
   const type = String(campaign.advertisingChannelType);
   const label: CampaignChannelLabel = cut && type !== 'VIDEO' ? 'UNKNOWN' : campaignChannelLabel(type, groups.map((g) => g.channels).filter((c): c is ChannelSummary => !!c));
   const notes: string[] = [cut ? DIAGNOSE_CUT_NOTE : LABEL_NOTE[label]];
+  if (budgetAmount === null) notes.push(BUDGET_UNREAD_NOTE);
   if (campaign.primaryStatus && campaign.primaryStatus !== 'ELIGIBLE') {
     notes.push(`Google's own status for the campaign: ${campaign.primaryStatus}${(campaign.primaryStatusReasons ?? []).length ? ` (${campaign.primaryStatusReasons.join(', ')})` : ''}.`);
   }
@@ -459,7 +485,7 @@ export function diagnoseFromRows(input: {
     state,
     serving: state === 'DELIVERING',
     ready: state === 'READY' || state === 'DELIVERING',
-    ...(state === 'UNVERIFIED' ? { error: `Delivery could not be verified: ${DIAGNOSE_CUT_NOTE}` } : {}),
+    ...(state === 'UNVERIFIED' ? { error: `Delivery could not be verified: ${cut ? DIAGNOSE_CUT_NOTE : BUDGET_UNREAD_NOTE}` } : {}),
     ...(cut ? { truncated: true } : {}),
     blockers,
     ...(adProblems.length ? { ad_issues: adProblems } : {}),
@@ -486,8 +512,8 @@ export async function diagnoseYouTubeCampaign(src: YouTubeAdsSource, campaignId:
     const campaignRows = await src.query(youtubeQueries.diagnoseCampaign(campaignId));
     if (campaignRows.length !== 1) throw new Error('Campaign not returned');
     const type = String(campaignRows[0].campaign?.advertisingChannelType);
-    if (!(YOUTUBE_CAMPAIGN_TYPES as readonly string[]).includes(type)) {
-      throw new MetaToolkitRefusal(`Campaign ${campaignId} is a ${type} campaign, not a YouTube one. For Search campaigns use call_google_ads_reporting_api with mode serving_chain.`);
+    if (!isYouTubeType(type)) {
+      throw new MetaToolkitRefusal(`${notYouTube(campaignId, type)} For Search campaigns use call_google_ads_reporting_api with mode serving_chain.`);
     }
     const [adGroupRows, adRows, todayRows] = await Promise.all([
       src.query(youtubeQueries.adGroups(campaignId)), src.query(youtubeQueries.ads(campaignId)), src.query(youtubeQueries.today(campaignId, today)),
@@ -506,6 +532,7 @@ export async function diagnoseYouTubeCampaign(src: YouTubeAdsSource, campaignId:
       serving: false,
       ready: false,
       error: `Delivery could not be verified: ${error instanceof Error ? error.message : 'Google Ads read failed'}.`,
+      ...googleAdsFailureReason(error),
     };
   }
 }

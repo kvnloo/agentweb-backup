@@ -12,17 +12,20 @@
  * Storage: reuses agent API keys, MCP OAuth tokens, connected accounts and MCP usage events
  * only. No new table, key or persistence model (data-plane gate respected).
  */
-import { classifyMetaReadFailure, redactMetaToken } from '../utils/metaReadErrorClass';
-import { withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
+import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, metaGraphCode, redactMetaToken } from '../utils/metaReadErrorClass';
+import { noteMetaLoginGone } from './metaLogin';
+import { describeMetaError, metaErrorFields, metaFailureReason, noAnswerInReadResult, noAnswerReason, readableReadFailure } from '../utils/metaErrorDetail';
+import { META_LIMITED_STATUS, metaToolkitLimit, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { mcpOAuthService } from './oauth/oauthService';
 import {
   getAccountsByUserIdIncludingOrgShared,
   type ConnectedAccount,
 } from '../services/connectedAccountsDb';
-import { recordMcpToolFailed, recordMcpToolUse, recordMcpWriteExecuted, type McpAuthMethod } from '../services/mcpUsageEventsService';
-import { executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
-import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall } from './zomaSplitAdsTools';
+import { recordMcpToolFailed, recordMcpToolRefused, recordMcpToolUse, recordMcpWriteExecuted, type McpAuthMethod } from '../services/mcpUsageEventsService';
+import { failedCallReason, previewMismatchReason, unconfirmedReason } from './zomaWriteGuard';
+import { assertMetaToolkitV1Call, executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
+import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall, withMetaReadIds } from './zomaSplitAdsTools';
 import { isSignalsRead } from './metaToolkitSignals';
 import { RateLimiter } from '../middleware/rateLimiter';
 import { effectiveApiKeyScopes, findScopeDenial } from './server/apiKeyScopes';
@@ -31,10 +34,11 @@ import { isExperimentRead } from './metaToolkitExperiments';
 import { explainMetaError, isDiagnosticsRead } from './metaToolkitDiagnostics';
 import { getMetaHelpArticles } from './metaToolkitHelp';
 import { executeMetaToolkitWrite, isGuardedWriteRequest } from './metaToolkitWrites';
-import { runZomaTool, ZomaNotReadyError } from './zomaOnboarding';
+import { assertZomaWriteReady, runZomaTool, ZomaNotReadyError } from './zomaOnboarding';
 import { googleToolkitEnabled, META_PROVIDER, resolveProviderAccount, type ConnectionRecovery } from './zomaProviders';
 import { validateZomaToken, ZOMA_TOKEN_PREFIX } from './zomaDeviceFlow';
 import { isMetaHealthTool, runMetaHealthTool } from './metaToolkitHealth';
+import { assertMetaAccountReadArgs } from './metaToolkitReadArgs';
 import { isMetaCatalogTool, runMetaCatalogTool } from './metaToolkitCatalogs';
 import { EXPERIMENT_WRITE_KIND, isMetaExperimentWrite, isMetaExperimentWriteTool, runMetaExperimentWriteTool } from './metaToolkitExperimentWrites';
 import { MetaToolkitForbidden } from './metaToolkitErrors';
@@ -59,7 +63,7 @@ import { defaultZomaApprovalStore, type ZomaApprovalStore } from './zomaApproval
 import { withoutPreviewInternals } from './zomaChangeReview';
 import { directoryClientOf, type ZomaDirectoryClient } from './zomaDirectoryClients';
 import { isCatalogGatedTool, zomaUnavailableToolMessage } from './zomaUnavailableTools';
-import { isMissingCatalogPermission, metaCatalogReconnectMessage, metaCatalogsEnabledForUserId } from './zomaCatalogAccess';
+import { isMissingCatalogPermission, META_CATALOG_STATE, metaCatalogReconnectMessage, metaCatalogsOfferedTo } from './zomaCatalogAccess';
 import { noteProductUse, zomaMilestone } from '../services/journeyMilestones';
 import { zomaWriteKindFor } from '../services/zomaWriteKind';
 import { isZomaAdsReportTool, runZomaAdsReport } from './zomaAdsReport';
@@ -177,9 +181,13 @@ export interface MetaToolkitGatewayDeps {
   getOAuthClientRedirectUris?: (clientId: string) => Promise<string[] | null>;
   /** ENG-3130: audit row for a call that failed in-band (never metered); defaults to recordMcpToolFailed. */
   recordFailure?: typeof recordMcpToolFailed;
+  /** One row for a call refused or broken before it was metered; defaults to recordMcpToolRefused. */
+  recordRefusal?: typeof recordMcpToolRefused;
   /** ENG-3226: refusal for a tool no customer can use today (null = available); defaults to zomaUnavailableToolMessage. */
   unavailableToolMessage?: (toolName: string, catalogsEnabled?: boolean) => string | null;
-  /** Catalog gate (zomaCatalogAccess.ts); defaults to metaCatalogsEnabledForUserId. */
+  /** Readiness check before a catalog change, the same one ads and audience changes run; defaults to assertZomaWriteReady. */
+  assertCatalogWriteReady?: (userId: string) => Promise<void>;
+  /** Catalog gate (zomaCatalogAccess.ts); defaults to metaCatalogsOfferedTo the caller. */
   metaCatalogsEnabledFor?: (userId: string) => Promise<boolean>;
   /** Meta connect link offered when a catalog call lacks the catalog permissions. */
   catalogReconnectLink?: (userId: string) => Promise<string>;
@@ -208,7 +216,7 @@ export interface MetaToolkitGatewayDeps {
   getStoredIndustry?: (userId: string, adAccountId: string) => Promise<string | null>;
 }
 
-/** Per-credential ceiling, so one key/token cannot exceed its limit by spreading calls across IPs. */
+/** Per-credential ceiling for each bucket, so one key/token cannot exceed its limit by spreading calls across IPs. */
 function enforceCredentialLimit(deps: MetaToolkitGatewayDeps, key: string, limit: number) {
   const result = (deps.rateLimiter ?? credentialRateLimiter).check(`meta-toolkit:${key}`, limit);
   if (!result.allowed) {
@@ -235,34 +243,48 @@ function bearerToken(authorization: string | undefined | null): string | null {
   return match ? match[1] : null;
 }
 
+const connectionUnverified = () => new MetaToolkitAuthError('Could not verify this connection right now. Try again shortly.', 503, 5);
+
+/** A credential or its account that can't be read is a temporary failure: never a sign-out, and never let through. */
+async function readCredential<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    console.error('[meta-toolkit] credential lookup failed:', error instanceof Error ? error.message : error);
+    throw connectionUnverified();
+  }
+}
+
 /** Authenticate an external caller. Only account-scoped credentials; the internal static token is refused. */
 export async function authenticateMetaToolkitCaller(
   authorization: string | undefined | null,
   deps: MetaToolkitGatewayDeps = defaultDeps,
+  /** ENG-3610: tool calls count in their own bucket, so opening many sessions (initialize, tools/list) can't use up a credential's calls. */
+  bucket: 'connect' | 'call' = 'connect',
 ): Promise<MetaToolkitCaller> {
   const token = bearerToken(authorization);
   if (!token) throw new MetaToolkitAuthError('Missing access token.', 401);
 
   if (token.startsWith('aw_')) {
-    const key = await deps.validateApiKey(token);
+    const key = await readCredential(() => deps.validateApiKey(token));
     if (!key?.userId) throw new MetaToolkitAuthError('Invalid or revoked API key.', 401);
     if (key.expiresAt && Date.parse(key.expiresAt) <= deps.now()) {
       throw new MetaToolkitAuthError('API key has expired.', 401);
     }
-    enforceCredentialLimit(deps, `key:${key.keyId}`, key.rateLimitPerMin ?? META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
+    enforceCredentialLimit(deps, `${bucket}:key:${key.keyId}`, key.rateLimitPerMin ?? META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
     return { userId: key.userId, authMethod: 'api_key', apiKeyId: key.keyId, apiKeyScopes: effectiveApiKeyScopes(key.scopes) };
   }
 
   if (token.startsWith(ZOMA_TOKEN_PREFIX)) {
-    const zoma = await (deps.validateZomaToken ?? ((raw: string) => validateZomaToken(raw)))(token);
+    const zoma = await readCredential(() => (deps.validateZomaToken ?? ((raw: string) => validateZomaToken(raw)))(token));
     if (!zoma?.userId) throw new MetaToolkitAuthError('Invalid or revoked Zoma token.', 401);
-    enforceCredentialLimit(deps, `zoma:${zoma.tokenId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
+    enforceCredentialLimit(deps, `${bucket}:zoma:${zoma.tokenId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
     return { userId: zoma.userId, authMethod: 'zoma_token', zomaTokenId: zoma.tokenId };
   }
 
-  const oauth = await deps.validateOAuthToken(token);
+  const oauth = await readCredential(() => deps.validateOAuthToken(token));
   if (!oauth?.userId) throw new MetaToolkitAuthError('Invalid access token.', 401);
-  enforceCredentialLimit(deps, `oauth:${oauth.userId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
+  enforceCredentialLimit(deps, `${bucket}:oauth:${oauth.userId}`, META_TOOLKIT_OAUTH_MAX_PER_MINUTE);
   // ENG-2747: a client registered from a Databricks workspace; its spend-raising changes need the user's approval (zomaDatabricksApproval.ts).
   // Fail closed: if the client lookup fails, the call is refused (retryable), never let through.
   let origin: OAuthClientOrigin;
@@ -270,7 +292,7 @@ export async function authenticateMetaToolkitCaller(
     origin = await oauthClientOrigin(oauth.clientId, deps);
   } catch (error) {
     console.error('[meta-toolkit] OAuth client lookup failed:', error instanceof Error ? error.message : error);
-    throw new MetaToolkitAuthError('Could not verify this connection right now. Try again shortly.', 503, 5);
+    throw connectionUnverified();
   }
   return {
     userId: oauth.userId,
@@ -543,14 +565,14 @@ function isReadableFailure(error: unknown): error is Error {
 }
 
 const defaultCatalogReconnectLink = async (userId: string) =>
-  (await import('../services/metaConnectUrl')).buildMetaConnectUrl(userId, 'marketing', (await import('./zomaSetupLinks')).zomaMcpStateClaims('meta'));
+  (await import('../services/metaConnectUrl')).buildMetaConnectUrl(userId, 'marketing', { ...(await import('./zomaSetupLinks')).zomaMcpStateClaims('meta'), ...META_CATALOG_STATE });
 
 /**
  * Full external call: authenticate → resolve account → execute → meter once on success.
  * A refused or failed call is not metered.
  */
 export async function handleMetaToolkitCall(request: MetaToolkitCallRequest, deps: MetaToolkitGatewayDeps = defaultDeps) {
-  const caller = await authenticateMetaToolkitCaller(request.authorization, deps);
+  const caller = await authenticateMetaToolkitCaller(request.authorization, deps, 'call');
   request.onCaller?.(caller);
   return handleAuthenticatedMetaToolkitCall(caller, request, deps);
 }
@@ -568,8 +590,9 @@ export async function handleAuthenticatedMetaToolkitCall(
     const link = await (deps.catalogReconnectLink ?? defaultCatalogReconnectLink)(caller.userId).catch(() => undefined);
     return new MetaToolkitRefusal(metaCatalogReconnectMessage(link));
   };
+  const audit = { recorded: false };
   try {
-    let result: any = await runAuthenticatedMetaToolkitCall(caller, request, deps);
+    let result: any = await runAuthenticatedMetaToolkitCall(caller, request, deps, audit);
     // Databricks stage 2: a preview of a change that can raise spend carries the link where the user approves it.
     if (caller.databricksOrigin && needsDatabricksApproval(request.toolName, request.args)) {
       const executesOnApprove = await keepForApproval(caller, request.toolName, request.args, result, deps);
@@ -589,6 +612,8 @@ export async function handleAuthenticatedMetaToolkitCall(
     if (isCatalogGatedTool(request.toolName) && raw instanceof Error && isMissingCatalogPermission(raw.message)) {
       error = await reconnectRefusal();
     }
+    // A call that was refused or broke before it was metered left no trace, so the day's failure count missed it. The kind only, never the text.
+    if (!audit.recorded) auditFailedCall(caller, request, deps.recordRefusal ?? recordMcpToolRefused, { errorCode: error instanceof MetaToolkitRefusal ? 'refused' : error instanceof MetaToolkitAuthError ? 'access' : 'internal' });
     // Databricks' gateway replaces the text of every MCP tool error with a generic "The external MCP tool
     // failed" line, so the model and the user never see why a call was refused (a missing approval, Meta
     // rejecting a read, no Meta account connected). Answer those to a Databricks-origin caller as a normal
@@ -599,6 +624,31 @@ export async function handleAuthenticatedMetaToolkitCall(
     }
     throw error;
   }
+}
+
+/** One audit row for a call that failed: not metered and not counted as usage. Never delays or fails the call. */
+function auditFailedCall(
+  caller: MetaToolkitCaller,
+  request: Pick<MetaToolkitCallRequest, 'toolName' | 'sessionId' | 'userAgent'>,
+  record: typeof recordMcpToolFailed | typeof recordMcpToolRefused,
+  why: { platform?: string; errorCode?: string; httpStatus?: number },
+): void {
+  void Promise.resolve()
+    .then(() =>
+      record({
+        product: TOOLKIT_PRODUCT,
+        userId: caller.userId,
+        toolName: String(request.toolName).slice(0, 80),
+        authMethod: caller.authMethod,
+        apiKeyId: caller.apiKeyId,
+        clientId: caller.clientId,
+        ...(caller.databricksOrigin ? { clientType: 'databricks' as const } : {}),
+        sessionId: request.sessionId,
+        userAgent: request.userAgent,
+        ...why,
+      }),
+    )
+    .catch((error) => console.error('[meta-toolkit] failed-call audit failed:', error instanceof Error ? error.message : error));
 }
 
 /** JSON with object keys sorted, so the same arguments compare equal whatever their key order. */
@@ -663,12 +713,58 @@ async function approvalClickOutcome(caller: MetaToolkitCaller, toolName: string,
   };
 }
 
-async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advertised: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>, deps: MetaToolkitGatewayDeps) {
+/** ENG-3659, ENG-3662: a creative read or an ad preview throws when Meta refuses it, or its answer is missing or unreadable; say so instead of an internal error. */
+function failedReadRefusal(error: any): unknown {
+  const failure = readableReadFailure({ success: false, error: error?.message });
+  if (failure.errorClass) return new MetaToolkitRefusal(failure.message, { errorCode: failure.errorClass });
+  const errorCode = noAnswerReason(error) ?? noAnswerInReadResult(failure);
+  if (errorCode) return new MetaToolkitRefusal('Meta did not answer this read. Try it again shortly.', { errorCode });
+  if (metaGraphCode(error) === undefined || !metaErrorFields(error)) return error;
+  const { kind, tokenInvalid } = classifyMetaReadFailure(error);
+  // A temporary failure is worded without its code, which would read as "correct the request".
+  const message = kind === 'transient'
+    ? `${metaErrorFields(error)?.message ?? 'Meta could not complete this read'}. Meta is temporarily unavailable or throttling; try again shortly.`
+    : `Meta refused this read: ${describeMetaError(error)}${tokenInvalid ? `. ${META_RECONNECT_MESSAGE}` : ''}`;
+  return new MetaToolkitRefusal(message, metaFailureReason(error));
+}
+
+/** ENG-3662, ENG-3666: a read whose failed result carries Meta's error says what to do and why it failed, as a campaign list does. */
+function refusedListResult(result: any): any {
+  if (result?.success !== false || result.errorClass || metaGraphCode({ error: result.details }) === undefined) return result;
+  const { kind, errorClass, tokenInvalid } = classifyMetaReadFailure({ status: result.code, structuredError: result.details, message: result.message });
+  const hint = kind === 'credential' ? (tokenInvalid ? META_RECONNECT_MESSAGE : META_PERMISSION_MESSAGE)
+    : kind === 'transient' ? 'Meta is temporarily unavailable or throttling; try again shortly.' : '';
+  // Without Meta's code when it is temporary, as in failedReadRefusal.
+  const said = kind === 'transient' ? result.details.message ?? result.message : result.message;
+  return { ...result, message: hint ? `${said}. ${hint}` : said, errorClass, errorType: kind === 'credential' ? 'configuration' : kind };
+}
+
+/** ENG-3662: a read that needs the user to fix the Meta connection throws a message written for the user; never answer an internal error. */
+const connectionRefusal = (error: any): unknown =>
+  error?.isMetaAuthError ? new MetaToolkitRefusal(error.message, { errorCode: 'auth' }) : error;
+
+async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advertised: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>, deps: MetaToolkitGatewayDeps, audit: { recorded: boolean }) {
   // ENG-3463: every advertised `action` is a string enum. A non-text action (e.g. {"toString":1}) is refused here,
   // before any tool coerces it with String() and answers an internal TypeError instead of a refusal (Opslane run 3249).
   const action = advertised.args?.action;
   if (action !== undefined && action !== null && typeof action !== 'string') {
     throw new MetaToolkitRefusal(`${String(advertised.toolName).slice(0, 80)} action must be a string.`);
+  }
+  // ENG-3778: some clients send true as the text "true", which every tool reads as not set: a confirm like that got a new
+  // preview each time. It is refused and not converted, so text never confirms a change. "false", 0 and an empty text go
+  // on to the tool, which reads them as not set, as they were meant.
+  for (const flag of ['confirm', 'confirm_in_use', 'update_only', 'include_inactive']) {
+    const value = advertised.args?.[flag];
+    const meansFalse = typeof value !== 'object' && ['', 'false', '0'].includes(String(value).trim().toLowerCase());
+    if (value !== undefined && value !== null && value !== true && !meansFalse) {
+      throw new MetaToolkitRefusal(`${flag} must be true or false, not ${typeof value === 'string' ? 'text' : `a ${Array.isArray(value) ? 'list' : typeof value}`}. Nothing was changed.`);
+    }
+  }
+  // ENG-3650: the same for an entity_type that String() can't read. Any other wrong entity_type gets its tool's own refusal.
+  try {
+    String(advertised.args?.entity_type);
+  } catch {
+    throw new MetaToolkitRefusal(`${String(advertised.toolName).slice(0, 80)} entity_type must be a string.`);
   }
   // ENG-3193: a split ads tool (meta_ads_read, google_ads_write, ...) first passes its own action-set check, then
   // runs as its legacy tool through the unchanged dispatch below. Gating, scope and metering use the advertised name.
@@ -680,12 +776,14 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     advertised = { ...advertised, args: rest };
   }
   const legacyToolName = resolveSplitAdsToolCall(advertised.toolName, advertised.args);
-  const request = legacyToolName ? { ...advertised, toolName: legacyToolName } : advertised;
+  const dispatchName = legacyToolName ?? advertised.toolName;
+  const request = { ...advertised, toolName: dispatchName, args: withMetaReadIds(dispatchName, advertised.args) };
   const toolName = advertised.toolName;
   // ENG-3226: a tool no customer can use today (Meta permission not granted) is refused before any Meta call
   // or metering, on every client (Databricks included, so it is not told to switch clients), with the reason instead of Meta's raw permission error.
-  // Catalog tools are on only where zomaCatalogAccess says so (AgentWeb admins until Meta App Review).
-  const catalogsEnabled = isCatalogGatedTool(toolName) && (await (deps.metaCatalogsEnabledFor ?? metaCatalogsEnabledForUserId)(caller.userId));
+  // Catalog tools are on only where zomaCatalogAccess says so (not for a directory still reviewing Zoma).
+  const catalogsEnabled = isCatalogGatedTool(toolName)
+    && (await (deps.metaCatalogsEnabledFor ? deps.metaCatalogsEnabledFor(caller.userId) : metaCatalogsOfferedTo(caller)));
   const unavailable = (deps.unavailableToolMessage ?? zomaUnavailableToolMessage)(toolName, catalogsEnabled);
   if (unavailable) throw new MetaToolkitRefusal(unavailable);
   // Databricks stage 2: every tool is open, but confirming a change that can raise spend needs the approval code the
@@ -706,25 +804,21 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   // a billing failure is logged and never fails the call.
   // ENG-3527: neither does a usage row that cannot be saved. The change is already applied by then,
   // and an error would invite a retry and a duplicate.
+  let metered = false;
   const meter = async (platform?: string, result?: unknown) => {
+    metered = true;
+    audit.recorded = true;
     if (result !== undefined && !isBillableResult(result)) {
+      // ENG-3673: a handler that caught the rate limit returns a failure without a reason, or with a wrong one.
+      const limited = metaToolkitLimit();
+      const noAnswer = platform === 'meta' && !limited ? noAnswerInReadResult(result) : undefined;
       // Not metered and not counted as usage, but still audited: any call that failed in-band (read or write) leaves a row.
-      void Promise.resolve()
-        .then(() =>
-          (deps.recordFailure ?? recordMcpToolFailed)({
-            product: TOOLKIT_PRODUCT,
-            userId: caller.userId,
-            toolName,
-            ...(platform ? { platform } : {}),
-            authMethod: caller.authMethod,
-            apiKeyId: caller.apiKeyId,
-            clientId: caller.clientId,
-            ...(caller.databricksOrigin ? { clientType: 'databricks' as const } : {}),
-            sessionId: request.sessionId,
-            userAgent: request.userAgent,
-          }),
-        )
-        .catch((error) => console.error('[meta-toolkit] failed-call audit failed:', error instanceof Error ? error.message : error));
+      auditFailedCall(caller, advertised, deps.recordFailure ?? recordMcpToolFailed, {
+        ...(platform ? { platform } : {}),
+        ...failedCallReason(limited ? { errorCode: 'rate_limit', code: limited[META_LIMITED_STATUS] } : result),
+        ...(noAnswer ? { errorCode: noAnswer } : {}),
+        ...(!limited && (result as any)?.status === 'PREVIEW_MISMATCH' ? { errorCode: previewMismatchReason(request.args?.preview_token, deps.now()) } : {}),
+      });
       return false;
     }
     void noteProductUse(caller.userId, TOOLKIT_PRODUCT);
@@ -792,6 +886,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       verification: result.verification,
       objectId: result.id ?? result.creative_id ?? result.image_hash ?? result.video_id ?? undefined,
       writeKind: zomaWriteKindFor(action, params),
+      ...unconfirmedReason(result),
     }).then(() => {
       journeyAfterCall(caller.userId, 'first_write', { platform: 'meta', toolName });
     }).catch((error) => {
@@ -970,6 +1065,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
         || isMetaEventSourceWrite(request.toolName) || isMetaCatalogFeedWrite(request.toolName)
         || isMetaExperimentWrite(request.toolName) || isMetaBoostTool(request.toolName),
   );
+  assertMetaAccountReadArgs(request.toolName, args);
   // ENG-2921: the error explainer is pure (static table) and needs no ad account.
   if (request.toolName === 'ads_get_errors' || request.toolName === 'ads_get_help_article') {
     const result = request.toolName === 'ads_get_errors' ? explainMetaError(args) : getMetaHelpArticles(args);
@@ -981,10 +1077,22 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
       || isLifecycleWriteRequest(request.toolName, args) || isMetaCatalogWrite(request.toolName)
       || isMetaEventSourceWrite(request.toolName) || isMetaCatalogFeedWrite(request.toolName)
         || isMetaExperimentWrite(request.toolName) || isMetaBoostTool(request.toolName);
+  // ENG-3650: a wrong entity_type or action is named before Meta is asked which ad account to use.
+  if (request.toolName === 'call_meta_marketing_api' && !metaWrite) assertMetaToolkitV1Call(request.toolName, args);
   let chosenAccount: ChosenAdAccount | undefined;
+  let usedAccountId: string | undefined;
+  // ENG-3623: a call Meta refused because the login is gone also marks the connection, so zoma_status asks for a reconnect.
+  const noteLoginGone = async (failure: unknown) => {
+    if (usedAccountId === undefined) return;
+    await noteMetaLoginGone(failure, caller.userId, async () => {
+      const used = resolveProviderAccount(META_PROVIDER, await deps.listAccounts(caller.userId), usedAccountId, deps.now(), caller.userId);
+      return used.ok ? used.account : undefined;
+    });
+  };
   const answer: any = await withMetaToolkitBackoff(metaWrite, deps.sleep, async () => {
   const { accountId, chosen } = await selectMetaToolkitAdAccount(caller.userId, args.account_id, deps);
   chosenAccount = chosen;
+  usedAccountId = accountId;
   if (audienceTool || toolAcceptsAccountId(toolName)) args.account_id = accountId;
 
   // ENG-3134: reporting on the resolved (owned, usable) account with that connection's own token.
@@ -1030,6 +1138,16 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     const health = await (deps.runHealthTool ?? runMetaHealthTool)(request.toolName, caller.userId, accountId, args);
     await meter('meta', health);
     return stripCredentials(health);
+  }
+
+  // Every catalog change, preview included, needs what other changes need (a card where one is required, a usable account).
+  if (isMetaCatalogWrite(request.toolName) || isMetaCatalogFeedWrite(request.toolName) || isMetaEventSourceWrite(request.toolName)) {
+    try {
+      await (deps.assertCatalogWriteReady ?? assertZomaWriteReady)(caller.userId);
+    } catch (error) {
+      if (error instanceof ZomaNotReadyError) throw new MetaToolkitRefusal(error.message);
+      throw error;
+    }
   }
 
   // ENG-2918: read-only catalog tools, scoped to the resolved account's business catalogs.
@@ -1122,7 +1240,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   else if (creativeAsset) result = await (deps.executeCreative ?? executeMetaToolkitCreative)(caller.userId, args);
   else if (lifecycle) result = await (deps.executeLifecycle ?? executeMetaToolkitLifecycle)(caller.userId, args);
   else if (guardedWrite) result = await (deps.executeWrite ?? executeMetaToolkitWrite)(caller.userId, args);
-  else result = await deps.execute(request.toolName, args, { userId: caller.userId, sessionId: request.sessionId });
+  else result = refusedListResult(readableReadFailure(await deps.execute(request.toolName, args, { userId: caller.userId, sessionId: request.sessionId })));
 
   // ENG-2915: a BULK_CREATE result carries one verdict per creative; each is its own write event.
   if (guardedWrite) {
@@ -1144,7 +1262,17 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   await meter('meta', result);
   if (!guardedWrite) journeyAfterCall(caller.userId, 'first_read', { platform: 'meta', toolName });
   return stripCredentials(result);
+  }).catch(async (thrown) => {
+    await noteLoginGone(thrown);
+    const error = metaWrite ? thrown : connectionRefusal(request.toolName === 'call_meta_marketing_api' ? failedReadRefusal(thrown) : thrown);
+    // ENG-3638: a call Meta refused or never answered can be thrown, so it is recorded here. Zoma's own refusals are not failures.
+    const failure = error instanceof MetaToolkitRefusal ? error.failure : metaErrorFields(error) || noAnswerReason(error) ? metaFailureReason(error) : undefined;
+    if (failure?.errorCode && !metered) await meter('meta', { success: false, ...failure });
+    throw error;
   });
+  await noteLoginGone(answer);
+  // A thrown rate limit comes back as an answer, after the metering above was skipped.
+  if (answer?.rate_limited === true && !metered) await meter('meta', { ...answer, errorCode: 'rate_limit', code: answer[META_LIMITED_STATUS] });
   return chosenAccount && answer && typeof answer === 'object' && !Array.isArray(answer)
     ? { ...answer, ad_account_used: stripCredentials(chosenAccount) }
     : answer;

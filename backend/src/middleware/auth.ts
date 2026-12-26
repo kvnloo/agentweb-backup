@@ -132,7 +132,8 @@ export async function getUserFromToken(req: Request, { rethrowErrors = false }: 
       const adminUser = await userDb.getUserById(decoded.delegateAccess.adminUserId);
       const targetUser = await userDb.getUserById(decoded.delegateAccess.targetUserId);
 
-      if (!adminUser || !targetUser) {
+      // A frozen delegator (a contractor; admins can't be frozen) loses access. A frozen target stays open to support.
+      if (!adminUser || adminUser.isActive === false || !targetUser) {
         return { user: null };
       }
 
@@ -208,7 +209,8 @@ export async function getUserFromToken(req: Request, { rethrowErrors = false }: 
 
       const user = await userDb.getUserById(decoded.userId);
 
-      if (!user) {
+      // ENG-3620: a frozen account's logins stop at the next request; they work again after an unfreeze.
+      if (!user || user.isActive === false) {
         return { user: null };
       }
 

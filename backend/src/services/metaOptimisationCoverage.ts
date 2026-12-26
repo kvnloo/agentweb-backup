@@ -24,6 +24,7 @@
  */
 
 import { META_GRAPH_TIMEOUT_MS } from '../utils/metaApiFetch';
+import { metaErrorForLog } from '../utils/metaReadErrorClass';
 
 
 /**
@@ -738,7 +739,7 @@ export async function fetchOptimisationInputs(
           adSets: [],
           receivedEventsByPixel: {},
           spendingDaysByAdSet: {},
-          error: body?.error?.message || `HTTP ${response.status}`,
+          error: metaErrorForLog(body?.error?.message || `HTTP ${response.status}`),
         };
       }
       for (const row of Array.isArray(body?.data) ? body.data : []) adSets.push(row);
@@ -747,7 +748,7 @@ export async function fetchOptimisationInputs(
   } catch (error: any) {
     return {
       status: 'fetch_error', adSets: [], receivedEventsByPixel: {}, spendingDaysByAdSet: {},
-      error: error?.message || 'request failed',
+      error: metaErrorForLog(error?.message || 'request failed'),
     };
   }
 

@@ -21,6 +21,7 @@
  *    act on. Meta's real explanation lives in `response.data.error`. We surface
  *    it, minus the credential material Meta echoes back.
  */
+import { META_READ_REFUSAL } from './metaReadErrorClass';
 
 /** Filter operators the Graph API accepts on an insights query. */
 const ALLOWED_FILTER_OPERATORS = [
@@ -55,6 +56,9 @@ export interface MetaInsightsFilter {
  * wrong" apart from "Meta rejected the call".
  */
 export class MetaInsightsFilteringError extends Error {
+  /** ENG-3693: the reason in Zoma's failed-call row; never in the answer. */
+  readonly [META_READ_REFUSAL] = { errorClass: 'invalid_args' };
+
   constructor(message: string) {
     super(message);
     this.name = 'MetaInsightsFilteringError';
@@ -201,6 +205,43 @@ function normalizeFilterEntry(entry: unknown, index: number): MetaInsightsFilter
   }
 
   return { field: field.trim(), operator: upperOperator, value: normalizedValue };
+}
+
+/**
+ * ENG-3698: a list of names as the caller meant it. AI clients also send "age,gender" or '["age"]'. Anything else that isn't
+ * a list becomes one unknown name, so the caller's own check refuses it instead of dropping it.
+ */
+export function namesFromArg(raw: unknown): string[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  // ENG-3705: some clients put the whole text in a list, ["age,gender"] or ['["age"]'].
+  // No name Meta takes here has a comma or a [ in it.
+  if (Array.isArray(raw)) {
+    return raw.flatMap((item) => (typeof item === 'string' && /^\s*\[|,/.test(item) ? namesFromArg(item)! : [item]));
+  }
+  if (typeof raw !== 'string') return [JSON.stringify(raw)];
+  const text = raw.trim();
+  if (text.startsWith('[')) {
+    try {
+      return namesFromArg(JSON.parse(text));
+    } catch {
+      return [text];
+    }
+  }
+  const names = text.split(',').map((name) => name.trim()).filter(Boolean);
+  return names.length || !text ? names : [text];
+}
+
+/**
+ * ENG-3707: a period as the caller meant it. AI clients also send it as JSON text. Other text stays as it is, so the
+ * caller's own date check refuses it instead of reporting on another period.
+ */
+export function periodFromArg(raw: any): { since: string; until: string } | undefined {
+  if (typeof raw !== 'string') return raw;
+  let parsed: any;
+  try {
+    parsed = JSON.parse(raw);
+  } catch { /* not JSON: refused by the date check */ }
+  return (isPlainObject(parsed) ? parsed : raw) as any;
 }
 
 /** Meta echoes credentials into error text; never pass one through verbatim. */

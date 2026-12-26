@@ -407,7 +407,8 @@ const workers = jestWorkerCount({
   cores: os.availableParallelism(), totalBytes: os.totalmem(),
   availableBytes: process.platform === 'linux' ? process.availableMemory() : undefined,
 });
+// Workers keep memory between suites. Replacing one that is idle above 1 GB keeps it under the size jestWorkerCount plans for.
 await run(`jest on ${suites.length} suite(s) --bail, ${workers} worker(s)`, process.execPath,
-  ['--max-old-space-size=4096', bin('jest'), ...suites, '--bail', '--silent', '--forceExit', `--maxWorkers=${workers}`],
+  ['--max-old-space-size=4096', bin('jest'), ...suites, '--bail', '--silent', '--forceExit', `--maxWorkers=${workers}`, '--workerIdleMemoryLimit=1GB'],
   { cwd: backend, budgetMs: JEST_BUDGET_MS });
 log('green — pushing.');

@@ -20,6 +20,8 @@
  * agentModeService lazily so the manifest never imports the service graph).
  */
 
+import { redactMetaToken } from '../utils/metaReadErrorClass';
+import { metaFailureReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 
 export const META_HEALTH_TOOL_NAMES = ['meta_account_health', 'meta_learning_phase', 'ads_get_opportunity_score'] as const;
@@ -268,22 +270,29 @@ export async function runMetaHealthTool(
   deps: MetaHealthDeps = defaultDeps,
 ) {
   // Graph errors are re-thrown as a refusal with Meta's own message only (never the request).
-  const read = async (edge: MetaHealthEdge, params: Record<string, string>) => {
+  const isList = (body: any) => Array.isArray(body?.data);
+  const read = async (edge: MetaHealthEdge, params: Record<string, string>, readable: (body: any) => boolean = isList) => {
     try {
-      return await deps.readAccountGraph(userId, accountId, edge, params);
+      const body = await deps.readAccountGraph(userId, accountId, edge, params);
+      // ENG-3608: an answer without what was asked for is a failed read, not "cannot deliver" or "none".
+      if (!readable(body)) {
+        const message = body?.error?.message;
+        throw new Error(typeof message === 'string' ? redactMetaToken(message) : '');
+      }
+      return body;
     } catch (error: any) {
       const what = edge === 'adsets' ? 'ad sets' : edge === 'recommendations' ? 'recommendations' : 'the ad account';
-      throw new MetaToolkitRefusal(`Could not read ${what} from Meta: ${error?.metaError?.message || error?.message || 'Meta request failed'}.`);
+      throw new MetaToolkitRefusal(`Could not read ${what} from Meta: ${error?.metaError?.message || error?.message || 'Meta request failed'}.`, metaFailureReason(error));
     }
   };
   if (name === 'ads_get_opportunity_score') {
     const limit = parseOpportunityScoreArgs(args);
-    const account = await read('', { fields: OPPORTUNITY_SCORE_FIELDS });
+    const account = await read('', { fields: OPPORTUNITY_SCORE_FIELDS }, (b) => (b?.id ?? b?.opportunity_score) != null);
     const edge = await read('recommendations', {});
     return summarizeOpportunityScore(accountId, account, edge, limit);
   }
   if (name === 'meta_account_health') {
-    return summarizeAccountHealth(await read('', { fields: ACCOUNT_FIELDS }));
+    return summarizeAccountHealth(await read('', { fields: ACCOUNT_FIELDS }, (b) => b?.account_status != null));
   }
   const filtering: any[] = [];
   if (args?.campaign_id !== undefined) {
@@ -295,10 +304,9 @@ export async function runMetaHealthTool(
   const params: Record<string, string> = { fields: ADSET_FIELDS, limit: String(MAX_ADSETS) };
   if (filtering.length) params.filtering = JSON.stringify(filtering);
   const res = await read('adsets', params);
-  const data = Array.isArray(res?.data) ? res.data : [];
   return {
     account_id: accountId,
-    ...summarizeLearningPhase(data),
+    ...summarizeLearningPhase(res.data),
     ...(res?.paging?.next
       ? { truncated: true, note: `Only the first ${MAX_ADSETS} ad sets were read; the summary counts cover those only. Pass campaign_id to narrow it.` }
       : {}),

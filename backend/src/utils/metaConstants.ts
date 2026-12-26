@@ -145,7 +145,7 @@ function editDistance(a: string, b: string): number {
  * substitutes the field, so the tool never returns a metric the caller did not ask for.
  */
 export function suggestInsightsField(name: string): string | null {
-  const n = (name || '').toLowerCase().trim();
+  const n = String(name ?? '').toLowerCase().trim();
   if (!n) return null;
   let best: string | null = null;
   let bestDist = Infinity;
