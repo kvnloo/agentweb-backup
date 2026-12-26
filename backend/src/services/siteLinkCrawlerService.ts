@@ -60,6 +60,16 @@ function normalizeUrl(raw: string, base?: string): URL {
   return url;
 }
 
+/** What a browser resolves the page's links against: its `<base href>` when that is a valid http(s) address, else the page itself (ENG-3849). */
+function linkBase(baseHref: string | undefined, pageUrl: string): string {
+  try {
+    const base = new URL(baseHref ?? '', pageUrl);
+    return /^https?:$/.test(base.protocol) ? base.toString() : pageUrl;
+  } catch {
+    return pageUrl;
+  }
+}
+
 function siteHost(hostname: string): string { return hostname.startsWith('www.') ? hostname.slice(4) : hostname; }
 function isSameSite(url: URL, host: string): boolean { return siteHost(url.hostname) === host; }
 
@@ -299,11 +309,12 @@ export async function crawlWebsiteLinks(
       const body = String(reply.data ?? '');
       if (contentType ? !/text\/html|application\/xhtml/i.test(contentType) : !/<(?:html|a)\b/i.test(body)) return;
       const $ = cheerio.load(body);
+      const base = linkBase($('base[href]').first().attr('href'), finalUrl);
       for (const element of $('a[href]').toArray()) {
         const href = $(element).attr('href');
         if (!href || href.startsWith('#')) continue;
         let target: URL;
-        try { target = normalizeUrl(href, finalUrl); } catch (error) {
+        try { target = normalizeUrl(href, base); } catch (error) {
           if (/credentials|port|maximum length/i.test(error instanceof Error ? error.message : '')) {
             // Each distinct unsafe link is listed once and counts toward max_links, so a page full of them cannot grow the report without bound.
             const unsafe = String(href).slice(0, MAX_URL_LENGTH);
