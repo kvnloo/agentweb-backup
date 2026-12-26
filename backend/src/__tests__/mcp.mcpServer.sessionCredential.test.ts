@@ -28,7 +28,13 @@ jest.mock('../services/mcpUsageEventsService', () => ({
   recordMcpFirstToolUse: jest.fn().mockResolvedValue(undefined),
 }));
 
-import { setupMcpServer } from '../mcp/server/mcpServer';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+const pilotDir = mkdtempSync(join(process.cwd(), '.pilot-'));
+const pilotFile = join(pilotDir, 'draft.db');
+process.env.MANAGED_WORK_DB = pilotFile;
+const { setupMcpServer } = require('../mcp/server/mcpServer');
+afterAll(() => { delete process.env.MANAGED_WORK_DB; rmSync(pilotDir, { recursive: true }); });
 
 const USER = 'session-owner';
 const PUBLISHING = ['tools:read', 'tools:execute', 'content:publish'];
@@ -152,4 +158,40 @@ describe('other sessions', () => {
     expect((await post('oauth-refreshed', list, session)).status).toBe(200);
     expect((await post('aw_publisher', list, session)).status).toBe(404);
   });
+});
+
+it('binds managed-work sessions to the opening OAuth client', async () => {
+  const before = process.env.MANAGED_WORK_DB;
+  process.env.MANAGED_WORK_DB = '/nonexistent';
+  try {
+    const session = await open('oauth-first');
+    mockValidateOAuth.mockResolvedValue({ userId: USER, clientId: 'client-2' });
+    expect((await post('oauth-refreshed', { jsonrpc: '2.0', id: 99, method: 'tools/list' }, session)).status).toBe(404);
+  } finally {
+    if (before === undefined) delete process.env.MANAGED_WORK_DB;
+    else process.env.MANAGED_WORK_DB = before;
+  }
+});
+it('returns two draft previews over authenticated MCP and resumes in a fresh session', async () => {
+  const { DatabaseSync } = (process as any).getBuiltinModule('node:sqlite');
+  const store = new DatabaseSync(pilotFile);
+  try {
+    store.exec(readFileSync(join(__dirname, '../mcp/server/managedWork.sql'), 'utf8'));
+    store.exec(`INSERT INTO grants VALUES ('session-owner','oauth:client-1','synthetic','pilot1',4102444800000,
+      'project','brand:v1','Sample','owner','backup','template')`);
+  } finally { store.close(); }
+  const invoke = async (name: string, args: object) => {
+    const session = await open('oauth-first');
+    const response = await post('oauth-first', { jsonrpc: '2.0', id: 17, method: 'tools/call',
+      params: { name, arguments: args } }, session);
+    const result = answer(response).result;
+    expect(result).not.toHaveProperty('isError', true);
+    return JSON.parse(result.content[0].text);
+  };
+  const job = await invoke('request_work', { goal: 'two draft ad concepts', constraints: 'draft only',
+    request_key: 'order', source_refs: ['brand:v1'] });
+  expect(job.artifacts).toHaveLength(2);
+  expect(job.artifacts[1].preview).toContain('<svg');
+  expect(await invoke('get_work', { work_id: job.work_id })).toEqual(job);
+  expect(mockFetch).not.toHaveBeenCalled();
 });

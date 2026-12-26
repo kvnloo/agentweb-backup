@@ -1,0 +1,3 @@
+## ENG-3697: Managed draft MCP pilot (2026-12-25)
+
+Dark by default. No public specialist-selection endpoint. The pilot supports draft requests, retrieval, versioned edits and cancellation. Cross-client continuation requires explicit grants for the same authenticated subject, tenant and project. Workers must recheck grants and leases before committing. See backend/docs/ENG-3697.md for the table split, IAM restrictions and rollback. Keep both storage switches unset outside isolated tests until live isolation, retention, budget and four-client checks pass. No publishing or paid inference fallback.

@@ -362,6 +362,10 @@ export function setupMcpServer(
     if (owner.agentUserId?.startsWith('anon_')) return (req as any)._mcpAuthMethod === 'anonymous';
     if (!owner.agentUserId || owner.agentUserId !== (req as any)._agentApiUserId) return false;
     if (owner.authMethod !== (req as any)._mcpAuthMethod) return false;
+    // Managed draft grants are client-bound, not just user-bound.
+    if ((process.env.MANAGED_WORK_DB || process.env.MANAGED_WORK_DYNAMO === '1') && owner.authMethod === 'oauth') {
+      return owner.oauthClientId === (req as any)._mcpOAuthClientId;
+    }
     return owner.authMethod !== 'api_key' || owner.apiKeyId === (req as any)._mcpApiKeyId;
   };
 

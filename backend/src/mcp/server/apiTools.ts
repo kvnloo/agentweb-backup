@@ -42,6 +42,7 @@ import './linkedInAdsReadTools';
 import './googleCalendarReadTools';
 import './assetAndOutreachAccountTools';
 import './leadDraftTool';
+import './managedWork';
 import './kbFileReadTool';
 import './askCrmTool';
 import './crmAnalysisTool';
