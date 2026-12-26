@@ -18,7 +18,7 @@
  */
 
 import axios from 'axios';
-import { assertPublicHostname } from '../utils/ssrfGuard';
+import { pinnedLookup, resolvePinnedPublicAddress } from '../utils/ssrfGuard';
 
 export type UrlTrackingStatus = 'measured' | 'unmeasured' | 'unverifiable';
 
@@ -162,14 +162,17 @@ export function detectTrackingSnippets(html: string): string[] {
 /** Max redirect hops to follow before giving up (→ 'unverifiable'). */
 const MAX_REDIRECTS = 5;
 
+type PinnedAddress = { address: string; family: number };
+
 export interface RedirectFetchDeps {
   /** Wall-clock bound for the whole chain — see fetchHtmlFollowingRedirects. */
   deadlineAt?: number;
   /** One HTTP GET that does NOT auto-follow redirects and surfaces 3xx as a resolved
-   *  response (so we can read Location and re-check SSRF ourselves). */
-  get: (url: string) => Promise<{ status: number; headers: Record<string, any>; data: any }>;
+   *  response (so we can read Location and re-check SSRF ourselves). `pinned` is what `assertPublic`
+   *  returned for this hop: connect to it, because a second DNS lookup can give another address (ENG-3776). */
+  get: (url: string, pinned: PinnedAddress) => Promise<{ status: number; headers: Record<string, any>; data: any }>;
   /** SSRF guard, run on every hop (start URL and each redirect target). */
-  assertPublic: (url: string) => Promise<void>;
+  assertPublic: (url: string) => Promise<PinnedAddress>;
   maxRedirects?: number;
 }
 
@@ -202,8 +205,8 @@ export async function fetchHtmlFollowingRedirects(startUrl: string, deps: Redire
     if (deps.deadlineAt !== undefined && Date.now() >= deps.deadlineAt) {
       throw new Error(`redirect chain abandoned: out of time budget after ${hop} hop(s)`);
     }
-    await deps.assertPublic(url); // re-validate the resolved host at EVERY hop
-    const res = await deps.get(url);
+    const pinned = await deps.assertPublic(url); // re-validate the resolved host at EVERY hop
+    const res = await deps.get(url, pinned);
     if (res.status >= 200 && res.status < 300) {
       return typeof res.data === 'string' ? res.data : String(res.data ?? '');
     }
@@ -232,10 +235,11 @@ async function defaultFetchHtml(url: string): Promise<string> {
   // guard on each hop. validateStatus accepts 3xx so we can read the Location header;
   // any 4xx/5xx throws → surfaced as 'unverifiable' by checkUrlTracking.
   return fetchHtmlFollowingRedirects(url, {
-    assertPublic: assertPublicHostname,
+    assertPublic: resolvePinnedPublicAddress,
     // `as any` on the result too: the legacy @types/axios shim types get() as a
     // non-standard IPromise that doesn't structurally match our Promise<...> dep.
-    get: (u: string) => axios.get(u, {
+    get: (u, pinned) => axios.get(u, {
+      lookup: pinnedLookup(pinned),
       responseType: 'text',
       timeout: 10000,
       maxContentLength: MAX_HTML_BYTES,
