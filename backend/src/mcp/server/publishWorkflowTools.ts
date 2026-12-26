@@ -166,22 +166,28 @@ mcpToolRegistry.register({
     const planId = plan?.data?.planId;
     if (plan?.success !== true || !text(planId)) return failed('Plan request did not return a plan ID.', { result: plan });
     const base = `/api/gtm-plan/${encodeURIComponent(planId)}`;
-    for (const phase of phases) {
-      let phaseId = phase.phase_id;
-      if (!text(phaseId)) {
-        const previous = new Set(Array.isArray(plan?.data?.phases)
-          ? plan.data.phases.filter((p: any) => object(p) && text(p.id)).map((p: any) => p.id) : []);
-        plan = await mcpFetch({ method: 'POST', path: `${base}/phases`, context: c, body: select(phase, itemFields) });
-        const added = Array.isArray(plan?.data?.phases) ? plan.data.phases.filter((p: any) =>
-          object(p) && text(p.id) && !previous.has(p.id) && p.title === phase.title) : [];
-        if (plan?.success !== true || added.length !== 1) return failed('Phase request did not identify one new phase.', { plan_id: planId, result: plan });
-        phaseId = added[0].id;
+    let phaseId: any;
+    try {
+      for (const phase of phases) {
+        phaseId = phase.phase_id;
+        if (!text(phaseId)) {
+          const previous = new Set(Array.isArray(plan?.data?.phases)
+            ? plan.data.phases.filter((p: any) => object(p) && text(p.id)).map((p: any) => p.id) : []);
+          plan = await mcpFetch({ method: 'POST', path: `${base}/phases`, context: c, body: select(phase, itemFields) });
+          const added = Array.isArray(plan?.data?.phases) ? plan.data.phases.filter((p: any) =>
+            object(p) && text(p.id) && !previous.has(p.id) && p.title === phase.title) : [];
+          if (plan?.success !== true || added.length !== 1) return failed('Phase request did not identify one new phase.', { plan_id: planId, result: plan });
+          phaseId = added[0].id;
+        }
+        // The existing REST route creates ONE item per request (despite the granular tool's plural name).
+        for (const item of phase.work_items ?? []) {
+          plan = await mcpFetch({ method: 'POST', path: `${base}/phases/${encodeURIComponent(phaseId)}/work-items`, context: c, body: select(item, itemFields) });
+          if (plan?.success !== true) return failed('Work item creation failed.', { plan_id: planId, phase_id: phaseId, result: plan });
+        }
       }
-      // The existing REST route creates ONE item per request (despite the granular tool's plural name).
-      for (const item of phase.work_items ?? []) {
-        plan = await mcpFetch({ method: 'POST', path: `${base}/phases/${encodeURIComponent(phaseId)}/work-items`, context: c, body: select(item, itemFields) });
-        if (plan?.success !== true) return failed('Work item creation failed.', { plan_id: planId, phase_id: phaseId, result: plan });
-      }
+    } catch (error) {
+      // ENG-3837: a refused request is thrown. The plan exists by now, so say so: an agent that isn't told makes a second one.
+      return { ...failed((error as Error).message, { plan_id: planId, phase_id: phaseId, plan: plan?.data }), isError: true };
     }
     return jsonResult({ plan_id: planId, plan: plan.data });
   },
