@@ -12,6 +12,7 @@
 import {
   ZOMA_UNAVAILABLE_TOOLS,
   isCatalogGatedTool,
+  isFeedRuleDeleteRefusal,
   isZomaUnavailableRefusal,
   withoutUnavailableTools,
   zomaUnavailableToolMessage,
@@ -94,8 +95,17 @@ describe('ENG-3467 zomaUnavailableTools: the refusal', () => {
     for (const name of CATALOG_GATED) {
       expect(zomaUnavailableToolMessage(name)).toBe(catalogRefusal);
       expect(zomaUnavailableToolMessage(name, false)).toBe(catalogRefusal);
-      expect(zomaUnavailableToolMessage(name, true)).toBeNull();
+      if (name !== 'meta_feed_rule_delete') expect(zomaUnavailableToolMessage(name, true)).toBeNull();
     }
+  });
+
+  it('refuses feed rule delete even where catalogs are on: Meta retired it', () => {
+    const refusal = zomaUnavailableToolMessage('meta_feed_rule_delete', true) as string;
+    expect(refusal).not.toBe(catalogRefusal);
+    expect(refusal).toMatch(/Meta no longer lets apps delete a feed rule.*Nothing was changed\..*meta_product_feed_delete/);
+    expect(isZomaUnavailableRefusal(refusal)).toBe(false);
+    expect(isFeedRuleDeleteRefusal(refusal)).toBe(true);
+    for (const other of [catalogRefusal, adLibraryRefusal, `${refusal} `, '']) expect(isFeedRuleDeleteRefusal(other)).toBe(false);
   });
 
   it('refuses the ad library whether or not catalogs are on', () => {
@@ -154,7 +164,7 @@ describe('ENG-3467 zomaUnavailableTools: filtering a tool list', () => {
     expect(withoutUnavailableTools([])).toEqual([]);
     expect(withoutUnavailableTools(UNAVAILABLE.map((name) => ({ name })))).toEqual([]);
     expect(withoutUnavailableTools(UNAVAILABLE.map((name) => ({ name })), true)).toEqual(
-      CATALOG_GATED.map((name) => ({ name })),
+      CATALOG_GATED.filter((name) => name !== 'meta_feed_rule_delete').map((name) => ({ name })),
     );
   });
 });

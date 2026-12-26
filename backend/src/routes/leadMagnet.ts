@@ -52,9 +52,9 @@ function isGlobalCeilingReached(now = Date.now()): boolean {
 // Periodic cleanup to prevent unbounded growth
 setInterval(() => defaultRateLimitStore.prune(DAY_MS), CLEANUP_INTERVAL_MS).unref?.();
 
-// Simple email validation
-function isValidEmail(email: string): boolean {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+// Simple email validation. ENG-3763: the length comes first, because the pattern takes seconds on a very long address.
+function isValidEmail(email: unknown): boolean {
+  return typeof email === 'string' && email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
 /**

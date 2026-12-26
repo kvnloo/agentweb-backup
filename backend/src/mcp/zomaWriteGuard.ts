@@ -46,6 +46,16 @@ export function previewTokenMatches(token: unknown, secret: string, userId: stri
   return expected.length === given.length && crypto.timingSafeEqual(expected, given);
 }
 
+/**
+ * ENG-3764: when the preview behind this token was made, so that a confirm works out a default that depends on the
+ * time exactly as its preview did. `now` for anything but an unexpired token. The time is not proven here: it only
+ * feeds the fingerprint, and a token with an altered time does not match its signature.
+ */
+export function previewedAt(token: unknown, now: number): number {
+  const exp = typeof token === 'string' && token.startsWith('v1.') ? Number(token.split('.')[1]) : NaN;
+  return Number.isSafeInteger(exp) && exp > now && exp <= now + PREVIEW_TOKEN_TTL_MS ? exp - PREVIEW_TOKEN_TTL_MS : now;
+}
+
 /** ENG-3757: why a confirm got PREVIEW_MISMATCH, for its failed-call row. A plain code, never the token. */
 export function previewMismatchReason(token: unknown, now: number): string {
   if (token === undefined || token === null || token === '') return 'preview_token_missing';

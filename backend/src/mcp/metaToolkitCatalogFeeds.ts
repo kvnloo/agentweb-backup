@@ -12,7 +12,7 @@
  *   meta_feed_upload_get            READ: one upload session (or the feed's recent sessions)
  *   meta_feed_rule_create           add a feed rule
  *   meta_feed_rule_get              READ: a feed's rules
- *   meta_feed_rule_delete           delete a feed rule
+ *   meta_feed_rule_delete           delete a feed rule (hidden and refused: Meta retired it, zomaUnavailableTools.ts)
  *
  * Listing feeds is the existing read-only meta_list_product_feeds (ENG-2918); it is not
  * duplicated here.
@@ -99,7 +99,7 @@ export const META_CATALOG_FEED_TOOL_DEFINITIONS = [
   { name: 'meta_product_feed_delete', description: 'Delete a product feed (its products stop updating from it). Two calls: PREVIEW + preview_token, then confirm=true with the token. Verified by read-back.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, ...CONFIRM_PROPS }, ['catalog_id', 'feed_id']) },
   { name: 'meta_feed_upload_create', description: 'Start a one-off upload session: Meta fetches the given https URL into the feed now. Check progress with meta_feed_upload_get. ' + TWO_CALLS, inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, url: SCHEDULE_PROPS.url, update_only: { type: 'boolean', description: 'Only update existing items; do not create or delete.' }, ...CONFIRM_PROPS }, ['catalog_id', 'feed_id', 'url']) },
   { name: 'meta_feed_upload_get', description: 'Read-only. One upload session of a feed (upload_id), or the feed\'s recent sessions with item/error counts.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, upload_id: { type: 'string', description: 'One upload session to read. Omit to list the feed\'s recent sessions and their IDs.' } }, ['catalog_id', 'feed_id']) },
-  { name: 'meta_feed_rule_create', description: 'Add a rule that transforms a feed attribute on ingest (e.g. map a column, set a fallback). ' + TWO_CALLS, inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, attribute: { type: 'string', description: 'Feed column / attribute the rule applies to, e.g. brand (letters, digits, _ . -).' }, rule_type: { type: 'string', enum: [...RULE_TYPES], description: 'mapping_rule, value_mapping_rule, letter_case_rule, fallback_rule or regex_replace_rule.' }, params: { type: 'object', additionalProperties: { type: 'string' }, description: 'Rule settings as string key/value pairs, sent to Meta as the rule\'s params; the keys depend on rule_type.' }, ...CONFIRM_PROPS }, ['catalog_id', 'feed_id', 'attribute', 'rule_type', 'params']) },
+  { name: 'meta_feed_rule_create', description: 'Add a rule that transforms a feed attribute on ingest (e.g. map a column, set a fallback). A rule cannot be removed later without deleting the whole feed. ' + TWO_CALLS, inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, attribute: { type: 'string', description: 'Feed column / attribute the rule applies to, e.g. brand (letters, digits, _ . -).' }, rule_type: { type: 'string', enum: [...RULE_TYPES], description: 'mapping_rule, value_mapping_rule, letter_case_rule, fallback_rule or regex_replace_rule.' }, params: { type: 'object', additionalProperties: { type: 'string' }, description: 'Rule settings as string key/value pairs, sent to Meta as the rule\'s params; the keys depend on rule_type.' }, ...CONFIRM_PROPS }, ['catalog_id', 'feed_id', 'attribute', 'rule_type', 'params']) },
   { name: 'meta_feed_rule_get', description: 'Read-only. List a feed\'s rules.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP }, ['catalog_id', 'feed_id']) },
   { name: 'meta_feed_rule_delete', description: 'Delete a feed rule. Two calls: PREVIEW + preview_token, then confirm=true with the token. Verified by read-back.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, rule_id: { type: 'string', description: 'Feed rule ID, from meta_feed_rule_get.' }, ...CONFIRM_PROPS }, ['catalog_id', 'feed_id', 'rule_id']) },
 ];
@@ -499,6 +499,7 @@ export async function runMetaCatalogFeedTool(
         `Add a ${params.rule_type} on attribute "${attribute}" to feed ${feedId} on ${catalogLabel(catalogId)}.`,
         `Settings: ${shown(params.params)}`,
         'It changes product data on the feed\'s next uploads.',
+        'It cannot be removed later: Meta no longer lets apps delete a feed rule. Only deleting the whole feed removes it.',
       ].join('\n');
       return guarded({ catalogId, feedId, params }, preview, () => write('feed rule create', 'POST', `${feedId}/rules`, params, async (res) => {
         const id = String(res?.id ?? '');
