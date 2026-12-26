@@ -542,6 +542,26 @@ describe('CRM Routes', () => {
       });
     });
 
+    it('keeps a stored alert address over 254 characters, and refuses a new one (ENG-3768)', async () => {
+      const long = (letter: string) => `${letter.repeat(300)}@example.com`;
+      const mockList = { listId: 'list1', name: 'Test List', userId: 'test-user-id', alertCcEmails: [long('a')] };
+      (crmDb.getLeadListById as jest.Mock).mockResolvedValue(mockList);
+      (crmDb.updateLeadList as jest.Mock).mockResolvedValue(mockList);
+      const handler = router.stack.find((r: any) => r.route?.path === '/lists/:listId' && r.route?.methods?.put);
+      const save = (alertCcEmails: string[]) => {
+        mockRequest.params = { listId: 'list1' };
+        mockRequest.body = { name: 'New Name', alertCcEmails };
+        return handler!.route!.stack[0].handle(mockRequest as Request, mockResponse as Response, mockNext);
+      };
+
+      await save([long('a'), long('b')]);
+      expect(mockResponse.status).toHaveBeenCalledWith(400);
+      expect(crmDb.updateLeadList).not.toHaveBeenCalled();
+
+      await save([long('A')]);
+      expect(crmDb.updateLeadList).toHaveBeenCalledWith('list1', { name: 'New Name', alertCcEmails: [long('a')] });
+    });
+
     it('should normalize alert events when updating a lead list', async () => {
       const mockList = {
         listId: 'list1',
