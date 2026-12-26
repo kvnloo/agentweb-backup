@@ -192,56 +192,62 @@ export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: stri
   const catalogId = String(args?.catalog_id ?? '');
   if (!/^\d+$/.test(catalogId)) throw new MetaToolkitRefusal('catalog_id must be a numeric Meta catalog id (see meta_list_catalogs).');
   if (!catalogs.has(catalogId)) throw new MetaToolkitRefusal(`Catalog ${catalogId} is not available to this ad account's business.`);
-  if (name === 'meta_get_catalog_diagnostics') {
+  /** Up to `limit` rows of one edge, and whether Meta has more. */
+  const readUpToLimit = async (edge: string, fields: string) => {
     const limit = parseLimit(args?.limit);
-    const res = await read(`${catalogId}/diagnostics`, { fields: DIAGNOSTIC_FIELDS, limit });
-    return { account_id: accountId, catalog_id: catalogId, diagnostics: catalogRows(res) };
+    const res = await read(`${catalogId}/${edge}`, { fields, limit });
+    const data = catalogRows(res);
+    // Meta sends a next page for a catalog that has none (one product, limit 25), so a page that is not full is checked.
+    const more = Boolean(res?.paging?.next) && (data.length >= Number(limit) || await hasRowsAfter(read, `${catalogId}/${edge}`, res.paging));
+    return { data, cut: more ? { truncated: true, note: `Only the first ${limit} rows were read.` } : {} };
+  };
+  /** ENG-3765: every page of these edges, so a count is the total and a late error is not left out; `cut` says so when it isn't. */
+  const readWhole = async (edges: Record<string, string>) => {
+    const lists = await Promise.all(Object.entries(edges).map(async ([edge, fields]) => {
+      const res = await readAllPages(read, `${catalogId}/${edge}`, { fields, limit: '100' });
+      return { edge, data: catalogRows(res), more: Boolean(res?.paging?.next) };
+    }));
+    const partial = lists.filter((l) => l.more).map((l) => `${l.edge} (first ${l.data.length})`);
+    return {
+      rows: lists.map((l) => l.data),
+      cut: partial.length ? { truncated: true, note: `Not everything was read, so counts can be too low: ${partial.join(', ')}.` } : {},
+    };
+  };
+
+  if (name === 'meta_get_catalog_diagnostics') {
+    const { data, cut } = await readUpToLimit('diagnostics', DIAGNOSTIC_FIELDS);
+    return { account_id: accountId, catalog_id: catalogId, diagnostics: data, ...cut };
   }
 
   if (name === 'meta_get_catalog_data_sources') {
-    const [feeds, events] = await Promise.all([
-      read(`${catalogId}/product_feeds`, { fields: FEED_FIELDS, limit: '100' }),
-      read(`${catalogId}/external_event_sources`, { fields: EVENT_SOURCE_FIELDS, limit: '100' }),
-    ]);
-    return {
-      account_id: accountId, catalog_id: catalogId,
-      product_feeds: catalogRows(feeds),
-      event_sources: catalogRows(events),
-    };
+    const { rows: [feeds, events], cut } = await readWhole({ product_feeds: FEED_FIELDS, external_event_sources: EVENT_SOURCE_FIELDS });
+    return { account_id: accountId, catalog_id: catalogId, product_feeds: feeds, event_sources: events, ...cut };
   }
 
   if (name === 'meta_get_dynamic_ads_health') {
-    const [sets, feeds, events, diags] = await Promise.all([
-      read(`${catalogId}/product_sets`, { fields: PRODUCT_SET_FIELDS, limit: '100' }),
-      read(`${catalogId}/product_feeds`, { fields: FEED_FIELDS, limit: '100' }),
-      read(`${catalogId}/external_event_sources`, { fields: EVENT_SOURCE_FIELDS, limit: '100' }),
-      read(`${catalogId}/diagnostics`, { fields: DIAGNOSTIC_FIELDS, limit: '100' }),
-    ]);
-    const list = catalogRows;
+    const { rows: [sets, feeds, events, diags], cut } = await readWhole({
+      product_sets: PRODUCT_SET_FIELDS, product_feeds: FEED_FIELDS, external_event_sources: EVENT_SOURCE_FIELDS, diagnostics: DIAGNOSTIC_FIELDS,
+    });
     const productCount = Number(catalogs.get(catalogId)?.product_count) || 0;
-    const feedErrors = list(feeds).filter((f: any) => Number(f?.latest_upload?.error_count) > 0).map((f: any) => ({ feed_id: f.id, name: f.name, error_count: Number(f.latest_upload.error_count) }));
-    const errorDiagnostics = list(diags).filter((d: any) => String(d?.severity ?? '').toUpperCase() === 'MUST_FIX');
+    const feedErrors = feeds.filter((f: any) => Number(f?.latest_upload?.error_count) > 0).map((f: any) => ({ feed_id: f.id, name: f.name, error_count: Number(f.latest_upload.error_count) }));
+    const errorDiagnostics = diags.filter((d: any) => String(d?.severity ?? '').toUpperCase() === 'MUST_FIX');
     const blocking: string[] = [];
     if (productCount === 0) blocking.push('Catalog has no products.');
-    if (list(sets).length === 0) blocking.push('Catalog has no product set.');
+    if (sets.length === 0) blocking.push('Catalog has no product set.');
     const warnings: string[] = [];
-    if (list(events).length === 0) warnings.push('No pixel or app event source is connected; retargeting audiences cannot be built from this catalog.');
+    if (events.length === 0) warnings.push('No pixel or app event source is connected; retargeting audiences cannot be built from this catalog.');
     if (feedErrors.length) warnings.push(`${feedErrors.length} feed(s) had errors on their latest upload.`);
     if (errorDiagnostics.length) warnings.push(`${errorDiagnostics.length} must-fix diagnostic(s) reported by Meta.`);
     return {
       account_id: accountId, catalog_id: catalogId, ready: blocking.length === 0,
-      product_count: productCount, product_set_count: list(sets).length, feed_count: list(feeds).length,
-      event_source_count: list(events).length, feed_errors: feedErrors, must_fix_diagnostics: errorDiagnostics,
-      blocking_issues: blocking, warnings,
+      product_count: productCount, product_set_count: sets.length, feed_count: feeds.length,
+      event_source_count: events.length, feed_errors: feedErrors, must_fix_diagnostics: errorDiagnostics,
+      blocking_issues: blocking, warnings, ...cut,
     };
   }
 
-  const limit = parseLimit(args?.limit);
   const edge = name === 'meta_list_products' ? 'products' : name === 'meta_list_product_sets' ? 'product_sets' : 'product_feeds';
   const fields = edge === 'products' ? PRODUCT_FIELDS : edge === 'product_sets' ? PRODUCT_SET_FIELDS : FEED_FIELDS;
-  const res = await read(`${catalogId}/${edge}`, { fields, limit });
-  const data = catalogRows(res);
-  // Meta sends a next page for a catalog that has none (one product, limit 25), so a page that is not full is checked.
-  const more = Boolean(res?.paging?.next) && (data.length >= Number(limit) || await hasRowsAfter(read, `${catalogId}/${edge}`, res.paging));
-  return { account_id: accountId, catalog_id: catalogId, [edge]: data, ...(more ? { truncated: true, note: `Only the first ${limit} rows were read.` } : {}) };
+  const { data, cut } = await readUpToLimit(edge, fields);
+  return { account_id: accountId, catalog_id: catalogId, [edge]: data, ...cut };
 }

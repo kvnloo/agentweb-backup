@@ -19,7 +19,7 @@ import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDet
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { explainMetaError } from './metaToolkitDiagnostics';
 import {
-  consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
+  consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewedAt, previewResponse, previewTokenMatches,
   rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
 } from './zomaWriteGuard';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
@@ -207,15 +207,16 @@ function parseCells(raw: unknown): CellSpec[] {
   return cells;
 }
 
-function parseWindow(args: any, nowS: number, required: boolean): { start_time?: number; end_time?: number } {
+/** `defaultStart` is given for a create, which needs a full window; an update changes only what it names. */
+function parseWindow(args: any, nowS: number, defaultStart?: number): { start_time?: number; end_time?: number } {
   const out: { start_time?: number; end_time?: number } = {};
   for (const k of ['start_time', 'end_time'] as const) {
     if (args[k] === undefined) continue;
     if (!Number.isInteger(args[k])) throw new MetaToolkitRefusal(`${k} must be Unix seconds.`);
     out[k] = args[k];
   }
-  if (required) {
-    out.start_time ??= nowS + DEFAULT_START_DELAY_S;
+  if (defaultStart !== undefined) {
+    out.start_time ??= defaultStart;
     if (out.end_time === undefined) throw new MetaToolkitRefusal('end_time is required.');
   }
   if (out.start_time !== undefined && out.start_time <= nowS) {
@@ -324,7 +325,9 @@ export async function runMetaExperimentWriteTool(
     if (typeof args.name !== 'string' || !args.name.trim() || args.name.length > 200) throw new MetaToolkitRefusal('name is required (1-200 characters).');
     if (args.description !== undefined && (typeof args.description !== 'string' || args.description.length > 1000)) throw new MetaToolkitRefusal('description must be a string up to 1000 characters.');
     const cells = parseCells(args.cells);
-    const window = parseWindow(args, nowS, true);
+    // ENG-3764: counted from the preview, also on its confirm. Counted from the confirm it would never match the token.
+    const defaultStart = Math.floor(previewedAt(confirm === true ? previewToken : undefined, nowMs) / 1000) + DEFAULT_START_DELAY_S;
+    const window = parseWindow(args, nowS, defaultStart);
     await campaignsOf(cells.flatMap((c) => c.campaign_ids));
     const busy = await campaignsInStudies();
     const clash = cells.flatMap((c) => c.campaign_ids).filter((id) => busy.has(id));
@@ -341,7 +344,7 @@ export async function runMetaExperimentWriteTool(
     }
     if (args.name !== undefined && (typeof args.name !== 'string' || !args.name.trim() || args.name.length > 200)) throw new MetaToolkitRefusal('name must be 1-200 characters.');
     if (args.description !== undefined && (typeof args.description !== 'string' || args.description.length > 1000)) throw new MetaToolkitRefusal('description must be a string up to 1000 characters.');
-    const window = parseWindow(args, nowS, false);
+    const window = parseWindow(args, nowS);
     if (window.start_time !== undefined || window.end_time !== undefined) {
       // The side that is not being changed comes from the study itself.
       const start = window.start_time ?? Date.parse(String(before?.start_time ?? '')) / 1000;
@@ -355,9 +358,9 @@ export async function runMetaExperimentWriteTool(
     if (Object.values(spec).every((v) => v === undefined)) throw new MetaToolkitRefusal('Nothing to update: give name, description, start_time or end_time.');
   }
 
-  const fingerprint = previewFingerprint({ userId, tool: name, accountId, studyId, spec, before: before ? { name: before.name, description: before.description, start_time: before.start_time, end_time: before.end_time } : null });
+  const fingerprintNow = () => previewFingerprint({ userId, tool: name, accountId, studyId, spec, before: before ? { name: before.name, description: before.description, start_time: before.start_time, end_time: before.end_time } : null });
   const secret = deps.secret();
-  const previewText = [
+  const previewText = () => [
     'PREVIEW — nothing has changed yet.',
     creating ? `Create ${type === 'LIFT' ? 'conversion lift study' : 'A/B split test'} "${spec.name}" on ad account ${accountNum}.` : `Update A/B split test ${studyId} ("${before?.name ?? ''}").`,
     ...(spec.name !== undefined && !creating ? [`Name: "${before?.name ?? ''}" -> "${spec.name}"`] : []),
@@ -366,7 +369,7 @@ export async function runMetaExperimentWriteTool(
     `End: ${iso(spec.end_time)}`,
     ...(creating ? (spec.cells as CellSpec[]).map((c) => `Cell "${c.name}": ${c.treatment_percentage}% — campaigns ${c.campaign_ids.join(', ')}`) : []),
   ].join('\n');
-  const freshPreview = () => ({ ...previewResponse({ secret, userId, now: nowMs, fingerprint, preview: previewText }), study_spec: spec });
+  const freshPreview = () => ({ ...previewResponse({ secret, userId, now: nowMs, fingerprint: fingerprintNow(), preview: previewText() }), study_spec: spec });
 
   if (confirm !== true) {
     // Shadow mode (ENG-3266): no standing authorization is passed; classification is telemetry only.
@@ -385,7 +388,9 @@ export async function runMetaExperimentWriteTool(
     }
     return freshPreview();
   }
-  if (!previewTokenMatches(previewToken, secret, userId, fingerprint, nowMs)) {
+  if (!previewTokenMatches(previewToken, secret, userId, fingerprintNow(), nowMs)) {
+    // The new preview gets its own token, so its default start counts from now, not from the preview it replaces.
+    if (creating) Object.assign(spec, parseWindow(args, nowS, nowS + DEFAULT_START_DELAY_S));
     return {
       ...freshPreview(),
       status: 'PREVIEW_MISMATCH',

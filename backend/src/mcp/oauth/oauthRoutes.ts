@@ -175,6 +175,10 @@ async function allowZomaSignupAuthorization(
   return false;
 }
 
+/** ENG-3770: Express 4 doesn't answer when an async handler fails, so the error goes to the app's error handler. */
+const answerFailures = (handler: (req: Request, res: Response) => Promise<unknown>) =>
+  (req: Request, res: Response, next: NextFunction) => { handler(req, res).catch(next); };
+
 export function setupMcpOAuth(app: express.Express) {
   // ─── Well-Known Metadata (RFC 8414) ─────────────────────────────────────
 
@@ -282,7 +286,7 @@ export function setupMcpOAuth(app: express.Express) {
     next();
   });
 
-  app.get('/oauth/authorize', async (req: Request, res: Response) => {
+  app.get('/oauth/authorize', answerFailures(async (req: Request, res: Response) => {
     if (!hasOnlyStringParams(req.query, ['response_type', ...authorizationParams])) {
       return res.status(400).json({ error: 'invalid_request' });
     }
@@ -434,7 +438,7 @@ export function setupMcpOAuth(app: express.Express) {
     }
 
     return res.redirect(302, consentUrl.toString());
-  });
+  }));
 
   // ─── Consent Decision (from frontend consent page) ─────────────────────
   // Accepts BOTH application/json (API clients) and
@@ -442,7 +446,7 @@ export function setupMcpOAuth(app: express.Express) {
   // page). Body parsing is applied globally in app.ts. JWT can come from
   // the Authorization header OR from a `jwt` field on the form body.
 
-  app.post('/oauth/authorize/decision', authFromBodyOrHeader, async (req: Request, res: Response) => {
+  app.post('/oauth/authorize/decision', authFromBodyOrHeader, answerFailures(async (req: Request, res: Response) => {
     if (!hasOnlyStringParams(req.body, authorizationParams)) {
       return res.status(400).json({ error: 'invalid_request' });
     }
@@ -516,7 +520,7 @@ export function setupMcpOAuth(app: express.Express) {
     redirectUrl.searchParams.set('code', code);
     if (state) redirectUrl.searchParams.set('state', state);
     return res.redirect(302, redirectUrl.toString());
-  });
+  }));
 
   // ─── Token Endpoint ─────────────────────────────────────────────────────
 

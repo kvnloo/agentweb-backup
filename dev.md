@@ -1,3 +1,82 @@
+## ENG-3770: the sign-in routes answer when a database call fails (2026-12-26)
+
+- `GET /oauth/authorize` and `POST /oauth/authorize/decision` (`backend/src/mcp/oauth/oauthRoutes.ts`) are async, and
+  Express 4 doesn't pass on their errors. One failed DynamoDB call left the browser waiting without an answer. Both now
+  go through `answerFailures`, so the app's error handler answers 500.
+- `getClient` treats a client ID over 200 characters as unknown. DynamoDB fails a read for a key over 2,048 bytes.
+- The same pattern is still in other route files (Smartlead, lemlist, Twilio voice, some admin routes).
+
+## ENG-3769: a new campaign without spend keeps its measurement report schedule for 14 days (2026-12-26)
+
+- The job in `backend/src/mcp/zomaReportSchedule.ts` stopped a schedule as `dormant` at the first report, 7 days after
+  the launch, when there was no spend yet. A campaign that began to spend on day 8 never got its report.
+- Now a schedule launched less than 14 days ago is looked at again a week later. After 14 days without spend it goes
+  dormant, as before.
+- Measurement reports are still off in production (`ZOMA_MEASUREMENT_REPORTS_ENABLED`).
+
+## ENG-3768: one email check that is fast at any length (2026-12-25)
+
+- The usual email pattern (`[^\s@]+@[^\s@]+\.[^\s@]+`) takes seconds on a wrong address of 80,000 characters, and four times as long on twice the length. Node does nothing else in that time. `validateEmail` in `utils/validation.ts` now uses `[^\s@]+@[^\s@][^\s@.]*\.[^\s@]+`, which accepts the same addresses and is fast at any length. Use it for text from a request instead of a new copy of the pattern.
+- The public `POST /api/waitlist` had this problem. The routes for CRM, sequences and admin and the evaluation store had their own copies and now use the shared function (ENG-3766).
+- `/\/+$/` is slow in the same way on a long run of slashes that isn't at the end. `/(?<!\/)\/+$/` isn't.
+
+## ENG-3767: Zoma finds the website behind catalog ads (2026-12-25)
+
+- `creativeLinks` in `mcp/zomaIndustryBenchmark.ts` is now the one list of places Meta keeps an ad's link. It includes `object_story_spec.template_data`, where catalog ads have it. The industry benchmark and the measurement report both use it.
+- The measurement report says an engagement or link clicks campaign has no destination URL only when it could see that. For ads made from an existing post, or when Meta lists no ad, it says the destination could not be checked.
+
+## ENG-3765: catalog health and diagnostics no longer stop at the first page without saying so (2026-12-25)
+
+- `meta_get_dynamic_ads_health` and `meta_get_catalog_data_sources` read every page of a catalog's product sets, feeds, event sources and issues (`readAllPages`). They read only the first 100 of each before, and reported 100 as the total.
+- `meta_get_catalog_diagnostics` still returns 25 issues, or `limit`, and now sets `truncated` with a note when Meta has more, like the other catalog lists.
+
+## ENG-3764: an A/B test or lift study without a start time can be confirmed (2026-12-25)
+
+`ads_experiment_abtest_create_test` and `ads_experiment_lift_create_test` start 24 hours from now when `start_time` is left out. That default was counted again on the confirm. The start time is part of what the `preview_token` is tied to, so every confirm after the preview's own second got `PREVIEW_MISMATCH`.
+
+- The confirm now counts the default from the time of the preview, which the token carries (`previewedAt` in `zomaWriteGuard.ts`). The study starts when the preview said it would.
+- A token with an altered time still doesn't match its signature.
+- A new time-based default in any previewed Zoma tool should use `previewedAt`, or stay out of the fingerprint as the X Ads line item dates do.
+
+## ENG-3763: a very long email address no longer holds up the server (2026-12-25)
+
+The usual email pattern takes seconds on an address of 80,000 characters, and Node does nothing else meanwhile. `isValidEmail` in `routes/leadMagnet.ts` (public, no login) and `normalizeEmail` in `mcp/metaToolkitAudienceSources.ts` now check for 254 characters first. Up to 254 characters nothing changes. The lead-magnet call also answers 400 for an address that is not text.
+
+## Zoma: feed rule delete retired, Meta refuses it (2026-12-26)
+
+Found in the production test after catalogs opened to customers (#4939). `meta_feed_rule_delete` previewed
+fine, but the confirmed `DELETE /{rule id}` always failed: `Accesssing Deprecated Platform API Endpoint -
+GraphProductFeedRuleDelete` (code 100, HTTP 400, v25.0). Same answer on two feeds. Meta's support page and its
+published API spec (facebook-business-sdk-codegen `ProductFeedRule.json`) still list the call, and no changelog
+page we could read mentions the removal, so only a live call shows it.
+
+- The tool is no longer listed, and a client with an old tool list gets a refusal that says why and what works
+  (`zomaUnavailableTools.ts`). Zoma lists 80 tools to a signed-out caller, was 81.
+- `meta_feed_rule_create` says in its description and its preview that the rule cannot be removed later without
+  deleting the whole feed. A rule only acts on its own feed, and deleting the feed works (checked in production).
+- The code stays, as for `ads_library_search`: if Meta restores the call, remove the check in
+  `zomaUnavailableToolMessage` and the warning.
+
+## ENG-3762: an X ad post is measured the way X measures it (2026-12-25)
+
+`x_ads_write` AD_POST CREATE counted code points, so a post with a long tracking link was refused, and one with many emoji or Chinese characters passed the preview and could only fail at X. `xPostLength` in `xAdsToolkitWrites.ts` follows twitter-text config v3: a link is 23, an emoji 2, most other scripts 2 a character. Compared once with the twitter-text 3 package, which is not a dependency. Known differences: a link without `http(s)://` or with a non-Latin host is still counted letter by letter.
+
+## ENG-3761: a responsive search ad's dynamic text counts as the text shown, not the tag (2026-12-25)
+
+`google_ads_write` counted `{KeyWord:default}` letter by letter, so `Buy {KeyWord:Dark Chocolate Bars}` (23 characters when shown) was refused as 33. `searchAdChars` in `googleToolkitWrites.ts` now counts the default text of a keyword, location or customizer tag, and 8 characters for a countdown, as Google documents. Only responsive search ads use it; a tag in any other form still counts in full. Not tried on a live Google account.
+
+## ENG-3758: A product price change is checked before it is called confirmed (2026-12-25)
+
+After `meta_update_product` changed a price, the read-back compared every field except the price, because Meta returns it as text. The answer said "confirmed" even when Meta still showed the old price. It is now `MISMATCH` when the price text didn't change and its digits aren't the price that was sent. Not covered: the price of a new product, because we haven't seen Meta's exact format on a real one.
+
+## ENG-3757: A confirm that doesn't match its preview is recorded with a reason (2026-12-25)
+
+A Zoma confirm that didn't match its preview (`PREVIEW_MISMATCH`) left a failed-call row without a reason. The row now has `preview_token_missing`, `preview_token_invalid`, `preview_token_expired` or `preview_changed` (the arguments or the ad account changed, or the token was copied wrongly). The answer, the billing and the check are the same.
+
+## ENG-3750: One running Performance Max campaign no longer fails the Google serving check for the whole account (2026-12-25)
+
+The serving check (`mode: serving_chain`) looks at the ads of Search campaigns only. In Zoma, one running campaign of another type made the answer for the account a failure, also when a Search campaign was serving. Zoma now answers with the state of the checked campaigns and lists the others in `not_checked` as unknown. It stays a failure when nothing could be checked, or when a campaign couldn't be checked for another reason. Emma's answer is unchanged.
+
 ## ENG-3752: a product feed is fetched at the approved hour, and weekly feeds work (2026-12-25)
 
 Zoma called the hour of a feed schedule UTC but sent no time zone, and Meta's default is `America/Los_Angeles`, so a feed was fetched 7 or 8 hours later than approved. `mcp/metaToolkitCatalogFeeds.ts` now sends `timezone: UTC` with the hour. WEEKLY takes `day_of_week`, which Meta requires; DAILY and WEEKLY without an hour are refused before the preview. CONFIRMED now needs Meta's stored schedule to match what was sent: before, only the name (and on an update the URL) was compared. Feeds that were scheduled earlier keep their old time zone until their schedule is changed.
