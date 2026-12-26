@@ -11,6 +11,8 @@ describe('a button that is an <input>', () => {
     ["<INPUT value='Sign up' type='button'>", 'sign up'],
     ['<input type=submit value=Subscribe>', 'subscribe'],
     ['<input type="submit" data-value="Search" value="Try  Ben&#x27;s &gt; now">', "try ben's > now"],
+    ['<input type = "submit" value = "Subscribe">', 'subscribe'],
+    ['<input data-x = "a > b" type="submit" value="Join">', 'join'],
     ['<input data-x="a > b" type="submit" value="Join">', 'join'],
   ])('%s counts', (html, label) => {
     const r = review(html);
@@ -55,5 +57,21 @@ describe('headlines', () => {
 
   it('different ones are still reported', () => {
     expect(review('<h1>One</h1><h1>Two</h1><h1>One</h1>').positioning).toContain('2 H1 headlines compete for the main message; pick one.');
+  });
+});
+
+describe('meta tags written without quotes, or with spaces around the "="', () => {
+  const NO_VIEWPORT = 'No mobile viewport meta tag; the page may render poorly on phones.';
+  it.each(['<meta name=viewport content="width=device-width">', '<meta name = "viewport" content="x">', '<meta content="x" name=viewport>', '<meta content="x" name=viewport/>'])('%s is a viewport', (html) => {
+    expect(review(html).conversionBlockers).not.toContain(NO_VIEWPORT);
+  });
+
+  it.each(['<meta name=viewport-x content="x">', '<meta name="my viewport" content="x">'])('%s is not', (html) => {
+    expect(review(html).conversionBlockers).toContain(NO_VIEWPORT);
+  });
+
+  it('the description is read', () => {
+    expect(review('<meta name=description content="Payroll > paperwork">').metaDescription).toBe('Payroll > paperwork');
+    expect(review('<meta content = "Payroll > paperwork" name = "description">').metaDescription).toBe('Payroll > paperwork');
   });
 });
