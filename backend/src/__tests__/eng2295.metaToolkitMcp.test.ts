@@ -279,7 +279,7 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     // ENG-3134: the result, then one actionable next step.
     expect(res.body.result.isError).toBe(false);
     expect(res.body.result.content[0]).toEqual({ type: 'text', text: '{"rows":[1]}' });
-    expect(res.body.result.content[1].text).toMatch(/^Next step: /);
+    expect(res.body.result.content[1].text).toMatch(/^\nNext step: /);
     expect(res.body.result.content).toHaveLength(2);
   });
 
@@ -296,7 +296,15 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     const res = await rpc({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'call_meta_marketing_api' } }, 'Bearer x').expect(200);
     expect(res.body.result.isError).toBe(true);
     expect(res.body.result.content[0]).toEqual({ type: 'text', text: 'Write blocked by anomaly gate.' });
-    expect(res.body.result.content[1].text).toMatch(/^Next step: .*zoma_status/);
+    expect(res.body.result.content[1].text).toMatch(/^\nNext step: .*zoma_status/);
+  });
+
+  it('ENG-3805: a link at the end of a refusal stays whole when a client joins the text blocks', async () => {
+    const link = 'https://www.facebook.com/v25.0/dialog/oauth?client_id=1&response_type=code&auth_type=rerequest';
+    mockHandle.mockRejectedValue(new MockRefusal(`Reconnect Meta → ${link}`));
+    const res = await rpc({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'meta_list_catalogs' } }, 'Bearer x').expect(200);
+    const joined = res.body.result.content.map((block: { text: string }) => block.text).join('');
+    expect(joined.match(/https:\S+/)[0]).toBe(link);
   });
 
   it('unexpected errors are -32603 without leaking details', async () => {

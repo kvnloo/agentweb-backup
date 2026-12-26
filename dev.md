@@ -1,3 +1,19 @@
+## ENG-3806: the weekly Zoma email counted an expired copy of an ad account as an unread account (2026-12-26)
+
+- One ad account can be saved more than once for a user (an old record, a teammate's shared copy). `getAdsWeeks` in `mcp/zomaWeeklyReport.ts` reads it once, through a copy whose login works.
+- A copy with an expired login now counts as "could not be read" only when no copy of that ad account id works, and once per ad account, not per saved row.
+
+## ENG-3805: the "Next step" block of a Zoma answer starts with a line break (2026-12-26)
+
+- Zoma sends the result and the next step as two text blocks. Hermes joins the blocks of a failed call with nothing between them (`_error_result_text`), so a reconnect link ended in `auth_type=rerequestNext`.
+- `toolResultContent` in `routes/metaToolkit.ts` now starts the second block with a line break. Don't trim it: a client that joins with a line break only shows an empty line.
+
+## ENG-3802: a new A/B test is confirmed only with its campaigns (2026-12-26)
+
+- The read-back of a new A/B test or lift study compared only the names and percentages of the cells. It now also compares the campaigns, and a mismatch names the cells.
+- Meta lists a cell's campaigns as its own list with a default page size, so the read asks for `campaigns.limit(500){id}`.
+- A test fake that returns what was sent hides this kind of gap. Meta answers `campaigns: { data: [{ id }] }`, not the list of ids it was given.
+
 ## ENG-3800: Opslane notes: recorded Meta paths have no API version (2026-12-26)
 
 `opslane.yml` now tells Opslane's tester two things about the Meta requests it records: the paths leave out the
