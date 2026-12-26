@@ -440,6 +440,16 @@ const nonBlank = (v: unknown): v is string => typeof v === 'string' && v.trim() 
 const DOUBLE_WIDTH = /[\u1100-\u115F\u2E80-\u303E\u3041-\u33FF\u3400-\u4DBF\u4E00-\u9FFF\uA000-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6\u{20000}-\u{3FFFD}]/u;
 /** Characters as Google counts them for these limits: code points, double-width scripts weighted 2. */
 export const chars = (v: string) => [...v].reduce((n, ch) => n + (DOUBLE_WIDTH.test(ch) ? 2 : 1), 0);
+/** {KeyWord:default}, {LOCATION(City):default} and {CUSTOMIZER.name:default}: the default text is what has to fit. */
+const DEFAULT_TEXT_TAG = /\{(?:[Kk][Ee][Yy][Ww][Oo][Rr][Dd]|LOCATION(?:\([A-Za-z]+\))?|CUSTOMIZER\.[^:{}]+):([^{}]+)\}/g;
+const COUNTDOWN_TAG = /\{(?:GLOBAL_)?COUNTDOWN\(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}, ?\d+\)\}/g;
+/** Google: a countdown "could generate a string that's 8 characters long" (support.google.com/google-ads/answer/6193743). */
+const COUNTDOWN_CHARS = 8;
+/**
+ * ENG-3761: characters of a responsive search ad line as Google limits it, which is the text put in place of a tag, not the tag.
+ * A tag in any other form is counted letter by letter. https://developers.google.com/google-ads/api/docs/ads/customize-responsive-search-ads
+ */
+const searchAdChars = (v: string) => chars(v.replace(COUNTDOWN_TAG, '0'.repeat(COUNTDOWN_CHARS)).replace(DEFAULT_TEXT_TAG, (_tag, text: string) => text));
 const normalizeKeyword = (text: string) => text.trim().replace(/\s+/g, ' ').toLowerCase();
 const keywordKey = (k: { text: string; matchType: string }) => `${k.matchType}:${normalizeKeyword(k.text)}`;
 
@@ -473,12 +483,12 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
       throw new MetaToolkitRefusal('New campaigns, ad groups, keywords, ads and asset groups are always created PAUSED. Create it paused first, then enable it with a separate UPDATE status=ENABLED preview and approval.');
     }
   };
-  const texts = (field: string, limits: { min: number; max: number; chars: number }): string[] => {
+  const texts = (field: string, limits: { min: number; max: number; chars: number }, count = chars): string[] => {
     const v = args[field];
     need(Array.isArray(v) && v.length >= limits.min && v.length <= limits.max && v.every(nonBlank),
       `${field} must be ${limits.min}-${limits.max} non-empty strings.`);
-    const tooLong = (v as string[]).filter((t) => chars(t) > limits.chars);
-    need(!tooLong.length, `${field} must be at most ${limits.chars} characters each. Too long: ${tooLong.map((t) => `"${t}" (${chars(t)})`).join(', ')}.`);
+    const tooLong = (v as string[]).filter((t) => count(t) > limits.chars);
+    need(!tooLong.length, `${field} must be at most ${limits.chars} characters each. Too long: ${tooLong.map((t) => `"${t}" (${count(t)})`).join(', ')}.`);
     const seen = new Set<string>();
     for (const t of v as string[]) {
       const key = t.trim().toLowerCase();
@@ -686,8 +696,8 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
       return {
         dispatchArgs: {
           ...base, ad_group_resource_name: adGroup, type: 'RESPONSIVE_SEARCH_AD',
-          headlines: texts('headlines', GOOGLE_TEXT_LIMITS.rsaHeadlines),
-          descriptions: texts('descriptions', GOOGLE_TEXT_LIMITS.rsaDescriptions),
+          headlines: texts('headlines', GOOGLE_TEXT_LIMITS.rsaHeadlines, searchAdChars),
+          descriptions: texts('descriptions', GOOGLE_TEXT_LIMITS.rsaDescriptions, searchAdChars),
           final_url: httpsUrl('final_url'), status: 'PAUSED',
         },
         parent: { kind: 'ad_group', resourceName: adGroup },
@@ -705,8 +715,8 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
       const rn = resource('ad', 'ad_resource_name');
       const dispatchArgs: Record<string, unknown> = { ...base, ad_resource_name: rn };
       const expectedAdContent: NonNullable<ValidatedWrite['expectedAdContent']> = {};
-      if (args.headlines !== undefined) dispatchArgs.headlines = expectedAdContent.headlines = texts('headlines', GOOGLE_TEXT_LIMITS.rsaHeadlines);
-      if (args.descriptions !== undefined) dispatchArgs.descriptions = expectedAdContent.descriptions = texts('descriptions', GOOGLE_TEXT_LIMITS.rsaDescriptions);
+      if (args.headlines !== undefined) dispatchArgs.headlines = expectedAdContent.headlines = texts('headlines', GOOGLE_TEXT_LIMITS.rsaHeadlines, searchAdChars);
+      if (args.descriptions !== undefined) dispatchArgs.descriptions = expectedAdContent.descriptions = texts('descriptions', GOOGLE_TEXT_LIMITS.rsaDescriptions, searchAdChars);
       if (args.final_url !== undefined) dispatchArgs.final_url = expectedAdContent.finalUrl = httpsUrl('final_url');
       return { dispatchArgs, target: { kind: 'ad', resourceName: rn }, expectedAdContent };
     }

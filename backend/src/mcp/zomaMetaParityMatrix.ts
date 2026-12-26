@@ -66,6 +66,10 @@ const NO_PUBLIC_PIXEL_RULE_WRITE =
 const AD_LIBRARY_NOT_CALLABLE =
   'No customer can use it: Meta refuses the Ad Library API unless the caller has a role on the Meta app (code 10, subcode 2332004), and it only returns political/issue ads and ads delivered to the UK/EU.';
 
+/** The tool exists, but it is hidden and refused for every caller (zomaUnavailableTools.ts). */
+const FEED_RULE_DELETE_RETIRED =
+  'Meta refuses DELETE /{feed rule id} for every caller: "Deprecated Platform API Endpoint - GraphProductFeedRuleDelete" (code 100), seen in production on two feeds on 2026-12-25. Its docs still list it.';
+
 const EDITS = 'Campaign management';
 const AUDS = 'Audiences';
 const CRE = 'Creatives';
@@ -163,7 +167,7 @@ export const ZOMA_META_PARITY_MATRIX: readonly ParityRow[] = [
   covered(CAT, 'ENG-2918', 'ads_catalog_get_product_feed_upload_sessions', { tool: 'meta_feed_upload_get' }),
   covered(CAT, 'ENG-2918', 'ads_catalog_create_feed_rule', { tool: 'meta_feed_rule_create' }),
   covered(CAT, 'ENG-2918', 'ads_catalog_get_feed_rules', { tool: 'meta_feed_rule_get' }),
-  covered(CAT, 'ENG-2918', 'ads_catalog_product_feed_delete_rule', { tool: 'meta_feed_rule_delete' }),
+  notApplicable(CAT, 'ENG-2918', 'ads_catalog_product_feed_delete_rule', FEED_RULE_DELETE_RETIRED),
   covered(CAT, 'ENG-2918', 'ads_catalog_event_source_get', { tool: 'meta_event_source_get' }),
   covered(CAT, 'ENG-2918', 'ads_catalog_event_source_get_catalogs', { tool: 'meta_event_source_get_catalogs' }),
   covered(CAT, 'ENG-2918', 'ads_catalog_event_source_get_health', { tool: 'meta_event_source_get_health' }),
