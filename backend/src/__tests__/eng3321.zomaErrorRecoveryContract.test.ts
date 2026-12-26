@@ -190,6 +190,9 @@ describe('ENG-3321 a terminal launch failure is diagnosable and carries no held 
     if (!(first instanceof Error)) {
       expect(first.status === 'FAILED' || first.verification === 'UNCONFIRMED').toBe(true);
       expect(JSON.parse(JSON.stringify(first))).toEqual(first);
+    } else if (first instanceof XAdsApiError) {
+      // Only X's 401 is passed on as it is: the gateway decides whether to ask for a reconnect (ENG-3502).
+      expect(first.status).toBe(401);
     } else {
       expect(first).toBeInstanceOf(MetaToolkitRefusal);
     }
