@@ -238,6 +238,18 @@ describe('ENG-3033 ads_boost_ig_post', () => {
     expect(dispatched.map((d) => d.entity_type)).toEqual(['CAMPAIGN', 'AD_SET']);
   });
 
+  it('ENG-3784: when the campaign request gets no definite answer, the message does not say that nothing was created', async () => {
+    const lost = makeDeps({ throwAt: 'CAMPAIGN' });
+    const noId = makeDeps();
+    noId.deps.dispatch = (async () => ({ result: { success: true } })) as any;
+    for (const { deps } of [lost, noId]) {
+      const done = await confirmed(deps);
+      expect(done).toMatchObject({ success: false, verification: 'UNCONFIRMED', id: null, created: {} });
+      expect(done.message).toMatch(/may or may not exist/);
+      expect(done.message).not.toMatch(/Nothing was created/);
+    }
+  });
+
   it('a creative refused by Meta stops before the ad', async () => {
     const err: any = new Error('Invalid media'); err.metaError = { code: 100, message: 'Invalid media' }; err.outcomeUnknown = false;
     const { deps, dispatched } = makeDeps({ creativeError: err });

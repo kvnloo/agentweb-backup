@@ -316,9 +316,10 @@ export async function runMetaBoostTool(
     const stopped = (what: keyof typeof BOOST_STEPS, reason: string, unknown: boolean) => {
       const failed_step = BOOST_STEPS[what];
       if (unknown) {
+        // ENG-3784: without a campaign id, leftovers() says "Nothing was created", but here the campaign itself may exist.
         return {
           success: false, verification: 'UNCONFIRMED' as WriteVerification, id: created.campaign_id ?? null, created,
-          message: `UNCONFIRMED: the ${what} request failed without a definite answer from Meta (${reason}), so it may or may not exist. Do not retry blindly; check the ad account first.${leftovers()}`,
+          message: `UNCONFIRMED: the ${what} request failed without a definite answer from Meta (${reason}), so it may or may not exist. Do not retry blindly; check the ad account first.${created.campaign_id ? leftovers() : ''}`,
         };
       }
       if (!created.campaign_id) return { status: 'FAILED', success: false, failed_step, id: null, created, message: `The ${what} was refused (${reason}).${leftovers()}` };
