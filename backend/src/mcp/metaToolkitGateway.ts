@@ -23,7 +23,7 @@ import {
   type ConnectedAccount,
 } from '../services/connectedAccountsDb';
 import { recordMcpToolFailed, recordMcpToolRefused, recordMcpToolUse, recordMcpWriteExecuted, type McpAuthMethod } from '../services/mcpUsageEventsService';
-import { failedCallReason, previewMismatchReason, unconfirmedReason } from './zomaWriteGuard';
+import { failedCallReason, previewFingerprint, previewMismatchReason, rememberTokenOutcome, replayTokenOutcome, unconfirmedReason } from './zomaWriteGuard';
 import { assertMetaToolkitV1Call, executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
 import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall, withMetaReadIds } from './zomaSplitAdsTools';
 import { isSignalsRead } from './metaToolkitSignals';
@@ -139,6 +139,8 @@ export interface MetaToolkitGatewayDeps {
   validateZomaToken?: (raw: string) => Promise<{ userId: string; tokenId: string } | null>;
   listAccounts: (userId: string) => Promise<ConnectedAccount[]>;
   execute: typeof executeMetaToolkitCall;
+  /** ENG-3760: the answer of each confirmed change per preview token, until the token expires. */
+  confirmedChanges?: Map<string, { exp: number; outcome: any; call?: string }>;
   recordUsage: typeof recordMcpToolUse;
   /** Databricks "Approve makes the change": where a preview awaiting approval is kept; defaults to AW-ZomaDeviceAuth. */
   approvalStore?: () => ZomaApprovalStore;
@@ -589,6 +591,17 @@ export async function handleAuthenticatedMetaToolkitCall(
     const link = await (deps.catalogReconnectLink ?? defaultCatalogReconnectLink)(caller.userId).catch(() => undefined);
     return new MetaToolkitRefusal(metaCatalogReconnectMessage(link));
   };
+  // ENG-3760: a client that lost the answer sends the same confirm again. It gets that answer before any tool runs, because
+  // a tool looks at the current state first and would answer "already archived" or "campaign already in a study".
+  // Only the same login repeating the same call gets it; anything else goes to the tool and its token check.
+  const confirmed = (deps.confirmedChanges ??= new Map());
+  const given = request.args?.confirm === true ? request.args.preview_token : undefined;
+  const token = typeof given === 'string' && /^v1\.\d+\./.test(given) ? given : undefined;
+  const call = token && previewFingerprint({ caller, toolName: request.toolName, args: request.args });
+  if (token && confirmed.get(token)?.call === call) {
+    const replay = replayTokenOutcome(confirmed, token, deps.now());
+    if (replay) return replay;
+  }
   const audit = { recorded: false };
   try {
     let result: any = await runAuthenticatedMetaToolkitCall(caller, request, deps, audit);
@@ -603,7 +616,13 @@ export async function handleAuthenticatedMetaToolkitCall(
       throw await reconnectRefusal();
     }
     // The change review (sealed into approval_url above) and the cannot-raise-spend mark are Zoma's own; no agent receives them.
-    return withoutPreviewInternals(result);
+    const answer: any = withoutPreviewInternals(result);
+    // Only a change that was sent has a verdict. A refused one is not kept: once its cause is solved, it needs a new preview.
+    if (token && call && typeof answer?.verification === 'string' && !answer.replayed) {
+      rememberTokenOutcome(confirmed, token, answer);
+      confirmed.get(token)!.call = call;
+    }
+    return answer;
   } catch (raw) {
     // A catalog tool on a Meta connection that did not grant the catalog permissions: say how to fix it
     // (reconnect and approve) instead of passing on Meta's raw "(#100) Requires business_management permission".

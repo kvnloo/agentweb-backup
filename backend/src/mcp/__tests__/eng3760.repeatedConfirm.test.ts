@@ -10,6 +10,7 @@ jest.mock('../../services/journeyMilestones', () => ({ noteProductUse: jest.fn()
 import { executeMetaToolkitAudience } from '../metaToolkitAudiences';
 import { handleMetaToolkitCall } from '../metaToolkitGateway';
 import { executeMetaToolkitLifecycle } from '../metaToolkitLifecycle';
+import { runMetaExperimentWriteTool } from '../metaToolkitExperimentWrites';
 import { executeMetaToolkitWrite } from '../metaToolkitWrites';
 
 const ACCOUNTS: any = [{ platform: 'meta', account_id: '123', config: { account_type: 'ad_account', ad_account_id: '123', access_token: 't', granted_scopes: ['ads_read', 'ads_management'] } }];
@@ -44,17 +45,34 @@ beforeEach(() => {
   };
   const lifecycleDeps: any = {
     ...shared, consumedTokens: new Map(), recentSpend: async () => 0,
-    readNode: async (_u: any, _a: any, _e: any, id: string) => ({ id, name: 'C', status: 'PAUSED', effective_status: 'PAUSED' }),
+    readNode: async (_u: any, _a: any, _e: any, id: string) => ({ id, name: 'C', status: status[id] ?? 'PAUSED' }),
+    archive: async (_u: any, _a: any, _e: any, id: string) => { sent(); status[id] = 'ARCHIVED'; },
+    remove: async (_u: any, _a: any, _e: any, id: string) => { sent(); status[id] = 'DELETED'; },
     copy: async () => { sent(); return { copiedId: `100${sent.mock.calls.length}`, childIds: [] }; },
+  };
+  // Meta lists a new study at once, so its campaigns count as taken when the confirm is repeated.
+  const studies: any[] = [];
+  const experimentDeps: any = {
+    ...shared, consumedTokens: new Map(), tokenOutcomes: new Map(),
+    graph: async (_u: any, _a: any, method: string, path: string, params: any) => {
+      if (method === 'GET') return path === 'act_123/ad_studies' ? { data: studies } : studies.find((s) => s.id === path) ?? { id: path, account_id: '123' };
+      sent();
+      const cells = JSON.parse(params.cells).map((c: any) => ({ ...c, campaigns: { data: c.campaigns.map((id: string) => ({ id })) } }));
+      const at = (seconds: string) => new Date(Number(seconds) * 1000).toISOString();
+      studies.push({ id: '77', name: params.name, type: params.type, start_time: at(params.start_time), end_time: at(params.end_time), cells: { data: cells } });
+      return { id: '77' };
+    },
   };
   const audienceDeps: any = {
     ...shared, consumedTokens: new Map(), users: jest.fn(),
     graph: async (_u: any, _a: any, method: string) => { if (method === 'GET') return { id: '600', name: 'Visitors', account_id: '123' }; sent(); return sendAudience(); },
   };
+  const status: Record<string, string> = {};
   deps = {
     validateApiKey: async () => ({ userId: 'u1', keyId: 'k1', scopes: ['tools:read', 'tools:execute'] }), validateOAuthToken: jest.fn(), listAccounts: async () => ACCOUNTS, execute: jest.fn(),
     executeWrite: (u: string, a: any) => executeMetaToolkitWrite(u, a, writeDeps),
     executeLifecycle: (u: string, a: any) => executeMetaToolkitLifecycle(u, a, lifecycleDeps),
+    runExperimentWriteTool: (name: any, u: string, account: string, a: any) => runMetaExperimentWriteTool(name, u, account, a, experimentDeps),
     executeAudience: (u: string, a: any) => executeMetaToolkitAudience(u, a, audienceDeps),
     recordUsage, recordFailure, recordWrite, reportBillableCall: bill, assertPublishAllowed: async () => undefined, unavailableToolMessage: () => null,
     now: () => Date.now(), sleep: async () => undefined, rateLimiter: { check: () => ({ allowed: true, remaining: 1, resetInMs: 0 }) },
@@ -62,10 +80,17 @@ beforeEach(() => {
 });
 
 const AUDIENCE = { action: 'CREATE', source: { type: 'website', pixel_id: '55', retention_days: 30 }, params: { name: 'Visitors' } };
+const AB_TEST = {
+  name: 'Copy test', end_time: Math.floor(Date.now() / 1000) + 10 * 86400,
+  cells: [{ name: 'A', treatment_percentage: 50, campaign_ids: ['11'] }, { name: 'B', treatment_percentage: 50, campaign_ids: ['22'] }],
+};
 it.each([
   ['a pause', 'meta_ads_write', { action: 'UPDATE', entity_type: 'CAMPAIGN', campaign_id: '999', params: { status: 'PAUSED' } }, '999'],
   ['a copy', 'meta_ads_write', { action: 'COPY', entity_type: 'CAMPAIGN', campaign_id: '999' }, '1001'],
+  ['an archive', 'meta_ads_delete', { action: 'ARCHIVE', entity_type: 'CAMPAIGN', campaign_id: '999' }, '999'],
+  ['a delete', 'meta_ads_delete', { action: 'DELETE', entity_type: 'CAMPAIGN', campaign_id: '999' }, '999'],
   ['a new audience', 'zoma_custom_audiences', AUDIENCE, '600'],
+  ['a new A/B test', 'ads_experiment_abtest_create_test', AB_TEST, '77'],
 ])('%s confirmed twice', async (_name, tool, args, id) => {
   const confirm = await confirmer(tool, args);
   const once = { sent: 1, changes: 1, usage: 1, billed: 1, failed: 0 };
@@ -81,4 +106,16 @@ it('a refused audience is not kept: the repeat asks for a new preview', async ()
   const confirm = await confirmer('zoma_custom_audiences', AUDIENCE);
   expect((await confirm()).status).toBe('TERMS_NOT_ACCEPTED');
   await expect(confirm()).rejects.toThrow('already used');
+});
+
+it('the stored answer is only for the same login repeating the same call', async () => {
+  const args = { action: 'ARCHIVE', entity_type: 'CAMPAIGN', campaign_id: '999' };
+  const { preview_token } = await call('meta_ads_delete', args);
+  const confirm = { ...args, confirm: true, preview_token };
+  expect(await call('meta_ads_delete', confirm)).toMatchObject({ verification: 'CONFIRMED' });
+  const other = await call('meta_ads_delete', { ...confirm, campaign_id: '888' });
+  expect(other).toMatchObject({ status: 'PREVIEW_MISMATCH' });
+  deps.validateApiKey = async () => ({ userId: 'u2', keyId: 'k2', scopes: ['tools:read', 'tools:execute'] });
+  expect((await call('meta_ads_delete', confirm)).replayed).toBeUndefined();
+  expect(sent).toHaveBeenCalledTimes(1);
 });

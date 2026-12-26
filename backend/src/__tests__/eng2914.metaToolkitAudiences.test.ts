@@ -217,11 +217,8 @@ describe('ENG-2914 CREATE', () => {
     expect(deps.users).toHaveBeenCalledWith('u1', '111', '600', 'EMAIL', [sha('vip@shop.com')], false);
     expect(deps.users).toHaveBeenCalledWith('u1', '111', '600', 'PHONE', [sha('442079460000')], false);
 
-    // Single use: a repeat sends nothing and gets the first answer (ENG-3760).
-    const sent = writesSent(meta.graph).length;
-    expect(await executeMetaToolkitAudience('u1', { ...args, confirm: true, preview_token: preview.preview_token }, deps)).toMatchObject({ id: '600', replayed: true });
-    expect(writesSent(meta.graph)).toHaveLength(sent);
-    expect(deps.users).toHaveBeenCalledTimes(2);
+    // single use
+    await expect(executeMetaToolkitAudience('u1', { ...args, confirm: true, preview_token: preview.preview_token }, deps)).rejects.toThrow(/already used/);
   });
 
   it('confirm without a valid token, or with changed arguments, is PREVIEW_MISMATCH and sends nothing', async () => {

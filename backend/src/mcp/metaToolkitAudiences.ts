@@ -33,8 +33,7 @@ import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { assertAdsManagementGranted } from './metaToolkitWrites';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import {
-  consumeToken, defaultConsumedTokenStore, type ConsumedTokens, isOutcomeUnknownFailure, previewFingerprint, previewResponse, previewTokenMatches,
-  rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
+  consumeToken, defaultConsumedTokenStore, type ConsumedTokens, isOutcomeUnknownFailure, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
 } from './zomaWriteGuard';
 import {
   batches, buildAudienceSpec, hashIdentifiers, identifiersDigest, type HashedIdentifiers,
@@ -63,8 +62,6 @@ export interface MetaToolkitAudienceDeps {
   secret: () => string;
   now: () => number;
   consumedTokens: ConsumedTokens;
-  /** ENG-3760: outcome per consumed preview token, returned on a repeat confirm. */
-  tokenOutcomes?: Map<string, { exp: number; outcome: any }>;
   /** ENG-3272: shadow-only risk telemetry on PREVIEW. Never affects the response. */
   shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
 }
@@ -310,16 +307,10 @@ async function guarded(ctx: Ctx, action: string, fingerprintData: Record<string,
       note: 'The confirmation did not match a current preview (missing, expired, or the arguments or Meta state changed). Nothing was sent. Show this new preview and get approval again.',
     };
   }
-  const token = ctx.previewToken as string;
-  const outcomes = (ctx.deps.tokenOutcomes ??= new Map());
-  if (!(await consumeToken(ctx.deps.consumedTokens, token, now))) {
-    const replay = replayTokenOutcome(outcomes, token, now);
-    if (replay) return replay;
+  if (!(await consumeToken(ctx.deps.consumedTokens, ctx.previewToken as string, now))) {
     throw new MetaToolkitRefusal('This preview_token was already used. Run a new preview for another change.');
   }
-  const outcome = await apply();
-  // A refused change is not kept: after the refusal is solved, the same request needs a new preview.
-  return typeof outcome?.verification === 'string' ? rememberTokenOutcome(outcomes, token, outcome) : outcome;
+  return apply();
 }
 
 const PHONE_FORMAT_HINT = 'Phones need the country code (e.g. 14155550123).';

@@ -129,7 +129,7 @@ describe('ENG-3348 lifecycle COPY contract', () => {
     const confirm = { ...copyArgs(), confirm: true, preview_token: preview.preview_token };
     expect(await executeMetaToolkitLifecycle('u2', confirm, deps)).toMatchObject({ status: 'PREVIEW_MISMATCH' });
     expect(await executeMetaToolkitLifecycle('u1', confirm, deps)).toMatchObject({ verification: 'CONFIRMED' });
-    expect(await executeMetaToolkitLifecycle('u1', confirm, deps)).toMatchObject({ verification: 'CONFIRMED', replayed: true });
+    await refusal(executeMetaToolkitLifecycle('u1', confirm, deps));
     expect(deps.copy).toHaveBeenCalledTimes(1);
     const p2: any = await executeMetaToolkitLifecycle('u1', copyArgs(), deps);
     now += 24 * 60 * 60 * 1000;
