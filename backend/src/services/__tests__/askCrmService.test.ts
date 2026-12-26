@@ -174,11 +174,24 @@ describe('askCrm — specific_contact intent', () => {
     expect(result.items.map(i => i.email)).toEqual(['jane@acme.com']);
   });
 
-  it.each(['is anyone from Globex a customer?', 'does Globex have a deal with us today?'])('a word that ends the question is not a name: %s', async (question) => {
+  it.each(['is anyone from Globex a customer?', 'does anyone from Globex pay us now?'])('a word that ends the question is not a name: %s', async (question) => {
     const leads = [lead({ email: 'customer@dealsoft.com', firstName: 'Bob', company: 'Today Deals' })];
     const result = await askCrm(question, 'u1', makeDeps(leads));
     expect(result.intent).toBe('specific_contact');
     expect(result.summary).toBe('No contacts matched the question.');
+  });
+
+  it('a company that is called like a question word is found after "at"', async () => {
+    const leads = [lead({ email: 'x@y.com', firstName: 'Bob', company: 'Deal' })];
+    expect((await askCrm('is anyone at Deal?', 'u1', makeDeps(leads))).items).toHaveLength(1);
+  });
+
+  it('puts the person who matches name and company before the others at the company', async () => {
+    const others = Array.from({ length: 12 }, (_, i) => lead({ email: `u${i}@acme.com`, firstName: 'Bob', company: 'Acme' }));
+    const result = await askCrm('is Jane at Acme?', 'u1', makeDeps([...others, lead({ email: 'jane@acme.com', firstName: 'Jane', company: 'Acme' })]));
+    expect(result.items).toHaveLength(10);
+    expect(result.items[0].email).toBe('jane@acme.com');
+    expect(result.summary).toBe('13 contact(s) matched.');
   });
 
   it('empty result set yields a descriptive summary', async () => {

@@ -120,14 +120,16 @@ export function classifyIntent(question: string): AskCrmIntent {
   return 'hot_leads';
 }
 
-/** ENG-3836: the words without the punctuation around them: "acme?" and "Acme's" are "acme". Emails and phone numbers stay whole. */
-function questionWords(question: string): string[] {
-  return question.split(/\s+/).map(w => w.replace(/^[^\p{L}\p{N}+]+|[^\p{L}\p{N}]+$/gu, '').replace(/['’]s$/, ''));
+/**
+ * ENG-3836: the words to look for, without the punctuation around them: "acme?" and "Acme's" are "acme". Emails and phone numbers stay
+ * whole. The last word of "... a customer?" is part of the question, not a name, unless it follows "at", "from", "with" or "of".
+ */
+function searchWords(question: string): string[] {
+  const words = question.split(/\s+/).map(w => w.replace(/^[^\p{L}\p{N}+]+|[^\p{L}\p{N}]+$/gu, '').replace(/['’]s$/, '')).filter(Boolean);
+  const last = words.length - 1;
+  if (/^(customers?|clients?|deals?|today|now)$/.test(words[last] ?? '') && !/^(at|from|with|of)$/.test(words[last - 1] ?? '')) words.pop();
+  return words.filter(w => w.length > 2 && !/^(the|who|is|at|does|has|show)$/.test(w));
 }
-
-/** Words of the question itself. The second row ends questions ("... a customer?"), so without its "?" it would match any lead with that text. */
-const NOT_A_NAME = new RegExp('^(the|who|is|at|does|has|show'
-  + '|customers?|clients?|leads?|contacts?|deals?|paying|crm|today|now|yet)$');
 
 function fullName(lead: AskCrmLead): string {
   const parts = [lead.firstName, lead.lastName].filter(Boolean);
@@ -321,8 +323,8 @@ export async function askCrm(
       break;
     }
     case 'specific_contact': {
-      const qLower = question.toLowerCase();
-      filtered = enriched.filter(e => {
+      const words = searchWords(question.toLowerCase());
+      const matches = (e: (typeof enriched)[number]) => {
         const hay = [
           e.lead.email,
           // ENG-2082: without this, asking about a phone-only lead by their number
@@ -335,10 +337,14 @@ export async function askCrm(
           .filter(Boolean)
           .join(' ')
           .toLowerCase();
-        // Very loose — if any named token from the question hits the haystack.
-        const tokens = questionWords(qLower).filter(t => t.length > 2 && !NOT_A_NAME.test(t));
-        return tokens.some(t => hay.includes(t));
-      });
+        return words.filter(w => hay.includes(w)).length;
+      };
+      // Very loose: any word is enough. The best match comes first, so "Jane at Acme" is not cut off behind ten others at Acme.
+      filtered = enriched
+        .map(e => ({ e, n: matches(e) }))
+        .filter(m => m.n > 0)
+        .sort((a, b) => b.n - a.n)
+        .map(m => m.e);
       summary = filtered.length === 0
         ? 'No contacts matched the question.'
         : `${filtered.length} contact(s) matched.`;
