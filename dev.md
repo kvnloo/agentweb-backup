@@ -1,3 +1,16 @@
+## ENG-3802: a new A/B test is confirmed only with its campaigns (2026-12-26)
+
+- The read-back of a new A/B test or lift study compared only the names and percentages of the cells. It now also compares the campaigns, and a mismatch names the cells.
+- Meta lists a cell's campaigns as its own list with a default page size, so the read asks for `campaigns.limit(500){id}`.
+- A test fake that returns what was sent hides this kind of gap. Meta answers `campaigns: { data: [{ id }] }`, not the list of ids it was given.
+
+## ENG-3800: Opslane notes: recorded Meta paths have no API version (2026-12-26)
+
+`opslane.yml` now tells Opslane's tester two things about the Meta requests it records: the paths leave out the
+API version, so a check on the version can't be done there, and nested values such as `lookalike_spec` arrive as
+JSON text. Both led to a failure on a correct PR (#4996 in run 3704, #4995 in run 3703). The old note gave an
+example path with a version in it.
+
 ## ENG-3798: LinkedIn Ads calls use API version 202609 (2026-12-26)
 
 LinkedIn removes 202603 on 2027-03-16 and does not move old calls to a newer version. All LinkedIn Ads calls now use 202609, which works until 2027-09-15. Before going to 202610 or later, check the creative reads: a creative's content can come back in new fields next to `content.reference`. LinkedIn posting has its own version in `linkedInService.ts`.

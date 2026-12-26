@@ -18,7 +18,7 @@ function makeDeps(opts: { foreignCampaign?: string; studies?: any[]; postError?:
       created[id] = {
         id, type: params.type ?? 'SPLIT_TEST', name: params.name ?? 'Old', description: params.description,
         start_time: params.start_time ? iso(Number(params.start_time)) : iso(NOW_S + DAY), end_time: params.end_time ? iso(Number(params.end_time)) : iso(NOW_S + 10 * DAY),
-        cells: { data: params.cells ? JSON.parse(params.cells).map((c: any) => ({ name: c.name, treatment_percentage: c.treatment_percentage })) : [] },
+        cells: { data: params.cells ? JSON.parse(params.cells).map((c: any) => ({ name: c.name, treatment_percentage: c.treatment_percentage, campaigns: { data: c.campaigns.map((m: string) => ({ id: m })) } })) : [] },
       };
       return path === 'act_123/ad_studies' ? { id: '900' } : { success: true };
     }
@@ -69,6 +69,39 @@ describe('ENG-2980 experiment writes', () => {
       expect(posts[0].params).toMatchObject({ type, start_time: String(NOW_S + DAY) });
       expect(JSON.parse(posts[0].params.cells)[0]).toEqual({ name: 'A', treatment_percentage: 50, campaigns: ['11'] });
     });
+
+  // ENG-3802: a study was CONFIRMED on the names and percentages of its cells, whatever campaigns Meta had put in them.
+  describe('compares the campaigns of every cell', () => {
+    const cell = (name: string, ids?: string[], percentage = 50) => ({ name, treatment_percentage: percentage, ...(ids ? { campaigns: { data: ids.map((id) => ({ id })) } } : {}) });
+    const createdAs = async (cells: any[], args: any = createArgs) => {
+      const { deps, graph } = makeDeps({
+        readBack: () => ({ id: '900', type: 'SPLIT_TEST', name: args.name, start_time: iso(NOW_S + DAY), end_time: iso(args.end_time), cells: { data: cells } }),
+      });
+      const run = (a: any) => runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', a, deps) as Promise<any>;
+      const preview = await run(args);
+      return { graph, done: await run({ ...args, confirm: true, preview_token: preview.preview_token }) };
+    };
+
+    it.each([
+      ['no campaigns in one cell', [cell('A', ['11']), cell('B')], 'cells (B)'],
+      ['swapped campaigns', [cell('A', ['12']), cell('B', ['11'])], 'cells (A, B)'],
+      ['an extra campaign', [cell('A', ['11', '13']), cell('B', ['12'])], 'cells (A)'],
+      ['another percentage', [cell('A', ['11'], 60), cell('B', ['12'], 40)], 'cells (A, B)'],
+      ['an extra cell', [cell('A', ['11']), cell('B', ['12']), cell('C', ['13'])], 'cells'],
+    ])('%s is a MISMATCH', async (_label, cells, differs) => {
+      const { done } = await createdAs(cells);
+      expect(done).toMatchObject({ success: false, verification: 'MISMATCH' });
+      expect(done.message).toContain(`differs in: ${differs}. Check study 900`);
+    });
+
+    it('the order of cells and campaigns does not matter, and a big cell is asked for in full', async () => {
+      const ids = Array.from({ length: 30 }, (_, i) => String(100 + i));
+      const args = { ...createArgs, cells: [{ ...createArgs.cells[0], campaign_ids: ids }, createArgs.cells[1]] };
+      const { done, graph } = await createdAs([cell('B', ['12']), cell('A', [...ids].reverse())], args);
+      expect(done).toMatchObject({ success: true, verification: 'CONFIRMED' });
+      expect(graph.mock.calls[graph.mock.calls.length - 1][4].fields).toContain('campaigns.limit(500){id}');
+    });
+  });
 
   // ENG-3764: the default start used to be counted again on the confirm, so no confirm after the preview's own second matched.
   it.each([['ads_experiment_abtest_create_test', 61_500], ['ads_experiment_lift_create_test', 14 * 60_000]] as const)(
