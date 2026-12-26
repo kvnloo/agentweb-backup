@@ -194,6 +194,12 @@ describe('askCrm — specific_contact intent', () => {
     expect(result.summary).toBe('13 contact(s) matched.');
   });
 
+  it('puts the exact email before a lead that matches more plain words', async () => {
+    const leads = [lead({ email: 'contact@withers.com', firstName: 'Bob' }), lead({ email: 'Jane@acme.com', firstName: 'Jane' })];
+    const result = await askCrm('show contact with jane@acme.com?', 'u1', makeDeps(leads), { resultLimit: 1 });
+    expect(result.items.map(i => i.email)).toEqual(['Jane@acme.com']);
+  });
+
   it('empty result set yields a descriptive summary', async () => {
     const leads = [lead({ email: 'bob@other.com', firstName: 'Bob' })];
     const result = await askCrm('does Jane at acme pay us', 'u1', makeDeps(leads));

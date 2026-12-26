@@ -337,7 +337,9 @@ export async function askCrm(
           .filter(Boolean)
           .join(' ')
           .toLowerCase();
-        return words.filter(w => hay.includes(w)).length;
+        // The exact email or phone number outranks any number of plain words.
+        const exact = words.some(w => w === e.lead.email?.toLowerCase() || w === e.lead.phone);
+        return words.filter(w => hay.includes(w)).length + (exact ? words.length : 0);
       };
       // Very loose: any word is enough. The best match comes first, so "Jane at Acme" is not cut off behind ten others at Acme.
       filtered = enriched
