@@ -32,7 +32,7 @@ import {
 import { anonymousToolLimiter } from './anonymousToolLimits';
 import { CallGuard } from './callGuard';
 import { isAnonymousUserId } from '../anonymousToolAccess';
-import { hasMeta, htmlBlocks, metaContent, tagsToSpaces, withoutBlocks } from '../../utils/linearHtml';
+import { hasMeta, htmlBlocks, metaContent, visibleText } from '../../utils/linearHtml';
 
 export const REVIEW_SITE_TOOL_NAME = 'emma_review_site';
 export const REVIEW_SITE_MAX_BYTES = 2 * 1024 * 1024;
@@ -85,20 +85,21 @@ export interface SiteReview {
   strengths: string[];
 }
 
-function textOf(html: string): string {
-  return tagsToSpaces(withoutBlocks(withoutBlocks(html, 'script'), 'style'))
-    .replace(/&nbsp;/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+/** The page chooses these texts, so each one that goes into the answer has a limit. */
+const MAX_TEXT_CHARS = 300;
+/** A longer link is a card or a menu entry with its description, not a call to action. */
+const MAX_CTA_CHARS = 60;
+/** Whole words only: "registry" is not "try", "startups" is not "start" and "integrated" is not "rated" (ENG-3847). */
+const CTA = /\b(get started|start|sign up|try|book|booking|demos?|contact|buy|subscribe|request|talk to|join)\b/;
+const SOCIAL_PROOF = /\b(testimonials?|customers?|trusted by|case stud(y|ies)|reviews?|rated)\b|\d\+? (companies|teams|users)\b/;
 
 /** Pure: HTML in, review out. Exported for tests. */
 export function analyseHtml(html: string, url: string, finalUrl: string): SiteReview {
   const [titleBlock] = htmlBlocks(html, 'title');
-  const title = (titleBlock && textOf(titleBlock.inner).slice(0, 300)) || null;
-  const metaDescription = metaContent(html, 'description')?.trim() || null;
-  const h1 = Array.from(htmlBlocks(html, 'h1'), b => textOf(b.inner)).filter(Boolean).slice(0, 5);
-  const body = textOf(html).toLowerCase();
+  const title = (titleBlock && visibleText(titleBlock.inner).slice(0, MAX_TEXT_CHARS)) || null;
+  const metaDescription = metaContent(html, 'description')?.trim().slice(0, MAX_TEXT_CHARS) || null;
+  const h1 = Array.from(htmlBlocks(html, 'h1'), b => visibleText(b.inner).slice(0, MAX_TEXT_CHARS)).filter(Boolean).slice(0, 5);
+  const body = visibleText(html).toLowerCase();
   const wordCount = body ? body.split(' ').length : 0;
 
   const positioning: string[] = [];
@@ -124,15 +125,15 @@ export function analyseHtml(html: string, url: string, finalUrl: string): SiteRe
   } else strengths.push('Pricing or plan information is visible.');
   if (wordCount < 80) offerClarity.push(`Very little readable copy (${wordCount} words); the offer is hard to understand without JavaScript.`);
 
-  const ctas = Array.from(htmlBlocks(html, 'a', 'button'), b => textOf(b.inner).toLowerCase())
-    .filter(t => /(get started|start|sign up|try|book|demo|contact|buy|subscribe|request|talk to|join)/.test(t));
+  const ctas = Array.from(htmlBlocks(html, 'a', 'button'), b => visibleText(b.inner).toLowerCase())
+    .filter(t => t.length <= MAX_CTA_CHARS && CTA.test(t));
   if (ctas.length === 0) conversionBlockers.push('No clear call to action (e.g. "Get started", "Book a demo") found.');
   else strengths.push(`Calls to action found: ${Array.from(new Set(ctas)).slice(0, 4).map(c => `"${c}"`).join(', ')}.`);
 
   if (!/<form[\s>]/i.test(html) && !/(calendly|hubspot|typeform|mailto:)/i.test(html)) {
     conversionBlockers.push('No form, booking widget, or email link: there is no on-page way to capture a lead.');
   }
-  if (!/(testimonial|customers?|trusted by|case stud|reviews?|rated|\d\+? (companies|teams|users))/.test(body)) {
+  if (!SOCIAL_PROOF.test(body)) {
     conversionBlockers.push('No social proof (testimonials, customer logos, case studies) detected.');
   } else strengths.push('Social proof is present.');
   if (!hasMeta(html, 'viewport')) {
