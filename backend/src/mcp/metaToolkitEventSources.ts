@@ -21,7 +21,7 @@ import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDet
 import { redactMetaToken } from '../utils/metaReadErrorClass';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { readAllPages, readForEach } from './metaToolkitPaging';
-import { readBusinessCatalogs } from './metaToolkitCatalogs';
+import { DIAGNOSTIC_FIELDS, readBusinessCatalogs } from './metaToolkitCatalogs';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
@@ -328,7 +328,7 @@ export async function runMetaEventSourceTool(
       const catalogId = ownedCatalog(args.catalog_id);
       const [sources, pixels, diagnostics] = await Promise.all([
         connected(catalogId), accountPixels(),
-        read(`${catalogId}/diagnostics`, { fields: 'type,severity,title,diagnostics,number_of_affected_items,call_to_action', limit: '100' }),
+        read(`${catalogId}/diagnostics`, { fields: DIAGNOSTIC_FIELDS, limit: '100' }),
       ]);
       const now = deps.now();
       const recommendations: Array<{ type: string; severity: string; message: string; pixel_id?: string }> = [];
