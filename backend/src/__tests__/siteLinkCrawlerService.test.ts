@@ -136,6 +136,11 @@ describe('siteLinkCrawlerService', () => {
       expect(result.brokenLinks).toEqual([expect.objectContaining({ url: 'https://site.test/blog/about', status: 404 })]);
     });
 
+    it('ignores a very long base, which would be parsed again for every link', async () => {
+      const { result } = await scan(`<base href="https://site.test/${'a'.repeat(3_000)}/">`, okAt('https://site.test/unused'));
+      expect(result.brokenLinks).toEqual([expect.objectContaining({ url: 'https://site.test/blog/about', status: 404 })]);
+    });
+
     it('does not reach a private address through a base', async () => {
       const { result, calls } = await scan('<base href="http://169.254.169.254/">', {});
       expect(calls.join()).not.toContain('169.254.169.254');

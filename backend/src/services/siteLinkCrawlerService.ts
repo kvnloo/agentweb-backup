@@ -60,11 +60,14 @@ function normalizeUrl(raw: string, base?: string): URL {
   return url;
 }
 
-/** What a browser resolves the page's links against: its `<base href>` when that is a valid http(s) address, else the page itself (ENG-3849). */
+/**
+ * What a browser resolves the page's links against: its `<base href>` when that is a valid http(s) address, else the page itself (ENG-3849).
+ * A base over the length limit is ignored: it is parsed again for every link, so a 500 KB one could block the server for 50 seconds.
+ */
 function linkBase(baseHref: string | undefined, pageUrl: string): string {
   try {
     const base = new URL(baseHref ?? '', pageUrl);
-    return /^https?:$/.test(base.protocol) ? base.toString() : pageUrl;
+    return /^https?:$/.test(base.protocol) && base.href.length <= MAX_URL_LENGTH ? base.href : pageUrl;
   } catch {
     return pageUrl;
   }
