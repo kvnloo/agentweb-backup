@@ -1,3 +1,14 @@
+## ENG-3840: emma_create_gtm_plan checks due dates and contacts (2026-12-26)
+
+- The tool stored any text as a due date, and the status report then showed "Invalid Date". A date sent as a number failed with a 500 after the plan was already made.
+- Due dates, contacts, titles and descriptions now go through `workItemBody` in `gtmTools.ts`, the function `manage_gtm_items` uses, before the first request is sent.
+
+## ENG-3839: a failed blog post or marketing task names what was already made (2026-12-26)
+
+- `emma_publish_blog_post` writes the article before it publishes. When the publish request failed, the agent got the error alone and would pay for a second article. The answer now has `preview_url`, `title`, `status: "unconfirmed"` and the reason, and the call still counts as failed.
+- `emma_run_marketing_task` does the same with `task_id` when the turn fails.
+- The outside publish gate still decides from the thrown error whether the same call may be made again. A tool attaches `made` to the error; the registry turns it into the answer.
+
 ## ENG-3834: a stranger's HTML needs linear-time reading (2026-12-26)
 
 `emma_review_site` runs for any signed-in caller (and without an account once `MCP_ANONYMOUS_DISCOVERY` is on; it is off in production). It read up to 2 MB of any page with patterns such as `<[^>]+>` and `<h1[^>]*>([\s\S]*?)<\/h1>`.
