@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { getGoogleAdsCredentials } from '../utils/secretsManager';
+import { pinnedPositions } from '../utils/googleAdPins';
 import { resolvePinnedPublicAddress } from '../utils/ssrfGuard';
 import { updateAccountTokens, type ConnectedAccountWithUser } from './connectedAccountsDb'; // sibling in services/
 import { buildUtmSpec, mergeUtmIntoQueryString, mergeUtmIntoUrl, readUtmKeys, utmKeysInQueryString, utmQueryString } from '../utils/adUtm';
@@ -2412,25 +2413,35 @@ export class GoogleAdsService {
     const match = /^customers\/(\d+)\/adGroupAds\/\d+~(\d+)$/.exec(adGroupAdResourceName);
     if (!match || match[1] !== String(customerId)) throw new GoogleAdsReadBackError(adGroupAdResourceName, ['<invalid resource name>']);
     const adResourceName = `customers/${match[1]}/ads/${match[2]}`;
+    const readAd = async () => (await this.search(customerId, accessToken,
+      'SELECT ad_group_ad.resource_name, ad_group_ad.ad.final_urls, ad_group_ad.ad.responsive_search_ad.headlines, '
+      + `ad_group_ad.ad.responsive_search_ad.descriptions FROM ad_group_ad WHERE ad_group_ad.resource_name = '${adGroupAdResourceName}'`,
+      loginCustomerId))[0]?.adGroupAd?.ad;
     const update: any = { resourceName: adResourceName };
     const mask: string[] = [];
-    if (params.headlines !== undefined || params.descriptions !== undefined) update.responsiveSearchAd = {};
+    if (params.headlines !== undefined || params.descriptions !== undefined) {
+      // ENG-3817: Google replaces the whole list, so a text that stays has to be sent with its pinned position or it loses it.
+      const before = await readAd();
+      if (!before) throw new Error(`Ad ${adGroupAdResourceName} could not be read before the change. Nothing was sent.`);
+      const withPins = (texts: string[], current: unknown) => {
+        const pins = pinnedPositions(current);
+        return texts.map((text) => (pins[text] ? { text, pinnedField: pins[text] } : { text }));
+      };
+      update.responsiveSearchAd = {
+        ...(params.headlines !== undefined ? { headlines: withPins(params.headlines, before.responsiveSearchAd?.headlines) } : {}),
+        ...(params.descriptions !== undefined ? { descriptions: withPins(params.descriptions, before.responsiveSearchAd?.descriptions) } : {}),
+      };
+    }
     if (params.headlines !== undefined) {
-      update.responsiveSearchAd.headlines = params.headlines.map((text) => ({ text }));
       mask.push('responsive_search_ad.headlines');
     }
     if (params.descriptions !== undefined) {
-      update.responsiveSearchAd.descriptions = params.descriptions.map((text) => ({ text }));
       mask.push('responsive_search_ad.descriptions');
     }
     if (params.finalUrl !== undefined) { update.finalUrls = [params.finalUrl]; mask.push('final_urls'); }
     await this.mutate(customerId, accessToken, 'ads', [{ update, updateMask: mask.join(',') }], loginCustomerId);
 
-    const rows = await this.search(customerId, accessToken,
-      'SELECT ad_group_ad.resource_name, ad_group_ad.ad.final_urls, ad_group_ad.ad.responsive_search_ad.headlines, '
-      + `ad_group_ad.ad.responsive_search_ad.descriptions FROM ad_group_ad WHERE ad_group_ad.resource_name = '${adGroupAdResourceName}'`,
-      loginCustomerId);
-    const ad = rows[0]?.adGroupAd?.ad;
+    const ad = await readAd();
     if (!ad) throw new GoogleAdsReadBackError(adGroupAdResourceName, ['<ad_group_ad not found on read-back>']);
     const same = (a: unknown[] | undefined, b: string[]) => JSON.stringify(a ?? []) === JSON.stringify(b);
     const unchanged: string[] = [];
