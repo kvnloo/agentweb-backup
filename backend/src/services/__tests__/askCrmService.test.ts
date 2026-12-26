@@ -234,6 +234,19 @@ describe('askCrm — specific_contact intent', () => {
     expect((await askCrm('is +1 (212) 555-0199 at Acme?', 'u1', makeDeps(leads))).items[0].email).toBe('b@acme.com');
   });
 
+  it.each([
+    ['show the contact with 2125559876?', '+1-212-555-9876', 1],
+    ['show the contact with +1 (212) 555-9876?', '2125559876', 1],
+    ['show the contact with 02079460958?', '+44 20 7946 0958', 1],
+    ['show the contact with 2125559876?', '+1-312-555-9876', 0],
+    ['show the contact with 5559876?', '+1-212-555-9876', 0],
+  ])('finds a phone number with or without the country code: %s in %s', async (question, phone, count) => {
+    const leads = [lead({ email: 'bob@other.org' }), lead({ email: 'jane@acme.com', phone })];
+    const result = await askCrm(question, 'u1', makeDeps(leads));
+    expect(result.intent).toBe('specific_contact');
+    expect(result.items.map(i => i.email)).toEqual(count ? ['jane@acme.com'] : []);
+  });
+
   it('puts the exact email before a lead that matches more plain words', async () => {
     const leads = [lead({ email: 'contact@withers.com', firstName: 'Bob' }), lead({ email: 'Jane@acme.com', firstName: 'Jane' })];
     const result = await askCrm('show contact with jane@acme.com?', 'u1', makeDeps(leads), { resultLimit: 1 });

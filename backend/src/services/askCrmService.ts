@@ -147,6 +147,13 @@ function hasWord(text: string, word: string): boolean {
   return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}`, 'u').test(text);
 }
 
+/** Two numbers (digits only) are the same when only the country code or the leading zero is missing from one: "212 555 9876" is +1 212 555 9876. */
+function samePhone(a: string, b: string): boolean {
+  if (a === b) return true;
+  const [short, long] = [a, b].map(n => n.replace(/^0+/, '')).sort((x, y) => x.length - y.length);
+  return short.length >= 9 && long.length - short.length <= 3 && long.endsWith(short);
+}
+
 function fullName(lead: AskCrmLead): string {
   const parts = [lead.firstName, lead.lastName].filter(Boolean);
   // phone before '(unnamed)': a phone-only lead has a real handle, and answering
@@ -355,7 +362,7 @@ export async function askCrm(
           .join(' ')
           .toLowerCase();
         const phoneDigits = e.lead.phone?.replace(/\D/g, '') ?? '';
-        const exact = words.some(w => w === e.lead.email?.toLowerCase()) || phones.includes(phoneDigits);
+        const exact = words.some(w => w === e.lead.email?.toLowerCase()) || phones.some(p => samePhone(p, phoneDigits));
         // The exact email or phone number comes first, then the company or person after "at", then the number of words that match.
         const rank = exact ? 2 : named.some(w => hasWord(hay, w)) ? 1 : 0;
         return words.filter(w => hasWord(hay, w)).length + rank * (words.length + 1);
