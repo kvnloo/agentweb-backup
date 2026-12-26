@@ -238,6 +238,25 @@ describe('ENG-2906 first_read / first_write milestones (independent of the stage
   });
 });
 
+describe('first ad account (its own write-once marker)', () => {
+  it('is recorded for a Zoma account whose stage advanced, and for one that saved a card first', async () => {
+    const d = deps();
+    const attribution = createJourneyAttribution(d);
+    await expect(attribution.markFirstAdAccount('user-1', true)).resolves.toBe(true);
+    await expect(attribution.markFirstAdAccount('user-1', false)).resolves.toBe(true);
+    const [advanced, cardFirst] = d.update.mock.calls.map((c) => c[0]);
+    expect(advanced.ConditionExpression).toBe('attribute_exists(#email) AND attribute_not_exists(#m) AND attribute_exists(#products.#zoma)');
+    expect(cardFirst.ConditionExpression).toBe(`${advanced.ConditionExpression} AND #zomaStage = :cardSaved`);
+    expect(cardFirst.ExpressionAttributeValues[':cardSaved']).toBe('card_saved');
+    expect(advanced.ExpressionAttributeNames['#m']).toBe('zomaFirstAdAccountAt');
+  });
+
+  it('is false when already recorded, not a Zoma account, or past the first report', async () => {
+    const d = deps({ update: jest.fn().mockRejectedValue(conditionalFailure()) } as any);
+    await expect(createJourneyAttribution(d).markFirstAdAccount('user-1', false)).resolves.toBe(false);
+  });
+});
+
 describe('ENG-2906 products map', () => {
   it('creates the product entry write-once (firstAt) when absent', async () => {
     const d = deps();

@@ -369,7 +369,7 @@ describe('every place that sends email is classified', () => {
     'controllers/auth.ts', 'routes/org.ts', 'routes/support.ts', 'routes/admin.ts', 'cron/accountHealthClassifierCron.ts', 'services/agentSuiteSlackHardening.ts',
     'services/leadListAlertService.ts', 'services/whatsappOwnerNotices.ts', 'services/whatsappInboundSupport.ts', 'services/voice/hotLeadCallPlatformAlert.ts',
     'services/voice/hotLeadCallCapNotices.ts', 'services/linkedInDisconnectNotifyService.ts', 'services/metaConnectionExpiredAlert.ts', 'services/approvalInboxCustomerNotify.ts',
-    'services/gtmPlanNotificationService.ts', 'services/intakeService.ts', 'mcp/zomaReportSchedule.ts', 'mcp/zomaBilling.ts', 'mcp/zomaWeeklyReport.ts',
+    'services/gtmPlanNotificationService.ts', 'services/replyDigestService.ts', 'services/intakeService.ts', 'mcp/zomaReportSchedule.ts', 'mcp/zomaBilling.ts', 'mcp/zomaWeeklyReport.ts',
     // the system mailer itself, and task results and reports to subscribers and recipients a person configured
     'services/resendService.ts', 'services/emailService.ts', 'routes/slack.ts',
     // a result the recipient asked for themselves, from the system address

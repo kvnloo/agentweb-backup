@@ -414,7 +414,7 @@ export class WordPressBlogPublisher implements BlogPublisher {
           timeout: 30000,
         });
         const imageBuffer = Buffer.from(imgResponse.data as ArrayBuffer);
-        const contentType = imgResponse.headers['content-type'] || 'image/png';
+        const contentType = String(imgResponse.headers['content-type'] || 'image/png');
         const ext = contentType.includes('jpeg') || contentType.includes('jpg') ? 'jpg' : 'png';
         const filename = `blog-hero-${Date.now()}.${ext}`;
 

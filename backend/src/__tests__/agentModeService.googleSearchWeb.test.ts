@@ -80,20 +80,22 @@ describe('AgentModeService - googleSearchWeb', () => {
   it('ENG-1281: no source file can reach the Google Custom Search endpoint', () => {
     const fs = require('fs');
     const path = require('path');
-    const srcDir = path.resolve(__dirname, '..');
+    const repoDir = path.resolve(__dirname, '../../..');
     const pattern = /customsearch\(|googleapis\.com\/customsearch|search\/googleSearchProvider/;
+    const isSource = (name: string) => (name.endsWith('.ts') && !name.includes('.test.')) || name.endsWith('.py');
     const hits: string[] = [];
     const walk = (dir: string) => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) {
-          if (entry.name !== '__tests__' && entry.name !== 'node_modules') walk(full);
-        } else if (entry.name.endsWith('.ts') && !entry.name.includes('.test.') && pattern.test(fs.readFileSync(full, 'utf8'))) {
-          hits.push(path.relative(srcDir, full));
+          if (!['__tests__', 'tests', 'node_modules'].includes(entry.name)) walk(full);
+        } else if (isSource(entry.name) && pattern.test(fs.readFileSync(full, 'utf8'))) {
+          hits.push(path.relative(repoDir, full));
         }
       }
     };
-    walk(srcDir);
+    walk(path.join(repoDir, 'backend/src'));
+    walk(path.join(repoDir, 'agent-engine'));
     expect(hits).toEqual([]);
   });
 

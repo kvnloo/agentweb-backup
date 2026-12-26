@@ -111,7 +111,7 @@ export async function readAccount(channel: Channel, account: ConnectedAccountWit
     try {
       const result = await axios.request({ url, method, params, data, timeout: TIMEOUT_MS, signal: abort.signal,
         // Rest.li syntax stays literal; encode the validated URN leaf exactly once.
-        ...(channel === 'linkedin' ? { paramsSerializer: { serialize: (values: Record<string, unknown>) =>
+        ...(channel === 'linkedin' ? { paramsSerializer: { serialize: (values: object) =>
           Object.entries(values).map(([key, value]) => `${encodeURIComponent(key)}=${key === 'accounts'
             ? `List(${encodeURIComponent(`urn:li:sponsoredAccount:${id}`)})`
             : key === 'dateRange' ? String(value) : encodeURIComponent(String(value))}`).join('&') } } : {}),

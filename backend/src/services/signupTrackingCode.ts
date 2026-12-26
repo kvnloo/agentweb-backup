@@ -12,6 +12,20 @@
  */
 export const TRACKING_CODE_PARAM = 'aim_code';
 
+/** The query parameter that carries the AI product that sent the visitor (its cookie on the website has the same name). */
+export const AI_SOURCE_PARAM = 'aim_from';
+/** One lower-case word such as "chatgpt". Whether it is a product the service knows is for the sink. */
+export const safeAiSource = (value: unknown): string | undefined => (typeof value === 'string' && /^[a-z]{2,10}$/.test(value) ? value : undefined);
+/** The AI product on an MCP URL (the RFC 8707 `resource`), or undefined. */
+export function aiSourceFromResource(resource: unknown): string | undefined {
+  if (typeof resource !== 'string') return undefined;
+  try {
+    return safeAiSource(new URL(resource).searchParams.get(AI_SOURCE_PARAM) ?? undefined);
+  } catch {
+    return undefined;
+  }
+}
+
 /** Longest code accepted, so a visitor cannot make us carry a long value through redirects and OAuth state. */
 const MAX_LENGTH = 200;
 /** Letters, digits, dot, dash, underscore: safe in a URL, a cookie and the OAuth state (whose separator, `~`, is not in it). */

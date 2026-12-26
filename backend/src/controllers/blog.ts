@@ -1738,7 +1738,7 @@ async function publishToWordPress(
       });
 
       const imageBuffer = Buffer.from(imageResponse.data as ArrayBuffer);
-      const contentType = imageResponse.headers['content-type'] || 'image/png';
+      const contentType = String(imageResponse.headers['content-type'] || 'image/png');
       const ext = contentType.includes('jpeg') || contentType.includes('jpg') ? 'jpg' : 'png';
       const filename = `blog-hero-${Date.now()}.${ext}`;
 

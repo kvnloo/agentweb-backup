@@ -38,7 +38,11 @@ const KNOWN_TIERS: Record<string, any> = {
 };
 const mockGetTierConfig = jest.fn(async (name: string) => KNOWN_TIERS[name] ?? null);
 
+const mockFindTierName = jest.fn(async (label: string) =>
+  Object.keys(KNOWN_TIERS).find((n) => n.toLowerCase() === label.trim().toLowerCase()) ?? null);
+
 jest.mock('../services/subscriptionService', () => ({
+  findTierNameForLabel: (label: string) => mockFindTierName(label),
   getTierConfig: (name: string) => mockGetTierConfig(name),
   DEFAULT_PAGES: ['/'],
 }));
@@ -58,7 +62,7 @@ process.env.STRIPE_COMPLETE_PRICE_ID = 'price_complete_test';
 
 process.env.STRIPE_EXTRA_SEAT_PRODUCT_ID = 'prod_seat';
 
-import { handleSubscriptionDeleted, handleSubscriptionUpdated, reconcileStripeUser, resolveSubscriptionTypeForPrice } from '../services/stripeService';
+import { handleCheckoutSessionCompleted, handleSubscriptionDeleted, handleSubscriptionUpdated, reconcileStripeUser, resolveSubscriptionTypeForPrice } from '../services/stripeService';
 
 function makeSub(price: any, metadata: Record<string, string> = {}) {
   return {
@@ -127,7 +131,7 @@ describe('resolveSubscriptionTypeForPrice', () => {
     try {
       await expect(resolveSubscriptionTypeForPrice({ id: 'price_c', metadata: { plan: 'Sandbox' } })).resolves.toBeNull();
       await expect(resolveSubscriptionTypeForPrice({ id: 'price_c', product: { metadata: { plan: 'Sandbox' } } })).resolves.toBeNull();
-      expect(mockGetTierConfig).not.toHaveBeenCalledWith('Sandbox');
+      expect(mockFindTierName).not.toHaveBeenCalled();
     } finally {
       warn.mockRestore();
     }
@@ -144,15 +148,26 @@ describe('resolveSubscriptionTypeForPrice', () => {
     }
   });
 
-  it('does not log account-controlled metadata when tier lookup throws', async () => {
+  it('propagates unreadable plan settings without logging the label, so the webhook can be retried', async () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
-    mockGetTierConfig.mockRejectedValueOnce(new Error('lookup unavailable'));
+    mockFindTierName.mockRejectedValueOnce(new Error('settings unavailable'));
     try {
-      await resolveSubscriptionTypeForPrice({ id: 'price_c', metadata: { plan: 'private@example.com' } });
+      await expect(resolveSubscriptionTypeForPrice({ id: 'price_c', metadata: { plan: 'private@example.com' } }))
+        .rejects.toThrow('settings unavailable');
       expect(JSON.stringify(warn.mock.calls)).not.toContain('private@example.com');
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it('returns the tier name as defined when the label differs in case or spaces', async () => {
+    await expect(resolveSubscriptionTypeForPrice({ id: 'price_c', metadata: { plan: ' max ' } })).resolves.toBe('Max');
+  });
+
+  it.each(['super premium', 'FREE', 'sandbox'])('never grants %s, whatever its case', async (plan) => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    await expect(resolveSubscriptionTypeForPrice({ id: 'price_c', metadata: { plan } })).resolves.toBeNull();
+    warn.mockRestore();
   });
 
   it('retrieves an unexpanded product to read its plan label', async () => {
@@ -347,5 +362,120 @@ describe('handleSubscriptionUpdated — Max/custom price', () => {
     await expect(
       handleSubscriptionUpdated(makeSub({ id: 'price_max_custom', metadata: { plan: 'Max' } })),
     ).rejects.toThrow('write unavailable');
+  });
+});
+
+describe('handleCheckoutSessionCompleted — Max/custom price (ENG-3575)', () => {
+  const session = { id: 'cs_x', customer: 'cus_x', subscription: 'sub_x', metadata: { userId: 'u1' } };
+  const { userDb } = jest.requireMock('../services/db');
+  const { syncUserUpdateToLeadList } = jest.requireMock('../services/crmAutoSyncService');
+  const written = () => Object.assign({}, ...mockUpdateUser.mock.calls.map((c: any[]) => c[1]));
+  let warn: jest.SpyInstance;
+
+  beforeEach(() => {
+    userDb.getUserById.mockResolvedValue({ userId: 'u1', email: 'p@example.com', subscriptionType: 'Free' });
+    mockStripe.subscriptions.list.mockResolvedValue({ data: [] });
+    warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+  afterEach(() => warn.mockRestore());
+
+  it.each([
+    ['price', { id: 'price_max', metadata: { plan: 'Max' } }],
+    ['product', { id: 'price_max', product: 'prod_max' }],
+  ])('sets Max with its pages and skills from the %s label', async (_source, price) => {
+    mockStripe.subscriptions.retrieve.mockResolvedValue(makeSub(price));
+    mockStripe.products.retrieve.mockResolvedValue({ id: 'prod_max', metadata: { plan: 'Max' } });
+    await handleCheckoutSessionCompleted(session);
+    expect(written()).toMatchObject({
+      stripe_customer_id: 'cus_x', subscriptionType: 'Max', allowedPages: ['max'], allowedSkills: ['*'],
+    });
+    expect(syncUserUpdateToLeadList).toHaveBeenCalledWith('p@example.com', expect.objectContaining({ subscriptionType: 'Max' }));
+  });
+
+  it('sets Max when subscription.created arrived before the account was linked', async () => {
+    const sub = makeSub({ id: 'price_max', metadata: { plan: 'Max' } });
+    mockScanWithFilter.mockResolvedValue([]);
+    await handleSubscriptionUpdated(sub, { isNew: true });
+    expect(mockUpdateUser).not.toHaveBeenCalled();
+
+    mockStripe.subscriptions.retrieve.mockResolvedValue(sub);
+    await handleCheckoutSessionCompleted(session);
+    expect(written()).toMatchObject({ stripe_subscription_id: 'sub_x', subscriptionType: 'Max' });
+  });
+
+  it.each([undefined, 'Ultra', 'Super Premium', 'Free', 'Sandbox'])(
+    'leaves the plan unchanged for label %s and warns with the price and customer ids', async (plan) => {
+      mockStripe.subscriptions.retrieve.mockResolvedValue(makeSub({ id: 'price_c', metadata: plan ? { plan } : {} }));
+      await handleCheckoutSessionCompleted(session);
+      expect(written()).toMatchObject({ stripe_customer_id: 'cus_x', subscription_status: 'active' });
+      expect(written()).not.toHaveProperty('subscriptionType');
+      expect(written()).not.toHaveProperty('allowedPages');
+      expect(warn.mock.calls.some(([m]) => m.includes('price_c') && m.includes('cus_x'))).toBe(true);
+    });
+
+  it.each([['price_starter_test', 'Starter', 'starter'], ['price_complete_test', 'Pro', 'pro']])(
+    'writes %s as %s in one write, whatever its label says', async (id, tier, page) => {
+      mockStripe.subscriptions.retrieve.mockResolvedValue(makeSub({ id, metadata: { plan: 'Max' } }));
+      await handleCheckoutSessionCompleted(session);
+      expect(mockUpdateUser).toHaveBeenCalledTimes(1);
+      expect(written()).toMatchObject({ stripe_customer_id: 'cus_x', subscriptionType: tier, allowedPages: [page] });
+    });
+
+  it('stores the link before a failing product lookup, then errors so Stripe retries', async () => {
+    mockStripe.subscriptions.retrieve.mockResolvedValue(makeSub({ id: 'price_c', product: 'prod_slow' }));
+    mockStripe.products.retrieve.mockRejectedValueOnce(new Error('stripe timeout'));
+    await expect(handleCheckoutSessionCompleted(session)).rejects.toThrow('stripe timeout');
+    expect(mockUpdateUser).toHaveBeenCalledTimes(1);
+    expect(written()).toMatchObject({ stripe_customer_id: 'cus_x', stripe_subscription_id: 'sub_x' });
+  });
+
+  it('answers normally and leaves the plan when the product no longer exists in Stripe', async () => {
+    mockStripe.subscriptions.retrieve.mockResolvedValue(makeSub({ id: 'price_c', product: 'prod_gone' }));
+    mockStripe.products.retrieve.mockRejectedValueOnce(Object.assign(new Error('No such product'), { code: 'resource_missing' }));
+    await handleCheckoutSessionCompleted(session);
+    expect(written()).toMatchObject({ stripe_customer_id: 'cus_x', stripe_subscription_id: 'sub_x' });
+    expect(written()).not.toHaveProperty('subscriptionType');
+    expect(warn.mock.calls.some(([m]) => m.includes('price_c') && m.includes('cus_x'))).toBe(true);
+  });
+
+  it('errors when the plan settings cannot be read, and sets the plan on the retry', async () => {
+    mockStripe.subscriptions.retrieve.mockResolvedValue(makeSub({ id: 'price_max', metadata: { plan: 'max' } }));
+    mockFindTierName.mockRejectedValueOnce(new Error('settings unavailable'));
+    await expect(handleCheckoutSessionCompleted(session)).rejects.toThrow('settings unavailable');
+    expect(written()).not.toHaveProperty('subscriptionType');
+
+    await handleCheckoutSessionCompleted(session);
+    expect(written()).toMatchObject({ subscriptionType: 'Max', allowedPages: ['max'] });
+  });
+
+  it('stores the link when the subscription cannot be fetched, errors, and sets the plan on the retry', async () => {
+    mockStripe.subscriptions.retrieve
+      .mockRejectedValueOnce(new Error('stripe unavailable'))
+      .mockResolvedValue(makeSub({ id: 'price_max', metadata: { plan: 'Max' } }));
+    await expect(handleCheckoutSessionCompleted(session)).rejects.toThrow('stripe unavailable');
+    expect(written()).toMatchObject({ stripe_customer_id: 'cus_x', stripe_subscription_id: 'sub_x' });
+    expect(written()).not.toHaveProperty('subscriptionType');
+    expect(warn.mock.calls.some(([m]) => m.includes('no label that names a plan'))).toBe(false);
+
+    await handleCheckoutSessionCompleted(session);
+    expect(written()).toMatchObject({ subscriptionType: 'Max', allowedPages: ['max'] });
+  });
+
+  it('does not grant a labelled plan from a subscription that has already ended', async () => {
+    mockStripe.subscriptions.retrieve.mockResolvedValue({ ...makeSub({ id: 'price_max', metadata: { plan: 'Max' } }), status: 'canceled' });
+    await handleCheckoutSessionCompleted(session);
+    expect(written()).not.toHaveProperty('subscriptionType');
+  });
+
+  it('does not grant the plan when a cancellation landed during the lookup', async () => {
+    mockStripe.subscriptions.retrieve.mockResolvedValue(makeSub({ id: 'price_max', metadata: { plan: 'Max' } }));
+    mockUpdateUser
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(Object.assign(new Error('The conditional request failed'), { code: 'ConditionalCheckFailedException' }));
+    await handleCheckoutSessionCompleted(session);
+    expect(mockUpdateUser.mock.calls[1][2]?.condition?.expression).toContain('NOT (#storedStatus IN');
+    expect(syncUserUpdateToLeadList).toHaveBeenCalledWith('p@example.com', expect.objectContaining({
+      subscriptionType: undefined, subscription_status: undefined,
+    }));
   });
 });

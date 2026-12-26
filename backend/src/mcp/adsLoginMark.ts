@@ -1,6 +1,6 @@
 /**
  * Records that an ad platform refused a saved login, so zoma_status stops showing it as connected and offers a
- * connect link. Shared by Google (ENG-3506) and LinkedIn (ENG-3517). X keeps its own: its tokens are stored encrypted.
+ * connect link. Shared by Google (ENG-3506), LinkedIn (ENG-3517) and Meta (ENG-3623). X keeps its own: its tokens are stored encrypted.
  */
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import type { ZomaProvider } from './zomaProviders';

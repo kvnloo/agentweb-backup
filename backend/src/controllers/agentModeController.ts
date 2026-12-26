@@ -220,7 +220,7 @@ import { transcribeSpeech } from '../services/voiceService';
 import { summarizeSessionIfNeeded } from '../services/sessionSummaryService';
 import { DynamoDB } from 'aws-sdk';
 import { getEffectiveLlmUsagePolicy } from '../services/llmUsagePolicyResolverService';
-import { parseScheduledChatsPage, encodeScheduledChatsCursor } from '../utils/scheduledChatsPage';
+import { parseListPage, pageOf, newestFirst } from '../utils/listPage';
 import { describeScheduledRunFailureReasons } from '../utils/scheduledRunFailureReasons';
 import { resolveScheduleRunTime, formatRunTimeInZone } from '../utils/scheduleRunTime';
 import {
@@ -15929,11 +15929,7 @@ export const agentModeController = {
       ) || [];
 
       // Sort by creation time descending (newest first)
-      scheduledChats.sort((a, b) => {
-        const dateA = new Date(a.createdAt || 0).getTime();
-        const dateB = new Date(b.createdAt || 0).getTime();
-        return dateB - dateA;
-      });
+      scheduledChats.sort(newestFirst('scheduleId'));
 
       // Exclude runResults to keep response size manageable (run history is
       // available via the dedicated GET /scheduled-chats/:id/test-history endpoint),
@@ -15961,7 +15957,7 @@ export const agentModeController = {
       // ENG-1611: optional bounded pagination. With neither `limit` nor `cursor`
       // the legacy bare-array response is preserved for the portal; any caller
       // that opts in gets `{ items, nextCursor }` with a hard page-size cap.
-      const page = parseScheduledChatsPage(req.query);
+      const page = parseListPage(req.query);
       if (page === null) {
         res.json(scheduledChatsWithHealth);
         return;
@@ -15969,12 +15965,7 @@ export const agentModeController = {
       if ('error' in page) {
         return res.status(400).json({ error: page.error });
       }
-      const items = scheduledChatsWithHealth.slice(page.offset, page.offset + page.limit);
-      const nextOffset = page.offset + items.length;
-      res.json({
-        items,
-        nextCursor: nextOffset < scheduledChatsWithHealth.length ? encodeScheduledChatsCursor(nextOffset) : null,
-      });
+      res.json(pageOf(scheduledChatsWithHealth, page));
     } catch (error) {
       console.error('AgentMode: Get scheduled chats error:', error);
       res.status(500).json({ error: 'Failed to get scheduled chats' });
