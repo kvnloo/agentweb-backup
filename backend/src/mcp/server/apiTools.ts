@@ -459,9 +459,9 @@ const LIST_PAGE_SCHEMA_PROPERTIES = {
 };
 
 function listPageQueryParams(args: any): Record<string, string> {
-  const limit = Number.isFinite(Number(args?.limit))
-    ? Math.min(LIST_PAGE_MAX_LIMIT, Math.max(1, Math.floor(Number(args.limit))))
-    : LIST_PAGE_DEFAULT_LIMIT;
+  // Models send null, '' or 0 for "not set": each of them means the default page, not a page of one row.
+  const asked = ['number', 'string'].includes(typeof args?.limit) ? Math.floor(Number(args.limit)) : 0;
+  const limit = asked >= 1 ? Math.min(LIST_PAGE_MAX_LIMIT, asked) : LIST_PAGE_DEFAULT_LIMIT;
   return { limit: String(limit), ...(typeof args?.cursor === 'string' && args.cursor ? { cursor: args.cursor } : {}) };
 }
 

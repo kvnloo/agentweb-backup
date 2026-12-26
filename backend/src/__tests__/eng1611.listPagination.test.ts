@@ -54,6 +54,16 @@ describe.each([
     expect(mockMcpFetch).toHaveBeenCalledWith(expect.objectContaining({ path, queryParams: { limit: '50' } }));
   });
 
+  it.each([[null], [''], ['  '], [0], [-5], [false], [[]], ['many'], [NaN]])('asks for the default page when limit is %p', async (limit) => {
+    await mcpToolRegistry.getTool(name)!.execute({ limit }, context);
+    expect(mockMcpFetch).toHaveBeenCalledWith(expect.objectContaining({ queryParams: { limit: '50' } }));
+  });
+
+  it.each([[2, '2'], ['20', '20'], [1, '1'], [7.9, '7']])('keeps a limit of %p', async (limit, sent) => {
+    await mcpToolRegistry.getTool(name)!.execute({ limit }, context);
+    expect(mockMcpFetch).toHaveBeenCalledWith(expect.objectContaining({ queryParams: { limit: sent } }));
+  });
+
   it('caps an oversized limit at 200 and forwards the cursor', async () => {
     await mcpToolRegistry.getTool(name)!.execute({ limit: 10000, cursor: 'abc' }, context);
     expect(mockMcpFetch).toHaveBeenCalledWith(expect.objectContaining({ queryParams: { limit: '200', cursor: 'abc' } }));
