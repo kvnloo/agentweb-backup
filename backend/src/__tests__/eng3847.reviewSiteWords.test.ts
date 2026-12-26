@@ -50,6 +50,7 @@ describe('texts from the page', () => {
   it('are decoded', () => {
     const r = review('<h1>Books &#38; more</h1><a>Try Ben&#x27;s</a>', '<title>Video &amp; Audio</title><meta name="description" content="Fast &lt;5 min&gt; &quot;setup&quot;">');
     expect(r).toMatchObject({ title: 'Video & Audio', metaDescription: 'Fast <5 min> "setup"', h1: ['Books & more'] });
+    expect(review('', '<meta name="description" content="See /?a=1&reg=2">').metaDescription).toBe('See /?a=1&reg=2');
     expect(ctaLine(r)).toBe('Calls to action found: "try ben\'s".');
   });
 });

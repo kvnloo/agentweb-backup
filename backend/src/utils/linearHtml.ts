@@ -82,7 +82,7 @@ export function metaContent(html: string, name: string): string | null {
     if (!content) continue;
     const from = start + content.index + content[0].length;
     const to = html.indexOf(html[from - 1], from);
-    return to < 0 ? null : decode(html.slice(from, to));
+    return to < 0 ? null : decode(html.slice(from, to), { scope: 'attribute' });
   }
   return null;
 }
