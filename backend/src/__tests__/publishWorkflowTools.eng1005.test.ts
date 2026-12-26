@@ -299,6 +299,43 @@ describe('GTM plan and work items in one call', () => {
     expect(paths()[1]).toBe('/api/gtm-plan/plan%2F1/phases/phase%2F1/work-items');
   });
 
+  describe('when the backend refuses a later request (ENG-3837)', () => {
+    const refusal = 'API error (500): dueDate.trim is not a function';
+    const withPhase = { planId: 'plan-1', phases: [{ id: 'phase-1', title: 'Launch' }] };
+
+    it('names the plan when a phase is refused', async () => {
+      mockMcpFetch.mockResolvedValueOnce({ success: true, data: { planId: 'plan-1', phases: [] } }).mockRejectedValueOnce(new Error(refusal));
+      const answer = await run(NAMES[2], { title: 'Go to market', phases });
+      expect(answer).toMatchObject({ status: 'failed', error: refusal, plan_id: 'plan-1', plan: { planId: 'plan-1' } });
+      expect(answer).not.toHaveProperty('phase_id');
+      expect(mockMcpFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('is still a failed call', async () => {
+      mockMcpFetch.mockResolvedValueOnce({ success: true, data: { planId: 'plan-1', phases: [] } }).mockRejectedValueOnce(new Error(refusal));
+      expect(await tool(NAMES[2]).execute({ title: 'Go to market', phases }, CALLER)).toMatchObject({ isError: true });
+    });
+
+    it('names the plan and the phase when a work item is refused', async () => {
+      mockMcpFetch.mockResolvedValueOnce({ success: true, data: { planId: 'plan-1', phases: [] } })
+        .mockResolvedValueOnce({ success: true, data: withPhase }).mockRejectedValueOnce(new Error(refusal));
+      expect(await run(NAMES[2], { title: 'Go to market', phases }))
+        .toMatchObject({ status: 'failed', error: refusal, plan_id: 'plan-1', phase_id: 'phase-1', plan: withPhase });
+      expect(mockMcpFetch).toHaveBeenCalledTimes(3);
+    });
+
+    it('does not name the phase before it when a second phase is refused', async () => {
+      mockMcpFetch.mockResolvedValueOnce({ success: true, data: { planId: 'plan-1', phases: [] } })
+        .mockResolvedValueOnce({ success: true, data: withPhase }).mockRejectedValueOnce(new Error(refusal));
+      expect(await run(NAMES[2], { title: 'Go to market', phases: [{ title: 'Launch' }, { title: 'Grow' }] })).not.toHaveProperty('phase_id');
+    });
+
+    it('still throws when the plan itself is refused, because nothing was made', async () => {
+      mockMcpFetch.mockRejectedValueOnce(new Error(refusal));
+      await expect(run(NAMES[2], { title: 'Go to market', phases })).rejects.toThrow(refusal);
+    });
+  });
+
   it.each([null, { success: true, data: { planId: {} } }])('stops on a malformed plan response', async response => {
     mockMcpFetch.mockResolvedValueOnce(response);
     expect(await run(NAMES[2], { title: 'Launch', phases })).toMatchObject({ status: 'failed' });
