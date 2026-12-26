@@ -120,6 +120,15 @@ export function classifyIntent(question: string): AskCrmIntent {
   return 'hot_leads';
 }
 
+/** ENG-3836: the words without the punctuation around them: "acme?" and "Acme's" are "acme". Emails and phone numbers stay whole. */
+function questionWords(question: string): string[] {
+  return question.split(/\s+/).map(w => w.replace(/^[^\p{L}\p{N}+]+|[^\p{L}\p{N}]+$/gu, '').replace(/['’]s$/, ''));
+}
+
+/** Words of the question itself. The second row ends questions ("... a customer?"), so without its "?" it would match any lead with that text. */
+const NOT_A_NAME = new RegExp('^(the|who|is|at|does|has|show'
+  + '|customers?|clients?|leads?|contacts?|deals?|paying|crm|today|now|yet)$');
+
 function fullName(lead: AskCrmLead): string {
   const parts = [lead.firstName, lead.lastName].filter(Boolean);
   // phone before '(unnamed)': a phone-only lead has a real handle, and answering
@@ -327,7 +336,7 @@ export async function askCrm(
           .join(' ')
           .toLowerCase();
         // Very loose — if any named token from the question hits the haystack.
-        const tokens = qLower.split(/\s+/).filter(t => t.length > 2 && !/^(the|who|is|at|does|has|show)$/.test(t));
+        const tokens = questionWords(qLower).filter(t => t.length > 2 && !NOT_A_NAME.test(t));
         return tokens.some(t => hay.includes(t));
       });
       summary = filtered.length === 0

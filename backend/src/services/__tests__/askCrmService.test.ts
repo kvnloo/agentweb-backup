@@ -155,6 +155,32 @@ describe('askCrm — specific_contact intent', () => {
     expect(result.items[0].email).toBe('jane@acme.com');
   });
 
+  // ENG-3836: "acme?" was looked for with its question mark, so a contact in the CRM was reported as missing.
+  it.each([
+    'is anyone at Acme?',
+    'is anyone at "Acme", by chance?',
+    'who is with Acme’s team?',
+    "does Acme's founder work with us?",
+    'find someone from (Acme)',
+    'show me the contact with jane@acme.com?',
+    'show me the contact with +1-212-555-9876?',
+  ])('finds the contact whatever punctuation is around the name: %s', async (question) => {
+    const leads = [
+      lead({ email: 'jane@acme.com', firstName: 'Jane', company: 'Acme Co', phone: '+1-212-555-9876' }),
+      lead({ email: 'bob@other.org', firstName: 'Bob', company: 'Other' }),
+    ];
+    const result = await askCrm(question, 'u1', makeDeps(leads));
+    expect(result.intent).toBe('specific_contact');
+    expect(result.items.map(i => i.email)).toEqual(['jane@acme.com']);
+  });
+
+  it.each(['is anyone from Globex a customer?', 'does Globex have a deal with us today?'])('a word that ends the question is not a name: %s', async (question) => {
+    const leads = [lead({ email: 'customer@dealsoft.com', firstName: 'Bob', company: 'Today Deals' })];
+    const result = await askCrm(question, 'u1', makeDeps(leads));
+    expect(result.intent).toBe('specific_contact');
+    expect(result.summary).toBe('No contacts matched the question.');
+  });
+
   it('empty result set yields a descriptive summary', async () => {
     const leads = [lead({ email: 'bob@other.com', firstName: 'Bob' })];
     const result = await askCrm('does Jane at acme pay us', 'u1', makeDeps(leads));
