@@ -358,7 +358,9 @@ export async function verifyZomaFirstAds(
 }
 
 function platformOf(e: ZomaWriteEvent): FirstAdPlatform | undefined {
-  if (!e.platform || e.platform === 'meta') return 'meta';
+  // Meta has no ACTIVATE action (X and LinkedIn do), so such a row without a platform is not Meta's.
+  if (!e.platform) return String(e.action ?? '').toUpperCase() === 'ACTIVATE' ? undefined : 'meta';
+  if (e.platform === 'meta') return 'meta';
   return e.platform === 'google_ads' ? 'google_ads' : undefined;
 }
 
