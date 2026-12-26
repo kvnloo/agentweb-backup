@@ -22,6 +22,7 @@ jest.mock('../services/chatbotService', () => ({
     updateSessionLlmModel: jest.fn(),
     getMessagesFromMessagesTable: jest.fn(),
     updateSessionApprovalDeck: jest.fn(),
+    updateSessionWorkPlanInputRequest: jest.fn(),
     getChatSessionRecord: jest.fn(),
   },
 }));
@@ -306,6 +307,21 @@ describe('generateSharedResponse — approval-deck answer channel (ENG-1635/1644
     );
 
     expect(res.status).toHaveBeenCalledWith(409);
+    expect(mockWorkerService.runInWorker).not.toHaveBeenCalled();
+  });
+
+  // ENG-3833: a wrong ID used to be answered "already submitted", which an agent can take as done.
+  it.each([
+    ['another ID while the question is open', 'other', 'awaiting', 'No open question has this request ID. Nothing was saved.'],
+    ['the same ID a second time', 'req-1', 'answered', 'Input request already answered — cannot re-answer'],
+  ])('work-plan input answer, %s: 409, nothing saved, no run', async (_name, requestId, status, error) => {
+    const fields = [{ id: 'a', label: 'A', type: 'text', required: true }];
+    mockChatbotDb.getChatSession.mockResolvedValue({ ...sessionWith(null as any), pendingWorkPlanInput: { requestId: 'req-1', status, fields } } as any);
+    const res = makeRes();
+    await agentModeController.generateSharedResponse(makeReq({ workPlanInputAnswer: { requestId, values: { a: 'b' } } }), res);
+    expect(res.status).toHaveBeenCalledWith(409);
+    expect(res.json).toHaveBeenCalledWith({ error, code: 'WORK_PLAN_INPUT_INVALID' });
+    expect((mockChatbotDb as any).updateSessionWorkPlanInputRequest).not.toHaveBeenCalled();
     expect(mockWorkerService.runInWorker).not.toHaveBeenCalled();
   });
 

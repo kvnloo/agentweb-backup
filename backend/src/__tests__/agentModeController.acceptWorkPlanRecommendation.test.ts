@@ -259,7 +259,7 @@ describe('agentModeController.launchWorkPlan', () => {
 
     // ENG-2072: a live, owner-clicked launch must never force hands-off
     // work-plan autocomplete via sessionType.
-    expect(mockAgentModeService.applyPredefinedWorkPlan).toHaveBeenCalledWith('plan-onboard', 'sess-1', 'user-1', { isUnattendedRun: false });
+    expect(mockAgentModeService.applyPredefinedWorkPlan).toHaveBeenCalledWith('plan-onboard', 'sess-1', 'user-1', { isUnattendedRun: false, forOutsideAgent: true });
     expect(res.status).toHaveBeenCalledWith(200);
   });
 

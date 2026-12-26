@@ -373,6 +373,35 @@ describe('AgentModeService - predefined work plan templates', () => {
       expect(chatbotDb.updateSessionWorkPlan).not.toHaveBeenCalled();
     });
 
+    describe('ENG-3833: a refusal names the tools its reader has', () => {
+      const declinedId = '3f2882e76b0fdaca653d4df08fc53874'; // sha256('sess-1:plan-onboard').slice(0, 32)
+      const sibling = { ...systemTemplate, planId: 'plan-onboard-2' };
+      const cases: Array<[string, any, any[], string, string, string]> = [
+        ['active plan', { workPlan: { title: 'In Progress', steps: [{ stepCount: 1, title: 'x', status: 'pending' }] } }, [systemTemplate], 'plan-onboard',
+          'force=true', 'emma_create_session'],
+        ['declined plan', { declinedWorkPlanRecommendations: { [declinedId]: { planId: 'plan-onboard', planTitle: 'Client Onboarding', declinedAt: 'x' } } }, [systemTemplate], 'plan-onboard',
+          'confirmedDeclinedPlan=true', 'emma_create_session'],
+        ['two plans with one title', {}, [systemTemplate, sibling], 'Client Onboarding', "that plan's planId", 'emma_launch_work_plan'],
+        ['unknown plan', {}, [systemTemplate], 'Client Something', 'with that planId', 'emma_launch_work_plan'],
+      ];
+
+      it.each(cases)('%s', async (_name, session, plans, asked, emmaText, outsideText) => {
+        mockWorkPlanService.getWorkPlansByVisibility.mockImplementation(async (v: any) => (v === 'system' ? plans : []));
+        (chatbotDb.getChatSession as jest.Mock).mockResolvedValue({ sessionId, messages: [], ...session });
+
+        const forEmma = await service.applyPredefinedWorkPlan(asked, sessionId, 'user-1');
+        const forOutside = await service.applyPredefinedWorkPlan(asked, sessionId, 'user-1', { forOutsideAgent: true });
+
+        expect(forEmma.success).toBe(false);
+        expect(forEmma.message).toContain('launch_predefined_work_plan');
+        expect(forEmma.message).toContain(emmaText);
+        expect(forOutside).toEqual({ ...forEmma, message: forOutside.message });
+        expect(forOutside.message).toContain(outsideText);
+        expect(forOutside.message).not.toMatch(/launch_predefined_work_plan|force=|confirmedDeclinedPlan/);
+        expect(chatbotDb.updateSessionWorkPlan).not.toHaveBeenCalled();
+      });
+    });
+
     it('overwrites an active work plan when force=true', async () => {
       (chatbotDb.getChatSession as jest.Mock).mockResolvedValue({
         sessionId,

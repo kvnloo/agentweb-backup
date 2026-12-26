@@ -244,6 +244,21 @@ describe('/generate validates the model before ANY session mutation', () => {
     assertSessionUntouched();
   });
 
+  // ENG-3833: a wrong ID used to be answered "already submitted", which an agent can take as done.
+  it.each([
+    ['another ID while the question is open', 'other', 'awaiting', 'No open question has this request ID. Nothing was saved.'],
+    ['the same ID a second time', 'req-1', 'answered', 'Input request already answered — cannot re-answer'],
+  ])('work-plan input answer, %s: 409, nothing saved, no run', async (_name, requestId, status, error) => {
+    const fields = [{ id: 'a', label: 'A', type: 'text', required: true }];
+    mockChatbotDb.getChatSession.mockResolvedValue({ ...baseSession('gpt-5.5'), pendingWorkPlanInput: { requestId: 'req-1', status, fields } } as any);
+    const res = makeRes();
+    await agentModeController.generateResponse(generateReq({ workPlanInputAnswer: { requestId, values: { a: 'b' } } }), res);
+    expect(res.status).toHaveBeenCalledWith(409);
+    expect(res.json).toHaveBeenCalledWith({ error, code: 'WORK_PLAN_INPUT_INVALID' });
+    expect((mockChatbotDb as any).updateSessionWorkPlanInputRequest).not.toHaveBeenCalled();
+    expect(mockWorker.runInWorker).not.toHaveBeenCalled();
+  });
+
   it('paused (cost cap) + deck answer + unserved model: plain 429, never 422', async () => {
     mockPolicy.mockResolvedValue({
       billingUserId: OWNER, policy: null, costUsedMicroUsd: 0, tokenUsed: 0,

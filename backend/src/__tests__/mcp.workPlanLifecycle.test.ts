@@ -26,6 +26,7 @@ jest.mock('../services/agentModeService', () => ({
 import { mcpFetch } from '../mcp/server/httpClient';
 import { mcpToolRegistry } from '../mcp/server/registry';
 import '../mcp/server/apiTools';
+import { WORK_PLAN_INPUT_UNKNOWN_ID_MESSAGE } from '../services/agentMode/core/workPlanInputRequest';
 
 const mockMcpFetch = mcpFetch as jest.MockedFunction<typeof mcpFetch>;
 const context = { userId: 'user-123', agentUserId: 'user-123', externalMcp: true };
@@ -81,6 +82,14 @@ describe('ENG-2057 MCP work-plan lifecycle', () => {
         workPlanInputAnswer: { requestId: 'request-1', values: { audience: 'Founders' } },
       },
     });
+  });
+
+  it('ENG-3833: an unknown request ID is answered with where to find the open one; other refusals stay as they are', async () => {
+    const answer = () => mcpToolRegistry.execute('emma_answer_work_plan_input', { session_id: 's', request_id: 'nope', values: {} }, context);
+    mockMcpFetch.mockRejectedValueOnce(new Error(`API error (409): ${WORK_PLAN_INPUT_UNKNOWN_ID_MESSAGE}`));
+    await expect(answer()).rejects.toThrow(/No open question has this request ID\. Nothing was saved\. .*emma_get_session.*pendingWorkPlanInput\.requestId/);
+    mockMcpFetch.mockRejectedValueOnce(new Error('API error (409): These details were already submitted.'));
+    await expect(answer()).rejects.toThrow(/already submitted\.$/);
   });
 
   it('lists both lifecycle tools externally and account-gates launch', () => {

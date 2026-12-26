@@ -69,7 +69,7 @@ import { workPlanService } from '../services/workPlanService';
 import { projectWorkPlanForCustomer } from '../services/workPlanCustomerProjection';
 import { v4 as uuidv4 } from 'uuid';
 import { generateMarketingResponseWorkerService } from '../services/generateMarketingResponseWorkerService';
-import { buildWorkPlanInputRequest, resolveWorkPlanInputAnswer, WorkPlanInputRequestError } from '../services/agentMode/core/workPlanInputRequest';
+import { assertWorkPlanInputRequestId, buildWorkPlanInputRequest, resolveWorkPlanInputAnswer, WorkPlanInputRequestError } from '../services/agentMode/core/workPlanInputRequest';
 import { applyDeckAnswers, type PendingApprovalDeck, type InboundDeckAnswer } from '../services/agentMode/core/approvalDeck';
 import type { WorkPlanTurnDisposition } from '../services/agentMode/core/workPlanTurnDisposition';
 import { priorTurnNeedsWorkPlanDispositionRetry } from '../services/agentMode/core/workPlanTurnDisposition';
@@ -11873,6 +11873,7 @@ export const agentModeController = {
           if (!pendingWorkPlanInput) {
             return res.status(409).json({ error: 'These details are no longer awaiting a response.', code: 'WORK_PLAN_INPUT_INVALID' });
           }
+          assertWorkPlanInputRequestId(pendingWorkPlanInput, workPlanInputAnswer.requestId);
           const answered = resolveWorkPlanInputAnswer(
             pendingWorkPlanInput,
             workPlanInputAnswer.values,
@@ -13937,6 +13938,7 @@ export const agentModeController = {
           if (!pendingWorkPlanInput) {
             return res.status(409).json({ error: 'These details are no longer awaiting a response.', code: 'WORK_PLAN_INPUT_INVALID' });
           }
+          assertWorkPlanInputRequestId(pendingWorkPlanInput, workPlanInputAnswer.requestId);
           const answered = resolveWorkPlanInputAnswer(
             pendingWorkPlanInput,
             workPlanInputAnswer.values,
@@ -14959,7 +14961,8 @@ export const agentModeController = {
 
       // ENG-2072: a real person just clicked this button — never force
       // hands-off work-plan autocomplete, even if this session is scheduled.
-      const result = await agentModeService.applyPredefinedWorkPlan(planId, sessionId, user.userId, { isUnattendedRun: false });
+      // ENG-3833: only emma_launch_work_plan (MCP) calls this route, so a refusal names the outside agent's tools.
+      const result = await agentModeService.applyPredefinedWorkPlan(planId, sessionId, user.userId, { isUnattendedRun: false, forOutsideAgent: true });
       if (!result.success) {
         // ENG-903: the plan's pinned model cannot be served for this user: 422, nothing launched.
         if (result.errorType === 'model_unavailable' && result.modelUnavailable) {

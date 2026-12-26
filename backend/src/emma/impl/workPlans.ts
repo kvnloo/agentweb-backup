@@ -451,12 +451,15 @@ export async function createWorkPlan(title: string, steps: Array<{ stepCount: nu
  *   - applies the plan's defaultModel when supported.
  *
  * Refuses to overwrite an existing active (non-empty) work plan unless force=true.
+ *
+ * ENG-3833: with forOutsideAgent (emma_launch_work_plan over MCP) a refusal names that caller's tools. It has no
+ * force or confirmedDeclinedPlan, so its way forward is a new session.
  */
 export async function applyPredefinedWorkPlan(
   planTitleOrId: string,
   sessionId: string,
   userId: string | undefined,
-  options: { force?: boolean; confirmedDeclinedPlan?: boolean; skipDeclineGate?: boolean; isUnattendedRun?: boolean } | undefined,
+  options: { force?: boolean; confirmedDeclinedPlan?: boolean; skipDeclineGate?: boolean; isUnattendedRun?: boolean; forOutsideAgent?: boolean } | undefined,
   modelRegistry: WorkPlanModelRegistry,
 ): Promise<any> {
   try {
@@ -473,7 +476,9 @@ export async function applyPredefinedWorkPlan(
     if (existing && Array.isArray(existing.steps) && existing.steps.length > 0 && !options?.force) {
       return {
         success: false,
-        message: `A work plan "${existing.title}" is already active in this session. Ask the user to confirm, then call launch_predefined_work_plan again with force=true to replace it.`,
+        message: `A work plan "${existing.title}" is already active in this session. ${options?.forOutsideAgent
+          ? 'It was not replaced. To run another plan, create a session with emma_create_session and launch the plan there.'
+          : 'Ask the user to confirm, then call launch_predefined_work_plan again with force=true to replace it.'}`,
         requiresConfirmation: true,
       };
     }
@@ -513,7 +518,7 @@ export async function applyPredefinedWorkPlan(
         .slice(0, 5)
         .map(({ planId, title }) => ({ planId, title }));
       const hint = suggestions.length > 0
-        ? ` Closest accessible templates: ${suggestions.map((s) => `"${s.title}" (planId ${s.planId})`).join(', ')}. Confirm with the user which one they meant, then call launch_predefined_work_plan with that planId.`
+        ? ` Closest accessible templates: ${suggestions.map((s) => `"${s.title}" (planId ${s.planId})`).join(', ')}. Confirm with the user which one they meant, then call ${options?.forOutsideAgent ? 'emma_launch_work_plan with that ID as plan_id' : 'launch_predefined_work_plan with that planId'}.`
         : ' Call list_predefined_work_plans to see the templates available to this user, then retry with an exact planId.';
       return {
         success: false,
@@ -630,7 +635,7 @@ export async function applyPredefinedWorkPlan(
       if (ambiguousSibling) {
         return {
           success: false,
-          message: `"${predefinedPlan.title}" has a similarly-named template ("${ambiguousSibling.title}") that could easily be confused for it. Confirm with the user exactly which one they meant, then call launch_predefined_work_plan again with that plan's planId (not its title) to proceed.`,
+          message: `"${predefinedPlan.title}" has a similarly-named template ("${ambiguousSibling.title}") that could easily be confused for it. Confirm with the user exactly which one they meant, then call ${options?.forOutsideAgent ? 'emma_launch_work_plan again with that plan\'s ID as plan_id' : 'launch_predefined_work_plan again with that plan\'s planId'} (not its title) to proceed.`,
           requiresConfirmation: true,
         };
       }
@@ -655,7 +660,9 @@ export async function applyPredefinedWorkPlan(
       if (declined) {
         return {
           success: false,
-          message: `The user already declined "${declined.planTitle}" (clicked "Keep chatting" on its recommendation). Ask the user to confirm they want to start it now, then call launch_predefined_work_plan again with confirmedDeclinedPlan=true to proceed.`,
+          message: `The user already declined "${declined.planTitle}" (clicked "Keep chatting" on its recommendation). Ask the user to confirm they want to start it now, then ${options?.forOutsideAgent
+            ? 'create a session with emma_create_session and launch the plan there.'
+            : 'call launch_predefined_work_plan again with confirmedDeclinedPlan=true to proceed.'}`,
           requiresConfirmation: true,
         };
       }

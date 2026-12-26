@@ -162,6 +162,14 @@ export function buildWorkPlanInputRequest(input: WorkPlanInputRequestInput): Wor
   };
 }
 
+/** ENG-3833: said to people in the portal too, so it names no tool; emma_answer_work_plan_input adds what an outside agent does next. */
+export const WORK_PLAN_INPUT_UNKNOWN_ID_MESSAGE = 'No open question has this request ID. Nothing was saved.';
+
+/** An ID that isn't the current question's is not "already submitted": the question may still be waiting. */
+export function assertWorkPlanInputRequestId(request: WorkPlanInputRequest, requestId: string): void {
+  if (request.requestId !== requestId) throw new WorkPlanInputRequestError(WORK_PLAN_INPUT_UNKNOWN_ID_MESSAGE);
+}
+
 export function resolveWorkPlanInputAnswer(
   request: WorkPlanInputRequest,
   values: Record<string, unknown>,

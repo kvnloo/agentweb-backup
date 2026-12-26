@@ -18,6 +18,7 @@ import { mcpFetch } from './httpClient';
 import { KB_WRITE_REQUEST_REF_MAX_CHARS, runGatedKbWrite } from './kbWriteGate';
 import { API_KEY_SCOPE_KNOWLEDGE_DELETE, API_KEY_SCOPE_KNOWLEDGE_WRITE, KNOWLEDGE_API_KEY_SCOPES } from './apiKeyScopes';
 import { sendEmmaTurn } from './emmaTurnCall';
+import { WORK_PLAN_INPUT_UNKNOWN_ID_MESSAGE } from '../../services/agentMode/core/workPlanInputRequest';
 import { sessionForExternalAgent } from './sessionForAgent';
 import { PUBLIC_NODE_BUDGET, publicNodeCount } from './publicResponseSanitizer';
 import './adminLookupTools';
@@ -370,13 +371,20 @@ mcpToolRegistry.register({
     if (typeof requestId !== 'string' || requestId.trim() === '') {
       return jsonResult({ success: false, message: 'request_id (or work_plan_request_id) is required.' });
     }
-    return jsonResult(await sendEmmaTurn(ctx(context), {
-      sessionId: args.session_id,
-      userMessage: typeof args.label === 'string' && args.label.trim() !== ''
-        ? args.label
-        : 'Submitted requested work plan details.',
-      workPlanInputAnswer: { requestId, values: args.values },
-    }));
+    try {
+      return jsonResult(await sendEmmaTurn(ctx(context), {
+        sessionId: args.session_id,
+        userMessage: typeof args.label === 'string' && args.label.trim() !== ''
+          ? args.label
+          : 'Submitted requested work plan details.',
+        workPlanInputAnswer: { requestId, values: args.values },
+      }));
+    } catch (error) {
+      if (error instanceof Error && error.message.includes(WORK_PLAN_INPUT_UNKNOWN_ID_MESSAGE)) {
+        error.message += ' Read the session again with emma_get_session and use pendingWorkPlanInput.requestId if its status is awaiting.';
+      }
+      throw error;
+    }
   },
 });
 

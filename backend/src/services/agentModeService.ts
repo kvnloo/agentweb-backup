@@ -19461,7 +19461,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
   // interface it actually uses (WorkPlanModelRegistry). See the impl module's
   // header comment for why (agentModeService.applyWorkPlan.test.ts spies on
   // a freshly-constructed instance's getSupportedModels, not the singleton's).
-  public async applyPredefinedWorkPlan(planTitleOrId: string, sessionId: string, userId?: string, options?: { force?: boolean; confirmedDeclinedPlan?: boolean; skipDeclineGate?: boolean; isUnattendedRun?: boolean }): Promise<any> {
+  public async applyPredefinedWorkPlan(planTitleOrId: string, sessionId: string, userId?: string, options?: { force?: boolean; confirmedDeclinedPlan?: boolean; skipDeclineGate?: boolean; isUnattendedRun?: boolean; forOutsideAgent?: boolean }): Promise<any> {
     return workPlansImpl.applyPredefinedWorkPlan(planTitleOrId, sessionId, userId, options, this);
   }
 
