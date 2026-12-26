@@ -15,7 +15,9 @@
  *       db/session/CRM/knowledge-base code.
  *
  * The analysis is deterministic HTML heuristics — no LLM — so an anonymous call
- * costs one bounded fetch and nothing else.
+ * costs one bounded fetch and nothing else. The page is a stranger's too: read it
+ * with utils/linearHtml, never with a pattern that can scan to its end again and
+ * again, because that holds the whole server (ENG-3834).
  */
 
 import { mcpToolRegistry } from './registry';
@@ -30,6 +32,7 @@ import {
 import { anonymousToolLimiter } from './anonymousToolLimits';
 import { CallGuard } from './callGuard';
 import { isAnonymousUserId } from '../anonymousToolAccess';
+import { hasMeta, htmlBlocks, metaContent, tagsToSpaces, withoutBlocks } from '../../utils/linearHtml';
 
 export const REVIEW_SITE_TOOL_NAME = 'emma_review_site';
 export const REVIEW_SITE_MAX_BYTES = 2 * 1024 * 1024;
@@ -83,27 +86,18 @@ export interface SiteReview {
 }
 
 function textOf(html: string): string {
-  return html
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
+  return tagsToSpaces(withoutBlocks(withoutBlocks(html, 'script'), 'style'))
     .replace(/&nbsp;/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-function firstMatch(html: string, re: RegExp): string | null {
-  const m = html.match(re);
-  return m ? textOf(m[1]).slice(0, 300) || null : null;
-}
-
 /** Pure: HTML in, review out. Exported for tests. */
 export function analyseHtml(html: string, url: string, finalUrl: string): SiteReview {
-  const title = firstMatch(html, /<title[^>]*>([\s\S]*?)<\/title>/i);
-  const metaDescription =
-    (html.match(/<meta[^>]+name=["']description["'][^>]*content=["']([^"']*)["']/i) ??
-      html.match(/<meta[^>]+content=["']([^"']*)["'][^>]*name=["']description["']/i))?.[1]?.trim() || null;
-  const h1 = Array.from(html.matchAll(/<h1[^>]*>([\s\S]*?)<\/h1>/gi)).map(m => textOf(m[1])).filter(Boolean).slice(0, 5);
+  const [titleBlock] = htmlBlocks(html, 'title');
+  const title = (titleBlock && textOf(titleBlock.inner).slice(0, 300)) || null;
+  const metaDescription = metaContent(html, 'description')?.trim() || null;
+  const h1 = Array.from(htmlBlocks(html, 'h1'), b => textOf(b.inner)).filter(Boolean).slice(0, 5);
   const body = textOf(html).toLowerCase();
   const wordCount = body ? body.split(' ').length : 0;
 
@@ -130,9 +124,7 @@ export function analyseHtml(html: string, url: string, finalUrl: string): SiteRe
   } else strengths.push('Pricing or plan information is visible.');
   if (wordCount < 80) offerClarity.push(`Very little readable copy (${wordCount} words); the offer is hard to understand without JavaScript.`);
 
-  const ctaRe = /<(a|button)[^>]*>([\s\S]*?)<\/\1>/gi;
-  const ctas = Array.from(html.matchAll(ctaRe))
-    .map(m => textOf(m[2]).toLowerCase())
+  const ctas = Array.from(htmlBlocks(html, 'a', 'button'), b => textOf(b.inner).toLowerCase())
     .filter(t => /(get started|start|sign up|try|book|demo|contact|buy|subscribe|request|talk to|join)/.test(t));
   if (ctas.length === 0) conversionBlockers.push('No clear call to action (e.g. "Get started", "Book a demo") found.');
   else strengths.push(`Calls to action found: ${Array.from(new Set(ctas)).slice(0, 4).map(c => `"${c}"`).join(', ')}.`);
@@ -140,10 +132,10 @@ export function analyseHtml(html: string, url: string, finalUrl: string): SiteRe
   if (!/<form[\s>]/i.test(html) && !/(calendly|hubspot|typeform|mailto:)/i.test(html)) {
     conversionBlockers.push('No form, booking widget, or email link: there is no on-page way to capture a lead.');
   }
-  if (!/(testimonial|customers?|trusted by|case stud|reviews?|rated|\d+\+? (companies|teams|users))/.test(body)) {
+  if (!/(testimonial|customers?|trusted by|case stud|reviews?|rated|\d\+? (companies|teams|users))/.test(body)) {
     conversionBlockers.push('No social proof (testimonials, customer logos, case studies) detected.');
   } else strengths.push('Social proof is present.');
-  if (!/<meta[^>]+name=["']viewport["']/i.test(html)) {
+  if (!hasMeta(html, 'viewport')) {
     conversionBlockers.push('No mobile viewport meta tag; the page may render poorly on phones.');
   }
   if (url.startsWith('http:') && finalUrl.startsWith('http:')) {

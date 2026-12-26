@@ -1,3 +1,23 @@
+## ENG-3834: a stranger's HTML needs linear-time reading (2026-12-26)
+
+`emma_review_site` runs for any signed-in caller (and without an account once `MCP_ANONYMOUS_DISCOVERY` is on; it is off in production). It read up to 2 MB of any page with patterns such as `<[^>]+>` and `<h1[^>]*>([\s\S]*?)<\/h1>`.
+When the closing part is missing, each "<" scans to the end of the page: 2.4 s for 80,000 characters, and about 26 squared times that at 2 MB,
+with the event loop blocked. `backend/src/utils/linearHtml.ts` has forward scans that find the same matches. Use it for any HTML we didn't write.
+
+## ENG-3830: a campaign id sent as an ad or ad set id is refused (2026-12-26)
+
+- Meta archives, deletes, copies or updates whatever has the id. `meta_ads_delete` DELETE AD with a campaign's id gave the preview `DELETE AD "<campaign name>"`.
+- `readOwnedMetaNode` now also asks for a field the other two kinds don't have (`objective`, `campaign_id` + `bid_strategy`, `adset_id`). Meta answers "nonexisting field" for another kind, and that counts as not found.
+- An UPDATE asks the same when its target can't be read back. If that read fails too, the preview goes on as before.
+- AD COPY: a top-level `ad_set_id` is now the destination. It was dropped, so the copy landed in the ad's own ad set.
+
+## ENG-3829: emma_review_site counts a signed-in caller by user (2026-12-26)
+
+- The tool put everyone under the limits for callers without an account (5 an hour per address, 200 a day in total), so a signed-in user was refused after five reviews and told to connect an account.
+- A signed-in caller now goes through `CallGuard`, like the other Emma MCP tools: 60 reviews an hour per user, 5 at a time per user, 20 at a time per process. The counts are per server process. The texts are the guard's existing ones.
+- Callers without an account keep the limits and texts of ENG-1034.
+- `CallGuard` moved from `contentTools.ts` to `callGuard.ts` (no imports) and takes an optional number of parallel calls per caller; the other tools stay at one.
+
 ## ENG-3831: a database error during the MCP sign-in is a server error (2026-12-26)
 
 - A refresh token that is sent twice within 60 seconds gets new tokens. If saving them failed, the error was swallowed and the whole sign-in was revoked. Now the call fails with a 500 and the client can try again.
