@@ -1133,6 +1133,34 @@ checkruns "${d}" '[
 run_gate "${d}"
 check 'ENG-3251: a near-miss could-not-verify title still blocks' 1 'Opslane (neutral)'
 
+# ENG-3627 — a sixth abstention wording, seen on #4764/#4078: Opslane ran out of time.
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" '[
+  {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+  '"$(opslane_run neutral "Opslane didn't finish verifying this commit")"'
+]'
+run_gate "${d}"
+check 'ENG-3627: Opslane did-not-finish abstention does not block' 0 'VERDICT: PASS'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" '[
+  {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+  '"$(opslane_run failure "Opslane didn't finish verifying this commit")"'
+]'
+run_gate "${d}"
+check 'ENG-3627: an Opslane failure with the did-not-finish title still blocks' 1 'Opslane (failure)'
+
+d="$(new_fixture_dir)"
+pr_view "${d}" 'MERGEABLE'
+checkruns "${d}" '[
+  {"name":"Detect changed projects","status":"completed","conclusion":"success"},
+  '"$(opslane_run neutral "Opslane didn't finish")"'
+]'
+run_gate "${d}"
+check 'ENG-3627: a near-miss did-not-finish title still blocks' 1 'Opslane (neutral)'
+
 cr_run() { # $1 conclusion, $2 title
   printf '{"name":"CodeRabbit","app":{"slug":"coderabbitai"},"status":"completed","conclusion":"%s","output":{"title":"%s"}}' "$1" "$2"
 }
@@ -2300,6 +2328,7 @@ skip_case 'a P2-only review passes' 0 'VERDICT: PASS' "[${O_P2}]"
 skip_case 'a newer good review clears an older failed one' 0 'VERDICT: PASS' "[${O_GOOD},${O_FAIL}]"
 skip_case 'no Opslane review at all passes' 0 'VERDICT: PASS' '[]'
 skip_case '"nothing to verify" is an answer about this head, not a skip' 0 'VERDICT: PASS' "[${O_FAIL}]" 'Nothing to verify in this PR'
+skip_case 'a head Opslane did not finish, after a failed review, is FAIL (ENG-3627)' 1 'https://example.test/o/2026-12-23T17:10:00Z' "[${O_FAIL}]" "Opslane didn't finish verifying this commit"
 skip_case 'opslane:merge-anyway clears the hold' 0 'VERDICT: PASS' "[${O_FAIL}]" "Opslane didn't verify this commit" '[{"name":"opslane:merge-anyway"}]'
 # QA on #4775: these headings are real (#4617, #4630, #4533) and hold no test result.
 for heading in "We couldn't test this push" "We couldn't verify this push" 'Not enough to verify this PR'; do

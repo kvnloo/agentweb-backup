@@ -1,5 +1,6 @@
 import { activeEvaluationCondition, isTransactionConditionFailure, writeWithEvaluationGuard } from '../../services/evaluationPersistence';
 import { isEvaluationUser, requireActiveEvaluation } from '../../services/evaluationPolicy';
+import { isAccountFrozen } from '../../services/frozenAccount';
 /**
  * MCP OAuth 2.1 Service
  *
@@ -147,6 +148,8 @@ export interface CreateTokenPairParams {
 // ─── Constants ───────────────────────────────────────────────────────────────
 
 const SUPPORTED_AUTH_METHODS = ['none', 'client_secret_basic', 'client_secret_post'];
+/** Ours are UUIDs or short fixed names. DynamoDB fails a read for a key over 2,048 bytes (ENG-3770). */
+const MAX_CLIENT_ID_LENGTH = 200;
 const AUTH_CODE_TTL_SEC = 600; // 10 minutes
 // A pending attribution row lives as long as a consent page plausibly stays open (sign-up included).
 const PENDING_AUTHORIZATION_TTL_SEC = 3600;
@@ -256,6 +259,7 @@ export class McpOAuthService {
   // ─── Client Lookup ──────────────────────────────────────────────────────
 
   async getClient(clientId: string): Promise<OAuthClient | null> {
+    if (clientId.length > MAX_CLIENT_ID_LENGTH) return null;
     const result = await dynamodb.get({
       TableName: this.clientsTable,
       Key: { clientId },
@@ -519,6 +523,7 @@ export class McpOAuthService {
     const accessExpiry = record.familyId === undefined ? record.expiresAt : record.accessExpiresAt;
     if (typeof accessExpiry !== 'number' || !Number.isFinite(accessExpiry) || accessExpiry <= nowSec) return null;
     if (record.familyId !== undefined && !await this.activeFamily(record)) return null;
+    if (await isAccountFrozen(record.userId)) return null;
 
     return record;
   }
@@ -574,15 +579,12 @@ export class McpOAuthService {
     const root = await this.activeFamily(record);
     if (!root) return null;
     const { record: sibling, response } = this.newTokenPair(record, root.tokenHash, root.refreshExpiresAt);
-    try {
-      await dynamodb.put({
-        TableName: this.tokensTable,
-        Item: sibling,
-        ConditionExpression: 'attribute_not_exists(tokenHash)',
-      }).promise();
-    } catch {
-      return null;
-    }
+    // ENG-3831: a failed write must reach the caller as an error. Null would revoke the sign-in.
+    await dynamodb.put({
+      TableName: this.tokensTable,
+      Item: sibling,
+      ConditionExpression: 'attribute_not_exists(tokenHash)',
+    }).promise();
     return response;
   }
 
@@ -623,6 +625,8 @@ export class McpOAuthService {
     if (isEvaluationUser(record.userId)) {
       try { await requireActiveEvaluation(record.userId); } catch { return null; }
     }
+    // Before anything is consumed, so the same sign-in works again after an unfreeze.
+    if (await isAccountFrozen(record.userId)) return null;
     if (record.revoked) {
       const graced = await this.replayGraceSuccessor(record, now);
       if (graced) return graced;

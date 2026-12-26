@@ -21,6 +21,7 @@
  */
 
 import { redactMetaToken } from '../utils/metaReadErrorClass';
+import { metaFailureReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 
 export const META_HEALTH_TOOL_NAMES = ['meta_account_health', 'meta_learning_phase', 'ads_get_opportunity_score'] as const;
@@ -281,7 +282,7 @@ export async function runMetaHealthTool(
       return body;
     } catch (error: any) {
       const what = edge === 'adsets' ? 'ad sets' : edge === 'recommendations' ? 'recommendations' : 'the ad account';
-      throw new MetaToolkitRefusal(`Could not read ${what} from Meta: ${error?.metaError?.message || error?.message || 'Meta request failed'}.`);
+      throw new MetaToolkitRefusal(`Could not read ${what} from Meta: ${error?.metaError?.message || error?.message || 'Meta request failed'}.`, metaFailureReason(error));
     }
   };
   if (name === 'ads_get_opportunity_score') {

@@ -2,7 +2,11 @@
 import { createHmac } from 'node:crypto';
 
 export const MAX_ROW_BYTES = 2048;
-export const ID_SHAPE = /^[A-Za-z]{2,12}_[A-Za-z0-9]{1,80}$/;      // a payment provider id, e.g. pi_...
+// A payment provider's id: letters, digits, _ and -, 4 to 100 of them, starting with a letter or digit and holding at least one
+// letter (Stripe pi_..., PayPal 8MC585209K746392H, Paddle txn_..., a UUID). Since 0.1.33; until then only letters, _,
+// then letters or digits, so another provider's payments were left out with bad_input. No e-mail (@ or .) or other text
+// fits, and an id of digits alone needs a prefix (ls_1234567), so a card or phone number is never taken for one.
+export const ID_SHAPE = /^(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9_-]{3,99}$/;
 export const EMAIL = /[A-Za-z0-9._%+-]+(?:@|%40)[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gi;
 const hmac = (secret, text) => createHmac('sha256', String(secret)).update(String(text)).digest('hex').slice(0, 24);
 

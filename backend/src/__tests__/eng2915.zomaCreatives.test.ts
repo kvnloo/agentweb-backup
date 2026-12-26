@@ -180,6 +180,39 @@ describe('carousel_cards and placement_assets need no top-level media', () => {
   });
 });
 
+describe('ENG-3744: a placement creative for Instagram without an Instagram account', () => {
+  // Shape as Meta reads it back (creative 1307152534960798, 2026-12-25).
+  const readBack = (spec: any, platforms: string[]) => jest.fn(async (_u: string, _a: string, id: string) => ({ success: true, creative: {
+    id, object_story_spec: { page_id: '42', ...spec }, asset_feed_spec: { images: [{}, {}], asset_customization_rules: [
+      { priority: 1, customization_spec: { age_min: 13, publisher_platforms: platforms } }, { priority: 2, customization_spec: { age_min: 13 } },
+    ] },
+  } }));
+  const params = {
+    name: 'P', page_id: '42', body: 'b', title: 't', link_url: 'https://x.com',
+    placement_assets: [{ image_hash: 'sq', is_default: true }, { image_hash: 'tall', placements: ['story', 'reels'] }],
+  };
+  const note = /no Instagram account, so Meta refuses an ad with it while the ad set can show on Instagram/;
+
+  it('is CONFIRMED, and the answer says its ads will be refused', async () => {
+    const d = deps({ readCreative: readBack({}, ['facebook', 'instagram']) });
+    const r = await executeMetaToolkitCreative(USER, call('CREATE', params), d);
+    expect(r).toMatchObject({ success: true, verification: 'CONFIRMED', message: expect.stringMatching(note) });
+    expect(d.readCreative).toHaveBeenCalledTimes(1);
+    const { name: _n, placement_assets, ...shared } = params;
+    const bulk = await executeMetaToolkitCreative(USER, call('BULK_CREATE', { ...shared, name: 'P', items: [{ placement_assets }] }), d);
+    expect(bulk.results[0]).toMatchObject({ verification: 'CONFIRMED', message: expect.stringMatching(note) });
+  });
+
+  it.each([
+    ['with an Instagram account', { instagram_user_id: '17' }, ['facebook', 'instagram']],
+    ['for Facebook placements only', {}, ['facebook']],
+  ])('%s there is no such notice', async (_l, spec, platforms) => {
+    const r = await executeMetaToolkitCreative(USER, call('CREATE', params), deps({ readCreative: readBack(spec, platforms) }));
+    expect(r.verification).toBe('CONFIRMED');
+    expect(r.message).not.toMatch(/Instagram/);
+  });
+});
+
 describe('video ingest from a public URL', () => {
   it('uploads the post-redirect URL the probe validated', async () => {
     const d = deps({ probeUrl: jest.fn(async () => ({ finalUrl: 'https://cdn.ugc.example/final.mp4', status: 200, contentType: 'video/mp4' })) });
@@ -267,6 +300,54 @@ describe('BULK_CREATE', () => {
     expect(r.results[0]).toMatchObject({ success: true, verification: 'CONFIRMED' });
     expect(r.results[1]).toMatchObject({ success: false, status: 'VIDEO_NOT_READY', video_id: '2' });
     expect(r.status).toBe('PARTIAL');
+  });
+
+  // ENG-3751: a creative that may exist is not one to retry, and an uploaded video is not lost.
+  describe('an item without a definite answer from Meta', () => {
+    const timeout = () => Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+
+    it('is counted apart from failed items, and the summary says to look before creating it again', async () => {
+      const dispatch = jest.fn()
+        .mockResolvedValueOnce({ result: { success: true }, createdId: '700' })
+        .mockRejectedValueOnce(timeout())
+        .mockResolvedValueOnce({ result: { success: false, error: 'Bad image' } });
+      const r = await executeMetaToolkitCreative(USER, call('BULK_CREATE', { ...shared, items: [{ image_hash: 'h1' }, { image_hash: 'h2' }, { image_hash: 'h3' }] }), deps({ dispatch }));
+      expect(r).toMatchObject({ success: true, status: 'PARTIAL', requested: 3, created: 1, unconfirmed: 1, failed: 1 });
+      expect(r.message).toMatch(/1 may or may not have been created: list the account's creatives/);
+      expect(r.message).toMatch(/Retry only the failed items/);
+      expect(r.message).not.toMatch(/retry the others/);
+      expect(r.next_step).toMatch(/AD_CREATIVE LIST/);
+    });
+
+    it.each([
+      ['no answer', () => jest.fn().mockRejectedValue(timeout())],
+      ['an accepted request without an ID', () => jest.fn().mockResolvedValue({ result: { success: true }, createdId: null })],
+    ])('never answers NONE_CREATED (%s)', async (_name, dispatch) => {
+      const r = await executeMetaToolkitCreative(USER, call('BULK_CREATE', { ...shared, items: [{ image_hash: 'h1' }] }), deps({ dispatch: dispatch() }));
+      expect(r).toMatchObject({ success: false, status: 'UNCONFIRMED', created: 0, unconfirmed: 1, failed: 0 });
+      expect(r.next_step).toMatch(/before creating them again/);
+    });
+
+    it('names the uploaded video on an item that fails after the upload', async () => {
+      const dispatch = jest.fn().mockResolvedValue({ result: { success: false, error: 'Bad text' } });
+      const r = await executeMetaToolkitCreative(USER, call('BULK_CREATE', { ...shared, items: [{ video_url: 'https://ugc.example/1.mp4' }, { image_hash: 'h' }] }), deps({ dispatch }));
+      expect(r).toMatchObject({ status: 'NONE_CREATED', created: 0, failed: 2 });
+      expect(r.results[0]).toMatchObject({ status: 'FAILED', video_id: '998877' });
+      expect(r.results[1]).not.toHaveProperty('video_id');
+      expect(r).not.toHaveProperty('unconfirmed');
+      expect(r.message).toMatch(/retry the others on their own with CREATE \(with their video_id/);
+    });
+
+    it("names the uploaded video when its status can't be read or the creative is refused, but not one Meta can't process", async () => {
+      const items = [{ video_url: 'https://ugc.example/1.mp4' }];
+      const broken = await executeMetaToolkitCreative(USER, call('BULK_CREATE', { ...shared, items }), deps({ videoStatus: jest.fn().mockRejectedValue(new Error('down')) }));
+      expect(broken.results[0]).toMatchObject({ status: 'REFUSED', video_id: '998877' });
+      const refused = await executeMetaToolkitCreative(USER, call('BULK_CREATE', { ...shared, items }), deps({ previewCreative: jest.fn().mockRejectedValue(new Error('no')) }));
+      expect(refused.results[0]).toMatchObject({ status: 'FAILED', video_id: '998877' });
+      const unusable = await executeMetaToolkitCreative(USER, call('BULK_CREATE', { ...shared, items }), deps({ videoStatus: jest.fn().mockResolvedValue({ status: 'error' }) }));
+      expect(unusable.results[0]).toMatchObject({ status: 'REFUSED', message: expect.stringMatching(/upload it again/) });
+      expect(unusable.results[0]).not.toHaveProperty('video_id');
+    });
   });
 
   it(`refuses more than ${MAX_BULK_CREATIVES} items, no items, and gate-only params on an item`, async () => {

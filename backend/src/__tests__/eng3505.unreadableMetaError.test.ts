@@ -64,6 +64,7 @@ describe('ENG-3505 a Meta answer that cannot be read', () => {
     ['an empty 504', 504, ''],
     ['a cut-off JSON 500', 500, '{"error":{"message":"An unk'],
     ['a braces-only 500', 500, '{upstream error}'],
+    ['an answer that was cut off (ENG-3658)', 200, undefined],
   ])('%s is UNCONFIRMED, and repeating the confirm sends nothing', async (_n, status, body) => {
     const { first, again } = await confirmTwice(status, body);
     expect(first).toMatchObject({ success: false, verification: 'UNCONFIRMED', id: null });
