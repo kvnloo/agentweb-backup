@@ -117,6 +117,12 @@ describe('read and delete split tools advertise only their own inputs', () => {
     }
   });
 
+  it('google_ads_remove says in its title and first sentence that it can remove a campaign (ENG-3184)', () => {
+    const t = find('google_ads_remove');
+    expect(t.title).toMatch(/campaign/i);
+    expect(t.description.split('. ')[0]).toMatch(/campaign/i);
+  });
+
   it('audience read / delete keep their own properties', () => {
     expect(props('zoma_audiences_read')).toEqual(['account_id', 'action', 'audience_id']);
     expect(props('zoma_audiences_delete')).toEqual(['account_id', 'action', 'audience_id', 'confirm', 'confirm_in_use', 'preview_token']);

@@ -293,7 +293,7 @@ export const TOOLKIT_TOOL_TITLES: Readonly<Record<string, string>> = Object.free
   // Google Ads
   google_ads_read: 'Read Google Ads',
   google_ads_write: 'Change Google Ads',
-  google_ads_remove: 'Remove Google Ads Keywords',
+  google_ads_remove: 'Remove Google Ads Campaigns or Keywords',
   call_google_ads_reporting_api: 'Google Ads Performance Report',
   // X Ads, LinkedIn Ads
   x_ads_read: 'Read X Ads',
