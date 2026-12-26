@@ -9,8 +9,10 @@
  *       scheme/port rules, before any connection to it.
  *   AC3 http/https only, default ports only, body and total time capped.
  *   AC4/5 per-IP and global daily ceilings, refused loudly (anonymousToolLimits).
- *   AC6 no user data: the handler takes only the URL and the caller address. It
- *       imports nothing from db/session/CRM/knowledge-base code.
+ *       A signed-in caller is counted by user instead (ENG-3829).
+ *   AC6 no user data: the handler takes only the URL, the caller address and the
+ *       user id, which is only a key to count by. It imports nothing from
+ *       db/session/CRM/knowledge-base code.
  *
  * The analysis is deterministic HTML heuristics — no LLM — so an anonymous call
  * costs one bounded fetch and nothing else.
@@ -26,10 +28,14 @@ import {
   DEFAULT_MAX_REDIRECTS,
 } from '../../utils/ssrfGuard';
 import { anonymousToolLimiter } from './anonymousToolLimits';
+import { CallGuard } from './callGuard';
+import { isAnonymousUserId } from '../anonymousToolAccess';
 
 export const REVIEW_SITE_TOOL_NAME = 'emma_review_site';
 export const REVIEW_SITE_MAX_BYTES = 2 * 1024 * 1024;
 export const REVIEW_SITE_TIMEOUT_MS = 10_000;
+/** For signed-in callers, per user: an agent may review a few sites side by side, but not use us to load a site with requests. */
+export const SIGNED_IN_REVIEW_GUARD = new CallGuard(REVIEW_SITE_TOOL_NAME, 20, 60, 5);
 
 export class ReviewSiteUrlRefused extends Error {}
 
@@ -152,7 +158,7 @@ export interface ReviewSiteDeps {
   limiter?: { check(ip: string | undefined): { allowed: boolean; message?: string; scope?: string } };
 }
 
-/** The handler. Takes the URL and caller address only — never a user identity. */
+/** The review itself. Takes the URL and caller address only — never a user identity. */
 export async function reviewSite(args: { url?: unknown }, clientIp: string | undefined, deps: ReviewSiteDeps = {}) {
   const raw = typeof args?.url === 'string' ? args.url.trim() : '';
   if (!raw) return jsonResult({ status: 'refused', error: 'Pass `url`: the public website to review.' });
@@ -192,6 +198,29 @@ export async function reviewSite(args: { url?: unknown }, clientIp: string | und
   }
 }
 
+/** ENG-3829: counts a signed-in caller by user; anyone else goes through the limits for strangers. */
+async function reviewSiteFor(args: { url?: unknown }, userId: unknown, clientIp: string | undefined) {
+  if (isAnonymousUserId(userId)) return reviewSite(args, clientIp);
+  const caller = userId as string;
+  let entered = false;
+  const limiter = {
+    check: () => {
+      try {
+        SIGNED_IN_REVIEW_GUARD.enter(caller);
+        entered = true;
+        return { allowed: true };
+      } catch (e) {
+        return { allowed: false, scope: 'user', message: (e as Error).message };
+      }
+    },
+  };
+  try {
+    return await reviewSite(args, clientIp, { limiter });
+  } finally {
+    if (entered) SIGNED_IN_REVIEW_GUARD.leave(caller);
+  }
+}
+
 mcpToolRegistry.register({
   name: REVIEW_SITE_TOOL_NAME,
   readOnly: true,
@@ -207,5 +236,5 @@ mcpToolRegistry.register({
       required: ['url'],
     },
   },
-  execute: async (args: any, context: any) => reviewSite(args, context?.clientIp),
+  execute: async (args: any, context: any) => reviewSiteFor(args, context?.userId, context?.clientIp),
 });
