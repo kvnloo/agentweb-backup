@@ -239,6 +239,8 @@ describe('askCrm — specific_contact intent', () => {
     ['show the contact with +1 (212) 555-9876?', '2125559876', 1],
     ['show the contact with 02079460958?', '+44 20 7946 0958', 1],
     ['show the contact with 2125559876?', '+1-312-555-9876', 0],
+    ['show the contact with +1 (202) 555-0123?', '+912025550123', 0],
+    ['show the contact with 0044 20 7946 0958?', '+442079460958', 1],
     ['show the contact with 5559876?', '+1-212-555-9876', 0],
   ])('finds a phone number with or without the country code: %s in %s', async (question, phone, count) => {
     const leads = [lead({ email: 'bob@other.org' }), lead({ email: 'jane@acme.com', phone })];

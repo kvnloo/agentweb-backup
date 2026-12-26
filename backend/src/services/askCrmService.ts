@@ -147,10 +147,12 @@ function hasWord(text: string, word: string): boolean {
   return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}`, 'u').test(text);
 }
 
-/** Two numbers (digits only) are the same when only the country code or the leading zero is missing from one: "212 555 9876" is +1 212 555 9876. */
+/** The same number, also when the country code or the leading zero is missing from one: "212 555 9876" is +1 212 555 9876. */
 function samePhone(a: string, b: string): boolean {
-  if (a === b) return true;
-  const [short, long] = [a, b].map(n => n.replace(/^0+/, '')).sort((x, y) => x.length - y.length);
+  const [short, long] = [a, b].map(n => n.replace(/\D/g, '').replace(/^0+/, '')).sort((x, y) => x.length - y.length);
+  if (short === long) return true;
+  // Both have a country code, so a difference is a different number: +1 202 555 0123 is not the end of +91 20 2555 0123.
+  if ([a, b].every(n => /^\D*(\+|00)/.test(n))) return false;
   return short.length >= 9 && long.length - short.length <= 3 && long.endsWith(short);
 }
 
@@ -347,7 +349,7 @@ export async function askCrm(
     }
     case 'specific_contact': {
       const { words, named } = searchWords(question.toLowerCase());
-      const phones = (question.match(/\d[\d\s().-]{5,}\d/g) ?? []).map(p => p.replace(/\D/g, ''));
+      const phones = question.match(/\+?\d[\d\s().-]{5,}\d/g) ?? [];
       const matches = (e: (typeof enriched)[number]) => {
         const hay = [
           e.lead.email,
@@ -361,8 +363,7 @@ export async function askCrm(
           .filter(Boolean)
           .join(' ')
           .toLowerCase();
-        const phoneDigits = e.lead.phone?.replace(/\D/g, '') ?? '';
-        const exact = words.some(w => w === e.lead.email?.toLowerCase()) || phones.some(p => samePhone(p, phoneDigits));
+        const exact = words.some(w => w === e.lead.email?.toLowerCase()) || phones.some(p => samePhone(p, e.lead.phone ?? ''));
         // The exact email or phone number comes first, then the company or person after "at", then the number of words that match.
         const rank = exact ? 2 : named.some(w => hasWord(hay, w)) ? 1 : 0;
         return words.filter(w => hasWord(hay, w)).length + rank * (words.length + 1);
