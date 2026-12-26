@@ -181,6 +181,29 @@ describe('askCrm — specific_contact intent', () => {
     expect(result.summary).toBe('No contacts matched the question.');
   });
 
+  // Opslane and QA on #5047: words that are not the name matched contacts at other companies.
+  it.each([
+    'is anyone at Acme, Inc.?',
+    'is anyone at Acme, Inc. in sales?',
+    'is anyone at Acme, Inc. a customer today?',
+    'is anyone at Acme a contact or an active lead yet?',
+    'is there any contact at Acme?',
+  ])('finds only the company that was asked about: %s', async (question) => {
+    const leads = [
+      lead({ email: 'dana@acme.com', firstName: 'Dana', company: 'Acme, Inc.' }),
+      lead({ email: 'vince@lincolnlabs.com', firstName: 'Vince', lastName: 'Lincoln', company: 'Lincoln Labs, Inc.' }),
+      lead({ email: 'sales@salesforce.com', firstName: 'Sally', lastName: 'Sales', company: 'Salesforce' }),
+      lead({ email: 'customer-1@sunrise.com', firstName: 'Curt', lastName: 'Customer', company: 'Sunrise Group' }),
+      lead({ email: 'contact@leadactive.com', firstName: 'Tiffany', company: 'Yeti' }),
+    ];
+    expect((await askCrm(question, 'u1', makeDeps(leads))).items.map(i => i.email)).toEqual(['dana@acme.com']);
+  });
+
+  it.each(['is anyone at IBM?', 'is anyone at H&M?', 'is Ben at Globex?'])('finds a short name: %s', async (question) => {
+    const leads = [lead({ email: 'a@ibm.com', firstName: 'Benjamin', company: 'H&M' })];
+    expect((await askCrm(question, 'u1', makeDeps(leads))).items).toHaveLength(1);
+  });
+
   it('a company that is called like a question word is found after "at"', async () => {
     const leads = [lead({ email: 'x@y.com', firstName: 'Bob', company: 'Deal' })];
     expect((await askCrm('is anyone at Deal?', 'u1', makeDeps(leads))).items).toHaveLength(1);

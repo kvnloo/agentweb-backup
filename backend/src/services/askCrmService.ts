@@ -120,15 +120,25 @@ export function classifyIntent(question: string): AskCrmIntent {
   return 'hot_leads';
 }
 
+/** ENG-3836: words that belong to the question or to a company's legal form. They would match contacts who have nothing to do with it. */
+const NOT_A_NAME =
+  /^(customers?|clients?|contacts?|leads?|prospects?|deals?|sales|active|paying|there|here|yet|still|today|now|inc|llc|ltd|corp|gmbh)$/;
+
 /**
  * ENG-3836: the words to look for, without the punctuation around them: "acme?" and "Acme's" are "acme". Emails and phone numbers stay
- * whole. The last word of "... a customer?" is part of the question, not a name, unless it follows "at", "from", "with" or "of".
+ * whole. A NOT_A_NAME word is only a name directly after "at", "from", "with" or "of" (a company called "Deal").
  */
 function searchWords(question: string): string[] {
   const words = question.split(/\s+/).map(w => w.replace(/^[^\p{L}\p{N}+]+|[^\p{L}\p{N}]+$/gu, '').replace(/['’]s$/, '')).filter(Boolean);
-  const last = words.length - 1;
-  if (/^(customers?|clients?|deals?|today|now)$/.test(words[last] ?? '') && !/^(at|from|with|of)$/.test(words[last - 1] ?? '')) words.pop();
-  return words.filter(w => w.length > 2 && !/^(the|who|is|at|does|has|show)$/.test(w));
+  return words.filter((w, i) =>
+    w.length > 2 && !/^(the|who|is|at|does|has|show)$/.test(w) && (!NOT_A_NAME.test(w) || /^(at|from|with|of)$/.test(words[i - 1] ?? '')));
+}
+
+/** Any part of the text is enough, but a word of three letters must start one: "ben" finds Benjamin, "any" doesn't find Tiffany. */
+function hasWord(text: string, word: string): boolean {
+  if (word.length > 3) return text.includes(word);
+  const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}`, 'u').test(text);
 }
 
 function fullName(lead: AskCrmLead): string {
@@ -339,7 +349,7 @@ export async function askCrm(
           .toLowerCase();
         // The exact email or phone number outranks any number of plain words.
         const exact = words.some(w => w === e.lead.email?.toLowerCase() || w === e.lead.phone);
-        return words.filter(w => hay.includes(w)).length + (exact ? words.length : 0);
+        return words.filter(w => hasWord(hay, w)).length + (exact ? words.length : 0);
       };
       // Very loose: any word is enough. The best match comes first, so "Jane at Acme" is not cut off behind ten others at Acme.
       filtered = enriched
