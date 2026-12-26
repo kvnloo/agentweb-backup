@@ -242,6 +242,14 @@ export async function assertPublicHostname(rawUrl: string): Promise<void> {
   await resolvePinnedPublicAddress(rawUrl);
 }
 
+/** The `lookup` of an axios request that connects to the address that was checked, instead of asking DNS again. */
+export function pinnedLookup(pinned: { address: string; family: number }) {
+  return (_hostname: string, options: any, callback: any) => {
+    if (typeof options === 'function') callback = options;
+    callback(null, pinned.address, pinned.family);
+  };
+}
+
 /** Minimal response shape shared by the injected and real HTTP transports. */
 export interface HttpResponseLike {
   status: number;
@@ -380,10 +388,7 @@ async function defaultPinnedRequest(
     // hop; axios must therefore never follow one on its own.
     maxRedirects: 0,
     validateStatus: (s: number) => s >= 200 && s < 400,
-    lookup: (_hostname: string, options: any, callback: any) => {
-      if (typeof options === 'function') callback = options;
-      callback(null, pinned.address, pinned.family);
-    },
+    lookup: pinnedLookup(pinned),
   } as any);
 }
 
@@ -483,10 +488,7 @@ export async function defaultPinnedStreamRequest(
     // Content-Length once decoded, and the upload declares that length to X up front.
     headers: { 'Accept-Encoding': 'identity' },
     decompress: false,
-    lookup: (_hostname: string, options: any, callback: any) => {
-      if (typeof options === 'function') callback = options;
-      callback(null, pinned.address, pinned.family);
-    },
+    lookup: pinnedLookup(pinned),
   } as any);
 }
 
@@ -576,10 +578,7 @@ async function defaultPinnedHeaderRequest(
     signal: AbortSignal.timeout(timeoutMs),
     maxRedirects: 0,
     validateStatus: () => true,
-    lookup: (_hostname: string, options: any, callback: any) => {
-      if (typeof options === 'function') callback = options;
-      callback(null, pinned.address, pinned.family);
-    },
+    lookup: pinnedLookup(pinned),
   } as any);
   (res.data as any)?.destroy?.();
   return { status: res.status, headers: res.headers as any };
