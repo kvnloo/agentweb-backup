@@ -28,7 +28,7 @@ import './stackadaptReportingTool';
 // Lemlist for outside agents (aw_ keys with lemlist:read only; read tools only).
 import './lemlistTools';
 import './conversionSummaryTool';
-import './memoryTools';
+import { exactArgs } from './memoryTools';
 import './gtmTools';
 import './gtmEmailTool';
 import './leadReadTools';
@@ -2994,7 +2994,12 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
-    const leadListId = typeof args.lead_list_id === 'string' && args.lead_list_id.trim() ? args.lead_list_id.trim() : null;
+    // ENG-3852: nothing checks the inputs of an outside agent's call before this. Clearing the list loses the page's leads, so only a stated null (or empty text) does it.
+    if (args?.lead_list_id !== null && typeof args?.lead_list_id !== 'string') {
+      exactArgs('set_landing_page_lead_list', args, ['page_id', 'lead_list_id']);
+      throw new Error('set_landing_page_lead_list: lead_list_id is required: the id of a lead list as text, or null to remove the list from the page. Nothing was changed.');
+    }
+    const leadListId = args.lead_list_id?.trim() || null;
     const data = await mcpFetch({
       method: 'PATCH', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/lead-list`, context: ctx(context),
       body: { leadListId }
