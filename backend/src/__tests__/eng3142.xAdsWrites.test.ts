@@ -393,6 +393,23 @@ describe('ENG-3142 X Ads guarded writes', () => {
     expect(x.writes[1].json.every((o: any) => o.params.operator_type === 'EQ')).toBe(true); // X requires operator_type
   });
 
+  describe('ENG-3783: LINE_ITEM CREATE keywords are trimmed before they are checked', () => {
+    const lineItem = { entity_type: 'LINE_ITEM', action: 'CREATE', campaign_id: 'c2', name: 'Shoes', objective: 'WEBSITE_CLICKS', daily_budget: 10 };
+
+    it.each([[['   ']], [['shoes', ' ']], [['']]])('refuses a blank keyword before any call to X: %j', async (keywords) => {
+      const { d, x } = deps();
+      await expect(executeXAdsWrite('u1', { ...lineItem, targeting: { keywords } }, session, 'USD', d)).rejects.toThrow(/targeting\.keywords/);
+      expect(x.request).not.toHaveBeenCalled();
+    });
+
+    it('sends the same keyword with and without spaces around it once', async () => {
+      const { d, x } = deps();
+      const done: any = await previewThenConfirm({ ...lineItem, targeting: { keywords: ['shoes', ' shoes ', 'running shoes'] } }, d);
+      expect(done).toMatchObject({ success: true, verification: 'CONFIRMED' });
+      expect(x.writes[1].json.map((o: any) => o.params.targeting_value)).toEqual(['shoes', 'running shoes']);
+    });
+  });
+
   it('PROMOTED_TWEET CREATE promotes existing posts and confirms each one', async () => {
     const { d } = deps();
     const done: any = await previewThenConfirm({ entity_type: 'PROMOTED_TWEET', action: 'CREATE', line_item_id: 'l1', tweet_ids: ['1850000000000000001', '1850000000000000002'] }, d);
