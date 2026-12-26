@@ -357,6 +357,8 @@ export class MetaService {
    * Initialize the Facebook Ads API with the provided access token
    */
   private initApi(accessToken: string): InstanceType<typeof FacebookAdsApi> {
+    // ENG-3797: the SDK has its own Graph version built in (v24.0, which ended on 2026-11-10). It has to follow our setting.
+    Object.defineProperty(FacebookAdsApi, 'VERSION', { get: () => process.env.META_API_VERSION || 'v25.0', configurable: true });
     const api = FacebookAdsApi.init(accessToken);
     // ENG-3663: the SDK hands a 200 that is not JSON (an HTML page) on as if it were the object or list that was asked for.
     // "is not valid JSON" is a wording zomaWriteGuard knows, so a change whose read-back ends this way counts as unclear, not refused.
