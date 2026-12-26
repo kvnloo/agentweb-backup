@@ -718,6 +718,7 @@ async function excludeCustomers(ctx: Ctx, args: any, params: any) {
   ], async () => {
     const steps: Array<Record<string, unknown>> = [];
     const verdicts: WriteVerification[] = [];
+    let refusal: unknown;
     let audienceId = audience.id;
     if (!audienceId) {
       const check = `no ad set was changed. List the audiences and look for "${audience.name}"; a new EXCLUDE_CUSTOMERS preview reuses it if it exists.`;
@@ -773,6 +774,7 @@ async function excludeCustomers(ctx: Ctx, args: any, params: any) {
         preview = { error: metaMessage(error) };
       }
       if (!preview?.awaitingUserConfirmation || !preview.metaWriteDispatch) {
+        refusal ??= preview;
         steps.push({ step: 'exclude', ad_set_id: adSetId, result: 'not_sent', error: String(preview?.error || preview?.message || 'could not be prepared') });
         verdicts.push('MISMATCH');
         continue;
@@ -789,6 +791,7 @@ async function excludeCustomers(ctx: Ctx, args: any, params: any) {
       // No definite answer: the ad set may have changed, so the read-back below decides.
       const unknown = thrown || (!result?.blocked && !result?.throttled && isOutcomeUnknownFailure(result));
       if (!unknown && (!result?.success || result?.blocked || result?.throttled)) {
+        refusal ??= result;
         steps.push({ step: 'exclude', ad_set_id: adSetId, result: 'failed', error: String(result?.error || result?.message || 'Meta did not apply it') });
         verdicts.push('MISMATCH');
         continue;
@@ -799,6 +802,10 @@ async function excludeCustomers(ctx: Ctx, args: any, params: any) {
         : audienceIds(read?.targeting?.excluded_custom_audiences).includes(audienceId) ? 'CONFIRMED' : 'MISMATCH';
       steps.push({ step: 'exclude', ad_set_id: adSetId, result: unknown ? 'no_definite_answer' : 'applied', ...(thrown ? { error: result.error } : {}), verification: v });
       verdicts.push(v);
+    }
+    // Every change was refused, so nothing was changed: a failed call, not a recorded and billed change.
+    if (refusal && steps.every((s) => ['failed', 'not_sent', 'already_excluded'].includes(String(s.result)))) {
+      return { success: false, status: 'FAILED', id: audienceId, audience_id: audienceId, steps, message: 'No ad set was changed; see steps for the reason.', ...metaFailureReason(refusal) };
     }
     const verification = combine(verdicts);
     return {

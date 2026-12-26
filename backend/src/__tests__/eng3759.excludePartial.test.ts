@@ -103,3 +103,20 @@ describe('when nothing was changed yet, the error is unchanged', () => {
     await expect(setup({ users: fails }).run({ account_id: '111', action: 'ADD_USERS', audience_id: '501', params: { emails: ['a@shop.com'] } })).rejects.toMatchObject({ isMetaAuthError: true });
   });
 });
+
+describe('when Meta refuses the ad sets', () => {
+  const refused = { success: false, error: 'User request limit reached (code 17)', code: 400 };
+  it('all of them: a failed call without a verdict, so it is not recorded as a change or billed', async () => {
+    const answer = await setup({ dispatch: async () => ({ result: refused }) }).run(EXCLUDE_EXISTING);
+    expect(answer).toMatchObject({ success: false, status: 'FAILED', id: '501', code: 400, steps: [{ ad_set_id: '701', result: 'failed' }, { ad_set_id: '702', result: 'failed' }] });
+    expect(answer.verification).toBeUndefined();
+  });
+  it('all of them, after a new list was created: still a change', async () => {
+    expect(await setup({ dispatch: async () => ({ result: refused }) }).run(EXCLUDE)).toMatchObject({ verification: 'MISMATCH', id: '600' });
+  });
+  it('one of them: still a change', async () => {
+    const s = setup();
+    s.deps.dispatch = async (_u, d) => { if (d.ad_set_id === '702') return { result: refused }; s.apply(d); return { result: { success: true } }; };
+    expect(await s.run(EXCLUDE_EXISTING)).toMatchObject({ verification: 'MISMATCH', id: '501' });
+  });
+});
