@@ -258,6 +258,11 @@ export async function runMetaExperimentWriteTool(
     }
     return out;
   };
+  /** Why a campaign that is on the account can't run in a study, if so. */
+  const goneReason = (campaign: any) => {
+    const status = String(campaign?.effective_status ?? '');
+    return ['DELETED', 'ARCHIVED'].includes(status) ? `Campaign is ${status.toLowerCase()}.` : undefined;
+  };
   /** The account's studies, page by page. */
   const studyPages = async function* (fields: string) {
     let after: string | undefined;
@@ -305,7 +310,8 @@ export async function runMetaExperimentWriteTool(
     const results = ids.map((id: string) => {
       const reasons: string[] = [];
       const status = String(campaigns.get(id)?.effective_status ?? '');
-      if (['DELETED', 'ARCHIVED'].includes(status)) reasons.push(`Campaign is ${status.toLowerCase()}.`);
+      const gone = goneReason(campaigns.get(id));
+      if (gone) reasons.push(gone);
       if (busy.has(id)) reasons.push(`Campaign is already in study ${busy.get(id)}.`);
       return { campaign_id: id, name: campaigns.get(id)?.name ?? null, effective_status: status || null, eligible: reasons.length === 0, reasons };
     });
@@ -330,7 +336,9 @@ export async function runMetaExperimentWriteTool(
     // ENG-3764: counted from the preview, also on its confirm. Counted from the confirm it would never match the token.
     const defaultStart = Math.floor(previewedAt(confirm === true ? previewToken : undefined, nowMs) / 1000) + DEFAULT_START_DELAY_S;
     const window = parseWindow(args, nowS, defaultStart);
-    await campaignsOf(cells.flatMap((c) => c.campaign_ids));
+    // ENG-3812: the create tools refuse what the eligibility check calls not eligible.
+    const gone = [...await campaignsOf(cells.flatMap((c) => c.campaign_ids))].flatMap(([id, c]) => (goneReason(c) ? [`${id}: ${goneReason(c)}`] : []));
+    if (gone.length) throw new MetaToolkitRefusal(`${gone.join(' ')} Nothing was changed.`);
     const busy = await campaignsInStudies();
     const clash = cells.flatMap((c) => c.campaign_ids).filter((id) => busy.has(id));
     if (clash.length) throw new MetaToolkitRefusal(`Campaigns already in a study: ${clash.join(', ')}. Nothing was changed.`);

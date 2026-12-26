@@ -70,6 +70,40 @@ describe('ENG-2980 experiment writes', () => {
       expect(JSON.parse(posts[0].params.cells)[0]).toEqual({ name: 'A', treatment_percentage: 50, campaigns: ['11'] });
     });
 
+  describe.each(['ads_experiment_abtest_create_test', 'ads_experiment_lift_create_test'] as const)('ENG-3812: %s and campaigns that cannot run', (tool) => {
+    const withStatus = (status: Record<string, string>) => {
+      const made = makeDeps();
+      const read = made.deps.graph;
+      made.deps.graph = async (...args) => {
+        const node = await read(...args);
+        return status[args[3]] ? { ...node, effective_status: status[args[3]] } : node;
+      };
+      return made;
+    };
+
+    it('refuses a deleted and an archived campaign before the preview', async () => {
+      const { deps, posts } = withStatus({ 11: 'DELETED', 12: 'ARCHIVED' });
+      await expect(runMetaExperimentWriteTool(tool, 'u1', '123', createArgs, deps))
+        .rejects.toThrow('11: Campaign is deleted. 12: Campaign is archived. Nothing was changed.');
+      expect(posts).toHaveLength(0);
+    });
+
+    it('refuses a campaign that was archived after the preview', async () => {
+      const status: Record<string, string> = {};
+      const { deps, posts } = withStatus(status);
+      const preview: any = await runMetaExperimentWriteTool(tool, 'u1', '123', createArgs, deps);
+      status['12'] = 'ARCHIVED';
+      await expect(runMetaExperimentWriteTool(tool, 'u1', '123', { ...createArgs, confirm: true, preview_token: preview.preview_token }, deps))
+        .rejects.toThrow('12: Campaign is archived. Nothing was changed.');
+      expect(posts).toHaveLength(0);
+    });
+
+    it('still previews paused campaigns', async () => {
+      const { deps } = withStatus({ 11: 'PAUSED', 12: 'PAUSED' });
+      expect(await runMetaExperimentWriteTool(tool, 'u1', '123', createArgs, deps)).toMatchObject({ status: 'PREVIEW' });
+    });
+  });
+
   // ENG-3802: a study was CONFIRMED on the names and percentages of its cells, whatever campaigns Meta had put in them.
   describe('compares the campaigns of every cell', () => {
     const cell = (name: string, ids?: string[], percentage = 50) => ({ name, treatment_percentage: percentage, ...(ids ? { campaigns: { data: ids.map((id) => ({ id })) } } : {}) });
