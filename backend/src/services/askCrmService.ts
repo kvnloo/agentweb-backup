@@ -340,7 +340,7 @@ export async function askCrm(
     }
     case 'specific_contact': {
       const { words, named } = searchWords(question.toLowerCase());
-      const questionDigits = question.replace(/\D/g, '');
+      const phones = (question.match(/\d[\d\s().-]{5,}\d/g) ?? []).map(p => p.replace(/\D/g, ''));
       const matches = (e: (typeof enriched)[number]) => {
         const hay = [
           e.lead.email,
@@ -355,7 +355,7 @@ export async function askCrm(
           .join(' ')
           .toLowerCase();
         const phoneDigits = e.lead.phone?.replace(/\D/g, '') ?? '';
-        const exact = words.some(w => w === e.lead.email?.toLowerCase()) || (phoneDigits.length >= 7 && questionDigits.includes(phoneDigits));
+        const exact = words.some(w => w === e.lead.email?.toLowerCase()) || phones.includes(phoneDigits);
         // The exact email or phone number comes first, then the company or person after "at", then the number of words that match.
         const rank = exact ? 2 : named.some(w => hasWord(hay, w)) ? 1 : 0;
         return words.filter(w => hasWord(hay, w)).length + rank * (words.length + 1);
