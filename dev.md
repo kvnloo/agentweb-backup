@@ -1,3 +1,7 @@
+## ENG-3787: AgentSuite reply claims refuse malformed requests (2026-12-26)
+
+`POST /api/agentsuite/claim` (still off: `SLACK_START_PROVISION_ENABLED`) answers 400 when `channel`, `ts` or `agent` is not text or is blank, or when `ttlMs` is not a number. Send the Slack `ts` as text: as a number it loses its trailing zeros and names another message. Before, a bad `ttlMs` made a claim that never held, and a blank field got no answer.
+
 ## ENG-3778: Zoma refuses a true/false argument sent as text (2026-12-26)
 
 Some clients send `confirm: "true"` as text. Every tool read that as "not confirmed" and answered with a new preview each time, so the change was never made and the agent couldn't tell why. The gateway (`mcp/metaToolkitGateway.ts`) now refuses `confirm`, `confirm_in_use`, `update_only` and `include_inactive` when they are anything else than true or false, before anything is read, sent or billed. It doesn't convert the text, so text never confirms a change. `"false"`, `0`, `"0"` and an empty text pass as before: every tool reads them as not set.
