@@ -433,6 +433,7 @@ mcpToolRegistry.register({
           description: 'A lead must match every filter.',
         },
         limit: { type: 'number', description: 'Maximum leads to return. Defaults to 50, at most 100.' },
+        cursor: { type: 'string', description: 'The next_cursor of the previous answer, to get the next leads. Keep the list and the filters the same.' },
       },
       required: ['list_id', 'filters'],
     },
@@ -444,11 +445,11 @@ mcpToolRegistry.register({
       method: 'POST',
       path: '/api/emma/search-leads',
       context: ctx(context),
-      body: { list_id: args.list_id, filters: args.filters, limit: args.limit ?? 50 },
+      body: { list_id: args.list_id, filters: args.filters, limit: args.limit ?? 50, cursor: args.cursor },
     });
     // The route answers a refusal (no such list, no access) with HTTP 200 and success false.
     if (!Array.isArray(data?.leads)) throw new Error(data?.error ?? data?.message ?? 'The leads could not be read.');
-    return jsonResult({ matched: data.leads.length, has_more: data.has_more === true, leads: data.leads, list_id: args.list_id });
+    return jsonResult({ matched: data.leads.length, has_more: data.has_more === true, next_cursor: data.next_cursor ?? null, leads: data.leads, list_id: args.list_id });
   },
 });
 

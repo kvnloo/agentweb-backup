@@ -1938,6 +1938,7 @@ mcpToolRegistry.register({
           description: 'Array of filter conditions'
         },
         limit: { type: 'number', description: 'Max results (default 20, max 50)' },
+        cursor: { type: 'string', description: 'The next_cursor of the previous answer, to get the next leads. Keep the list and the filters the same.' },
         client_id: CLIENT_ID_SCHEMA_PROPERTY
       },
       required: ['list_id', 'filters']
@@ -1947,7 +1948,7 @@ mcpToolRegistry.register({
   execute: async (args: any, context: any) => {
     const data = await mcpFetch({
       method: 'POST', path: '/api/emma/search-leads', context: await resolveClientScopedContext(context, args.client_id, 'search_leads'),
-      body: { list_id: args.list_id, filters: args.filters, limit: args.limit }
+      body: { list_id: args.list_id, filters: args.filters, limit: args.limit, cursor: args.cursor }
     });
     return jsonResult(data);
   }

@@ -1606,6 +1606,10 @@
         "limit": {
           "type": "number",
           "description": "Maximum leads to return. Defaults to 50, at most 100."
+        },
+        "cursor": {
+          "type": "string",
+          "description": "The next_cursor of the previous answer, to get the next leads. Keep the list and the filters the same."
         }
       },
       "required": [
@@ -6033,6 +6037,10 @@
         "limit": {
           "type": "number",
           "description": "Max results (default 20, max 50)"
+        },
+        "cursor": {
+          "type": "string",
+          "description": "The next_cursor of the previous answer, to get the next leads. Keep the list and the filters the same."
         },
         "client_id": {
           "type": "string",

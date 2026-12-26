@@ -535,10 +535,10 @@ describe('ENG-982: responses are high-signal', () => {
   const FILTERS = [{ field: 'title', operator: 'contains', value: 'founder' }];
 
   it('emma_find_leads sends the list and the filters the search needs, and says how many matched', async () => {
-    mockMcpFetch.mockResolvedValueOnce({ success: true, leads: [{ leadId: '1' }, { leadId: '2' }], has_more: true });
-    const res: any = await tool('emma_find_leads').execute({ list_id: 'list-9', filters: FILTERS }, CALLER);
-    expect(mockMcpFetch.mock.calls[0][0]).toMatchObject({ path: '/api/emma/search-leads', body: { list_id: 'list-9', filters: FILTERS, limit: 50 } });
-    expect(JSON.parse(res.content[0].text)).toEqual({ matched: 2, has_more: true, leads: [{ leadId: '1' }, { leadId: '2' }], list_id: 'list-9' });
+    mockMcpFetch.mockResolvedValueOnce({ success: true, leads: [{ leadId: '1' }, { leadId: '2' }], has_more: true, next_cursor: 'c2' });
+    const res: any = await tool('emma_find_leads').execute({ list_id: 'list-9', filters: FILTERS, cursor: 'c1' }, CALLER);
+    expect(mockMcpFetch.mock.calls[0][0]).toMatchObject({ path: '/api/emma/search-leads', body: { list_id: 'list-9', filters: FILTERS, limit: 50, cursor: 'c1' } });
+    expect(JSON.parse(res.content[0].text)).toEqual({ matched: 2, has_more: true, next_cursor: 'c2', leads: [{ leadId: '1' }, { leadId: '2' }], list_id: 'list-9' });
   });
 
   it.each([

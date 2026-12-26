@@ -1119,7 +1119,8 @@ router.get('/task-subscriber-engagement', async (req: Request, res: Response) =>
 router.post('/search-leads', async (req: Request, res: Response) => {
   try {
     const svc = await getAgentModeService();
-    const result = await svc.searchLeads(req.body.list_id, req.body.filters, userId(req), req.body.limit);
+    const result = await svc.searchLeads(req.body.list_id, req.body.filters, userId(req), req.body.limit,
+      ...(typeof req.body.cursor === 'string' && req.body.cursor ? [{ cursor: req.body.cursor }] : []));
     res.json(result);
   } catch (err: any) {
     res.status(500).json({ message: err.message });
