@@ -62,14 +62,26 @@ it.each([
   expect(bill).not.toHaveBeenCalled();
 });
 
-it.each([[true], [false], [null], [undefined]])('include_inactive: %p reaches the tool unchanged', async (value) => {
+it.each([[true], [false], [null], [undefined], ['false'], ['0']])('include_inactive: %p reaches the tool unchanged', async (value) => {
   await call('meta_learning_phase', { include_inactive: value });
   expect(runHealthTool.mock.calls[0][3].include_inactive).toBe(value);
 });
 
-it.each([[false], [null], [undefined], ['']])('confirm: %p is still a preview', async (confirm) => {
+it.each([[false], [null], [undefined], [''], ['false'], ['False'], ['0'], [0]])('confirm: %p is still a preview', async (confirm) => {
   expect(await call('meta_ads_delete', { ...ARCHIVE, confirm })).toMatchObject({ status: 'PREVIEW' });
   expect(sent).not.toHaveBeenCalled();
+});
+
+it.each([['1'], ['yes'], ['TRUE'], [1], [[]]])('confirm: %p is refused, not guessed', async (confirm) => {
+  await expect(call('meta_ads_delete', { ...ARCHIVE, confirm })).rejects.toThrow('confirm must be true or false');
+  expect(sent).not.toHaveBeenCalled();
+});
+
+it('update_only: "false" reaches the feed tool unchanged', async () => {
+  deps.assertCatalogWriteReady = async () => undefined;
+  deps.runCatalogFeedTool = jest.fn(async () => ({ status: 'PREVIEW' }));
+  await call('meta_feed_upload_create', { feed_id: '71', update_only: 'false' });
+  expect(deps.runCatalogFeedTool.mock.calls[0][3].update_only).toBe('false');
 });
 
 it('a read with an empty confirm still answers', async () => {
