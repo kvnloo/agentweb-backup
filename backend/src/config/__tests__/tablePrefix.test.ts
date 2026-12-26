@@ -8,7 +8,7 @@ const INLINE_PREFIX =
   /NODE_ENV\s*(===|!==)\s*['"](development|production)['"]\s*\?\s*['"](Dev-)?['"]\s*:\s*['"](Dev-)?['"]/g;
 
 // Lower this when sites move to `TABLE_PREFIX` / `tableName()`; never raise it.
-const MAX_INLINE_PREFIX_DEFINITIONS = 125;
+const MAX_INLINE_PREFIX_DEFINITIONS = 124;
 
 const SRC_ROOT = path.resolve(__dirname, '..', '..');
 
@@ -43,6 +43,17 @@ describe('table prefix (ENG-1760)', () => {
       const { tableName, TABLE_PREFIX } = require('../constants');
       expect(tableName('AW-Users')).toBe(expected);
       expect(`${TABLE_PREFIX}AW-Users`).toBe(expected);
+    });
+  });
+
+  // server.ts loads constants.ts before any module runs dotenv.config(), so a NODE_ENV that is only in .env arrives later.
+  it('tableName() uses a NODE_ENV that is set after constants.ts was loaded', () => {
+    process.env.NODE_ENV = 'production';
+    jest.isolateModules(() => {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { tableName } = require('../constants');
+      process.env.NODE_ENV = 'development';
+      expect(tableName('AW-Users')).toBe('Dev-AW-Users');
     });
   });
 

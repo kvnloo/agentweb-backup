@@ -43,10 +43,10 @@
 
 import AWS from 'aws-sdk';
 import { createHash, randomUUID } from 'crypto';
+import { tableName } from '../config/constants';
 
 // Same prefix rule as services/db.ts, so the claim lives beside the leads it guards.
-const TABLE_PREFIX = process.env.NODE_ENV === 'development' ? 'Dev-' : '';
-const CONFIGS_TABLE = `${TABLE_PREFIX}AW-Configs`;
+const CONFIGS_TABLE = tableName('AW-Configs');
 /** Reserved AW-Configs partition for the claims. Exported so table-wide scans (db.ts
  *  getTaskAnalytics) can exclude it server-side instead of loading every claim. */
 export const LEAD_SUBMISSION_CLAIM_PARTITION = '__system__:leadSubmissionClaims';

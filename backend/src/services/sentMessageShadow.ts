@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { DynamoDB } from 'aws-sdk';
+import { tableName } from '../config/constants';
 
 export interface ShadowSendRecord {
   channel: 'email' | 'linkedin';
@@ -22,12 +23,11 @@ export function recordSuccessfulSend(input: ShadowSendRecord): void {
   if ((process.env.SENT_MESSAGE_LEDGER_MODE || 'shadow') !== 'shadow' || inFlight >= 32) return;
   inFlight++;
   void (async () => {
-    const prefix = process.env.NODE_ENV === 'development' ? 'Dev-' : '';
     const db = client ||= new DynamoDB.DocumentClient({ region: process.env.AWS_REGION || 'us-west-2',
       maxRetries: 0, httpOptions: { connectTimeout: 1000, timeout: 2000 } });
     let cached = input.userId ? orgCache.get(input.userId) : undefined;
     if (input.userId && (!cached || cached.expires < Date.now())) {
-      const result = await db.query({ TableName: `${prefix}AW-Users`, IndexName: 'UserIdIndex',
+      const result = await db.query({ TableName: tableName('AW-Users'), IndexName: 'UserIdIndex',
         KeyConditionExpression: 'userId = :id', ExpressionAttributeValues: { ':id': input.userId },
         ProjectionExpression: 'orgId', Limit: 1 }).promise();
       cached = { orgId: result.Items?.[0]?.orgId, expires: Date.now() + 60000 };
@@ -36,7 +36,7 @@ export function recordSuccessfulSend(input: ShadowSendRecord): void {
     }
     const orgId = cached?.orgId || (input.userId ? `USER#${input.userId}` : `ACCOUNT#${input.accountId}`);
     const sentAt = new Date().toISOString();
-    await db.put({ TableName: process.env.SENT_MESSAGES_TABLE || `${prefix}AW-SentMessages`,
+    await db.put({ TableName: process.env.SENT_MESSAGES_TABLE || tableName('AW-SentMessages'),
       Item: { ...input, recipients: input.recipients.slice(0, 100).map((r) => r.slice(0, 512)),
         orgId, scopeType: cached?.orgId ? 'org' : input.userId ? 'user' : 'account',
         sk: `SENT#${sentAt}#${randomUUID()}`, sentAt, status: 'sent', mode: 'shadow' },

@@ -10,14 +10,14 @@
  */
 import AWS from "aws-sdk";
 import { randomUUID } from "crypto";
+import { tableName } from "../config/constants";
 
 const dynamodb = new AWS.DynamoDB.DocumentClient({
   region: process.env.AWS_REGION || "us-west-2",
   httpOptions: { timeout: 30_000, connectTimeout: 5_000 },
 });
 
-const TABLE_PREFIX = process.env.NODE_ENV === "development" ? "Dev-" : "";
-const TABLE_NAME = `${TABLE_PREFIX}AW-LandingPages`;
+const TABLE_NAME = tableName("AW-LandingPages");
 
 export interface RegisterExternalLandingPageInput {
   userId: string;

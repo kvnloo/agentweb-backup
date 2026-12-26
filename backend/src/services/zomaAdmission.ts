@@ -1,9 +1,10 @@
 import AWS from 'aws-sdk';
+import { tableName } from '../config/constants';
 import { accountFlag } from './journeyProductBackfill';
 import { zomaOpenTesterWindowActive, zomaDatabricksLaunchEnabled } from './zomaOpenWindow';
 
 const db = new AWS.DynamoDB.DocumentClient({ region: process.env.AWS_REGION || 'us-west-2' });
-const table = () => `${process.env.NODE_ENV === 'development' ? 'Dev-' : ''}AW-Waitlist`;
+const table = () => tableName('AW-Waitlist');
 const counterKey = { email: '__zoma_free_capacity__' };
 export const zomaAdmissionEnabled = () => process.env.ZOMA_WAITLIST_ENABLED === 'true';
 export function zomaCapacity(): number {

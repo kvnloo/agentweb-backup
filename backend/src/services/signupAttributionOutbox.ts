@@ -13,9 +13,9 @@
  */
 
 import AWS from "aws-sdk";
+import { tableName } from "../config/constants";
 
-const TABLE_PREFIX = process.env.NODE_ENV === "development" ? "Dev-" : "";
-export const SIGNUP_ATTRIBUTION_OUTBOX_TABLE = `${TABLE_PREFIX}AW-SignupAttributionOutbox`;
+export const SIGNUP_ATTRIBUTION_OUTBOX_TABLE = tableName("AW-SignupAttributionOutbox");
 export const SIGNUP_ATTRIBUTION_OUTBOX_TTL_ATTRIBUTE = "ttl";
 const PARTITION = "signups";
 const KEEP_SECONDS = 3 * 24 * 3600;

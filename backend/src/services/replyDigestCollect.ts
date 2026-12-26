@@ -17,6 +17,7 @@
  * Everything outside is injected (CollectDeps), so the rules here run in tests without AWS or a mailbox.
  */
 import AWS from 'aws-sdk';
+import { tableName } from '../config/constants';
 import { classifyReply, NOT_A_REPLY, ownText } from './dripInboundReplyClassifier';
 import { plainMailbox } from './strictAddress';
 import type { DigestAccount } from './replyDigestConfig';
@@ -270,8 +271,7 @@ export async function visibleTo(item: DigestItem, recipientUserId: string, canRe
 
 // ─── The real reads ─────────────────────────────────────────────────────
 
-const PREFIX = process.env.NODE_ENV === 'development' ? 'Dev-' : '';
-const ENROLLMENTS_TABLE = `${PREFIX}AW-SequenceEnrollments`;
+const ENROLLMENTS_TABLE = tableName('AW-SequenceEnrollments');
 const MAX_PAGES = 100;
 let dynamo: AWS.DynamoDB.DocumentClient | null = null;
 const client = () => (dynamo ??= new AWS.DynamoDB.DocumentClient({ region: process.env.AWS_REGION || 'us-west-2', maxRetries: 2, httpOptions: { connectTimeout: 2000, timeout: 10_000 } }));

@@ -23,9 +23,9 @@
 
 import AWS from "aws-sdk";
 import { ulid } from "ulid";
+import { tableName } from "../config/constants";
 
-const TABLE_PREFIX = process.env.NODE_ENV === "development" ? "Dev-" : "";
-export const SMARTLEAD_PUSH_RUNS_TABLE = `${TABLE_PREFIX}AW-SmartleadPushRuns`;
+export const SMARTLEAD_PUSH_RUNS_TABLE = tableName("AW-SmartleadPushRuns");
 export const LIST_RUNS_INDEX = "ListRunsIndex";
 export const OWNER_RUNS_INDEX = "OwnerRunsIndex";
 export const RUNS_BY_TIME_INDEX = "RunsByTimeIndex";

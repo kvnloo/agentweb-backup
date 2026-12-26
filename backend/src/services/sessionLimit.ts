@@ -21,6 +21,7 @@
  * Kill switch: SESSION_LIMIT_ENFORCE=false (or 0 / off) disables counting and pausing entirely.
  */
 import type { SubscriptionType } from './subscriptionService';
+import { tableName } from '../config/constants';
 
 export const SESSION_LIMIT_BASELINE = { maxTurns: 150, maxSpendUsd: 20 } as const;
 /** The tier allowance the baseline is set for (Starter's monthly LLM threshold). */
@@ -323,11 +324,10 @@ export async function startSessionLimitForRun(input: StartSessionLimitInput): Pr
   try {
     const { dynamodb } = await import('./chatbotService');
     const { getUserSubscriptionType, getTierConfig } = await import('./subscriptionService');
-    const prefix = process.env.NODE_ENV === 'development' ? 'Dev-' : '';
     return await startSessionLimit(input, {
       get: (p) => dynamodb.get(p as any).promise() as any,
       update: (p) => dynamodb.update(p as any).promise() as any,
-      tableName: `${prefix}AW-ChatSessions`,
+      tableName: tableName('AW-ChatSessions'),
       resolveCaps: async (userId) => sessionLimitCapsForTier(await getTierConfig(await getUserSubscriptionType(userId))),
       log: (line) => console.log(line),
     });

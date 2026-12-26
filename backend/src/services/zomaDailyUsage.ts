@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import AWS from 'aws-sdk';
+import { tableName } from '../config/constants';
 import { LOOP_EVENTS_TABLE } from '../loops/core/sensors/eventTableEventSource';
 import { EMMA_MCP_LOOP_ID, EVT_MCP_TOOL_FAILED, EVT_MCP_TOOL_REFUSED, EVT_MCP_TOOL_USED } from './mcpUsageEventsService';
 import type { SignupAttributionSink, DailyKeyUsage, DailyToolUsage } from './signupAttribution';
@@ -70,8 +71,7 @@ const source: UsageSource = {
     return rows;
   },
   async owner(keyId) {
-    const prefix = process.env.NODE_ENV === 'development' ? 'Dev-' : '';
-    const result = await db.get({ TableName: `${prefix}AW-AgentApiKeys`, Key: { keyId }, ProjectionExpression: 'userId', ConsistentRead: true }).promise();
+    const result = await db.get({ TableName: tableName('AW-AgentApiKeys'), Key: { keyId }, ProjectionExpression: 'userId', ConsistentRead: true }).promise();
     // Revocation/expiry today doesn't erase historical calls.
     return result.Item?.userId;
   },

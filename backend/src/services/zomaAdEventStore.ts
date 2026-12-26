@@ -1,5 +1,5 @@
 /**
- * `${prefix}AW-ZomaAdEvents`: visits to zomamcp.com that may be measured, and the events waiting to go to Meta (zomaAdEvents.ts).
+ * tableName('AW-ZomaAdEvents'): visits to zomamcp.com that may be measured, and the events waiting to go to Meta (zomaAdEvents.ts).
  *
  *   pk `visit#<vid>`     one per visitor, overwritten by a later visit
  *   pk `event#<eventId>` one per event; the key is what makes each event happen once
@@ -8,10 +8,10 @@
  * user agent) is dropped as soon as an event is sent or given up on. The index holds pending events only: `queue` is removed when done.
  */
 import AWS from 'aws-sdk';
+import { tableName } from '../config/constants';
 import type { AdEventStore, AdVisit, MetaEvent, PendingEvent } from './zomaAdEvents';
 
-const TABLE_PREFIX = process.env.NODE_ENV === 'development' ? 'Dev-' : '';
-export const ZOMA_AD_EVENTS_TABLE = `${TABLE_PREFIX}AW-ZomaAdEvents`;
+export const ZOMA_AD_EVENTS_TABLE = tableName('AW-ZomaAdEvents');
 export const ZOMA_AD_EVENTS_TTL_ATTRIBUTE = 'ttl';
 export const ZOMA_AD_EVENTS_QUEUE_INDEX = 'queue-nextAttemptAt-index';
 const QUEUE = 'pending';

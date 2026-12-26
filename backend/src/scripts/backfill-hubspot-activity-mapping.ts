@@ -47,6 +47,7 @@
  * explicit OK (a bulk write to a customer's CRM; CLAUDE.md: data-plane backfills need Harsha before they run).
  */
 import AWS from 'aws-sdk';
+import { tableName } from '../config/constants';
 import { HubSpotService } from '../services/hubspotService';
 import { dripSequenceDb, type SequenceEnrollment } from '../services/dripSequenceDb';
 import { scopeOf, stopAddress } from '../services/outreachStopStore';
@@ -60,9 +61,8 @@ import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, 
 import { homedir } from 'os';
 import { dirname, join, relative, resolve } from 'path';
 
-const TABLE_PREFIX = process.env.NODE_ENV === 'development' ? 'Dev-' : '';
-const ENROLLMENTS_TABLE = `${TABLE_PREFIX}AW-SequenceEnrollments`;
-const SENT_MESSAGES_TABLE = process.env.SENT_MESSAGES_TABLE || `${TABLE_PREFIX}AW-SentMessages`;
+const ENROLLMENTS_TABLE = tableName('AW-SequenceEnrollments');
+const SENT_MESSAGES_TABLE = process.env.SENT_MESSAGES_TABLE || tableName('AW-SentMessages');
 const MAX_FILE_LINES = 20_000;
 const PAUSE_MS = 600; // two searches per person; HubSpot's search API allows 5 a second per portal
 

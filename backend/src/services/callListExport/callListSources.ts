@@ -21,6 +21,7 @@
  */
 import AWS from 'aws-sdk';
 import crypto from 'crypto';
+import { tableName } from '../../config/constants';
 import { dripSequenceDb } from '../dripSequenceDb';
 import { crmDb, userDb } from '../db';
 import { canDestructiveCrmList } from '../crmAccessControl';
@@ -32,9 +33,8 @@ import { SMARTLEAD_PUSH_RUNS_TABLE } from '../smartleadPushRunDb';
 import { leadAddressVerdicts } from '../contactGuard';
 import { EXPORT_RETENTION_DAYS } from './callListModel';
 
-const TABLE_PREFIX = process.env.NODE_ENV === 'development' ? 'Dev-' : '';
-const ENROLLMENTS_TABLE = `${TABLE_PREFIX}AW-SequenceEnrollments`;
-const sentMessagesTable = () => process.env.SENT_MESSAGES_TABLE || `${TABLE_PREFIX}AW-SentMessages`;
+const ENROLLMENTS_TABLE = tableName('AW-SequenceEnrollments');
+const sentMessagesTable = () => process.env.SENT_MESSAGES_TABLE || tableName('AW-SentMessages');
 const DOWNLOAD_LINK_SECONDS = 3600;
 /** A booking stays this long past its day, so a failed deletion is retried on later passes. */
 const EXPIRY_RETRY_DAYS = 30;

@@ -1,6 +1,6 @@
 import AWS from 'aws-sdk';
+import { tableName } from '../config/constants';
 
-const prefix = process.env.NODE_ENV === 'development' ? 'Dev-' : '';
 const db = new AWS.DynamoDB.DocumentClient({
   region: process.env.AWS_REGION || 'us-west-2',
   maxRetries: 0,
@@ -21,7 +21,7 @@ async function read<T>(signal: AbortSignal, create: () => AWS.Request<T, AWS.AWS
 export const notificationLookup = {
   /** Get by primary key when supplied; otherwise evaluate at most 25 pages in the owner's index. */
   async pages(userId: string, pageId: string, signal: AbortSignal): Promise<unknown[]> {
-    const TableName = `${prefix}AW-LandingPages`;
+    const TableName = tableName('AW-LandingPages');
     const ProjectionExpression = 'id, userId, #name, customDomainUrl, deployedUrl, archived';
     const ExpressionAttributeNames = { '#name': 'name' };
     if (pageId) {
@@ -39,7 +39,7 @@ export const notificationLookup = {
   /** Evaluate at most 100 owner/date snapshot rows; never use a partial set to infer uniqueness. */
   async campaigns(userId: string, since: string, until: string, signal: AbortSignal) {
     const result = await read(signal, () => db.query({
-      TableName: `${prefix}AW-AdsMetricsSnapshots`, IndexName: 'userId-date-index',
+      TableName: tableName('AW-AdsMetricsSnapshots'), IndexName: 'userId-date-index',
       KeyConditionExpression: 'userId = :owner AND #date BETWEEN :since AND :until',
       ExpressionAttributeNames: { '#date': 'date' },
       ExpressionAttributeValues: { ':owner': userId, ':since': since, ':until': until },
