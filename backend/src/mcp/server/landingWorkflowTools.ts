@@ -75,11 +75,17 @@ mcpToolRegistry.register({
     // The job is generate → confirm deployment succeeded → return a URL the
     // caller can actually open. The status check happens inside this call so
     // the agent never has to chase an intermediate id with a second tool.
-    const status: any = await mcpFetch({
-      method: 'GET',
-      path: `/api/landing-pages/v0/generated/${encodeURIComponent(pageId)}/deployment-status`,
-      context: ctx(context),
-    });
+    let status: any;
+    try {
+      status = await mcpFetch({
+        method: 'GET',
+        path: `/api/landing-pages/v0/generated/${encodeURIComponent(pageId)}/deployment-status`,
+        context: ctx(context),
+      });
+    } catch (error) {
+      // ENG-3838: a refused request is thrown. The page exists and is paid for by now, so name it: an agent that isn't told makes a second one.
+      return { ...jsonResult({ status: 'unconfirmed', url: null, page_id: pageId, error: (error as Error).message }), isError: true };
+    }
     if (status?.status === 'deployed' && status?.deployedUrl) {
       return jsonResult({ status: 'deployed', url: status.deployedUrl, page_id: pageId, launch_readiness: status?.launchReadiness ?? null });
     }

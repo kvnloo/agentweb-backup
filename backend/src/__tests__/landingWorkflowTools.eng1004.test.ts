@@ -97,6 +97,20 @@ describe('ENG-1004: emma_create_landing_page generates, waits, and returns a liv
     expect(JSON.stringify(body)).toMatch(/out of memory|build failed/i);
   });
 
+  it('names the page when only the status check is refused, and is a failed call (ENG-3838)', async () => {
+    mockMcpFetch.mockResolvedValueOnce({ id: 'page-4', status: 'deploying' }).mockRejectedValueOnce(new Error('API error (500): boom'));
+    const res: any = await tool('emma_create_landing_page').execute({ description: 'a launch page', name: 'Launch' }, CALLER);
+    expect(res.isError).toBe(true);
+    expect(JSON.parse(res.content[0].text)).toEqual({ status: 'unconfirmed', url: null, page_id: 'page-4', error: 'API error (500): boom' });
+    expect(mockMcpFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('still throws when the generation is refused, because no page was made (ENG-3838)', async () => {
+    mockMcpFetch.mockRejectedValueOnce(new Error('API error (500): boom'));
+    await expect(tool('emma_create_landing_page').execute({ description: 'a launch page', name: 'Launch' }, CALLER)).rejects.toThrow('API error (500): boom');
+    expect(mockMcpFetch).toHaveBeenCalledTimes(1);
+  });
+
   it('sends prompt + name, the fields /generate requires', async () => {
     mockMcpFetch
       .mockResolvedValueOnce({ id: 'page-3', status: 'deploying' })
