@@ -3,6 +3,7 @@ const callLLM = jest.fn();
 jest.mock('../services/agentModeService', () => ({ agentModeService: { callLLM: (...a: any[]) => callLLM(...a) } }));
 
 import { classifyFromAdDestinations, runZomaIndustryBenchmark } from '../mcp/zomaIndustryBenchmark';
+import { BENCHMARK_INDUSTRIES } from '../mcp/zomaIndustryBenchmarks';
 import type { ZomaAdsReport } from '../mcp/zomaAdsReport';
 
 const TOKEN = 'SECRET-TOKEN';
@@ -59,5 +60,16 @@ describe('ENG-3824 industry benchmark without a named industry', () => {
     expect(await run(answer(200, { data: [] }))).toMatch(/^Your industry could not be determined \(no ad destination website found\)\. /);
     callLLM.mockResolvedValue({ choices: [{ message: { content: 'unknown' } }] });
     expect(await run(ads)).toMatch(/^Your industry could not be determined from homes\.example\. /);
+  });
+
+  it('names the industry and the website when the ads are read and the model finds one', async () => {
+    global.fetch = jest.fn(ads) as any;
+    const industry = BENCHMARK_INDUSTRIES[0];
+    callLLM.mockResolvedValue({ choices: [{ message: { content: industry } }] });
+    const r = await runZomaIndustryBenchmark(account, '123', 'u1', {}, { runReport: async () => report, classifyIndustry: classifyFromAdDestinations });
+    expect(r.industry).toBe(industry);
+    expect(r.industry_note).toMatch(/classified from your ads' destination \(homes\.example\)/);
+    // The note names a website only because this request, and no other, returned an ad that links to it.
+    expect((global.fetch as jest.Mock).mock.calls.map(([url]) => new URL(url).pathname)).toEqual([expect.stringMatching(/\/act_123\/adcreatives$/)]);
   });
 });
