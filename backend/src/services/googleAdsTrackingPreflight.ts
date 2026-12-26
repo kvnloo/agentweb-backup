@@ -18,6 +18,7 @@
  */
 
 import axios from 'axios';
+import { spans } from '../utils/htmlScan';
 import { pinnedLookup, resolvePinnedPublicAddress } from '../utils/ssrfGuard';
 
 export type UrlTrackingStatus = 'measured' | 'unmeasured' | 'unverifiable';
@@ -94,11 +95,11 @@ export const TRACKING_MECHANISMS: string[] = [
  */
 function markupOnly(html: string): string {
   const kept: string[] = [];
-  for (const m of html.match(/<(script|noscript)\b[\s\S]*?<\/(?:script|noscript)\s*>/gi) || []) {
-    kept.push(m);
+  for (const s of spans(html, /<(?:script|noscript)\b/gi, /<\/(?:script|noscript)\s*>/gi)) {
+    kept.push(html.slice(s.start, s.end));
   }
-  for (const m of html.match(/<[^>]+>/g) || []) {
-    kept.push(m);
+  for (const s of spans(html, /<[^>]/g, />/g)) {
+    kept.push(html.slice(s.start, s.end));
   }
   // A response with no markup at all is not an HTML document — a bare script body, a JSON
   // payload, a redirect stub. Narrowing it to nothing would report "no tag" for a response
