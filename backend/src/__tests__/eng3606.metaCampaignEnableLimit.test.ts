@@ -45,6 +45,11 @@ describe('ENG-3606 Meta campaign enable and the spend limit', () => {
     expect(f.dispatch).not.toHaveBeenCalled();
   });
 
+  it('a wrong id is reported as not found, not as a budget that could not be read (ENG-3830)', async () => {
+    const f = setup(null, [], { readEntity: async () => null });
+    await expect(f.run()).rejects.toThrow('CAMPAIGN 9 was not found in ad account 111. Nothing was changed.');
+  });
+
   it('refuses when a running ad set is over the limit, and names it', async () => {
     const f = setup({ daily_budget: '0' }, [{ id: '1', name: 'Small', status: 'ACTIVE', daily_budget: '1000' }, { id: '2', name: 'Big', status: 'ACTIVE', daily_budget: '60000' }]);
     await expect(f.run()).rejects.toThrow(/ad set "Big" \(2\).*exceeds/);

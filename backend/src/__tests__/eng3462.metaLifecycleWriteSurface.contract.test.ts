@@ -351,6 +351,14 @@ describe('ENG-3462 lifecycle: read-back result for each outcome', () => {
     expect(out).toMatchObject({ success: true, verification: 'CONFIRMED', status: 'ARCHIVED', meta_message: 'socket hang up' });
   });
 
+  it('a token in that error text is cut out (ENG-3728)', async () => {
+    const { out } = await confirmed({}, args('ARCHIVE'), ({ mock, nodes }) => mock.archive.mockImplementationOnce(async () => {
+      nodes['900'].status = 'ARCHIVED';
+      throw new Error('Malformed access token EAASECRETabcdefghijklmnop22');
+    }));
+    expect(out).toMatchObject({ success: true, meta_message: 'Malformed access token [redacted]' });
+  });
+
   it('ARCHIVE that threw and whose read-back also fails is UNCONFIRMED and names the error', async () => {
     const { out } = await confirmed({}, args('ARCHIVE'), ({ mock }) => {
       mock.archive.mockRejectedValueOnce(new Error('timeout of 30000ms exceeded'));

@@ -421,3 +421,16 @@ describe('mcpUsageEventsService', () => {
     expect(classifyMcpClient({ authMethod: 'api_key', clientName: 'Databricks' })).toBe('api_key');
   });
 });
+
+describe('refused calls', () => {
+  it('store at most a fixed number of rows for an account in a day', async () => {
+    const { recordMcpToolRefused, REFUSED_ROWS_PER_ACCOUNT_PER_DAY } = jest.requireActual('../services/mcpUsageEventsService');
+    const store = { put: jest.fn().mockResolvedValue(undefined), queryByLoopId: jest.fn() };
+    const call = (userId: string, day: string) => recordMcpToolRefused({ userId, toolName: 'meta_ads_read', product: 'zoma', errorCode: 'refused', now: new Date(`${day}T10:00:00Z`) }, store);
+    for (let i = 0; i < REFUSED_ROWS_PER_ACCOUNT_PER_DAY + 20; i++) await call('u-loop', '2026-01-01');
+    expect(store.put).toHaveBeenCalledTimes(REFUSED_ROWS_PER_ACCOUNT_PER_DAY);
+    expect(store.put.mock.calls[0][0].eventType).toBe('mcp_tool_refused');
+    await expect(call('u-other', '2026-01-01')).resolves.toBe(true);
+    await expect(call('u-loop', '2026-01-02')).resolves.toBe(true);
+  });
+});

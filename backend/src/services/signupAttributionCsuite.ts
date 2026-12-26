@@ -1,6 +1,6 @@
 import { pathToFileURL } from 'url';
 import path from 'path';
-import type { DailyKeyUsage, SignupAttributionSink, SignupPayment, SignupRefund, SignupPaymentResult } from './signupAttribution';
+import type { AgentPageRead, DailyKeyUsage, DailyToolUsage, SignupAttributionSink, SignupPayment, SignupRefund, SignupPaymentResult, SignupSubscriptionEnd } from './signupAttribution';
 import { userDb } from './db';
 import type { OutboxItem } from './signupAttributionOutbox';
 
@@ -14,11 +14,15 @@ import type { OutboxItem } from './signupAttributionOutbox';
 export interface CsuiteRuntime {
   carriedCode(input: { code?: unknown; cookies?: string }): string | undefined;
   deliverSignups(items: OutboxItem[], keep: (item: OutboxItem, codeId: unknown) => Promise<void>): Promise<string[]>;
-  recordLiveKey(input: { accountId: string; keyId: string; path: 'web' | 'mcp'; origin: 'new'; signupCodeId: string | null }): void | Promise<void>;
+  recordLiveKey(input: { accountId: string; keyId: string; path: 'web' | 'mcp'; origin: 'new' | 'existing'; signupCodeId: string | null }): void | Promise<void>;
   liveKeyReady?(): boolean;
   deliveryReady(): boolean;
   toolListRead(headers?: Record<string, unknown>): void;
+  pageRead?(input: AgentPageRead): string;
   recordDailyKeyUsage?(input: DailyKeyUsage): void;
+  recordDailyToolUsage?(input: DailyToolUsage): void;
+  recordMilestone?(input: { accountId: string; name: string }): Promise<void>;
+  subscriptionEnded?(input: SignupSubscriptionEnd): Promise<SignupPaymentResult>;
   finishDailyKeyUsage?(): Promise<void>;
   usageReady?(): boolean;
   signupSendsSettled(): Promise<unknown>;
@@ -56,6 +60,9 @@ const safeCodeId = (value: unknown): string | null =>
 /** At most this many of an account's API keys are reported: the count measures who gets a key, and a loop of mints must not move it. */
 export const LIVE_KEY_REPORT_CAP = 5;
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+type ClaimField = 'zomaFirstConnectionReportedAt' | 'zomaDeviceConnectionReportedAt';
+const CONNECTION_ATTEMPTS = 3;
 
 export function createCsuiteSink(loadRuntime: () => Promise<CsuiteRuntime> = loadOnce, db: Pick<typeof userDb, 'updateUser' | 'getUserByIdConsistent'> = userDb): SignupAttributionSink {
   let loaded = false;
@@ -111,10 +118,54 @@ export function createCsuiteSink(loadRuntime: () => Promise<CsuiteRuntime> = loa
       await rt.recordLiveKey({ accountId, keyId, path: receipt.path, origin: 'new', signupCodeId: safeCodeId(receipt.codeId) });
       return true;
     },
+    connection: async ({ accountId, keyId, firstDevice }) => {
+      const rt = await runtime();
+      if (!rt.liveKeyReady?.()) return false;
+      const user = await db.getUserByIdConsistent(accountId);
+      if (user?.userId !== accountId) return false;
+      const receipt = user.zomaSignupReceipt;
+      const signedUpHere = receipt?.path === 'web' || receipt?.path === 'mcp';
+      const claimed: ClaimField[] = [];
+      // Conditional writes, so two connections at once cannot both be the first. Given back below when the report fails.
+      const claim = async (field: ClaimField): Promise<boolean> => {
+        try {
+          await db.updateUser(accountId, { [field]: new Date().toISOString() }, { condition: {
+            expression: '#owner = :owner AND attribute_not_exists(#claim)',
+            names: { '#owner': 'userId', '#claim': field },
+            values: { ':owner': accountId },
+          } });
+          claimed.push(field);
+          return true;
+        } catch (error) {
+          if ((error as { code?: string })?.code !== 'ConditionalCheckFailedException') throw error;
+          return false;
+        }
+      };
+      if (firstDevice && !(await claim('zomaDeviceConnectionReportedAt'))) return false;
+      try {
+        // "new" is a new account's first connection.
+        const first = signedUpHere && (await claim('zomaFirstConnectionReportedAt'));
+        const row = { accountId, keyId, path: 'mcp' as const, origin: first ? 'new' as const : 'existing' as const, signupCodeId: signedUpHere ? safeCodeId(receipt?.codeId) : null };
+        for (let attempt = 1; ; attempt++) {
+          try { await rt.recordLiveKey(row); return true; }
+          catch (error) {
+            if (attempt >= CONNECTION_ATTEMPTS) throw error;
+            await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
+          }
+        }
+      } catch (error) {
+        if (claimed.length) await db.updateUser(accountId, Object.fromEntries(claimed.map((field) => [field, null])));
+        throw error;
+      }
+    },
+    milestone: async (input) => { await (await runtime()).recordMilestone?.(input); },
     settle: async () => { if (loaded) await (await runtime()).signupSendsSettled(); },
+    pageRead: async (input) => (await runtime()).pageRead?.(input) ?? '',
     toolListRead: async ({ headers }) => { (await runtime()).toolListRead(headers); },
     paid: async (input) => (await runtime()).paid?.(input),
     refunded: async (input) => (await runtime()).refunded?.(input),
+    subscriptionEnded: async (input) => (await runtime()).subscriptionEnded?.(input),
+    toolUsage: async (input) => { (await runtime()).recordDailyToolUsage?.(input); },
     usage: async (input) => { (await runtime()).recordDailyKeyUsage?.(input); },
     usageDone: async () => { await (await runtime()).finishDailyKeyUsage?.(); },
     usageReady: async () => (await runtime()).usageReady?.() === true,

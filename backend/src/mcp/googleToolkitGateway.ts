@@ -21,6 +21,7 @@ import {
 import { executeGoogleToolkitWrite } from './googleToolkitWrites';
 import { assertGoogleLoginAlive } from './googleAdsLogin';
 import { GOOGLE_ADS_PROVIDER, resolveProviderAccount } from './zomaProviders';
+import { unconfirmedReason } from './zomaWriteGuard';
 import { zomaWriteKindFor } from '../services/zomaWriteKind';
 
 export { isGoogleToolkitTool, isGoogleGuardedWrite, isGoogleToolkitWrite };
@@ -92,6 +93,7 @@ export async function handleGoogleToolkitCall(
       entityType: String(args.entity_type),
       action: String(args.action),
       verification: result.verification,
+      ...unconfirmedReason(result),
       objectId: result.id ?? undefined,
       writeKind: googleWriteKind(args),
     }).catch((error) => {

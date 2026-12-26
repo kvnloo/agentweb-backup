@@ -36,6 +36,7 @@ import {
 import type { ZomaBillingFunnelInput } from '../services/mcpUsageEventsService';
 import { isEvaluationUser, requireActiveEvaluation } from '../services/evaluationPolicy';
 import { getJwtSecret } from '../config/jwt';
+import { AI_SOURCE_PARAM, safeAiSource, safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 import { ZOMA_PLAN_OAUTH_CLIENT_ID } from '../services/journeyAttribution';
 
 export const ZOMA_PLAN_CLIENT_ID = ZOMA_PLAN_OAUTH_CLIENT_ID;
@@ -114,7 +115,7 @@ export function readZomaPlanCookie(cookieHeader: string | undefined): string | u
 }
 
 /** GET /api/zoma/plan/start: a fresh state (set as the cookie) and the sign-in URL to send the browser to. */
-export async function beginZomaPlanStart(deps: ZomaPlanStartDeps = defaultZomaPlanStartDeps): Promise<{ redirect: string; state: string }> {
+export async function beginZomaPlanStart(deps: ZomaPlanStartDeps = defaultZomaPlanStartDeps, from: { trackingCode?: unknown; aiSource?: unknown } = {}): Promise<{ redirect: string; state: string }> {
   const state = `${Math.floor(deps.now() / 1000)}.${crypto.randomBytes(16).toString('hex')}`;
   const redirectUri = zomaPlanCallbackUrl(deps);
   await deps.ensureClient(redirectUri);
@@ -127,6 +128,11 @@ export async function beginZomaPlanStart(deps: ZomaPlanStartDeps = defaultZomaPl
   authorize.searchParams.set('code_challenge', crypto.createHash('sha256').update(verifierFor(state, deps)).digest('base64url'));
   authorize.searchParams.set('code_challenge_method', 'S256');
   authorize.searchParams.set('resource', `${base(deps)}${META_TOOLKIT_MCP_RESOURCE_PATH}`);
+  // What the website knows about this visitor, kept for a sign-up made on the sign-in page. Malformed values are dropped.
+  const trackingCode = safeTrackingCode(from.trackingCode);
+  if (trackingCode) authorize.searchParams.set(TRACKING_CODE_PARAM, trackingCode);
+  const aiSource = safeAiSource(from.aiSource);
+  if (aiSource) authorize.searchParams.set(AI_SOURCE_PARAM, aiSource);
   return { redirect: authorize.toString(), state };
 }
 
