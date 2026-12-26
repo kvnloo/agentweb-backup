@@ -1,3 +1,13 @@
+## ENG-3828: a credit note with more than 10 lines takes referral commission back (2026-12-26)
+
+- Stripe sends a credit note with at most 10 lines. A longer one ended as `unsafe: lines_truncated`, so the referrer kept commission on refunded money. `zomaReferralWebhook.ts` now reads the other lines first, as it already did for invoices.
+- If that read fails, the webhook answers 5xx and Stripe sends the event again. The referral program is off (`ZOMA_REFERRAL_ENABLED`).
+
+## ENG-3827: a voided credit note no longer takes referral commission back (2026-12-26)
+
+- Stripe repeats `credit_note.created` with the note's old state. If the note was voided in between, the repeat took the referrer's commission back for good. `onCreditNoteCreated` in `zomaReferralWebhook.ts` now reads the note's current state from Stripe first.
+- One more Stripe read per credit note on a Zoma invoice. If it fails, the webhook answers 5xx and Stripe sends the event again. The referral program is off (`ZOMA_REFERRAL_ENABLED`).
+
 ## ENG-3826: LinkedIn Ads reads name ids that aren't in the ad account (2026-12-26)
 
 - For an unknown campaign, campaign group or creative, `linkedin_ads_read` answered as for one with nothing in it. It now looks up the requested ids that have no row (at most 10 per kind) and names those LinkedIn answers 404 for in `<kind>_ids_not_in_account`.
