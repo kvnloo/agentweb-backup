@@ -1079,8 +1079,10 @@ export const defaultZomaWeeklyReportDeps: ZomaWeeklyReportDeps = {
           results.push({ platform, status: 'unreadable' });
         }
       }
-      // Expired accounts could not be read; usable ones beyond the limit were simply not checked.
-      weeks.push(combinePlatformWeeks(platform, results, { unreadable: connected.length - usable.length, skipped: unique.length - targets.length }));
+      // Expired accounts could not be read, unless another copy of the same ad account has a working login (ENG-3806).
+      const lost = new Set(connected.filter((a) => !usable.includes(a)).map((a) => provider.accountIds(a)[0] ?? a).filter((id) => typeof id !== 'string' || !seen.has(id)));
+      // Usable ones beyond the limit were simply not checked.
+      weeks.push(combinePlatformWeeks(platform, results, { unreadable: lost.size, skipped: unique.length - targets.length }));
     };
     await read('meta', META_PROVIDER, (a, id) => metaWeek(a, id, win));
     // The Google toolkit is dark until its flag is on: no Google section (and no "run zoma_status" advice) before then.
