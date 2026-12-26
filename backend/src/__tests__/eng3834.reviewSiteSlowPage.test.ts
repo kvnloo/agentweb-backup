@@ -8,7 +8,7 @@ describe('a 2 MB page made to be slow', () => {
   const pieces = [
     '<', '<>', '<script', '<script>', '<style ', '<title>', '<title', '<h1>', '<h1 ', '<a>', '<a ', '<button>', '<a><button>', '<meta ', '<meta>',
     '<meta name="description" ', '<meta name="description">', '<meta name="description" content=', "<meta content='", '<meta name="viewport ', '<meta a="', "<meta a='>", '="',
-    '1', ' ', '<form', '<a></a>', '<h1></h1>', 'name="description"',
+    '1', ' ', '<form', '<a></a>', '<h1></h1>', 'name="description"', '&', '&amp;', '&#',
   ];
   it.each(pieces)('of %j is reviewed quickly', (piece) => {
     const page = piece.repeat(Math.floor(REVIEW_SITE_MAX_BYTES / piece.length));
@@ -29,9 +29,9 @@ describe('the same matches as the patterns they replace', () => {
 
   it('for blocks', () => {
     for (const page of pages) {
-      const old = Array.from(page.matchAll(/<(a|button)[^>]*>([\s\S]*?)<\/\1>/gi), (m) => [m.index, m[2]]);
+      const old = Array.from(page.matchAll(/<(a|button)(?=[\s/>])[^>]*>([\s\S]*?)<\/\1>/gi), (m) => [m.index, m[2]]);
       expect(Array.from(htmlBlocks(page, 'a', 'button'), (b) => [b.start, b.inner])).toEqual(old);
-      expect(withoutBlocks(page, 'script')).toBe(page.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, ' '));
+      expect(withoutBlocks(page, 'script')).toBe(page.replace(/<script(?=[\s/>])[^>]*>[\s\S]*?<\/script>/gi, ' '));
     }
   });
 
