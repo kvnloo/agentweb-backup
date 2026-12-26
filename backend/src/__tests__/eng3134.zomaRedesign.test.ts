@@ -251,8 +251,11 @@ describe('ENG-3134 every tool response has an actionable next step', () => {
     expect(texts(refused)[1]).toMatch(/^Next step: \S/);
 
     accounts = [];
-    const missing = await call('zoma_ads_report').expect(403);
-    expect(missing.body.error.message).toMatch(/No usable Meta ad account.*Next step: .*zoma_status/);
+    // A missing connection is a tool result the agent can act on, not an auth challenge.
+    const missing = await call('zoma_ads_report').expect(200);
+    expect(missing.body.result.isError).toBe(true);
+    expect(missing.body.result.structuredContent).toMatchObject({ error: 'not_connected', platform: 'meta', next_tool: 'zoma_status' });
+    expect(missing.body.result.structuredContent.message).toMatch(/No usable Meta ad account.*zoma_status/);
   });
 
   it('shared Meta refusals never point at the Emma settings screen', async () => {

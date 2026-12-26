@@ -1,3 +1,4 @@
+import { outreachPauseCode } from "./outreachPause";
 import { crmDb } from "./db";
 import { canDestructiveCrmList } from "./crmAccessControl";
 import { leadListAlertService } from "./leadListAlertService";
@@ -10,6 +11,7 @@ import { logSafe } from "./lemlistLogSafe";
 import { cronJobRegistry } from "../utils/cronJobRegistry";
 import { ensureLemlistWebhooks, removeLemlistWebhooks, type HookApi } from "./lemlistEventRegistration";
 import { LemlistPushService } from "./lemlistPush";
+import { stoppedEmails } from "./outreachStop";
 import { LemlistAccountService } from "./lemlistAccount";
 import { LemlistEventService } from "./lemlistEventService";
 import { pollLemlistAccount, type AccountPollResult } from "./lemlistEventPoll";
@@ -54,6 +56,7 @@ export function getLemlistPushService(): LemlistPushService {
       return out;
     },
     readLeadConsistent: async (listId, leadId) => ((await crmDb.getLeadById(listId, leadId, { consistentRead: true })) as Record<string, any> | null) ?? null,
+    outreachStopped: stoppedEmails,
     writeMarker: async (listId, leadId, key, marker) => {
       await crmDb.setLeadFields(listId, leadId, { system: { [key]: marker } });
     },
@@ -65,6 +68,7 @@ export function getLemlistPushService(): LemlistPushService {
     },
     secret: getJwtSecret(),
     enabled: () => lemlistPushEnabled(),
+    outreachPaused: outreachPauseCode,
     now: () => new Date(),
   });
   return push;

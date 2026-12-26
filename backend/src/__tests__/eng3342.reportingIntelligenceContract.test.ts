@@ -76,11 +76,9 @@ describe('ENG-3342 opportunity score: complete, partial and malformed responses'
     expect(r.recommendations).toEqual([{ type: 'X', object_ids: ['null'], opportunity_score_lift: null }]);
   });
 
-  it('the runner with empty Graph answers returns the null-score note instead of throwing', async () => {
+  it('the runner with empty Graph answers refuses instead of reporting no score (ENG-3608)', async () => {
     const readAccountGraph = jest.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce(null);
-    const r: any = await runMetaHealthTool('ads_get_opportunity_score', 'u', '9', {}, { readAccountGraph });
-    expect(r.opportunity_score).toBeNull();
-    expect(r.note).toMatch(/no opportunity score/);
+    await expect(runMetaHealthTool('ads_get_opportunity_score', 'u', '9', {}, { readAccountGraph })).rejects.toBeInstanceOf(MetaToolkitRefusal);
   });
 });
 
@@ -104,11 +102,11 @@ describe('ENG-3342 learning phase: complete, partial and malformed responses', (
     expect(summarizeLearningPhase([null, {}])).toEqual(summarizeLearningPhase([null, {}]));
   });
 
-  it.each(MALFORMED)('runner with adsets edge = %s → zero-row summary, no throw', async (_l, edge) => {
+  it.each(MALFORMED)('runner with adsets edge = %s → every listed row is counted; without a list it is a refusal (ENG-3608)', async (_l, edge: any) => {
     const readAccountGraph = jest.fn().mockResolvedValue(edge);
-    const r: any = await runMetaHealthTool('meta_learning_phase', 'u', '9', {}, { readAccountGraph });
-    expect(r.account_id).toBe('9');
-    expect(r.summary.total).toBe(Array.isArray(edge?.data) ? edge.data.length : 0);
+    const run = runMetaHealthTool('meta_learning_phase', 'u', '9', {}, { readAccountGraph });
+    if (Array.isArray(edge?.data)) await expect(run).resolves.toMatchObject({ account_id: '9', summary: { total: edge.data.length } });
+    else await expect(run).rejects.toBeInstanceOf(MetaToolkitRefusal);
   });
 
   it('a Graph failure is a structured MetaToolkitRefusal, not a raw error', async () => {

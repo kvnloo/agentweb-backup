@@ -108,11 +108,23 @@ describe('get_conversion_summary contract', () => {
     expect(resolveRange({ start_date: ' ', end_date: null }, now)).toEqual(resolveRange({}, now));
   });
 
-  it('returns a zeroed structured summary on malformed list/page responses', async () => {
-    mockFetch.mockImplementation(async ({ path }: any) => (path === '/api/crm/lists' ? { error: 'x' } : 'not-json'));
-    const out = parse(await exec({ start_date: '2026-11-01', end_date: '2026-11-30' }));
-    expect(out).toEqual({
-      range: { start_date: '2026-11-01', end_date: '2026-11-30' },
+  const RANGE = { start_date: '2026-11-01', end_date: '2026-11-30' };
+  const MALFORMED = [null, undefined, '', 'not-json', {}, { error: 'x' }, 0];
+
+  it.each(MALFORMED)('errors instead of reporting zeros when the lead lists come back as %j', async (body) => {
+    mockFetch.mockImplementation(async ({ path }: any) => (path === '/api/crm/lists' ? body : { pages: [] }));
+    await expect(exec(RANGE)).rejects.toThrow('get_conversion_summary: the lead lists could not be read. Try again.');
+  });
+
+  it.each([...MALFORMED, { pages: null }, { pages: { p1: {} } }])('errors instead of reporting zeros when the landing pages come back as %j', async (body) => {
+    mockFetch.mockImplementation(async ({ path }: any) => (path === '/api/crm/lists' ? [] : body));
+    await expect(exec(RANGE)).rejects.toThrow('get_conversion_summary: the landing pages could not be read. Try again.');
+  });
+
+  it('an account with no lists or pages is a real zero, not an error', async () => {
+    mockFetch.mockImplementation(async ({ path }: any) => (path === '/api/crm/lists' ? [] : { pages: [] }));
+    expect(parse(await exec(RANGE))).toEqual({
+      range: RANGE,
       totals: { leads: 0, landing_page_conversions: 0, lists: 0, landing_pages: 0 },
       landing_pages: [],
       lists: [],
@@ -120,18 +132,30 @@ describe('get_conversion_summary contract', () => {
     });
   });
 
-  it('treats a non-array leads payload as empty and reports unreadable lists', async () => {
+  it('reports a list as skipped when its leads request fails or comes back malformed', async () => {
     mockFetch.mockImplementation(async ({ path }: any) => {
-      if (path === '/api/crm/lists') return [{ id: 'ok', userId: 'me', name: 'OK' }, { id: 'bad', userId: 'me', name: 'Bad' }];
-      if (path.startsWith('/api/landing-pages')) return { pages: [{ id: 'p1', userId: 'me', name: 'P1' }] };
-      if (path.includes('/bad/')) throw new Error('500');
-      return { leads: { not: 'an array' }, hasMore: true };
+      if (path === '/api/crm/lists') return ['ok', 'down', 'garbled'].map((id) => ({ id, userId: 'me', name: id }));
+      if (path.startsWith('/api/landing-pages')) return { pages: [] };
+      if (path.includes('/down/')) throw new Error('500');
+      return path.includes('/garbled/') ? { leads: { not: 'an array' }, hasMore: true } : { leads: [], hasMore: false };
     });
-    const out = parse(await exec({ start_date: '2026-11-01', end_date: '2026-11-30' }));
-    expect(out.lists).toEqual([{ list_id: 'ok', name: 'OK', list_type: null, leads: 0 }]);
-    expect(out.skipped_lists).toEqual([{ list_id: 'bad', name: 'Bad' }]);
+    const out = parse(await exec(RANGE));
+    expect(out.lists).toEqual([{ list_id: 'ok', name: 'ok', list_type: null, leads: 0 }]);
+    expect(out.skipped_lists).toEqual([{ list_id: 'down', name: 'down' }, { list_id: 'garbled', name: 'garbled' }]);
+    expect(out.totals.lists).toBe(1);
+  });
+
+  it('a list that breaks on a later page adds nothing to the landing page counts', async () => {
+    const lead = { email: 'a@x.com', createdAt: '2026-11-05T00:00:00Z', customFields: { landingPageId: 'p1' } };
+    mockFetch.mockImplementation(async ({ path, queryParams }: any) => {
+      if (path === '/api/crm/lists') return [{ id: 'l1', userId: 'me', name: 'L1' }];
+      if (path.startsWith('/api/landing-pages')) return { pages: [{ id: 'p1', userId: 'me', name: 'P1' }] };
+      return queryParams.page === '1' ? { leads: [lead], hasMore: true } : 'gateway error';
+    });
+    const out = parse(await exec(RANGE));
+    expect(out.skipped_lists).toEqual([{ list_id: 'l1', name: 'L1' }]);
     expect(out.landing_pages).toEqual([{ page_id: 'p1', name: 'P1', leads: 0, conversions: 0 }]);
-    expect(out.totals).toEqual({ leads: 0, landing_page_conversions: 0, lists: 1, landing_pages: 1 });
+    expect(out.totals).toEqual({ leads: 0, landing_page_conversions: 0, lists: 0, landing_pages: 1 });
   });
 
   it('formats identical output for identical inputs, and paginates', async () => {

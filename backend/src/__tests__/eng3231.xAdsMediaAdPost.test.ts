@@ -543,7 +543,7 @@ describe('ENG-3231 review: streaming and the upload concurrency limit', () => {
 
   it('MEDIA UPLOAD hands X the whole file as a stream, head bytes included, then closes the download', async () => {
     const stream = streamOf(MP4, { chunk: 7 });
-    let received = Buffer.alloc(0);
+    let received: Buffer = Buffer.alloc(0);
     const { d } = deps(undefined, {
       openMedia: jest.fn(async () => stream),
       uploadMedia: jest.fn(async (source: XMediaSource) => {

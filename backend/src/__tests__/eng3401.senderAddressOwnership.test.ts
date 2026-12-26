@@ -9,6 +9,8 @@ import { join, relative } from 'path';
 import request from 'supertest';
 import express from 'express';
 
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../server', () => ({ io: { to: jest.fn().mockReturnValue({ emit: jest.fn() }), emit: jest.fn() }, app: {} }));
 jest.mock('../controllers/templates', () => ({
   createTemplate: jest.fn(), getTemplates: jest.fn(), getTemplate: jest.fn(), updateTemplate: jest.fn(), deleteTemplate: jest.fn(), publishTemplate: jest.fn(),
@@ -21,6 +23,11 @@ jest.mock('../services/db', () => ({
   crmDb: {
     getLeadById: jest.fn(),
     getLeadListById: jest.fn(),
+    // ENG-3401: the do-not-contact guard reads list owners in batches; answered from the getLeadListById mock each test sets.
+    getLeadListOwners: jest.fn(async (ids: string[]) => {
+      const { crmDb: db } = jest.requireMock('../services/db');
+      return new Map(await Promise.all(ids.map(async (id) => [id, id === 'list-b' ? 'user-b' : ((await db.getLeadListById(id)) as any)?.userId || undefined] as const)));
+    }),
     updateLead: jest.fn().mockResolvedValue(undefined),
     getLeadsByListId: jest.fn(),
     findAllLeadsByEmail: jest.fn().mockResolvedValue([]),
@@ -33,6 +40,12 @@ jest.mock('../services/db', () => ({
 jest.mock('../services/emailEventsDb', () => ({ emailEventsDb: { getEventsByEmailDomain: jest.fn(), getEventsByEmailDomainAndLeadEmail: jest.fn() } }));
 jest.mock('../services/agentModeService', () => ({ agentModeService: { searchWeb: jest.fn() } }));
 jest.mock('../utils/llmService', () => ({ createLLMService: jest.fn(), LLMService: jest.fn() }));
+// The account has a company mailing address (a group email needs one; that check is tested in crm.groupEmail.test.ts).
+jest.mock('../services/mailingAddress', () => ({
+  ...jest.requireActual('../services/mailingAddress'),
+  getMailingAddress: jest.fn().mockResolvedValue('Acme, 1 Main St, Austin TX'),
+  getMailingAddressOrNull: jest.fn().mockResolvedValue('Acme, 1 Main St, Austin TX'),
+}));
 jest.mock('../services/settingsService', () => {
   const getSetting = jest.fn();
   return { settingsService: { getSetting, getSettingConsistent: (name: string) => getSetting(name), setSetting: jest.fn() } };
@@ -444,7 +457,7 @@ describe('who a CRM send may reach', () => {
   });
 
   it.each([[SEND, {}], [REPLY, {}], [GROUP, {}], [GROUP_TEST, toProspect], [SEQ_TEST, toProspect]])("route %#: another customer's opt-out, or an address nobody validated, does not stop it", async (i, over) => {
-    twin({ ...OPTED_OUT, userId: 'user-b' });
+    twin({ ...OPTED_OUT, userId: 'user-b', listId: 'list-b' }); // whose a row is comes from its list
     expect((await send(i as number, over as any)).body.sent ?? 1).toBe(1);
     twin({});
     expect((await send(i as number, over as any)).body.sent ?? 1).toBe(1);
@@ -457,7 +470,7 @@ describe('who a CRM send may reach', () => {
       const row = { leadId: 'x', listId: 'list-9', userId: 'user-a', email };
       if (email.startsWith('gone')) return [{ ...row, ...OPTED_OUT }];
       if (email.startsWith('shared')) return Array.from({ length: 200 }, () => row);
-      if (email.startsWith('ok')) return Array.from({ length: 500 }, () => ({ ...row, ...OPTED_OUT, userId: 'user-b' })); // another customer's rows do not count
+      if (email.startsWith('ok')) return Array.from({ length: 500 }, () => ({ ...row, ...OPTED_OUT, userId: 'user-b', listId: 'list-b' })); // another customer's rows do not count
       return [email.startsWith('dead') ? { ...row, ...DEAD } : row];
     });
     const res = await send(GROUP);

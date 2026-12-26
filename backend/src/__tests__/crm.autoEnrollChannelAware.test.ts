@@ -198,6 +198,7 @@ describe('crm auto-enroll is channel-aware', () => {
   it('does NOT mark what it enrols as auto-enrolled (ENG-3401): this runs for every lead created in the CRM, including the ones an agent adds, and those are held', async () => {
     await autoEnrollLeadInSequences('user-1', 'list-1', 'lead-1', { email: '', linkedin: 'https://linkedin.com/in/ada' });
     expect((mockSeqDb.bulkEnroll as jest.Mock).mock.calls[0][0][0]).not.toHaveProperty('autoEnrolled');
+    expect((mockSeqDb.bulkEnroll as jest.Mock).mock.calls[0][0][0]).not.toHaveProperty('inbound'); // so somebody who replied is left out here too
   });
 
   it('refuses an email-only lead for a LinkedIn-only sequence', async () => {

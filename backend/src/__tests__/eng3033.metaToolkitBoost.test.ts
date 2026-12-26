@@ -214,7 +214,7 @@ describe('ENG-3033 ads_boost_ig_post', () => {
   it('a definite refusal of the campaign is FAILED with nothing created and no verdict', async () => {
     const { deps, dispatched } = makeDeps({ failAt: 'CAMPAIGN' });
     const done = await confirmed(deps);
-    expect(done).toMatchObject({ status: 'FAILED', success: false, created: {} });
+    expect(done).toMatchObject({ status: 'FAILED', success: false, failed_step: 'CREATE CAMPAIGN', created: {} });
     expect(done.verification).toBeUndefined();
     expect(done.message).toMatch(/Nothing was created/);
     expect(dispatched).toHaveLength(0);
@@ -223,7 +223,7 @@ describe('ENG-3033 ads_boost_ig_post', () => {
   it('a refusal part-way stops, reports what exists (PAUSED) and is not success', async () => {
     const { deps, dispatched, creatives } = makeDeps({ failAt: 'AD_SET' });
     const done = await confirmed(deps);
-    expect(done).toMatchObject({ status: 'PARTIAL', success: false, verification: 'UNCONFIRMED', created: { campaign_id: '1001' } });
+    expect(done).toMatchObject({ status: 'PARTIAL', success: false, failed_step: 'CREATE AD_SET', verification: 'UNCONFIRMED', created: { campaign_id: '1001' } });
     expect(done.message).toMatch(/campaign 1001/);
     expect(done.message).toMatch(/PAUSED/);
     expect(dispatched.map((d) => d.entity_type)).toEqual(['CAMPAIGN']);
@@ -242,7 +242,7 @@ describe('ENG-3033 ads_boost_ig_post', () => {
     const err: any = new Error('Invalid media'); err.metaError = { code: 100, message: 'Invalid media' }; err.outcomeUnknown = false;
     const { deps, dispatched } = makeDeps({ creativeError: err });
     const done = await confirmed(deps);
-    expect(done).toMatchObject({ status: 'PARTIAL', success: false });
+    expect(done).toMatchObject({ status: 'PARTIAL', success: false, failed_step: 'CREATE AD_CREATIVE' });
     expect(done.message).toMatch(/Invalid media/);
     expect(dispatched.map((d) => d.entity_type)).toEqual(['CAMPAIGN', 'AD_SET']);
   });

@@ -9,6 +9,7 @@ import { dripSequenceDb } from '../services/dripSequenceDb';
 
 const ok = () => ({ promise: () => Promise.resolve({}) });
 const last = () => mockUpdate.mock.calls[mockUpdate.mock.calls.length - 1][0];
+const conditional = () => ({ promise: () => Promise.reject(Object.assign(new Error('c'), { code: 'ConditionalCheckFailedException' })) });
 beforeEach(() => { mockUpdate.mockReset(); mockUpdate.mockImplementation(ok); });
 
 describe('snoozeEnrollment and the unreadable-mailbox streak', () => {
@@ -46,9 +47,16 @@ describe('snoozeEnrollment and the unreadable-mailbox streak', () => {
 });
 
 describe('ENG-3401: why a step is held', () => {
-  it('a hold for a sender reason records it and since when, keeping the first time', async () => {
+  it('a hold for a sender reason records it and since when: the same reason keeps its time, another reason starts it again', async () => {
     await dripSequenceDb.snoozeEnrollment('e1', '2026-12-17T00:00:00Z', undefined, 'sender_not_allowed');
-    expect(last().UpdateExpression).toBe('SET nextSendAt = :next, heldReason = :why, heldAt = if_not_exists(heldAt, :now) REMOVE claimedAt, mailDeferredSince, mailDeferredAt');
+    // ENG-3261: the LinkedIn streak is over too
+    expect(last().UpdateExpression).toBe('SET nextSendAt = :next, heldAt = if_not_exists(heldAt, :now) REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldDetail, heldAccount, holdStartedAt, heldSend, busyCount'); // B1-M: a sender hold carries no detail, account or run of read failures B2 (intended): a hold's send and busy count end with it
+    expect(last().ConditionExpression).toBe('heldReason = :why');
+    expect(last().ExpressionAttributeValues).toMatchObject({ ':why': 'sender_not_allowed', ':next': '2026-12-17T00:00:00Z' });
+    mockUpdate.mockImplementationOnce(conditional);
+    await dripSequenceDb.snoozeEnrollment('e1', '2026-12-17T00:00:00Z', undefined, 'sender_not_allowed');
+    expect(last().UpdateExpression).toBe('SET nextSendAt = :next, heldReason = :why, heldAt = :now REMOVE claimedAt, mailDeferredSince, mailDeferredAt, linkedInDeferredSince, linkedInDeferredAt, profileCheckDeferredSince, profileCheckDeferredAt, heldDetail, heldAccount, holdStartedAt, heldSend, busyCount'); // B1-M: a sender hold carries no detail, account or run of read failures B2 (intended): a hold's send and busy count end with it
+    expect(last().ConditionExpression).toBeUndefined();
     expect(last().ExpressionAttributeValues).toMatchObject({ ':why': 'sender_not_allowed', ':next': '2026-12-17T00:00:00Z' });
   });
 
@@ -62,8 +70,6 @@ describe('ENG-3401: why a step is held', () => {
     await dripSequenceDb.completeEnrollment('e1', 'completed', 'completed', 'email', true);
     expect(last().UpdateExpression).toMatch(/REMOVE .*heldReason, heldAt/);
   });
-
-  const conditional = () => ({ promise: () => Promise.reject(Object.assign(new Error('c'), { code: 'ConditionalCheckFailedException' })) });
 
   it('a held step is noted only when it has no note (the map is made first when the sequence has none); an existing note only gets its reason brought up to date', async () => {
     const note = { senderId: 'snd', wording: 'w', configured: '', stepNumber: 2, problem: 'Not sent: x' };

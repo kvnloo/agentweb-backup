@@ -5,13 +5,13 @@
  * Read-only on the mailbox. A failure on one account never stops the others.
  *
  * When the notices of every mailbox are done, the same run reads the replies of the last WINDOW_MS for requests to unsubscribe (sweepGmailOptOuts; setting `reply_opt_out_mode`: off,
- * detect, mark). That pass has its own guard, time limit and error handling: however slow it is and whatever happens in it, the bounce pass runs as before.
+ * detect, mark) and for replies to our outreach (setting `reply_stops_outreach_mode`, the same values). That pass has its own guard, time limit and error handling: however slow it is and whatever happens in it, the bounce pass runs as before.
  */
 import { userDb } from '../services/db';
 import { gmailService } from '../services/gmailService';
 import { sweepGmailBounces } from '../services/gmailBounceSweep';
-import { sweepGmailOptOuts, type GmailOptOutSweepResult } from '../services/gmailOptOutSweep';
-import { getReplyOptOutMode, type ReplyOptOutMode } from '../services/replyOptOutMode';
+import { sweepGmailOptOuts } from '../services/gmailOptOutSweep';
+import { getReplyOptOutMode, getReplyStopMode, getReplyStopModeForUsers, markScopesListed, ReplyStopScopesUnreadableError, type ReplyOptOutMode } from '../services/replyOptOutMode';
 import { isEvaluationUser } from '../services/evaluationPolicy';
 import { isCronEnabled } from '../utils/instanceState';
 
@@ -35,31 +35,61 @@ const optOutInFlight = new Set<string>();
 /** The opt-out pass begins no new message after this much time in one mailbox, well before ACCOUNT_TIMEOUT_MS gives the mailbox up. */
 const OPT_OUT_BUDGET_MS = 2 * 60 * 1000;
 
+/**
+ * While replies stop outreach (`mark`), a mailbox is read back to its last complete reading, or this far when there is none (the server restarted, the mailbox was disconnected, the
+ * setting was just switched on), so that a reply is not lost because nobody was reading.
+ */
+export const REPLY_CATCH_UP_MS = 3 * 24 * 60 * 60 * 1000;
+const lastComplete = new Map<string, number>();
+
 let optOutRunning = false;
+
+/**
+ * The two settings. With `userId`, the stop mode for that mailbox owner's scopes (CAN, temporary: `reply_stops_outreach_mark_scopes`); without, the global one.
+ * `anyListed`: some scope is listed, so a pass whose global settings are both off still reads the mailboxes of listed owners.
+ */
+const readModes = async (userId?: string): Promise<{ mode: ReplyOptOutMode; stopMode: ReplyOptOutMode; anyListed: boolean }> => {
+  const [mode, stopMode, anyListed] = await withTimeout(Promise.all([getReplyOptOutMode(), userId ? getReplyStopModeForUsers([userId]) : getReplyStopMode(), markScopesListed()]), 30 * 1000);
+  return { mode, stopMode: stopMode === 'unknown' ? 'off' : stopMode, anyListed };
+};
 
 interface Mailbox { userId: string; accountId: string }
 
 /** The replies of every mailbox whose notices could be read. Never throws. The log carries counts, never an address or text. */
-async function runOptOutPass(mailboxes: Mailbox[], after: Date): Promise<void> {
+async function runOptOutPass(mailboxes: Mailbox[], now: Date): Promise<void> {
   if (optOutRunning || mailboxes.length === 0) return;
   optOutRunning = true;
-  const totals: GmailOptOutSweepResult = { scanned: 0, replies: 0, optOuts: 0, unclear: 0, flagged: 0, failed: 0 };
+  const totals = { scanned: 0, replies: 0, optOuts: 0, unclear: 0, flagged: 0, failed: 0, outreachReplies: 0, stops: 0, notInterested: 0, stopped: 0 };
   let mode: ReplyOptOutMode = 'off';
+  let stopMode: ReplyOptOutMode = 'off';
   try {
-    mode = await withTimeout(getReplyOptOutMode(), 30 * 1000);
-    if (mode === 'off') return;
+    let anyListed: boolean;
+    ({ mode, stopMode, anyListed } = await readModes());
+    if (mode === 'off' && stopMode === 'off' && !anyListed) return;
     for (const { userId, accountId } of mailboxes) {
       if (!isCronEnabled()) break; // the server is shutting down: the next one reads the same window
-      mode = await withTimeout(getReplyOptOutMode(), 30 * 1000); // read again for each mailbox: switching it off stops a pass that is under way
-      if (mode === 'off') break;
+      try {
+        ({ mode, stopMode, anyListed } = await readModes(userId)); // read again for each mailbox: switching it off stops a pass that is under way
+      } catch (error) {
+        // CAN (r1 B1): a scope is listed and this owner's scopes cannot be read, so whether their replies are judged as mark cannot be told. Their mailbox is left for the next run
+        // (nothing is marked seen, its window is kept); the other mailboxes go on.
+        if (!(error instanceof ReplyStopScopesUnreadableError)) throw error;
+        totals.failed++;
+        console.error(`${TAG} Opt-out pass: the scopes of a mailbox owner could not be read; their mailbox is left for the next run`);
+        continue;
+      }
+      if (mode === 'off' && stopMode === 'off') { if (anyListed) continue; break; } // CAN: only this owner's scopes are not listed
       const flight = `${userId}|${accountId}`;
       if (optOutInFlight.has(flight)) continue;
       try {
-        const sweep = sweepGmailOptOuts(userId, accountId, gmailService, { after, mode, seen: seenReplies, deadline: Date.now() + OPT_OUT_BUDGET_MS });
+        const windowStart = now.getTime() - GMAIL_BOUNCE_WINDOW_MS;
+        const after = new Date(stopMode === 'mark' ? Math.max(Math.min(windowStart, lastComplete.get(flight) ?? 0), now.getTime() - REPLY_CATCH_UP_MS) : windowStart);
+        const sweep = sweepGmailOptOuts(userId, accountId, gmailService, { after, mode, stopMode, seen: seenReplies, deadline: Date.now() + OPT_OUT_BUDGET_MS });
         optOutInFlight.add(flight);
         sweep.then(() => optOutInFlight.delete(flight), () => optOutInFlight.delete(flight));
         const r = await withTimeout(sweep, ACCOUNT_TIMEOUT_MS);
-        for (const k of Object.keys(totals) as Array<keyof GmailOptOutSweepResult>) totals[k] += r[k];
+        for (const k of Object.keys(totals) as Array<keyof typeof totals>) totals[k] += r[k] ?? 0;
+        if (stopMode === 'mark' && r.complete) lastComplete.set(flight, now.getTime());
       } catch (error) {
         totals.failed++;
         console.error(`${TAG} Opt-out pass of a mailbox of ${userId} failed:`, (error as Error)?.name);
@@ -73,6 +103,7 @@ async function runOptOutPass(mailboxes: Mailbox[], after: Date): Promise<void> {
   }
   if (totals.scanned > 0 || totals.failed > 0) {
     console.log(`${TAG} Opt-out replies (${mode}) — scanned=${totals.scanned} replies=${totals.replies} optOuts=${totals.optOuts} unclear=${totals.unclear} flagged=${totals.flagged} failed=${totals.failed}`);
+    if (stopMode !== 'off') console.log(`${TAG} Replies to outreach (${stopMode}) — replies=${totals.outreachReplies} stops=${totals.stops} notInterested=${totals.notInterested} stopped=${totals.stopped}`);
   }
 }
 
@@ -94,7 +125,7 @@ export async function runGmailBounceMonitor(now: Date = new Date()): Promise<Gma
   } finally {
     running = false;
   }
-  await runOptOutPass(readable, new Date(now.getTime() - GMAIL_BOUNCE_WINDOW_MS)); // after `running` is released: a slow opt-out pass never makes the next bounce run skip
+  await runOptOutPass(readable, now); // after `running` is released: a slow opt-out pass never makes the next bounce run skip
   return summary;
 }
 

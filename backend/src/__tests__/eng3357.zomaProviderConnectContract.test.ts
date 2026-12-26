@@ -1,6 +1,6 @@
 /**
  * ENG-3357 — contract tests for the Zoma provider-connect flows (Google, X, LinkedIn) and the
- * Databricks read-only guard. Invariants only, all dependencies injected/mocked: no live provider,
+ * Databricks approval rule. Invariants only, all dependencies injected/mocked: no live provider,
  * OAuth or Databricks call is made.
  *
  *  - required OAuth/account parameters are validated before any upstream call
@@ -18,8 +18,9 @@ import {
 } from '../mcp/zomaXAdsConnect';
 import { completeLinkedInAdsConnect, selectLinkedInAdsAccounts, type ZomaLinkedInAdsDeps } from '../mcp/zomaLinkedInAdsConnect';
 import {
-  databricksToolView, isDatabricksAllowedCall, isDatabricksClient, isDatabricksRedirectUri,
-} from '../mcp/zomaDatabricksReadOnly';
+  databricksToolView, isDatabricksClient, isDatabricksRedirectUri,
+} from '../mcp/zomaDatabricksOrigin';
+import { needsDatabricksApproval } from '../mcp/zomaDatabricksApproval';
 import { makeZomaLinkCodec, ZOMA_MCP_SETUP } from '../mcp/zomaSetupLinks';
 
 const SECRET_TOKEN = 'ya29.SUPER-SECRET-ACCESS-TOKEN';
@@ -281,7 +282,7 @@ describe('Zoma LinkedIn Ads connect contract', () => {
   });
 });
 
-describe('Zoma Databricks read-only guard contract', () => {
+describe('Zoma Databricks approval contract', () => {
   it('recognises Databricks hosts on a dot boundary only', () => {
     expect(isDatabricksRedirectUri('https://dbc-1.cloud.databricks.com/login/oauth/http.html')).toBe(true);
     expect(isDatabricksRedirectUri('https://adb-1.azuredatabricks.net/x')).toBe(true);
@@ -292,30 +293,17 @@ describe('Zoma Databricks read-only guard contract', () => {
     expect(isDatabricksClient(['https://claude.ai/cb', 'https://x.databricksapps.com/cb'])).toBe(true);
   });
 
-  it.each(['CREATE', 'UPDATE', 'DELETE', 'INSERT', 'DROP', 'ALTER', 'MERGE', 'PAUSE'])('refuses mutating marketing-API action %s', (action) => {
-    expect(isDatabricksAllowedCall('call_meta_marketing_api', { action })).toBe(false);
+  it.each(['CREATE', 'UPDATE', 'DELETE', 'INSERT', 'DROP', 'ALTER', 'MERGE', 'PAUSE'])('a legacy marketing-API %s from Databricks needs the user\'s approval', (action) => {
+    expect(needsDatabricksApproval('call_meta_marketing_api', { action })).toBe(true);
   });
 
-  it.each(['LIST', 'GET', 'PREVIEW', 'SEARCH', 'GET_MATCH_QUALITY'])('permits read action %s, but not with confirm/preview_token', (action) => {
-    expect(isDatabricksAllowedCall('call_meta_marketing_api', { action })).toBe(true);
-    expect(isDatabricksAllowedCall('call_meta_marketing_api', { action, confirm: true })).toBe(false);
-    expect(isDatabricksAllowedCall('call_meta_marketing_api', { action, preview_token: 'p' })).toBe(false);
+  it('deny-by-default: an unknown tool needs approval; spend-neutral tools do not', () => {
+    expect(needsDatabricksApproval('some_future_tool', {})).toBe(true);
+    for (const t of ['meta_ads_delete', 'google_ads_remove', 'zoma_support_ticket']) expect(needsDatabricksApproval(t, {})).toBe(false);
   });
 
-  it('deny-by-default for write and unknown tools; allows status reads', () => {
-    for (const t of ['meta_ads_write', 'google_ads_write', 'google_ads_remove', 'meta_ads_delete', 'some_future_tool']) {
-      expect(isDatabricksAllowedCall(t, {})).toBe(false);
-    }
-    for (const t of ['zoma_status', 'zoma_usage', 'ads_get_errors', 'ads_get_help_article']) {
-      expect(isDatabricksAllowedCall(t, {})).toBe(true);
-    }
-    expect(isDatabricksAllowedCall('call_meta_marketing_api', undefined)).toBe(false);
-  });
-
-  it('tool view hides every tool the guard would refuse; a stage-1 write tool is listed and gated per call', () => {
+  it('tool view lists every tool any client gets (parity), minus tools no customer can use', () => {
     const view = databricksToolView([{ name: 'zoma_status' }, { name: 'meta_ads_write' }, { name: 'meta_ads_delete' }, { name: 'some_future_tool' }]);
-    expect(view.map((t) => t.name)).toEqual(['zoma_status', 'meta_ads_write']);
-    expect(isDatabricksAllowedCall('zoma_status', {})).toBe(true);
-    expect(isDatabricksAllowedCall('meta_ads_write', { action: 'UPDATE', params: { status: 'ACTIVE' } })).toBe(false);
+    expect(view.map((t) => t.name)).toEqual(['zoma_status', 'meta_ads_write', 'meta_ads_delete', 'some_future_tool']);
   });
 });

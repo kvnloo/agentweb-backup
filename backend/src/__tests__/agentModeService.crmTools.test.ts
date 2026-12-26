@@ -5,6 +5,8 @@
  */
 
 // Mock dependencies
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/db', () => ({
   crmDb: {
     getLeadListById: jest.fn(),
@@ -42,12 +44,18 @@ const deliverableTrust = async (_u: any, ...r: any[]) => r.flat().filter((x: any
 const mockRecipientTrust = jest.fn(deliverableTrust as (...a: any[]) => Promise<any>);
 jest.mock('../services/emailDomainClaimService', () => ({ ...jest.requireActual('../services/emailDomainClaimService'), emailDomainHolder: jest.fn().mockResolvedValue(null) })); // ENG-3401: no holder records, the accounts' own records decide
 jest.mock('../services/senderDomainAge', () => ({ youngSenderWarning: jest.fn().mockResolvedValue(null) }));
+// ENG-3401: who replied to our outreach (the store has its own tests): nobody unless a test says so.
+const mockStoppedRecipients = jest.fn(async (..._a: any[]): Promise<Array<{ address: string; kind: string }>> => []);
+const mockOurLeadRows = jest.fn(async (..._a: any[]): Promise<any[]> => []);
+jest.mock('../services/outreachStop', () => ({ ...jest.requireActual('../services/outreachStop'), stoppedRecipients: (...a: any[]) => mockStoppedRecipients(...a) }));
 jest.mock('../services/contactGuard', () => ({
   blockedRecipients: (...a: any[]) => mockBlockedRecipients(...a),
   recipientTrust: (...a: any[]) => mockRecipientTrust(...a),
   blockedMessage: (b: string[]) => `Not sent: ${b.join(', ')} is marked do-not-contact`,
   unverifiedContactError: 'Not sent: could not check do-not-contact',
   contactCheckFailureMessage: () => 'Not sent: could not check do-not-contact',
+  addressesOf: (v: unknown) => String(v ?? '').split(',').map((a) => a.trim()).filter(Boolean),
+  ourLeadRowsFor: (...a: any[]) => mockOurLeadRows(...a),
 }));
 
 jest.mock('../services/resendService', () => ({
@@ -2269,15 +2277,54 @@ describe('AgentModeService - CRM Tools', () => {
       expect(result.emailId).toBe('email-123');
       expect(result.from).toBe('sales@acme.com');
       expect(result.subject).toBe('Hello John');
-      expect(mockResend.sendEmail).toHaveBeenCalledWith({
+      // CAN-SPAM: the lead's signed unsubscribe link on both parts, with one-click headers (no company address set here: the answer says so).
+      expect(mockResend.sendEmail).toHaveBeenCalledWith(expect.objectContaining({
         from: 'Sales Team <sales@acme.com>',
         to: 'john@acme.com',
         subject: 'Hello John',
-        html: '<p>Hi John</p>',
-        text: 'Hi John'
-      });
+        html: expect.stringMatching(new RegExp(`^<p>Hi John</p><div [^>]*><a href="[^"]*crm-unsubscribe\\?listId=${listId}&leadId=${leadId}&`)),
+        text: expect.stringMatching(new RegExp(`^Hi John\n\n--\nUnsubscribe: \\S*crm-unsubscribe\\?listId=${listId}&leadId=${leadId}&`)),
+        headers: expect.objectContaining({ 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' }),
+      }));
+      expect(result).toMatchObject({ mailingAddressMissing: true, note: expect.stringContaining('CAN-SPAM') });
+      // The stored draft is compared unchanged when the send is recorded (the footer is added to copies).
+      expect(mockCrmDb.completeLeadEmailDraftSend.mock.calls[0][3]).toEqual(leadWithDraft.emailDraft);
       // Should clear draft after sending
       expect(mockCrmDb.completeLeadEmailDraftSend).toHaveBeenCalledWith(listId, leadId, expect.any(String), expect.any(Object));
+    });
+
+    it('CAN-SPAM: when the unsubscribe link cannot be prepared, nothing is sent and the draft is never claimed', async () => {
+      const failing = jest.spyOn(require('../services/directSendUnsubscribe'), 'outreachFooterForLead').mockRejectedValue(new Error('boom'));
+      try {
+        mockCrmDb.getLeadListById.mockResolvedValue(mockList as any);
+        mockCrmDb.getLeadById.mockResolvedValue(leadWithDraft as any);
+        jest.spyOn(sharedCrmSenders, 'getCrmSenders').mockResolvedValue({ success: true, senders: [{ id: 'sender-1', email: 'sales@acme.com', fromName: 'Sales Team' }], defaultSenderId: 'sender-1' });
+        const result = await service.sendEmailToLead(listId, leadId, userId);
+        expect(result).toMatchObject({ success: false, blocked: true, reason: 'unsubscribe_unavailable' });
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+        expect(mockCrmDb.claimLeadEmailDraft).not.toHaveBeenCalled();
+        expect(mockCrmDb.completeLeadEmailDraftSend).not.toHaveBeenCalled();
+      } finally {
+        failing.mockRestore();
+      }
+    });
+
+    it('CAN-SPAM: with a company mailing address it goes in both parts next to the link, and the answer carries no missing-address note', async () => {
+      const address = jest.spyOn(require('../services/mailingAddress'), 'getMailingAddressOrNull').mockResolvedValue('Acme & Co\n1 Main St');
+      try {
+        mockCrmDb.getLeadListById.mockResolvedValue(mockList as any);
+        mockCrmDb.getLeadById.mockResolvedValue(leadWithDraft as any);
+        jest.spyOn(sharedCrmSenders, 'getCrmSenders').mockResolvedValue({ success: true, senders: [{ id: 'sender-1', email: 'sales@acme.com', fromName: 'Sales Team' }], defaultSenderId: 'sender-1' });
+        mockResend.sendEmail.mockResolvedValue({ id: 'email-123' } as any);
+        const result = await service.sendEmailToLead(listId, leadId, userId);
+        expect(result.success).toBe(true);
+        expect(result.mailingAddressMissing).toBeUndefined();
+        const sent = mockResend.sendEmail.mock.calls[0][0] as any;
+        expect(sent.html).toContain('Acme &amp; Co<br>1 Main St');
+        expect(sent.text).toMatch(/^Hi John\n\n--\nAcme & Co\n1 Main St\nUnsubscribe: /);
+      } finally {
+        address.mockRestore();
+      }
     });
 
     describe('outreach gate (ENG-3401)', () => {
@@ -2288,6 +2335,19 @@ describe('AgentModeService - CRM Tools', () => {
         jest.spyOn(sharedCrmSenders, 'getCrmSenders').mockResolvedValue({ success: true, senders: [{ id: 'sender-1', email: 'sales@acme.com', fromName: 'Sales Team' }], defaultSenderId: 'sender-1' });
         mockResend.sendEmail.mockResolvedValue({ id: 'email-gate' } as any);
         mockRecipientTrust.mockReset().mockResolvedValue([]);
+      });
+
+      it('ENG-3401: never sent to somebody who replied, attended or not; the refusal names no other way to reach them', async () => {
+        mockRecipientTrust.mockResolvedValue([{ address: 'john@acme.com', trust: 'deliverable' }]);
+        mockStoppedRecipients.mockReset().mockResolvedValue([{ address: 'john@acme.com', kind: 'replied' }]);
+        for (const unattended of [false, true]) {
+          const refusal = await service.sendEmailToLead(listId, leadId, userId, { unattended, acknowledgeUnverified: true } as { acknowledgeUnverified?: boolean }); // the wrapper passes opts through as is
+          expect(refusal).toMatchObject({ success: false, reason: 'replied', code: 409 });
+          expect(refusal.error).not.toMatch(/email tool|reply_to_message_id|send_email/i);
+        }
+        expect(mockStoppedRecipients).toHaveBeenCalledWith(expect.arrayContaining([userId]), ['john@acme.com']);
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+        mockStoppedRecipients.mockResolvedValue([]);
       });
 
       it('refuses an address validation found undeliverable, even with the acknowledgement, and sends nothing', async () => {
@@ -2475,13 +2535,14 @@ describe('AgentModeService - CRM Tools', () => {
       expect(result.success).toBe(true);
       expect(result.emailId).toBe('gmail-msg-1');
       expect(result.from).toBe('shopify@pmps.ai');
+      expect((mockGmail.sendEmail as jest.Mock).mock.calls[0][2].outreach).toBe(true); // ENG-3401: an email to a lead is outreach
       expect(mockGmail.sendEmail).toHaveBeenCalledWith(
         userId,
         'shopify@pmps.ai',
         expect.objectContaining({
           to: 'john@acme.com',
           subject: 'Hello John',
-          body: '<p>Hi John</p>',
+          body: expect.stringMatching(/^<p>Hi John<\/p><div [^>]*><a href="[^"]*crm-unsubscribe\?/), // CAN-SPAM: the lead's unsubscribe link
           isHtml: true,
         })
       );
@@ -2659,6 +2720,34 @@ describe('AgentModeService - CRM Tools', () => {
         jest.spyOn(service as any, 'getCrmSenders').mockResolvedValue(resendSenders);
         mockResend.sendEmail.mockResolvedValue({ id: 'email-gate' } as any);
         mockRecipientTrust.mockReset().mockResolvedValue([]);
+      });
+
+      it('ENG-3401: never sent to somebody who replied, whatever an argument says', async () => {
+        mockRecipientTrust.mockResolvedValue([{ address: 'lead@practice.com', trust: 'deliverable' }]);
+        mockStoppedRecipients.mockReset().mockResolvedValue([{ address: 'lead@practice.com', kind: 'not_interested' }]);
+        const refusal = await send({ purpose: 'transactional' });
+        expect(refusal).toMatchObject({ success: false, reason: 'replied', code: 409 });
+        expect(refusal.error).toContain('said they are not interested');
+        expect(mockResend.sendEmail).not.toHaveBeenCalled();
+        mockStoppedRecipients.mockResolvedValue([]);
+      });
+
+      it('ENG-3401: recorded as outreach (a reply to it stops them) only for the recipient that is a lead of ours; when that cannot be read, for the `to` address', async () => {
+        jest.spyOn(service as any, 'getCrmSenders').mockResolvedValue({
+          success: true, senders: [{ id: 'sender-g', email: 'me@gmail.com', fromName: 'M', senderType: 'gmail', gmailAccountId: 'me@gmail.com' }], defaultSenderId: 'sender-g',
+        });
+        mockGmail.sendEmail.mockResolvedValue({ messageId: 'g-1', threadId: 't-1' } as any);
+        const outreachFlag = () => (mockGmail.sendEmail as jest.Mock).mock.calls.at(-1)[2].outreach;
+        mockOurLeadRows.mockResolvedValue([]);
+        expect(await send()).toMatchObject({ success: true });
+        expect(outreachFlag()).toBeUndefined();
+        mockOurLeadRows.mockImplementation(async (_u: string[], a: string) => (a === 'lead@practice.com' ? [{ listId: 'l', leadId: 'x' }] : []));
+        expect(await send()).toMatchObject({ success: true });
+        expect(outreachFlag()).toEqual({ leads: ['lead@practice.com'] }); // recorded for the lead only (this tool takes one recipient; gmailService never records Cc)
+        mockOurLeadRows.mockRejectedValue(new Error('down'));
+        expect(await send()).toMatchObject({ success: true });
+        expect(outreachFlag()).toBe(true);
+        mockOurLeadRows.mockReset().mockResolvedValue([]);
       });
 
       it('refuses an address validation found undeliverable, even when the user said yes', async () => {

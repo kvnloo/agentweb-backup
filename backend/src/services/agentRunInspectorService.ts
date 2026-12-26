@@ -9,6 +9,7 @@ import {
   EVT_TOOL_INVOKED,
   EVT_TOOL_SUCCEEDED,
 } from '../loops/instances/agent-mode/eventTypes';
+import { isBrowserTypingTool, maskBrowserTypedValues } from '../utils/browserTypedValues';
 
 export interface AgentRunEventRow {
   eventType: string;
@@ -166,8 +167,59 @@ export function buildAgentRunChatContext(input: {
   };
 }
 
+const REDACTED = '[redacted]';
+/** The recorder cuts an error message here, which can leave the first part of a typed value at the end. */
+const STORED_ERROR_CHARS = 300;
+
+/**
+ * ENG-3576: rows saved before typed text was masked at write time still hold it. This hides it when they are read.
+ * Text whose typed part can't be told from the row is hidden whole.
+ */
+function withoutTypedText(event: AgentRunEventRow): AgentRunEventRow {
+  const dims = event.dimensions;
+  if (!dims) return event;
+  if (event.eventType === EVT_DECISION) {
+    const preview = asString(dims.toolArgsPreview);
+    if (!preview || !splitToolNames(dims.toolNames).some(isBrowserTypingTool)) return event;
+    return { ...event, dimensions: { ...dims, toolArgsPreview: maskArgsPreview(preview) } };
+  }
+  const toolName = asString(dims.toolName);
+  if (!toolName || !isBrowserTypingTool(toolName)) return event;
+  const argsJson = asString(dims.failedArgsJson);
+  const message = asString(dims.errorMessage);
+  if (!argsJson && !message) return event;
+  let shownArgs = REDACTED;
+  let shownMessage = REDACTED;
+  try {
+    const { args, maskText } = maskBrowserTypedValues(toolName, argsJson ? JSON.parse(argsJson) : undefined);
+    const isCut = (message?.length ?? 0) >= STORED_ERROR_CHARS;
+    const masked = maskText(message ?? '', isCut);
+    shownArgs = JSON.stringify(args) ?? REDACTED;
+    // Without arguments only the parser's quote can be found, so any other message stays hidden.
+    // The last word of a cut message can be typed text in another form (other case, URL-encoded), so it is hidden too.
+    if (argsJson || masked.includes(REDACTED)) shownMessage = isCut && !masked.endsWith(REDACTED) ? masked.replace(/\S+\s*$/, '…') : masked;
+  } catch {
+    // Cut, or nested too deeply to mask: both stay hidden.
+  }
+  return {
+    ...event,
+    dimensions: { ...dims, ...(argsJson ? { failedArgsJson: shownArgs } : {}), ...(message ? { errorMessage: shownMessage } : {}) },
+  };
+}
+
+/** The preview is a JSON list of `{ tool, args }`, cut at a fixed length. */
+function maskArgsPreview(preview: string): string {
+  try {
+    const calls: unknown = JSON.parse(preview);
+    if (!Array.isArray(calls)) return REDACTED;
+    return JSON.stringify(calls.map((call) => ({ ...call, args: maskBrowserTypedValues(String(call?.tool), call?.args).args })));
+  } catch {
+    return REDACTED;
+  }
+}
+
 function buildOneRunSummary(runId: string, events: AgentRunEventRow[]): AgentRunSummary {
-  const sorted = [...events].sort((a, b) => a.ts.localeCompare(b.ts));
+  const sorted = events.map(withoutTypedText).sort((a, b) => a.ts.localeCompare(b.ts));
   const runStarted = sorted.find((e) => e.eventType === EVT_RUN_STARTED);
   const runCompleted = [...sorted].reverse().find((e) => e.eventType === EVT_RUN_COMPLETED);
   const runFailed = [...sorted].reverse().find((e) => e.eventType === EVT_RUN_FAILED);

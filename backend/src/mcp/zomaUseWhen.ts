@@ -96,7 +96,7 @@ export const ZOMA_USE_WHEN: Readonly<Record<string, string>> = {
   // Google Ads
   google_ads_read: 'asks how their Google Ads account is set up: campaigns, ad groups, keywords, ads, budgets or conversion goals',
   google_ads_write:
-    'wants to create, pause, turn on or edit Google search ads, campaigns, ad groups, keywords, negative keywords, budgets or Performance Max campaigns',
+    'wants to create, launch, pause, turn on or edit Google search ads, campaigns, ad groups, keywords, negative keywords, budgets or Performance Max campaigns',
   google_ads_remove: 'wants to remove a keyword from their Google Ads',
   call_google_ads_reporting_api: 'asks how their Google Ads are doing, what they spent, which keywords work, or whether their Google search ads are actually running',
   // X (Twitter) Ads
@@ -118,7 +118,8 @@ const X_ADS_WRITE_MEDIA_LEAD =
 /** A tool's "Use when the user …" lead-in as it is advertised now, or undefined for an unknown tool. */
 export function zomaUseWhen(name: string, env: NodeJS.ProcessEnv = process.env, xMedia: boolean = xAdsMediaEnabled(env)): string | undefined {
   if (name === 'x_ads_write' && xMedia) return X_ADS_WRITE_MEDIA_LEAD;
-  return ZOMA_USE_WHEN[name];
+  // Own keys only: a name such as 'constructor' must not pick up a value inherited from Object.prototype.
+  return Object.prototype.hasOwnProperty.call(ZOMA_USE_WHEN, name) ? ZOMA_USE_WHEN[name] : undefined;
 }
 
 /** Prefix each known tool's description with its "Use when the user …." lead-in; other tools pass through unchanged. */

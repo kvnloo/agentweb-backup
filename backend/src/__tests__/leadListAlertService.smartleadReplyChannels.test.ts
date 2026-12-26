@@ -182,3 +182,13 @@ describe('a Lemlist reply gets the same treatment (ENG-3286)', () => {
     expect(JSON.stringify([slackSent(), waSent()])).not.toContain('call me on Friday');
   });
 });
+
+describe('a LinkedIn reply from a sequence (ENG-3261)', () => {
+  it('says the sequence stopped, or that the contact had finished it already', async () => {
+    const { emailService } = require('../services/emailService');
+    await notify({ userId: 'u1', email: 'u@e.com' }, { source: 'linkedin', campaign: 'Spring', replyText: 'Yes' });
+    expect(emailService.sendEmail.mock.calls[0][2]).toContain('This sequence has stopped for this contact. Open LinkedIn to answer.');
+    await notify({ userId: 'u1', email: 'u@e.com' }, { source: 'linkedin', campaign: 'Spring', replyText: 'Yes', sequenceEnded: true });
+    expect(emailService.sendEmail.mock.calls[1][2]).toContain('This contact has finished this sequence. Open LinkedIn to answer.');
+  });
+});

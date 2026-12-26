@@ -19,6 +19,8 @@ const ACCOUNT_ID = 'habeb@baldwin.com';
 
 const sendEmail = jest.fn();
 
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/emailProviderService', () => ({
   bootstrapEmailProviders: jest.fn(async () => undefined),
   getEmailProvider: jest.fn(() => ({ sendEmail })),

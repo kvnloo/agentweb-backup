@@ -8,6 +8,8 @@
 import express from 'express';
 import request from 'supertest';
 
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null), carryOrgPauseToMembers: jest.fn(async () => []) }));
 jest.mock('../server', () => ({ io: { to: () => ({ emit: () => undefined }), emit: () => undefined }, app: {} }));
 jest.mock('../controllers/templates', () => ({
   createTemplate: jest.fn(), getTemplates: jest.fn(), getTemplate: jest.fn(),
@@ -26,6 +28,7 @@ jest.mock('../services/leadListAlertService', () => ({
 // The removal route also moves other kinds of work; only the CRM transfer is exercised here.
 jest.mock('../routes/org', () => ({
   billingRootMayDepart: async () => ({ ok: true }),
+  carryOrgPauseOrRefuse: async () => true, // ENG-3401: the outreach pause has its own tests
   reassignBillingRootOnDeparture: async () => true,
 }));
 jest.mock('../utils/secretsManager', () =>

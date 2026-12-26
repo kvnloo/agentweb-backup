@@ -17,6 +17,8 @@ import { crmDb, userDb } from '../services/db';
 import { emailEventsDb } from '../services/emailEventsDb';
 import { settingsService } from '../services/settingsService';
 
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -112,7 +114,7 @@ describe('drip engagement exit — the query must use a REAL partition key (ENG-
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'open', at: expect.any(String) });
   });
 
   it('exits on a clicked event', async () => {
@@ -121,7 +123,7 @@ describe('drip engagement exit — the query must use a REAL partition key (ENG-
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'click', at: expect.any(String) });
   });
 
   // THE ONE THAT MATTERS: a lead who REPLIED kept receiving sequence emails.
@@ -131,7 +133,24 @@ describe('drip engagement exit — the query must use a REAL partition key (ENG-
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'reply', at: expect.any(String) }); // a reply records why
+  });
+
+  // ENG-3401 AR: a reply the webhook classified as written by a machine does not exit, and is not logged again on every pass (it was logged once
+  // when it was classified).
+  it('does NOT exit on an automatic reply, and does not log it on every pass', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      (dripSequenceDb.getSequence as jest.Mock).mockResolvedValue(sequenceWith(['replied']));
+      mockEvents.mockResolvedValue([{ eventType: 'email.received', leadEmail: LEAD_EMAIL, createdAt: ENGAGED_AT, replyClass: 'auto_reply' }]);
+
+      await processDueEnrollments();
+
+      expect((dripSequenceDb.exitEnrollment as jest.Mock).mock.calls.filter((c) => c[1] === 'engagement')).toHaveLength(0);
+      expect(warn.mock.calls.some((c) => String(c[0]).includes('suspected_machine_engagement'))).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('does NOT exit when the event type is not one the sequence asked for', async () => {
@@ -141,7 +160,7 @@ describe('drip engagement exit — the query must use a REAL partition key (ENG-
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).not.toHaveBeenCalledWith('e1', 'engagement');
+    expect((dripSequenceDb.exitEnrollment as jest.Mock).mock.calls.filter((c) => c[1] === 'engagement')).toHaveLength(0);
   });
 
   it('does NOT exit when there are no events', async () => {
@@ -150,7 +169,7 @@ describe('drip engagement exit — the query must use a REAL partition key (ENG-
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).not.toHaveBeenCalledWith('e1', 'engagement');
+    expect((dripSequenceDb.exitEnrollment as jest.Mock).mock.calls.filter((c) => c[1] === 'engagement')).toHaveLength(0);
   });
 
   // A mailbox-only user (Gmail/Outlook sender) has no Resend domain and therefore no events
@@ -162,7 +181,7 @@ describe('drip engagement exit — the query must use a REAL partition key (ENG-
     await processDueEnrollments();
 
     expect(mockEvents).not.toHaveBeenCalled();
-    expect(dripSequenceDb.exitEnrollment).not.toHaveBeenCalledWith('e1', 'engagement');
+    expect((dripSequenceDb.exitEnrollment as jest.Mock).mock.calls.filter((c) => c[1] === 'engagement')).toHaveLength(0);
   });
 
   // Opslane run 1268 P2: accounts set up after ENG-265 have only emailDomains[].
@@ -182,7 +201,7 @@ describe('drip engagement exit — the query must use a REAL partition key (ENG-
     await processDueEnrollments();
 
     expect(mockEvents.mock.calls.map((c: any[]) => c[0]).sort()).toEqual(['one.example', 'two.example']);
-    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'reply', at: expect.any(String) }); // a reply records why
   });
 
   it('does not query at all when the sequence has no engagement exit configured', async () => {
@@ -224,7 +243,7 @@ describe('drip engagement exit — must only count engagement AFTER enrollment',
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).not.toHaveBeenCalledWith('e1', 'engagement');
+    expect((dripSequenceDb.exitEnrollment as jest.Mock).mock.calls.filter((c) => c[1] === 'engagement')).toHaveLength(0);
   });
 
   it('DOES exit on engagement that happened after the enrollment', async () => {
@@ -235,7 +254,7 @@ describe('drip engagement exit — must only count engagement AFTER enrollment',
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'open', at: expect.any(String) });
   });
 
   it('ignores a stale event but still honours a fresh one in the same result set', async () => {
@@ -247,7 +266,7 @@ describe('drip engagement exit — must only count engagement AFTER enrollment',
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(dripSequenceDb.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'reply', at: expect.any(String) }); // a reply records why
   });
 
   it('does not exit on an event with no timestamp (cannot prove it came after enrollment)', async () => {
@@ -257,6 +276,6 @@ describe('drip engagement exit — must only count engagement AFTER enrollment',
 
     await processDueEnrollments();
 
-    expect(dripSequenceDb.exitEnrollment).not.toHaveBeenCalledWith('e1', 'engagement');
+    expect((dripSequenceDb.exitEnrollment as jest.Mock).mock.calls.filter((c) => c[1] === 'engagement')).toHaveLength(0);
   });
 });

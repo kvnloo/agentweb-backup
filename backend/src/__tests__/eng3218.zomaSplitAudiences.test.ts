@@ -19,7 +19,7 @@ jest.mock('../services/connectedAccountsDb', () => ({ getAccountsByUserIdIncludi
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 import { READ_ONLY_TOOLKIT_TOOLS } from '../mcp/toolkitToolAnnotations';
-import { isDatabricksAllowedCall } from '../mcp/zomaDatabricksReadOnly';
+import { needsDatabricksApproval } from '../mcp/zomaDatabricksApproval';
 import { ZOMA_SPLIT_ADS_TOOLS } from '../mcp/zomaSplitAdsTools';
 import { AUDIENCE_READ_ACTIONS, AUDIENCE_WRITE_ACTIONS } from '../mcp/zomaToolDefinitions';
 import { ZOMA_META_PARITY_MATRIX } from '../mcp/zomaMetaParityMatrix';
@@ -59,13 +59,13 @@ describe('ENG-3218 manifest', () => {
     for (const n of ['zoma_audiences_read', 'zoma_audiences_write', 'zoma_audiences_delete']) expect(find(n).description).toMatch(/^Use when the user /);
   });
 
-  it('only the read tool is read-only for annotations and the Databricks gate', () => {
+  it('only the read tool is read-only; audience changes cannot raise spend, so Databricks needs no approval for them', () => {
     expect(READ_ONLY_TOOLKIT_TOOLS.has('zoma_audiences_read')).toBe(true);
-    expect(isDatabricksAllowedCall('zoma_audiences_read', { action: 'LIST' })).toBe(true);
     for (const n of ['zoma_audiences_write', 'zoma_audiences_delete', 'zoma_custom_audiences']) {
       expect(READ_ONLY_TOOLKIT_TOOLS.has(n)).toBe(false);
-      expect(isDatabricksAllowedCall(n, { action: 'LIST' })).toBe(false);
     }
+    expect(needsDatabricksApproval('zoma_audiences_write', { action: 'CREATE' })).toBe(false);
+    expect(needsDatabricksApproval('zoma_audiences_delete', { action: 'DELETE' })).toBe(false);
   });
 
   it('parity matrix audience rows point at advertised tools', () => {

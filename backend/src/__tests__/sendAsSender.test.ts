@@ -5,6 +5,8 @@
  */
 
 const mockResendSendEmail = jest.fn();
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/resendService', () => ({
   resendService: {
     sendEmail: (...args: any[]) => mockResendSendEmail(...args),
@@ -383,5 +385,20 @@ describe('sendAsSender — mailbox send timeout (ENG-3236)', () => {
   it('a mailbox send that resolves in time still succeeds', async () => {
     mockGetEmailProvider.mockReturnValue({ sendEmail: jest.fn().mockResolvedValue({ messageId: 'gm-9', threadId: 't' }) });
     await expect(sendAsSender('u1', gmailSender, { to: 'a@b.com', subject: 's', html: 'h' })).resolves.toEqual({ provider: 'gmail', messageId: 'gm-9', threadId: 't' });
+  });
+});
+
+describe('sendAsSender — the account-level outreach pause (ENG-3401)', () => {
+  const { assertOutreachNotPaused, OutreachPausedError } = jest.requireMock('../services/outreachPause');
+
+  it.each([['Resend', () => resendSender], ['a mailbox', () => gmailSender]])('a paused account sends nothing through %s and uses no slot of the daily limit', async (_n, sender) => {
+    const providerSend = jest.fn();
+    mockGetEmailProvider.mockReturnValue({ sendEmail: providerSend });
+    assertOutreachNotPaused.mockRejectedValueOnce(new OutreachPausedError('s1'));
+    await expect(sendAsSender('u1', { ...sender(), dailyLimit: 10 }, { to: 'lead@example.com', subject: 's', text: 't' })).rejects.toBeInstanceOf(SenderDailyLimitExceededError);
+    expect(assertOutreachNotPaused).toHaveBeenCalledWith(['u1'], sender().id);
+    expect(mockResendSendEmail).not.toHaveBeenCalled();
+    expect(providerSend).not.toHaveBeenCalled();
+    expect(mockReserveSend).not.toHaveBeenCalled();
   });
 });

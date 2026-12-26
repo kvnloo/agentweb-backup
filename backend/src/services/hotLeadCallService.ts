@@ -165,6 +165,22 @@ async function reviewWhy(input: JobInput, expectedOrgId?: string): Promise<Revie
     await recordSkip(lead, 'do_not_call');
     return refusal('do_not_call');
   }
+  // ENG-3401: somebody who replied to our outreach is not rung either (setting reply_stops_outreach_mode = mark): a form post proves nothing about who sent it, so
+  // it does not bring them back; a person does, on the contact page. Not knowing rings nobody. Neither reason spends the retry: a person may bring them back.
+  // Read in the list owner's scopes (their own and their organisation's): the call is the list owner's, as the webhook auto-send is.
+  let stopped: boolean;
+  try {
+    const { stoppedAmong, isStoppedLead } = await import('./outreachStop');
+    stopped = isStoppedLead(await stoppedAmong([ctx.ownerUserId], [lead.email]), lead);
+  } catch (err) {
+    console.warn('[hotLeadCall] reply-stop check unavailable', { listId, leadId, error: errorText(err) });
+    await recordSkip(lead, 'replied_unverified').catch(() => undefined);
+    return refusal('replied_unverified');
+  }
+  if (stopped) {
+    await recordSkip(lead, 'replied').catch((err) => console.warn('[hotLeadCall] could not record the replied skip', { listId, leadId, error: errorText(err) }));
+    return refusal('replied');
+  }
   return { job, ctx, phone: callable.phone, callerNumber, lead };
 }
 

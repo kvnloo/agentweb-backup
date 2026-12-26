@@ -176,6 +176,11 @@ class ResendService {
     return new Promise(resolve => setTimeout(resolve, ms));
   }
 
+  /** A wait that does not keep the process alive on shutdown (the classifier's read gives up with it; a send's wait does not). */
+  private sleepUnref(ms: number): Promise<void> {
+    return new Promise(resolve => { setTimeout(resolve, ms).unref?.(); });
+  }
+
   private isRateLimitError(error: any): boolean {
     return error?.statusCode === 429 ||
            error?.status === 429 ||
@@ -536,6 +541,66 @@ class ResendService {
       inReplyTo,
       lane
     });
+  }
+
+  /**
+   * ENG-3401 (AR): one received email's text, html and headers, for the reply classifier. ONE API call (no attachments call), and it never holds up
+   * a real send: a read takes the shared rate window (MIN_SEND_INTERVAL_MS, the clock the send queue waits on) only when it is free at that moment
+   * and no send is queued or in flight. It books nothing in advance. It gives up, returning null (the caller then counts the reply), when a send
+   * is waiting, or when `deadline` (epoch ms) passes before it gets the window; both are re-checked before every attempt, retries included.
+   */
+  async getReceivedEmailForClassify(
+    emailId: string,
+    deadline: number = Date.now() + 20_000,
+  ): Promise<{ html?: string; text?: string; headers?: Record<string, unknown> } | null> {
+    await this.initializeResend();
+    if (!this.apiKey || !emailId) return null;
+    for (let attempt = 1; attempt <= this.MAX_RETRIES; attempt++) {
+      if (!(await this.takeReadWindow(deadline))) return null;
+      try {
+        const response = await axios.get<{ html?: string; text?: string; headers?: Record<string, unknown> }>(
+          `https://api.resend.com/emails/receiving/${encodeURIComponent(emailId)}`,
+          {
+            headers: { Authorization: `Bearer ${this.apiKey}`, 'Content-Type': 'application/json' },
+            timeout: Math.max(1, Math.min(15_000, deadline - Date.now())),
+          },
+        );
+        const { html, text, headers } = response.data ?? {};
+        return { html, text, headers };
+      } catch (error: any) {
+        const wrapped: any = new Error(`Resend API error: ${error?.response?.status ?? error?.message ?? 'unknown'}`);
+        wrapped.status = error?.response?.status;
+        if (!this.shouldRetry(attempt, wrapped)) {
+          console.error(`Fetch received email ${emailId} for the reply classifier failed (attempt ${attempt}):`, wrapped.message);
+          return null;
+        }
+        const delay = this.BASE_DELAY * Math.pow(2, attempt - 1);
+        if (Date.now() + delay >= deadline) return null;
+        await this.sleepUnref(delay);
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Wait for the shared rate window to be free, then take it (set in the same tick as the check, so two reads never take one window). False, with
+   * nothing taken, as soon as a send is queued (sends go first) or the deadline would pass. A send in flight is waited out, not skipped.
+   */
+  private async takeReadWindow(deadline: number): Promise<boolean> {
+    for (;;) {
+      if (this.queuedCount() > 0) return false;
+      const now = Date.now();
+      if (now >= deadline) return false;
+      const freeAt = this.lastSendAt + this.MIN_SEND_INTERVAL_MS;
+      if (!this.isQueueWorkerRunning && now >= freeAt) {
+        this.lastSendAt = now;
+        return true;
+      }
+      // A send in flight is polled at most every 100 ms, so many waiting reads cannot spin the event loop.
+      const wait = Math.max(freeAt - now, 100);
+      if (now + wait >= deadline) return false;
+      await this.sleepUnref(wait);
+    }
   }
 
   /**

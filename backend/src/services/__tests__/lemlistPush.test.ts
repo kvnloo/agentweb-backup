@@ -35,6 +35,7 @@ function setup(leads: any[], over: Partial<LemlistPushDeps> = {}, lemlist: Parti
     },
     secret: "test-secret",
     enabled: jest.fn(() => enabled),
+    outreachPaused: jest.fn(async () => null),
     now: () => new Date("2026-12-09T12:00:00.000Z"),
     ...over,
   } as any;
@@ -336,6 +337,51 @@ describe("LemlistPushService: a contact without a value for a variable the email
     }
     const good = Buffer.from(JSON.stringify({ ...payload, requiredFields: ["firstName"] })).toString("base64url");
     expect(await svc.start("u1", { token: `${good}.${sign(good)}`, acknowledgements: ACK })).toMatchObject({ ok: true }); // sanity: the helper signs the way the service verifies
+  });
+});
+
+describe("LemlistPushService: somebody who replied to the customer's outreach (ENG-3401)", () => {
+  const replied = (who: string[]) => jest.fn(async (_u: string[], emails: string[]) => new Set(emails.map(e => e.trim().toLowerCase()).filter(e => who.includes(e))));
+
+  it("preview leaves them out and counts them as \"replied\"; nobody given, exactly as before", async () => {
+    const outreachStopped = replied(["p2@acme.com", "p3@acme.com"]);
+    const { svc } = setup([lead(1), lead(2, { email: "P2@Acme.com" }), lead(3, { contactStatus: "unsubscribed" })], { outreachStopped });
+    const r = await svc.preview("u1", { listId: "l1", campaignId: CAMPAIGN.id });
+    if (!r.ok) throw new Error(r.message);
+    expect(r.preview.list).toMatchObject({ total: 3, eligible: 1, skipped: { replied: 1, do_not_contact: 1 } });
+    expect(outreachStopped).toHaveBeenCalledWith(["u1"], ["p1@acme.com", "P2@Acme.com", "p3@acme.com"]);
+  });
+
+  it("a teammate's push reads stops in their own scopes and the list owner's, at preview and again before each contact", async () => {
+    const outreachStopped = replied([]);
+    const { svc } = setup([lead(1)], { outreachStopped, getList: jest.fn(async () => ({ listId: "l1", name: "KeenSight targets", userId: "owner" })) as any });
+    const r = await svc.preview("mate", { listId: "l1", campaignId: CAMPAIGN.id });
+    if (!r.ok) throw new Error(r.message);
+    await svc.start("mate", { token: r.preview.token, acknowledgements: ACK });
+    expect(outreachStopped.mock.calls.length).toBeGreaterThanOrEqual(2);
+    for (const call of outreachStopped.mock.calls) expect(call[0]).toEqual(["mate", "owner"]);
+  });
+
+  it("preview: when who replied cannot be checked, nothing is previewed and the customer is told why", async () => {
+    const { svc } = setup([lead(1)], { outreachStopped: jest.fn(async () => { throw new Error("down"); }) });
+    expect(await svc.preview("u1", { listId: "l1", campaignId: CAMPAIGN.id })).toEqual({ ok: false, status: 503, code: "replied_unverified", message: "Could not check who has replied to your earlier outreach, so nothing was previewed. Try again in a minute." });
+  });
+
+  it("start checks each contact again right before adding it: a reply since the preview wins; a check that fails stops the push", async () => {
+    const who: string[] = [];
+    const outreachStopped = jest.fn(async (_u: string[], emails: string[]) => new Set(emails.filter(e => who.includes(e))));
+    const { svc, deps } = setup([lead(1), lead(2), lead(3)], { outreachStopped });
+    const r1 = await svc.preview("u1", { listId: "l1", campaignId: CAMPAIGN.id });
+    if (!r1.ok) throw new Error(r1.message);
+    who.push("p2@acme.com");
+    expect(await svc.start("u1", { token: r1.preview.token, acknowledgements: ACK })).toMatchObject({ ok: true, added: 2, skipped: { replied: 1 } });
+    expect((deps.lemlist.addLead as jest.Mock).mock.calls.map((c: any[]) => c[2].email)).toEqual(["p1@acme.com", "p3@acme.com"]);
+
+    const second = setup([lead(4)], { outreachStopped: jest.fn().mockResolvedValueOnce(new Set()).mockRejectedValueOnce(new Error("down")) });
+    const r2 = await second.svc.preview("u1", { listId: "l1", campaignId: CAMPAIGN.id });
+    if (!r2.ok) throw new Error(r2.message);
+    expect(await second.svc.start("u1", { token: r2.preview.token, acknowledgements: ACK })).toMatchObject({ ok: true, added: 0, stopped: "read_failed" });
+    expect(second.deps.lemlist.addLead).not.toHaveBeenCalled();
   });
 });
 
@@ -692,5 +738,36 @@ describe("LemlistPushService.start: AgentWeb's own database fails part-way throu
     const addLead = jest.fn().mockResolvedValueOnce({ result: "added" as const }).mockRejectedValueOnce(new LemlistApiError("400", 400)).mockResolvedValueOnce({ result: "added" as const });
     const { svc } = setup([lead(1), lead(2), lead(3)], { reportFailure: jest.fn(async () => { throw new Error("db down"); }) }, { addLead });
     expect(await svc.start("u1", { token: await previewToken(svc), acknowledgements: ACK })).toMatchObject({ ok: true, added: 2, failed: 1 });
+  });
+});
+
+describe("the account-level outreach pause (ENG-3401)", () => {
+  const start = async (codes: Array<string | null>) => {
+    const { svc, deps } = setup([lead(1), lead(2), lead(3)]);
+    const p = await svc.preview("u1", { listId: "l1", campaignId: CAMPAIGN.id });
+    if (!p.ok) throw new Error(p.message);
+    for (const c of codes) deps.outreachPaused.mockResolvedValueOnce(c as any);
+    return { deps, r: await svc.start("u1", { token: p.preview.token, acknowledgements: ACK }) };
+  };
+  it("a paused account adds nobody", async () => {
+    const { deps, r } = await start(["outreach_paused"]);
+    expect(r).toMatchObject({ ok: false, status: 423, code: "outreach_paused" });
+    expect(deps.lemlist.addLead).not.toHaveBeenCalled();
+  });
+  it("a pause that cannot be checked adds nobody", async () => {
+    const { deps, r } = await start(["outreach_pause_unverified"]);
+    expect(r).toMatchObject({ ok: false, status: 503, code: "outreach_pause_unverified" });
+    expect(deps.lemlist.addLead).not.toHaveBeenCalled();
+  });
+  it("a pause part-way stops before the next contact and says so", async () => {
+    const { deps, r } = await start([null, "outreach_paused"]);
+    expect(r).toMatchObject({ ok: true, added: 1, stopped: "outreach_paused", warning: expect.stringMatching(/paused/i) });
+    expect(deps.lemlist.addLead).toHaveBeenCalledTimes(1);
+  });
+  it("a pause that cannot be checked part-way stops before the next contact and says it could not check, not that outreach was paused", async () => {
+    const { deps, r } = await start([null, "outreach_pause_unverified"]);
+    expect(r).toMatchObject({ ok: true, added: 1, stopped: "outreach_pause_unverified", warning: expect.stringMatching(/could not check/i) });
+    expect((r as any).warning).not.toMatch(/was paused/i);
+    expect(deps.lemlist.addLead).toHaveBeenCalledTimes(1);
   });
 });

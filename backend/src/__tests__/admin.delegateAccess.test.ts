@@ -74,6 +74,8 @@ describe('Admin delegate access endpoint', () => {
     expect(decoded.delegateAccess.adminEmail).toBe('admin@example.com');
     expect(decoded.delegateAccess.targetUserId).toBe(targetUserId);
     expect(decoded.delegateAccess.targetEmail).toBe('customer@example.com');
+    // The staff browser flow marks its token, so the company mailing address can tell staff from agents' client_id tokens.
+    expect(decoded.delegateAccess.via).toBe('staff_portal');
 
     // ENG-1506: the two claims that make this token revocable. Without them the
     // middleware has nothing to compare against and the token is only bounded by

@@ -12,6 +12,12 @@ const USERS: Record<string, any> = {
   'caller-1': { userId: 'caller-1', email: 'caller@example.com', isAdmin: false, roles: ['customer'] },
 };
 
+const mockStopped = jest.fn().mockResolvedValue([]);
+jest.mock('../services/outreachStop', () => ({ stoppedRecipients: (...a: any[]) => mockStopped(...a) }));
+const mockRecord = jest.fn();
+jest.mock('../services/sentMessageShadow', () => ({ recordSuccessfulSend: (...a: any[]) => mockRecord(...a) }));
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/db', () => ({
   userDb: { getUserById: jest.fn(async (id: string) => USERS[id] ?? null) },
 }));
@@ -301,4 +307,54 @@ describe('acknowledge_unverified is a person\'s yes', () => {
       expect(res.status).toBe(200);
       expect(mockSendEmail).toHaveBeenCalledTimes(1);
     });
+});
+
+describe('POST /api/emma/email send to somebody who replied to our outreach (ENG-3401)', () => {
+  const send = (extra: Record<string, unknown> = {}) => post({ account_id: 'acct-1', action: 'send', to: 'lead@practice.com', subject: 's', body: 'b', ...extra });
+  beforeEach(() => {
+    mockResolveEmailAccount.mockResolvedValue(accountOwnedBy('caller-1'));
+    mockSendEmail.mockReset().mockResolvedValue({ messageId: 'm1', threadId: 't1' });
+    mockRecipientTrust.mockReset().mockResolvedValue([]);
+    mockStopped.mockReset().mockResolvedValue([]);
+    mockRecord.mockReset();
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('refuses with its own code, whatever is acknowledged, and refuses when that cannot be checked', async () => {
+    mockStopped.mockResolvedValueOnce([{ address: 'lead@practice.com', kind: 'replied' }]);
+    const refused = await send({ acknowledge_unverified: true });
+    expect(refused).toMatchObject({ status: 409, body: { code: 'replied', stopped: ['lead@practice.com'] } });
+    expect(refused.body.message).toBe('Not sent: lead@practice.com replied to one of your outreach emails, so automated outreach to them is stopped. Do not try to reach them another way, and do not retry. Tell the user that only a person can bring them back, on their contact page in the CRM; if they are not in the CRM yet, add them as a lead first, then bring them back on their contact page.');
+    mockStopped.mockRejectedValueOnce(new Error('down'));
+    expect(await send()).toMatchObject({ status: 503, body: { code: 'replied_unverified' } });
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('the API and MCP never write to somebody who replied, a reply to their own message included', async () => {
+    mockStopped.mockResolvedValue([{ address: 'lead@practice.com', kind: 'replied' }]);
+    expect(await send({ reply_to_message_id: 'm7', purpose: 'transactional' })).toMatchObject({ status: 409, body: { code: 'replied' } });
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
+
+  it('a send here is never recorded as outreach (no reply to it stops anybody), and any purpose argument is ignored', async () => {
+    expect(await send({ purpose: 'cold' })).toMatchObject({ status: 200 });
+    expect(mockSendEmail.mock.calls[0][2]).not.toHaveProperty('outreach');
+    expect(mockRecord).toHaveBeenCalledWith(expect.objectContaining({ adapter: 'emmaApi:email' }));
+    expect(mockRecord.mock.calls[0][0]).not.toHaveProperty('purpose');
+  });
+});
+
+describe('POST /api/emma/email send and the account-level outreach pause (ENG-3401)', () => {
+  it('answers 423 with its own code, sends nothing and uses no slot', async () => {
+    const { outreachPauseRefusal } = jest.requireMock('../services/outreachPause');
+    mockResolveEmailAccount.mockResolvedValue(accountOwnedBy('caller-1'));
+    mockBlockedRecipients.mockResolvedValue([]); mockRecipientTrust.mockResolvedValue([]); mockReserveDirectSend.mockClear(); mockSendEmail.mockClear();
+    outreachPauseRefusal.mockResolvedValueOnce({ status: 423, code: 'outreach_paused', message: 'Outreach is paused for this account.' });
+    const res = await post({ account_id: 'acct-1', action: 'send', to: 'x@y.com', subject: 's', body: 'b' });
+    expect(res.status).toBe(423);
+    expect(res.body).toEqual({ code: 'outreach_paused', message: 'Outreach is paused for this account.' });
+    expect(mockReserveDirectSend).not.toHaveBeenCalled();
+    expect(mockSendEmail).not.toHaveBeenCalled();
+  });
 });

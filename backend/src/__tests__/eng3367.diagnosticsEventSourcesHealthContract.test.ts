@@ -8,6 +8,7 @@ jest.mock('../services/agentModeService', () => ({ agentModeService: {} }));
 import { executeActivityLogRead, explainMetaError, metaReadFailureResult } from '../mcp/metaToolkitDiagnostics';
 import { runMetaEventSourceTool, type MetaEventSourceDeps } from '../mcp/metaToolkitEventSources';
 import { runMetaHealthTool, summarizeAccountHealth, summarizeLearningPhase, summarizeOpportunityScore } from '../mcp/metaToolkitHealth';
+import { runMetaCatalogTool } from '../mcp/metaToolkitCatalogs';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 
 const NOW = Date.parse('2026-12-11T12:00:00Z');
@@ -96,8 +97,8 @@ describe('ENG-3367 health', () => {
     await expect(runMetaHealthTool('meta_account_health', 'u', '123', {}, { readAccountGraph })).rejects.toThrow(/Invalid OAuth/);
   });
 
-  it('runMetaHealthTool: partial adsets response returns an empty structured summary', async () => {
-    const readAccountGraph = jest.fn().mockResolvedValue({});
+  it('runMetaHealthTool: an empty adsets list returns an empty structured summary', async () => {
+    const readAccountGraph = jest.fn().mockResolvedValue({ data: [] });
     const out: any = await runMetaHealthTool('meta_learning_phase', 'u', '123', {}, { readAccountGraph });
     expect(out).toMatchObject({ account_id: '123', ad_sets: [] });
     expect(JSON.parse(readAccountGraph.mock.calls[0][3].filtering)).toEqual([{ field: 'effective_status', operator: 'IN', value: ['ACTIVE'] }]);
@@ -191,4 +192,51 @@ describe('ENG-3367 event sources', () => {
       expect(out).toMatchObject(expected);
     }
   });
+});
+
+// ---------------------------------------------------------------- catalog diagnostics and dynamic ads health
+describe('ENG-3367 catalog diagnostics and dynamic ads health', () => {
+  const MUST_FIX = { type: 'IMAGE', severity: 'must_fix', title: 'Image missing' };
+  const call = (name: 'meta_get_catalog_diagnostics' | 'meta_get_dynamic_ads_health', overrides: Record<string, any>) => {
+    const nodes: Record<string, any> = {
+      act_111: { business: { id: '900' } },
+      '900/owned_product_catalogs': { data: [{ id: '501', name: 'Main', product_count: 3 }] },
+      '900/client_product_catalogs': { data: [] },
+      '501/product_sets': { data: [{ id: 's1' }] },
+      '501/product_feeds': { data: [{ id: 'f1', name: 'Daily', latest_upload: { error_count: 0 } }] },
+      '501/external_event_sources': { data: [{ id: '41' }] },
+      '501/diagnostics': { data: [] },
+      ...overrides,
+    };
+    return runMetaCatalogTool(name, 'u1', '111', { catalog_id: '501' }, { readGraph: async (_u, _a, path) => nodes[path] }) as Promise<any>;
+  };
+  const healthy = {
+    account_id: '111', catalog_id: '501', ready: true, product_count: 3, product_set_count: 1, feed_count: 1,
+    event_source_count: 1, feed_errors: [], must_fix_diagnostics: [], blocking_issues: [], warnings: [],
+  };
+
+  it.each([
+    ['empty', [], [], healthy],
+    ['partial', [{}], [{}], healthy],
+    ['mixed with rows that are not objects', [null, 'x', MUST_FIX], [MUST_FIX],
+      { ...healthy, must_fix_diagnostics: [MUST_FIX], warnings: ['1 must-fix diagnostic(s) reported by Meta.'] }],
+  ])('diagnostics rows that are %s give an exact result from both tools', async (_case, data, diagnostics, health) => {
+    const overrides = { '501/diagnostics': { data } };
+    expect(await call('meta_get_catalog_diagnostics', overrides)).toEqual({ account_id: '111', catalog_id: '501', diagnostics });
+    expect(await call('meta_get_dynamic_ads_health', overrides)).toEqual(health);
+  });
+
+  it.each([[undefined], [null], [{}], ['<html>'], [{ data: 'bad' }], [{ data: null }]])(
+    'a diagnostics response of %j is refused, not reported as no problems', async (response) => {
+      for (const name of ['meta_get_catalog_diagnostics', 'meta_get_dynamic_ads_health'] as const) {
+        const result = call(name, { '501/diagnostics': response });
+        await expect(result).rejects.toBeInstanceOf(MetaToolkitRefusal);
+        await expect(result).rejects.toThrow('Could not read catalogs from Meta: Meta request failed.');
+      }
+    });
+
+  it.each(['product_sets', 'product_feeds', 'external_event_sources'])(
+    'health refuses when the %s response has no row list', async (edge) => {
+      await expect(call('meta_get_dynamic_ads_health', { [`501/${edge}`]: { data: 'bad' } })).rejects.toBeInstanceOf(MetaToolkitRefusal);
+    });
 });

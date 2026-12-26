@@ -269,6 +269,12 @@ describe('verifyLinkedInIdentityForSend (shared guard)', () => {
     expect(mockGetLinkedInProfile).not.toHaveBeenCalled();
   });
 
+  it('a profile the caller just read is judged as is, with no second read (ENG-3261)', async () => {
+    const res = await verifyLinkedInIdentityForSend({ ...baseOpts, lead: vivianLead, profile: snowflakeProfile });
+    expect(res.allowed).toBe(false);
+    expect(mockGetLinkedInProfile).not.toHaveBeenCalled();
+  });
+
   it('fails open (allows, no stamp) when the profile fetch throws', async () => {
     mockGetLinkedInProfile.mockRejectedValue(new Error('unipile 500'));
     const res = await verifyLinkedInIdentityForSend({ ...baseOpts, lead: vivianLead });

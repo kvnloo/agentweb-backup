@@ -74,7 +74,7 @@ const createArgs = (params: any = {}) => ({
 const CREATES: Array<[string, any]> = [
   ['CAMPAIGN', { entity_type: 'CAMPAIGN', action: 'CREATE', account_id: '111', params: { name: 'C', objective: 'OUTCOME_LEADS', daily_budget: 50 } }],
   ['AD_SET', { entity_type: 'AD_SET', action: 'CREATE', account_id: '111', campaign_id: '900', params: { name: 'S', daily_budget: 20, billing_event: 'IMPRESSIONS', optimization_goal: 'LEAD_GENERATION', targeting: { geo_locations: { countries: ['US'] } } } }],
-  ['AD', { entity_type: 'AD', action: 'CREATE', account_id: '111', ad_set_id: '800', params: { name: 'A', creative: { creative_id: '700' } } }],
+  ['AD', { entity_type: 'AD', action: 'CREATE', account_id: '111', ad_set_id: '800', params: { name: 'A', creative_id: '700' } }],
 ];
 
 describe('ENG-3333 Meta write-safety invariants (every spend-affecting CREATE)', () => {

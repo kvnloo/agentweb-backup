@@ -23,7 +23,7 @@
  */
 import { googleAdsToolRegistry, GOOGLE_ADS_TOOL_NAMES } from '../emma/googleAdsTools';
 import type { McpToolRegistry } from './server/registry';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { withUseWhen } from './zomaUseWhen';
 import {
   GOOGLE_ADS_API_TOOL, GOOGLE_ADS_READ_TOOL, GOOGLE_ADS_REMOVE_TOOL, GOOGLE_ADS_WRITE_TOOL, splitAdsToolDefinition,
@@ -42,6 +42,18 @@ export const GOOGLE_READ_ACTIONS: Record<string, readonly string[]> = {
   CONVERSION_ACTION: ['LIST'],
   CAMPAIGN_CONVERSION_GOAL: ['LIST'],
   LOCATION: ['SEARCH'],
+};
+
+/**
+ * ENG-3730: what each read looks at (adsCrmApis.ts) besides the customer; the others answer for the whole account. Below a
+ * campaign or ad group, the ids above it are true of every row, so they are taken too. `limit` and `fields` don't change which rows are meant.
+ */
+const GOOGLE_READ_ARGS: Record<string, readonly string[]> = {
+  AD_GROUP: ['campaign_resource_name', 'campaign_id'],
+  KEYWORD: ['ad_group_resource_name', 'campaign_resource_name', 'campaign_id'],
+  AD: ['ad_group_resource_name', 'campaign_resource_name', 'campaign_id'],
+  CAMPAIGN_CONVERSION_GOAL: ['campaign_id'],
+  LOCATION: ['query', 'locale'],
 };
 
 export const GOOGLE_GUARDED_WRITES: Record<string, readonly string[]> = {
@@ -63,15 +75,20 @@ export function isGoogleToolkitTool(name: string): name is GoogleToolkitToolName
   return (GOOGLE_TOOLKIT_TOOL_NAMES as readonly string[]).includes(name);
 }
 
+/** ENG-3464: own-key lookup, so `constructor`/`__proto__` etc. find nothing instead of a built-in. */
+function ownActions(table: Record<string, readonly string[]>, entity: string): readonly string[] {
+  return Object.prototype.hasOwnProperty.call(table, entity) ? table[entity] : [];
+}
+
 export function isGoogleGuardedWrite(name: string, args: any): boolean {
   return name === 'call_google_ads_api'
-    && (GOOGLE_GUARDED_WRITES[String(args?.entity_type)] ?? []).includes(String(args?.action));
+    && ownActions(GOOGLE_GUARDED_WRITES, String(args?.entity_type)).includes(String(args?.action));
 }
 
 /** Any write (guarded or direct): needs the write key scope, the write gate, and is metered. */
 export function isGoogleToolkitWrite(name: string, args: any): boolean {
   return isGoogleGuardedWrite(name, args) || (name === 'call_google_ads_api'
-    && (GOOGLE_DIRECT_WRITES[String(args?.entity_type)] ?? []).includes(String(args?.action)));
+    && ownActions(GOOGLE_DIRECT_WRITES, String(args?.entity_type)).includes(String(args?.action)));
 }
 
 // Arguments an external caller may send to call_google_ads_api (schema is narrowed to these).
@@ -103,7 +120,7 @@ const GOOGLE_ADS_WRITE_DESCRIPTION =
   'CAMPAIGN/AD_GROUP UPDATE: status is sent alone; a rename, network change or ad-group max CPC change is its own preview showing current vs new (cpc_bid also in micros). ' +
   'CAMPAIGN_CONVERSION_GOAL UPDATE (resource_name from LIST, biddable boolean only): preview shows campaign, category, origin and current/new biddable. ' +
   `${GOOGLE_PREVIEW_CONFIRM} ` +
-  'New campaigns and ad groups are always created PAUSED; enabling (status=ENABLED) is its own separate preview and approval. ' +
+  'New campaigns and ad groups are always created PAUSED; enabling (status=ENABLED) is its own separate preview and approval. Check intended Search ad groups, keywords and ads or Performance Max asset groups separately. ENABLED is not proof of delivery; check impressions. ' +
   'Budgets are in MAJOR units of the account currency (amount: 50 = $50.00/day); the preview echoes the micros. ' +
   'A shared budget (explicitly_shared) caps every campaign attached to it; the preview names how many. ' +
   'KEYWORD ADD (ad_group_resource_name, keywords[{text, matchType BROAD|PHRASE|EXACT}]) / UPDATE (criterion_resource_name, status) / ' +
@@ -204,10 +221,19 @@ export function assertGoogleToolkitCall(name: string, args: any): void {
   if (args?.override_tracking_check !== undefined || args?.tracking_override_token !== undefined) {
     throw new MetaToolkitRefusal('override_tracking_check is not available to external Google Ads toolkit callers.');
   }
-  if (name === 'call_google_ads_reporting_api') return;
+  if (name === 'call_google_ads_reporting_api') {
+    // ENG-3723: `since` or `campaign_id` was ignored, so the answer covered other days or every campaign. Empty values change nothing.
+    const unknown = unusedArgs(args, Object.keys(googleAdsToolRegistry.getTool(name)?.definition.inputSchema.properties ?? {}));
+    if (unknown.length) throw new MetaToolkitRefusal(`${name} does not take ${unknown.join(', ')}.`);
+    return;
+  }
   const entity = String(args?.entity_type ?? '');
   const action = String(args?.action ?? '');
-  if ((GOOGLE_READ_ACTIONS[entity] ?? []).includes(action)) return;
+  if (ownActions(GOOGLE_READ_ACTIONS, entity).includes(action)) {
+    const [unused] = unusedArgs(args, ['customer_id', 'entity_type', 'action', 'limit', 'fields', ...ownActions(GOOGLE_READ_ARGS, entity)]);
+    if (unused) throw new MetaToolkitRefusal(`${entity} ${action} can't be narrowed by ${unused}. Send it without ${unused} and pick from the answer.`);
+    return;
+  }
   if (isGoogleToolkitWrite(name, args)) return;
   throw new MetaToolkitRefusal(`${entity} ${action} is not part of the Google Ads toolkit surface.`);
 }
@@ -225,6 +251,29 @@ export async function executeGoogleToolkitRead(
   return shapeGoogleToolkitRead(name, args, await registry.execute(name, args, { ...context, externalMcp: true }));
 }
 
+const servingFields = (state: string) => ({ serving_state: state, serving: state === 'DELIVERING', ready: state === 'READY' || state === 'DELIVERING' });
+
+/**
+ * ENG-3750: the serving check covers Search only, and one running Performance Max campaign made the answer for the whole
+ * account a failure. When that is the only thing missing, this gives the state of the campaigns that were checked and names
+ * the others. Undefined when nothing was checked, or when a campaign is unverified for any other reason.
+ */
+function servingOfCheckedCampaigns(report: any) {
+  const campaigns: any[] = Array.isArray(report.campaigns) ? report.campaigns : [];
+  const checked = campaigns.filter((c) => c?.state && c.state !== 'UNVERIFIED');
+  const unchecked = campaigns.filter((c) => !checked.includes(c));
+  // The reason getServingChainStatus gives a campaign that isn't Search; any other one means a read or its data was incomplete.
+  const onlyUnsupported = unchecked.every((c) => c?.blockers?.[0]?.reason === 'Unsupported campaign type: Search only');
+  if (report.failure || !checked.length || !onlyUnsupported) return undefined;
+  const others = unchecked.map((c) => ({ campaign_id: c.campaignId, type: c.campaign?.advertisingChannelType }));
+  const state = ['DELIVERING', 'READY'].find((s) => checked.some((c) => c.state === s)) ?? checked[0].state;
+  return {
+    ...servingFields(state), not_checked: others,
+    message: `serving_state covers ${checked.length} of ${campaigns.length} campaigns. Not checked, so their status is unknown: `
+      + `${others.map((c) => `${c.campaign_id} (${c.type})`).join(', ')}. This check covers running Search campaigns only.`,
+  };
+}
+
 /**
  * Zoma-facing shape of a few reads:
  *  - serving_chain: a paused or blocked campaign is an answer, not a failure (the shared
@@ -237,12 +286,16 @@ export function shapeGoogleToolkitRead(name: string, args: any, result: any): an
     const { error: _repeated, ...rest } = result;
     const state = String(result.report.state ?? 'UNVERIFIED');
     if (state === 'UNVERIFIED') {
+      const partial = servingOfCheckedCampaigns(result.report);
+      if (partial) return { ...rest, errorCode: undefined, success: true, ...partial };
       // A failed read (auth, API error, unknown campaign id) is a failure, said in one line.
       const reasons = (Array.isArray(result.report.blockers) ? result.report.blockers : [])
         .filter((b: any) => b?.state === 'UNVERIFIED').map((b: any) => String(b.reason)).slice(0, 5);
-      return { ...rest, success: false, serving_state: state, error: `Serving status could not be verified: ${reasons.join('; ') || 'no campaigns returned'}.` };
+      // ENG-3637: the failed-call record reads Google's own code and status from the top level, as for the other modes.
+      const { failure, ...report } = result.report;
+      return { ...rest, report, ...failure && { errorCode: failure.errorCode ?? rest.errorCode, code: failure.code }, success: false, serving_state: state, error: `Serving status could not be verified: ${reasons.join('; ') || 'no campaigns returned'}.` };
     }
-    return { ...rest, success: true, serving_state: state, serving: state === 'DELIVERING', ready: state === 'READY' || state === 'DELIVERING' };
+    return { ...rest, success: true, ...servingFields(state) };
   }
   if (name === 'call_google_ads_api' && args?.entity_type === 'CONVERSION_ACTION' && Array.isArray(result?.conversionActions)) {
     return { ...result, conversionActions: result.conversionActions.map(({ tagSnippets: _tags, ...a }: any) => a) };

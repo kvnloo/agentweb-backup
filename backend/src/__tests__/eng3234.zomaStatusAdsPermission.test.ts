@@ -2,7 +2,7 @@
  * ENG-3234: a Meta connection without a recorded ads_management grant can read but the write gate
  * refuses every change on it, telling the user to "run zoma_status for the link". zoma_status must
  * then offer that reconnect link instead of "All set". A granted connection is unchanged, and a
- * read-only (Databricks) caller never sees the step.
+ * Databricks caller sees the step too (it can change ads).
  */
 jest.mock('../services/db', () => ({ userDb: { getUserById: jest.fn() } }));
 jest.mock('../services/stripeService', () => ({ stripeService: {} }));
@@ -74,7 +74,7 @@ describe('ENG-3234 zoma_status offers a Meta reconnect when the ads permission i
     expect(d.buildMetaConnectUrl).not.toHaveBeenCalled();
   });
 
-  it('a Databricks caller gets the step too: since stage 1 it can change ads (writes stay off until granted)', async () => {
+  it('a Databricks caller gets the step too: it can change ads (writes stay off until granted)', async () => {
     const d = deps([metaAccount({ granted_scopes: ['ads_read'] })]);
     const r = await status(d, true);
     expect(r.meta.reason).toBe('meta_reconnect_for_changes');

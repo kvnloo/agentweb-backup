@@ -47,6 +47,14 @@ jobs:
         working-directory: backend
         continue-on-error: true
         run: npx jest --runInBand --runTestsByPath src/services/agentMode/__tests__/openRouterRequestParams.registryGuard.test.ts --json --outputFile=/tmp/guard-result.json
+      # A refresh changes the roster on purpose, so its pinned fixture moves with it.
+      # Without this, every refresh PR fails that test. Non-blocking, like the guard above.
+      - name: Regenerate the pinned model roster fixture
+        working-directory: backend
+        continue-on-error: true
+        env:
+          UPDATE_MODEL_CHARACTERIZATION: '1'
+        run: npx jest --runInBand --runTestsByPath src/__tests__/agentModeService.supportedModelsCharacterization.test.ts
       # Live check that each NEW model actually routes with the backend's request shape
       # (tools + tool_choice + require_parameters). Needs a repo secret; without it the PR
       # says "smoke test skipped" and is NOT eligible for auto-merge. Must never fail the job.
@@ -93,6 +101,7 @@ jobs:
             backend/src/utils/llmPricing.ts
             backend/src/__tests__/llmPricing.test.ts
             backend/src/services/agentMode/__tests__/fixtures/openRouterSupportedParameters.json
+            backend/src/__tests__/__fixtures__/supportedModelsWithMetadata.eng-1778.json
             docs/openrouter-byok-coverage.md
       # ENG-2293 follow-up: the job previously only alerted on detected frontier lag,
       # never on its own outcome — a human had no way to learn a PR landed (or that

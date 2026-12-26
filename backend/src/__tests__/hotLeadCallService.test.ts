@@ -14,6 +14,12 @@ jest.mock('../services/asyncJobQueue', () => ({
   startHeartbeat: jest.fn(), registerProcessor: jest.fn(), clearFailedJob: jest.fn(),
 }));
 jest.mock('../services/emailService', () => ({ emailService: { sendEmail: jest.fn(), escapeHtml: (t: string) => t } }));
+// ENG-3401: who replied to our outreach (outreachStop has its own tests): nobody unless a test says so.
+const mockStoppedAmong = jest.fn();
+jest.mock('../services/outreachStop', () => ({
+  stoppedAmong: (...a: any[]) => mockStoppedAmong(...a),
+  isStoppedLead: (stops: Map<string, unknown>, l: { email?: string }) => stops.has(String(l?.email ?? '').toLowerCase()),
+}));
 /** A lead's consent record bound to ITS number (ENG-2783): a lead copy with another phone must carry consent for that phone. */
 const consentFor = (phone: string) => ({ callConsent: callConsentRecord({ phoneDigits: phone.replace(/\D/g, '').replace(/^(\d{10})$/, '1$1') }) });
 const callerless = { on: false };
@@ -89,6 +95,7 @@ beforeEach(() => {
   mock(queue.enqueueJob).mockResolvedValue('enqueued');
   mock(queue.startHeartbeat).mockReturnValue(jest.fn());
 });
+beforeEach(() => { mockStoppedAmong.mockResolvedValue(new Map()); });
 afterEach(() => {
   jest.useRealTimers();
   setHotLeadCallEnabledOverride(null);
@@ -738,6 +745,45 @@ describe('abuse limits (reservation)', () => {
     const keys = JSON.stringify([...limits.keysTouched, store.events]);
     for (const spelling of ['2125550142', '+12125550142', '(212) 555-0142', '212-555-0142', '555-0142']) expect(keys).not.toContain(spelling);
     expect(keys).toMatch(/hlc#phone#[0-9a-f]{64}/);
+  });
+});
+
+describe('somebody who replied to our outreach (ENG-3401)', () => {
+  it('is not rung after a form post (a form post proves nothing about who sent it): skipped as replied, no slot, no record; asked for the list owner (their organisation)', async () => {
+    mockStoppedAmong.mockResolvedValue(new Map([['jane@example.com', { kind: 'replied' }]]));
+    await dispatchHotLeadCall('list-a', 'lead-a', 'form_fill');
+    expect(store.events).toEqual([{ type: 'call.skipped', detail: { reason: 'replied' } }]);
+    expect(provider.placedCalls).toHaveLength(0);
+    expect(store.record).toBeNull();
+    expect([...limits.counters.keys()]).toEqual([]);
+    expect(mockStoppedAmong).toHaveBeenCalledWith(['owner-a'], ['jane@example.com']);
+  });
+
+  it('when that cannot be read nobody is rung (replied_unverified); the job checks again', async () => {
+    mockStoppedAmong.mockRejectedValue(new Error('down'));
+    await dispatchHotLeadCall('list-a', 'lead-a', 'form_fill');
+    expect(store.events).toEqual([{ type: 'call.skipped', detail: { reason: 'replied_unverified' } }]);
+    expect(provider.placedCalls).toHaveLength(0);
+    mockStoppedAmong.mockReset().mockResolvedValue(new Map([['jane@example.com', { kind: 'not_interested' }]]));
+    await processHotLeadCallJob(jobOf());
+    expect(provider.placedCalls).toHaveLength(0);
+  });
+
+  it('a stopped person whose skip cannot be recorded is still refused as replied, never relabelled replied_unverified', async () => {
+    mockStoppedAmong.mockResolvedValue(new Map([['jane@example.com', { kind: 'replied' }]]));
+    const add = jest.spyOn(store, 'addEvent').mockRejectedValueOnce(new Error('store down'));
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    await dispatchHotLeadCall('list-a', 'lead-a', 'form_fill');
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(add.mock.calls[0][3]).toEqual({ reason: 'replied' });
+    expect(store.events).toEqual([]); // no second, wrong label
+    expect(provider.placedCalls).toHaveLength(0);
+    expect(warn.mock.calls.map((c) => String(c[0])).join(' ')).not.toContain('reply-stop check unavailable');
+  });
+
+  it('anybody else is rung as before', async () => {
+    await dispatchHotLeadCall('list-a', 'lead-a', 'form_fill');
+    expect(provider.placedCalls).toHaveLength(1);
   });
 });
 

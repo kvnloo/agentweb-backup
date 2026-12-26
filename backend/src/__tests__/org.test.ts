@@ -109,7 +109,13 @@ jest.mock('../services/db', () => ({
 // guard installed in `beforeEach` is the belt to this mock's braces: it asserts the
 // absence of traffic rather than trusting that the mock registered.
 const mockSendEmail = jest.fn().mockResolvedValue({ id: 'test-email' });
+// ENG-3401: the organisation's reply-stop rows go with it.
+const mockDeleteScopeStops = jest.fn();
+jest.mock('../services/outreachStopStore', () => ({ deleteScopeStops: (...a: any[]) => mockDeleteScopeStops(...a) }));
 jest.mock('../services/chatbotService', () => ({ chatbotDb: {} }));
+// ENG-3401: an org's active outreach pause is carried onto people who stop being members (the carry itself is tested in services/__tests__/outreachPause.test.ts).
+const mockCarryOrgPause = jest.fn(async (..._a: any[]) => [] as string[]);
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), carryOrgPauseToMembers: (...a: any[]) => mockCarryOrgPause(...a) }));
 jest.mock('../services/resendService', () => ({ resendService: { sendEmail: mockSendEmail } }));
 jest.mock('../services/subscriptionService', () => ({
   getUserSubscriptionType: jest.fn(() => Promise.resolve(mockSubscriptionType)),
@@ -949,6 +955,56 @@ describe('Organization routes', () => {
     });
   });
 
+  describe('ENG-3401: leaving, removal and deletion carry an active org outreach pause onto the people', () => {
+    beforeEach(() => {
+      mockOrgs['org-1'] = { orgId: 'org-1', name: 'Test Org', ownerUserId: 'user-1' };
+      mockUsers['user-1'].orgId = 'org-1';
+      mockUsers['user-1'].orgRole = 'owner';
+      mockUsers['user-2'].orgId = 'org-1';
+      mockUsers['user-2'].orgRole = 'member';
+      mockCarryOrgPause.mockReset().mockResolvedValue([]);
+    });
+
+    it.each([
+      ['a member leaving', () => { mockUser = mockUsers['user-2']; return request(app).post('/api/org/org-1/leave'); }, ['user-2'], 'left', 'user-2'],
+      ['an owner removing a member', () => request(app).delete('/api/org/org-1/members/user-2'), ['user-2'], 'removed', 'user-1'],
+      ['an owner deleting the org', () => request(app).delete('/api/org/org-1'), ['user-1', 'user-2'], 'org_deleted', 'user-1'],
+    ] as const)('%s: carried first, with who did it', async (_n, go, people, why, actor) => {
+      const res = await go();
+      expect(res.status).toBe(200);
+      expect(mockCarryOrgPause).toHaveBeenCalledTimes(1);
+      const [orgId, ids, who, reason] = mockCarryOrgPause.mock.calls[0];
+      expect([orgId, [...ids].sort(), reason]).toEqual(['org-1', [...people], why]);
+      expect(who).toEqual(expect.objectContaining({ userId: actor, kind: 'human', via: 'session' }));
+    });
+
+    it.each([
+      ['a member leaving', () => { mockUser = mockUsers['user-2']; return request(app).post('/api/org/org-1/leave'); }],
+      ['an owner removing a member', () => request(app).delete('/api/org/org-1/members/user-2')],
+      ['an owner deleting the org', () => request(app).delete('/api/org/org-1')],
+    ] as const)('%s: when the pause cannot be carried, 503 and nothing changes', async (_n, go) => {
+      mockCarryOrgPause.mockRejectedValue(new Error('dynamo down'));
+      const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      const res = await go();
+      error.mockRestore();
+      expect(res.status).toBe(503);
+      expect(res.body.code).toBe('outreach_pause_unverified');
+      expect(mockUsers['user-2'].orgId).toBe('org-1');
+      expect(mockUsers['user-1'].orgId).toBe('org-1');
+      expect(mockOrgs['org-1']).toBeDefined();
+    });
+
+    it('a refused departure (only owner, not a member, not allowed) carries nothing', async () => {
+      expect((await request(app).post('/api/org/org-1/leave')).status).toBe(409); // the only owner
+      mockUser = mockUsers['user-2'];
+      expect((await request(app).delete('/api/org/org-1')).status).toBe(403);
+      mockUsers['outsider'] = { userId: 'outsider', email: 'out@example.com' };
+      mockUser = mockUsers['outsider'];
+      expect((await request(app).post('/api/org/org-1/leave')).status).toBe(400);
+      expect(mockCarryOrgPause).not.toHaveBeenCalled();
+    });
+  });
+
   describe('DELETE /api/org/:orgId - delete org', () => {
     beforeEach(() => {
       mockOrgs['org-1'] = {
@@ -973,6 +1029,23 @@ describe('Organization routes', () => {
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
       expect(mockOrgs['org-1']).toBeUndefined();
+    });
+
+    it('ENG-3401: deletes the organisation\'s reply-stop rows too; a failure there is logged and the deletion still answers 200; refused deletions touch nothing', async () => {
+      mockDeleteScopeStops.mockReset().mockResolvedValue(3);
+      expect((await request(app).delete('/api/org/org-1')).status).toBe(200);
+      expect(mockDeleteScopeStops).toHaveBeenCalledWith('org:org-1');
+      mockOrgs['org-1'] = { orgId: 'org-1', name: 'Test Org', ownerUserId: 'user-1' };
+      const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      mockDeleteScopeStops.mockRejectedValue(new Error('down'));
+      expect((await request(app).delete('/api/org/org-1')).status).toBe(200);
+      expect(error).toHaveBeenCalled();
+      error.mockRestore();
+      mockDeleteScopeStops.mockReset();
+      mockOrgs['org-1'] = { orgId: 'org-1', name: 'Test Org', ownerUserId: 'user-1' };
+      mockUser = mockUsers['user-2'];
+      expect((await request(app).delete('/api/org/org-1')).status).toBe(403);
+      expect(mockDeleteScopeStops).not.toHaveBeenCalled();
     });
 
     describe('with a hot-lead call number', () => {

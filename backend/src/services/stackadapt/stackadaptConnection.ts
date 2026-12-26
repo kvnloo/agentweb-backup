@@ -45,16 +45,16 @@ export async function teammateStackAdaptConnections(
   if (!callerOrgId) return [];
   const usable: ConnectedAccountWithUser[] = [];
   for (const account of teammates) {
-    if (orgIdOf(account) !== callerOrgId) continue;
+    if (orgIdOf(account) !== callerOrgId || account.sharedWithOrg !== true) continue;
     const connector = await userDb.getUserByIdConsistent(ownerOf(account, callerUserId));
     if (connector?.orgId === callerOrgId) usable.push(account);
   }
   return usable;
 }
 
-export async function resolveStackAdapt(userId: string): Promise<ResolvedStackAdapt> {
+export async function resolveStackAdapt(userId: string, validatedAccount?: ConnectedAccountWithUser): Promise<ResolvedStackAdapt> {
   if (!userId) return { ok: false, reason: 'not_connected', message: STACKADAPT_NOT_CONNECTED };
-  const all = (await getAccountsWithOwnerIncludingOrgShared(userId)).filter((a) => a.platform === STACKADAPT_PLATFORM);
+  const all = (validatedAccount ? [validatedAccount] : await getAccountsWithOwnerIncludingOrgShared(userId)).filter((a) => a.platform === STACKADAPT_PLATFORM);
   let account = all.find((a) => ownerOf(a, userId) === userId);
   // The caller's own row counts only for the org it was connected for (or no org, while they have none), read
   // consistently: after leaving or switching org it is that org's connection, not theirs to keep using.
