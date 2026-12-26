@@ -353,6 +353,21 @@ describe('GTM plan and work items in one call', () => {
       expect(await run(NAMES[2], { title: 'Go to market', phases: [{ title: 'Launch' }, { title: 'Grow' }] })).not.toHaveProperty('phase_id');
     });
 
+    it.each([
+      ['does not give back a phase ID that is not in the plan', 'gone', undefined],
+      ['names an existing phase of the plan', 'phase-1', 'phase-1'],
+    ])('%s (ENG-3846)', async (_label, phase_id, named) => {
+      const args = { plan_id: 'plan-1', phases: [{ phase_id, work_items: [{ title: 'a' }] }] };
+      mockMcpFetch.mockResolvedValueOnce({ success: true, data: withPhase }).mockRejectedValueOnce(new Error('Phase not found'));
+      const thrown = await run(NAMES[2], args);
+      expect(thrown).toMatchObject({ status: 'failed', error: 'Phase not found', plan_id: 'plan-1', plan: withPhase });
+      expect(thrown.phase_id).toBe(named);
+      mockMcpFetch.mockResolvedValueOnce({ success: true, data: withPhase }).mockResolvedValueOnce({ success: false });
+      const answered = await run(NAMES[2], args);
+      expect(answered).toMatchObject({ status: 'failed', plan_id: 'plan-1' });
+      expect(answered.phase_id).toBe(named);
+    });
+
     it('still throws when the plan itself is refused, because nothing was made', async () => {
       mockMcpFetch.mockRejectedValueOnce(new Error(refusal));
       await expect(run(NAMES[2], { title: 'Go to market', phases })).rejects.toThrow(refusal);
@@ -365,7 +380,10 @@ describe('GTM plan and work items in one call', () => {
     ['a work item date that does not exist', { title: 'P', phases: [{ title: 'One' }, { phase_id: 'x', work_items: [{ title: 'a' }, { title: 'b', dueDate: '2027-02-30' }] }] }, 'phases[1].work_items[1]: dueDate must be'],
     ['a plan contact that is not an email address', { plan_id: 'plan-1', dri: 'Jane' }, 'emma_create_gtm_plan: dri must be an email address'],
     ['a work item contact that is not an email address', { title: 'P', phases: [{ title: 'One', work_items: [{ title: 'a', dri: 'Jane' }] }] }, 'phases[0].work_items[0]: dri must be an email address'],
-  ])('refuses %s before anything is sent (ENG-3840)', async (_label, args, message) => {
+    ['a phase without a title', { title: 'P', phases: [{ title: 'One' }, { work_items: [{ title: 'a' }] }] }, 'emma_create_gtm_plan phases[1]: title is required.'],
+    ['a phase with an empty title', { title: 'P', phases: [{ title: ' ' }] }, 'phases[0]: title is required and cannot be empty.'],
+    ['a work item without a title', { title: 'P', phases: [{ title: 'One', work_items: [{ title: 'a' }, { description: 'b' }] }] }, 'phases[0].work_items[1]: title is required.'],
+  ])('refuses %s before anything is sent (ENG-3840, ENG-3846)', async (_label, args, message) => {
     await expect(run(NAMES[2], args)).rejects.toThrow(message);
     expect(mockMcpFetch).not.toHaveBeenCalled();
   });
