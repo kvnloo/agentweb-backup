@@ -385,7 +385,9 @@ export function validateXAdsWriteShape(args: any, currency: string, media: boole
           for (const v of stringList(t.locations, 'targeting.locations', 2000, /^[a-f0-9]{16}$/)) targeting.push({ targeting_type: 'LOCATION', targeting_value: v });
         }
         if (t.keywords !== undefined) {
-          for (const v of stringList(t.keywords, 'targeting.keywords', 100, /^[^\n]{1,80}$/)) targeting.push({ targeting_type: 'BROAD_KEYWORD', targeting_value: v.trim() });
+          // ENG-3783: trimmed before the check, so a blank keyword is refused and " shoes " is the same keyword as "shoes".
+          const keywords = Array.isArray(t.keywords) ? t.keywords.map((k: unknown) => (typeof k === 'string' ? k.trim() : k)) : t.keywords;
+          for (const v of stringList(keywords, 'targeting.keywords', 100, /^[^\n]{1,80}$/)) targeting.push({ targeting_type: 'BROAD_KEYWORD', targeting_value: v });
         }
         if (t.follower_lookalike_user_ids !== undefined) {
           for (const v of stringList(t.follower_lookalike_user_ids, 'targeting.follower_lookalike_user_ids', 100, NUMERIC_ID)) {

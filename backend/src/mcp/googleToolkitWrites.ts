@@ -33,6 +33,7 @@
  * the account currency's minor-unit precision (more precision than the currency has is
  * refused, not rounded) and echoed as both.
  */
+import { trackingMessageForZoma, ZOMA_NO_TRACKING_OVERRIDE } from '../services/googleAdsTrackingPreflight';
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, SPEND_CEILING_RAISE_PATH, type MetaSpendCeilingPolicy, type MetaSpendCeilingVerdict } from '../services/agentMode/metaSpendCeiling';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
@@ -959,7 +960,8 @@ function refuseRemoved(noun: string, ...states: Array<{ status?: string } | null
 
 const failedResult = (step: string, result: any) => ({
   status: 'FAILED', success: false, failed_step: step,
-  message: String(result?.error || result?.message || 'Google Ads did not apply the change.'),
+  message: trackingMessageForZoma(String(result?.error || result?.message || 'Google Ads did not apply the change.'))
+    + (result?.reason === 'tracking_preflight' ? ` ${ZOMA_NO_TRACKING_OVERRIDE}` : ''),
   ...(result?.errorCode ? { errorCode: result.errorCode } : {}),
   ...(result?.authError ? { authError: true } : {}),
   ...(result?.code ? { code: result.code } : {}),

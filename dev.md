@@ -1,3 +1,52 @@
+## ENG-3791: a new part in the signed Zoma sign-up link needs two deploys (2026-12-26)
+
+`readSignupIntent` refuses any link with a segment it does not know, so a server without the change tells people "This sign-up link has expired". Old and new servers run side by side during a deploy, and links live for an hour, so a rollback has the same effect.
+
+Teach the server to read the new segment first, and add it to links in a later deploy. ENG-3791 does the first half for "who picked Zoma" (`c` plus one letter, accepted and ignored); #4958 does the second.
+
+## ENG-3787: AgentSuite reply claims refuse malformed requests (2026-12-26)
+
+`POST /api/agentsuite/claim` (still off: `SLACK_START_PROVISION_ENABLED`) answers 400 when `channel`, `ts` or `agent` is not text or is blank, or when `ttlMs` is not a number. Send the Slack `ts` as text: as a number it loses its trailing zeros and names another message. Before, a bad `ttlMs` made a claim that never held, and a blank field got no answer.
+
+## ENG-3778: Zoma refuses a true/false argument sent as text (2026-12-26)
+
+Some clients send `confirm: "true"` as text. Every tool read that as "not confirmed" and answered with a new preview each time, so the change was never made and the agent couldn't tell why. The gateway (`mcp/metaToolkitGateway.ts`) now refuses `confirm`, `confirm_in_use`, `update_only` and `include_inactive` when they are anything else than true or false, before anything is read, sent or billed. It doesn't convert the text, so text never confirms a change. `"false"`, `0`, `"0"` and an empty text pass as before: every tool reads them as not set.
+
+## ENG-3782: a LinkedIn exclusion facet given twice lost its first values (2026-12-26)
+
+`resolveTargetingCriteria` (`backend/src/services/linkedInAdsService.ts`) turns the flat `targeting_exclude` list into one map per facet. A second entry with the same facet replaced the first, while the Zoma preview showed both. The values are now merged. The raw `targeting_criteria` form with an `or` list had the same fault. `targeting_include` is different on purpose: each entry is its own condition and all must match, so a repeated facet there stays two conditions.
+
+## ENG-3783: a blank or repeated X targeting keyword passed the check (2026-12-26)
+
+`x_ads_write` LINE_ITEM CREATE (`backend/src/mcp/xAdsToolkitWrites.ts`) checked keywords and removed duplicates before trimming them, so `"  "` went to X as an empty keyword and `"shoes"` plus `" shoes "` as two. Targeting is one batch after the line item is created, so one refused keyword can leave the line item without any targeting. Keywords are now trimmed first. How X answers such a batch was not tried.
+
+## ENG-3780: a wrong expiresAt no longer creates an unusable or endless API key (2026-12-26)
+
+- `POST /api/v1/agent/api-keys` stored any `expiresAt`. Text that isn't a date, a number or a past date gave a key that
+  answered 401 from the first call; `0` and `""` gave a key without an expiry. Now 400, as on the admin route.
+- Both routes use `checkExpiresAt` (`routes/agentApi.ts`). Leaving it out, or `null`, still means no expiry.
+
+## ENG-3779: Zoma's Google and YouTube tracking block no longer names an override it refuses (2026-12-26)
+
+- The tracking check's block message (`googleAdsTrackingPreflight.ts`) is written for Emma. Zoma passes it through
+  `trackingMessageForZoma`, which leaves out the advice only Emma can act on. Emma's message is unchanged.
+
+## ENG-3776: the landing page check connects to the address it checked (2026-12-26)
+
+- `fetchHtmlFollowingRedirects` (`googleAdsTrackingPreflight.ts`) passes the checked address of each hop to `get`, and the
+  Google and Meta checks connect to it. Before, the request looked the address up again and could get another one.
+- `pinnedLookup` in `utils/ssrfGuard.ts` is the axios `lookup` for that; the three copies of it there use it too.
+- `emma/impl/htmlTools.ts`, `services/pdfRenderService.ts` and `routes/crm.ts` still use `assertPublicHostname`.
+
+## ENG-3774: checking a landing page for its tracking tag can't hold up the server (2026-12-26)
+
+- `detectMetaPixels`, `stripInertJavaScript` (`metaTrackingPreflight.ts`) and `detectTrackingSnippets`
+  (`googleAdsTrackingPreflight.ts`) took time that grew with the square of the page's length on unclosed tags,
+  comments and brackets, and on a long line of code. They now grow with the length only.
+- `backend/src/utils/htmlScan.ts` has the shared search functions. Use them instead of `/<tag[\s\S]*?<\/tag>/g`
+  on a page someone else wrote.
+- Similar patterns are still in the CRM, sequences and admin routes that read a customer's page.
+
 ## ENG-3770: the sign-in routes answer when a database call fails (2026-12-26)
 
 - `GET /oauth/authorize` and `POST /oauth/authorize/decision` (`backend/src/mcp/oauth/oauthRoutes.ts`) are async, and
