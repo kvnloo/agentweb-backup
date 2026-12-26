@@ -107,7 +107,7 @@ export interface ScoreboardRow {
   writes7d: Record<ZomaWriteKind, number> & { total: number };
   active7d: boolean;
   firstAdLive?: FirstAdLive;
-  /** CONFIRMED go-live approvals in the window not yet proven by the provider check. */
+  /** CONFIRMED Meta and Google go-live approvals in the window not yet proven by the provider check. */
   goLiveApprovalsAwaitingProof: number;
 }
 
@@ -149,7 +149,8 @@ export async function buildZomaScoreboard(deps: ScoreboardDeps = defaultScoreboa
     for (const e of ok) { writes7d[classifyZomaWrite(e)] += 1; writes7d.total += 1; }
     const excluded: ScoreboardExclusion | undefined =
       accountFlag(user.email, user.isAdmin) ?? (zomaLeadClassification(user.zomaAdsExperience) === ZOMA_PAL ? ZOMA_PAL : undefined);
-    const approvals = ok.filter((e) => classifyZomaWrite(e) === 'approve').length;
+    // Only platforms the first-ad check can read: an X or LinkedIn approval would wait for its proof forever.
+    const approvals = ok.filter((e) => classifyZomaWrite(e) === 'approve' && platformOf(e)).length;
     return {
       userId: user.userId,
       email: user.email,
