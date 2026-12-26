@@ -5129,6 +5129,8 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    // ENG-3852: any other value, such as "deactivate", used to unfreeze the account.
+    if (args?.action !== 'freeze' && args?.action !== 'unfreeze') throw new Error('freeze_user_account: action must be "freeze" or "unfreeze". Nothing was changed.');
     const path = args.action === 'freeze'
       ? `/api/admin/users/${encodeURIComponent(args.user_id)}/deactivate`
       : `/api/admin/users/${encodeURIComponent(args.user_id)}/reactivate`;
