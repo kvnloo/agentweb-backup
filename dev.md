@@ -1,3 +1,19 @@
+## ENG-3803: zoma_usage tells the truth about the plan (2026-12-26)
+
+- When Stripe can't be read, `zoma_usage` says that the plan could not be checked (`check_failed: true`), as `zoma_status` does. Before, a paying customer read "not started".
+- Without a running plan, and during the trial, there is no overage line and `overage_cents` is 0. Stripe doesn't bill usage recorded during a trial.
+- Stripe keeps the last billing period on a cancelled subscription. `usagePeriod` uses a subscription's period only while the plan runs, otherwise the UTC month.
+
+## ENG-3806: the weekly Zoma email counted an expired copy of an ad account as an unread account (2026-12-26)
+
+- One ad account can be saved more than once for a user (an old record, a teammate's shared copy). `getAdsWeeks` in `mcp/zomaWeeklyReport.ts` reads it once, through a copy whose login works.
+- A copy with an expired login now counts as "could not be read" only when no copy of that ad account id works, and once per ad account, not per saved row.
+
+## ENG-3805: the "Next step" block of a Zoma answer starts with a line break (2026-12-26)
+
+- Zoma sends the result and the next step as two text blocks. Hermes joins the blocks of a failed call with nothing between them (`_error_result_text`), so a reconnect link ended in `auth_type=rerequestNext`.
+- `toolResultContent` in `routes/metaToolkit.ts` now starts the second block with a line break. Don't trim it: a client that joins with a line break only shows an empty line.
+
 ## ENG-3802: a new A/B test is confirmed only with its campaigns (2026-12-26)
 
 - The read-back of a new A/B test or lift study compared only the names and percentages of the cells. It now also compares the campaigns, and a mismatch names the cells.
