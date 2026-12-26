@@ -73,6 +73,9 @@ function linkBase(baseHref: string | undefined, pageUrl: string): string {
   }
 }
 
+/** A host in a message. DNS allows 253 characters; a longer one can never resolve and would push the reason out of a length-limited answer (ENG-3849). */
+function brief(host: string): string { return host.length > 270 ? `${host.slice(0, 100)}...` : host; }
+
 function siteHost(hostname: string): string { return hostname.startsWith('www.') ? hostname.slice(4) : hostname; }
 function isSameSite(url: URL, host: string): boolean { return siteHost(url.hostname) === host; }
 
@@ -206,7 +209,7 @@ export async function crawlWebsiteLinks(
       });
       if (reply.status === 429 || reply.status >= 500) {
         robotsUnavailable = true;
-        robotsError ??= `robots.txt for ${url.origin} returned HTTP ${reply.status}`;
+        robotsError ??= `robots.txt for ${brief(url.origin)} returned HTTP ${reply.status}`;
         robotsByOrigin.set(url.origin, null);
         return false;
       }
@@ -221,8 +224,8 @@ export async function crawlWebsiteLinks(
       if (error instanceof ScanDeadlineError) throw error;
       robotsUnavailable = true;
       robotsError ??= dnsFailure
-        ? `robots.txt for ${url.origin} was unavailable because the host ${url.hostname} could not be resolved (DNS lookup failed)`
-        : `robots.txt for ${url.origin} could not be fetched (${(error instanceof Error ? error.message : String(error)).slice(0, 160)})`;
+        ? `robots.txt for ${brief(url.origin)} was unavailable because the host ${brief(url.hostname)} could not be resolved (DNS lookup failed)`
+        : `robots.txt for ${brief(url.origin)} could not be fetched (${(error instanceof Error ? error.message : String(error)).slice(0, 160)})`;
       robotsByOrigin.set(url.origin, null);
       return false;
     }
@@ -289,7 +292,7 @@ export async function crawlWebsiteLinks(
           // (ENOTFOUND) or a bare SSRF throw (EAI_AGAIN) — either way the model never learned why.
           const seed = new URL(start);
           robotsUnavailable = true;
-          robotsError ??= `robots.txt for ${seed.origin} was unavailable because the host ${seed.hostname} could not be resolved (DNS lookup failed)`;
+          robotsError ??= `robots.txt for ${brief(seed.origin)} was unavailable because the host ${brief(seed.hostname)} could not be resolved (DNS lookup failed)`;
         }
         if (requestedUrl !== start) checked.add(requestedUrl);
         const message = error instanceof Error ? error.message : 'Request failed';

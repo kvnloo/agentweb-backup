@@ -148,6 +148,17 @@ describe('siteLinkCrawlerService', () => {
     });
   });
 
+  it('keeps the reason of a failed scan readable when the host name is too long for DNS (ENG-3849)', async () => {
+    const dead = fakeDeps({});
+    dead.deps.resolvePinned = async () => { throw new SsrfBlockedError('DNS lookup failed: ENOTFOUND'); };
+    const reason = async (host: string) => (await crawlWebsiteLinks(`https://${host}/`, {}, dead.deps)).robotsError ?? '';
+    const long = await reason(`${'a'.repeat(900)}.com`);
+    expect(long).toContain('could not be resolved (DNS lookup failed)');
+    expect(long.length).toBeLessThan(800);
+    const allowed = `${`${'b'.repeat(60)}.`.repeat(4)}test`; // 248 characters, still a valid host: shown in full
+    expect(await reason(allowed)).toContain(`the host ${allowed} could not be resolved`);
+  });
+
   it('deduplicates cycles and reports a loud max-pages truncation', async () => {
     const { deps, calls } = fakeDeps({
       'GET https://site.test/robots.txt': { status: 404 },
