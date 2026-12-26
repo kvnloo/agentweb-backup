@@ -109,14 +109,21 @@ mcpToolRegistry.register({
     if (created?.success !== true || !object(article) || ![article.title, article.description, article.heroImageUrl, article.htmlUrl].every(text)) {
       return failed('Article creation did not return the required publication assets.', { ...draft, result: created });
     }
-    const withdrawn = await publishWithdrawnMidFlight(context);
-    if (withdrawn) return jsonResult({ ...withdrawn, preview_url: article.htmlUrl });
-    const published: any = await mcpFetch({
-      method: 'POST', path: '/api/emma/publish-blog-article', context: ctx(context),
-      body: { title: article.title, description: article.description, hero_image_url: article.heroImageUrl,
-        blog_html_url: article.htmlUrl, status: 'published', ...select(args, ['author', 'categories']) },
-    });
-    return publicationResult(published, { preview_url: article.htmlUrl, title: article.title });
+    const made = { preview_url: article.htmlUrl, title: article.title };
+    try {
+      const withdrawn = await publishWithdrawnMidFlight(context);
+      if (withdrawn) return jsonResult({ ...withdrawn, preview_url: article.htmlUrl });
+      const published: any = await mcpFetch({
+        method: 'POST', path: '/api/emma/publish-blog-article', context: ctx(context),
+        body: { title: article.title, description: article.description, hero_image_url: article.heroImageUrl,
+          blog_html_url: article.htmlUrl, status: 'published', ...select(args, ['author', 'categories']) },
+      });
+      return publicationResult(published, made);
+    } catch (error) {
+      // ENG-3839: the article is written and paid for by now, and may be live, so the answer must name it. Still thrown, because the outside
+      // publish gate decides from the error whether the same call may be made again; the registry turns it into the answer.
+      throw Object.assign(error as Error, { made: { url: null, ...made } });
+    }
   },
 });
 
