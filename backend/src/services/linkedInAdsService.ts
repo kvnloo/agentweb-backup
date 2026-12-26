@@ -4,7 +4,7 @@ import { buildUtmSpec, mergeUtmIntoUrl, readUtmKeys } from '../utils/adUtm';
 import { currentLinkedInRequestTimeout } from './linkedInRequestTimeout';
 
 const LI_API_BASE = 'https://api.linkedin.com';
-const LI_API_VERSION = INTEGRATION_CONFIG.linkedinAds.apiVersion; // e.g. '202603'
+const LI_API_VERSION = INTEGRATION_CONFIG.linkedinAds.apiVersion;
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
