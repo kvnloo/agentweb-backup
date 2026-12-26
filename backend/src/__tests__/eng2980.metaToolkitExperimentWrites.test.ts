@@ -293,3 +293,25 @@ describe('ENG-3596 checks against the account\'s studies', () => {
     else await expect(result).rejects.toThrow('A study must run 4 to 90 days (end_time - start_time).');
   });
 });
+
+// ENG-3807: a study that was cancelled before its end_time kept its campaigns "already in study".
+describe('ENG-3807 a cancelled study', () => {
+  const study = (id: string, campaign: string, canceled?: boolean) => ({
+    id, end_time: iso(NOW_S + 20 * DAY), ...(canceled ? { canceled_time: iso(NOW_S - DAY) } : {}), cells: { data: [{ campaigns: { data: [{ id: campaign }] } }] },
+  });
+
+  it('does not block its campaigns, and a study that still runs does', async () => {
+    const { deps, graph } = makeDeps({ studies: [study('700', '11', true), study('701', '12', true), study('702', '12')] });
+    const res: any = await runMetaExperimentWriteTool('ads_experiment_check_eligibility', 'u1', '123', { campaign_ids: ['11', '12'] }, deps);
+    expect(res.campaigns.map((c: any) => [c.campaign_id, c.eligible, c.reasons])).toEqual([
+      ['11', true, []],
+      ['12', false, ['Campaign is already in study 702.']],
+    ]);
+    expect(graph.mock.calls.find((c) => c[3] === 'act_123/ad_studies')![4].fields).toContain('canceled_time');
+  });
+
+  it.each(['ads_experiment_abtest_create_test', 'ads_experiment_lift_create_test'] as const)('%s can use its campaigns again', async (tool) => {
+    const { deps } = makeDeps({ studies: [study('700', '11', true)] });
+    await expect(runMetaExperimentWriteTool(tool, 'u1', '123', createArgs, deps)).resolves.toMatchObject({ status: 'PREVIEW' });
+  });
+});

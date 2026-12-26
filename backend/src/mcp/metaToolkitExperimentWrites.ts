@@ -272,12 +272,14 @@ export async function runMetaExperimentWriteTool(
       seen.add(next); after = next;
     }
   };
-  /** Campaigns already in a running or scheduled study on this account. */
+  /** Campaigns already in a running or scheduled study on this account; a cancelled one doesn't count. */
   const campaignsInStudies = async () => {
     const nowS = Math.floor(deps.now() / 1000);
     const busy = new Map<string, string>();
-    for await (const studies of studyPages('id,end_time,cells{campaigns}')) {
+    for await (const studies of studyPages('id,end_time,canceled_time,cells{campaigns}')) {
       for (const s of list(studies)) {
+        // ENG-3807: a cancelled study may keep its planned end_time.
+        if (s?.canceled_time) continue;
         const end = Date.parse(String(s?.end_time ?? '')) / 1000;
         if (Number.isFinite(end) && end <= nowS) continue;
         for (const cell of list(s?.cells)) for (const camp of list(cell?.campaigns)) busy.set(String(camp?.id ?? camp), String(s.id));
