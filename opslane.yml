@@ -61,7 +61,8 @@ verify_setup:
     GET /v25.0/act_<id>/campaigns?fields=id&..., so when the app's answer has it, that read was made.
     When that read fails, the answer has `campaign_ids_not_checked` instead. In run 3402 the answer had
     `campaign_ids_not_in_account` while the twin's filtered request list was empty.
-    MCP (POST /mcp, Streamable HTTP): send initialize first, then put the mcp-session-id response
+    MCP (POST /mcp, Streamable HTTP): send initialize alone first (never in one batch
+    with a call: that answers 404 "Session not found", run 3748), then put the mcp-session-id response
     header on every later request of that session (without it the app answers 404). Authenticate with
     an aw_ API key, or Bearer MCP_ACCESS_TOKEN for internal loopback calls.
     Tools named emma_... (emma_create_landing_page, emma_find_leads and so on) exist only on this MCP server.
