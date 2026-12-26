@@ -180,7 +180,7 @@ export function rememberTokenOutcome(outcomes: Map<string, { exp: number; outcom
 export function replayTokenOutcome(outcomes: Map<string, { exp: number; outcome: any }>, token: string, now: number): any | null {
   for (const [t, v] of outcomes) if (v.exp <= now) outcomes.delete(t);
   const hit = outcomes.get(token);
-  return hit ? { ...hit.outcome, replayed: true, note: 'This preview_token was already confirmed; this is the outcome of that confirm. Nothing new was sent.' } : null;
+  return hit ? { ...hit.outcome, replayed: true, note: 'This preview_token was already confirmed; this is the outcome of that confirm. Nothing new was sent, and the current state was not read: read the object if it may have changed since.' } : null;
 }
 
 /** The PREVIEW response every provider returns for an unconfirmed call. */

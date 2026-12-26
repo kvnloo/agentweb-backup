@@ -98,7 +98,7 @@ it.each([
   const first = await confirm();
   expect(first).toMatchObject({ verification: 'CONFIRMED', id });
   expect(counts()).toEqual(once);
-  expect(await confirm()).toMatchObject({ verification: 'CONFIRMED', id, replayed: true });
+  expect(await confirm()).toMatchObject({ verification: 'CONFIRMED', id, replayed: true, note: expect.stringContaining('the current state was not read') });
   expect(counts()).toEqual(once);
 });
 
