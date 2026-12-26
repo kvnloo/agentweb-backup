@@ -1,6 +1,8 @@
 /** ENG-3401: which reply in a Gmail mailbox may mark a person do-not-contact. */
 jest.mock('../bounceSuppression', () => ({ suppressAddress: jest.fn() }));
 jest.mock('../outreachStop', () => ({ markOutreachStop: jest.fn() }));
+const mockNotifyHubSpot = jest.fn();
+jest.mock('../hubspotActivitySync', () => ({ notifyHubSpotActivity: (...a: unknown[]) => mockNotifyHubSpot(...a) }));
 let outreachIds: Set<string>;
 const mockIsOutreach = jest.fn();
 jest.mock('../outreachStopStore', () => ({ isOutreachSent: (...a: any[]) => mockIsOutreach(...a) }));
@@ -41,6 +43,18 @@ describe('sweepGmailOptOuts', () => {
     expect(suppress).toHaveBeenCalledWith({ userId: 'u1' }, PAT, { reason: 'opted-out', note: expect.stringContaining('r1'), askedAt: '2026-12-17T01:00:00Z' });
   });
 
+  it.each([
+    ["Out of office? Your phones are not", "Re: Out of office? Your phones are not"],
+    ["Automated reply tools that sound human", "Re: Automated reply tools that sound human"],
+    ["Auto-reply templates for sales", "RE: Auto-reply templates for sales"],
+    ["Autoreply that books meetings", "Re: Autoreply that books meetings"],
+    ["Out of the office this summer?", "Re: Out of the office this summer?"],
+  ])('ENG-3401 AR R4-M1: an unsubscribe reply to outreach titled %j (reply subject %j) is read and marked', async (ours, subject) => {
+    const sent = { 'out-1@mail.gmail.com': { ...SENT['out-1@mail.gmail.com'], subject: ours } };
+    expect(await run(provider([reply({ subject })], sent))).toMatchObject({ replies: 1, optOuts: 1 });
+    expect(suppress).toHaveBeenCalledTimes(1);
+  });
+
   it('in detect mode counts the same reply and marks nobody; after a switch to mark it is handled', async () => {
     const seen = new Set<string>();
     const p = provider([reply()]);
@@ -66,7 +80,7 @@ describe('sweepGmailOptOuts', () => {
     expect(suppress).not.toHaveBeenCalled();
   });
 
-  it.each([['an automatic reply', { 'auto-submitted': 'auto-replied' }], ['list mail', { 'list-id': '<news.acme.com>' }], ['bulk mail', { precedence: 'bulk' }]])('%s costs no lookup and its body is never fetched', async (_why, extra) => {
+  it.each([['an automatic reply', { 'auto-submitted': 'auto-replied' }], ['list mail', { 'list-id': '<news.acme.com>' }], ['Google Group mail', { precedence: 'list' }]])('%s costs no lookup and its body is never fetched', async (_why, extra) => {
     const p = provider([reply({ headers: { 'in-reply-to': '<out-1@mail.gmail.com>', ...extra } })]);
     expect(await run(p)).toMatchObject({ scanned: 1, replies: 0 });
     expect(p.getSentRecipients).not.toHaveBeenCalled();
@@ -127,22 +141,50 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
     ['a question', 'Who are you?', 'replied'], ['a later time', 'Not interested right now, ask me in March', 'replied'], ['a clear no', 'No thanks', 'not_interested'],
   ])('%s stops automated outreach', async (_n, bodyText, kind) => {
     expect(await sweep(provider([reply({ bodyText })], OURS))).toMatchObject({ outreachReplies: 1, stopped: 1, flagged: 0, complete: true });
-    expect(stop).toHaveBeenCalledWith('u1', PAT, { receivedAt: AT, kind, replyId: 'r1' });
+    // B1-S: the row also keeps where the reply came in (the mailbox, by Gmail) and the classifier that let it count
+    expect(stop).toHaveBeenCalledWith('u1', PAT, { receivedAt: AT, kind, replyId: 'r1', channel: 'gmail', viaAccount: 'me@gmail.com', classifierVersion: 'v2-2026-12' });
     expect(suppress).not.toHaveBeenCalled();
   });
 
-  it('a clear request and a bare "stop" are do-not-contact; while that reader does not mark, the person is at least kept out', async () => {
+  it('a clear request and a bare "stop" are do-not-contact, and also kept as a request to stop (r1 A1: do-not-contact marks the owner\'s rows only); while that reader does not mark, the person is kept out as a request to stop (B1-S test 1)', async () => {
     for (const bodyText of ['Unsubscribe', 'Stop']) {
       jest.clearAllMocks();
-      expect(await sweep(provider([reply({ bodyText })], OURS))).toMatchObject({ stops: 1, flagged: 2, stopped: 0 });
+      expect(await sweep(provider([reply({ bodyText })], OURS))).toMatchObject({ stops: 1, flagged: 2, stopped: 1, failed: 0 });
       expect(suppress).toHaveBeenCalledTimes(1);
-      expect(stop).not.toHaveBeenCalled();
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(stop).toHaveBeenCalledWith('u1', PAT, { receivedAt: AT, kind: 'asked_to_stop', replyId: 'r1', channel: 'gmail', viaAccount: 'me@gmail.com', classifierVersion: 'v2-2026-12' });
     }
     for (const mode of ['off', 'detect'] as const) {
       jest.clearAllMocks();
       await sweep(provider([reply({ bodyText: 'Stop' })], OURS), 'mark', mode);
       expect(suppress).not.toHaveBeenCalled();
-      expect(stop).toHaveBeenCalledWith('u1', PAT, { receivedAt: AT, kind: 'not_interested', replyId: 'r1' });
+      expect(stop).toHaveBeenCalledWith('u1', PAT, expect.objectContaining({ receivedAt: AT, kind: 'asked_to_stop', replyId: 'r1' })); // was not_interested before B1-S
+    }
+  });
+
+  it('r1 A1: with the stop setting off or at detect, a request that is do-not-contact writes no stop row (no change outside mark)', async () => {
+    for (const stopMode of ['off', 'detect'] as const) for (const bodyText of ['Unsubscribe', 'Stop']) {
+      jest.clearAllMocks();
+      const clear = bodyText === 'Unsubscribe'; // a bare "stop" is read only with the stop setting at mark
+      expect(await sweep(provider([reply({ bodyText })], OURS), stopMode)).toMatchObject({ optOuts: clear ? 1 : 0, flagged: clear ? 2 : 0, failed: 0 });
+      expect(suppress).toHaveBeenCalledTimes(clear ? 1 : 0);
+      expect(stop).not.toHaveBeenCalled();
+    }
+  });
+
+  it('r1 A1: the stop row of a request is written only once do-not-contact was; when it cannot be written, or do-not-contact could not, the reply is read again', async () => {
+    for (const bodyText of ['Unsubscribe', 'Stop']) {
+      jest.clearAllMocks();
+      const seen = new Set<string>();
+      suppress.mockResolvedValueOnce({ flagged: 0, failed: 1 }); // do-not-contact not written: no stop row either (as before)
+      expect(await sweep(provider([reply({ bodyText })], OURS), 'mark', 'mark', seen)).toMatchObject({ failed: 1, complete: false });
+      expect(stop).not.toHaveBeenCalled();
+      expect(seen.size).toBe(0);
+      stop.mockResolvedValueOnce({ stopped: 0, failed: 1 }); // do-not-contact written, the stop row not: the reply is read again
+      expect(await sweep(provider([reply({ bodyText })], OURS), 'mark', 'mark', seen)).toMatchObject({ failed: 1, complete: false, stopped: 0 });
+      expect(seen.size).toBe(0);
+      expect(await sweep(provider([reply({ bodyText })], OURS), 'mark', 'mark', seen)).toMatchObject({ failed: 0, stopped: 1, complete: true });
+      expect(seen.size).toBe(1);
     }
   });
 
@@ -222,10 +264,73 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
   it.each([
     ['an English automatic reply', 'Automatic reply: I am out of the office until Monday.'],
     ['a German one', 'Abwesenheitsnotiz\nIch bin bis Montag nicht im Büro.'],
-    ['"I\'m out of the office"', "Hi, I'm out of the office this week with limited access to email."],
-  ])('an absence notice known only by its text (%s, under a plain "Re:" subject, no header) stops nobody', async (_n, bodyText) => {
-    expect(await sweep(provider([reply({ bodyText, subject: 'Re: Idea' })], OURS))).toMatchObject({ outreachReplies: 0, stopped: 0 });
+    ['"this is an automated"', 'This is an automated message: I am away until Monday.'],
+  ])('ENG-3401 AR R3: an absence notice known only by its text (%s, plain "Re:" subject, no header) counts and stops: the agreed safe failure', async (_n, bodyText) => {
+    expect(await sweep(provider([reply({ bodyText, subject: 'Re: Idea' })], OURS))).toMatchObject({ outreachReplies: 1, stopped: 1 });
+  });
+
+  it.each([
+    ["Out of office? Your phones are not", "Re: Out of office? Your phones are not"],
+    ["Automated reply tools that sound human", "Re: Automated reply tools that sound human"],
+    ["Auto-reply templates for sales", "RE: Auto-reply templates for sales"],
+    ["Autoreply that books meetings", "Re: Autoreply that books meetings"],
+    ["Out of the office this summer?", "Re: Out of the office this summer?"],
+  ])('ENG-3401 AR R4-M1: a reply to outreach titled %j (reply subject %j) counts and the stop is recorded', async (ours, subject) => {
+    const sent = { 'out-1@mail.gmail.com': { ...OURS['out-1@mail.gmail.com'], subject: ours } };
+    expect(await sweep(provider([reply({ bodyText: 'Not interested', subject })], sent))).toMatchObject({ outreachReplies: 1, stopped: 1 });
+  });
+
+  it.each([
+    ['a Gmail vacation reply (Auto-Submitted, plain "Re:" subject)', { subject: 'Re: Idea', headers: { 'in-reply-to': '<out-1@mail.gmail.com>', 'auto-submitted': 'auto-replied' } }],
+    ['an Outlook automatic reply (subject and Auto-Submitted)', { subject: 'Automatic reply: Idea', headers: { 'in-reply-to': '<out-1@mail.gmail.com>', 'auto-submitted': 'auto-generated', 'x-auto-response-suppress': 'All' } }],
+    ['an Outlook automatic reply known only by its subject', { subject: 'Automatic reply: Idea' }],
+  ])('ENG-3401 AR R3: %s stops nobody, whatever its text says', async (_n, over) => {
+    expect(await sweep(provider([reply({ bodyText: 'I am away. Not interested, please stop.', ...over })], OURS))).toMatchObject({ outreachReplies: 0, stopped: 0 });
     expect(stop).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["R3", "Auto-reply: I'm not interested."],
+    ["R3", "Automatic reply. Please remove me."],
+    ["R3", "Auto reply: Please take me off your list"],
+    ["R3", "This is an automated email. Please stop."],
+    ["R3", "Auto-response: don't email me again"],
+    ["R3", "Autoreply - Not today."],
+    ["R3", "Automatic reply: Interested! Call me"],
+    ["R3", "Auto-reply: Hi Ana, sounds good"],
+    ["R3", "Automatic reply: who is this"],
+    ["R3", "Is this an auto-reply bot?"],
+    ["R3", "Not interested. Is this an auto-reply bot?"],
+    ["R3", "Please stop these auto-response emails"],
+    ["R3", "This is an automated email, right? Remove me."],
+    ["R3", "Auto-response: no thanks"],
+    ["R3", "Autoreply.\nJust kidding, call me Monday."],
+    ["R3", "Auto reply - nope, I am a human. Not interested."],
+    ["R3", "This is an automated message?? not interested"],
+  ])('ENG-3401 AR R3: a person\'s reply that types the label words counts and the stop is recorded (%s: %j)', async (_n, bodyText) => {
+    expect(await sweep(provider([reply({ bodyText, subject: 'Re: Idea' })], OURS))).toMatchObject({ outreachReplies: 1, stopped: 1 });
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['ENG-3401 AR: "not interested" that asks about auto-reply bots', 'Not interested. Is this an auto-reply bot?'],
+    ['ENG-3401 AR: a person complaining about auto-responses', 'Please stop these auto-response emails'],
+    ['ENG-3401 AR R2-m1: an opening line that asks', 'This is an automated email, right? Remove me.'],
+    ['ENG-3401 AR R2-m1: a label followed by a person\'s answer', 'Auto-response: no thanks'],
+    ['ENG-3401 AR R2-m1: "nope, I am a human"', 'Auto reply - nope, I am a human. Not interested.'],
+    ['ENG-3401 AR: Precedence: bulk alone (a ticket system or list tool on mail a person sent) is no proof', 'ok', { precedence: 'bulk' }],
+    ['ENG-3401 AR: X-Auto-Response-Suppress: All alone is no proof', 'ok', { 'x-auto-response-suppress': 'All' }],
+  ])('a person\'s reply counts and the stop is recorded: %s', async (_n, bodyText, headers: Record<string, string> = {}) => {
+    expect(await sweep(provider([reply({ bodyText, subject: 'Re: Idea', headers: { 'in-reply-to': '<out-1@mail.gmail.com>', ...headers } })], OURS))).toMatchObject({ outreachReplies: 1, stopped: 1 });
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['a person\'s own absence line with an answer (ENG-3401 AR edge 7)', "I'm out of the office until Jan 5, but yes, interested."],
+    ['the same sentence alone: no machine label and no header, so a person wrote it', "Hi, I'm out of the office this week with limited access to email."],
+  ])('a first-person "out of the office" in the text is a reply, and the stop rule records it (%s)', async (_n, bodyText) => {
+    expect(await sweep(provider([reply({ bodyText, subject: 'Re: Idea' })], OURS))).toMatchObject({ outreachReplies: 1, stopped: 1 });
+    expect(stop).toHaveBeenCalledTimes(1);
   });
 
   it('absence words only in the quoted history do not make a real reply an absence notice', async () => {
@@ -236,7 +341,7 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
     ['a colleague or assistant from another address', { from: 'asst@acme.com', fromHeaders: ['asst@acme.com'] }], ['a plus or alias address', { from: 'pat+x@acme.com', fromHeaders: ['pat+x@acme.com'] }],
     ['a stranger who got it forwarded', { from: 'eve@evil.example', fromHeaders: ['eve@evil.example'] }], ['a forged sender', { authenticationResults: AUTH.replace('dmarc=pass', 'dmarc=fail') }],
     ['an out of office with headers', { headers: { 'in-reply-to': '<out-1@mail.gmail.com>', 'auto-submitted': 'auto-replied' } }], ['an out of office known only by its subject', { subject: 'Abwesenheitsnotiz: Idea' }],
-    ['a ticket system', { headers: { 'in-reply-to': '<out-1@mail.gmail.com>', precedence: 'bulk' } }], ['a read receipt', { headers: { 'in-reply-to': '<out-1@mail.gmail.com>', 'content-type': 'multipart/report; report-type=disposition-notification' } }],
+    ['a read receipt', { headers: { 'in-reply-to': '<out-1@mail.gmail.com>', 'content-type': 'multipart/report; report-type=disposition-notification' } }],
     ['a bounce', { from: 'mailer-daemon@googlemail.com', fromHeaders: ['mailer-daemon@googlemail.com'] }], ['a spam-filter challenge from the filter', { from: 'verify@filter.example', fromHeaders: ['verify@filter.example'] }],
     ['list mail', { headers: { 'in-reply-to': '<out-1@mail.gmail.com>', 'list-id': '<x>' } }], ['a calendar answer to an invitation of ours', { subject: 'Accepted: Call', headers: { 'in-reply-to': '<invite@x>' } }], ['mail in Spam', { labelIds: ['SPAM'] }],
   ])('%s stops nobody', async (_n, over) => {
@@ -285,5 +390,46 @@ describe('replies to outreach (setting reply_stops_outreach_mode)', () => {
     stop.mockRejectedValue(new Error(`boom ${PAT}`));
     await sweep(provider([reply({ bodyText: 'secret words' })], OURS));
     expect(logged.join(' ')).not.toMatch(/pat@|secret/);
+  });
+});
+
+describe('HubSpot activity sync hook (a reply to recorded outreach is reported, fire-and-forget)', () => {
+  const OURS = { 'out-1@mail.gmail.com': { ...SENT['out-1@mail.gmail.com'], outreach: true } } as Record<string, any>;
+  const sweep = (p: any, stopMode: 'off' | 'detect' | 'mark' = 'mark') => sweepGmailOptOuts('u1', 'me@gmail.com', p, { after: new Date('2026-12-17T00:00:00Z'), mode: 'mark', stopMode, seen: new Set<string>() });
+  const flush = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)); };
+  beforeEach(() => (markOutreachStop as jest.Mock).mockResolvedValue({ stopped: 1, failed: 0 }));
+
+  it('an outreach reply is reported once: the authenticated sender, reply:gmail:<id>, its text and time', async () => {
+    await sweep(provider([reply({ bodyText: 'Call me Friday' })], OURS));
+    await flush();
+    expect(mockNotifyHubSpot).toHaveBeenCalledTimes(1);
+    expect(mockNotifyHubSpot).toHaveBeenCalledWith(expect.objectContaining({ kind: 'replied', userId: 'u1', addresses: [PAT], dedupeKey: 'reply:gmail:r1', text: 'Call me Friday', at: '2026-12-17T01:00:00Z', mailbox: 'me@gmail.com' }));
+    expect(mockNotifyHubSpot.mock.calls[0][0].askedToStop).toBeUndefined();
+  });
+
+  it.each([['Unsubscribe'], ['Please remove me from your list.'], ['Stop']])('S3: %j is reported as asked to stop', async (bodyText) => {
+    await sweep(provider([reply({ bodyText })], OURS));
+    await flush();
+    expect(mockNotifyHubSpot).toHaveBeenCalledWith(expect.objectContaining({ askedToStop: true }));
+  });
+
+  it('"No thanks" (not interested) is a reply, not a request to stop', async () => {
+    await sweep(provider([reply({ bodyText: 'No thanks' })], OURS));
+    await flush();
+    expect(mockNotifyHubSpot.mock.calls[0][0].askedToStop).toBeUndefined();
+  });
+
+  it('not reported: a reply to an email not recorded as outreach; a forged From; any reply while the stop setting is off (outreach is not identified then)', async () => {
+    await sweep(provider([reply({ bodyText: 'Call me' })]));
+    await sweep(provider([reply({ authenticationResults: undefined })], OURS));
+    await sweep(provider([reply({ bodyText: 'Call me' })], OURS), 'off');
+    await flush();
+    expect(mockNotifyHubSpot).not.toHaveBeenCalled();
+  });
+
+  it('a hook that throws changes nothing in the sweep', async () => {
+    mockNotifyHubSpot.mockImplementation(() => { throw new Error('boom'); });
+    expect(await sweep(provider([reply({ bodyText: 'Call me Friday' })], OURS))).toMatchObject({ outreachReplies: 1, stopped: 1 });
+    await flush();
   });
 });

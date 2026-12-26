@@ -106,10 +106,11 @@ export async function findLinkedInReply(
     const enrolledAt = new Date(enrollment.enrolledAt).getTime();
     const wasRead = () => { try { onRead?.([...new Set([accountId, accountThatWrote(enrollment, sequence)].filter((a): a is string => !!a))]); } catch { /* a listener never fails the read */ } };
     if (!invites) {
-      // A sequence with messages only judges as before.
+      // A sequence with messages only judges as before, except that a LinkedIn event ("accepted your invitation", a reaction) is not a message the lead
+      // wrote (ENG-3401 AR), the same rule as the request path below.
       const messages = await linkedInOutreachService.getMessagesWithContact(providerId, accountId);
       wasRead();
-      const replies = messages.filter((m) => m.is_sender === 0 && new Date(m.timestamp).getTime() > enrolledAt);
+      const replies = messages.filter((m) => m.is_sender === 0 && m.is_event !== 1 && new Date(m.timestamp).getTime() > enrolledAt);
       return replies.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))[0] ?? null;
     }
     const messages = chat

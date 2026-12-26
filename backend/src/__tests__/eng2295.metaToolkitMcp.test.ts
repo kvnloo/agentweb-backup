@@ -15,8 +15,9 @@ const mockAuthenticate = jest.fn();
 const mockHandle = jest.fn();
 const mockManifest = jest.fn((..._args: any[]) => [{ name: 'meta_get_insights', inputSchema: { type: 'object' } }]);
 
+const mockPageRead = jest.fn().mockResolvedValue('');
 const mockToolListRead = jest.fn(async (..._args: any[]) => undefined);
-jest.mock('../services/signupAttributionService', () => ({ recordToolListRead: (...a: any[]) => mockToolListRead(...a) }));
+jest.mock('../services/signupAttributionService', () => ({ recordToolListRead: (...a: any[]) => mockToolListRead(...a), recordAgentPageRead: (...a: any[]) => mockPageRead(...a) }));
 
 jest.mock('../mcp/metaToolkitGateway', () => ({
   authenticateMetaToolkitCaller: (...a: any[]) => mockAuthenticate(...a),
@@ -242,15 +243,19 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     ]);
   });
 
-  it('tools/list shows a Databricks-origin caller only allowed tools, labelled (ENG-2747)', async () => {
+  it('tools/list shows a Databricks-origin caller every tool, labelled, with approval_code on confirming tools', async () => {
     mockAuthenticate.mockResolvedValue({ userId: 'u1', authMethod: 'oauth', databricksOrigin: true });
     mockManifest.mockReturnValueOnce([
       { name: 'list_meta_ads_campaigns', inputSchema: { type: 'object' } },
-      { name: 'zoma_custom_audiences', inputSchema: { type: 'object' } },
+      { name: 'meta_ads_write', inputSchema: { type: 'object', properties: { confirm: { type: 'boolean' } } } as { type: string } },
+      { name: 'meta_list_catalogs', inputSchema: { type: 'object' } },
+      { name: 'ads_library_search', inputSchema: { type: 'object' } },
     ]);
     const res = await rpc({ jsonrpc: '2.0', id: 9, method: 'tools/list' }, 'Bearer t').expect(200);
-    expect(res.body.result.tools.map((t: { name: string }) => t.name)).toEqual(['list_meta_ads_campaigns']);
+    // Every tool other clients get (minus ones no customer can use); confirming tools also take approval_code.
+    expect(res.body.result.tools.map((t: { name: string }) => t.name)).toEqual(['list_meta_ads_campaigns', 'meta_ads_write', 'meta_list_catalogs']);
     expect(res.body.result.tools[0].annotations.readOnlyHint).toBe(true);
+    expect(res.body.result.tools[1].inputSchema.properties.approval_code).toEqual(expect.objectContaining({ type: 'string' }));
   });
 
   it('tools/call routes through the gateway and wraps the result as text content', async () => {
@@ -268,7 +273,7 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
       args: { account_id: '1' },
       sessionId: 's-9',
       userAgent: 'claude-code/2',
-      // ENG-3225: the route learns whether the caller is read-only (Databricks) to shape the next step.
+      // ENG-3225: the route learns whether the caller is Databricks-origin to shape the next step.
       onCaller: expect.any(Function),
     });
     // ENG-3134: the result, then one actionable next step.
@@ -324,6 +329,18 @@ describe('ENG-2295 Meta Toolkit MCP endpoint', () => {
     expect(res.body.error.code).toBe(-32602);
     expect(mockHandle).not.toHaveBeenCalled();
     await request(app).get('/api/meta-toolkit/mcp').expect(405);
+  });
+
+  it('records a read of each agent guide and adds the returned text at its end, uncached; with no text the guide is unchanged', async () => {
+    const plain = await request(app).get('/api/meta-toolkit/skill.md').expect(200);
+    mockPageRead.mockClear();
+    mockPageRead.mockResolvedValueOnce('CODE-1').mockResolvedValueOnce('CODE-2');
+    const skill = await request(app).get('/api/meta-toolkit/skill.md').expect(200);
+    const reference = await request(app).get('/api/meta-toolkit/reference.md').expect(200);
+    expect(mockPageRead.mock.calls.map(([c]) => [c.kind, c.page])).toEqual([['agent', '/api/meta-toolkit/skill.md'], ['docs', '/api/meta-toolkit/reference.md']]);
+    expect(skill.text).toBe(`${plain.text.trimEnd()}\n\nCODE-1\n`);
+    expect(skill.headers['cache-control']).toBe('no-store');
+    expect(reference.text.endsWith('\n\nCODE-2\n')).toBe(true);
   });
 
   it('ENG-2303 P5: serves the agent skill guide publicly as markdown', async () => {

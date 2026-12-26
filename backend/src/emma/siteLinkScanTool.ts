@@ -6,13 +6,27 @@ import { crawlWebsiteLinks, type SiteLinkCrawlerDeps } from '../services/siteLin
  * ENG-1098 — scan_website_links: a read-only, site-wide broken-link scan.
  *
  * Thin adapter over crawlWebsiteLinks (SSRF-pinned, robots-aware, bounded by
- * page/link caps and a deadline). Usable from any agent-mode run, including
+ * page/link caps and a deadline, a few requests at a time). Usable from any agent-mode run, including
  * scheduled chats, so a recurring "check my site for broken links" schedule is
  * just a scheduled chat that calls this tool. Whether the scheduled report is
  * emailed is decided from this tool's executed result
  * (services/linkScanNotificationPolicy.ts), so the result shape is load-bearing.
  */
 export const SCAN_WEBSITE_LINKS_TOOL_NAME = 'scan_website_links';
+
+/**
+ * Emma's scan limits. A real customer site (xCures, about 240 pages) did not fit the old 100 pages / 60 s one-request-at-a-time
+ * scan, so it always came back incomplete, which by design is never "clean" and so was emailed on every scheduled run. These limits
+ * let a site of a few hundred pages finish inside one call. Larger sites are still reported as incomplete, never as clean.
+ */
+export const SCAN_DEFAULT_MAX_PAGES = 300;
+export const SCAN_DEFAULT_MAX_LINKS = 1_500;
+export const SCAN_DEFAULT_DEADLINE_SECONDS = 240;
+export const SCAN_MAX_DEADLINE_SECONDS = 300;
+/** Same-site pages fetched at once (the crawler checks outbound links more widely, at most 2 per host). */
+export const SCAN_PAGE_CONCURRENCY = 3;
+
+const finiteOr = (value: unknown, fallback: number): number => (typeof value === 'number' && Number.isFinite(value) ? value : fallback);
 
 export function createScanWebsiteLinksTool(
   crawl: typeof crawlWebsiteLinks = crawlWebsiteLinks,
@@ -32,18 +46,28 @@ export function createScanWebsiteLinksTool(
         type: 'object',
         properties: {
           url: { type: 'string', description: 'Start URL of the site to scan, e.g. "https://example.com/". http(s) only, standard ports.' },
-          max_pages: { type: 'number', description: 'Maximum same-site pages to crawl (default 100, max 500).' },
-          max_links: { type: 'number', description: 'Maximum distinct links to check (default 500, max 2000).' },
+          max_pages: { type: 'number', description: `Maximum same-site pages to crawl (default ${SCAN_DEFAULT_MAX_PAGES}, max 1000).` },
+          max_links: { type: 'number', description: `Maximum distinct links to check (default ${SCAN_DEFAULT_MAX_LINKS}, max 3000).` },
+          deadline_seconds: { type: 'number', description: `Time limit for the whole scan in seconds (default ${SCAN_DEFAULT_DEADLINE_SECONDS}, max ${SCAN_MAX_DEADLINE_SECONDS}). Raise it only for a very large site.` },
         },
         required: ['url'],
       },
     },
-    execute: async (args: { url?: string; max_pages?: number; max_links?: number }, context?: any) => {
+    execute: async (args: { url?: string; max_pages?: number; max_links?: number; deadline_seconds?: number }, context?: any) => {
       const userId = context?.userId || context?.agentUserId;
       if (!userId) throw new Error('Authentication required');
       const url = typeof args?.url === 'string' ? args.url.trim() : '';
       if (!url) throw new Error('url is required');
-      const result = await crawl(url, { maxPages: args.max_pages, maxLinks: args.max_links }, deps);
+      const result = await crawl(
+        url,
+        {
+          maxPages: finiteOr(args.max_pages, SCAN_DEFAULT_MAX_PAGES),
+          maxLinks: finiteOr(args.max_links, SCAN_DEFAULT_MAX_LINKS),
+          deadlineMs: Math.round(Math.min(Math.max(finiteOr(args.deadline_seconds, SCAN_DEFAULT_DEADLINE_SECONDS), 1), SCAN_MAX_DEADLINE_SECONDS) * 1000),
+          concurrency: SCAN_PAGE_CONCURRENCY,
+        },
+        deps
+      );
       return explainScanOutcome(result);
     },
   };
@@ -72,7 +96,7 @@ export function explainScanOutcome<T>(result: T): T {
       note:
         `Partial scan: the time limit was reached after ${r.pagesScanned} page(s) and ${r.linksChecked ?? 0} link(s). ` +
         'The broken links listed are real, but the rest of the site was not checked — say the scan was incomplete; never report it as "no broken links". ' +
-        'For full coverage, rerun with a smaller max_pages on a specific section.',
+        'For full coverage, rerun with a larger deadline_seconds (up to 300), or scan one section of the site at a time.',
     };
   }
   if (typeof r.error === 'string' && r.error.trim()) return result;

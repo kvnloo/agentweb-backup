@@ -70,6 +70,41 @@ describe('ENG-2980 experiment writes', () => {
       expect(JSON.parse(posts[0].params.cells)[0]).toEqual({ name: 'A', treatment_percentage: 50, campaigns: ['11'] });
     });
 
+  // ENG-3764: the default start used to be counted again on the confirm, so no confirm after the preview's own second matched.
+  it.each([['ads_experiment_abtest_create_test', 61_500], ['ads_experiment_lift_create_test', 14 * 60_000]] as const)(
+    '%s without a start_time is created on a confirm %i ms later, at the start the preview showed', async (tool, later) => {
+      const { deps, posts } = makeDeps();
+      const preview: any = await runMetaExperimentWriteTool(tool, 'u1', '123', createArgs, { ...deps, now: () => NOW_MS + 700 });
+      const done: any = await runMetaExperimentWriteTool(tool, 'u1', '123', { ...createArgs, confirm: true, preview_token: preview.preview_token }, { ...deps, now: () => NOW_MS + 700 + later });
+      expect(done).toMatchObject({ success: true, verification: 'CONFIRMED', id: '900' });
+      expect(posts).toHaveLength(1);
+      expect(posts[0].params.start_time).toBe(String(preview.study_spec.start_time));
+    });
+
+  it('a token that is expired, for another user or with an altered time creates nothing, and the new preview starts 24 hours from now', async () => {
+    const { deps, posts } = makeDeps();
+    const preview: any = await runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', createArgs, deps);
+    const [v, exp, mac] = preview.preview_token.split('.');
+    const confirm = (user: string, token: string, now: number) => runMetaExperimentWriteTool('ads_experiment_abtest_create_test', user, '123', { ...createArgs, confirm: true, preview_token: token }, { ...deps, now: () => now }) as Promise<any>;
+    const expired = await confirm('u1', preview.preview_token, NOW_MS + 16 * 60_000);
+    expect(expired).toMatchObject({ status: 'PREVIEW_MISMATCH', study_spec: { start_time: NOW_S + 16 * 60 + DAY } });
+    expect((await confirm('u2', preview.preview_token, NOW_MS + 5_000)).status).toBe('PREVIEW_MISMATCH');
+    expect((await confirm('u1', `${v}.${Number(exp) + 3_000}.${mac}`, NOW_MS + 5_000)).status).toBe('PREVIEW_MISMATCH');
+    expect(posts).toHaveLength(0);
+  });
+
+  it('the new preview after changed arguments can be confirmed too', async () => {
+    const { deps, posts } = makeDeps();
+    const at = (seconds: number, args: any) => runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', args, { ...deps, now: () => NOW_MS + seconds * 1000 }) as Promise<any>;
+    const first = await at(0, createArgs);
+    const changed = { ...createArgs, name: 'Other', confirm: true };
+    const second = await at(60, { ...changed, preview_token: first.preview_token });
+    expect(second).toMatchObject({ status: 'PREVIEW_MISMATCH', study_spec: { name: 'Other', start_time: NOW_S + 60 + DAY } });
+    expect(second.preview).toContain(iso(NOW_S + 60 + DAY));
+    expect(await at(120, { ...changed, preview_token: second.preview_token })).toMatchObject({ verification: 'CONFIRMED' });
+    expect(posts.map((p) => p.params.start_time)).toEqual([String(NOW_S + 60 + DAY)]);
+  });
+
   it('refuses a missing or invalid token and never posts', async () => {
     const { deps, posts } = makeDeps();
     const noToken: any = await runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', { ...createArgs, confirm: true }, deps);
@@ -134,7 +169,7 @@ describe('ENG-2980 experiment writes', () => {
     const { deps } = makeDeps({ postError: err });
     const preview: any = await runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', createArgs, deps);
     const done: any = await runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', { ...createArgs, confirm: true, preview_token: preview.preview_token }, deps);
-    expect(done).toMatchObject({ status: 'FAILED', success: false });
+    expect(done).toMatchObject({ status: 'FAILED', success: false, errorCode: 'auth' }); // ENG-3635
     expect(done.message).toMatch(/Permissions error/);
     expect(done.verification).toBeUndefined();
   });
@@ -174,5 +209,54 @@ describe('ENG-3266 experiment preview risk shadow', () => {
     await runMetaExperimentWriteTool('ads_experiment_abtest_update_test', 'u1', '123', { study_id: '555', name: 'New', confirm: true, preview_token: preview.preview_token }, d);
     expect(shadow).toHaveBeenCalledTimes(1);
     expect(posts).toHaveLength(1);
+  });
+});
+
+describe('ENG-3596 checks against the account\'s studies', () => {
+  const study = (id: number, campaign: string) => ({ id: String(id), end_time: iso(NOW_S + 5 * DAY), cells: { data: [{ campaigns: { data: [{ id: campaign }] } }] } });
+  /** 100 studies on page 1; campaign 11 is in study 2000 on page 2. */
+  function twoPages(page2: () => any = () => ({ data: [study(2000, '11')] })) {
+    const made = makeDeps();
+    const base = made.graph.getMockImplementation()!;
+    made.graph.mockImplementation(async (u, a, method, path, params) => {
+      if (method !== 'GET' || path !== 'act_123/ad_studies') return base(u, a, method, path, params);
+      if (params.after === 'p2') return page2();
+      return { data: Array.from({ length: 100 }, (_, i) => study(1000 + i, String(5000 + i))), paging: { next: 'https://graph/next', cursors: { after: 'p2' } } };
+    });
+    return made;
+  }
+
+  it('eligibility finds a campaign in a study past the first 100', async () => {
+    const { deps } = twoPages();
+    const res: any = await runMetaExperimentWriteTool('ads_experiment_check_eligibility', 'u1', '123', { campaign_ids: ['11', '12'] }, deps);
+    expect(res.campaigns.map((c: any) => [c.campaign_id, c.eligible, c.reasons])).toEqual([
+      ['11', false, ['Campaign is already in study 2000.']],
+      ['12', true, []],
+    ]);
+  });
+
+  it.each(['ads_experiment_abtest_create_test', 'ads_experiment_lift_create_test'] as const)('%s refuses it before a preview', async (tool) => {
+    const { deps, posts } = twoPages();
+    await expect(runMetaExperimentWriteTool(tool, 'u1', '123', createArgs, deps)).rejects.toThrow('Campaigns already in a study: 11. Nothing was changed.');
+    expect(posts).toHaveLength(0);
+  });
+
+  it('refuses when a later page cannot be read', async () => {
+    const { deps } = twoPages(() => { throw new Error('Meta request failed'); });
+    await expect(runMetaExperimentWriteTool('ads_experiment_abtest_create_test', 'u1', '123', createArgs, deps)).rejects.toThrow(/Could not read from Meta/);
+  });
+
+  // Study 555 runs from day 1 to day 10.
+  it.each([
+    ['start one day before the end', { start_time: NOW_S + 9 * DAY }, false],
+    ['start after the end', { start_time: NOW_S + 11 * DAY }, false],
+    ['start four days before the end', { start_time: NOW_S + 6 * DAY }, true],
+    ['end two days after the start', { end_time: NOW_S + 3 * DAY }, false],
+    ['end 20 days after the start', { end_time: NOW_S + 21 * DAY }, true],
+  ])('an update that moves the %s', async (_label, change, allowed) => {
+    const { deps } = makeDeps();
+    const result = runMetaExperimentWriteTool('ads_experiment_abtest_update_test', 'u1', '123', { study_id: '555', ...change }, deps);
+    if (allowed) await expect(result).resolves.toMatchObject({ status: 'PREVIEW' });
+    else await expect(result).rejects.toThrow('A study must run 4 to 90 days (end_time - start_time).');
   });
 });

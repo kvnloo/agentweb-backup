@@ -10,8 +10,11 @@
 // Env: VERIFY_BASE_URL (default https://api.agentweb.pro), QA_USER_EMAIL
 // (default qa-user@agentweb.pro), QA_USER_PASSWORD (required).
 
+import { isDeepStrictEqual } from "node:util";
+
 const FIELDS = ["brandName", "valueProposition", "toneOfVoice", "targetAudience", "keyMessages"];
-const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+// DynamoDB does not keep map key order across a write, so compare objects by content; array order still counts.
+const same = (a, b) => isDeepStrictEqual(a ?? null, b ?? null);
 
 export async function run({
   fetchImpl = fetch,

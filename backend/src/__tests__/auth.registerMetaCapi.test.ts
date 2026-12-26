@@ -136,6 +136,15 @@ describe('register controller — CompleteRegistration CAPI (ENG-1402)', () => {
     expect(event.eventId).toBe(res.body.metaEventId);
   });
 
+  it('sends nothing here for a ZOMA signup (zomaAdEvents.ts reports those)', async () => {
+    process.env.AGENTWEB_META_PIXEL_ID = 'pixel-123';
+    process.env.AGENTWEB_META_CAPI_ACCESS_TOKEN = 'token-abc';
+    const res = await request(makeApp()).post('/register').send({ email: 'new@user.com', password: 'ValidPass123!', signupProduct: 'zoma' });
+    await flush();
+    expect(res.status).toBe(201);
+    expect(mockSendCapiLeadEvent).not.toHaveBeenCalled();
+  });
+
   it('still returns 201 with a metaEventId, and does not throw, when AGENTWEB_META_* env is unset', async () => {
     delete process.env.AGENTWEB_META_PIXEL_ID;
     delete process.env.AGENTWEB_META_CAPI_ACCESS_TOKEN;

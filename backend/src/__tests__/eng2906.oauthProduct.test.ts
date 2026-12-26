@@ -31,6 +31,9 @@ jest.mock('../services/mcpUsageEventsService', () => ({
   recordMcpOAuthTokenIssued: (...a: any[]) => mockIssued(...a),
 }));
 
+const mockConnection = jest.fn().mockResolvedValue(undefined);
+jest.mock('../services/signupAttributionService', () => ({ recordSignupConnection: (...a: any[]) => mockConnection(...a), recordSignupMilestone: jest.fn() }));
+
 const mockJourney = { trackJourney: jest.fn().mockResolvedValue(undefined), identifyJourney: jest.fn().mockResolvedValue(undefined) };
 jest.mock('../services/journeyTracking', () => mockJourney);
 
@@ -60,6 +63,8 @@ jest.mock('../middleware/auth', () => ({
 }));
 const mockGetUserFromToken = jest.fn();
 
+import { zomaConnectionId } from '../services/zomaConnectionId';
+import { signupIntentAdVisitId, signupIntentAiSource } from '../services/zomaSignupIntent';
 import express from 'express';
 import request from 'supertest';
 import { setupMcpOAuth } from '../mcp/oauth/oauthRoutes';
@@ -365,7 +370,7 @@ describe('ENG-2781 Databricks-origin OAuth clients and the Zoma seat cap', () =>
       expect(mockZomaAuthorizationAdmission.mock.calls).toEqual([['user-9']]);
     });
 
-    it('mirrors the read-only gate: a client with any Databricks redirect URI is Databricks-origin', async () => {
+    it("mirrors the gateway's Databricks test: a client with any Databricks redirect URI is Databricks-origin", async () => {
       mockSvc.getClient.mockResolvedValue({ ...databricksClient({ clientName: 'Claude' }), redirectUris: [LOCAL_REDIRECT, DATABRICKS_REDIRECT] });
       expect((await decide(LOCAL_REDIRECT)).status).toBe(302);
       expect(mockZomaAuthorizationAdmission).toHaveBeenCalledWith('user-9', { databricks: true, clientId: 'c1' });
@@ -546,6 +551,31 @@ describe('POST /oauth/token product propagation', () => {
     expect(mockAttr.advanceZomaStage).toHaveBeenCalledWith('user-9', 'connected');
   });
 
+  it('reports a Zoma connection the first time only: not a reconnection, not a refresh, not another product', async () => {
+    const redeem = () => request(app()).post('/oauth/token').send({ grant_type: 'authorization_code', code: 'code-1', client_id: 'c1', code_verifier: 'v' });
+    mockSvc.consumeAuthorizationCode.mockResolvedValue(codeRecord({ product: 'zoma' }));
+    await redeem(); await flush();
+    expect(mockConnection.mock.calls).toEqual([[{ accountId: 'user-9', keyId: zomaConnectionId({ userId: 'user-9', clientId: 'c1' }) }]]);
+    mockIssued.mockResolvedValueOnce(false); // this account already had a token for this client
+    await redeem(); await flush();
+    mockSvc.refreshTokens.mockResolvedValue({ accessToken: 'a', refreshToken: 'r', tokenType: 'Bearer', expiresIn: 3600, scope: 'mcp:tools' });
+    expect((await request(app()).post('/oauth/token').send({ grant_type: 'refresh_token', refresh_token: 'r', client_id: 'c1' })).status).toBe(200);
+    mockSvc.consumeAuthorizationCode.mockResolvedValue(codeRecord({ product: 'emma_mcp' }));
+    await redeem(); await flush();
+    expect(mockConnection).toHaveBeenCalledTimes(1);
+  });
+
+  it('a failing report does not change the token answer', async () => {
+    mockSvc.consumeAuthorizationCode.mockResolvedValue(codeRecord({ product: 'zoma' }));
+    mockIssued.mockRejectedValueOnce(new Error('table down'));
+    const error = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const res = await request(app()).post('/oauth/token').send({ grant_type: 'authorization_code', code: 'code-1', client_id: 'c1', code_verifier: 'v' });
+    await flush();
+    expect(res.status).toBe(200);
+    expect(mockConnection).not.toHaveBeenCalled();
+    error.mockRestore();
+  });
+
   it('fills an unknown code product from the token request resource (RFC 8707 at the token endpoint)', async () => {
     mockSvc.consumeAuthorizationCode.mockResolvedValue(codeRecord());
     await request(app())
@@ -668,5 +698,100 @@ describe('Zoma authorization server', () => {
     const res = await authorizeAt('/oauth/zoma/authorize', { resource: `${BASE}/mcp` });
     expect(new URL(res.headers.location).searchParams.has('mcp_signup_intent')).toBe(false);
     expect(mockSvc.savePendingAuthorization).toHaveBeenCalledWith('c1', 'ch', { product: 'emma_mcp', confidence: 'explicit' });
+  });
+});
+
+// ENG-3489: `?aim_code=` on the Zoma MCP URL travels the same chain as `?ref=` and reaches Zoma consent.
+describe('aim_code survives the 401 challenge -> protected-resource metadata -> authorize chain', () => {
+  const CODE = 'aim1.w.0123456789abcdef.123.0123456789abcdef01234567';
+  const ZOMA = '/api/meta-toolkit/mcp';
+  const sdkFetch = async (url: string | URL) => {
+    const u = new URL(String(url));
+    const res = await request(app()).get(u.pathname + u.search);
+    return new Response(JSON.stringify(res.body), { status: res.status, headers: { 'content-type': 'application/json' } });
+  };
+
+  it('the challenge and metadata echo a safe code next to ref; an unsafe one is dropped and nothing is rejected', async () => {
+    expect(buildMcpAuthChallenge(BASE, undefined, ZOMA, 'hn', CODE))
+      .toContain(`resource_metadata="${BASE}/.well-known/oauth-protected-resource${ZOMA}?ref=hn&aim_code=${CODE}"`);
+    expect(buildMcpAuthChallenge(BASE, undefined, ZOMA, undefined, CODE))
+      .toContain(`resource_metadata="${BASE}/.well-known/oauth-protected-resource${ZOMA}?aim_code=${CODE}"`);
+    const ok = await request(app()).get(`/.well-known/oauth-protected-resource${ZOMA}?ref=hn&aim_code=${CODE}`);
+    expect(ok.body.resource).toBe(`${BASE}${ZOMA}?ref=hn&aim_code=${CODE}`);
+    const bad = await request(app()).get(`/.well-known/oauth-protected-resource${ZOMA}?aim_code=${encodeURIComponent('private@example.test')}`);
+    expect(bad.status).toBe(200);
+    expect(bad.body.resource).toBe(`${BASE}${ZOMA}`);
+  });
+
+  it('the MCP SDK sends a resource that carries the code, and authorize forwards it to Zoma consent with ref', async () => {
+    const serverUrl = new URL(`${BASE}${ZOMA}?ref=hn_launch&aim_code=${CODE}`);
+    const challenge = new Response(null, { status: 401, headers: { 'WWW-Authenticate': buildMcpAuthChallenge(BASE, undefined, ZOMA, 'hn_launch', CODE) } });
+    const { resourceMetadataUrl } = extractWWWAuthenticateParams(challenge);
+    const metadata = await discoverOAuthProtectedResourceMetadata(serverUrl, { resourceMetadataUrl }, sdkFetch as any);
+    const resource = await selectResourceURL(serverUrl, {} as any, metadata);
+    expect(resource?.href).toBe(serverUrl.href);
+
+    const res = await authorize({ resource: resource!.href });
+    const consent = new URL(res.headers.location);
+    expect(consent.searchParams.get('aim_code')).toBe(CODE);
+    expect(mockSvc.savePendingAuthorization).toHaveBeenCalledWith('c1', 'ch', expect.objectContaining({ product: 'zoma', ref: 'hn_launch' }));
+  });
+
+  it('an explicit authorize aim_code wins over the resource; an unsafe resource code is dropped and consent still opens', async () => {
+    const other = 'aim1.w.fedcba9876543210.123.0123456789abcdef01234567';
+    const explicit = await authorize({ resource: `${BASE}${ZOMA}?aim_code=${CODE}`, aim_code: other });
+    expect(new URL(explicit.headers.location).searchParams.get('aim_code')).toBe(other);
+    const unsafe = await authorize({ resource: `${BASE}${ZOMA}?aim_code=${encodeURIComponent('a b<c>')}` });
+    expect(unsafe.status).toBe(302);
+    expect(new URL(unsafe.headers.location).searchParams.has('aim_code')).toBe(false);
+  });
+
+  it('an Emma resource never gets the code on its consent redirect', async () => {
+    const res = await authorize({ resource: `${BASE}/mcp?aim_code=${CODE}` });
+    expect(new URL(res.headers.location).searchParams.has('aim_code')).toBe(false);
+  });
+});
+
+// The ad visitor ID on the ZOMA MCP URL travels the same chain and ends inside the signed sign-up intent.
+describe('vid survives the 401 challenge -> protected-resource metadata -> authorize chain', () => {
+  const VID = '3f2a9c1e-5b7d-4e8a-9c21-7d4e5f6a8b90';
+  const ZOMA = '/api/meta-toolkit/mcp';
+  const intentVid = (location: string) => signupIntentAdVisitId(new URL(location).searchParams.get('mcp_signup_intent'));
+
+  it('the MCP SDK sends a resource that carries it, and the consent link holds it only inside the intent', async () => {
+    const serverUrl = new URL(`${BASE}${ZOMA}?ref=site&vid=${VID}`);
+    const challenge = new Response(null, { status: 401, headers: { 'WWW-Authenticate': buildMcpAuthChallenge(BASE, undefined, ZOMA, 'site', undefined, VID) } });
+    const { resourceMetadataUrl } = extractWWWAuthenticateParams(challenge);
+    const metadata = await discoverOAuthProtectedResourceMetadata(serverUrl, { resourceMetadataUrl }, (async (url: string | URL) => {
+      const u = new URL(String(url));
+      const res = await request(app()).get(u.pathname + u.search);
+      return new Response(JSON.stringify(res.body), { status: res.status, headers: { 'content-type': 'application/json' } });
+    }) as any);
+    const resource = await selectResourceURL(serverUrl, {} as any, metadata);
+    expect(resource?.href).toBe(serverUrl.href);
+    const res = await authorize({ resource: resource!.href });
+    expect(new URL(res.headers.location).searchParams.has('vid')).toBe(false);
+    expect(intentVid(res.headers.location)).toBe(VID);
+  });
+
+  it('device setup passes it to authorize directly; a malformed one is dropped', async () => {
+    expect(intentVid((await authorize({ resource: `${BASE}${ZOMA}`, vid: VID })).headers.location)).toBe(VID);
+    const bad = await authorize({ resource: `${BASE}${ZOMA}?vid=nope` });
+    expect(bad.status).toBe(302);
+    expect(intentVid(bad.headers.location)).toBeUndefined();
+  });
+});
+
+describe('the AI product that sent the visitor reaches the signed sign-up intent', () => {
+  const ZOMA = '/api/meta-toolkit/mcp';
+  const source = (location: string) => signupIntentAiSource(new URL(location).searchParams.get('mcp_signup_intent'));
+
+  it('from the MCP URL (challenge, metadata, resource) and from the authorize query; a malformed one is dropped', async () => {
+    expect(buildMcpAuthChallenge(BASE, undefined, ZOMA, 'site', undefined, undefined, 'chatgpt')).toContain('?ref=site&aim_from=chatgpt"');
+    const meta = await request(app()).get(`/.well-known/oauth-protected-resource${ZOMA}?ref=site&aim_from=chatgpt`);
+    expect(meta.body.resource).toBe(`${BASE}${ZOMA}?ref=site&aim_from=chatgpt`);
+    expect(source((await authorize({ resource: meta.body.resource })).headers.location)).toBe('chatgpt');
+    expect(source((await authorize({ resource: `${BASE}${ZOMA}`, aim_from: 'claude' })).headers.location)).toBe('claude');
+    expect(source((await authorize({ resource: `${BASE}${ZOMA}?aim_from=No%20Such` })).headers.location)).toBeUndefined();
   });
 });

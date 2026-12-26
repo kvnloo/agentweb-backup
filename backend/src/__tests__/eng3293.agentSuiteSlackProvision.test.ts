@@ -5,6 +5,7 @@
  */
 jest.mock("../services/db", () => ({ userDb: { updateUser: jest.fn(async () => undefined) } }));
 jest.mock("@slack/web-api", () => ({ WebClient: jest.fn() }));
+jest.mock("../services/slackStartFunnelEvents", () => ({ emitSlackStartFunnel: jest.fn(async () => null) }));
 
 import { provisionAgentSuiteSlackConnect, isAgentSuiteProvisionAllowed } from "../services/agentSuiteSlackProvision";
 import { provisionOnboardingSlackConnect } from "../services/slackConnectService";
@@ -20,7 +21,7 @@ function fakeClient() {
   };
 }
 
-const input = { userId: "u1", orgId: "org-1", companyName: "Acme", companyEmail: "founder@acme.com" };
+const input = { userId: "u1", orgId: "org-1", companyName: "Acme", companyEmail: "founder@acme.com", submittedAt: new Date("2026-12-09T10:00:00Z") };
 const ENV_KEYS = ["SLACK_START_PROVISION_ENABLED", "SLACK_START_PROVISION_ALLOWLIST", "AGENTSUITE_SLACK_BOT_TOKEN", "SLACK_BOT_TOKEN", "SLACK_CONNECT_ENABLED"];
 const saved: Record<string, string | undefined> = {};
 
@@ -85,7 +86,7 @@ describe("isAgentSuiteProvisionAllowed", () => {
     expect(isAgentSuiteProvisionAllowed(input, ["@acme.com"])).toBe(true);
     expect(isAgentSuiteProvisionAllowed(input, ["acme.com", "@evil.acme.com"])).toBe(false);
     expect(isAgentSuiteProvisionAllowed(input, [])).toBe(false);
-    expect(isAgentSuiteProvisionAllowed({ companyEmail: "" }, ["", " "])).toBe(false);
+    expect(isAgentSuiteProvisionAllowed({ orgId: "", companyEmail: "" }, ["", " "])).toBe(false);
   });
 });
 

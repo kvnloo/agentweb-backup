@@ -21,7 +21,9 @@
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { metaFailureReason } from '../utils/metaErrorDetail';
+import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
+import { readAllPages } from './metaToolkitPaging';
 import { assertAdsManagementGranted, spendCeilingPolicyFromEnv } from './metaToolkitWrites';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import {
@@ -135,9 +137,12 @@ const defaultDeps: MetaBoostDeps = {
   tokenOutcomes: new Map(),
 };
 
+/** The step a stopped boost names in `failed_step`, in the same form as meta_ads_write's `CREATE AD_SET`. */
+const BOOST_STEPS = { campaign: 'CREATE CAMPAIGN', 'ad set': 'CREATE AD_SET', creative: 'CREATE AD_CREATIVE', ad: 'CREATE AD' } as const;
 const ALLOWED_ARGS = ['account_id', 'ig_account_id', 'ig_media_id', 'page_id', 'daily_budget', 'countries', 'age_min', 'age_max', 'duration_days', 'name'];
 const numericId = (v: unknown): v is string => typeof v === 'string' && /^\d+$/.test(v);
-const rows = (res: any): any[] => (Array.isArray(res?.data) ? res.data : []);
+/** ENG-3556: an answer without a list is a failed read, not a missing account, Page or post. */
+const rows = (res: any) => requireMetaRows(res, 'Could not read from Meta: Meta request failed. Nothing was changed.');
 const errorText = (e: any) => String(e?.metaError?.message || e?.error || e?.message || 'Meta request failed');
 
 interface BoostSpec {
@@ -195,16 +200,16 @@ export async function runMetaBoostTool(
     try {
       return await deps.readGraph(userId, accountId, path, params);
     } catch (error: any) {
-      throw new MetaToolkitRefusal(`Could not read from Meta: ${errorText(error)}. Nothing was changed.`);
+      throw new MetaToolkitRefusal(`Could not read from Meta: ${errorText(error)}. Nothing was changed.`, metaFailureReason(error));
     }
   };
 
   // Ownership. Instagram and Page ids address nodes globally, so each is proven against the
   // selected ad account before anything is previewed or written.
-  const igAccounts = await read(`${account}/instagram_accounts`, { fields: 'id,username', limit: '100' });
+  const igAccounts = await readAllPages(read, `${account}/instagram_accounts`, { fields: 'id,username', limit: '100' });
   const ig = rows(igAccounts).find((a: any) => String(a?.id) === spec.ig_account_id);
   if (!ig) throw new MetaToolkitRefusal(`Instagram account ${spec.ig_account_id} is not available to this ad account. Nothing was changed.`);
-  const pages = await read(`${account}/promote_pages`, { fields: 'id,name', limit: '100' });
+  const pages = await readAllPages(read, `${account}/promote_pages`, { fields: 'id,name', limit: '100' });
   const page = rows(pages).find((p: any) => String(p?.id) === spec.page_id);
   if (!page) throw new MetaToolkitRefusal(`Page ${spec.page_id} is not one this ad account can promote. Nothing was changed.`);
   let media: any;
@@ -308,21 +313,22 @@ export async function runMetaBoostTool(
         : ' Nothing was created.';
     };
     /** A step that stopped the boost. Unknown outcomes and partial boosts are never reported as done. */
-    const stopped = (what: string, reason: string, unknown: boolean) => {
+    const stopped = (what: keyof typeof BOOST_STEPS, reason: string, unknown: boolean) => {
+      const failed_step = BOOST_STEPS[what];
       if (unknown) {
         return {
           success: false, verification: 'UNCONFIRMED' as WriteVerification, id: created.campaign_id ?? null, created,
           message: `UNCONFIRMED: the ${what} request failed without a definite answer from Meta (${reason}), so it may or may not exist. Do not retry blindly; check the ad account first.${leftovers()}`,
         };
       }
-      if (!created.campaign_id) return { status: 'FAILED', success: false, id: null, created, message: `The ${what} was refused (${reason}).${leftovers()}` };
+      if (!created.campaign_id) return { status: 'FAILED', success: false, failed_step, id: null, created, message: `The ${what} was refused (${reason}).${leftovers()}` };
       return {
-        status: 'PARTIAL', success: false, verification: 'UNCONFIRMED' as WriteVerification, id: created.campaign_id, created,
+        status: 'PARTIAL', success: false, failed_step, verification: 'UNCONFIRMED' as WriteVerification, id: created.campaign_id, created,
         message: `The boost is incomplete: the ${what} was refused (${reason}).${leftovers()}`,
       };
     };
     /** Dispatch one prepared CREATE. Returns the new id, or the outcome that ends the boost. */
-    const create = async (what: string, dispatch: any): Promise<{ id: string } | { stop: any }> => {
+    const create = async (what: keyof typeof BOOST_STEPS, dispatch: any): Promise<{ id: string } | { stop: any }> => {
       let dispatched: { result: any; createdId?: string | null };
       try {
         dispatched = await deps.dispatch(userId, dispatch);

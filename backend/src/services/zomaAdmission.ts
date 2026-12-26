@@ -133,8 +133,9 @@ const defaultSignupDeps: ZomaSignupDeps = {
 
 /**
  * Signups that are not a new free Zoma seat: our own team domains, a Databricks-origin client
- * (ENG-2781: those arrive through the Databricks Marketplace listing, and tokens issued to such a
- * client get the read-only tool view), a teammate joining an org that invited them, and an
+ * (ENG-2781: those arrive through the Databricks Marketplace listing; since Databricks stage 2 such
+ * tokens get every tool, but making ads live still needs a plan, assertZomaPublishAllowed, and
+ * spend-raising changes the user's browser approval), a teammate joining an org that invited them, and an
  * applicant a human already invited before the gate was enabled. They are admitted without
  * consuming a seat (and never waitlisted). A failed org lookup is not an exemption: the gate still
  * applies. A Databricks origin does not override an admin Reject: that is a decision about the

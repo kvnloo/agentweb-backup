@@ -1,5 +1,5 @@
 /** ENG-3401: what counts as a person's own, provable request to stop. Every input here is written by a stranger. */
-import { isAbsenceSubject, isPersonalMail, isSenderAuthenticated, readOptOut, readOutreachReply, senderOf } from '../optOutReply';
+import { isAbsenceNotice, isPersonalMail, isSenderAuthenticated, readOptOut, readOutreachReply, senderOf } from '../optOutReply';
 
 const FROM = 'Pat Smith <pat@acme.com>';
 const FOOTER = 'You can unsubscribe here: https://x.example/u';
@@ -139,9 +139,23 @@ describe('isPersonalMail', () => {
   });
   it.each([
     ['Spam', {}, { labelIds: ['SPAM'] }], ['Trash', {}, { labelIds: ['TRASH'] }], ['sent by us', {}, { labelIds: ['SENT'], fromMailbox: true }], ['labels not known', {}, { labelIds: undefined }],
-    ['Auto-Submitted', { 'auto-submitted': 'auto-replied' }, {}], ['Precedence: bulk', { precedence: 'bulk' }, {}], ['Precedence: list', { precedence: 'list' }, {}], ['X-Auto-Response-Suppress: All', { 'x-auto-response-suppress': 'All' }, {}],
+    ['Auto-Submitted', { 'auto-submitted': 'auto-replied' }, {}], ['Precedence: junk', { precedence: 'junk' }, {}], ['Precedence: list', { precedence: 'list' }, {}],
     ['list mail', { 'list-unsubscribe': '<mailto:x@y.z>' }, {}], ['a bounce', {}, { from: 'mailer-daemon@googlemail.com' }], ['an automatic reply by its subject', {}, { subject: 'Automatic reply: Idea' }], ['a read receipt', { 'content-type': 'multipart/report; report-type=disposition-notification' }, {}],
   ])('refuses %s', (_why, headers, over) => { expect(isPersonalMail(mail(headers as any, over))).toBe(false); });
+  // ENG-3401 AR R4-M1: a reply to outreach whose own subject starts with absence or automatic-reply words is a person's (only an exact prefix counts).
+  it.each([
+    ["Re: Out of office? Your phones are not"],
+    ["Re: Automated reply tools that sound human"],
+    ["RE: Auto-reply templates for sales"],
+    ["Re: Autoreply that books meetings"],
+    ["Re: Out of the office this summer?"],
+    ["Re: Re: Out of office coverage"],
+    ["Re: [EXTERNAL] Out of office coverage"],
+    ["Out of office until Monday - interested though"],
+  ])('R4-M1: accepts %j', (subject) => { expect(isPersonalMail(mail({}, { subject }))).toBe(true); });
+  it.each([['Automatic reply: Idea'], ['Out of Office: Idea'], ['[EXT] Auto-Reply: Idea'], ['Abwesenheitsnotiz: Idea']])('R4-M1: still refuses %j', (subject) => {
+    expect(isPersonalMail(mail({}, { subject }))).toBe(false);
+  });
 });
 
 describe('readOutreachReply: an answer to our own outreach', () => {
@@ -162,9 +176,29 @@ describe('readOutreachReply: an answer to our own outreach', () => {
   });
 });
 
-describe('isAbsenceSubject', () => {
+describe('ENG-3401 AR R3: isAbsenceNotice decides on machine evidence only: a mail program\'s exact subject prefix, our own words taken out (headers are read by isPersonalMail)', () => {
   it.each([
-    ['Abwesenheitsnotiz: Idea', 'Idea', true], ['Pat Smith is out of the office Re: Idea', 'Idea', true], ['Re: Idea', 'Idea', false],
-    ['Re: Who covers when you are out of office?', 'Who covers when you are out of office?', false], ['Automatic reply: Out of office cover', 'Out of office cover', true], ['', '', false], ['Out of office', '', true],
-  ])('%j to %j: %s', (theirs, ours, expected) => expect(isAbsenceSubject(theirs, ours)).toBe(expected));
+    ['Abwesenheitsnotiz: Idea', 'Idea', true], ['Automatic reply: Idea', 'Idea', true], ['Out of Office: Idea', 'Idea', true], ['Automatic reply: Out of office cover', 'Out of office cover', true],
+    ['Re: Idea', 'Idea', false], ['Re: Who covers when you are out of office?', 'Who covers when you are out of office?', false], ['', '', false],
+    ["Re: Never miss a call when you're out of the office", "Never miss a call when you're out of the office", false],
+    // A subject that only reads like absence, without a mail program's prefix, is a person's.
+    ['Pat Smith is out of the office Re: Idea', 'Idea', false], ['Out of office', '', false], ['On vacation - but interested', 'Idea', false], ['Out of office planning', 'Planning', false],
+  ])('%j to %j: %s', (theirs, ours, expected) => expect(isAbsenceNotice(theirs, ours)).toBe(expected));
+  it('a calendar answer is never an absence notice (D7)', () => {
+    expect(isAbsenceNotice('Accepted: Out of office planning', 'Out of office planning')).toBe(false);
+    expect(isAbsenceNotice('Accepted: Automatic reply: x', 'x')).toBe(false);
+  });
+});
+
+describe('ENG-3401 AR: isPersonalMail goes through the shared classifier', () => {
+  const mail = (headers: Record<string, string> = {}, over: Record<string, unknown> = {}) => ({ labelIds: ['INBOX'], fromMailbox: false, from: FROM, subject: 'Re: Idea', headers, ...over }) as any;
+  it('a calendar answer is a person\'s, even with automatic-reply headers (D7); a bounce is not, whatever its subject', () => {
+    expect(isPersonalMail(mail({ 'auto-submitted': 'auto-generated' }, { subject: 'Accepted: Intro call' }))).toBe(true);
+    expect(isPersonalMail(mail({ 'content-type': 'text/calendar; method=REPLY', 'x-auto-response-suppress': 'All' }, { subject: 'Intro call' }))).toBe(true);
+    expect(isPersonalMail(mail({}, { subject: 'Declined: Intro call', from: 'mailer-daemon@googlemail.com' }))).toBe(false);
+    expect(isPersonalMail(mail({ 'list-id': '<x.y>' }, { subject: 'Accepted: Intro call' }))).toBe(false);
+  });
+  it('signals with no real sample, Precedence: bulk and X-Auto-Response-Suppress are not proof: the mail is a person\'s', () => {
+    for (const h of [{ 'return-path': '<>' }, { 'x-autogenerated': 'Reply' }, { 'x-autoreply-from': 'pat@acme.com' }, { 'x-mail-autoreply': '1' }, { precedence: 'bulk' }, { 'x-auto-response-suppress': 'All' }] as Record<string, string>[]) expect([h, isPersonalMail(mail(h))]).toEqual([h, true]);
+  });
 });

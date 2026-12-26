@@ -37,3 +37,8 @@ it('a single enrolment (a LinkedIn connection was accepted) answers null for the
   expect(await dripSequenceDb.enrollLead(input(1))).toBeNull();
   expect(mockTransactWrite).not.toHaveBeenCalled();
 });
+
+it('ENG-3401 B1-S: a request to stop (asked_to_stop) is left out and counted with "not interested"', async () => {
+  mockCheck.mockResolvedValue((i: any) => ({ 'p2@x.com': 'asked_to_stop', 'p3@x.com': 'not_interested' } as any)[i.leadEmail] ?? null);
+  expect(await dripSequenceDb.bulkEnroll(inputs)).toEqual({ enrolled: 2, skipped: 2, enrolledLeadIds: ['lead-1', 'lead-4'], skippedNotInterested: 2, skippedNote: 'note 0/2' });
+});

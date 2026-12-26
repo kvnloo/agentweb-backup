@@ -1,7 +1,7 @@
 /** ENG-3401: the rows behind a reply stop (sent outreach, the stop per scope and address), against a fake that keeps DynamoDB's conditions. */
 jest.mock('../db', () => ({ userDb: { getUserById: jest.fn() }, orgDb: { getOrgMembers: jest.fn() } }));
 import { orgDb, userDb } from '../db';
-import { bringBackScopes, deleteScopeStops, getActiveStops, getStop, isActive, isOutreachSent, markStop, outreachRecordFailures, recordOutreachSent, resetOutreachRecordFailures, resumeStop, scopeOf, scopesOf, setOutreachStoreClient, stopAddress } from '../outreachStopStore';
+import { bringBackScopes, deleteScopeStops, getActiveStops, getStop, getStopAudit, isActive, isOutreachSent, markStop, outreachRecordFailures, recordOutreachSent, resetOutreachRecordFailures, resumeStop, scopeOf, scopesOf, setOutreachStoreClient, stopAddress } from '../outreachStopStore';
 import crypto from 'crypto';
 /** The stored digest, computed independently of the code under test: a versioned, unkeyed SHA-256. */
 const sha = (kind: string, ...parts: string[]) => crypto.createHash('sha256').update(`aw-outreach-${kind}:v1\0${parts.join('\0')}`).digest('hex');
@@ -136,7 +136,8 @@ describe('outreach sends', () => {
     expect(await getStop('user:solo', PAT)).toBeNull();
     expect(await getStop('user:solo', 'sam@acme.com')).toBeNull();
     expect(await getStop('org:org1', PAT)).not.toBeNull();
-    expect([...db.items.keys()].filter((k) => k.startsWith('outreach-scope#'))).toHaveLength(1); // the organisation's listing only
+    expect([...db.items.keys()].filter((k) => k.startsWith('outreach-scope#'))).toHaveLength(2); // the organisation's listings only (its stop row and, B1-S, its history)
+    expect([...db.items.keys()].filter((k) => k.startsWith('outreach-stop-audit#'))).toHaveLength(1); // B1-S: the user's history went with its rows
     expect(await deleteScopeStops('user:solo')).toBe(0);
     db.fail.query = { code: 'InternalServerError', times: 1 };
     await expect(deleteScopeStops('org:org1')).rejects.toThrow();
@@ -282,5 +283,190 @@ describe('stops', () => {
       db.fail.batchGet = { code: 'ThrottlingException', times: 1 };
       await expect(getActiveStops(['org:org1'], [PAT])).rejects.toThrow();
     });
+  });
+});
+
+describe('ENG-3401 B1-S: stop kinds, where a reply came from, and the history of a stop', () => {
+  const mark = (h: number, kind: 'replied' | 'not_interested' | 'asked_to_stop' = 'replied', replyId = `r${h}`, meta = {}) => markStop('org:org1', PAT, { at: T(h), kind, replyId, ...meta });
+  const audit = () => [...db.items.values()].filter((i) => String(i.pk).startsWith('outreach-stop-audit#'));
+
+  it('test 2: asked_to_stop, then a later plain reply: stays asked_to_stop (the time moves on)', async () => {
+    await mark(1, 'asked_to_stop');
+    await mark(5, 'replied');
+    expect(await getStop('org:org1', PAT)).toMatchObject({ at: T(5), kind: 'asked_to_stop' });
+    await mark(6, 'not_interested');
+    expect(await getStop('org:org1', PAT)).toMatchObject({ at: T(6), kind: 'asked_to_stop' });
+  });
+
+  it('test 3: replied, then not interested: not_interested; then asked to stop (even an earlier reply read late): asked_to_stop', async () => {
+    await mark(1, 'replied');
+    await mark(2, 'not_interested');
+    expect(await getStop('org:org1', PAT)).toMatchObject({ at: T(2), kind: 'not_interested' });
+    await mark(1.5, 'asked_to_stop', 'late');
+    expect(await getStop('org:org1', PAT)).toMatchObject({ at: T(2), kind: 'asked_to_stop', replyId: 'r2' });
+  });
+
+  it('test 4: a stored kind that is not one of the three (a later version, garbage, none) is read as asked_to_stop, the strongest', async () => {
+    await mark(1, 'replied');
+    const [[key, row]] = stopRows();
+    for (const stored of ['called_us_names', '', undefined, 7]) {
+      db.items.set(key, { ...row, stopKind: stored });
+      expect(await getStop('org:org1', PAT)).toMatchObject({ kind: 'asked_to_stop' });
+    }
+  });
+
+  it('of two scopes in force, the stronger kind decides (asked_to_stop over a later not_interested)', async () => {
+    await markStop('org:org1', PAT, { at: T(5), kind: 'not_interested', replyId: 'a' });
+    await markStop('user:solo', PAT, { at: T(1), kind: 'asked_to_stop', replyId: 'b' });
+    expect((await getActiveStops(['org:org1', 'user:solo'], [PAT])).get(PAT)).toMatchObject({ scope: 'user:solo', kind: 'asked_to_stop' });
+  });
+
+  it('the row keeps where its latest reply came from; an earlier reply read late does not replace it', async () => {
+    await mark(1, 'replied', 'r1', { channel: 'gmail', viaAccount: 'me@ours.com', repliedToUserId: 'owner', answeredEnrollmentId: 'e1', classifierVersion: 'v2-2026-12' });
+    expect(await getStop('org:org1', PAT)).toMatchObject({ channel: 'gmail', viaAccount: 'me@ours.com', repliedToUserId: 'owner', answeredEnrollmentId: 'e1', classifierVersion: 'v2-2026-12' });
+    await mark(0.5, 'not_interested', 'early', { channel: 'outlook', viaAccount: 'other', repliedToUserId: 'mate' });
+    expect(await getStop('org:org1', PAT)).toMatchObject({ kind: 'not_interested', replyId: 'r1', channel: 'gmail', viaAccount: 'me@ours.com', repliedToUserId: 'owner' });
+    await mark(3, 'replied', 'r3', { channel: 'outlook', repliedToUserId: 'mate' });
+    const row = await getStop('org:org1', PAT);
+    expect(row).toMatchObject({ replyId: 'r3', channel: 'outlook', repliedToUserId: 'mate' });
+    expect(row).not.toHaveProperty('viaAccount'); // the meta of one reply, never a mix of two
+    expect(row).not.toHaveProperty('answeredEnrollmentId');
+  });
+
+  it('every reply that counts is in the history (stopped; restopped after a bring-back), once, before the row; a bring-back too', async () => {
+    await mark(1, 'replied', 'r1', { classifierVersion: 'v2-2026-12' });
+    await mark(1, 'replied', 'r1'); // the same reply read again
+    jest.setSystemTime(Date.parse(T(101)));
+    await mark(0.5, 'replied', 'early'); // changes nothing on the row, but it is a reply: B5 must see it
+    jest.setSystemTime(Date.parse(T(110)));
+    expect(await resumeStop((await getStop('org:org1', PAT, true))!, 'person-1')).toBe(true);
+    await mark(0.7, 'replied', 'seen'); // part of what the person saw: not a new stop, not in the history
+    jest.setSystemTime(Date.parse(T(112)));
+    await mark(11, 'asked_to_stop', 'r11');
+    const history = await getStopAudit('org:org1', PAT);
+    expect(history.map((h) => [h.event, h.replyId ?? h.by])).toEqual([['stopped', 'r1'], ['stopped', 'early'], ['brought_back', 'person-1'], ['restopped', 'r11']]);
+    expect(history[0]).toMatchObject({ replyAt: T(1), classifierVersion: 'v2-2026-12', rev: 1 });
+    expect(history[1]).toMatchObject({ rev: 1 }); // the row did not change
+    expect(history[2]).toMatchObject({ via: 'session', rev: 2 });
+    expect(history[3]).toMatchObject({ replyAt: T(11), rev: 3 });
+    expect(audit()).toHaveLength(4);
+    expect(JSON.stringify(audit())).not.toContain('acme'); // no address in the history either
+  });
+
+  it('a history entry that cannot be written fails the record: the row is not written, and the next try writes both (once)', async () => {
+    db.fail.put = { code: 'InternalServerError', times: 1 };
+    await expect(mark(1)).rejects.toThrow();
+    expect(stopRows()).toHaveLength(0);
+    expect(await mark(1)).toEqual({ changed: true });
+    expect(audit()).toHaveLength(1);
+  });
+
+  it('a bring-back whose history cannot be written is refused (throws, the stop stays); one that loses a race takes its history entry back', async () => {
+    await mark(1);
+    db.fail.put = { code: 'InternalServerError', times: 1 };
+    await expect(resumeStop((await getStop('org:org1', PAT, true))!, 'p')).rejects.toThrow();
+    expect(isActive(await getStop('org:org1', PAT))).toBe(true);
+    const read = (await getStop('org:org1', PAT, true))!;
+    await mark(2);
+    expect(await resumeStop(read, 'p')).toBe(false);
+    expect((await getStopAudit('org:org1', PAT)).map((h) => h.event)).toEqual(['stopped', 'stopped']);
+  });
+
+  it('a bring-back by an admin restore names its way in', async () => {
+    await mark(1);
+    await resumeStop((await getStop('org:org1', PAT, true))!, 'admin-1', 'admin_restore');
+    expect((await getStopAudit('org:org1', PAT)).pop()).toMatchObject({ event: 'brought_back', by: 'admin-1', via: 'admin_restore' });
+  });
+
+  it('test 7: deleting the scope removes its stop rows, their history and the listings; another scope keeps all of its own', async () => {
+    await markStop('user:solo', PAT, { at: T(1), kind: 'replied', replyId: 'a' });
+    await markStop('user:solo', PAT, { at: T(2), kind: 'asked_to_stop', replyId: 'b' });
+    await resumeStop((await getStop('user:solo', PAT, true))!, 'p');
+    await markStop('org:org1', PAT, { at: T(1), kind: 'replied', replyId: 'a' });
+    expect(await deleteScopeStops('user:solo')).toBe(1);
+    expect(await getStopAudit('user:solo', PAT)).toEqual([]);
+    expect(await getStopAudit('org:org1', PAT)).toHaveLength(1);
+    expect(audit()).toHaveLength(1);
+  });
+
+  it('test 7: a stop row written before its history was listed still has its history deleted with it', async () => {
+    await markStop('user:solo', PAT, { at: T(1), kind: 'replied', replyId: 'a' });
+    for (const k of [...db.items.keys()]) if (k.startsWith('outreach-scope#') && k.includes('|outreach-stop-audit#')) db.items.delete(k); // as an older row
+    expect(await deleteScopeStops('user:solo')).toBe(1);
+    expect(audit()).toHaveLength(0);
+    expect(db.items.size).toBe(0);
+  });
+
+  it('r1 A2: a new row and its history are listed under the scope before anything of them is written: a listing that fails leaves no history entry behind (so deleteScopeStops cannot miss one)', async () => {
+    const put = db.put;
+    const order: string[] = [];
+    const putFailingAt = (n: number | null) => { let seen = 0; db.put = (p: any) => { order.push(String(p.Item.pk).split('#')[0]); return ++seen === n ? { promise: async () => { throw Object.assign(new Error('x'), { code: 'InternalServerError' }); } } : put(p); }; };
+    for (const n of [1, 2]) { // the stop's listing, then the history's listing
+      order.length = 0;
+      putFailingAt(n);
+      await expect(mark(1)).rejects.toThrow();
+      expect(audit()).toHaveLength(0);
+      expect(stopRows()).toHaveLength(0);
+    }
+    order.length = 0;
+    putFailingAt(null);
+    expect(await mark(1)).toEqual({ changed: true });
+    expect(order).toEqual(['outreach-scope', 'outreach-scope', 'outreach-stop-audit', 'outreach-stop']); // listings, then the history, then the row
+    expect(await deleteScopeStops('org:org1')).toBe(1);
+    expect(db.items.size).toBe(0); // nothing is left that deleting the scope could not find
+  });
+
+  it('r1 A3: of a long history the newest 50 by the time they were written are kept, and listed in that order: a reply that arrived long ago and was read late is among them', async () => {
+    for (let i = 1; i <= 55; i++) { jest.setSystemTime(Date.parse(T(200 + i))); await mark(i, 'replied', `r${i}`); }
+    jest.setSystemTime(Date.parse(T(300)));
+    await mark(0.5, 'replied', 'late'); // keyed first (its reply time is the oldest), written last
+    const history = await getStopAudit('org:org1', PAT);
+    expect(history).toHaveLength(50);
+    expect(history.map((h) => h.replyId)).toEqual([...Array.from({ length: 49 }, (_, k) => `r${k + 7}`), 'late']); // r1..r6 are the oldest written
+    expect((await getStopAudit('org:org1', PAT, 3)).map((h) => h.replyId)).toEqual(['r54', 'r55', 'late']);
+    expect(await getStopAudit('org:org1', PAT, 0)).toEqual([]);
+    db.pageSize = 7; // read in pages: the same answer
+    db.calls.query = 0;
+    expect((await getStopAudit('org:org1', PAT)).map((h) => h.replyId)).toEqual(history.map((h) => h.replyId));
+    expect(db.calls.query).toBe(Math.ceil(56 / 7));
+  });
+
+  it('r2: a history is read at most 20 pages deep, newest reply first: 25 entries one to a page give the newest ones, in 20 reads', async () => {
+    for (let i = 1; i <= 25; i++) { jest.setSystemTime(Date.parse(T(200 + i))); await mark(i, 'replied', `r${i}`); }
+    db.pageSize = 1;
+    db.calls.query = 0;
+    expect((await getStopAudit('org:org1', PAT, 3)).map((h) => h.replyId)).toEqual(['r23', 'r24', 'r25']);
+    expect(db.calls.query).toBe(20);
+    db.pageSize = 0;
+    expect((await getStopAudit('org:org1', PAT)).map((h) => h.replyId)).toHaveLength(25); // one read of all of it is not cut
+  });
+
+  it('test 10 (documented rollback downgrade): the code before B1-S, run over a row written in mark, reads asked_to_stop as not_interested (still refused, still no card); a later reply it reads then rewrites the row as not_interested without the new fields', async () => {
+    await mark(1, 'asked_to_stop', 'r1', { channel: 'gmail', viaAccount: 'me@ours.com', repliedToUserId: 'owner', answeredEnrollmentId: 'e1', classifierVersion: 'v2-2026-12' });
+    const [[, written]] = stopRows();
+    // The code before B1-S, copied verbatim from outreachStopStore.ts at a0a3fef04^: toStop, and markStop's rule and Item for a later reply.
+    const oldToStop = (item: any, address: string) => {
+      if (!item) return null;
+      return {
+        scope: String(item.scope ?? ''), address, at: String(item.at ?? ''), kind: item.stopKind === 'replied' ? 'replied' : 'not_interested', // anything unreadable is the stronger stop
+        replyId: String(item.replyId ?? ''), rev: Number(item.rev) || 0,
+        ...(item.resumedAt ? { resumedAt: String(item.resumedAt), resumedBy: String(item.resumedBy ?? '') } : {}),
+        ...(item.seenAt ? { seenAt: String(item.seenAt) } : {}),
+      };
+    };
+    const old = oldToStop(written, PAT) as any;
+    expect(old).toMatchObject({ kind: 'not_interested', replyId: 'r1', rev: 1 });
+    expect(isActive(old)).toBe(true); // still in force: still refused, and a not_interested stop gets no card
+    const later = { at: T(2), kind: 'replied', replyId: 'r2' };
+    const next = { at: T(2), kind: old.kind === 'not_interested' || later.kind === 'not_interested' ? 'not_interested' : 'replied', replyId: 'r2' };
+    await db.put({
+      TableName: 'old', ConditionExpression: 'rev = :rev', ExpressionAttributeValues: { ':rev': old.rev },
+      Item: { pk: written.pk, sk: written.sk, scope: written.scope, at: next.at, stopKind: next.kind, replyId: next.replyId, rev: old.rev + 1, updatedAt: new Date().toISOString() },
+    }).promise();
+    const after = await getStop('org:org1', PAT);
+    expect(after).toMatchObject({ kind: 'not_interested', at: T(2), replyId: 'r2', rev: 2 }); // asked_to_stop was rewritten as not_interested
+    expect(after).not.toHaveProperty('channel'); // the new fields are dropped by that rewrite (only rows written in mark have them)
+    expect(after).not.toHaveProperty('classifierVersion');
+    expect(audit()).toHaveLength(1); // the history rows stay, ignored by the old code
   });
 });

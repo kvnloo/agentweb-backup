@@ -257,3 +257,20 @@ describe('crmDb.getLeadListOwners (ENG-3401)', () => {
     expect(batchGetSpy).not.toHaveBeenCalled();
   });
 });
+
+describe('crmDb.findAllLeadsByEmail cap warning', () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  it('warns when the cap is reached; quietCap silences it for a first-match caller, with the same result', async () => {
+    queryPromiseMock.mockResolvedValue({ Items: [{ leadId: 'a', email: 'x@y.com' }, { leadId: 'b', email: 'x@y.com' }] });
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const loud = await crmDb.findAllLeadsByEmail('x@y.com', 1);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('hit the 1-row cap'));
+      warn.mockClear();
+      const quiet = await crmDb.findAllLeadsByEmail('x@y.com', 1, undefined, { quietCap: true });
+      expect(warn).not.toHaveBeenCalled();
+      expect(quiet).toEqual(loud);
+    } finally { warn.mockRestore(); }
+  });
+});

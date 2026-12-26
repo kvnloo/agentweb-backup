@@ -46,7 +46,7 @@ jest.mock('../services/emailEventsDb', () => ({ emailEventsDb: {} }));
 const mockAllowed = jest.fn();
 jest.mock('../services/crmAccessControl', () => ({ ...jest.requireActual('../services/crmAccessControl'), canDestructiveCrmList: () => mockAllowed(), canAccessCrmList: () => mockAllowed() }));
 const mockMode = jest.fn();
-jest.mock('../services/replyOptOutMode', () => ({ getReplyStopMode: () => mockMode() }));
+jest.mock('../services/replyOptOutMode', () => ({ getReplyStopMode: () => mockMode(), getReplyStopModeForUsers: () => mockMode(), markScopesListed: async () => false })); // CAN: nothing listed
 let who: Record<string, unknown>;
 jest.mock('../middleware/auth', () => ({ authenticateToken: (req: any, _res: any, next: any) => { Object.assign(req, who); next(); }, AuthenticatedRequest: {} }));
 
@@ -131,5 +131,29 @@ describe('GET the contact', () => {
     expect((await get()).outreachStopNotice).toContain('that they are not interested');
     mockMode.mockResolvedValue('detect');
     expect(await get()).not.toHaveProperty('outreachStopNotice');
+  });
+
+  it('ENG-3401 B1-S: the stop rows and their history come with the contact in every mode; a contact nobody stopped gets exactly the lead, as before', async () => {
+    for (const mode of ['mark', 'detect', 'off']) {
+      mockMode.mockResolvedValue(mode);
+      expect((await get()).outreachStopRecords).toEqual([expect.objectContaining({
+        scope: 'user', active: true, kind: 'not_interested', history: [expect.objectContaining({ event: 'stopped', replyId: 'r1' })],
+      })]);
+    }
+    db.getLeadById.mockImplementation(async () => lead({ email: 'nobody@acme.com', outreachStop: undefined }));
+    for (const mode of ['mark', 'detect']) {
+      mockMode.mockResolvedValue(mode);
+      const body = await get();
+      expect(Object.keys(body).filter((k) => k.startsWith('outreachStop'))).toEqual([]);
+    }
+  });
+
+  it('ENG-3401 B1-S test 9: when the stop cannot be read the contact says so (outreachStopUnverified), and still loads', async () => {
+    store.fail.batchGet = { code: 'ThrottlingException', times: 1 };
+    store.fail.get = { code: 'ThrottlingException', times: 2 };
+    const res = await request(app).get('/api/crm/lists/l1/leads/a');
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ leadId: 'a', outreachStopUnverified: true });
+    expect(res.body).not.toHaveProperty('outreachStopNotice');
   });
 });

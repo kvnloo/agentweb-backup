@@ -24,7 +24,8 @@ set -euo pipefail
 
 AWS_CMD="${AWS_CMD:-aws}"
 AWS_REGION="${AWS_REGION:-us-west-2}"
-WAIT_TIMEOUT_SECONDS="${WAIT_TIMEOUT_SECONDS:-900}"
+# An environment-property update on staging has taken 22 minutes.
+WAIT_TIMEOUT_SECONDS="${WAIT_TIMEOUT_SECONDS:-2400}"
 WAIT_INTERVAL_SECONDS="${WAIT_INTERVAL_SECONDS:-15}"
 NAMESPACE="aws:elasticbeanstalk:application:environment"
 
@@ -61,7 +62,7 @@ wait_ready() {
     status="$("$AWS_CMD" elasticbeanstalk describe-environments --region "$AWS_REGION" \
       --environment-names "$ENV_NAME" --query 'Environments[0].Status' --output text)"
     [[ "$status" == "Ready" ]] && return 0
-    (( SECONDS >= deadline )) && die "timed out waiting for Ready (last: $status)"
+    (( SECONDS >= deadline )) && die "timed out waiting for Ready (last: $status)${1:+; $1}"
     sleep "$WAIT_INTERVAL_SECONDS"
   done
 }
@@ -81,7 +82,7 @@ case "$cmd" in
     wait_ready
     "$AWS_CMD" elasticbeanstalk update-environment --region "$AWS_REGION" \
       --environment-name "$ENV_NAME" --option-settings "${opts[@]}" >/dev/null
-    wait_ready
+    wait_ready "the override was sent and stays on until you run: restore ${*%%=*}"
     echo "set on $ENV_NAME: $*"
     ;;
   restore)
@@ -94,7 +95,7 @@ case "$cmd" in
     wait_ready
     "$AWS_CMD" elasticbeanstalk update-environment --region "$AWS_REGION" \
       --environment-name "$ENV_NAME" --options-to-remove "${opts[@]}" >/dev/null
-    wait_ready
+    wait_ready "the removal was sent; confirm it with: show"
     echo "restored on $ENV_NAME: $*"
     ;;
   show)

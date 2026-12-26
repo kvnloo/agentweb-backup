@@ -37,6 +37,7 @@ describe('the allow-list', () => {
       BLOG_POST: ['LIST', 'GET'],
       WORKFLOW: ['LIST', 'GET', 'GET_PERFORMANCE'],
       SOCIAL: ['LIST_CHANNELS', 'LIST_BROADCASTS'],
+      ACTIVITY_SYNC: ['GET_STATUS'],
     });
     const tool = mcpToolRegistry.getTool(TOOL) as any;
     expect(tool.readOnly).toBeUndefined(); // a read can refresh and store the owner's OAuth token
@@ -189,6 +190,28 @@ describe('values', () => {
 });
 
 describe('what is sent', () => {
+  it('ACTIVITY_SYNC GET_STATUS (Opslane P2): posted with no other field and its status answered; any other action, an input or account_id refused before a call', async () => {
+    const status = { enabled: false, hubspot_account_id: null, mapping: [], create_missing_contacts: false };
+    mockFetch.mockResolvedValueOnce({ success: true, account: null, entity_type: 'ACTIVITY_SYNC', action: 'GET_STATUS', result: { entity_type: 'ACTIVITY_SYNC', ...status } });
+    const a = parse(await call({ entity_type: 'ACTIVITY_SYNC', action: 'GET_STATUS' }));
+    expect(mockFetch.mock.calls[0][0]).toMatchObject({ method: 'POST', path: '/api/emma/hubspot-read', body: { entity_type: 'ACTIVITY_SYNC', action: 'GET_STATUS' } });
+    expect(mockFetch.mock.calls[0][0].body).toStrictEqual({ entity_type: 'ACTIVITY_SYNC', action: 'GET_STATUS' });
+    expect(a).toEqual({ account: null, entity_type: 'ACTIVITY_SYNC', action: 'GET_STATUS', result: { entity_type: 'ACTIVITY_SYNC', ...status }, truncated: false });
+    mockFetch.mockClear();
+    for (const action of ['UPDATE', 'SET', 'ENABLE', 'DISABLE', 'GET', 'LIST', 'get_status', 'PUT']) {
+      await expect(call({ entity_type: 'ACTIVITY_SYNC', action })).rejects.toThrow(/not available here: this tool only reads\..*Allowed actions for ACTIVITY_SYNC \(upper case\): GET_STATUS\./);
+    }
+    await expect(call({ entity_type: 'ACTIVITY_SYNC', action: 'GET_STATUS', account_id: '4242' })).rejects.toThrow(/account_id is not used by ACTIVITY_SYNC GET_STATUS/);
+    await expect(call({ entity_type: 'ACTIVITY_SYNC', action: 'GET_STATUS', cursor: 'MTAw' })).rejects.toThrow(/cursor is not used by ACTIVITY_SYNC GET_STATUS/);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('account_id stays accepted for the HubSpot pairs (the ACTIVITY_SYNC refusal is that pair only)', async () => {
+    mockFetch.mockResolvedValue(ok({}));
+    await call({ entity_type: 'WORKFLOW', action: 'LIST', account_id: '4242' });
+    expect(mockFetch.mock.calls[0][0].body).toStrictEqual({ entity_type: 'WORKFLOW', action: 'LIST', account_id: '4242' });
+  });
+
   it('posts only the checked fields to /api/emma/hubspot-read with a two-minute timeout, as the key\'s own user', async () => {
     mockFetch.mockResolvedValue(ok({}));
     await call({ entity_type: 'CONTACTS', action: 'SEARCH', created_after: '2026-11-01', created_before: 1798761600000, properties: ['hs_lead_status', 'hs_lead_status'], cursor: 'MTAw', account_id: 4242 });

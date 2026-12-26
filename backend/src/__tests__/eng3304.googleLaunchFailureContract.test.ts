@@ -57,6 +57,7 @@ describe('ENG-3304 Google launch failures never report success', () => {
     const r = await previewThenConfirm(d);
     notSuccess(r);
     expect(r.status).toBe('FAILED');
+    expect(r.failed_step).toBe('CREATE CAMPAIGN');
     expect(r.message).toMatch(/targeting criterion is not valid/);
   });
 

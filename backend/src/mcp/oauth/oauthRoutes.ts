@@ -27,18 +27,22 @@ import {
   validateRef,
   ZOMA_DEVICE_OAUTH_CLIENT_ID,
   ZOMA_PLAN_OAUTH_CLIENT_ID,
+  ZOMA_APPROVAL_OAUTH_CLIENT_ID,
   type AttributionConfidence,
   type JourneyProduct,
 } from '../../services/journeyAttribution';
 import { admitZomaAuthorizationSignup } from '../../services/zomaAuthorizationAdmission';
 import { waitlistedResponse, zomaAdmissionEnabled } from '../../services/zomaAdmission';
 import { mintZomaSignupIntent } from '../../services/zomaSignupIntent';
-import { isDatabricksClient } from '../zomaDatabricksReadOnly';
+import { isDatabricksClient } from '../zomaDatabricksOrigin';
 import { zomaDatabricksLaunchEnabled } from '../../services/zomaOpenWindow';
 import { trackJourney } from '../../services/journeyTracking';
 import { noteProductUse, noteSignup, zomaMilestone } from '../../services/journeyMilestones';
 import { zomaDeviceSignupAnswers } from '../zomaDeviceSignupAttribution';
-import { safeTrackingCode, TRACKING_CODE_PARAM } from '../../services/signupTrackingCode';
+import { AI_SOURCE_PARAM, aiSourceFromResource, safeAiSource, safeTrackingCode, TRACKING_CODE_PARAM } from '../../services/signupTrackingCode';
+import { recordSignupConnection } from '../../services/signupAttributionService';
+import { zomaConnectionId } from '../../services/zomaConnectionId';
+import { AD_VISIT_PARAM, adVisitIdFromResource, safeAdVisitId } from '../../services/zomaAdVisitId';
 
 /**
  * Middleware: accept the user's JWT either from the Authorization header
@@ -81,6 +85,16 @@ export const ZOMA_CHATGPT_CONNECTOR_REDIRECT_URIS: ReadonlySet<string> = new Set
 ]);
 
 const authorizationParams = ['client_id', 'redirect_uri', 'scope', 'state', 'code_challenge', 'code_challenge_method'];
+
+/** ENG-3489: the sign-up tracking code from an MCP URL's query string; undefined when absent, malformed or not a safe token. */
+export function trackingCodeFromResource(resource: unknown): string | undefined {
+  if (typeof resource !== 'string') return undefined;
+  try {
+    return safeTrackingCode(new URL(resource).searchParams.get(TRACKING_CODE_PARAM) ?? undefined);
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * ENG-2906 product attribution for an authorization request. The RFC 8707 `resource` is the
@@ -144,10 +158,10 @@ async function allowZomaSignupAuthorization(
 ): Promise<boolean> {
   if (product !== 'zoma') return true;
   try {
-    // ENG-2781: the same registered-redirect-URI test the Zoma gateway uses to make tokens issued to
-    // this client read-only. Read-only binds those tokens, not the account, and anyone can register a
-    // client with a Databricks redirect URI, so this is a cost bypass, not proof the caller is
-    // Databricks. Gate off: the call is the unchanged one-argument call.
+    // ENG-2781: the same registered-redirect-URI test the Zoma gateway uses to recognise Databricks
+    // (since stage 2 it adds the browser approval for spend-raising changes). Anyone can register a
+    // client with a Databricks redirect URI, so this skips only the free-seat cap, not proof the caller
+    // is Databricks; making ads live still needs a plan. Gate off: the call is the unchanged one-argument call.
     const databricks = zomaAdmissionEnabled() && zomaDatabricksLaunchEnabled() && isDatabricksClient(client.redirectUris);
     const admission = databricks
       ? await admitZomaAuthorizationSignup(userId, { databricks, clientId: client.clientId })
@@ -160,6 +174,10 @@ async function allowZomaSignupAuthorization(
   }
   return false;
 }
+
+/** ENG-3770: Express 4 doesn't answer when an async handler fails, so the error goes to the app's error handler. */
+const answerFailures = (handler: (req: Request, res: Response) => Promise<unknown>) =>
+  (req: Request, res: Response, next: NextFunction) => { handler(req, res).catch(next); };
 
 export function setupMcpOAuth(app: express.Express) {
   // ─── Well-Known Metadata (RFC 8414) ─────────────────────────────────────
@@ -201,7 +219,7 @@ export function setupMcpOAuth(app: express.Express) {
 
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.json({
-      resource: withRef(`${baseUrl}${resourcePath}`, validateRef(req.query.ref)),
+      resource: withRef(`${baseUrl}${resourcePath}`, validateRef(req.query.ref), safeTrackingCode(req.query[TRACKING_CODE_PARAM]), safeAdVisitId(req.query[AD_VISIT_PARAM]), safeAiSource(req.query[AI_SOURCE_PARAM])),
       authorization_servers: [
         resourcePath === META_TOOLKIT_MCP_RESOURCE_PATH ? `${baseUrl}${ZOMA_AUTHORIZATION_SERVER_PATH}` : baseUrl,
       ],
@@ -268,7 +286,7 @@ export function setupMcpOAuth(app: express.Express) {
     next();
   });
 
-  app.get('/oauth/authorize', async (req: Request, res: Response) => {
+  app.get('/oauth/authorize', answerFailures(async (req: Request, res: Response) => {
     if (!hasOnlyStringParams(req.query, ['response_type', ...authorizationParams])) {
       return res.status(400).json({ error: 'invalid_request' });
     }
@@ -413,13 +431,14 @@ export function setupMcpOAuth(app: express.Express) {
       // never sees the OAuth client) can exempt it from the seat cap. Only while the gate is on:
       // dark, and for every other client, the intent is exactly what it always was.
       const databricks = zomaAdmissionEnabled() && zomaDatabricksLaunchEnabled() && isDatabricksClient(client.redirectUris);
-      const trackingCode = safeTrackingCode(req.query[TRACKING_CODE_PARAM]);
+      // ENG-3489: from the authorize query, else from the resource (an MCP URL's tracking code, echoed by the metadata document).
+      const trackingCode = safeTrackingCode(req.query[TRACKING_CODE_PARAM]) ?? trackingCodeFromResource(resource);
       if (trackingCode) consentUrl.searchParams.set(TRACKING_CODE_PARAM, trackingCode);
-      consentUrl.searchParams.set('mcp_signup_intent', databricks ? mintZomaSignupIntent({ databricks }) : mintZomaSignupIntent());
+      consentUrl.searchParams.set('mcp_signup_intent', mintZomaSignupIntent({ databricks, adVisitId: safeAdVisitId(req.query[AD_VISIT_PARAM]) ?? adVisitIdFromResource(resource), aiSource: safeAiSource(req.query[AI_SOURCE_PARAM]) ?? aiSourceFromResource(resource) }));
     }
 
     return res.redirect(302, consentUrl.toString());
-  });
+  }));
 
   // ─── Consent Decision (from frontend consent page) ─────────────────────
   // Accepts BOTH application/json (API clients) and
@@ -427,7 +446,7 @@ export function setupMcpOAuth(app: express.Express) {
   // page). Body parsing is applied globally in app.ts. JWT can come from
   // the Authorization header OR from a `jwt` field on the form body.
 
-  app.post('/oauth/authorize/decision', authFromBodyOrHeader, async (req: Request, res: Response) => {
+  app.post('/oauth/authorize/decision', authFromBodyOrHeader, answerFailures(async (req: Request, res: Response) => {
     if (!hasOnlyStringParams(req.body, authorizationParams)) {
       return res.status(400).json({ error: 'invalid_request' });
     }
@@ -486,8 +505,8 @@ export function setupMcpOAuth(app: express.Express) {
     // here, where the client and product are finally known.
     const clientType = classifyMcpClient({ clientName: client.clientName, redirectUri: redirect_uri });
     void attributeConsentSignup(userId, client_id, clientType, attribution, pending?.ref, { state, codeChallenge: code_challenge });
-    // The website "Start your plan" sign-in issues no token, so it is not counted as an MCP authorization.
-    if (client_id !== ZOMA_PLAN_OAUTH_CLIENT_ID) recordMcpOAuthAuthorized({
+    // The website "Start your plan" and change-approval sign-ins issue no token, so they are not counted as MCP authorizations.
+    if (client_id !== ZOMA_PLAN_OAUTH_CLIENT_ID && client_id !== ZOMA_APPROVAL_OAUTH_CLIENT_ID) recordMcpOAuthAuthorized({
       product: attribution.product,
       userId,
       clientId: client_id,
@@ -501,7 +520,7 @@ export function setupMcpOAuth(app: express.Express) {
     redirectUrl.searchParams.set('code', code);
     if (state) redirectUrl.searchParams.set('state', state);
     return res.redirect(302, redirectUrl.toString());
-  });
+  }));
 
   // ─── Token Endpoint ─────────────────────────────────────────────────────
 
@@ -575,6 +594,9 @@ async function handleAuthorizationCodeGrant(req: Request, res: Response) {
     clientType,
     redirectUri: codeRecord.redirectUri,
     scope: codeRecord.scope,
+  }).then((first) => {
+    // True only the first time this account gets a token for this client, so a reconnection is not a new connection. A refresh never comes here.
+    if (first && product === 'zoma') void recordSignupConnection({ accountId: codeRecord.userId, keyId: zomaConnectionId({ userId: codeRecord.userId, clientId: codeRecord.clientId }) });
   }).catch((error) => console.error('[MCP-OAuth] Failed to record OAuth token issue:', error));
 
   return res.json({

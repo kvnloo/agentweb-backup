@@ -29,7 +29,7 @@ jest.mock('../services/googleAdsService', () => ({
 import { googleAdsService } from '../services/googleAdsService';
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
-import { isDatabricksAllowedCall } from '../mcp/zomaDatabricksReadOnly';
+import { needsDatabricksApproval } from '../mcp/zomaDatabricksApproval';
 import { isZomaPublishWrite } from '../mcp/zomaBilling';
 import { youtubeAdsWritesEnabled } from '../mcp/zomaToolDefinitions';
 import { refuseYouTubeWriteWhenNotOffered } from '../mcp/youtubeAdsToolkitManifest';
@@ -350,8 +350,8 @@ describe('the gateway: scope, paywall, read mode and Databricks', () => {
     expect(isZomaPublishWrite('google_ads', { entity_type: 'CAMPAIGN', action: 'UPDATE', status: 'PAUSED' })).toBe(false);
     expect(isZomaPublishWrite('google_ads', createArgs())).toBe(false);
     expect(isZomaPublishWrite('google_ads', { status: ['ENABLED'] })).toBe(false); // the shape check refuses it; it must not be mistaken for a paused write
-    expect(isDatabricksAllowedCall('youtube_ads_write', WRITE_CALL)).toBe(false);
-    expect(isDatabricksAllowedCall('youtube_ads_read', { customer_id: CID, entity_type: 'CAMPAIGN', action: 'LIST' })).toBe(true);
+    // From Databricks, a YouTube write needs the user's approval (deny-by-default: not known to be spend-neutral).
+    expect(needsDatabricksApproval('youtube_ads_write', WRITE_CALL)).toBe(true);
   });
 });
 
@@ -639,10 +639,10 @@ describe('CAMPAIGN CREATE: preview, confirm, read-back', () => {
     const p2: any = await executeYouTubeAdsWrite('u1', createArgs(), 'USD', d2);
     d2.mutate.mockImplementation(async (_u: string, _c: string, _o: any[], opts: any) => {
       if (opts.validateOnly) return {};
-      throw Object.assign(new Error('bad'), { response: { status: 400, data: {} } });
+      throw Object.assign(new Error('bad'), { response: { status: 400, data: { error: { details: [{ errors: [{ errorCode: { rangeError: 'TOO_LOW' } }] }] } } } });
     });
     const r2: any = await executeYouTubeAdsWrite('u1', { ...createArgs(), confirm: true, preview_token: p2.preview_token }, 'USD', d2);
-    expect(r2).toMatchObject({ success: false, status: 'FAILED' });
+    expect(r2).toMatchObject({ success: false, status: 'FAILED', errorCode: 'TOO_LOW', code: 400 });
   });
 
   it('a read-back that disagrees is MISMATCH (here Google left Discover on); an unreadable one is UNCONFIRMED', async () => {
@@ -738,6 +738,26 @@ describe('enabling, pausing and budgets', () => {
     expect(w.campaigns.get(s.crn).status).toBe('PAUSED');
   });
 
+  it('ENG-3779: a tracking block never names the override Zoma refuses, or anything only Emma has', async () => {
+    const page = 'https://shop.example.com/';
+    const { preflightTrackingGate } = jest.requireActual('../services/googleAdsTrackingPreflight');
+    const gate = await preflightTrackingGate([page], { fetchHtml: async () => '<html></html>' });
+    expect(gate.message).toMatch(/override_tracking_check=true/); // Emma's own message keeps it
+    const w = freshWorld();
+    const s = seedCampaign(w);
+    const blocked = makeDeps(w, { trackingPreview: jest.fn().mockResolvedValue(gate) } as any);
+    const preview: any = await executeYouTubeAdsWrite('u1', createArgs(), 'USD', blocked);
+    const refusal: any = await executeYouTubeAdsWrite('u1', enable(s.crn, 'CAMPAIGN'), 'USD', blocked).catch((e) => e);
+    const applied = makeDeps(w, { trackingEnforce: jest.fn().mockResolvedValue({ proceed: false, blockResult: { error: gate.message, reason: 'tracking_preflight' } }) } as any);
+    const { r } = await run(applied, enable(s.crn, 'CAMPAIGN'));
+    for (const text of [preview.preview, refusal.message, (r as any).message]) {
+      expect(text).toContain(page);
+      expect(text).toContain('Fix: install GA4, a GTM container, or a Google Ads conversion snippet on these pages.');
+      expect(text).not.toMatch(/override_tracking_check|Emma|ENG-\d/);
+    }
+    for (const text of [refusal.message, (r as any).message]) expect(text).toContain('This check cannot be overridden through Zoma.');
+  });
+
   it('pausing needs no tracking check and no channel check', async () => {
     const w = freshWorld();
     const s = seedCampaign(w, { status: 'ENABLED', groupStatus: 'ENABLED', adStatus: 'ENABLED' });
@@ -764,6 +784,27 @@ describe('enabling, pausing and budgets', () => {
     w4.currency = 'JPY';
     const s4 = seedCampaign(w4, { amountMicros: 5_000_000_000 }); // 5,000 yen is within the JPY range
     await expect(executeYouTubeAdsWrite('u1', enable(s4.crn, 'CAMPAIGN'), 'JPY', makeDeps(w4))).resolves.toMatchObject({ status: 'PREVIEW' });
+  });
+
+  it('ENG-3639: a total budget is judged on its total, shown as a total, and not changed', async () => {
+    const seed = (totalAmountMicros?: string) => {
+      const w = freshWorld();
+      const c = seedCampaign(w, { amountMicros: 0 });
+      Object.assign(w.budgets.get(c.brn)!, { period: 'CUSTOM_PERIOD', totalAmountMicros });
+      return { w, c };
+    };
+    const big = seed('3000000000');
+    await expect(executeYouTubeAdsWrite('u1', enable(big.c.crn, 'CAMPAIGN'), 'USD', makeDeps(big.w))).rejects.toThrow(/3000\.00 USD in total .*100\.00 USD a day/);
+    const unread = seed();
+    await expect(executeYouTubeAdsWrite('u1', enable(unread.c.crn, 'CAMPAIGN'), 'USD', makeDeps(unread.w))).rejects.toThrow(/amount could not be read/);
+    const update = { customer_id: CID, entity_type: 'BUDGET', action: 'UPDATE', budget_resource_name: big.c.brn, amount: 30 };
+    await expect(executeYouTubeAdsWrite('u1', update, 'USD', makeDeps(big.w))).rejects.toThrow(/is a total budget/);
+    const small = seed('80000000');
+    const deps = makeDeps(small.w);
+    const { p, r } = await run(deps, enable(small.c.crn, 'CAMPAIGN'));
+    expect(p.preview).toContain("80.00 USD in total for the campaign's dates");
+    expect(p.preview).not.toContain('a day');
+    expect(r).toMatchObject({ success: true, verification: 'CONFIRMED' });
   });
 
   it('only Demand Gen campaigns are changed here: Search is sent to google_ads_write, classic Video is read only', async () => {
@@ -809,12 +850,12 @@ function seedGroup(w: World, campaignId: string, id: string, over: { status?: st
   w.ads.push({ rn: arn, status: over.adStatus ?? 'PAUSED', adGroup: grn, campaignId, finalUrls: ['https://shop.example.com/'], type: 'DEMAND_GEN_VIDEO_RESPONSIVE_AD', videos: [] });
   return { grn, arn };
 }
-/** Preview, then confirm with the token; the confirm's mutate fails with a timeout (the outcome is unknown). */
-const timeoutOnApply = (deps: any) => {
+/** Preview, then confirm with the token; the confirm's mutate fails with a timeout, or `error` (the outcome is unknown). */
+const timeoutOnApply = (deps: any, error = new Error('timeout of 30000ms exceeded')) => {
   const original = deps.mutate.getMockImplementation()!;
   deps.mutate.mockImplementation(async (u: string, c: string, ops: any[], opts: any) => {
     if (opts.validateOnly) return original(u, c, ops, opts);
-    throw new Error('timeout of 30000ms exceeded');
+    throw error;
   });
 };
 
@@ -827,6 +868,15 @@ describe('the preview really is a check-only request', () => {
     await defaultYouTubeWriteDeps.mutate('u1', CID, [{ a: 1 }], { validateOnly: false });
     expect(mockedGoogle.batchMutate).toHaveBeenLastCalledWith(CID, 'tok', [{ a: 1 }], '99', { validateOnly: false });
   });
+});
+
+it('ENG-3658: an answer that was cut off is UNCONFIRMED, not a refusal', async () => {
+  const w = freshWorld();
+  const deps = makeDeps(w);
+  const args = enableArgs(seedCampaign(w).crn, 'CAMPAIGN');
+  const p: any = await executeYouTubeAdsWrite('u1', args, 'USD', deps);
+  timeoutOnApply(deps, Object.assign(new Error('stream has been aborted'), { response: { status: 200, data: undefined } }));
+  expect(await executeYouTubeAdsWrite('u1', { ...args, confirm: true, preview_token: p.preview_token }, 'USD', deps)).toMatchObject({ success: false, verification: 'UNCONFIRMED' });
 });
 
 describe('a preview_token is single use even when the first confirm had an unknown outcome', () => {

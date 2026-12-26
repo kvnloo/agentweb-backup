@@ -27,6 +27,7 @@ import { rowHoldsPass } from './dripPassGuard'; // type-only imports there: no i
 import { createHash } from 'crypto';
 import { hasInviteStep, isUnsetChoice, withoutUnsetStepChoices } from '../utils/linkedInStep';
 import { isMailboxHoldReason, type HeldAccount, type MailFailureDetail, type MailHoldReason } from './mailFailureClass';
+import type { SequenceSendWindow } from './dripSendWindowSetting';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
@@ -204,6 +205,12 @@ export interface DripSequence {
    */
   mailboxHolds?: Record<string, MailboxHoldNote>;
 
+  /**
+   * When email steps may go out (weekdays, local hours, whose clock), and so how a mailbox's daily allowance is spread (dripSendPacing). Absent on every
+   * sequence made before it: those send at any hour, unpaced, exactly as before. Validated on write (dripSendWindowSetting.parseSendWindowInput).
+   */
+  sendWindow?: SequenceSendWindow;
+
   // Lists configured to auto-enroll new leads into this sequence.
   // Set automatically when user enrolls via by-list; can be cleared to disable.
   autoEnrollListIds?: string[];
@@ -226,6 +233,8 @@ export interface CreateSequenceInput {
   enrollmentCondition?: StepCondition;
   exitConditions?: Partial<DripSequence['exitConditions']>;
   allowUnvalidated?: boolean;
+  /** Already validated by the caller. Absent or null: no window (the route applies the default for new sequences). */
+  sendWindow?: SequenceSendWindow | null;
   steps?: Omit<SequenceStep, 'stepId'>[];
   status?: SequenceStatus;
 }
@@ -239,6 +248,8 @@ export interface UpdateSequenceInput {
   exitConditions?: Partial<DripSequence['exitConditions']>;
   autoEnrollListIds?: string[] | null;
   allowUnvalidated?: boolean;
+  /** Already validated by the caller. undefined: unchanged; null: removed (send at any hour, unpaced). */
+  sendWindow?: SequenceSendWindow | null;
   steps?: Omit<SequenceStep, 'stepId'>[];
   status?: SequenceStatus;
 }
@@ -376,8 +387,13 @@ export interface ExcusedSend {
   at: string;
 }
 
+/**
+ * `reply`: the lead wrote back (a person's reply found in the sending mailbox, a Resend inbound reply, or a LinkedIn reply) and the sequence ended on it.
+ * `open` / `click`: a sequence set to end on an open or a click ended on one. Together they let an `engagement` exit be told apart without guessing (the reply
+ * digest reads them; the call-list export is meant to). Rows that ended before these existed carry no cause.
+ */
 export interface ExitCause {
-  cause: 'reply_rule' | 'reply_check_unavailable' | 'owner_ended_held' | 'legacy_unreadable';
+  cause: 'reply' | 'open' | 'click' | 'reply_rule' | 'reply_check_unavailable' | 'owner_ended_held' | 'legacy_unreadable';
   at: string;
   stopAt?: string;
   stopKind?: string;
@@ -481,6 +497,7 @@ async function createSequence(input: CreateSequenceInput): Promise<DripSequence>
       onUnsubscribe: true,
     },
     ...(input.allowUnvalidated === true ? { allowUnvalidated: true } : {}),
+    ...(input.sendWindow ? { sendWindow: input.sendWindow } : {}),
     steps,
     status: input.status ?? 'draft',
     createdAt: ts,
@@ -539,6 +556,8 @@ async function updateSequence(
     (updates as any).enrollmentCondition = input.enrollmentCondition ?? null;
   }
   if (typeof input.allowUnvalidated === 'boolean') updates.allowUnvalidated = input.allowUnvalidated;
+  // null removes the window (REMOVE below), an object replaces it whole.
+  if (input.sendWindow !== undefined) (updates as any).sendWindow = input.sendWindow ?? null;
   // ENG-3261: the save that adds the first connection request turns on stopping at a LinkedIn reply, unless that save says otherwise. A value stored before,
   // true or false, is never changed; sequences with messages only are never touched.
   const stopOnLinkedInReply = input.exitConditions?.onLinkedInReply == null && existing.exitConditions?.onLinkedInReply == null
@@ -823,7 +842,7 @@ async function bulkEnroll(
     const stop = stopOf?.(input);
     if (stop) {
       skipped++;
-      leftOut[stop]++;
+      leftOut[stop === 'replied' ? 'replied' : 'not_interested']++; // ENG-3401 (B1-S): a request to stop is counted, and worded, with "not interested"
       continue;
     }
     const result = await enrollLead(input);
@@ -1119,7 +1138,7 @@ async function snoozeEnrollment(
    * detail, account and holdStartedAt) stays, so the pause never erases why a step was held before it. The unreadable streaks end, as with every other hold
    * (this wait is not a run of failed reads).
    */
-  mailboxUnreadable?: 'continue' | 'restart' | 'keep_hold' | boolean,
+  mailboxUnreadable?: 'continue' | 'restart' | 'keep_hold' | 'next_only' | boolean,
   /** ENG-3401: the step is held for this reason (shown with the enrollment); any other snooze clears it. */
   heldReason?: SequenceEnrollment['heldReason'],
   /**
@@ -1137,6 +1156,16 @@ async function snoozeEnrollment(
    */
   hold: { detail?: MailFailureDetail; account?: HeldAccount; keepProfileStreak?: boolean; send?: HeldSend; busyCount?: number } = {},
 ): Promise<boolean> { // B1-M: whether it was written (false: the guard refused, the row moved on)
+  if (mailboxUnreadable === 'next_only') {
+    // The send window or the mailbox's pacing slot (see the worker): only when it is looked at next changes, and the claim is let go. Every hold, its
+    // detail and every streak stay exactly as they are: this wait says nothing about any of them.
+    return updateEnrollment({
+      TableName: ENROLLMENTS_TABLE,
+      Key: { enrollmentId },
+      UpdateExpression: 'SET nextSendAt = :next REMOVE claimedAt',
+      ExpressionAttributeValues: { ':next': retryAt },
+    }, 'its wait for the send window', guard);
+  }
   if (mailboxUnreadable === 'keep_hold') {
     return updateEnrollment({
       TableName: ENROLLMENTS_TABLE,

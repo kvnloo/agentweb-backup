@@ -16,12 +16,18 @@
 # "did this PR's checks really run?" hole; this closes the complementary one.
 # Per-PR evidence is necessary and not sufficient.
 #
-# Two modes
-# ---------
+# Three modes
+# -----------
 #   (report, default)     Print the trunk's deploy state and exit 0. Safe for
 #                         monitoring: a broken trunk is data, not a crash.
 #   --require-deployable  Enforce. A trunk that is not provably deployable
 #                         exits non-zero and names the run that broke it.
+#   --refuse-failed       What merge-evidence.sh calls before every merge. Exits
+#                         non-zero when the newest trunk commit whose deploy
+#                         gave a verdict FAILED, or when that cannot be read. It
+#                         does not wait for a deploy that is still running, and
+#                         it skips `cancelled` runs: a newer merge replaces the
+#                         queued deploy of an older one, so those are routine.
 #
 # Fail-closed, deliberately
 # -------------------------
@@ -48,9 +54,10 @@
 #   TRUNK_COMMIT_LOOKBACK         trunk commits to walk, default 50
 #
 # Exit status:
-#   0  DEPLOYABLE, or report mode, or an accepted override
-#   1  BLOCKED under --require-deployable
-#   2  UNKNOWN under --require-deployable (fail-closed)
+#   0  DEPLOYABLE, or report mode, or an accepted override. Under
+#      --refuse-failed also when an ancestor deployed and nothing newer failed
+#   1  BLOCKED under --require-deployable or --refuse-failed
+#   2  UNKNOWN under either of them (fail-closed)
 
 set -uo pipefail
 
@@ -62,11 +69,21 @@ TRUNK_COMMIT_LOOKBACK="${TRUNK_COMMIT_LOOKBACK:-50}"
 TRUNK_DEPLOY_OVERRIDE_REASON="${TRUNK_DEPLOY_OVERRIDE_REASON:-}"
 
 REQUIRE_DEPLOYABLE=0
+REFUSE_FAILED=0
+# Conclusions that say nothing about whether the trunk can ship. Only
+# --refuse-failed looks past them to an older run.
+NO_VERDICT='[]'
+# Set when an ancestor of the trunk head deployed and no newer deploy failed.
+ANCESTOR_SHIPPED=0
 for arg in "$@"; do
   case "${arg}" in
     --require-deployable) REQUIRE_DEPLOYABLE=1 ;;
+    --refuse-failed)
+      REFUSE_FAILED=1
+      NO_VERDICT='["cancelled","skipped","neutral"]'
+      ;;
     -h | --help)
-      sed -n '2,48p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,55p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -108,7 +125,11 @@ emit() {
 finish() {
   emit
 
-  if [ "${REQUIRE_DEPLOYABLE}" -eq 0 ]; then
+  if [ "${REQUIRE_DEPLOYABLE}" -eq 0 ] && [ "${REFUSE_FAILED}" -eq 0 ]; then
+    exit 0
+  fi
+
+  if [ "${REQUIRE_DEPLOYABLE}" -eq 0 ] && [ "${ANCESTOR_SHIPPED}" -eq 1 ]; then
     exit 0
   fi
 
@@ -216,8 +237,9 @@ if [ -n "${TRUNK_COMMITS}" ]; then
   while IFS= read -r commit; do
     [ -z "${commit}" ] && continue
     LATEST="$(printf '%s' "${RUNS}" \
-      | jq -c --arg sha "${commit}" \
-        '[.[] | select(.status == "completed") | select((.headSha // "") == $sha)][0] // empty' 2>/dev/null)"
+      | jq -c --arg sha "${commit}" --argjson none "${NO_VERDICT}" \
+        '[.[] | select(.status == "completed") | select((.headSha // "") == $sha)
+              | select(.conclusion as $c | $none | index($c) | not)][0] // empty' 2>/dev/null)"
     if [ -n "${LATEST}" ]; then
       [ "${commit}" = "${TRUNK_HEAD_SHA}" ] && HEAD_SHA_MATCHES_TRUNK='true'
       break
@@ -283,6 +305,7 @@ else
         REASON="the current ${TRUNK_BRANCH} head deployed successfully."
       else
         STATE='UNKNOWN'
+        ANCESTOR_SHIPPED=1
         REASON="the newest ${TRUNK_BRANCH} commit with a completed ${TRUNK_DEPLOY_WORKFLOW} run succeeded, but that is an ancestor — the current head has not been deployed, so ${TRUNK_BRANCH} is not PROVEN deployable.${SHA_NOTE}"
       fi
       ;;

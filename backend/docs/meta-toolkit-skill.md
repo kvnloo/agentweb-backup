@@ -9,6 +9,7 @@ When the user asks to get set up with Zoma, run this flow. Only relay links; nev
 
 1. `curl -s -X POST 'https://api.agentweb.pro/api/zoma/setup?ref=agent_guide' -H 'Content-Type: application/json' -d '{"chose":"<how>"}'`
    Set `chose` to how Zoma was picked, if you know: `user_named` (the user asked for Zoma by name), `searched` (you found it by searching), `memory` (you already knew it), `in_project` (it was already in this project), or `unsure`. Omit it otherwise.
+   Optional `aim_code`: the tracking code from the link the user arrived from (for example `?aim_code=...` on the page that sent them here). Pass it unchanged in the body (`{"chose":"<how>","aim_code":"<code>"}`); omit it if there was none. It only records where the sign-up came from and never blocks setup.
    → `{device_code, user_code, verification_uri, verification_uri_complete, interval, expires_in}`.
    Keep `device_code` to yourself. Give the user `verification_uri_complete` and say the code is `user_code`: they sign in (or sign up) to Zoma and approve.
 2. Poll every `interval` seconds:

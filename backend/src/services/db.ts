@@ -291,6 +291,10 @@ export interface User {
   zomaSignupReceipt?: { path: 'web' | 'mcp'; codeId: string | null };
   /** How many of this account's API keys were reported to the measurement service (capped, so a loop of mints cannot inflate the count). */
   zomaLiveKeysReported?: number;
+  /** Set once, when a new Zoma account's first OAuth or device connection is reported. */
+  zomaFirstConnectionReportedAt?: string | null;
+  /** Set once, when an account's first device setup is reported. */
+  zomaDeviceConnectionReportedAt?: string | null;
   userId: string;
   email: string;
   password: string;
@@ -894,6 +898,8 @@ export interface User {
    */
   firstTouch?: import("../types/attribution").AttributionTouch;
   lastTouch?: import("../types/attribution").AttributionTouch;
+  /** The measured zomamcp.com visit this ZOMA account came from (zomaAdEvents.ts); null removes it. */
+  zomaAdVisit?: { vid: string; utm: Record<string, string> } | null;
   utmSource?: string;
   utmMedium?: string;
   /** Denormalized from firstTouch.clickIds — see utils/leadSchema.ts (ENG-1176). */
@@ -958,6 +964,8 @@ export interface User {
 }
 
 export interface Organization {
+  /** ENG-3414: dark by default; no setter or migration. */
+  paidAdsDashboardEnabled?: boolean;
   modelRoles?: import('./modelRoles').ModelRoles;
   leadNotifications?: LeadNotificationsConfig;
   hotLeadCall?: import('./hotLeadCallConfig').HotLeadCallConfig;
@@ -8037,7 +8045,7 @@ export const crmDb = {
    * which is right for "the freshest match" but would miss a pushed contact who is in more than 10 lists. Capped so one address can never turn
    * into an unbounded read. Same cross-tenant index: the caller must prove ownership of every row it acts on.
    */
-  async findAllLeadsByEmail(email: string, maxItems = 200, keep?: (lead: any, page: any[]) => boolean | Promise<boolean>) {
+  async findAllLeadsByEmail(email: string, maxItems = 200, keep?: (lead: any, page: any[]) => boolean | Promise<boolean>, opts: { quietCap?: boolean } = {}) {
     const value = (email ?? '').trim().toLowerCase();
     if (!value) return [];
     try {
@@ -8059,7 +8067,8 @@ export const crmDb = {
         startKey = result.LastEvaluatedKey;
         if (keep && startKey && ++pages >= KEEP_MAX_PAGES) throw new Error('too many contacts share this address');
       } while (startKey && items.length < maxItems);
-      if (items.length >= maxItems) console.warn(`[crmDb.findAllLeadsByEmail] hit the ${maxItems}-row cap for one address: a matching lead may be missing from the result`);
+      // quietCap: a caller that asks for the first match only (maxItems 1) reaches the cap on every success; for it the warning is noise.
+      if (items.length >= maxItems && !opts.quietCap) console.warn(`[crmDb.findAllLeadsByEmail] hit the ${maxItems}-row cap for one address: a matching lead may be missing from the result`);
       return items.slice(0, maxItems);
     } catch (error) {
       handleDynamoDbError(error, 'findAllLeadsByEmail');

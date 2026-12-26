@@ -14,6 +14,7 @@ import type { IEmailService, ThreadMessage } from './emailProviderService';
 import { isAbsenceNotice, isPersonalMail, isSenderAuthenticated, readOptOut, readOutreachReply, senderOf } from './optOutReply';
 import { markOutreachStop } from './outreachStop';
 import { isOutreachSent } from './outreachStopStore';
+import { CLASSIFIER_VERSION } from './dripInboundReplyClassifier';
 import type { ReplyOptOutMode } from './replyOptOutMode';
 
 export interface GmailOptOutSweepResult {
@@ -141,20 +142,27 @@ export async function sweepGmailOptOuts(
           if (stopMode === 'mark') { result.failed++; continue; } // not remembered: read again; in detect it was only to be counted
         }
       }
-      if (ourOutreach && !isAbsenceNotice(reply.subject, ourOutreach.subject, reply.bodyText)) {
+      if (ourOutreach && !isAbsenceNotice(reply.subject, ourOutreach.subject)) {
         const answer = readOutreachReply(reply.bodyText, reply.from);
+        reportReplyToHubSpot(userId, accountId, sender, reply, readOptOut(reply.bodyText, reply.from) === 'opt_out' || answer === 'stop');
         outreach.replies++;
         if (answer === 'stop') outreach.stops++;
         if (answer === 'not_interested') outreach.notInterested++;
         const doNotContact = opts.mode === 'mark' && answer === 'stop';
-        if (stopMode === 'mark' && !(doNotContact && reading === 'opt_out')) { // a clear request was just marked above
-          let failed: number;
-          if (doNotContact) {
+        if (stopMode === 'mark') {
+          let failed = 0;
+          if (doNotContact && reading !== 'opt_out') { // a clear request was just marked above
             const r = await suppressAddress({ userId }, sender, { reason: 'opted-out', note: `Asked to stop in a reply to an outreach email sent from a connected Gmail mailbox (message ${reply.id})`, askedAt: reply.receivedAt });
             result.flagged += r.flagged;
             failed = r.failed;
-          } else {
-            const r = await markOutreachStop(userId, sender, { receivedAt: reply.receivedAt, kind: answer === 'other' ? 'replied' : 'not_interested', replyId: reply.id });
+          }
+          if (failed === 0) {
+            // B1-S: a request to stop is kept as asked_to_stop, whatever reply_opt_out_mode says, and also after do-not-contact was written (it marks the owner's rows only; the stop
+            // row covers the organisation, as a plain reply's does); the row keeps the mailbox the reply came into.
+            const r = await markOutreachStop(userId, sender, {
+              receivedAt: reply.receivedAt, kind: answer === 'other' ? 'replied' : answer === 'stop' ? 'asked_to_stop' : 'not_interested', replyId: reply.id,
+              channel: 'gmail', viaAccount: accountId, classifierVersion: CLASSIFIER_VERSION,
+            });
             outreach.stopped += r.stopped;
             failed = r.failed;
           }
@@ -170,4 +178,21 @@ export async function sweepGmailOptOuts(
   for (const key of opts.seen) { if (opts.seen.size <= SEEN_LIMIT) break; opts.seen.delete(key); } // oldest first
   if (stopMode !== 'off') Object.assign(result, { outreachReplies: outreach.replies, stops: outreach.stops, notInterested: outreach.notInterested, stopped: outreach.stopped, complete: complete && result.failed === 0 });
   return result;
+}
+
+/**
+ * HubSpot activity sync: a reply to an email recorded as outreach is reported, after the fact. Fire-and-forget: returns at once, never throws, and the
+ * sweep never waits on it. One event per reply (its Gmail id): read again by a later sweep, it is not logged twice.
+ */
+function reportReplyToHubSpot(userId: string, accountId: string, sender: string, reply: { id: string; subject: string; bodyText: string; receivedAt?: string }, askedToStop: boolean): void {
+  try {
+    void import('./hubspotActivitySync').then(({ notifyHubSpotActivity }) => notifyHubSpotActivity({
+      kind: 'replied', userId, addresses: [sender], dedupeKey: `reply:gmail:${reply.id}`,
+      ...(reply.receivedAt ? { at: reply.receivedAt } : {}), subject: reply.subject, text: reply.bodyText,
+      ...(accountId.includes('@') ? { mailbox: accountId } : {}),
+      ...(askedToStop ? { askedToStop: true } : {}),
+    })).catch(() => undefined);
+  } catch {
+    // never reaches the sweep
+  }
 }

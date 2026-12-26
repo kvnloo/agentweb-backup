@@ -250,6 +250,48 @@ describe("blocking by address (agent email tools, the Emma API) (ENG-673)", () =
     expect(db.getLeadListOwners).toHaveBeenCalledTimes(1);
   });
 
+  it("leadAddressVerdicts tells an opt-out apart from a bounce (optedOut), so a bounced person can still be phoned; blocked is unchanged", async () => {
+    db.getLeadListOwners.mockImplementation(async (ids: string[]) => new Map(ids.map((id) => [id, "u1"])));
+    db.findAllLeadsByEmail.mockImplementation(async (a: string) => ({
+      "bounced@x.com": [{ listId: "L1", email: a, contactStatus: "do-not-contact", contactStatusReason: "bounced" }],
+      "optout@x.com": [{ listId: "L1", email: a, contactStatus: "do-not-contact", contactStatusReason: "bounced" }, { listId: "L2", email: a, contactStatus: "unsubscribed", contactStatusReason: "opted-out" }],
+      "legacy@x.com": [{ listId: "L1", email: a, unsubscribedFromGroupEmail: true }],
+      "flagged@x.com": [{ listId: "L1", email: a, contactStatus: "do-not-contact" }],
+      "fine@x.com": [{ listId: "L1", email: a }],
+    } as Record<string, any[]>)[a] ?? []);
+    const v = await leadAddressVerdicts(["u1"], ["bounced@x.com", "optout@x.com", "legacy@x.com", "flagged@x.com", "fine@x.com"]);
+    expect(v.get("bounced@x.com")).toMatchObject({ blocked: true, optedOut: false });
+    expect(v.get("optout@x.com")).toMatchObject({ blocked: true, optedOut: true });
+    expect(v.get("legacy@x.com")).toMatchObject({ blocked: true, optedOut: true });
+    expect(v.get("flagged@x.com")).toMatchObject({ blocked: true, optedOut: true });
+    expect(v.get("fine@x.com")).toMatchObject({ blocked: false, optedOut: false });
+  });
+
+  it("a bounce written by the system, or the validation auto-mark, is not an opt-out", async () => {
+    db.getLeadListOwners.mockImplementation(async (ids: string[]) => new Map(ids.map((id) => [id, "u1"])));
+    db.findAllLeadsByEmail.mockImplementation(async (a: string) => ({
+      "sys@x.com": [{ listId: "L1", email: a, contactStatus: "do-not-contact", contactStatusReason: "bounced", contactStatusUpdatedBy: "system" }],
+      "val@x.com": [{ listId: "L1", email: a, contactStatus: "do-not-contact", contactStatusReason: "bounced", contactStatusUpdatedBy: "u1", contactStatusNote: "Email undeliverable" }],
+    } as Record<string, any[]>)[a] ?? []);
+    const v = await leadAddressVerdicts(["u1"], ["sys@x.com", "val@x.com"]);
+    expect(v.get("sys@x.com")).toMatchObject({ blocked: true, optedOut: false });
+    expect(v.get("val@x.com")).toMatchObject({ blocked: true, optedOut: false });
+  });
+
+  it("an unsubscribe written over an earlier bounce (Emma or bulk status keep the old reason) is optedOut; blocked is the same as before", async () => {
+    db.getLeadListOwners.mockImplementation(async (ids: string[]) => new Map(ids.map((id) => [id, "u1"])));
+    db.findAllLeadsByEmail.mockImplementation(async (a: string) => ({
+      "jane@x.com": [{ listId: "L1", email: a, contactStatus: "unsubscribed", contactStatusReason: "bounced" }],
+      "bulk@x.com": [{ listId: "L1", email: a, contactStatus: "do-not-contact", contactStatusReason: "bounced", contactStatusUpdatedBy: "u1" }],
+    } as Record<string, any[]>)[a] ?? []);
+    const v = await leadAddressVerdicts(["u1"], ["jane@x.com", "bulk@x.com"]);
+    expect(v.get("jane@x.com")).toMatchObject({ blocked: true, optedOut: true });
+    // A person (not the system) wrote "do not contact" over a bounce and the old reason stayed: read as an opt-out, never as a bounce.
+    expect(v.get("bulk@x.com")).toMatchObject({ blocked: true, optedOut: true });
+    // The send path reads only blocked/unsure, which are unchanged:
+    await expect(blockedRecipients(["u1"], "jane@x.com, bulk@x.com")).resolves.toEqual(["jane@x.com", "bulk@x.com"]);
+  });
+
   it("refuses (throws) when the lookup failed or hit its row cap, instead of sending unverified", async () => {
     db.findAllLeadsByEmail.mockRejectedValue(new Error("dynamo down"));
     await expect(blockedRecipients(["u1"], "a@x.com")).rejects.toThrow("dynamo down");

@@ -126,9 +126,39 @@ export function leadHasVariable(lead: Record<string, any>, varName: string): boo
   return val != null && val !== '';
 }
 
-/** The standard unsubscribe footer appended to an email that has no unsubscribe link of its own. */
-export function defaultUnsubscribeFooterHtml(unsubscribeUrl: string): string {
-  return `<div style="text-align:center;margin-top:40px;padding-top:20px;border-top:1px solid #eee;font-size:12px;color:#999;"><a href="${unsubscribeUrl}" style="color:#999;">Unsubscribe</a> from future emails</div>`;
+/** The standard unsubscribe footer appended to an email that has no unsubscribe link of its own. With a mailing address, the address is its first line. */
+export function defaultUnsubscribeFooterHtml(unsubscribeUrl: string, mailingAddress?: string | null): string {
+  const address = mailingAddress ? `<div style="margin-bottom:6px;">${mailingAddressHtml(mailingAddress)}</div>` : '';
+  return `<div style="text-align:center;margin-top:40px;padding-top:20px;border-top:1px solid #eee;font-size:12px;color:#999;">${address}<a href="${unsubscribeUrl}" style="color:#999;">Unsubscribe</a> from future emails</div>`;
+}
+
+const ADDRESS_HTML_ESCAPES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+
+/** The company mailing address as HTML: escaped, one line per line. */
+export function mailingAddressHtml(address: string): string {
+  return address
+    .split(/\r\n?|\n/)
+    .map((line) => line.trim().replace(/[&<>"']/g, (c) => ADDRESS_HTML_ESCAPES[c]))
+    .filter(Boolean)
+    .join('<br>');
+}
+
+/** The small grey address line added after an email's own unsubscribe link (a placeholder, its own anchor or a custom footer). */
+export function mailingAddressFooterHtml(address: string): string {
+  return `<div style="text-align:center;margin-top:12px;font-size:12px;color:#999;">${mailingAddressHtml(address)}</div>`;
+}
+
+/** Adds the address to a plain-text body as its last line(s). Always: a body that already shows it gets it twice (harmless), never none. */
+export function appendMailingAddressText(text: string, mailingAddress?: string | null): string {
+  if (!mailingAddress) return text;
+  return `${text.trimEnd()}\n\n--\n${mailingAddress}\n`;
+}
+
+/** Adds the address line to an HTML body (before </body> when there is one). Always, as appendMailingAddressText. */
+export function appendMailingAddressHtml(html: string, mailingAddress?: string | null): string {
+  if (!mailingAddress) return html;
+  const footer = mailingAddressFooterHtml(mailingAddress);
+  return /<\/body>/i.test(html) ? html.replace(/<\/body>/i, () => `${footer}</body>`) : `${html}${footer}`;
 }
 
 /**
@@ -137,13 +167,18 @@ export function defaultUnsubscribeFooterHtml(unsubscribeUrl: string): string {
  * 2. If the HTML already has an unsubscribe anchor (href="#" near "Unsubscribe" text),
  *    update that href to the real URL
  * 3. If neither exists, append a plain footer before </body> (or at the end)
+ *
+ * `mailingAddress` (the account's company mailing address, CAN-SPAM): with the standard footer it is the footer's first line; otherwise (steps 1 and 2,
+ * or a custom footer) a small grey line with it follows, always (a signature that already shows it gets it twice). Without it the result is exactly as
+ * before.
  */
-export function injectUnsubscribeUrl(html: string, unsubscribeUrl: string, fallbackFooterHtml?: string): string {
+export function injectUnsubscribeUrl(html: string, unsubscribeUrl: string, fallbackFooterHtml?: string, mailingAddress?: string | null): string {
   if (!html) return html;
+  const address = mailingAddress || null;
 
   // Step 1: replace {{unsubscribeUrl}} or {{unsubscribe_url}} variable
   if (/\{\{unsubscribe(?:Url|_url)\}\}/i.test(html)) {
-    return html.replace(/\{\{unsubscribe(?:Url|_url)\}\}/gi, unsubscribeUrl);
+    return appendMailingAddressHtml(html.replace(/\{\{unsubscribe(?:Url|_url)\}\}/gi, unsubscribeUrl), address);
   }
 
   // Step 2: update existing unsubscribe anchor href
@@ -161,15 +196,16 @@ export function injectUnsubscribeUrl(html: string, unsubscribeUrl: string, fallb
   );
 
   if (updatedHtml !== html) {
-    return updatedHtml;
+    return appendMailingAddressHtml(updatedHtml, address);
   }
 
   // Step 3: no unsubscribe link found — append a footer
   const footer = fallbackFooterHtml
-    ? fallbackFooterHtml.replace(/\{\{unsubscribeUrl\}\}/gi, unsubscribeUrl)
-    : defaultUnsubscribeFooterHtml(unsubscribeUrl);
+    ? fallbackFooterHtml.replace(/\{\{unsubscribeUrl\}\}/gi, unsubscribeUrl) + (address ? mailingAddressFooterHtml(address) : '')
+    : defaultUnsubscribeFooterHtml(unsubscribeUrl, address);
 
-  return html.replace(/<\/body>/i, `${footer}</body>`) + (/<\/body>/i.test(html) ? '' : footer);
+  // A function replacement: the footer may now hold customer text (the address), and a `$&` in a replacement string would be expanded.
+  return html.replace(/<\/body>/i, () => `${footer}</body>`) + (/<\/body>/i.test(html) ? '' : footer);
 }
 
 /**

@@ -6,6 +6,7 @@
  * retries, and the shape of the result when Meta fails. The Graph client is a jest mock; nothing here
  * opens a socket.
  */
+import { assertOptimisationEventConfigured } from '../mcp/metaToolkitConversionGate';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 import {
   executeSignalsRead,
@@ -322,6 +323,8 @@ describe('executeSignalsRead: refusals before any Graph call', () => {
   it.each([
     ['start_time', 'yesterday'], ['start_time', '12345678'], ['start_time', '12345678901'], ['start_time', '-1767225600'],
     ['end_time', 'now'], ['end_time', '2027-13-45'], ['end_time', '1767225600.5x'],
+    // ENG-3714: Meta moves these to another day.
+    ['start_time', '2026-11-31'], ['end_time', '2026-11-31'], ['start_time', '2026-02-29'], ['end_time', '2026-11-31T10:00:00Z'],
   ])('%s of %p is not a time', async (key, value) => {
     await refused('ads_get_dataset_stats', { pixel_id: '456', [key]: value }, `${key} must be a unix timestamp or an ISO 8601 date.`);
   });
@@ -332,6 +335,12 @@ describe('executeSignalsRead: refusals before any Graph call', () => {
     ['2027-02-10T00:00:00Z', '1767139200'], // ISO against unix seconds
   ])('a window that starts at %p and ends at %p', async (start_time, end_time) => {
     await refused('ads_get_dataset_stats', { pixel_id: '456', start_time, end_time }, 'start_time must be before end_time.');
+  });
+
+  it('29 February in a leap year is sent as it is', async () => {
+    const graph = graphOf(owns456, { data: [] });
+    await run('ads_get_dataset_stats', { pixel_id: '456', start_time: '2028-02-29', end_time: '2028-02-29T10:00:00Z' }, graph);
+    expect(lastCall(graph).params).toEqual({ start_time: '2028-02-29', end_time: '2028-02-29T10:00:00Z', access_token: TOKEN });
   });
 
   it('a window that starts and ends at the same moment is accepted', async () => {
@@ -384,13 +393,61 @@ describe('executeSignalsRead: the pixel must be in the selected ad account', () 
   it.each([
     ['an account with no pixels', { data: [] }],
     ['a page with other pixels and no further page', pageOf(['1', '4567', '45'])],
-    ['a body with no data', {}],
-    ['an empty body', null],
-    ['data that is not a list', { data: { id: '456' } }],
-    ['data that is text', { data: '456' }],
     ['a list with entries that are not objects', { data: [null, undefined, '456', 456] }],
   ])('%s: refused, and the pixel is never read', async (_what, body) => {
     await notOwned(graphOf(body), 1);
+  });
+
+  describe('ENG-3607: a pixel list that cannot be read is a failed read, not a missing pixel', () => {
+    const UNREADABLE: Array<[string, unknown]> = [
+      ['a body with no data', {}], ['data that is not a list', { data: { id: '456' } }], ['data that is text', { data: '456' }],
+    ];
+    const FAILED = { success: false, message: 'Meta could not complete this read.' };
+
+    it.each(UNREADABLE)('%s: the pixel is never read', async (_what, body) => {
+      for (const name of PIXEL_TOOLS) {
+        const graph = graphOf(body);
+        await expect(run(name, { pixel_id: '456' }, graph)).resolves.toMatchObject(FAILED);
+        expect(graph.get).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it.each([null, '<html></html>'])('ENG-3663: a body that is not JSON (%j): the pixel is never read, and the caller is told to try again', async (body) => {
+      const graph = graphOf(body);
+      await expect(run('ads_get_dataset_details', { pixel_id: '456' }, graph)).resolves.toMatchObject({ success: false, errorClass: 'invalid_output', error: "Meta's answer could not be read." });
+      expect(graph.get).toHaveBeenCalledTimes(1);
+    });
+
+    // Meta can answer 200 with an error body; its code then decides the advice, as for an HTTP error.
+    it.each([
+      [1, { errorType: 'transient', message: 'Down. Meta is temporarily unavailable or throttling; try again shortly.' }],
+      [190, { errorType: 'configuration', error: 'Down.' }],
+      [100, { errorType: 'handler', message: 'Down.' }],
+    ])('an error body with code %d keeps Meta\'s message and code', async (code, expected) => {
+      const graph = graphOf({ error: { code, message: 'Down.' } });
+      await expect(run('ads_get_dataset_details', { pixel_id: '456' }, graph)).resolves.toMatchObject({ success: false, metaErrorCode: code, ...expected });
+      expect(graph.get).toHaveBeenCalledTimes(1);
+    });
+
+    it('also on a later page', async () => {
+      const graph = graphOf(pageOf(['1'], 'P2'), {});
+      await expect(run('ads_get_dataset_details', { pixel_id: '456' }, graph)).resolves.toMatchObject(FAILED);
+      expect(graph.get).toHaveBeenCalledTimes(2);
+    });
+
+    it('the ad set check says it could not check', async () => {
+      const lookup = {
+        listCustomConversions: jest.fn(),
+        // As in agentModeService.toolkitMetaConversionLookup: a failed read throws its message.
+        listPixelEventNames: async (pixel_id: string) => {
+          const body: any = await run('ads_get_dataset_stats', { pixel_id, aggregation: 'event' }, graphOf({}));
+          if (body?.success === false) throw new Error(body.message);
+          return [];
+        },
+      };
+      await expect(assertOptimisationEventConfigured({ pixel_id: '456', custom_event_type: 'OTHER', custom_event_str: 'X' }, lookup))
+        .rejects.toThrow('Could not check the optimisation event with Meta right now (Meta could not complete this read.). Nothing was sent; try again shortly.');
+    });
   });
 
   it('a cursor with no next page ends the walk', async () => {
@@ -478,14 +535,14 @@ describe('executeSignalsRead: when Meta fails', () => {
     const graph = graphOf(networkError('ECONNRESET', 'socket hang up'));
     const out: any = await run('ads_get_datasets', {}, graph);
     expect(graph.get).toHaveBeenCalledTimes(3);
-    expect(out).toMatchObject({ success: false, errorClass: 'upstream_5xx', errorType: 'transient' });
+    expect(out).toMatchObject({ success: false, errorClass: 'network_error', errorType: 'transient' });
   });
 
-  it('a DNS failure is a result too, with the generic message and no retry', async () => {
+  it('a DNS failure is a result too, with a message that says to try again, and no automatic retry', async () => {
     const graph = graphOf(networkError('ENOTFOUND', 'getaddrinfo ENOTFOUND graph.facebook.com'));
     await expect(run('ads_get_datasets', {}, graph)).resolves.toEqual({
-      success: false, message: 'Meta could not complete this read.', error: 'Meta could not complete this read.',
-      errorClass: 'upstream_rejected', errorType: 'handler',
+      success: false, message: 'Meta could not complete this read. Meta is temporarily unavailable or throttling; try again shortly.',
+      error: 'Meta could not complete this read.', errorClass: 'network_error', errorType: 'transient',
     });
     expect(graph.get).toHaveBeenCalledTimes(1);
   });

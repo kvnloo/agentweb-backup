@@ -11,13 +11,16 @@
  *      per write that reached Google, as the Google tools do.
  */
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
+import { googleAdsFailureReason } from '../services/googleAdsOAuthErrors';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import type { McpAuthMethod, recordMcpWriteExecuted } from '../services/mcpUsageEventsService';
 import {
   assertYouTubeAdsToolkitCall, executeYouTubeAdsToolkitRead, isYouTubeAdsToolkitTool, isYouTubeAdsToolkitWrite, refuseYouTubeWriteWhenNotOffered,
 } from './youtubeAdsToolkitManifest';
 import { executeYouTubeAdsWrite, youtubeWriteKind } from './youtubeAdsToolkitWrites';
+import { assertGoogleLoginAlive } from './googleAdsLogin';
 import { GOOGLE_ADS_PROVIDER, resolveProviderAccount } from './zomaProviders';
+import { unconfirmedReason } from './zomaWriteGuard';
 
 export { isYouTubeAdsToolkitTool, isYouTubeAdsToolkitWrite, refuseYouTubeWriteWhenNotOffered };
 
@@ -49,17 +52,25 @@ export async function handleYouTubeAdsToolkitCall(
   // Surface check first: nothing outside the curated list touches accounts or Google.
   assertYouTubeAdsToolkitCall(request.toolName, args);
 
-  const resolved = resolveProviderAccount(GOOGLE_ADS_PROVIDER, await deps.listAccounts(caller.userId), args.customer_id, deps.now());
+  const resolved = resolveProviderAccount(GOOGLE_ADS_PROVIDER, await deps.listAccounts(caller.userId), args.customer_id, deps.now(), caller.userId);
   if (!resolved.ok) {
     if (resolved.kind === 'ambiguous') throw new MetaToolkitRefusal(resolved.message);
     throw deps.accessError(resolved.message, resolved.connectionRecovery);
   }
   args.customer_id = resolved.accountId;
+  await assertGoogleLoginAlive(caller.userId, resolved.account, deps);
+
+  // ENG-3630: a call Google failed can be thrown, so it is recorded here. Zoma's own refusals are not failures.
+  const recordFailure = async (error: unknown): Promise<never> => {
+    const failure = error instanceof MetaToolkitRefusal ? error.failure : googleAdsFailureReason(error);
+    if (failure) await deps.meter({ success: false, ...failure });
+    throw error;
+  };
 
   if (isYouTubeAdsToolkitWrite(request.toolName)) {
     // The currency exactly as Zoma holds it: the per-currency limits refuse a missing or unlisted one.
     const currency = (resolved.account.config as any)?.currency;
-    const result = await (deps.executeWrite ?? executeYouTubeAdsWrite)(caller.userId, args, currency);
+    const result = await (deps.executeWrite ?? executeYouTubeAdsWrite)(caller.userId, args, currency).catch(recordFailure);
     // Only a write with a read-back verdict reached Google. A metering failure never makes an executed write look failed.
     if (deps.recordWrite && typeof result?.verification === 'string') {
       await deps.recordWrite({
@@ -75,6 +86,7 @@ export async function handleYouTubeAdsToolkitCall(
         entityType: String(args.entity_type),
         action: String(args.action),
         verification: result.verification,
+        ...unconfirmedReason(result),
         objectId: result.id ?? undefined,
         writeKind: youtubeWriteKind(args),
       }).catch((error) => {
@@ -90,7 +102,7 @@ export async function handleYouTubeAdsToolkitCall(
     return result;
   }
 
-  const result = await (deps.executeRead ?? executeYouTubeAdsToolkitRead)(caller.userId, args);
+  const result = await (deps.executeRead ?? executeYouTubeAdsToolkitRead)(caller.userId, args).catch(recordFailure);
   await deps.meter(result);
   return result;
 }
