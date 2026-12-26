@@ -236,9 +236,10 @@ import { resolvePinnedPublicAddress } from '../../utils/ssrfGuard';
 // actually intercepts the internal call — the cluster-10 lesson.
 import * as self from './adsApis';
 import * as linkedInAdsService from '../../services/linkedInAdsService';
-import { normalizeMetaInsightsFiltering, describeMetaGraphApiError } from '../../utils/metaInsightsFiltering';
+import { normalizeMetaInsightsFiltering, describeMetaGraphApiError, namesFromArg, periodFromArg } from '../../utils/metaInsightsFiltering';
 import { sandboxAwarePollDelayMs } from '../../services/agentMode/sandboxPolling';
 import { normalizeMetaCampaignIds } from '../../utils/metaCampaignIds';
+import { validDate } from '../../mcp/zomaAdsReport';
 import { summarizeBreakdownSections } from '../../services/agentMode/metaBreakdownStatus';
 import {
   ALLOWED_NODE_TYPES,
@@ -251,7 +252,8 @@ import {
   META_WEBSITE_OPTIMIZATION_GOALS,
 } from '../../utils/metaConstants';
 import { buildListMessage, buildListResult } from '../../services/agentMode/metaListScope';
-import { classifyMetaReadFailure, META_RECONNECT_MESSAGE, META_PERMISSION_MESSAGE } from '../../utils/metaReadErrorClass';
+import { noAnswerReason, UNREADABLE_ANSWER_TEXT } from '../../utils/metaErrorDetail';
+import { classifyMetaReadFailure, metaErrorForLog, metaReadRefusal, META_READ_REFUSAL, META_RECONNECT_MESSAGE, META_PERMISSION_MESSAGE } from '../../utils/metaReadErrorClass';
 import {
   isMetaSpendStartingWrite,
   runMetaTrackingGate,
@@ -456,6 +458,10 @@ export type CampaignForAdSetReuseCheckDeps = Pick<LaunchAudienceCampaignDeps, 'g
 // 1. callMetaAdsInsightsApiWrapper
 // ============================================================================
 
+/** ENG-3693: a report that failed without an HTTP error, with its reason for Zoma's failed-call row. The answer to the caller has only `message`. */
+const failedReport = (errorClass: 'invalid_args' | 'invalid_output' | 'report_failed' | 'timeout', message: string): Error =>
+  Object.assign(new Error(message), { [META_READ_REFUSAL]: { errorClass } });
+
 /**
  * Secure wrapper for Meta Ads Insights API calls (always async, with internal polling)
  */
@@ -481,22 +487,22 @@ export async function callMetaAdsInsightsApiWrapper(
       account_id,
       object_type,
       object_id,
-      fields,
       date_preset,
-      time_range,
       level,
-      breakdowns,
-      action_breakdowns,
       filtering,
       client_id,
     } = args;
+    const fields = typeof args.fields === "string" || Array.isArray(args.fields) ? namesFromArg(args.fields) : args.fields;
+    const breakdowns = namesFromArg(args.breakdowns);
+    const action_breakdowns = namesFromArg(args.action_breakdowns);
+    const time_range = periodFromArg(args.time_range);
 
     if (!ALLOWED_NODE_TYPES.includes(object_type)) {
-      throw new Error(`Invalid object_type: ${object_type}`);
+      throw failedReport("invalid_args", `Invalid object_type: ${object_type}`);
     }
 
-    if (!fields?.length) {
-      throw new Error("fields array is required");
+    if (!Array.isArray(fields) || !fields.length) {
+      throw failedReport("invalid_args", "fields array is required");
     }
 
     // ENG-511: Do NOT hard-reject the whole call when some requested fields are
@@ -524,7 +530,7 @@ export async function callMetaAdsInsightsApiWrapper(
             .map(([bad, good]) => `${bad} -> ${good}`)
             .join(", ")}?`
         : "";
-      throw new Error(
+      throw failedReport("invalid_args",
         `Invalid insights fields requested: ${droppedFields.join(", ")}. None are supported, so no data could be fetched — do not retry with the same fields.${suggestionHint} Choose from allowed fields such as impressions, clicks, spend, cpc, ctr, reach, inline_link_clicks, cost_per_inline_link_click.`
       );
     }
@@ -535,7 +541,7 @@ export async function callMetaAdsInsightsApiWrapper(
       );
 
       if (invalidBreakdowns.length) {
-        throw new Error(
+        throw failedReport("invalid_args",
           `Invalid breakdowns requested: ${invalidBreakdowns.join(", ")}. Allowed: ${ALLOWED_INSIGHTS_BREAKDOWNS.join(", ")}`
         );
       }
@@ -547,7 +553,7 @@ export async function callMetaAdsInsightsApiWrapper(
         (ab) => !ALLOWED_ACTION_BREAKDOWNS.includes(ab)
       );
       if (invalidActionBreakdowns.length) {
-        throw new Error(
+        throw failedReport("invalid_args",
           `Invalid action_breakdowns requested: ${invalidActionBreakdowns.join(", ")}. Allowed: ${ALLOWED_ACTION_BREAKDOWNS.join(", ")}`
         );
       }
@@ -555,34 +561,34 @@ export async function callMetaAdsInsightsApiWrapper(
 
     // Validate level
     if (level && !ALLOWED_NODE_TYPES.includes(level)) {
-      throw new Error(
+      throw failedReport("invalid_args",
         `Invalid level: ${level}. Allowed: ${ALLOWED_NODE_TYPES.join(", ")}`
       );
     }
 
     // Date validation (mutually exclusive)
     if (date_preset && time_range) {
-      throw new Error("Provide either date_preset or time_range, not both.");
+      throw failedReport("invalid_args", "Provide either date_preset or time_range, not both.");
     }
 
     // Validate date_preset value
     if (date_preset && !ALLOWED_DATE_PRESETS.includes(date_preset)) {
-      throw new Error(
+      throw failedReport("invalid_args",
         `Invalid date_preset: "${date_preset}". Allowed: ${ALLOWED_DATE_PRESETS.join(", ")}`
       );
     }
 
     // Validate time_range format and logic
     if (time_range) {
-      const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
-      if (!time_range.since || !dateRegex.test(time_range.since)) {
-        throw new Error(`time_range.since must be in YYYY-MM-DD format (got "${time_range.since}").`);
-      }
-      if (!time_range.until || !dateRegex.test(time_range.until)) {
-        throw new Error(`time_range.until must be in YYYY-MM-DD format (got "${time_range.until}").`);
+      // ENG-3710: Meta moves a day that doesn't exist (2026-02-30 becomes 2 March) and reports on that period instead.
+      for (const end of ["since", "until"] as const) {
+        const day: unknown = time_range[end];
+        if (!validDate(day)) {
+          throw failedReport("invalid_args", `time_range.${end} must be in YYYY-MM-DD format (got "${typeof day === "object" ? JSON.stringify(day) : day}").`);
+        }
       }
       if (time_range.since > time_range.until) {
-        throw new Error(`time_range.since (${time_range.since}) must be on or before time_range.until (${time_range.until}).`);
+        throw failedReport("invalid_args", `time_range.since (${time_range.since}) must be on or before time_range.until (${time_range.until}).`);
       }
     }
 
@@ -607,7 +613,7 @@ export async function callMetaAdsInsightsApiWrapper(
         ? `act_${accountId}`
         : object_id ??
         (() => {
-          throw new Error(
+          throw failedReport("invalid_args",
             `object_id is required for object_type ${object_type}`
           );
         })();
@@ -648,16 +654,18 @@ export async function callMetaAdsInsightsApiWrapper(
       });
       const rid = (submitRes.data as any)?.report_run_id;
       if (!rid) {
-        throw new Error("Failed to get report_run_id from Meta");
+        throw failedReport("invalid_output", "Failed to get report_run_id from Meta");
       }
 
       // Polling Engine
       let attempts = 0;
-      const maxAttempts = 60;
+      // ENG-3694: Meta often finishes in 3 to 5 seconds, so check at 2, 5 and 10 seconds, then every 10 for up to 10 minutes.
+      const firstDelaysMs = [2000, 3000, 5000];
+      const maxAttempts = 62;
       // ENG-1908: see sandboxAwarePollDelayMs — a sandbox account's report is
       // already complete the instant it's created, so it never waits the real delay.
-      const pollDelayMs = sandboxAwarePollDelayMs(accessToken, 10000);
       while (attempts < maxAttempts) {
+        const pollDelayMs = sandboxAwarePollDelayMs(accessToken, firstDelaysMs[attempts] ?? 10000);
         attempts++;
         await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
         const statusRes = await axios.get(`${baseUrl}/${rid}`, {
@@ -666,10 +674,10 @@ export async function callMetaAdsInsightsApiWrapper(
         const status = (statusRes.data as any)?.async_status;
         if (status === "Job Completed") break;
         if (status === "Job Failed" || status === "Job Skipped") {
-          throw new Error(`Meta Insights Job failed: ${status}`);
+          throw failedReport("report_failed", `Meta Insights Job failed: ${status}`);
         }
         if (attempts === maxAttempts) {
-          throw new Error("Meta Insights Job timed out.");
+          throw failedReport("timeout", "Meta Insights Job timed out.");
         }
       }
 
@@ -682,8 +690,12 @@ export async function callMetaAdsInsightsApiWrapper(
         const res: any = isFirstRequest
           ? await axios.get(nextUrl, { params: { access_token: accessToken } })
           : await axios.get(nextUrl); // paging.next already includes token
-        collected.push(...(res.data?.data || []));
-        nextUrl = res.data?.paging?.next || null;
+        // ENG-3693: without a list this is not an empty report, and skipping a page would give totals that are too low.
+        if (!Array.isArray(res.data?.data)) {
+          throw failedReport("invalid_output", `${UNREADABLE_ANSWER_TEXT}. Try the read again shortly.`);
+        }
+        collected.push(...res.data.data);
+        nextUrl = res.data.paging?.next || null;
         isFirstRequest = false;
       }
       return { reportRunId: rid, data: collected };
@@ -755,6 +767,7 @@ export async function callMetaAdsInsightsApiWrapper(
               .join(", ")}?`
           : "";
         return {
+          ...metaReadRefusal(reportErr),
           success: false,
           error: `Meta rejected the requested insights field(s)${metaRejectedFields.length ? `: ${metaRejectedFields.join(", ")}` : ""}. Do not retry the same request — remove or replace the offending field(s).${suggestionHint} Choose from allowed fields such as impressions, clicks, spend, cpc, ctr, reach, inline_link_clicks, cost_per_inline_link_click.`,
           metadata: {
@@ -807,7 +820,7 @@ export async function callMetaAdsInsightsApiWrapper(
 
   } catch (error: any) {
     if (error.isMetaAuthError) throw error;
-    console.error("Error in callMetaAdsInsightsApiWrapper:", error);
+    console.error("Error in callMetaAdsInsightsApiWrapper:", metaErrorForLog(error));
     // An axios rejection stringifies to "Request failed with status code 400",
     // which tells the model nothing it can act on and reads as an opaque
     // outage. Meta's actual explanation lives in response.data.error — surface
@@ -817,9 +830,12 @@ export async function callMetaAdsInsightsApiWrapper(
     // coincidentally overlaps the HTTP range (e.g. Meta code 404 is unrelated
     // to HTTP 404).
     return {
+      ...metaReadRefusal(error),
       success: false,
       error: describeMetaGraphApiError(error) || error.message,
       code: error?.status ?? error?.response?.status,
+      // ENG-3653: how Meta failed to answer, for Zoma's failed-call row; absent when it did answer.
+      ...(noAnswerReason(error) ? { errorCode: noAnswerReason(error) } : {}),
     };
   }
 }
@@ -1008,7 +1024,7 @@ export async function listMetaAdsCampaignsNew(
     } catch (scopeError: any) {
       throw stampAuth(scopeError);
     }
-    console.error('AgentMode: Error fetching Meta ad campaigns:', error?.message);
+    console.error('AgentMode: Error fetching Meta ad campaigns:', metaErrorForLog(error?.message));
     const failure = classifyMetaReadFailure(error);
     const base = error?.message || 'Failed to fetch Meta ad campaigns.';
     return {
@@ -1654,7 +1670,7 @@ export async function formatMetricsSummary(data: any, userId: string): Promise<s
 
     return summary;
   } catch (error) {
-    console.error('Error generating CSV files for Meta ads metrics:', error);
+    console.error('Error generating CSV files for Meta ads metrics:', metaErrorForLog(error));
     // Fallback to text summary if CSV generation fails
     return `📊 **Meta Ads Performance Data**\n\nError generating CSV files: ${error instanceof Error ? error.message : 'Unknown error'}. Please try again.`;
   }
@@ -1783,8 +1799,12 @@ export async function getMetaAdsMetrics(
       ['Adset-level Insights', adSetInsightsData],
       ['Campaign-level Insights', campaignInsightsData],
     ] as const) {
-      if (!response?.error) continue;
-      console.error(`AgentMode: ${section} API Error:`, response.error);
+      if (!response?.error) {
+        // ENG-3693: without a list this would count as no spend or no campaigns.
+        if (!Array.isArray(response?.data)) throw new Error(`${UNREADABLE_ANSWER_TEXT}. Try the read again shortly.`);
+        continue;
+      }
+      console.error(`AgentMode: ${section} API Error:`, metaErrorForLog(response.error));
       const message = response.error.message || 'Unknown Meta API error';
       const code = Number(response.error.code);
       const connectionFailure =
@@ -1815,7 +1835,7 @@ export async function getMetaAdsMetrics(
       console.warn('AgentMode: get_meta_ads_metrics partial breakdown failure', {
         tool: 'get_meta_ads_metrics',
         unavailableSections: breakdownStatus.unavailableSections,
-        sectionErrors: breakdownStatus.sectionErrors,
+        sectionErrors: metaErrorForLog(breakdownStatus.sectionErrors),
       });
     }
 
@@ -1883,8 +1903,8 @@ export async function getMetaAdsMetrics(
 
     return result;
   } catch (error: any) {
-    console.error('AgentMode: Error fetching Meta ads metrics:', error);
-    console.error('AgentMode: Error stack:', error instanceof Error ? error.stack : 'No stack trace');
+    console.error('AgentMode: Error fetching Meta ads metrics:', metaErrorForLog(error));
+    console.error('AgentMode: Error stack:', error instanceof Error ? metaErrorForLog(error.stack) : 'No stack trace');
     const errorType = error?.isMetaAuthError
       ? 'connection'
       : (error?.metaMetricsErrorType || 'api');

@@ -520,6 +520,28 @@ export async function readTierAllowedModels(tierName: string): Promise<{ configu
 }
 
 /**
+ * ENG-3575: the defined tier a Stripe `plan` label names, ignoring case and outer spaces (an exact match wins), or
+ * null when no tier has that name. Unlike getSubscriptionTypeConfig, an unreadable setting THROWS, so a webhook
+ * is retried instead of treating a paid label as unknown.
+ */
+export async function findTierNameForLabel(label: string): Promise<string | null> {
+  const setting = await readSubscriptionTypesSetting();
+  if (!setting?.settingValue) return null;
+  let tiers: unknown;
+  try {
+    tiers = JSON.parse(setting.settingValue);
+  } catch {
+    // The parser's message quotes the setting, so it is not passed on.
+  }
+  if (!Array.isArray(tiers)) throw new Error('subscription_types is not a valid list of tiers');
+  const names = tiers.map((t: any) => t?.name).filter((n: unknown): n is string => typeof n === 'string');
+  const wanted = label.trim();
+  return names.find((n) => n === wanted)
+    ?? names.find((n) => n.trim().toLowerCase() === wanted.toLowerCase())
+    ?? null;
+}
+
+/**
  * Get subscription type configuration
  */
 export async function getSubscriptionTypeConfig(

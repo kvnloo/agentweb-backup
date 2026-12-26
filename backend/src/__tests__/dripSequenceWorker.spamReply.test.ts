@@ -225,7 +225,7 @@ describe('a proven reply in Gmail Spam stops the next step right before it goes 
     await processDueEnrollments();
     expect(mockSend).toHaveBeenCalledTimes(1);
     expect(db.exitEnrollment).toHaveBeenCalledTimes(1);
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement'); // exactly two arguments: no cause, no note
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'reply', at: expect.any(String), channel: 'gmail' }); // the cause reply only: no note, no stop
     expect(db.advanceEnrollment).not.toHaveBeenCalled();
     expect(db.snoozeEnrollment).not.toHaveBeenCalled();
     expect(crmDb.updateLead).not.toHaveBeenCalled();
@@ -307,7 +307,7 @@ describe('the proof a Spam message must carry (ENG-3401)', () => {
     await processDueEnrollments();
     expect(spamCalls()).toHaveLength(1);
     if (proven) {
-      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+      expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
       expect(mockSend).toHaveBeenCalledTimes(1);
     } else {
       expect(db.exitEnrollment).not.toHaveBeenCalled();
@@ -324,7 +324,7 @@ describe('the proof a Spam message must carry (ENG-3401)', () => {
     expect(mockSend).toHaveBeenCalledTimes(2);
     spamBox = [spam({ 'In-Reply-To': `<${OUR_ID}>` })];
     await processDueEnrollments(); // step 3 is due
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
     expect(mockSend).toHaveBeenCalledTimes(2);
     expect(logged()).toContain('answers=gm-1');
   });
@@ -413,8 +413,8 @@ const recentEnrollment = () => { enrollment.enrolledAt = '2026-12-18T00:00:00.00
 
 type Scenario = { name: string; pre?: () => void; arrange: () => void | Promise<void>; main: { exits: Array<[string, string | null]>; hold: string | null | undefined; sent: boolean; marked?: boolean; stop?: string | null } };
 const scenarios: Scenario[] = [
-  { name: 'an inbox reply in the conversation (engagement)', arrange: () => { threads['th-1'] = [out1, mail(['INBOX'], {}, 'Sure.', { id: 'gm-2', threadId: 'th-1' })]; }, main: { exits: [['engagement', null]], hold: undefined, sent: false } },
-  { name: 'an inbox reply found only by main\'s search (engagement)', arrange: () => { inboxFinds = [mail(['INBOX'], {}, 'Sure.', { id: 'gm-2' })]; }, main: { exits: [['engagement', null]], hold: undefined, sent: false } },
+  { name: 'an inbox reply in the conversation (engagement)', arrange: () => { threads['th-1'] = [out1, mail(['INBOX'], {}, 'Sure.', { id: 'gm-2', threadId: 'th-1' })]; }, main: { exits: [['engagement', 'reply']], hold: undefined, sent: false } },
+  { name: 'an inbox reply found only by main\'s search (engagement)', arrange: () => { inboxFinds = [mail(['INBOX'], {}, 'Sure.', { id: 'gm-2' })]; }, main: { exits: [['engagement', 'reply']], hold: undefined, sent: false } },
   { name: 'r1: an inbox "please stop" (mark mode): unsubscribed, do-not-contact, asked_to_stop', pre: () => { useMarkMode(); recentEnrollment(); }, arrange: () => { threads['th-1'] = [out1, mail(['INBOX'], {}, 'Please stop emailing me.', { id: 'gm-2', threadId: 'th-1' })]; }, main: { exits: [['unsubscribed', null]], hold: undefined, sent: false, marked: true, stop: 'asked_to_stop' } },
   { name: 'a hard bounce of step 1 (bounced)', arrange: () => { threads['th-1'] = [out1, hardBounceOfStep1()]; }, main: { exits: [['bounced', null]], hold: undefined, sent: false } },
   { name: 'step 1\'s conversation cannot be read (held)', arrange: () => { delete threads['th-1']; }, main: { exits: [], hold: 'message_unreadable', sent: false } },
@@ -438,7 +438,7 @@ const scenarios: Scenario[] = [
     db.getSequence.mockResolvedValue({ ...sequence(), exitConditions: { onEmailEngagement: ['replied'], onUnsubscribe: true, onLinkedInReply: true } } as any);
     (crmDb.getLeadById as jest.Mock).mockResolvedValue({ leadId: 'lead-1', email: LEAD, linkedin: 'https://www.linkedin.com/in/lead-person' });
     mockFindLinkedInReply.mockResolvedValue(true);
-  }, main: { exits: [['engagement', null]], hold: undefined, sent: false } },
+  }, main: { exits: [['engagement', 'reply']], hold: undefined, sent: false } },
   { name: 'r2: the enrollment condition no longer holds (manual)', arrange: () => {
     db.getSequence.mockResolvedValue({ ...sequence(), enrollmentCondition: { field: 'title', operator: 'exists' } } as any);
   }, main: { exits: [['manual', null]], hold: undefined, sent: false } },
@@ -499,7 +499,7 @@ describe('the same input with and without the Spam check gives main\'s outcome w
     const withCheck = await run(() => undefined, true);
     const without = await run(() => undefined, false);
     expect(without).toMatchObject({ exits: [], holds: [], sent: true, marked: false, stop: null });
-    expect(withCheck).toMatchObject({ exits: [['engagement', null]], holds: [], sent: false, marked: false, stop: null, spamCalls: 1 });
+    expect(withCheck).toMatchObject({ exits: [['engagement', 'reply']], holds: [], sent: false, marked: false, stop: null, spamCalls: 1 });
   });
 });
 
@@ -608,7 +608,7 @@ describe('the stop rule, do-not-contact and the opt-out readers still ignore Spa
     expect(crmDb.updateLead).not.toHaveBeenCalled();
     expect(await jest.requireActual('../services/outreachStopStore').getStop(SCOPE, LEAD)).toBeNull();
     expect(db.exitEnrollment).toHaveBeenCalledTimes(1);
-    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement');
+    expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, expect.objectContaining({ cause: 'reply' }));
   });
 
   it('the opt-out sweep and provenOptOutReply keep rejecting a Spam reply', async () => {

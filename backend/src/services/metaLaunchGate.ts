@@ -18,6 +18,7 @@
  */
 import { createHmac, timingSafeEqual } from 'crypto';
 import { metaService } from './metaService';
+import { metaErrorForLog } from '../utils/metaReadErrorClass';
 import { chatbotDb } from './chatbotService';
 import { buildMetaPreflightMessage, isUnmeasurableByDesign, preflightMetaTrackingGate } from './metaTrackingPreflight';
 
@@ -561,7 +562,7 @@ async function planGoalCheck(
       return { kind: 'goals', level: 'AD', adSets: [adSet], targetAdSetId: adSet.id };
     }
   } catch (err: any) {
-    console.warn('[META GATE] could not read ad set goals; running the full pixel check:', err?.message || err);
+    console.warn('[META GATE] could not read ad set goals; running the full pixel check:', metaErrorForLog(err?.message || err));
   }
   return legacy;
 }
@@ -958,17 +959,17 @@ export async function runMetaTrackingGate(
           if (metaErr) {
             console.error(`[META GATE] creative destination resolve failed for ${creativeId}:`, {
               status: err?.response?.status,
-              message: metaErr.message,
+              message: metaErrorForLog(metaErr.message),
               type: metaErr.type,
               code: metaErr.code,
               error_subcode: metaErr.error_subcode,
-              error_user_msg: metaErr.error_user_msg,
+              error_user_msg: metaErr.error_user_msg && metaErrorForLog(metaErr.error_user_msg),
               fbtrace_id: metaErr.fbtrace_id,
             });
           } else {
-            console.error(`[META GATE] creative destination resolve failed for ${creativeId}:`, err?.message || err);
+            console.error(`[META GATE] creative destination resolve failed for ${creativeId}:`, metaErrorForLog(err?.message || err));
           }
-          failure = metaErr?.error_user_msg || metaErr?.message || err?.message || String(err);
+          failure = metaErrorForLog(metaErr?.error_user_msg || metaErr?.message || err?.message || String(err));
         }
       }
       // An app ad set's creative may have no web destination at all; a read FAILURE still blocks.
@@ -1090,7 +1091,7 @@ export async function runMetaTrackingGate(
     pixelIds = (pixels ?? []).map((p: any) => String(p?.id)).filter((id: string) => id && id !== 'undefined');
   } catch (err: any) {
     const message =
-      `Launch blocked: could not verify Meta tracking for this campaign (${err?.message || err}). ` +
+      `Launch blocked: could not verify Meta tracking for this campaign (${metaErrorForLog(err?.message || String(err))}). ` +
       `A pre-flight that cannot complete is treated as unmeasured, never as measured — relaunch once the check can run, ` +
       `or use an explicit tracking-check override if you accept the risk.`;
     await record(sessionId, {

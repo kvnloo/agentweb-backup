@@ -242,15 +242,42 @@ describe('ENG-3461 runMetaHealthTool: reads and failures', () => {
     ['', 'meta_account_health ', 'META_ACCOUNT_HEALTH', 'toString', 'constructor', 'call_meta_marketing_api'].forEach((name) => expect(isMetaHealthTool(name)).toBe(false));
   });
 
-  it('meta_account_health makes one account-node read and tolerates an empty answer', async () => {
-    const { deps, readAccountGraph } = depsReturning(null);
+  it('meta_account_health makes one account-node read, and an unknown status is not deliverable', async () => {
+    const { deps, readAccountGraph } = depsReturning({ id: 'act_111', account_status: 555 });
     const out: any = await runMetaHealthTool('meta_account_health', 'u1', '111', undefined, deps);
     expect(readAccountGraph.mock.calls).toEqual([['u1', '111', '', { fields: ACCOUNT_FIELDS }]]);
-    expect(out).toMatchObject({ can_deliver: false, account_status: 'UNKNOWN_undefined' });
+    expect(out).toMatchObject({ can_deliver: false, account_status: 'UNKNOWN_555' });
   });
 
-  it.each([null, undefined, {}, { data: 'x' }, { data: { 0: {} } }, 'nope'])('meta_learning_phase with an adsets answer of %p returns an empty summary', async (res) => {
-    const { deps } = depsReturning(res);
+  describe('ENG-3608: an answer that cannot be read is a failed read, not a finding', () => {
+    it.each([null, undefined, {}, [], 'nope', { id: 'act_111', currency: 'USD' }, { account_status: null }])('meta_account_health with an account answer of %p', async (res) => {
+      await expect(runMetaHealthTool('meta_account_health', 'u1', '111', {}, depsReturning(res).deps))
+        .rejects.toThrow(new MetaToolkitRefusal('Could not read the ad account from Meta: Meta request failed.'));
+    });
+
+    it.each([null, undefined, {}, { data: 'x' }, { data: { 0: {} } }, 'nope'])('an ad set or recommendation list of %p', async (res) => {
+      await expect(runMetaHealthTool('meta_learning_phase', 'u1', '111', {}, depsReturning(res).deps))
+        .rejects.toThrow(new MetaToolkitRefusal('Could not read ad sets from Meta: Meta request failed.'));
+      await expect(runMetaHealthTool('ads_get_opportunity_score', 'u1', '111', {}, depsReturning({ id: 'act_111' }, res).deps))
+        .rejects.toThrow(new MetaToolkitRefusal('Could not read recommendations from Meta: Meta request failed.'));
+    });
+
+    it.each(META_HEALTH_TOOL_NAMES)("%s keeps Meta's message from an error body, without the token", async (name) => {
+      const { deps } = depsReturning({ error: { code: 190, message: 'Malformed access token EAABsecret' } });
+      const failure: any = await runMetaHealthTool(name, 'u1', '111', {}, deps).catch((e) => e);
+      expect(failure).toBeInstanceOf(MetaToolkitRefusal);
+      expect(failure.message).toContain('Malformed access token [redacted]');
+      expect(failure.message).not.toContain('EAABsecret');
+    });
+
+    it('an account that has no opportunity score still says so', async () => {
+      const out: any = await runMetaHealthTool('ads_get_opportunity_score', 'u1', '111', {}, depsReturning({ id: 'act_111' }, { data: [] }).deps);
+      expect(out).toMatchObject({ opportunity_score: null, recommendations: [], note: expect.stringMatching(/no opportunity score/) });
+    });
+  });
+
+  it('meta_learning_phase with a real empty list returns an empty summary', async () => {
+    const { deps } = depsReturning({ data: [] });
     const out: any = await runMetaHealthTool('meta_learning_phase', 'u1', '111', {}, deps);
     expect(out).toEqual({ account_id: '111', ad_sets: [], summary: { total: 0, learning: 0, success: 0, learning_limited: 0, unknown: 0 } });
   });

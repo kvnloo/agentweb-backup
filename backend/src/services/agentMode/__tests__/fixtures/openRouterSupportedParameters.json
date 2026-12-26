@@ -98,6 +98,15 @@
         {"provider":"Google","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"]}
       ]
     },
+    "anthropic/claude-opus-5.6": {
+      "resolvedId": "anthropic/claude-opus-5.6",
+      "endpoints": [
+        {"provider":"Anthropic","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"]},
+        {"provider":"Azure","supported_parameters":["include_reasoning","max_completion_tokens","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"]},
+        {"provider":"Claude Platform on AWS","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"]},
+        {"provider":"Google","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"]}
+      ]
+    },
     "anthropic/claude-sonnet-4.5": {
       "resolvedId": "anthropic/claude-sonnet-4.5",
       "endpoints": [
@@ -149,6 +158,16 @@
         {"provider":"Claude Platform on AWS","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","stop","tool_choice","tools","verbosity"]},
         {"provider":"Google","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"]},
         {"provider":"Google","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"]},
+        {"provider":"Google","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"]}
+      ]
+    },
+    "anthropic/claude-sonnet-5.6": {
+      "resolvedId": "anthropic/claude-sonnet-5.6",
+      "endpoints": [
+        {"provider":"Amazon Bedrock","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","stop","tool_choice","tools","verbosity"]},
+        {"provider":"Anthropic","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"]},
+        {"provider":"Azure","supported_parameters":["include_reasoning","max_completion_tokens","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"]},
+        {"provider":"Claude Platform on AWS","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","stop","tool_choice","tools","verbosity"]},
         {"provider":"Google","supported_parameters":["include_reasoning","max_tokens","reasoning","reasoning_effort","response_format","stop","structured_outputs","tool_choice","tools","verbosity"]}
       ]
     },

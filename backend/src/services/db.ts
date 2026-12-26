@@ -291,6 +291,10 @@ export interface User {
   zomaSignupReceipt?: { path: 'web' | 'mcp'; codeId: string | null };
   /** How many of this account's API keys were reported to the measurement service (capped, so a loop of mints cannot inflate the count). */
   zomaLiveKeysReported?: number;
+  /** Set once, when a new Zoma account's first OAuth or device connection is reported. */
+  zomaFirstConnectionReportedAt?: string | null;
+  /** Set once, when an account's first device setup is reported. */
+  zomaDeviceConnectionReportedAt?: string | null;
   userId: string;
   email: string;
   password: string;
@@ -894,6 +898,8 @@ export interface User {
    */
   firstTouch?: import("../types/attribution").AttributionTouch;
   lastTouch?: import("../types/attribution").AttributionTouch;
+  /** The measured zomamcp.com visit this ZOMA account came from (zomaAdEvents.ts); null removes it. */
+  zomaAdVisit?: { vid: string; utm: Record<string, string> } | null;
   utmSource?: string;
   utmMedium?: string;
   /** Denormalized from firstTouch.clickIds — see utils/leadSchema.ts (ENG-1176). */
