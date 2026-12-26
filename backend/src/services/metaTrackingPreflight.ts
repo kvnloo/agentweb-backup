@@ -24,7 +24,7 @@
  */
 import axios from 'axios';
 import { TRANSIENT_NETWORK_RE } from './metaLaunchGate';
-import { assertPublicHostname } from '../utils/ssrfGuard';
+import { pinnedLookup, resolvePinnedPublicAddress } from '../utils/ssrfGuard';
 import { replaceElements, replaceSpans, spans } from '../utils/htmlScan';
 import { fetchHtmlFollowingRedirects } from './googleAdsTrackingPreflight';
 
@@ -492,7 +492,7 @@ export async function defaultFetchHtml(url: string, deadlineAt?: number): Promis
     deadlineAt,
     // The retry sits INSIDE `get`, so `assertPublic` and the redirect follower stay in the path
     // on every attempt — a retry that bypassed them would quietly drop the SSRF guard.
-    get: async (u: string) => {
+    get: async (u, pinned) => {
       /*
        * Same shape as the gate's per-pixel probe (defaultPixelHasRecentActivity): a flat
        * FETCH_TIMEOUT_MS plus an unconditional retry meant one hop, entered near the deadline,
@@ -505,6 +505,7 @@ export async function defaultFetchHtml(url: string, deadlineAt?: number): Promis
         ? Math.max(1_000, Math.min(FETCH_TIMEOUT_MS, deadlineAt - Date.now()))
         : FETCH_TIMEOUT_MS;
       const attempt = () => (axios as any).get(u, {
+        lookup: pinnedLookup(pinned),
         timeout,
         maxRedirects: 0,
         maxContentLength: MAX_HTML_BYTES,
@@ -521,7 +522,7 @@ export async function defaultFetchHtml(url: string, deadlineAt?: number): Promis
         return await attempt();
       }
     },
-    assertPublic: assertPublicHostname,
+    assertPublic: resolvePinnedPublicAddress,
   });
 }
 
