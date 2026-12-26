@@ -1,6 +1,6 @@
 /**
  * ENG-3803: zoma_usage said "not started" to a paying customer when Stripe couldn't be read, showed an overage charge
- * without a plan, and kept showing the last billing period of a plan that had ended.
+ * without a plan or during the trial, and kept showing the last billing period of a plan that had ended.
  */
 import type Stripe from 'stripe';
 import { formatZomaBillingUsage, getZomaBillingConfig, getZomaBillingUsage, zomaBillingUsageFor, type ZomaBillingDeps, type ZomaBillingUsage } from '../mcp/zomaBilling';
@@ -59,7 +59,14 @@ describe('ENG-3803 zoma_usage tells the truth about the plan', () => {
     expect(text).not.toContain('Overage');
   });
 
-  it.each(['active', 'trialing', 'past_due', 'unpaid'])('is unchanged for a plan that is %s', async (status) => {
+  it('counts the trial period, with no charge: Stripe does not bill usage recorded during a trial', async () => {
+    const { block, text } = await read(async () => [sub('trialing')]);
+    expect(block).toMatchObject({ plan: 'trialing', period: PLAN_PERIOD, used: 6000, overage: 1000, overage_cents: 0 });
+    expect(text).toContain('Zoma plan: trialing');
+    expect(text).not.toContain('Overage');
+  });
+
+  it.each(['active', 'past_due', 'unpaid'])('is unchanged for a plan that is %s', async (status) => {
     const { block, text } = await read(async () => [sub(status)]);
     expect(block).toEqual({
       plan: status, period: PLAN_PERIOD, included: 5000, used: 6000, overage: 1000, overage_cents: 1000, overage_cents_per_call: 1, plan_price_cents: 5000,

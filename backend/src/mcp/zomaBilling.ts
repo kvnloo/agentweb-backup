@@ -639,6 +639,9 @@ export interface ZomaHeldPlan {
 const isHeldStatus = (status: ZomaPlanStatus): status is ZomaHeldPlan['status'] =>
   status === 'active' || status === 'trialing' || status === 'past_due' || status === 'unpaid';
 
+/** Calls over the included ones cost money. Stripe doesn't bill usage recorded during a trial (docs.stripe.com/billing/subscriptions/trials/free-trials). */
+const chargesOverage = (status: ZomaPlanStatus) => isHeldStatus(status) && status !== 'trialing';
+
 /** Null without a plan. A Stripe error throws: the page must never read it as "no plan". */
 export async function getZomaHeldPlan(
   userId: string,
@@ -736,8 +739,7 @@ export async function getZomaBillingUsage(userId: string, deps: ZomaBillingDeps 
     included: bill.included,
     used: bill.used,
     overage: bill.overage,
-    // Only a plan is charged for calls over the included ones.
-    overage_cents: isHeldStatus(state.status) ? bill.overageCents : 0,
+    overage_cents: chargesOverage(state.status) ? bill.overageCents : 0,
     overage_cents_per_call: cfg.overageCentsPerCall,
     plan_price_cents: cfg.planCents,
     ...(checkFailed ? { check_failed: true as const } : {}),
@@ -766,7 +768,7 @@ export function formatZomaBillingUsage(b: ZomaBillingUsage, audience: ZomaBillin
     `Zoma plan: ${b.check_failed ? PLAN_CHECK_FAILED_MESSAGE : b.plan === 'none' ? 'not started (reads and drafts are free)' : b.plan}`,
     `  Billing period: ${b.period.start.slice(0, 10)} → ${b.period.end.slice(0, 10)}`,
     `  Successful calls: ${b.used.toLocaleString('en-US')} of ${b.included.toLocaleString('en-US')} included`,
-    ...(isHeldStatus(b.plan) ? [`  Overage: ${b.overage.toLocaleString('en-US')} calls × ${b.overage_cents_per_call}¢ = ${dollars(b.overage_cents)}`] : []),
+    ...(chargesOverage(b.plan) ? [`  Overage: ${b.overage.toLocaleString('en-US')} calls × ${b.overage_cents_per_call}¢ = ${dollars(b.overage_cents)}`] : []),
   ];
 }
 
