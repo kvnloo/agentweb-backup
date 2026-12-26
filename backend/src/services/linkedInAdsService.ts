@@ -651,6 +651,17 @@ export async function getCampaign(
   return makeRequest('GET', `/rest/adAccounts/${adAccountId}/adCampaigns/${campaignId}`, accessToken);
 }
 
+/** One map from several. A facet that comes twice keeps the values of both (ENG-3782): the last one used to replace the first. */
+function mergeFacets(clauses: Array<Record<string, any>>): Record<string, any> {
+  const merged: Record<string, any> = {};
+  for (const clause of clauses) {
+    for (const [facet, values] of Object.entries(clause ?? {})) {
+      merged[facet] = facet in merged ? [...new Set([].concat(merged[facet], values))] : values;
+    }
+  }
+  return merged;
+}
+
 /**
  * Build LinkedIn targetingCriteria from a simple flat array format that is easy for the
  * model to generate without needing URN strings as JSON keys.
@@ -680,11 +691,7 @@ function buildTargetingCriteria(
     },
   };
   if (exclude && exclude.length > 0) {
-    const excludeMap: Record<string, string[]> = {};
-    for (const { facet_urn, values } of exclude) {
-      excludeMap[facet_urn] = values;
-    }
-    tc.exclude = { or: excludeMap };
+    tc.exclude = { or: mergeFacets(exclude.map(({ facet_urn, values }) => ({ [facet_urn]: values }))) };
   }
   return tc;
 }
@@ -694,7 +701,7 @@ function buildTargetingCriteria(
  */
 function normalizeOrClause(or: any): Record<string, any> {
   if (Array.isArray(or)) {
-    return Object.assign({}, ...or);
+    return mergeFacets(or);
   }
   return or;
 }
