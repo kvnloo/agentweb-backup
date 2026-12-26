@@ -8,8 +8,8 @@ import { graphReadData, metaFailureReason, noAnswerReason } from '../utils/metaE
  * slice behind preview+confirm.
  */
 export const EXPERIMENT_FIELDS = {
-  list: 'id,name,type,start_time,end_time,created_time,updated_time',
-  detail: 'id,name,type,description,start_time,end_time,created_time,updated_time,cells{id,name,treatment_percentage,adsets,campaigns},objectives{id,name,type,is_primary}',
+  list: 'id,name,type,start_time,end_time,canceled_time,created_time,updated_time',
+  detail: 'id,name,type,description,start_time,end_time,canceled_time,created_time,updated_time,cells{id,name,treatment_percentage,adsets,campaigns},objectives{id,name,type,is_primary}',
 };
 
 const names = ['ads_experiment_list_tests', 'ads_experiment_abtest_get_test', 'ads_experiment_lift_get_test'] as const;

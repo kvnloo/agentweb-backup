@@ -45,7 +45,7 @@ export function isMetaExperimentWrite(name: string): boolean {
   return isMetaExperimentWriteTool(name) && EXPERIMENT_WRITE_KIND[name] !== undefined;
 }
 
-const STUDY_FIELDS = 'id,name,type,description,start_time,end_time,cells{id,name,treatment_percentage,campaigns}';
+const STUDY_FIELDS = 'id,name,type,description,start_time,end_time,cells{id,name,treatment_percentage,campaigns.limit(500){id}}';
 const DEFAULT_START_DELAY_S = 24 * 60 * 60;
 const MIN_DURATION_S = 4 * 24 * 60 * 60;
 const MAX_DURATION_S = 90 * 24 * 60 * 60;
@@ -272,12 +272,14 @@ export async function runMetaExperimentWriteTool(
       seen.add(next); after = next;
     }
   };
-  /** Campaigns already in a running or scheduled study on this account. */
+  /** Campaigns already in a running or scheduled study on this account; a cancelled one doesn't count. */
   const campaignsInStudies = async () => {
     const nowS = Math.floor(deps.now() / 1000);
     const busy = new Map<string, string>();
-    for await (const studies of studyPages('id,end_time,cells{campaigns}')) {
+    for await (const studies of studyPages('id,end_time,canceled_time,cells{campaigns}')) {
       for (const s of list(studies)) {
+        // ENG-3807: a cancelled study may keep its planned end_time.
+        if (s?.canceled_time) continue;
         const end = Date.parse(String(s?.end_time ?? '')) / 1000;
         if (Number.isFinite(end) && end <= nowS) continue;
         for (const cell of list(s?.cells)) for (const camp of list(cell?.campaigns)) busy.set(String(camp?.id ?? camp), String(s.id));
@@ -432,9 +434,12 @@ export async function runMetaExperimentWriteTool(
       }
       if (creating) {
         if (String(after?.type ?? '').toUpperCase() !== type) mismatches.push('type');
-        const got = list(after?.cells).map((c: any) => `${c?.name}:${c?.treatment_percentage}`).sort().join('|');
-        const want = (spec.cells as CellSpec[]).map((c) => `${c.name}:${c.treatment_percentage}`).sort().join('|');
-        if (got !== want) mismatches.push('cells');
+        // ENG-3802: the campaigns too. A cell that Meta saved without them would measure nothing.
+        const cellKey = (cell: string, percentage: unknown, campaigns: string[]) => JSON.stringify([cell, Number(percentage), [...campaigns].sort()]);
+        const got = list(after?.cells).map((c: any) => cellKey(c?.name, c?.treatment_percentage, list(c?.campaigns).map((m: any) => String(m?.id))));
+        const wrong = (spec.cells as CellSpec[]).filter((c) => !got.includes(cellKey(c.name, c.treatment_percentage, c.campaign_ids)));
+        if (wrong.length) mismatches.push(`cells (${wrong.map((c) => c.name).join(', ')})`);
+        else if (got.length !== spec.cells.length) mismatches.push('cells');
       }
       verification = mismatches.length ? 'MISMATCH' : 'CONFIRMED';
     } catch {
