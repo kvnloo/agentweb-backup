@@ -217,6 +217,23 @@ describe('askCrm — specific_contact intent', () => {
     expect(result.summary).toBe('13 contact(s) matched.');
   });
 
+  // Opslane run 3741 on #5047: twelve contacts at Marketing Partners pushed the two at Acme out of the answer.
+  it.each(['is anyone at Acme in marketing?', 'is anyone in marketing partners sales at the Acme team?'])('puts the company after "at" first: %s', async (question) => {
+    const others = Array.from({ length: 12 }, (_, i) => lead({ email: `bob-${i}@getmarketing.com`, firstName: 'Bob', company: 'Marketing Partners' }));
+    const deps = makeDeps([...others, lead({ email: 'fox@acme.com', firstName: 'Fox', company: 'Acme' })]);
+    expect((await askCrm(question, 'u1', deps, { resultLimit: 1 })).items.map(i => i.email)).toEqual(['fox@acme.com']);
+  });
+
+  it.each([['is anyone at the Sales team?', 1], ['is Globex one of the customers?', 0], ['is Globex one of our customers?', 0]])('%s finds %i', async (question, count) => {
+    const leads = [lead({ email: 'sam@x.com', firstName: 'Sam', company: 'Sales' }), lead({ email: 'customers@y.com', firstName: 'Bob', company: 'Other' })];
+    expect((await askCrm(question, 'u1', makeDeps(leads))).items).toHaveLength(count);
+  });
+
+  it('puts the exact phone number first, however it is written', async () => {
+    const leads = [lead({ email: 'a@acme.com', phone: '+1 (212) 555-0199 ext. 2', company: 'Acme' }), lead({ email: 'b@acme.com', phone: '+12125550199', company: 'Acme' })];
+    expect((await askCrm('is +1 (212) 555-0199 at Acme?', 'u1', makeDeps(leads))).items[0].email).toBe('b@acme.com');
+  });
+
   it('puts the exact email before a lead that matches more plain words', async () => {
     const leads = [lead({ email: 'contact@withers.com', firstName: 'Bob' }), lead({ email: 'Jane@acme.com', firstName: 'Jane' })];
     const result = await askCrm('show contact with jane@acme.com?', 'u1', makeDeps(leads), { resultLimit: 1 });

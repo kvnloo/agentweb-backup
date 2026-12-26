@@ -126,12 +126,18 @@ const NOT_A_NAME =
 
 /**
  * ENG-3836: the words to look for, without the punctuation around them: "acme?" and "Acme's" are "acme". Emails and phone numbers stay
- * whole. A NOT_A_NAME word is only a name directly after "at", "from", "with" or "of" (a company called "Deal").
+ * whole. A NOT_A_NAME word is only a name directly after "at", "from", "with" or "of", or after "at the" ("the Sales team").
+ * `named` is the word after "at" or "from", else the one after "with" or "of": who the question is about.
  */
-function searchWords(question: string): string[] {
-  const words = question.split(/\s+/).map(w => w.replace(/^[^\p{L}\p{N}+]+|[^\p{L}\p{N}]+$/gu, '').replace(/['’]s$/, '')).filter(Boolean);
-  return words.filter((w, i) =>
-    w.length > 2 && !/^(the|who|is|at|does|has|show)$/.test(w) && (!NOT_A_NAME.test(w) || /^(at|from|with|of)$/.test(words[i - 1] ?? '')));
+function searchWords(question: string): { words: string[]; named: string[] } {
+  const all = question.split(/\s+/).map(w => w.replace(/^[^\p{L}\p{N}+]+|[^\p{L}\p{N}]+$/gu, '').replace(/['’]s$/, '')).filter(Boolean);
+  const found = all
+    .map((word, i) => ({ word, before: all[i - 1] === 'the' && all[i - 2] !== 'of' ? all[i - 2] ?? '' : all[i - 1] ?? '' }))
+    .filter(({ word, before }) =>
+      word.length > 2 && !/^(the|who|is|at|does|has|show)$/.test(word) && (!NOT_A_NAME.test(word) || /^(at|from|with|of)$/.test(before)));
+  const after = (prepositions: RegExp) => found.filter(f => prepositions.test(f.before)).map(f => f.word);
+  const place = after(/^(at|from)$/);
+  return { words: found.map(f => f.word), named: place.length > 0 ? place : after(/^(with|of)$/) };
 }
 
 /** Any part of the text is enough, but a word of three letters must start one: "ben" finds Benjamin, "any" doesn't find Tiffany. */
@@ -333,7 +339,8 @@ export async function askCrm(
       break;
     }
     case 'specific_contact': {
-      const words = searchWords(question.toLowerCase());
+      const { words, named } = searchWords(question.toLowerCase());
+      const questionDigits = question.replace(/\D/g, '');
       const matches = (e: (typeof enriched)[number]) => {
         const hay = [
           e.lead.email,
@@ -347,9 +354,11 @@ export async function askCrm(
           .filter(Boolean)
           .join(' ')
           .toLowerCase();
-        // The exact email or phone number outranks any number of plain words.
-        const exact = words.some(w => w === e.lead.email?.toLowerCase() || w === e.lead.phone);
-        return words.filter(w => hasWord(hay, w)).length + (exact ? words.length : 0);
+        const phoneDigits = e.lead.phone?.replace(/\D/g, '') ?? '';
+        const exact = words.some(w => w === e.lead.email?.toLowerCase()) || (phoneDigits.length >= 7 && questionDigits.includes(phoneDigits));
+        // The exact email or phone number comes first, then the company or person after "at", then the number of words that match.
+        const rank = exact ? 2 : named.some(w => hasWord(hay, w)) ? 1 : 0;
+        return words.filter(w => hasWord(hay, w)).length + rank * (words.length + 1);
       };
       // Very loose: any word is enough. The best match comes first, so "Jane at Acme" is not cut off behind ten others at Acme.
       filtered = enriched
