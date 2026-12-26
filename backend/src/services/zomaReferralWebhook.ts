@@ -121,7 +121,11 @@ export function createZomaReferralWebhookHandler(opts: {
     async onCreditNoteCreated(creditNote) {
       if (!getZomaReferralConfig().enabled) return;
       const invoice = await zomaInvoiceOf(creditNote);
-      if (invoice) await reverse(creditNote, invoice);
+      if (!invoice) return;
+      // ENG-3827: a repeated event still says `issued` after the note was voided, and that void found no reversal to
+      // cancel. So the note's state is read from Stripe now, not taken from the event.
+      const current = (await listCreditNotes(invoiceIdOf(creditNote) as string)).find((note) => note.id === creditNote.id);
+      await reverse(current ?? creditNote, invoice);
     },
 
     async onCreditNoteVoided(creditNote) {
