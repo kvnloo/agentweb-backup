@@ -1,3 +1,7 @@
+## ENG-3782: a LinkedIn exclusion facet given twice lost its first values (2026-12-26)
+
+`resolveTargetingCriteria` (`backend/src/services/linkedInAdsService.ts`) turns the flat `targeting_exclude` list into one map per facet. A second entry with the same facet replaced the first, while the Zoma preview showed both. The values are now merged. The raw `targeting_criteria` form with an `or` list had the same fault. `targeting_include` is different on purpose: each entry is its own condition and all must match, so a repeated facet there stays two conditions.
+
 ## ENG-3783: a blank or repeated X targeting keyword passed the check (2026-12-26)
 
 `x_ads_write` LINE_ITEM CREATE (`backend/src/mcp/xAdsToolkitWrites.ts`) checked keywords and removed duplicates before trimming them, so `"  "` went to X as an empty keyword and `"shoes"` plus `" shoes "` as two. Targeting is one batch after the line item is created, so one refused keyword can leave the line item without any targeting. Keywords are now trimmed first. How X answers such a batch was not tried.
