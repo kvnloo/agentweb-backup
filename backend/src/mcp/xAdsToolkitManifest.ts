@@ -357,13 +357,13 @@ export async function executeXAdsRead(args: any, session: XAdsSession) {
   };
   /**
    * ENG-3822: X answers for an id that isn't in the account as for one that is empty or had no delivery. So the requested ids
-   * without a row (`seen`) are looked up, deleted ones included, and the answer names those X doesn't have. A failed lookup fails the read.
+   * without a row (`seen`) are looked up, deleted and draft ones included, and the answer names those X doesn't have. A failed lookup fails the read.
    */
   const namingMissing = async (answer: Record<string, any>, kind: keyof typeof NAMED, requested: string[] | undefined, seen: unknown[]): Promise<Record<string, any>> => {
     const { path, ids, noun } = NAMED[kind];
     const unseen = [...new Set(requested)].filter((id) => !seen.includes(id));
     if (!unseen.length) return answer;
-    const { rows, truncated } = await xAdsListPages({ ...base, path: `/accounts/${acct}/${path}`, query: { [ids]: unseen, with_deleted: true } });
+    const { rows, truncated } = await xAdsListPages({ ...base, path: `/accounts/${acct}/${path}`, query: { [ids]: unseen, with_deleted: true, with_draft: true } });
     const missing = truncated ? [] : unseen.filter((id) => !rows.some((row) => row?.id === id));
     if (!missing.length) return answer;
     const note = missing.map((id) => `${noun} ${id} was not found on X Ads account ${session.accountId}.`).join(' ');

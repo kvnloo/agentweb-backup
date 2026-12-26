@@ -19,6 +19,7 @@ async function run(args: Record<string, unknown>, lookup?: { status: number; bod
     if (url.searchParams.get('with_deleted') !== 'true') return reply(200, { data: ROWS[list] });
     lookups.push(url);
     if (lookup) return reply(lookup.status, lookup.body);
+    expect(url.searchParams.get('with_draft')).toBe('true');
     const asked = idsIn(url, list === 'campaigns' ? 'campaign_ids' : 'line_item_ids');
     return reply(200, { data: asked.filter((id) => /2$/.test(id)).map((id) => ({ id, deleted: true })) });
   };
