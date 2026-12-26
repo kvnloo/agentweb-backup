@@ -1,31 +1,35 @@
 /**
- * Who may use Zoma's Meta product catalog tools, and whose Meta connect asks for the catalog permissions.
+ * Who may use Zoma's Meta product catalog tools, and which Meta connect link asks for the catalog permissions.
  *
  * The catalog tools need two Meta permissions Zoma's connection does not normally request:
  * catalog_management, and business_management, which Meta lists as its dependency (catalogs belong to the
- * Business portfolio, so even finding an ad account's catalogs needs it). Both are at Standard access on the
- * AgentWeb Meta app: until Meta App Review grants Advanced access, only people with a role on the Meta app can
- * grant them. So, until then:
+ * Business portfolio, so even finding an ad account's catalogs needs it). Meta App Review granted both to the
+ * AgentWeb Meta app on 2026-12-25, so the tools are on for everyone, with two exceptions:
  *
- *   - AgentWeb admins (AW-Users isAdmin) get the catalog tools and are asked for both permissions on Meta
- *     connect. That is what the App Review screencast is recorded with. Customers see no change.
- *   - A user whose AW-Users record has zomaMetaCatalogs = true gets the same, without being an admin. This is
- *     for the Meta App Review reviewer login: reviewers must be able to use the catalog tools, and an admin
- *     account would also open AgentWeb's admin views to them.
- *   - ZOMA_META_CATALOGS=on turns both on for everyone. Set it once Meta approves Advanced access.
+ *   - ZOMA_META_CATALOGS=off is the kill switch: back to AgentWeb admins and users with zomaMetaCatalogs only.
+ *   - A caller from an app directory that is still reviewing Zoma does not get them (DIRECTORIES_IN_REVIEW).
  *
- * A failed user read fails closed (no catalogs). Results are cached per user for a few minutes, because
- * tools/list and the Meta connect link both ask.
+ * AgentWeb admins (AW-Users isAdmin) and users whose AW-Users record has zomaMetaCatalogs = true (the Meta App
+ * Review reviewer login) always get them. A failed user read fails closed (no catalogs). Results are cached per
+ * user for a few minutes.
+ *
+ * The permissions are asked for only when someone uses a catalog tool: the tool answers with a reconnect link that
+ * asks for them (META_CATALOG_STATE in its signed state). Every other connect link stays as it was, so people who
+ * never use catalogs are not asked for access to their business.
  */
+import { DIRECTORIES_IN_REVIEW, type ZomaDirectoryClient } from './zomaDirectoryClients';
 
 export const ZOMA_META_CATALOGS = 'ZOMA_META_CATALOGS';
 
 /** The Meta permissions the catalog tools need, on top of the normal marketing scopes. */
 export const META_CATALOG_SCOPES = ['business_management', 'catalog_management'] as const;
 
-/** True when the catalog tools are on for every user (after Meta App Review). */
+/** Signed claim of a Meta connect state whose link asks for the catalog permissions too. */
+export const META_CATALOG_STATE = { catalogs: 1 } as const;
+
+/** True unless ZOMA_META_CATALOGS is off (false, 0 and no count too): the catalog tools are on for every user. */
 export function metaCatalogsOnForEveryone(env: NodeJS.ProcessEnv = process.env): boolean {
-  return String(env[ZOMA_META_CATALOGS] ?? '').trim().toLowerCase() === 'on';
+  return !['off', 'false', '0', 'no'].includes(String(env[ZOMA_META_CATALOGS] ?? '').trim().toLowerCase());
 }
 
 export type LoadCatalogSubject = (userId: string) => Promise<{ isAdmin?: boolean; zomaMetaCatalogs?: boolean } | undefined>;
@@ -43,14 +47,12 @@ export function __resetMetaCatalogAccessCache() {
   cache.clear();
 }
 
-/** The one gate: catalogs on for everyone, or this user is an AgentWeb admin or has zomaMetaCatalogs set. */
-export async function metaCatalogsEnabledForUserId(
+/** This user is an AgentWeb admin or has zomaMetaCatalogs set. */
+async function hasOwnCatalogAccess(
   userId: string | undefined,
-  env: NodeJS.ProcessEnv = process.env,
   load: LoadCatalogSubject = loadSubjectFromDb,
   now: () => number = Date.now,
 ): Promise<boolean> {
-  if (metaCatalogsOnForEveryone(env)) return true;
   if (!userId) return false;
   const hit = cache.get(userId);
   if (hit && now() - hit.at < CACHE_TTL_MS) return hit.enabled;
@@ -66,7 +68,27 @@ export async function metaCatalogsEnabledForUserId(
   return enabled;
 }
 
-/** The scopes a Meta marketing connect link should request for this user. */
+/** Catalogs are on for everyone, or for this user. */
+export async function metaCatalogsEnabledForUserId(
+  userId: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+  load: LoadCatalogSubject = loadSubjectFromDb,
+  now: () => number = Date.now,
+): Promise<boolean> {
+  return metaCatalogsOnForEveryone(env) || hasOwnCatalogAccess(userId, load, now);
+}
+
+/** The one gate for a signed-in caller: as above, but held back from a directory that is still reviewing Zoma. */
+export async function metaCatalogsOfferedTo(
+  caller: { userId: string; directoryClient?: ZomaDirectoryClient },
+  env: NodeJS.ProcessEnv = process.env,
+  load: LoadCatalogSubject = loadSubjectFromDb,
+): Promise<boolean> {
+  const held = caller.directoryClient !== undefined && DIRECTORIES_IN_REVIEW.has(caller.directoryClient);
+  return held ? hasOwnCatalogAccess(caller.userId, load) : metaCatalogsEnabledForUserId(caller.userId, env, load);
+}
+
+/** The scopes of a connect link that asks for catalogs: the normal ones plus the catalog permissions, where catalogs are on for this user. */
 export async function metaMarketingScopesFor(userId: string, baseScopes: readonly string[], enabled = metaCatalogsEnabledForUserId): Promise<string[]> {
   const scopes = [...baseScopes];
   let withCatalogs = false;

@@ -51,6 +51,8 @@ export interface OutboxItem {
   code?: string;
   /** How the person signed up; absent means "web" (records queued before this existed). */
   path?: SignupPath;
+  /** The AI product that sent the visitor to the website, such as "chatgpt"; absent when none did. */
+  aiSource?: string;
 }
 
 /** What the orchestrator needs from the store; the fakes in tests implement the same. */
@@ -84,6 +86,7 @@ export class SignupAttributionOutbox implements SignupOutbox {
             createdAt: item.createdAt,
             ...(item.code ? { code: item.code } : {}),
             ...(item.path === "mcp" ? { signupPath: item.path } : {}),
+            ...(item.aiSource ? { aiSource: item.aiSource } : {}),
             status: "pending",
             tries: 0,
             [SIGNUP_ATTRIBUTION_OUTBOX_TTL_ATTRIBUTE]: Math.floor(this.now() / 1000) + KEEP_SECONDS,
@@ -115,7 +118,7 @@ export class SignupAttributionOutbox implements SignupOutbox {
         .promise();
       for (const row of out.Items ?? []) {
         if (typeof row.accountId === "string" && typeof row.createdAt === "string") {
-          found.push({ accountId: row.accountId, createdAt: row.createdAt, ...(typeof row.code === "string" && row.code ? { code: row.code } : {}), ...(row.signupPath === "mcp" ? { path: "mcp" as const } : {}) });
+          found.push({ accountId: row.accountId, createdAt: row.createdAt, ...(typeof row.code === "string" && row.code ? { code: row.code } : {}), ...(row.signupPath === "mcp" ? { path: "mcp" as const } : {}), ...(typeof row.aiSource === "string" && row.aiSource ? { aiSource: row.aiSource } : {}) });
         }
       }
       start = out.LastEvaluatedKey;

@@ -77,14 +77,14 @@ describe('ENG-3351 AC1: metaPageAccessRefusal', () => {
 describe('ENG-3351 AC2: zomaCatalogAccess fails closed', () => {
   beforeEach(() => __resetMetaCatalogAccessCache());
 
-  it('global switch only on exact "on"', () => {
+  it('on for everyone unless switched off', () => {
     expect(metaCatalogsOnForEveryone({ [ZOMA_META_CATALOGS]: ' ON ' } as any)).toBe(true);
-    expect(metaCatalogsOnForEveryone({ [ZOMA_META_CATALOGS]: 'true' } as any)).toBe(false);
-    expect(metaCatalogsOnForEveryone({} as any)).toBe(false);
+    expect(metaCatalogsOnForEveryone({ [ZOMA_META_CATALOGS]: ' Off ' } as any)).toBe(false);
+    expect(metaCatalogsOnForEveryone({} as any)).toBe(true);
   });
 
   it('denies missing user, non-admin, and loader failure; allows admin / flagged user', async () => {
-    const env = {} as any;
+    const env = { [ZOMA_META_CATALOGS]: 'off' } as any;
     expect(await metaCatalogsEnabledForUserId(undefined, env, jest.fn())).toBe(false);
     expect(await metaCatalogsEnabledForUserId('u1', env, async () => ({}))).toBe(false);
     expect(await metaCatalogsEnabledForUserId('u2', env, async () => undefined)).toBe(false);
@@ -100,10 +100,10 @@ describe('ENG-3351 AC2: zomaCatalogAccess fails closed', () => {
     const load = jest.fn().mockRejectedValueOnce(new Error('x')).mockResolvedValue({ isAdmin: true });
     let t = 0;
     const now = () => t;
-    expect(await metaCatalogsEnabledForUserId('u', {} as any, load, now)).toBe(false);
-    expect(await metaCatalogsEnabledForUserId('u', {} as any, load, now)).toBe(true);
+    expect(await metaCatalogsEnabledForUserId('u', { [ZOMA_META_CATALOGS]: 'off' } as any, load, now)).toBe(false);
+    expect(await metaCatalogsEnabledForUserId('u', { [ZOMA_META_CATALOGS]: 'off' } as any, load, now)).toBe(true);
     t = 60_000;
-    expect(await metaCatalogsEnabledForUserId('u', {} as any, load, now)).toBe(true);
+    expect(await metaCatalogsEnabledForUserId('u', { [ZOMA_META_CATALOGS]: 'off' } as any, load, now)).toBe(true);
     expect(load).toHaveBeenCalledTimes(2);
     err.mockRestore();
   });

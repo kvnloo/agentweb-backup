@@ -11,7 +11,7 @@
  * no interpolation, no nearest-category substitute.
  */
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import {
   CONVERSION_KPIS,
   type ConversionKpi,
@@ -113,6 +113,9 @@ interface ParsedBenchmarkArgs {
 
 export function parseZomaIndustryBenchmarkArgs(args: any): ParsedBenchmarkArgs {
   const a = args && typeof args === 'object' ? args : {};
+  // ENG-3732: `campaign_id` was ignored, so the comparison covered the whole account.
+  const unused = unusedArgs(a, ['limit', ...Object.keys(ZOMA_INDUSTRY_BENCHMARK_DEFINITION.inputSchema.properties)]);
+  if (unused.length) throw new MetaToolkitRefusal(`${ZOMA_INDUSTRY_BENCHMARK_TOOL} does not accept: ${unused.slice(0, 5).join(', ')}.`);
   let industry: BenchmarkIndustry | null = null;
   if (a.industry !== undefined) {
     if (!isBenchmarkIndustry(a.industry)) throw new MetaToolkitRefusal(`industry must be one of: ${BENCHMARK_INDUSTRIES.join(', ')}.`);
@@ -233,16 +236,28 @@ const CLASSIFY_MODEL = 'gemini-3.1-flash-lite';
 const CLASSIFY_TIMEOUT_MS = 10000;
 const MAX_CREATIVES = 25;
 
+/** Every place Meta keeps the link of an ad creative (`template_data` is a catalog ad). Not filtered: a value may not be a URL. */
+export function creativeLinks(creative: any): unknown[] {
+  const spec = creative?.object_story_spec;
+  return [
+    ...[spec?.link_data, spec?.template_data].flatMap((d) => [d?.link, d?.call_to_action?.value?.link]),
+    spec?.video_data?.call_to_action?.value?.link,
+    creative?.link_url,
+    creative?.object_url,
+    ...(Array.isArray(creative?.asset_feed_spec?.link_urls) ? creative.asset_feed_spec.link_urls.map((l: any) => l?.website_url) : []),
+  ];
+}
+
 /** Destination links and copy of an account's ad creatives (from a Graph adcreatives read). */
 export function destinationsFromCreatives(creatives: any[]): { host: string | null; url: string | null; copy: string[] } {
   const urls: string[] = [];
   const copy: string[] = [];
   for (const c of creatives) {
     const spec = c?.object_story_spec ?? {};
-    for (const u of [c?.link_url, spec?.link_data?.link, spec?.video_data?.call_to_action?.value?.link, ...(Array.isArray(c?.asset_feed_spec?.link_urls) ? c.asset_feed_spec.link_urls.map((l: any) => l?.website_url) : [])]) {
+    for (const u of creativeLinks(c)) {
       if (typeof u === 'string' && /^https?:\/\//i.test(u)) urls.push(u);
     }
-    for (const t of [c?.title, c?.body, spec?.link_data?.name, spec?.link_data?.message]) {
+    for (const t of [c?.title, c?.body, spec?.link_data?.name, spec?.link_data?.message, spec?.template_data?.message]) {
       if (typeof t === 'string' && t.trim()) copy.push(t.trim().slice(0, 200));
     }
   }

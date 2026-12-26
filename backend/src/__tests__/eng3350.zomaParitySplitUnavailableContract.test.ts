@@ -125,16 +125,16 @@ describe('ENG-3350 unavailable tools contract', () => {
       let msg: string | null = null;
       expect(() => { msg = zomaUnavailableToolMessage(name); }).not.toThrow();
       expect(typeof msg).toBe('string');
-      expect(msg!).toMatch(/not available in Zoma yet/);
+      expect(msg!).toMatch(/not available in (this app|Zoma) yet/);
       expect(msg!).toMatch(/Nothing was (read or changed|searched)/);
       expect(isZomaUnavailableRefusal(msg!)).toBe(true);
     }
   });
 
-  it('catalog tools open when catalogs are enabled; ad library never does', () => {
+  it('catalog tools open when catalogs are enabled; ad library and feed rule delete never do', () => {
     for (const name of ZOMA_UNAVAILABLE_TOOLS) {
       const open = zomaUnavailableToolMessage(name, true) === null;
-      expect(open).toBe(isCatalogGatedTool(name));
+      expect(open).toBe(isCatalogGatedTool(name) && name !== 'meta_feed_rule_delete');
     }
     expect(zomaUnavailableToolMessage('ads_library_search', true)).not.toBeNull();
   });

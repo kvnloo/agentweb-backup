@@ -10,14 +10,18 @@ const flow = createSignupAttributionFlow({ sink });
 
 export const recordSignupAttribution = flow.recordSignupAttribution;
 export const recordSignupLiveKey = flow.recordSignupLiveKey;
+export const recordSignupConnection = flow.recordSignupConnection;
+export const recordSignupMilestone = flow.recordSignupMilestone;
+export const recordAgentPageRead = flow.recordAgentPageRead;
 export const recordToolListRead = flow.recordToolListRead;
 export const recoverSignupAttribution = flow.recoverSignupAttribution;
 export const settleSignupAttribution = flow.settleSignupAttribution;
 
-export const signupPaymentAttribution: Pick<SignupAttributionSink, 'paid' | 'refunded'> & { ready: () => Promise<boolean> } = {
+export const signupPaymentAttribution: Pick<SignupAttributionSink, 'paid' | 'refunded' | 'subscriptionEnded'> & { ready: () => Promise<boolean> } = {
   ready: () => sink.ready(),
   paid: (input) => sink.paid?.(input) ?? Promise.resolve(),
   refunded: (input) => sink.refunded?.(input) ?? Promise.resolve(),
+  subscriptionEnded: (input) => sink.subscriptionEnded?.(input) ?? Promise.resolve(),
 };
 
 const settledUsageDays = new Set<string>();
