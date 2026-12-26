@@ -10,7 +10,7 @@
 import { ZOMA_NOT_INTERESTED_MESSAGE } from './zomaAdsExperience';
 import { googleToolkitEnabled } from './zomaToolDefinitions';
 import { scheduleNoticeText, type ScheduleNotice } from './zomaReportSchedule';
-import { isZomaUnavailableRefusal } from './zomaUnavailableTools';
+import { isFeedRuleDeleteRefusal, isZomaUnavailableRefusal } from './zomaUnavailableTools';
 import { isMetaCatalogReconnectRefusal } from './zomaCatalogAccess';
 
 /** Shared Meta refusals (also used by the Emma app) name the Emma settings screen; Zoma users never see it. */
@@ -34,8 +34,8 @@ const OTHER_NEXT = 'Fix what the error above names, then retry once. Only if it 
 
 /** Meta's invalid / expired token: a reconnect, so a setup problem even when Meta words it as a request error. */
 const META_TOKEN_ERROR = /\bcode (190|102)\b|error validating access token|session has expired/i;
-/** A Graph error from Meta itself, including its permission codes (10, 2xx). */
-const META_GRAPH_ERROR = /\(#\d+\)|OAuthException|\bcode (10|2\d\d)\b/i;
+/** A Graph error from Meta itself, including its permission codes (10, 2xx). ENG-3665: "Permissions error" is Meta's text for code 200. */
+const META_GRAPH_ERROR = /\(#\d+\)|OAuthException|\bcode (10|2\d\d)\b|\bPermissions error\b/i;
 /**
  * Within a Meta error, a permission refusal. ads_management is the one zoma_status checks (a
  * reconnect fixes it); any other ("(#200) Requires business_management permission", "(#10) ...")
@@ -43,6 +43,11 @@ const META_GRAPH_ERROR = /\(#\d+\)|OAuthException|\bcode (10|2\d\d)\b/i;
  */
 const META_PERMISSION_ERROR = /permission|\(#(10|2\d\d)\)|\bcode (10|2\d\d)\b/i;
 const ADS_MANAGEMENT = /\bads_management\b/i;
+/**
+ * ENG-3671: Meta's one text for an ID it can't load, whether the ID is wrong or the login has no access to it. The
+ * ID is a field the agent chose, so it is the first thing to correct. An ad account (act_...) comes from the connection.
+ */
+const META_UNKNOWN_OBJECT = /\bObject with ID '?(act_)?[^\s']*'? does not exist, cannot be loaded due to missing permissions/i;
 /** Meta (or our own pre-validation) refused the request's content. */
 const META_VALIDATION = /Invalid parameter|Meta refused|PARAM_VALIDATION_ERROR|subcode \d+|\(code \d+|\bcode 100\b|error_user_msg|fbtrace_id/i;
 /** Connection / auth / onboarding: the only failures zoma_status can actually fix. */
@@ -64,6 +69,11 @@ const META_ASSET_ACCESS_NEXT =
 const UNAVAILABLE_NEXT =
   'Tell the user this is not available in Zoma yet. Do not retry it, do not call zoma_status and do not suggest reconnecting: ' +
   'nothing on their side can fix it. Offer what Zoma can do instead, such as campaign, ad set and ad reports, audiences or pixel health.';
+
+/** meta_feed_rule_delete: Meta retired it. Deleting the feed works but is a bigger change, so only the user may choose it. */
+const FEED_RULE_DELETE_NEXT =
+  'Tell the user this rule cannot be removed on its own, and do not retry. Only if they ask for it, preview meta_product_feed_delete ' +
+  'for the whole feed: its products stop updating until the feed is created again.';
 
 /**
  * After a write refused for want of a Zoma plan, worded for a ChatGPT caller
@@ -140,6 +150,7 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
   // ENG-3226: a tool no customer can use yet (zomaUnavailableTools.ts). Its message says "permission", which
   // would otherwise route to zoma_status + retry: a dead end, since nothing on the user's side can fix it.
   if (isZomaUnavailableRefusal(message)) return UNAVAILABLE_NEXT;
+  if (isFeedRuleDeleteRefusal(message)) return FEED_RULE_DELETE_NEXT;
   // ENG-3246: the ad account was never shared with this person. Reconnecting cannot fix it, and zoma_status
   // would only offer a reconnect link, so name the human who can.
   if (META_ASSET_ACCESS_REFUSAL.test(message)) return META_ASSET_ACCESS_NEXT;
@@ -179,6 +190,8 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
   if (META_NO_PAYMENT_METHOD.test(message)) return META_BILLING_NEXT;
   if (/payment method/i.test(message)) return 'Call zoma_status to see how to add a payment method, then retry.';
   if (META_TOKEN_ERROR.test(message)) return SETUP_NEXT;
+  const unknownObject = META_UNKNOWN_OBJECT.exec(message);
+  if (unknownObject) return unknownObject[1] ? META_PERMISSION_NEXT : META_FIX_NEXT;
   if (META_GRAPH_ERROR.test(message) || META_VALIDATION.test(message)) {
     if (!META_PERMISSION_ERROR.test(message)) return META_FIX_NEXT;
     return ADS_MANAGEMENT.test(message) ? SETUP_NEXT : META_PERMISSION_NEXT;

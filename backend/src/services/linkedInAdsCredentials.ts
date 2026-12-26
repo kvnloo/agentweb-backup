@@ -17,6 +17,7 @@
  * Nothing here logs or returns a token or a client secret. Errors carry LinkedIn's status only.
  */
 import type { ConnectedAccount } from './connectedAccountsDb';
+import { ZOMA_LINKEDIN_REQUEST_TIMEOUT_MS } from './linkedInRequestTimeout';
 
 export const LINKEDIN_TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
 
@@ -52,7 +53,9 @@ export interface LinkedInTokenDeps {
 export const defaultLinkedInTokenDeps: LinkedInTokenDeps = {
   now: () => Date.now(),
   loadOAuthConfig: async () => (await import('../config/integrations')).getLinkedInAdsConfig(),
-  refresh: async (refreshToken, clientId, clientSecret) => (await import('./linkedInAdsService')).refreshAccessToken(refreshToken, clientId, clientSecret),
+  // Concurrent calls wait for one refresh, so one that never ends would block the account (ENG-3657).
+  refresh: async (refreshToken, clientId, clientSecret) =>
+    (await import('./linkedInAdsService')).refreshAccessToken(refreshToken, clientId, clientSecret, { timeoutMs: ZOMA_LINKEDIN_REQUEST_TIMEOUT_MS }),
   saveTokens: async (ownerUserId, accountId, tokens) => {
     await (await import('./connectedAccountsDb')).updateAccountTokens(ownerUserId, 'linkedin_ads', tokens, accountId);
   },

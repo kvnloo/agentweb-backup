@@ -76,7 +76,7 @@ describe('ENG-3564 the job and a user who stops the report', () => {
   });
 
   it('an active schedule without spend still goes dormant, and the next launch resumes it', async () => {
-    const store = new DynamoZomaReportScheduleStore(fakeDb([schedule('111')]), 'T');
+    const store = new DynamoZomaReportScheduleStore(fakeDb([schedule('111', { launchedAt: iso(NOW - 15 * DAY) })]), 'T');
     expect(await runJob(store, async () => undefined)).toMatchObject({ due: 1, dormant: 1 });
     expect((await store.get('u1', '111'))!.status).toBe('dormant');
     expect(await enrollReportSchedule('u1', '111', { store, env: ON, now: () => NOW })).toMatchObject({ status: 'active', enrollment: 'resumed' });

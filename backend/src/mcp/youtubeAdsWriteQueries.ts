@@ -43,7 +43,7 @@ export const youtubeWriteQueries = {
   campaignForReadBack: (c: string, name: string) => `SELECT ${CREATE_READ_BACK_CAMPAIGN_FIELDS} FROM campaign WHERE campaign.resource_name = '${checkedName(c, 'campaigns', name)}'`,
   /** The text of ONE ad, by the resource name the create returned: never "the first ad of the campaign". */
   adTexts: (c: string, adName: string) => `SELECT ad_group_ad.resource_name, ${AD_TEXT_FIELDS} FROM ad_group_ad WHERE ad_group_ad.resource_name = '${checkedName(c, 'adGroupAds', adName, true)}'`,
-  budget: (c: string, name: string) => 'SELECT campaign_budget.resource_name, campaign_budget.name, campaign_budget.amount_micros, '
+  budget: (c: string, name: string) => 'SELECT campaign_budget.resource_name, campaign_budget.name, campaign_budget.amount_micros, campaign_budget.period, campaign_budget.total_amount_micros, '
     + 'campaign_budget.explicitly_shared, campaign_budget.reference_count FROM campaign_budget '
     + `WHERE campaign_budget.resource_name = '${checkedName(c, 'campaignBudgets', name)}'`,
   budgetCampaigns: (c: string, name: string) => 'SELECT campaign.resource_name, campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type '

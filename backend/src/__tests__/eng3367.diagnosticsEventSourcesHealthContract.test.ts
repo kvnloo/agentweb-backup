@@ -97,8 +97,8 @@ describe('ENG-3367 health', () => {
     await expect(runMetaHealthTool('meta_account_health', 'u', '123', {}, { readAccountGraph })).rejects.toThrow(/Invalid OAuth/);
   });
 
-  it('runMetaHealthTool: partial adsets response returns an empty structured summary', async () => {
-    const readAccountGraph = jest.fn().mockResolvedValue({});
+  it('runMetaHealthTool: an empty adsets list returns an empty structured summary', async () => {
+    const readAccountGraph = jest.fn().mockResolvedValue({ data: [] });
     const out: any = await runMetaHealthTool('meta_learning_phase', 'u', '123', {}, { readAccountGraph });
     expect(out).toMatchObject({ account_id: '123', ad_sets: [] });
     expect(JSON.parse(readAccountGraph.mock.calls[0][3].filtering)).toEqual([{ field: 'effective_status', operator: 'IN', value: ['ACTIVE'] }]);

@@ -35,6 +35,7 @@ import * as crypto from 'crypto';
 import { isSmokeTestLead } from '../utils/smokeTestLead';
 import { defaultStatusConfigFor } from '../utils/leadSchema';
 import { isSessionList } from '../utils/sessionList';
+import { metaErrorForLog } from '../utils/metaReadErrorClass';
 
 export type LeadStatusType = 'active' | 'won' | 'lost' | 'churned';
 
@@ -695,8 +696,9 @@ export async function relayLeadStatusEvent(
 
     return { sent: true, eventName, eventId };
   } catch (error: any) {
-    console.error(`[CAPI Relay] threw for lead ${leadId} (list ${listId}): ${error?.message}`);
-    return { failed: true, error: error?.message || 'Unknown error relaying conversion' };
+    const message = metaErrorForLog(error?.message || 'Unknown error relaying conversion');
+    console.error(`[CAPI Relay] threw for lead ${leadId} (list ${listId}): ${message}`);
+    return { failed: true, error: message };
   }
 }
 

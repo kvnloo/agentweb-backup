@@ -37,7 +37,7 @@ import { settingsService } from './settingsService';
 import { v4 as uuidv4 } from 'uuid';
 import { createHash } from 'crypto';
 import { isSuspectedMachineEngagement, parseResendTimestamp } from './machineEngagement';
-import { selectEngagementExitTrigger } from './dripEngagementExit';
+import { exitCauseOfTrigger, replyExitCause, selectEngagementExitTrigger } from './dripEngagementExit';
 import { checkNativeMailbox, NativeMailCheckDeferredError, type DeferredFailure, type NativeMailVerdict } from './dripNativeMailCheck';
 import { ACCOUNT_CLASSES, BUSY_COUNT_MAX, backsOffAsBusy, heldReasonFor, mailboxHoldKey, mailboxHoldKeyOf, retryAfterMs, type HeldAccount, type MailFailureCls, type MailFailureProvider } from './mailFailureClass';
 import { FALLBACK_MAILBOX_LABEL, LINKEDIN_LABEL, labelFromAccountRecord, mailboxHoldEmail, mailboxLabel, type MailboxHoldToTell } from './mailboxHoldWording';
@@ -687,9 +687,9 @@ async function processEnrollment(
   });
   if (emailSend === 'replied_in_spam') {
     // ENG-3401: the last-moment veto (dripSpamReplyCheck): every check above let this step through, and right before it went out a proven reply of the lead was
-    // found in Gmail Spam. It ends as a reply in the inbox ends a sequence set to end on a reply: no cause, no stop, nobody marked. Nothing was sent.
+    // found in Gmail Spam. It ends as a reply in the inbox ends a sequence set to end on a reply: the cause `reply`, no stop, nobody marked. Nothing was sent.
     console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: engagement (replied_in_spam), the lead's reply was found in Gmail Spam right before step ${step.stepNumber}; nothing sent`);
-    await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'engagement');
+    await dripSequenceDb.exitEnrollment(enrollment.enrollmentId, 'engagement', undefined, undefined, replyExitCause({ channel: 'gmail' }));
     stats.exited++;
     return;
   }
@@ -2005,7 +2005,9 @@ async function checkExitConditions(
             ipAddress: detail.ipAddress || null,
           }));
         }
-        return { exit: 'engagement' };
+        // The exit records why (exitCause reply, open or click), so a reply is never mistaken later for an open or a click, nor one for a reply.
+        const cause = exitCauseOfTrigger(t);
+        return { exit: 'engagement', ...(cause ? { cause } : {}) };
       }
     }
   }
@@ -2055,7 +2057,7 @@ async function checkExitConditions(
     if (linkedInUrl || enrollment.linkedInAccountId) { // an address removed from the lead since does not end the watch
       if (await findLinkedInReply(enrollment, sequence, linkedInUrl, undefined, undefined, opts.onLinkedInRead)) {
         console.log(`[dripWorker] Enrollment ${enrollment.enrollmentId} exited: LinkedIn reply detected from ${linkedInUrl ?? enrollment.linkedInProviderId}`);
-        return { exit: 'engagement' };
+        return { exit: 'engagement', cause: replyExitCause({ channel: 'linkedin' }) };
       }
     }
   }

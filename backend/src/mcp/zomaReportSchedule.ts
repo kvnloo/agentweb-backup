@@ -11,7 +11,8 @@
  *   ship (a confirmed write that sets a campaign ACTIVE) -> enroll: first report 7 days after launch,
  *   then every `cadence`. Enrolling again while active changes nothing (conditional write).
  *   A due schedule whose account had no spend in the last 14 days goes `dormant` (no email); the next
- *   ship resumes it. A user's own pause/stop is never undone by a ship; zoma_report_schedule resumes it.
+ *   ship resumes it. Launched less than 14 days ago, it is looked at again a week later instead (ENG-3769).
+ *   A user's own pause/stop is never undone by a ship; zoma_report_schedule resumes it.
  *   Once every schedule of a user is stopped, a ship in another ad account saves that one as stopped too.
  *
  * Exactly once per slot: the runner claims a slot by advancing `nextReportAt` with a conditional update
@@ -30,7 +31,7 @@ import AWS from 'aws-sdk';
 import { TABLE_PREFIX } from '../config/constants';
 import { getJwtSecret } from '../config/jwt';
 import { getBackendUrl } from './oauth/authChallenge';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import {
   type LoadMeasurementReportsSubject,
   type MeasurementReport,
@@ -390,6 +391,8 @@ export function scheduleNoticeText(n: ScheduleNotice): string {
 // ---------------------------------------------------------------------------------------------
 
 const SCHEDULE_ACTIONS = ['GET', 'UPDATE', 'PAUSE', 'RESUME', 'STOP', 'SET_INDUSTRY'] as const;
+/** What each action takes besides `action` and `account_id`. Clients add `limit` to any read, as on the other Zoma reads. */
+const ACTION_ARGS: Record<string, string[]> = { GET: ['limit'], UPDATE: ['cadence'], SET_INDUSTRY: ['industry'] };
 const SCHEDULE_WRITE_ACTIONS = SCHEDULE_ACTIONS.filter((a) => a !== 'GET');
 export const isReportScheduleWrite = (args: any) => String(args?.action ?? 'GET').toUpperCase() !== 'GET';
 
@@ -482,6 +485,9 @@ export async function runZomaReportScheduleTool(
   const nowIso = new Date(nowMs).toISOString();
   const action = String(args?.action ?? 'GET').toUpperCase();
   if (!(SCHEDULE_ACTIONS as readonly string[]).includes(action)) throw new MetaToolkitRefusal(`action must be one of: ${SCHEDULE_ACTIONS.join(', ')}.`);
+  // ENG-3742: `ad_account_id` was ignored, so STOP for one ad account stopped the report of all of them.
+  const unused = unusedArgs(args, ['action', 'account_id', ...(ACTION_ARGS[action] ?? [])]);
+  if (unused.length) throw new MetaToolkitRefusal(`${action} does not accept: ${unused.slice(0, 5).join(', ')}.`);
   const accountId = args?.account_id === undefined ? undefined : String(args.account_id).replace(/^act_/, '');
   // ENG-3564: an empty id must not turn a change to one schedule into a change to all of them.
   if (accountId !== undefined && !/^\d{1,32}$/.test(accountId)) throw new MetaToolkitRefusal('account_id must be a Meta ad account id (digits, optionally prefixed act_).');
@@ -545,7 +551,7 @@ export interface MeasurementRunnerDeps {
   enabledFor: (user: { userId: string; email?: string; orgId?: string }) => boolean;
   maxPerPass: () => number;
   store: () => ZomaReportScheduleStore;
-  /** Fresh user read right before the send; undefined when the account cannot be resolved. */
+  /** Fresh user read right before the send; undefined when the account cannot be resolved or is frozen. */
   getUser: (userId: string) => Promise<(Pick<ZomaUserRecord, 'email' | 'isAdmin' | 'zomaAdsExperience'> & { userId: string; orgId?: string }) | undefined>;
   /** Account spend over the last `days` complete days; throws when the account cannot be read. */
   recentSpend: (userId: string, adAccountId: string, days: number) => Promise<number>;
@@ -615,6 +621,11 @@ export async function runZomaMeasurementReports(deps: MeasurementRunnerDeps = de
       if (!user || !deps.enabledFor(user) || !isReportRecipient(user)) continue;
       // No spend for 14+ days: go dormant without emailing; the next ship resumes it.
       if ((await deps.recentSpend(s.userId, s.adAccountId, DORMANT_AFTER_DAYS)) <= 0) {
+        // ENG-3769: a new campaign can still be in review or start later, so it gets its 14 days first.
+        if (Date.parse(s.launchedAt) > nowMs - DORMANT_AFTER_DAYS * DAY_MS) {
+          await store.claimSlot(s.userId, s.adAccountId, s.nextReportAt, nextSlot(s.nextReportAt, 'weekly', nowMs), nowIso);
+          continue;
+        }
         if (await store.markDormant(s.userId, s.adAccountId, nowIso)) result.dormant += 1;
         continue;
       }
@@ -690,6 +701,7 @@ export const defaultMeasurementRunnerDeps: MeasurementRunnerDeps = {
   async getUser(userId) {
     const { userDb } = await import('../services/db');
     const user = await userDb.getUserByIdConsistent(userId);
+    if (user?.isActive === false) return undefined; // ENG-3625: frozen; the schedule is left as it is and goes on after an unfreeze
     return user?.email ? { userId, email: user.email, isAdmin: user.isAdmin, zomaAdsExperience: (user as any).zomaAdsExperience, orgId: (user as any).orgId } : undefined;
   },
   async recentSpend(userId, adAccountId, days) {
