@@ -749,6 +749,16 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   if (action !== undefined && action !== null && typeof action !== 'string') {
     throw new MetaToolkitRefusal(`${String(advertised.toolName).slice(0, 80)} action must be a string.`);
   }
+  // ENG-3778: some clients send true as the text "true", which every tool reads as not set: a confirm like that got a new
+  // preview each time. It is refused and not converted, so text never confirms a change. "false", 0 and an empty text go
+  // on to the tool, which reads them as not set, as they were meant.
+  for (const flag of ['confirm', 'confirm_in_use', 'update_only', 'include_inactive']) {
+    const value = advertised.args?.[flag];
+    const meansFalse = typeof value !== 'object' && ['', 'false', '0'].includes(String(value).trim().toLowerCase());
+    if (value !== undefined && value !== null && value !== true && !meansFalse) {
+      throw new MetaToolkitRefusal(`${flag} must be true or false, not ${typeof value === 'string' ? 'text' : `a ${Array.isArray(value) ? 'list' : typeof value}`}. Nothing was changed.`);
+    }
+  }
   // ENG-3650: the same for an entity_type that String() can't read. Any other wrong entity_type gets its tool's own refusal.
   try {
     String(advertised.args?.entity_type);
