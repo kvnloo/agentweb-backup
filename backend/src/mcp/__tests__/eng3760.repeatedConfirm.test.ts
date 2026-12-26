@@ -8,6 +8,7 @@ jest.mock('../../services/connectedAccountsDb', () => ({ getAccountsByUserIdIncl
 jest.mock('../../services/journeyMilestones', () => ({ noteProductUse: jest.fn(), zomaMilestone: jest.fn() }));
 
 import { executeMetaToolkitAudience } from '../metaToolkitAudiences';
+import { executeMetaToolkitCreative } from '../metaToolkitCreatives';
 import { handleMetaToolkitCall } from '../metaToolkitGateway';
 import { executeMetaToolkitLifecycle } from '../metaToolkitLifecycle';
 import { runMetaExperimentWriteTool } from '../metaToolkitExperimentWrites';
@@ -118,4 +119,39 @@ it('the stored answer is only for the same login repeating the same call', async
   deps.validateApiKey = async () => ({ userId: 'u2', keyId: 'k2', scopes: ['tools:read', 'tools:execute'] });
   expect((await call('meta_ads_delete', confirm)).replayed).toBeUndefined();
   expect(sent).toHaveBeenCalledTimes(1);
+});
+
+describe('a call that ignores its preview_token', () => {
+  const CHECK = { action: 'UPLOAD_VIDEO', entity_type: 'AD_CREATIVE', params: { video_id: '55' }, confirm: true };
+  const ARCHIVE = { action: 'ARCHIVE', entity_type: 'CAMPAIGN', campaign_id: '999' };
+  let video: string;
+  beforeEach(() => {
+    video = 'processing';
+    const creativeDeps: any = { assertReady: async () => undefined, listAccounts: async () => ACCOUNTS, bucket: () => 'b', videoStatus: async () => ({ status: video, thumbnail_url: 'https://t/x.jpg' }), sleep: async () => undefined, now: () => Date.now(), videoWaitMs: 0 };
+    deps.executeCreative = (u: string, a: any) => executeMetaToolkitCreative(u, a, creativeDeps);
+  });
+
+  it.each([['an unused token', false], ['the token of a finished change', true]])('a video check with %s looks again each time', async (_name, used) => {
+    const { preview_token } = await call('meta_ads_delete', ARCHIVE);
+    if (used) await call('meta_ads_delete', { ...ARCHIVE, confirm: true, preview_token });
+    expect((await call('meta_ads_write', { ...CHECK, preview_token })).video_status).toBe('processing');
+    video = 'ready';
+    const second = await call('meta_ads_write', { ...CHECK, preview_token });
+    expect(second.video_status).toBe('ready');
+    expect(second.replayed).toBeUndefined();
+  });
+
+  it('a made-up token stores nothing and leaves the stored answers of other logins', async () => {
+    const confirm = await confirmer('meta_ads_delete', ARCHIVE);
+    await confirm();
+    const { validateApiKey } = deps;
+    deps.validateApiKey = async () => ({ userId: 'u2', keyId: 'k2', scopes: ['tools:read', 'tools:execute'] });
+    await call('meta_ads_write', { ...CHECK, preview_token: 'v1.99999999999999.x' });
+    deps.validateApiKey = validateApiKey;
+    await settle();
+    bill.mockClear();
+    expect((await confirm()).replayed).toBe(true);
+    expect(bill).not.toHaveBeenCalled();
+    expect(deps.confirmedChanges.size).toBe(1);
+  });
 });

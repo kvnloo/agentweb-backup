@@ -23,7 +23,7 @@ import {
   type ConnectedAccount,
 } from '../services/connectedAccountsDb';
 import { recordMcpToolFailed, recordMcpToolRefused, recordMcpToolUse, recordMcpWriteExecuted, type McpAuthMethod } from '../services/mcpUsageEventsService';
-import { failedCallReason, previewFingerprint, previewMismatchReason, rememberTokenOutcome, replayTokenOutcome, unconfirmedReason } from './zomaWriteGuard';
+import { failedCallReason, previewFingerprint, previewMismatchReason, rememberTokenOutcome, replayTokenOutcome, unconfirmedReason, withTokenUse } from './zomaWriteGuard';
 import { assertMetaToolkitV1Call, executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
 import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall, withMetaReadIds } from './zomaSplitAdsTools';
 import { isSignalsRead } from './metaToolkitSignals';
@@ -596,7 +596,7 @@ export async function handleAuthenticatedMetaToolkitCall(
   // Only the same login repeating the same call gets it; anything else goes to the tool and its token check.
   const confirmed = (deps.confirmedChanges ??= new Map());
   const given = request.args?.confirm === true ? request.args.preview_token : undefined;
-  const token = typeof given === 'string' && /^v1\.\d+\./.test(given) ? given : undefined;
+  const token = typeof given === 'string' ? given : undefined;
   const call = token && previewFingerprint({ caller, toolName: request.toolName, args: request.args });
   if (token && confirmed.get(token)?.call === call) {
     const replay = replayTokenOutcome(confirmed, token, deps.now());
@@ -604,7 +604,8 @@ export async function handleAuthenticatedMetaToolkitCall(
   }
   const audit = { recorded: false };
   try {
-    let result: any = await runAuthenticatedMetaToolkitCall(caller, request, deps, audit);
+    const ran = await withTokenUse<any>(() => runAuthenticatedMetaToolkitCall(caller, request, deps, audit));
+    let result = ran.result;
     // Databricks stage 2: a preview of a change that can raise spend carries the link where the user approves it.
     if (caller.databricksOrigin && needsDatabricksApproval(request.toolName, request.args)) {
       const executesOnApprove = await keepForApproval(caller, request.toolName, request.args, result, deps);
@@ -618,7 +619,8 @@ export async function handleAuthenticatedMetaToolkitCall(
     // The change review (sealed into approval_url above) and the cannot-raise-spend mark are Zoma's own; no agent receives them.
     const answer: any = withoutPreviewInternals(result);
     // Only a change that was sent has a verdict. A refused one is not kept: once its cause is solved, it needs a new preview.
-    if (token && call && typeof answer?.verification === 'string' && !answer.replayed) {
+    // Nor is the answer of a call whose tool did not check and use the token: a video check must look again each time.
+    if (token && call && ran.usedToken === token && typeof answer?.verification === 'string') {
       rememberTokenOutcome(confirmed, token, answer);
       confirmed.get(token)!.call = call;
     }
