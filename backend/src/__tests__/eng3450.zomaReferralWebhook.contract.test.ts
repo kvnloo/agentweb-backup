@@ -230,6 +230,49 @@ describe('upstream failures are thrown so Stripe redelivers, and the redelivery 
   });
 });
 
+describe('ENG-3827: credit_note.created is repeated after the note was voided', () => {
+  const voidNote = { ...issuedNote, status: 'void' };
+
+  it('takes no commission back when the void came before the first successful delivery', async () => {
+    const listCreditNotes = jest.fn(async () => [] as never);
+    const h = harness({ listCreditNotes });
+    await h.handler.onInvoicePaid(paidInvoice as never);
+    h.ledger.append.mockRejectedValueOnce(new Error('dynamo down'));
+    await expect(h.handler.onCreditNoteCreated(issuedNote as never)).rejects.toThrow('dynamo down');
+    listCreditNotes.mockResolvedValue([voidNote] as never);
+    await h.handler.onCreditNoteVoided(voidNote as never);
+    await h.handler.onCreditNoteCreated(issuedNote as never);
+    expect(h.listCreditNotes).toHaveBeenLastCalledWith('in_1');
+    expect(h.rows).toHaveLength(1);
+    expect(h.net()).toBe(1000);
+  });
+
+  it('reverses a note that is still issued once, also next to another voided note', async () => {
+    const h = harness({ listCreditNotes: jest.fn().mockResolvedValueOnce([]).mockResolvedValue([{ ...voidNote, id: 'cn_0' }, issuedNote]) });
+    await h.handler.onInvoicePaid(paidInvoice as never);
+    await h.handler.onCreditNoteCreated(issuedNote as never);
+    await h.handler.onCreditNoteCreated(issuedNote as never);
+    expect(h.rows).toHaveLength(2);
+    expect(h.net()).toBe(0);
+  });
+
+  it('throws and writes nothing when the state cannot be read, so that Stripe sends the event again', async () => {
+    const error = stripeError(500, 'api_error');
+    const h = harness({ listCreditNotes: jest.fn().mockResolvedValueOnce([]).mockRejectedValueOnce(error).mockResolvedValue([issuedNote]) });
+    await h.handler.onInvoicePaid(paidInvoice as never);
+    await expect(h.handler.onCreditNoteCreated(issuedNote as never)).rejects.toBe(error);
+    expect(h.net()).toBe(1000);
+    await h.handler.onCreditNoteCreated(issuedNote as never);
+    expect(h.net()).toBe(0);
+  });
+
+  it("reads nothing extra for an invoice that isn't Zoma's", async () => {
+    const h = harness({ isZomaPlanObject: () => false });
+    await h.handler.onCreditNoteCreated(issuedNote as never);
+    expect(h.listCreditNotes).not.toHaveBeenCalled();
+  });
+});
+
 describe('credit notes that are not ours, or cannot be computed', () => {
   it('a voided credit note on a non-Zoma invoice does not touch the ledger', async () => {
     const h = harness({ isZomaPlanObject: () => false });
