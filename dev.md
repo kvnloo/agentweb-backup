@@ -1,3 +1,7 @@
+## ENG-3778: Zoma refuses a true/false argument sent as text (2026-12-26)
+
+Some clients send `confirm: "true"` as text. Every tool read that as "not confirmed" and answered with a new preview each time, so the change was never made and the agent couldn't tell why. The gateway (`mcp/metaToolkitGateway.ts`) now refuses `confirm`, `confirm_in_use`, `update_only` and `include_inactive` when they are anything else than true or false, before anything is read, sent or billed. It doesn't convert the text, so text never confirms a change. `"false"`, `0`, `"0"` and an empty text pass as before: every tool reads them as not set.
+
 ## ENG-3782: a LinkedIn exclusion facet given twice lost its first values (2026-12-26)
 
 `resolveTargetingCriteria` (`backend/src/services/linkedInAdsService.ts`) turns the flat `targeting_exclude` list into one map per facet. A second entry with the same facet replaced the first, while the Zoma preview showed both. The values are now merged. The raw `targeting_criteria` form with an `or` list had the same fault. `targeting_include` is different on purpose: each entry is its own condition and all must match, so a repeated facet there stays two conditions.
