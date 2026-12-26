@@ -61,7 +61,15 @@ export interface IndustryClassification {
   industry: BenchmarkIndustry | null;
   /** The destination host (or URL) the classification was based on, when one was found. */
   basis: string | null;
+  /** ENG-3824: what kept the industry unknown when it was a failure: the ads could not be read, or the model call failed. */
+  failed?: 'ads_read' | 'model';
 }
+
+const unknownIndustryReason = ({ basis, failed }: IndustryClassification): string => {
+  if (failed === 'ads_read') return ': your ads could not be read from Meta';
+  if (failed === 'model') return `: the check of ${basis}, the website your ads link to, failed`;
+  return basis ? ` from ${basis}` : ' (no ad destination website found)';
+};
 
 export interface ZomaIndustryBenchmarkDeps {
   runReport: (account: ConnectedAccount, accountId: string, args: unknown, kpi?: ConversionKpi) => Promise<ZomaAdsReport>;
@@ -162,7 +170,7 @@ export async function runZomaIndustryBenchmark(
     industry = classified.industry;
     industryNote = industry
       ? `Industry "${industry}" was classified from your ads' destination (${classified.basis ?? 'unknown'}). If that is wrong, tell me your industry and I will rerun the comparison.`
-      : `Your industry could not be determined${classified.basis ? ` from ${classified.basis}` : ' (no ad destination website found)'}. Tell me your industry (one of: ${BENCHMARK_INDUSTRIES.join(', ')}) to compare against a benchmark.`;
+      : `Your industry could not be determined${unknownIndustryReason(classified)}. Tell me your industry (one of: ${BENCHMARK_INDUSTRIES.join(', ')}) to compare against a benchmark.`;
   }
 
   const spend = report.totals.spend;
@@ -273,7 +281,7 @@ export function destinationsFromCreatives(creatives: any[]): { host: string | nu
   return { host: top?.[0] ?? null, url: top?.[1].url ?? null, copy: [...new Set(copy)].slice(0, 5) };
 }
 
-/** One bounded LLM call: map destination + ad copy to exactly one benchmark industry, or null. */
+/** One bounded LLM call: map destination + ad copy to exactly one benchmark industry, or null when none fits. Throws when the call fails. */
 export async function classifyIndustryWithLlm(
   input: { host: string; url: string | null; copy: string[] },
   userId: string,
@@ -295,9 +303,6 @@ export async function classifyIndustryWithLlm(
     ]);
     const raw = String(res?.choices?.[0]?.message?.content ?? '').trim().toLowerCase().replace(/^["'`]|["'`.]$/g, '');
     return isBenchmarkIndustry(raw) ? raw : null;
-  } catch (error) {
-    console.warn('[zoma_industry_benchmark] industry classification failed:', error instanceof Error ? error.message : String(error));
-    return null;
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -305,14 +310,14 @@ export async function classifyIndustryWithLlm(
 
 export async function classifyFromAdDestinations(account: ConnectedAccount, accountId: string, userId: string): Promise<IndustryClassification> {
   const token = (account.config as any)?.access_token;
-  if (typeof token !== 'string' || !token) return { industry: null, basis: null };
+  if (typeof token !== 'string' || !token) return { industry: null, basis: null, failed: 'ads_read' };
   const params = new URLSearchParams({
     fields: 'link_url,title,body,object_story_spec,asset_feed_spec{link_urls}',
     limit: String(MAX_CREATIVES),
     access_token: token,
   });
   const base = `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}`;
-  let creatives: any[] = [];
+  let creatives: any[] | undefined;
   try {
     const res = await fetch(`${base}/act_${accountId}/adcreatives?${params.toString()}`, { signal: AbortSignal.timeout(20000) });
     const body: any = await res.json();
@@ -320,9 +325,15 @@ export async function classifyFromAdDestinations(account: ConnectedAccount, acco
   } catch {
     // A failed creatives read only means no classification; the user is asked for the industry.
   }
+  if (!creatives) return { industry: null, basis: null, failed: 'ads_read' };
   const dest = destinationsFromCreatives(creatives);
   if (!dest.host) return { industry: null, basis: null };
-  return { industry: await classifyIndustryWithLlm({ host: dest.host, url: dest.url, copy: dest.copy }, userId), basis: dest.host };
+  try {
+    return { industry: await classifyIndustryWithLlm({ host: dest.host, url: dest.url, copy: dest.copy }, userId), basis: dest.host };
+  } catch (error) {
+    console.warn('[zoma_industry_benchmark] industry classification failed:', error instanceof Error ? error.message : String(error));
+    return { industry: null, basis: dest.host, failed: 'model' };
+  }
 }
 
 const defaultDeps = (): ZomaIndustryBenchmarkDeps => ({
