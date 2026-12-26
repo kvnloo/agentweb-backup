@@ -1,3 +1,27 @@
+## ENG-3823: AgentSuite, a rejection ends earlier approvals of the same task (2026-12-26)
+
+`authorizeTaskAction` took any approval that was still valid, so an approval kept counting after the person rejected a later request for the same task and action class. Now only approvals given after the last rejection count. Nothing calls the gate yet.
+
+## ENG-3822: an X Ads read names a campaign or line item that isn't in the account (2026-12-26)
+
+- X answers a list or stats read for an unknown id like one for an empty campaign: no rows, or metrics that are all null. `x_ads_read` now looks up the requested campaign and line item ids that came back without rows or numbers (`with_deleted=true`, `with_draft=true`), and names the ones X doesn't have in `campaign_ids_not_in_account` / `line_item_ids_not_in_account` and in `note`.
+- One extra X call, only when an id came back empty. If it fails, the read fails. If its list is cut off, nothing is called missing. Stats of promoted posts and funding instruments are not checked.
+
+## ENG-3821: Zoma says when a Google campaign or ad group isn't in the account (2026-12-26)
+
+- Google answers a list for an unknown campaign or ad group with the same empty list as for an empty one. When `google_ads_read` LIST (AD_GROUP, KEYWORD, AD, CAMPAIGN_CONVERSION_GOAL with a campaign) or `youtube_ads_read` (AD_GROUP LIST, AD LIST, REPORT with a campaign) gets no rows, it now asks Google whether the parent exists, and refuses with its name when it doesn't. A YouTube read of another campaign type says which type it is.
+- One extra Google call, only on an empty answer. If that call fails, the read is reported as failed. Emma's tools are unchanged.
+
+## ENG-3816: the catalog delete preview says when not everything was checked (2026-12-26)
+
+- `meta_catalog_delete` named the active campaigns and ad sets it found as if they were all of them, also when it had read only the first 500 of each or the first 100 product sets. The refusal and the preview now say that more can use the catalog, the number of product sets reads "at least 100", and a preview made after a full check no longer confirms a delete made without one.
+- The refusal of `meta_product_set_delete` says the same about ad sets; its preview already did.
+
+## ENG-3813: the Zoma scoreboard counts X and LinkedIn go-lives and pauses as such (2026-12-26)
+
+- X and LinkedIn turn delivery on and off with the actions ACTIVATE and PAUSE. `classifyZomaWrite` now reads them as approve and pause; before, both were counted as an edit. Rows recorded earlier are read the same way.
+- `goLiveApprovalsAwaitingProof` counts only Meta and Google (YouTube included), the platforms the first-ad check can read.
+
 ## ENG-3817: editing a Google search ad keeps its pinned headlines (2026-12-26)
 
 - `google_ads_write` AD UPDATE sent all headlines (or descriptions) as plain text, which removed every pinned position, also from texts that stayed. `updateResponsiveSearchAdContent` now reads the ad first and sends the pin of each text that stays.
