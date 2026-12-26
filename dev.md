@@ -1,3 +1,11 @@
+## ENG-3798: LinkedIn Ads calls use API version 202609 (2026-12-26)
+
+LinkedIn removes 202603 on 2027-03-16 and does not move old calls to a newer version. All LinkedIn Ads calls now use 202609, which works until 2027-09-15. Before going to 202610 or later, check the creative reads: a creative's content can come back in new fields next to `content.reference`. LinkedIn posting has its own version in `linkedInService.ts`.
+
+## ENG-3797: calls through Meta's library follow META_API_VERSION (2026-12-26)
+
+`facebook-nodejs-business-sdk` 24.0.1 has Graph `v24.0` built in, whose Marketing API ended on 2026-11-10. In production Meta still answered with `facebook-api-version: v24.0` and "You are calling a deprecated version of the Ads API" (2026-12-25). `metaService.initApi` now makes the library use `META_API_VERSION` (default `v25.0`), like every other Meta call, so one setting moves all of them.
+
 ## ENG-3791: a new part in the signed Zoma sign-up link needs two deploys (2026-12-26)
 
 `readSignupIntent` refuses any link with a segment it does not know, so a server without the change tells people "This sign-up link has expired". Old and new servers run side by side during a deploy, and links live for an hour, so a rollback has the same effect.
