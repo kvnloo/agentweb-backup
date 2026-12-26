@@ -49,7 +49,7 @@ import './deepResearchTool';
 import './htmlTemplateTool';
 import type { AgentRunStatus } from '../../services/agentMode/runStore';
 import { fetchMergedPRs, formatDigestText } from '../../services/prDigestService';
-import { SCHEDULED_CHATS_DEFAULT_LIMIT, SCHEDULED_CHATS_MAX_LIMIT } from '../../utils/scheduledChatsPage';
+import { LIST_PAGE_DEFAULT_LIMIT, LIST_PAGE_MAX_LIMIT } from '../../utils/listPage';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -452,16 +452,29 @@ mcpToolRegistry.register({
   }
 });
 
+// ENG-1611: the list tools always ask for one bounded page, so a large client account cannot produce an unbounded response.
+const LIST_PAGE_SCHEMA_PROPERTIES = {
+  limit: { type: 'number', description: `Page size (default ${LIST_PAGE_DEFAULT_LIMIT}, max ${LIST_PAGE_MAX_LIMIT})` },
+  cursor: { type: 'string', description: 'Opaque nextCursor from a previous page' },
+};
+
+function listPageQueryParams(args: any): Record<string, string> {
+  const limit = Number.isFinite(Number(args?.limit))
+    ? Math.min(LIST_PAGE_MAX_LIMIT, Math.max(1, Math.floor(Number(args.limit))))
+    : LIST_PAGE_DEFAULT_LIMIT;
+  return { limit: String(limit), ...(typeof args?.cursor === 'string' && args.cursor ? { cursor: args.cursor } : {}) };
+}
+
 // ─── Tasks ──────────────────────────────────────────────────────────────────
 
 mcpToolRegistry.register({
   name: 'list_tasks',
   definition: {
     name: 'list_tasks',
-    description: 'List all tasks owned by the authenticated user, or a specific client (admin-only, via client_id).',
+    description: 'List tasks (newest first) for the authenticated user, or a specific client (admin-only, via client_id). Paginated: returns { items, nextCursor }; pass nextCursor back as cursor to get the next page (null = last page).',
     inputSchema: {
       type: 'object',
-      properties: { client_id: CLIENT_ID_SCHEMA_PROPERTY },
+      properties: { client_id: CLIENT_ID_SCHEMA_PROPERTY, ...LIST_PAGE_SCHEMA_PROPERTIES },
       required: []
     }
   },
@@ -470,6 +483,7 @@ mcpToolRegistry.register({
     const data = await mcpFetch({
       method: 'GET',
       path: '/api/tasks',
+      queryParams: listPageQueryParams(args),
       context: await resolveClientScopedContext(context, args?.client_id, 'list_tasks')
     });
     return jsonResult(withoutSignedStorageLinks(data));
@@ -641,27 +655,19 @@ mcpToolRegistry.register({
       type: 'object',
       properties: {
         client_id: CLIENT_ID_SCHEMA_PROPERTY,
-        limit: { type: 'number', description: `Page size (default ${SCHEDULED_CHATS_DEFAULT_LIMIT}, max ${SCHEDULED_CHATS_MAX_LIMIT})` },
-        cursor: { type: 'string', description: 'Opaque nextCursor from a previous page' },
+        ...LIST_PAGE_SCHEMA_PROPERTIES,
       },
       required: []
     }
   },
   /**
    * Lists scheduled chats for the caller, or (admin-only) for `args.client_id`'s account.
-   * ENG-1611: always requests a bounded page so a large client account cannot
-   * produce an unbounded response.
    */
   execute: async (args: any, context: any) => {
-    const limit = Number.isFinite(Number(args?.limit))
-      ? Math.min(SCHEDULED_CHATS_MAX_LIMIT, Math.max(1, Math.floor(Number(args.limit))))
-      : SCHEDULED_CHATS_DEFAULT_LIMIT;
-    const queryParams: Record<string, string> = { limit: String(limit) };
-    if (typeof args?.cursor === 'string' && args.cursor) queryParams.cursor = args.cursor;
     const data = await mcpFetch({
       method: 'GET',
       path: '/api/agent-mode/scheduled-chats',
-      queryParams,
+      queryParams: listPageQueryParams(args),
       context: await resolveClientScopedContext(context, args?.client_id, 'list_scheduled_chats')
     });
     return jsonResult(data);
@@ -1097,10 +1103,10 @@ mcpToolRegistry.register({
   readOnly: true,
   definition: {
     name: 'list_lead_lists',
-    description: 'List all lead lists for the authenticated user, or for a specific client (admin-only, via client_id).',
+    description: 'List lead lists (your own first, newest first) for the authenticated user, or for a specific client (admin-only, via client_id). Paginated: returns { items, nextCursor }; pass nextCursor back as cursor to get the next page (null = last page).',
     inputSchema: {
       type: 'object',
-      properties: { client_id: CLIENT_ID_SCHEMA_PROPERTY },
+      properties: { client_id: CLIENT_ID_SCHEMA_PROPERTY, ...LIST_PAGE_SCHEMA_PROPERTIES },
       required: []
     }
   },
@@ -1114,6 +1120,7 @@ mcpToolRegistry.register({
     const data = await mcpFetch({
       method: 'GET',
       path: '/api/crm/lists',
+      queryParams: listPageQueryParams(args),
       context: await resolveClientScopedContext(context, args?.client_id, 'list_lead_lists')
     });
     return jsonResult(data);
