@@ -579,7 +579,7 @@ export async function runMetaCatalogWriteTool(
         inUseUnknown = Boolean(adsets?.paging?.next);
         if ((inUse.length || inUseUnknown) && confirmInUse !== true) {
           throw new MetaToolkitRefusal(inUse.length
-            ? `Product set ${id} is used by ${inUse.length} ACTIVE ad set(s) of this account (${inUse.map((a) => `${a.name || a.id} [${a.id}]`).join(', ')}); deleting it stops their delivery. Nothing was changed. Pause or retarget them first, or repeat with confirm_in_use=true after the user explicitly accepts that.`
+            ? `Product set ${id} is used by ${inUse.length} ACTIVE ad set(s) of this account (${inUse.map((a) => `${a.name || a.id} [${a.id}]`).join(', ')}); deleting it stops their delivery.${inUseUnknown ? ' Not every ad set was checked, so more can use it.' : ''} Nothing was changed. Pause or retarget them first, or repeat with confirm_in_use=true after the user explicitly accepts that.`
             : `This account has more than ${IN_USE_SCAN_LIMIT} ad sets, so Zoma could not prove product set ${id} is unused. Nothing was changed. Repeat with confirm_in_use=true only after the user explicitly accepts that ACTIVE ad sets may stop delivering.`);
         }
       }
