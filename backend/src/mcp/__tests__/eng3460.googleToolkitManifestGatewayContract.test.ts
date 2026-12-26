@@ -222,7 +222,7 @@ describe('ENG-3460 Google manifest: surface', () => {
 
   it('names the refused tool, or the refused entity and action, in the message', () => {
     expect(() => assertGoogleToolkitCall('send_email', {})).toThrow('Tool send_email is not part of the Google Ads toolkit.');
-    expect(() => assertGoogleToolkitCall(API, { entity_type: 'CAMPAIGN', action: 'REMOVE' })).toThrow('CAMPAIGN REMOVE is not part of the Google Ads toolkit surface.');
+    expect(() => assertGoogleToolkitCall(API, { entity_type: 'AD_GROUP', action: 'REMOVE' })).toThrow('AD_GROUP REMOVE is not part of the Google Ads toolkit surface.');
   });
 
   it.each([
@@ -377,7 +377,7 @@ describe('ENG-3460 Google gateway', () => {
   it.each([
     ['an unknown tool', 'send_email', {}],
     ['an advertised split name that was not mapped first', 'google_ads_read', { entity_type: 'CAMPAIGN', action: 'LIST' }],
-    ['an action outside the surface', API, { entity_type: 'CAMPAIGN', action: 'REMOVE' }],
+    ['an action outside the surface', API, { entity_type: 'AD_GROUP', action: 'REMOVE' }],
     ['client_id', API, { entity_type: 'CAMPAIGN', action: 'LIST', client_id: 'c1' }],
     ['a tracking override', REPORTING, { mode: 'dashboard', override_tracking_check: true }],
   ])('refuses %s before reading accounts, calling Google or metering', async (_label, toolName, args) => {
