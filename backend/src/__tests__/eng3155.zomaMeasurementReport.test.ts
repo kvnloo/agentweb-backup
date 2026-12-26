@@ -322,7 +322,7 @@ describe('ENG-3155 exclusion of engagement / link-click campaigns without a dest
     expect(r.findings).toContainEqual(expect.objectContaining({ type: 'no_conversions', campaign_id: '5' }));
   });
 
-  it('a LINK_CLICKS campaign that does send people to a site is judged normally', () => {
+  it('a LINK_CLICKS campaign that does send people to a site is not listed as excluded', () => {
     const c = (id: string, objective: string, spend: number, conversions: number): MeasurementCampaign => ({
       campaign_id: id, campaign_name: id, objective, new_delivery: false, spend, impressions: 1, clicks: 1, ctr: null, cpc: null, conversions, roas: null, crm_leads: null, cost_per_lead: null,
     });
