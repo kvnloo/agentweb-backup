@@ -711,6 +711,36 @@ describe('resolveTargetingCriteria', () => {
     expect(tc.exclude).toEqual({ or: { 'urn:li:adTargetingFacet:seniorities': ['urn:li:seniority:1'] } });
   });
 
+  // ENG-3782: the last exclusion with a facet used to replace the earlier ones.
+  const EMPLOYERS = 'urn:li:adTargetingFacet:employers';
+  const SENIORITIES = 'urn:li:adTargetingFacet:seniorities';
+  const org = (n: number) => `urn:li:organization:${n}`;
+
+  it('keeps the values of every exclusion when a facet comes twice', () => {
+    const tc = svc.resolveTargetingCriteria({
+      targeting_include: [{ facet_urn: 'urn:li:adTargetingFacet:locations', values: ['urn:li:geo:103644278'] }],
+      targeting_exclude: [
+        { facet_urn: EMPLOYERS, values: [org(1), org(2)] },
+        { facet_urn: SENIORITIES, values: ['urn:li:seniority:1'] },
+        { facet_urn: EMPLOYERS, values: [org(2), org(3)] },
+      ],
+    });
+    expect(tc.exclude).toEqual({ or: { [EMPLOYERS]: [org(1), org(2), org(3)], [SENIORITIES]: ['urn:li:seniority:1'] } });
+  });
+
+  it('keeps every value when a raw targeting_criteria lists a facet twice', () => {
+    const or = [{ [EMPLOYERS]: [org(1)] }, { [EMPLOYERS]: [org(2)] }];
+    const tc = svc.resolveTargetingCriteria({ targeting_criteria: { include: { and: [{ or }] }, exclude: { or } } });
+    expect(tc).toEqual({ include: { and: [{ or: { [EMPLOYERS]: [org(1), org(2)] } }] }, exclude: { or: { [EMPLOYERS]: [org(1), org(2)] } } });
+  });
+
+  it('still sends the same facet twice under targeting_include as two conditions that must both match', () => {
+    const tc = svc.resolveTargetingCriteria({
+      targeting_include: [{ facet_urn: EMPLOYERS, values: [org(1)] }, { facet_urn: EMPLOYERS, values: [org(2)] }],
+    });
+    expect(tc.include.and).toEqual([{ or: { [EMPLOYERS]: [org(1)] } }, { or: { [EMPLOYERS]: [org(2)] } }]);
+  });
+
   it('normalizes a raw targeting_criteria object', () => {
     const tc = svc.resolveTargetingCriteria({
       targeting_criteria: { include: { and: [{ or: { 'urn:li:adTargetingFacet:locations': ['urn:li:geo:1'] } }] } },
