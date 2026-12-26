@@ -318,14 +318,20 @@ export async function classifyFromAdDestinations(account: ConnectedAccount, acco
   });
   const base = `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}`;
   let creatives: any[] | undefined;
+  let why = 'no list in the answer';
   try {
     const res = await fetch(`${base}/act_${accountId}/adcreatives?${params.toString()}`, { signal: AbortSignal.timeout(20000) });
     const body: any = await res.json();
     if (res.ok && Array.isArray(body?.data)) creatives = body.data;
-  } catch {
-    // A failed creatives read only means no classification; the user is asked for the industry.
+    else if (!res.ok) why = `HTTP ${res.status}, Meta code ${Number(body?.error?.code) || 'none'}`;
+  } catch (error) {
+    why = error instanceof Error ? error.name : 'unknown error'; // never the message: it can hold the URL with the token
   }
-  if (!creatives) return { industry: null, basis: null, failed: 'ads_read' };
+  if (!creatives) {
+    // The user is asked for the industry; the reason is only in this line.
+    console.warn(`[zoma_industry_benchmark] ads of act_${accountId} could not be read: ${why}`);
+    return { industry: null, basis: null, failed: 'ads_read' };
+  }
   const dest = destinationsFromCreatives(creatives);
   if (!dest.host) return { industry: null, basis: null };
   try {

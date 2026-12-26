@@ -37,13 +37,14 @@ describe('ENG-3824 industry benchmark without a named industry', () => {
     return r.industry_note;
   };
 
-  it.each<[string, () => Promise<any>]>([
-    ['Meta refuses the read', answer(400, { error: { code: 190, message: 'Session expired' } })],
-    ['Meta answers without a list', answer(200, {})],
-    ['the answer is not JSON', async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('<html>'); } })],
-    ['the request fails', async () => { throw new Error(`timeout ?access_token=${TOKEN}`); }],
-  ])('says the ads could not be read when %s', async (_, fetchImpl) => {
+  it.each<[string, () => Promise<any>, string]>([
+    ['Meta refuses the read', answer(400, { error: { code: 190, message: `Session expired ${TOKEN}` } }), 'HTTP 400, Meta code 190'],
+    ['Meta answers without a list', answer(200, {}), 'no list in the answer'],
+    ['the answer is not JSON', async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('<html>'); } }), 'SyntaxError'],
+    ['the request fails', async () => { throw new Error(`timeout ?access_token=${TOKEN}`); }, 'Error'],
+  ])('says the ads could not be read when %s, and logs why', async (_, fetchImpl, why) => {
     expect(await run(fetchImpl)).toMatch(/^Your industry could not be determined: your ads could not be read from Meta\. /);
+    expect(logged.mock.calls).toEqual([[`[zoma_industry_benchmark] ads of act_123 could not be read: ${why}`]]);
     expect(callLLM).not.toHaveBeenCalled();
   });
 
