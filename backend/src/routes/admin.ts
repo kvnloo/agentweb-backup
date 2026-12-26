@@ -1896,8 +1896,7 @@ router.put("/users/:userId/email", async (req, res) => {
       return res.status(400).json({ message: "newEmail is required" });
     }
 
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(newEmail.trim())) {
+    if (!validateEmail(newEmail.trim())) {
       return res.status(400).json({ message: "Invalid email format" });
     }
 
@@ -3192,9 +3191,8 @@ router.post("/announcements/test", async (req, res) => {
     }
 
     // Validate email addresses
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    const validEmails = recipients.filter((email: string) => emailRegex.test(email.trim()));
-    const invalidEmails = recipients.filter((email: string) => !emailRegex.test(email.trim()));
+    const validEmails = recipients.filter((email: string) => validateEmail(email.trim()));
+    const invalidEmails = recipients.filter((email: string) => !validateEmail(email.trim()));
 
     if (validEmails.length === 0) {
       return res
