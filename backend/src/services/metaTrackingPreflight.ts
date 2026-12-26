@@ -25,6 +25,7 @@
 import axios from 'axios';
 import { TRANSIENT_NETWORK_RE } from './metaLaunchGate';
 import { assertPublicHostname } from '../utils/ssrfGuard';
+import { replaceElements, replaceSpans, spans } from '../utils/htmlScan';
 import { fetchHtmlFollowingRedirects } from './googleAdsTrackingPreflight';
 
 export type MetaUrlTrackingStatus = 'measured' | 'unmeasured' | 'unverifiable';
@@ -123,17 +124,28 @@ export function stripInertJavaScript(src: string): string {
   let lastClosedParenWasControl = false;
   let prevSignificant = '';
   let sinceLineStart = '';
+  /*
+   * Only the last word of the line is ever read, so only the end is kept: reading a whole
+   * minified line back at every character takes seconds on a large script (ENG-3774).
+   */
+  const addToLine = (c: string) => {
+    if (/\s/.test(c) && /\s$/.test(sinceLineStart)) return;
+    sinceLineStart += c;
+    if (sinceLineStart.length > 64) sinceLineStart = sinceLineStart.slice(-32);
+  };
+  // Where a search for the end of a regex literal has already failed, outside (1) and inside (2) a `[…]`.
+  const noRegexEnd = new Uint8Array(src.length);
   let out = '';
   let i = 0;
   while (i < src.length) {
     const c = src[i];
     if (c === '(') parenStack.push(CONTROL_KEYWORD.test(sinceLineStart.trimEnd()));
     else if (c === ')') lastClosedParenWasControl = parenStack.pop() === true;
-    const regexPosition =
+    const regexPosition = () =>
       REGEX_START_AFTER.has(prevSignificant) ||
       REGEX_START_AFTER_KEYWORD.test(sinceLineStart.trimEnd()) ||
       (prevSignificant === ')' && lastClosedParenWasControl);
-    if (c === '/' && src[i + 1] !== '/' && src[i + 1] !== '*' && regexPosition) {
+    if (c === '/' && src[i + 1] !== '/' && src[i + 1] !== '*' && regexPosition()) {
       // A regex literal is real code, but a PATTERN never initializes a pixel — matching
       // `fbq('init', …)` is in fact what a consent-manager or a scanner does. Dropped
       // wholesale rather than inspected: there is no case where keeping one adds signal.
@@ -141,6 +153,9 @@ export function stripInertJavaScript(src: string): string {
       let inClass = false;
       let terminated = false;
       while (j < src.length && src[j] !== '\n') {
+        const state = inClass ? 2 : 1;
+        if (noRegexEnd[j] & state) break;
+        noRegexEnd[j] |= state;
         if (src[j] === '\\') { j += 2; continue; }
         if (src[j] === '[') inClass = true;
         else if (src[j] === ']') inClass = false;
@@ -150,7 +165,7 @@ export function stripInertJavaScript(src: string): string {
       if (terminated) {
         out += ' ';
         prevSignificant = ' ';
-        sinceLineStart += ' ';
+        addToLine(' ');
         i = j + 1;
         continue;
       }
@@ -186,13 +201,14 @@ export function stripInertJavaScript(src: string): string {
       out += isInert(body) ? ' ' : c + body + (closed ? c : '');
       // A string is a VALUE, so a `/` after it is division, never a regex.
       prevSignificant = c;
-      sinceLineStart += c;
+      addToLine(c);
       i = closed ? j + 1 : j;
       continue;
     }
     out += c;
     if (c === '\n' || !/\s/.test(c)) prevSignificant = c;
-    sinceLineStart = c === '\n' ? '' : sinceLineStart + c;
+    if (c === '\n') sinceLineStart = '';
+    else addToLine(c);
     i++;
   }
   return out;
@@ -246,7 +262,7 @@ function beaconPixelId(src: string): string | undefined {
  */
 function parseTagAttributes(attrs: string): Map<string, string> {
   const out = new Map<string, string>();
-  for (const m of (attrs || '').matchAll(/([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)) {
+  for (const m of (attrs || '').matchAll(/(?<![\w:-])([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g)) {
     const name = m[1].toLowerCase();
     if (!out.has(name)) out.set(name, m[2] ?? m[3] ?? m[4] ?? '');
   }
@@ -285,27 +301,25 @@ export function detectMetaPixels(html: string): string[] {
    * explaining how to install a pixel. A commented-out pixel measures nothing, and
    * counting it would pass exactly the page this gate exists to catch.
    */
-  html = html
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    /*
-     * `<template>` joins code/pre/textarea for a different reason worth stating: its
-     * contents ARE parsed as markup, but they are inert until cloned — no image inside one
-     * is ever requested, and no script inside one ever runs. A component library shipping a
-     * pixel snippet in a template would otherwise read as an install on every page.
-     */
-    .replace(/<(code|pre|textarea|template|style)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
-    /*
-     * A <script> nested in <noscript> runs only when scripting is DISABLED — never, for the
-     * browsers a paid campaign's traffic actually arrives in. Emptied rather than dropping
-     * the whole container, because <noscript> is also where the legitimate <img> beacon
-     * lives: stripping it wholesale would delete the very fallback this gate accepts.
-     */
-    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, block =>
-      block.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' '))
-    // Escaped script blocks: strip the WHOLE block, not just its escaped tags. Removing only
-    // `&lt;script&gt;` leaves the fbq call between them looking like a live install, which is
-    // precisely how a docs page explaining pixel setup would read as measured.
-    .replace(/&lt;script[\s\S]*?&lt;\/script&gt;/gi, ' ')
+  html = replaceSpans(html, /<!--/g, /-->/g, ' ');
+  /*
+   * `<template>` joins code/pre/textarea for a different reason worth stating: its
+   * contents ARE parsed as markup, but they are inert until cloned — no image inside one
+   * is ever requested, and no script inside one ever runs. A component library shipping a
+   * pixel snippet in a template would otherwise read as an install on every page.
+   */
+  html = replaceElements(html, ['code', 'pre', 'textarea', 'template', 'style'], () => ' ');
+  /*
+   * A <script> nested in <noscript> runs only when scripting is DISABLED — never, for the
+   * browsers a paid campaign's traffic actually arrives in. Emptied rather than dropping
+   * the whole container, because <noscript> is also where the legitimate <img> beacon
+   * lives: stripping it wholesale would delete the very fallback this gate accepts.
+   */
+  html = replaceElements(html, ['noscript'], block => replaceElements(block, ['script'], () => ' '));
+  // Escaped script blocks: strip the WHOLE block, not just its escaped tags. Removing only
+  // `&lt;script&gt;` leaves the fbq call between them looking like a live install, which is
+  // precisely how a docs page explaining pixel setup would read as measured.
+  html = replaceSpans(html, /&lt;script/gi, /&lt;\/script&gt;/gi, ' ')
     .replace(/&lt;[\s\S]{0,400}?&gt;/g, ' ');
 
   /*
@@ -324,7 +338,7 @@ export function detectMetaPixels(html: string): string[] {
    * runs over the whole document — otherwise a tracking URL sitting in a JS string would
    * still be counted there after being correctly discarded here.
    */
-  html = html.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (_full, attrs: string, body: string) => {
+  html = replaceElements(html, ['script'], (_full, attrs, body) => {
     // All three attribute-value forms, not just the quoted one: `<script type=text/template>`
     // is valid HTML, and matching only quoted values read it as executable.
     const parsed = parseTagAttributes(attrs);
@@ -363,8 +377,8 @@ export function detectMetaPixels(html: string): string[] {
    * Only a real `src` counts: it is the attribute the browser actually requests, and a
    * beacon URL anywhere else is documentation that fires nothing.
    */
-  for (const tag of html.matchAll(/<img\b([^>]*)>/gi)) {
-    const id = beaconPixelId(parseTagAttributes(tag[1]).get('src') ?? '');
+  for (const tag of spans(html, /<img\b/gi, />/g)) {
+    const id = beaconPixelId(parseTagAttributes(html.slice(tag.start + '<img'.length, tag.end - 1)).get('src') ?? '');
     if (id) found.add(`PIXEL:${id}`);
   }
 
