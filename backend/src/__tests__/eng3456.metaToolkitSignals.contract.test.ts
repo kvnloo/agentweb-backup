@@ -323,6 +323,8 @@ describe('executeSignalsRead: refusals before any Graph call', () => {
   it.each([
     ['start_time', 'yesterday'], ['start_time', '12345678'], ['start_time', '12345678901'], ['start_time', '-1767225600'],
     ['end_time', 'now'], ['end_time', '2027-13-45'], ['end_time', '1767225600.5x'],
+    // ENG-3714: Meta moves these to another day.
+    ['start_time', '2026-11-31'], ['end_time', '2026-11-31'], ['start_time', '2026-02-29'], ['end_time', '2026-11-31T10:00:00Z'],
   ])('%s of %p is not a time', async (key, value) => {
     await refused('ads_get_dataset_stats', { pixel_id: '456', [key]: value }, `${key} must be a unix timestamp or an ISO 8601 date.`);
   });
@@ -333,6 +335,12 @@ describe('executeSignalsRead: refusals before any Graph call', () => {
     ['2027-02-10T00:00:00Z', '1767139200'], // ISO against unix seconds
   ])('a window that starts at %p and ends at %p', async (start_time, end_time) => {
     await refused('ads_get_dataset_stats', { pixel_id: '456', start_time, end_time }, 'start_time must be before end_time.');
+  });
+
+  it('29 February in a leap year is sent as it is', async () => {
+    const graph = graphOf(owns456, { data: [] });
+    await run('ads_get_dataset_stats', { pixel_id: '456', start_time: '2028-02-29', end_time: '2028-02-29T10:00:00Z' }, graph);
+    expect(lastCall(graph).params).toEqual({ start_time: '2028-02-29', end_time: '2028-02-29T10:00:00Z', access_token: TOKEN });
   });
 
   it('a window that starts and ends at the same moment is accepted', async () => {

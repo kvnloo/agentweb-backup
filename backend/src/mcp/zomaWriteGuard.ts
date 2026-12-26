@@ -10,6 +10,7 @@
  * verifies and consumes tokens only.
  */
 import crypto from 'crypto';
+import { META_READ_REFUSAL, type metaReadRefusal } from '../utils/metaReadErrorClass';
 import { reviewFromPreviewLines, type ChangeReview } from './zomaChangeReview';
 
 export const PREVIEW_TOKEN_TTL_MS = 15 * 60 * 1000;
@@ -43,6 +44,24 @@ export function previewTokenMatches(token: unknown, secret: string, userId: stri
   const expected = Buffer.from(signPreviewToken(secret, userId, exp, fingerprint));
   const given = Buffer.from(token);
   return expected.length === given.length && crypto.timingSafeEqual(expected, given);
+}
+
+/**
+ * ENG-3764: when the preview behind this token was made, so that a confirm works out a default that depends on the
+ * time exactly as its preview did. `now` for anything but an unexpired token. The time is not proven here: it only
+ * feeds the fingerprint, and a token with an altered time does not match its signature.
+ */
+export function previewedAt(token: unknown, now: number): number {
+  const exp = typeof token === 'string' && token.startsWith('v1.') ? Number(token.split('.')[1]) : NaN;
+  return Number.isSafeInteger(exp) && exp > now && exp <= now + PREVIEW_TOKEN_TTL_MS ? exp - PREVIEW_TOKEN_TTL_MS : now;
+}
+
+/** ENG-3757: why a confirm got PREVIEW_MISMATCH, for its failed-call row. A plain code, never the token. */
+export function previewMismatchReason(token: unknown, now: number): string {
+  if (token === undefined || token === null || token === '') return 'preview_token_missing';
+  if (typeof token !== 'string' || !/^v1\.\d+\.[\w-]{43}$/.test(token)) return 'preview_token_invalid';
+  // A copying mistake inside the signature looks the same as changed arguments or a changed ad account.
+  return Number(token.split('.')[1]) <= now ? 'preview_token_expired' : 'preview_changed';
 }
 
 /**
@@ -119,9 +138,10 @@ export function isOutcomeUnknownFailure(result: any): boolean {
 /** ENG-3616: why a call failed, as a plain code and an HTTP status. Anything that could be text is left out. */
 export function failedCallReason(result: unknown): { errorCode?: string; httpStatus?: number } {
   const r = (result && typeof result === 'object' ? result : {}) as Record<string, unknown>;
-  const errorCode = [r.errorClass, r.errorCode, r.errorType, r.error_type, r.authError === true ? 'auth' : undefined]
+  const refusal = (r as ReturnType<typeof metaReadRefusal>)[META_READ_REFUSAL];
+  const errorCode = [r.errorClass, r.errorCode, r.errorType, r.error_type, r.authError === true ? 'auth' : undefined, refusal?.errorClass]
     .find((v): v is string => typeof v === 'string' && /^(?!.*\d{4})[A-Za-z][A-Za-z0-9_]{0,59}$/.test(v)); // four digits in a row could be an id
-  const status = r.code;
+  const status = r.code ?? refusal?.status;
   const httpStatus = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
   return { errorCode, httpStatus };
 }

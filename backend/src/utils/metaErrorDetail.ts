@@ -1,4 +1,4 @@
-import { classifyMetaReadFailure, type MetaReadFailure } from './metaReadErrorClass';
+import { classifyMetaReadFailure, META_READ_REFUSAL, type MetaReadFailure } from './metaReadErrorClass';
 
 /**
  * Meta's error detail, in one line, for any shape a failed Graph/SDK call arrives in.
@@ -164,6 +164,16 @@ export function readableReadFailure(result: any): any {
   return { ...rest, message, error: message, errorClass: 'invalid_output', errorType: 'transient' };
 }
 
+/** ENG-3691: a new error with `message`, keeping why Meta's SDK failed for the failed-call row (metaReadRefusal). The text and the visible fields stay the caller's. */
+export function errorWithReadReason(message: string, sdkError: any): Error {
+  markUnreadableMetaAnswer(sdkError);
+  const failure = { success: false, error: sdkError?.message };
+  const status = sdkError?.status;
+  const errorClass = readableReadFailure(failure).errorClass ?? noAnswerInReadResult(failure)
+    ?? classifyMetaReadFailure({ status, structuredError: sdkError?.response, message: sdkError?.message }).errorClass;
+  return Object.assign(new Error(message), { [META_READ_REFUSAL]: { errorClass, status } });
+}
+
 const httpStatusIn = (...values: unknown[]) => values.find((v): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 100 && v <= 599);
 
 /**
@@ -180,6 +190,9 @@ export function metaFailureReason(failure: any): { errorCode?: string; code?: nu
     const noAnswer = noAnswerReason(failure);
     return noAnswer ? { errorCode: noAnswer } : {};
   }
+  // ENG-3706: a 2xx without a Meta error is an answer we couldn't read, not a refusal. A result's own `code` can be Meta's 200 (no permission).
+  const answered = httpStatusIn(failure?.status, failure?.response?.status);
+  if (code === undefined && answered !== undefined && answered < 300) return { errorCode: 'invalid_output' };
   const { errorClass } = classifyMetaReadFailure({ status, structuredError: { code } });
   return { errorCode: errorClass === 'upstream_rejected' && code !== undefined && code < 1000 ? `meta_${code}` : errorClass, ...(status ? { code: status } : {}) };
 }

@@ -140,6 +140,7 @@ describe('apiTools', () => {
       expect(mockMcpFetch).toHaveBeenCalledWith({
         method: 'GET',
         path: '/api/tasks',
+        queryParams: { limit: '50' },
         context: { userId: 'user-123', agentUserId: 'user-123' },
       });
     });
@@ -237,6 +238,7 @@ describe('apiTools', () => {
       expect(mockMcpFetch).toHaveBeenCalledWith({
         method: 'GET',
         path: '/api/tasks',
+        queryParams: { limit: '50' },
         context: { userId: 'user-123', agentUserId: 'user-123' },
       });
       expect(result.content[0].text).toContain('t1');

@@ -16,7 +16,7 @@ export interface SimRequest {
   userId: string;
   token: string;
   method: GraphMethod;
-  /** e.g. "v25.0" — the SDK pins v24.0, raw callers use META_API_VERSION. */
+  /** e.g. "v25.0" — META_API_VERSION, for the SDK (set in metaService's initApi) and for raw callers. */
   version: string;
   /** Path after the version, no leading slash, no query: "act_1207…/campaigns", "me/adaccounts", "oauth/access_token". */
   path: string;

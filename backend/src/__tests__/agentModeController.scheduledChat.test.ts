@@ -4320,12 +4320,12 @@ describe('AgentModeController - Scheduled Chat with 6 Iterations', () => {
         do {
           const res = await run({ limit: '1000', ...(cursor ? { cursor } : {}) });
           const body = res.json.mock.calls[0][0];
-          expect(body.items.length).toBeLessThanOrEqual(100);
+          expect(body.items.length).toBeLessThanOrEqual(200);
           seen.push(...body.items.map((s: any) => s.scheduleId));
           cursor = body.nextCursor ?? undefined;
           pages++;
         } while (cursor && pages < 10);
-        expect(pages).toBe(3);
+        expect(pages).toBe(2);
         expect(seen).toHaveLength(250);
         expect(seen[0]).toBe('s-249');
         expect(seen[249]).toBe('s-0');

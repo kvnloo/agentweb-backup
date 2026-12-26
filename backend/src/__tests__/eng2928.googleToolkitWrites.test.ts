@@ -322,6 +322,16 @@ describe('ENG-2928 responsive search ads', () => {
     expect(result.verification).toBeUndefined();
   });
 
+  it('ENG-3779: a tracking block never names the override Zoma refuses, or anything only Emma has', async () => {
+    const { preflightTrackingGate } = jest.requireActual('../services/googleAdsTrackingPreflight');
+    const gate = await preflightTrackingGate(['https://acme.example/shoes'], { fetchHtml: async () => '<html></html>' });
+    const d = writeDeps({ dispatch: jest.fn().mockResolvedValue({ success: false, blocked: true, reason: 'tracking_preflight', error: gate.message }) });
+    const { message } = (await approve(d, rsa)).result as any;
+    expect(message).toContain('https://acme.example/shoes');
+    expect(message).toMatch(/Fix: install GA4.* This check cannot be overridden through Zoma\.$/);
+    expect(message).not.toMatch(/override_tracking_check|Emma|ENG-\d/);
+  });
+
   it('UPDATE status=ENABLED is ceiling-checked at the campaign budget', async () => {
     const enable = { ...base, entity_type: 'AD', action: 'UPDATE', ad_resource_name: AD, status: 'ENABLED' };
     const d = writeDeps();

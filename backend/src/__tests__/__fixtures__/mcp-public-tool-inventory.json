@@ -3574,13 +3574,21 @@
   {
     "name": "list_lead_lists",
     "listed": false,
-    "description": "List all lead lists for the authenticated user, or for a specific client (admin-only, via client_id).",
+    "description": "List lead lists (your own first, newest first) for the authenticated user, or for a specific client (admin-only, via client_id). Paginated: returns { items, nextCursor }; pass nextCursor back as cursor to get the next page (null = last page).",
     "inputSchema": {
       "type": "object",
       "properties": {
         "client_id": {
           "type": "string",
           "description": "Admin-only. Scope this call to a specific client's account instead of the caller's own — accepts the client's email or userId. Non-admin callers are rejected."
+        },
+        "limit": {
+          "type": "number",
+          "description": "Page size (default 50, max 200)"
+        },
+        "cursor": {
+          "type": "string",
+          "description": "Opaque nextCursor from a previous page"
         }
       },
       "required": []
@@ -3729,7 +3737,7 @@
         },
         "limit": {
           "type": "number",
-          "description": "Page size (default 50, max 100)"
+          "description": "Page size (default 50, max 200)"
         },
         "cursor": {
           "type": "string",
@@ -3845,13 +3853,21 @@
   {
     "name": "list_tasks",
     "listed": false,
-    "description": "List all tasks owned by the authenticated user, or a specific client (admin-only, via client_id).",
+    "description": "List tasks (newest first) for the authenticated user, or a specific client (admin-only, via client_id). Paginated: returns { items, nextCursor }; pass nextCursor back as cursor to get the next page (null = last page).",
     "inputSchema": {
       "type": "object",
       "properties": {
         "client_id": {
           "type": "string",
           "description": "Admin-only. Scope this call to a specific client's account instead of the caller's own — accepts the client's email or userId. Non-admin callers are rejected."
+        },
+        "limit": {
+          "type": "number",
+          "description": "Page size (default 50, max 200)"
+        },
+        "cursor": {
+          "type": "string",
+          "description": "Opaque nextCursor from a previous page"
         }
       },
       "required": []

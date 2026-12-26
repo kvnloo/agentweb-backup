@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { validDate } from './zomaAdsReport';
 import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, redactMetaToken } from '../utils/metaReadErrorClass';
 import { classifyThrownMetaRead, graphReadData } from '../utils/metaErrorDetail';
 
@@ -59,9 +60,9 @@ export function sanitizePaging<T>(body: T): T {
   } as T;
 }
 
-/** Unix seconds or an ISO date; NaN when neither. */
+/** Unix seconds or an ISO date; NaN when neither. ENG-3714: Meta reads a day that doesn't exist (2026-11-31) as another one. */
 function toEpochSeconds(v: string): number {
-  return /^\d{9,10}$/.test(v) ? Number(v) : Date.parse(v) / 1000;
+  return /^\d{9,10}$/.test(v) ? Number(v) : validDate(v.slice(0, 10)) ? Date.parse(v) / 1000 : NaN;
 }
 
 // Only an upstream HTTP response or a recognized transport code is evidence of

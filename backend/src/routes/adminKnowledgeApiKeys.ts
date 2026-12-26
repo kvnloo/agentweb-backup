@@ -19,7 +19,7 @@ import { authenticateToken, type AuthenticatedRequest } from '../middleware/auth
 import { isAdmin } from '../middleware/admin';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { ApiKeyScopeConflictError, API_KEY_SCOPE_READ, KNOWLEDGE_API_KEY_SCOPES } from '../mcp/server/apiKeyScopes';
-import { checkRateLimitPerMin, CLIENT_CONSENT_REF_MAX_CHARS } from './agentApi';
+import { checkExpiresAt, checkRateLimitPerMin, CLIENT_CONSENT_REF_MAX_CHARS } from './agentApi';
 
 const KEY_NAME_MAX_CHARS = 100;
 const MINTABLE_SCOPES: readonly string[] = [...KNOWLEDGE_API_KEY_SCOPES, API_KEY_SCOPE_READ];
@@ -69,10 +69,8 @@ export function createAdminKnowledgeApiKeysRouter(deps: AdminKnowledgeApiKeysDep
         error: `clientConsentRef is required: where the customer agreed to this key (e.g. a Slack permalink), at most ${CLIENT_CONSENT_REF_MAX_CHARS} characters`,
       });
     }
-    if (expiresAt !== undefined && expiresAt !== null
-      && !(typeof expiresAt === 'string' && Number.isFinite(Date.parse(expiresAt)) && Date.parse(expiresAt) > Date.now())) {
-      return res.status(400).json({ error: 'expiresAt must be a future ISO date' });
-    }
+    const expiry = checkExpiresAt(expiresAt);
+    if (!expiry.ok) return res.status(400).json({ error: expiry.error });
     const rate = checkRateLimitPerMin(rateLimitPerMin);
     if (!rate.ok) return res.status(400).json({ error: rate.error });
 
@@ -87,7 +85,7 @@ export function createAdminKnowledgeApiKeysRouter(deps: AdminKnowledgeApiKeysDep
         keyName.trim(),
         Array.from(new Set<string>(scopes)),
         rate.value,
-        typeof expiresAt === 'string' ? expiresAt : undefined,
+        expiry.value,
         { approvedBy: authReq.user.userId, clientConsentRef: clientConsentRef.trim(), orgId: target.orgId },
       );
       const { keyHash, ...safeRecord } = keyRecord;

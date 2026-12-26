@@ -100,6 +100,23 @@ async function recordPayment(method, input) {
 
 export const paid = (input) => recordPayment('paid', input);
 export const refunded = (input) => recordPayment('refunded', input);
+export const subscriptionEnded = (input) => recordPayment('subscriptionEnded', input);
+
+let warnedMilestone = false;
+/** One row for each account and name (the kit makes the row's id from both), written and sent at once. */
+export async function recordMilestone(input) {
+  const { aim, sender } = init();
+  if (!sender) return;
+  const before = logTrouble(aim);
+  const r = aim.milestone(input);
+  if (r?.ok !== true) {
+    if (!warnedMilestone) { warnedMilestone = true; console.warn(`[csuite] a milestone was not recorded: ${r?.error ?? 'unknown'}`); }
+    return;
+  }
+  await aim.flush();
+  if (logTrouble(aim) !== before) { state = undefined; throw new Error('Milestone log write failed'); }
+  void sendQueuedNow(sender);
+}
 
 /** Rows the kit dropped or failed to write so far; a rise means a record may not be on disk. */
 const logTrouble = (aim) => {
@@ -133,12 +150,12 @@ export function deliverSignups(items, keepSignup) {
         const created = Date.parse(it.createdAt);
         r = state.viaSignup.has(it.accountId)
           ? state.viaSignup.get(it.accountId)
-          : aim.signup({ accountId: it.accountId, path: 'mcp', origin: 'new', ...(Number.isSafeInteger(created) ? { createdAt: created } : {}), ...(carried ? { code: carried } : {}) });
+          : aim.signup({ accountId: it.accountId, path: 'mcp', origin: 'new', ...(Number.isSafeInteger(created) ? { createdAt: created } : {}), ...(carried ? { code: carried } : {}), ...(it.aiSource ? { from: it.aiSource } : {}) });
         if (r && r.ok === true) { if (state.viaSignup.size >= 5000) state.viaSignup.clear(); state.viaSignup.set(it.accountId, r); }
         // The kit does not take the mcp path (aim.config.json does not list it): the sign-up is still counted, as a web one, never lost.
-        else if (r && r.error === 'path_off') r = aim.seen({ accountId: it.accountId, isNew: true, createdAt: it.createdAt, ...(carried ? { code: carried } : {}) });
+        else if (r && r.error === 'path_off') r = aim.seen({ accountId: it.accountId, isNew: true, createdAt: it.createdAt, ...(carried ? { code: carried } : {}), ...(it.aiSource ? { from: it.aiSource } : {}) });
       } else {
-        r = state.webReceipts.get(it.accountId) ?? aim.seen({ accountId: it.accountId, isNew: true, createdAt: it.createdAt, ...(carried ? { code: carried } : {}) });
+        r = state.webReceipts.get(it.accountId) ?? aim.seen({ accountId: it.accountId, isNew: true, createdAt: it.createdAt, ...(carried ? { code: carried } : {}), ...(it.aiSource ? { from: it.aiSource } : {}) });
         if (r?.ok && !r.repeat) {
           if (state.webReceipts.size >= 5000) state.webReceipts.clear();
           state.webReceipts.set(it.accountId, r);
@@ -239,6 +256,24 @@ export function toolListRead(headers) {
   } catch (e) { failOpen(e); }
 }
 
+let pageReads = { minute: 0, count: 0 };
+/** At most this many page reads a minute per server get a code and a row, so a crawler cannot fill the log; the page is served either way. */
+const PAGE_READS_PER_MINUTE = 60;
+
+/** A page for AI agents was read: records it and returns the text to add to its end ('' when nothing was recorded). The same two headers as above, nothing else. */
+export function pageRead({ kind, page, headers }) {
+  try {
+    const { aim, sender } = init();
+    if (!sender) return '';
+    const minute = Math.floor(Date.now() / 60_000);
+    if (pageReads.minute !== minute) pageReads = { minute, count: 0 };
+    if (++pageReads.count > PAGE_READS_PER_MINUTE) return '';
+    const h = headers && typeof headers === 'object' ? headers : {};
+    const r = aim.servePage({ door: kind, page, headers: { 'user-agent': h['user-agent'], 'aim-trail': h['aim-trail'] } });
+    return typeof r?.text === 'string' ? r.text : '';
+  } catch (e) { failOpen(e); return ''; }
+}
+
 let warnedUsage = false;
 // The kit instance and log state the current batch of usage rows was queued on: if the kit is restarted in between (a failed sign-up log write does that), those rows are gone.
 let usageBatch = null;
@@ -253,11 +288,20 @@ export function usageReady() {
 }
 
 /** Queue a whole-day total. Nothing is sent until finishDailyKeyUsage. No account or key ids go into logs; a refused input is said once per process, with the kit's reason word. */
-export function recordDailyKeyUsage({ accountId, keyId, day, calls }) {
+export function recordDailyKeyUsage({ accountId, keyId, day, calls, units }) {
+  queueUsage((aim) => aim.usage({ accountId, keyId, day, calls, ...(units === undefined ? {} : { units }) }));
+}
+
+/** Queue one tool's whole-day totals, in the same batch as the key totals. */
+export function recordDailyToolUsage({ tool, day, calls, failed }) {
+  queueUsage((aim) => aim.toolUsage({ tool, day, calls, failed }));
+}
+
+function queueUsage(record) {
   const { aim, sender } = init();
   if (!sender) return;
   if (!usageBatch || usageBatch.aim !== aim) usageBatch = { aim, before: logTrouble(aim) }; // the baseline is taken before the first row of the batch is queued
-  const r = aim.usage({ accountId, keyId, day, calls });
+  const r = record(aim);
   if (r?.ok !== true && !['missing_secret', 'skipped', 'off', 'not_set'].includes(r?.error) && !warnedUsage) {
     warnedUsage = true;
     console.warn(`[zoma-daily-usage] a usage row was refused: ${r?.error ?? 'unknown'}`);

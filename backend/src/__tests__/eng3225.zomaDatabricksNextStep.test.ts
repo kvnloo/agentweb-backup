@@ -110,7 +110,7 @@ describe('Databricks stage 2: a Databricks connection is offered every change, w
     const dbx = await rpc(DBX, 'tools/call', { name: 'zoma_ads_report', arguments: {} }).expect(200);
     expect(dbx.body.result.isError).toBe(false);
     const dbxNext = texts(dbx)[1];
-    expect(dbxNext).toMatch(/^Next step: \S/);
+    expect(dbxNext).toMatch(/^\nNext step: \S/);
     expect(dbxNext).toMatch(/every change is previewed/);
     expect(dbxNext).toMatch(NAMES_APPROVAL);
 
@@ -133,7 +133,7 @@ describe('Databricks stage 2: a Databricks connection is offered every change, w
     }).expect(200);
     const [body, next] = texts(res);
     expect(body).toContain("needs the user's approval in their browser");
-    expect(next).toMatch(/^Next step: Call again without confirm to get a fresh preview with an approval_url/);
+    expect(next).toMatch(/^\nNext step: Call again without confirm to get a fresh preview with an approval_url/);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
