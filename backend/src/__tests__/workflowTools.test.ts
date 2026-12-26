@@ -11,6 +11,7 @@ jest.mock('../mcp/server/httpClient', () => ({
   mcpFetch: (...args: any[]) => mockMcpFetch(...args),
 }));
 
+import { SEARCH_TOOL_NAME } from '../mcp/server/toolDiscovery';
 import { mcpToolRegistry } from '../mcp/server/registry';
 // Both layers, mirroring how mcpServerCore populates the registry. The
 // additive assertions below are meaningless without the granular tools present.
@@ -173,7 +174,8 @@ describe('ENG-982: one call completes the job', () => {
     // tool sends an agent to call something that does not exist, and it has no
     // way to recover. Cheap to check, and it is what broke when the polling
     // tool was dropped.
-    const registered = new Set(mcpToolRegistry.getToolNames());
+    // The search tool is served next to the registry, not from it.
+    const registered = new Set([...mcpToolRegistry.getToolNames(), SEARCH_TOOL_NAME]);
     for (const name of WORKFLOW_TOOL_NAMES) {
       const text = JSON.stringify(tool(name).definition);
       for (const referenced of text.match(/emma_[a-z_]+/g) ?? []) {
@@ -529,14 +531,31 @@ describe('ENG-982: responses are high-signal', () => {
     });
   });
 
-  it('emma_find_leads reports how many matched instead of making the agent count', async () => {
-    mockMcpFetch.mockResolvedValueOnce({ leads: [{ id: 1 }, { id: 2 }], listId: 'list-9' });
+  // ENG-3845: every call failed on production, because the list the search needs could not be given.
+  const FILTERS = [{ field: 'title', operator: 'contains', value: 'founder' }];
 
-    const res: any = await tool('emma_find_leads').execute({ description: 'seed-stage founders' }, CALLER);
-    const body = JSON.parse(res.content[0].text);
+  it('emma_find_leads sends the list and the filters the search needs, and says how many matched', async () => {
+    mockMcpFetch.mockResolvedValueOnce({ success: true, leads: [{ leadId: '1' }, { leadId: '2' }], has_more: true });
+    const res: any = await tool('emma_find_leads').execute({ list_id: 'list-9', filters: FILTERS }, CALLER);
+    expect(mockMcpFetch.mock.calls[0][0]).toMatchObject({ path: '/api/emma/search-leads', body: { list_id: 'list-9', filters: FILTERS, limit: 50 } });
+    expect(JSON.parse(res.content[0].text)).toEqual({ matched: 2, has_more: true, leads: [{ leadId: '1' }, { leadId: '2' }], list_id: 'list-9' });
+  });
 
-    expect(body.matched).toBe(2);
-    expect(body.list_id).toBe('list-9');
+  it.each([
+    ['no list', { filters: FILTERS }, /list_id is required/],
+    ['a description', { list_id: 'l', filters: FILTERS, description: 'seed-stage founders' }, /cannot search by description/],
+    ['no filters', { list_id: 'l' }, /filters must be a list/],
+    ['filters as an object', { list_id: 'l', filters: { title: 'CEO' } }, /filters must be a list/],
+    ['an unknown operator', { list_id: 'l', filters: [...FILTERS, { field: 'title', operator: 'like', value: 'x' }] }, /^filters\[1\] needs/],
+    ['a filter without a value', { list_id: 'l', filters: [{ field: 'title', operator: 'contains' }] }, /^filters\[0\] needs/],
+  ])('emma_find_leads refuses %s and searches nothing', async (_name, args, message) => {
+    await expect(tool('emma_find_leads').execute(args, CALLER)).rejects.toThrow(message);
+    expect(mockMcpFetch).not.toHaveBeenCalled();
+  });
+
+  it('emma_find_leads is a failed call when the search refuses the list', async () => {
+    mockMcpFetch.mockResolvedValueOnce({ success: false, message: 'Access denied', error: 'You do not have permission to access this list' });
+    await expect(tool('emma_find_leads').execute({ list_id: 'x', filters: FILTERS }, CALLER)).rejects.toThrow('You do not have permission to access this list');
   });
 });
 

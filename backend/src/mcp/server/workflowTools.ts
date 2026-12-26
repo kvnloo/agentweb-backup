@@ -386,7 +386,23 @@ mcpToolRegistry.register({
   },
 });
 
-// ─── 5. Build a targeted lead list ──────────────────────────────────────────
+// ─── 5. Search one lead list ────────────────────────────────────────────────
+
+const LEAD_FILTER_OPERATORS = ['equals', 'not_equals', 'contains', 'starts_with', 'greater_than', 'less_than', 'is_empty', 'is_not_empty', 'ilike'];
+
+/**
+ * ENG-3845: why this search can't be sent, or null. Checked here because the route behind it ignores a description and filters that are
+ * not a list, and an operator it doesn't know matches nobody: the agent would get the whole list, or nobody, as if that were the answer.
+ */
+function leadSearchProblem(args: any): string | null {
+  if (typeof args?.list_id !== 'string' || !args.list_id.trim()) return 'list_id is required. Get it from list_lead_lists.';
+  if (String(args.description ?? '').trim() !== '') return 'This tool cannot search by description. Send filters instead.';
+  if (!Array.isArray(args.filters) || args.filters.length === 0) return 'filters must be a list with at least one { field, operator, value }.';
+  const usable = (f: any) => typeof f?.field === 'string' && f.field.trim() !== '' && LEAD_FILTER_OPERATORS.includes(f.operator) &&
+    (f.operator === 'is_empty' || f.operator === 'is_not_empty' || ['string', 'number', 'boolean'].includes(typeof f.value));
+  const bad = args.filters.findIndex((f: any) => !usable(f));
+  return bad === -1 ? null : `filters[${bad}] needs a field, a value, and one of these operators: ${LEAD_FILTER_OPERATORS.join(', ')}.`;
+}
 
 mcpToolRegistry.register({
   name: 'emma_find_leads',
@@ -394,31 +410,45 @@ mcpToolRegistry.register({
   definition: {
     name: 'emma_find_leads',
     description:
-      'Find leads matching an ideal-customer description and return them with the list they belong to. ' +
-      'Use filters for structured criteria (title, industry, company size); use description for a plain-language ICP.',
+      'Find the leads in one of this account\'s lead lists that match your filters, for example by title, company or status. ' +
+      'It searches one list at a time and does not find new leads. ' +
+      'Get the list_id from list_lead_lists; if your client does not list that tool, find it with emma_search_tools. ' +
+      'For a plain-language question about the whole CRM, use ask_crm.',
     inputSchema: {
       type: 'object',
       properties: {
-        description: { type: 'string', description: 'Plain-language description of the ideal customer.' },
-        filters: { type: 'object', description: 'Structured filters, when you already know the exact criteria.' },
-        limit: { type: 'number', description: 'Maximum leads to return. Defaults to 50.' },
+        list_id: { type: 'string', description: 'The lead list to search.' },
+        filters: {
+          type: 'array',
+          minItems: 1,
+          items: {
+            type: 'object',
+            properties: {
+              field: { type: 'string', description: 'A lead field (such as email, firstName, lastName, company, title, status, createdAt) or the name of a custom field.' },
+              operator: { type: 'string', enum: LEAD_FILTER_OPERATORS },
+              value: { description: 'What to compare with. Not needed for is_empty and is_not_empty.' },
+            },
+            required: ['field', 'operator'],
+          },
+          description: 'A lead must match every filter.',
+        },
+        limit: { type: 'number', description: 'Maximum leads to return. Defaults to 50, at most 100.' },
       },
+      required: ['list_id', 'filters'],
     },
   },
   execute: async (args: any, context: any) => {
+    const problem = leadSearchProblem(args);
+    if (problem) throw new Error(problem);
     const data: any = await mcpFetch({
       method: 'POST',
       path: '/api/emma/search-leads',
       context: ctx(context),
-      body: { query: args?.description, filters: args?.filters, limit: args?.limit ?? 50 },
+      body: { list_id: args.list_id, filters: args.filters, limit: args.limit ?? 50 },
     });
-
-    const leads = data?.leads ?? data?.results ?? data;
-    return jsonResult({
-      matched: Array.isArray(leads) ? leads.length : undefined,
-      leads,
-      list_id: data?.listId ?? data?.list_id ?? null,
-    });
+    // The route answers a refusal (no such list, no access) with HTTP 200 and success false.
+    if (!Array.isArray(data?.leads)) throw new Error(data?.error ?? data?.message ?? 'The leads could not be read.');
+    return jsonResult({ matched: data.leads.length, has_more: data.has_more === true, leads: data.leads, list_id: args.list_id });
   },
 });
 

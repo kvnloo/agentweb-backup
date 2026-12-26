@@ -1560,23 +1560,58 @@
   {
     "name": "emma_find_leads",
     "listed": true,
-    "description": "Find leads matching an ideal-customer description and return them with the list they belong to. Use filters for structured criteria (title, industry, company size); use description for a plain-language ICP.",
+    "description": "Find the leads in one of this account's lead lists that match your filters, for example by title, company or status. It searches one list at a time and does not find new leads. Get the list_id from list_lead_lists; if your client does not list that tool, find it with emma_search_tools. For a plain-language question about the whole CRM, use ask_crm.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "description": {
+        "list_id": {
           "type": "string",
-          "description": "Plain-language description of the ideal customer."
+          "description": "The lead list to search."
         },
         "filters": {
-          "type": "object",
-          "description": "Structured filters, when you already know the exact criteria."
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "properties": {
+              "field": {
+                "type": "string",
+                "description": "A lead field (such as email, firstName, lastName, company, title, status, createdAt) or the name of a custom field."
+              },
+              "operator": {
+                "type": "string",
+                "enum": [
+                  "equals",
+                  "not_equals",
+                  "contains",
+                  "starts_with",
+                  "greater_than",
+                  "less_than",
+                  "is_empty",
+                  "is_not_empty",
+                  "ilike"
+                ]
+              },
+              "value": {
+                "description": "What to compare with. Not needed for is_empty and is_not_empty."
+              }
+            },
+            "required": [
+              "field",
+              "operator"
+            ]
+          },
+          "description": "A lead must match every filter."
         },
         "limit": {
           "type": "number",
-          "description": "Maximum leads to return. Defaults to 50."
+          "description": "Maximum leads to return. Defaults to 50, at most 100."
         }
-      }
+      },
+      "required": [
+        "list_id",
+        "filters"
+      ]
     },
     "sideEffect": "write",
     "gating": {
