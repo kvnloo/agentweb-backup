@@ -124,8 +124,10 @@ type Preset = keyof typeof PRESET_DAYS;
 const MAX_SPAN_DAYS = 92;
 const MAX_PAGES = 10;
 const TOP_ADS = 10;
-/** Objectives that are not built to produce conversions unless they send people somewhere. */
-const NON_CONVERSION_OBJECTIVES = new Set(['OUTCOME_ENGAGEMENT', 'LINK_CLICKS', 'POST_ENGAGEMENT', 'PAGE_LIKES']);
+/** Objectives that are not built to produce conversions, current and older names (ENG-3809): never judged on them. */
+const NON_CONVERSION_OBJECTIVES = new Set([
+  'OUTCOME_ENGAGEMENT', 'POST_ENGAGEMENT', 'PAGE_LIKES', 'OUTCOME_TRAFFIC', 'LINK_CLICKS', 'OUTCOME_AWARENESS', 'BRAND_AWARENESS', 'REACH', 'VIDEO_VIEWS',
+]);
 const EXCLUSION_OBJECTIVES = new Set(['OUTCOME_ENGAGEMENT', 'LINK_CLICKS']);
 
 export const ZOMA_MEASUREMENT_REPORT_DEFINITION = {
@@ -312,6 +314,7 @@ const round = (v: number, places = 2) => Math.round(v * 10 ** places) / 10 ** pl
  *  - excluded: a campaign whose objective and start date could not be read (it may be new, or not built for conversions).
  *  - excluded: OUTCOME_ENGAGEMENT / LINK_CLICKS campaigns with no destination URL (never a conversion failure), or one that couldn't be checked.
  *  - new-delivery campaigns (or every campaign, on a new account) get the caveat and nothing else.
+ *  - a campaign whose objective is not built for conversions gets no finding, also when it has a destination.
  *  - no_conversions: an established campaign that spent with zero of the report's conversion event.
  *  - lowest / highest cost per conversion: needs two established campaigns with at least one whole conversion each.
  */
@@ -348,7 +351,7 @@ export function measurementFindings(
       caveats.push({ scope: 'campaign', campaign_id: c.campaign_id, campaign_name: c.campaign_name, text: NEW_DELIVERY_CAVEAT });
       continue;
     }
-    if (opts.newAccount) continue;
+    if (opts.newAccount || NON_CONVERSION_OBJECTIVES.has(objective)) continue;
     eligible.push(c);
   }
   if (opts.newAccount) return { findings, excluded, caveats };
@@ -357,8 +360,7 @@ export function measurementFindings(
   const money = (n: number) => `${n.toFixed(2)}${opts.currency ? ` ${opts.currency}` : ''}`;
   if (event) {
     for (const c of eligible) {
-      // Engagement-type campaigns that DO have a destination still are not built for this event: say nothing.
-      if (c.spend > 0 && c.conversions === 0 && !NON_CONVERSION_OBJECTIVES.has(String(c.objective ?? '').toUpperCase())) {
+      if (c.spend > 0 && c.conversions === 0) {
         findings.push({
           type: 'no_conversions',
           campaign_id: c.campaign_id,
