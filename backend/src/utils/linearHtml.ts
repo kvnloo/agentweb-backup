@@ -6,6 +6,8 @@
  * once it is known to be missing.
  */
 
+import { decode } from 'html-entities';
+
 /** ASCII-only lower case: keeps every index of the original string (a full toLowerCase can change the length of some characters). */
 function asciiLower(text: string): string {
   return text.replace(/[A-Z]+/g, (run) => run.toLowerCase());
@@ -18,10 +20,10 @@ export interface HtmlBlock {
   inner: string;
 }
 
-/** Same matches as `/<(a|b)[^>]*>([\s\S]*?)<\/\1>/gi`, with `tags` as the names. Like that pattern, `a` also matches the start of `<article`. */
+/** Same matches as `/<(a|b)(?=[\s/>])[^>]*>([\s\S]*?)<\/\1>/gi`, with `tags` as the names: `a` does not match `<article>`. */
 export function* htmlBlocks(html: string, ...tags: string[]): Generator<HtmlBlock> {
   const lower = asciiLower(html);
-  const open = new RegExp(`<(${tags.join('|')})`, 'g');
+  const open = new RegExp(`<(${tags.join('|')})(?=[\\s/>])`, 'g');
   const neverClosed = new Set<string>();
   for (let m = open.exec(lower); m; m = open.exec(lower)) {
     if (neverClosed.has(m[1])) continue;
@@ -67,7 +69,12 @@ export function tagsToSpaces(html: string): string {
   return out + html.slice(from);
 }
 
-/** The value of the first `<meta name="...">` with that name, or null. An attribute value may contain ">", or the other kind of quote. */
+/** The text a visitor reads: no tags, scripts or styles, characters such as `&amp;` decoded, one space between words. */
+export function visibleText(html: string): string {
+  return decode(tagsToSpaces(withoutBlocks(withoutBlocks(html, 'script'), 'style'))).replace(/\s+/g, ' ').trim();
+}
+
+/** The value of the first `<meta name="...">` with that name, decoded, or null. An attribute value may contain ">", or the other kind of quote. */
 export function metaContent(html: string, name: string): string | null {
   for (const { start, text } of metaTags(html)) {
     if (!hasName(text, name)) continue;
@@ -75,7 +82,7 @@ export function metaContent(html: string, name: string): string | null {
     if (!content) continue;
     const from = start + content.index + content[0].length;
     const to = html.indexOf(html[from - 1], from);
-    return to < 0 ? null : html.slice(from, to);
+    return to < 0 ? null : decode(html.slice(from, to), { scope: 'attribute' });
   }
   return null;
 }
