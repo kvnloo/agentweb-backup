@@ -2,11 +2,14 @@
 export type ZomaWriteKind = 'create' | 'edit' | 'pause' | 'approve';
 export const ZOMA_WRITE_KINDS: readonly ZomaWriteKind[] = ['create', 'edit', 'pause', 'approve'];
 const CREATE_ACTIONS = new Set(['CREATE', 'BULK_CREATE', 'UPLOAD_IMAGE', 'UPLOAD_VIDEO', 'COPY']);
+/** ENG-3813: X and LinkedIn turn delivery on and off with their own actions, not with an UPDATE of the status. */
+const DELIVERY_ACTIONS = new Map<string, ZomaWriteKind>([['ACTIVATE', 'approve'], ['PAUSE', 'pause']]);
 
 /** Explicit writeKind (recorded since ENG-2902) wins; older events fall back on the action. */
 export function classifyZomaWrite(event: { action?: string; writeKind?: string }): ZomaWriteKind {
   if (ZOMA_WRITE_KINDS.includes(event.writeKind as ZomaWriteKind)) return event.writeKind as ZomaWriteKind;
-  return CREATE_ACTIONS.has(String(event.action ?? '').toUpperCase()) ? 'create' : 'edit';
+  const action = String(event.action ?? '').toUpperCase();
+  return DELIVERY_ACTIONS.get(action) ?? (CREATE_ACTIONS.has(action) ? 'create' : 'edit');
 }
 
 /**
