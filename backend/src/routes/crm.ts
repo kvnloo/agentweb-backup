@@ -1610,10 +1610,8 @@ router.put('/lists/:listId', async (req: Request, res: Response) => {
       if (alertCcEmails.length > 10) {
         return res.status(400).json({ message: 'alertCcEmails cannot have more than 10 entries' });
       }
-      // ENG-3768: an address the list already has may stay, also when it is over validateEmail's length limit.
-      const storedCcEmails = new Set<string>(list.alertCcEmails ?? []);
       for (const email of alertCcEmails) {
-        if (typeof email !== 'string' || !(storedCcEmails.has(email.trim().toLowerCase()) || validateEmail(email.trim()))) {
+        if (typeof email !== 'string' || !validateEmail(email.trim())) {
           return res.status(400).json({ message: `Invalid email in alertCcEmails: ${email}` });
         }
       }

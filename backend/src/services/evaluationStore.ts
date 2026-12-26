@@ -192,7 +192,7 @@ export class EvaluationStore {
 
   async provision(actor: string, input: ProvisionEvaluation) {
     if (!input || typeof input !== 'object' ||
-        !validateEmail(input.email) ||
+        !validateEmail(input.email) || input.email.length > 254 ||
         typeof input.displayName !== 'string' || !input.displayName.trim() || input.displayName.length > 100 ||
         typeof input.password !== 'string' || input.password.length < 12 || input.password.length > 72 ||
         !Number.isSafeInteger(input.expiresAt) || input.expiresAt <= Date.now() || input.expiresAt > Date.now() + 30 * 86400000) throw new EvaluationDenied();

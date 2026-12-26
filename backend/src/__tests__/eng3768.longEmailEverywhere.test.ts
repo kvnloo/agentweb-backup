@@ -23,10 +23,19 @@ describe('ENG-3768 validateEmail', () => {
     expect(within(1000, () => validateEmail(slowEmail))).toBe(false);
   });
 
-  it('accepts 254 characters and refuses 255', () => {
-    const domain = '@example.com';
-    expect(validateEmail('a'.repeat(254 - domain.length) + domain)).toBe(true);
-    expect(validateEmail('a'.repeat(255 - domain.length) + domain)).toBe(false);
+  it('gives the same result as the usual pattern on every text of up to 7 of these characters', () => {
+    const usual = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    const different: string[] = [];
+    const compare = (text: string) => {
+      if (validateEmail(text) !== usual.test(text)) different.push(text);
+      if (text.length < 7) ['a', '.', '@', ' '].forEach((next) => compare(text + next));
+    };
+    compare('');
+    expect(different).toEqual([]);
+  });
+
+  it('still accepts a long address that is well formed, so a stored one can be saved again', () => {
+    expect(validateEmail(`${'a'.repeat(600)}@example.com`)).toBe(true);
   });
 
   it.each([[undefined], [null], [42], [['a@example.com']], [{ toString: () => 'a@example.com' }]])('refuses what is not text: %p', (value) => {
