@@ -2354,6 +2354,45 @@ export const createZomaDeviceAuthTable = async () => {
 };
 
 /**
+ * ENG-3825: visits to zomamcp.com and the events waiting to go to Meta (services/zomaAdEventStore.ts, the only module that touches it).
+ * Items are `visit#<vid>` and `event#<eventId>`; the index holds pending events only. The server also creates this table when it starts
+ * (ensureCriticalTables), so keep this definition the same as ZOMA_AD_EVENTS_TABLE_SPEC.
+ */
+export const createZomaAdEventsTable = async () => {
+  const params: AWS.DynamoDB.CreateTableInput = {
+    TableName: `${TABLE_PREFIX}AW-ZomaAdEvents`,
+    AttributeDefinitions: [
+      { AttributeName: 'pk', AttributeType: 'S' },
+      { AttributeName: 'queue', AttributeType: 'S' },
+      { AttributeName: 'nextAttemptAt', AttributeType: 'N' },
+    ],
+    KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
+    GlobalSecondaryIndexes: [{
+      IndexName: 'queue-nextAttemptAt-index',
+      KeySchema: [{ AttributeName: 'queue', KeyType: 'HASH' }, { AttributeName: 'nextAttemptAt', KeyType: 'RANGE' }],
+      Projection: { ProjectionType: 'ALL' },
+    }],
+    BillingMode: 'PAY_PER_REQUEST',
+  };
+  try { await dynamodb.createTable(params).promise(); console.log(`Created ${params.TableName} table`); }
+  catch (error: any) { if (error.code !== 'ResourceInUseException') throw error; }
+  // TTL can only be set on an ACTIVE table. Never fatal (nothing after this table may be skipped): the role running setup may not be allowed
+  // to describe the table or to set TTL.
+  try {
+    await dynamodb.waitFor('tableExists', { TableName: params.TableName }).promise();
+    await dynamodb.updateTimeToLive({
+      TableName: params.TableName,
+      TimeToLiveSpecification: { Enabled: true, AttributeName: 'ttl' },
+    }).promise();
+    console.log(`Enabled TTL on ${params.TableName} (attribute: ttl)`);
+  } catch (error: any) {
+    if (!(error.code === 'ValidationException' && /already enabled/i.test(error.message || ''))) {
+      console.warn(`[create-tables] Could not enable TTL on ${params.TableName}: ${error.code || error.message}. Run: aws dynamodb update-time-to-live --table-name ${params.TableName} --time-to-live-specification "Enabled=true,AttributeName=ttl"`);
+    }
+  }
+};
+
+/**
  * ENG-3132: Zoma referral-code registry (services/zomaReferralRegistry.ts, the only module that touches it). One item per referral code:
  * PK `code` (S), no sort key, no GSI. Rows say who is paid for a code, so deletion protection and point-in-time recovery are on (the
  * recovery call is non-fatal: the role running setup may not be allowed to set it, and nothing after this table may be skipped).
@@ -3076,6 +3115,7 @@ const main = async () => {
     await createSpendProjectionTable();
     await createModelChangeAuditTable();
     await createZomaDeviceAuthTable();
+    await createZomaAdEventsTable();
     await createZomaReferralCodesTable();
     await createZomaReferralLedgerTable();
     await createZomaReportSchedulesTable();
