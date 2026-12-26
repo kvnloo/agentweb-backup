@@ -211,6 +211,29 @@ describe('blog: draft locally, create then publish in one confirmed call', () =>
     expect(tool(NAMES[1]).definition.inputSchema.properties.deep_research.description).toMatch(/perform_deep_research/);
   });
 
+  // ENG-3839: the article is made and paid for before the publish request, so a failure there must name it.
+  it('names the article when the publish request fails, as a failed call that says neither published nor not published', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    mockMcpFetch.mockResolvedValueOnce(ARTICLE).mockRejectedValueOnce(new Error('API error (500): boom'));
+    const args = { ...BLOG, publish: true };
+    const result: any = await mcpToolRegistry.execute(NAMES[1], args, { userId: 'user-1' });
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text)).toEqual({
+      status: 'unconfirmed', url: null, preview_url: ARTICLE.data.htmlUrl, title: ARTICLE.data.title, error: 'API error (500): boom',
+    });
+    expect(mockMcpFetch).toHaveBeenCalledTimes(2);
+    // A scheduled run must not count it as a post, whether or not the isError mark survives.
+    for (const answer of [result, JSON.parse(result.content[0].text)]) {
+      expect(countsTowardRequirement({ name: NAMES[1], arguments: args, result: answer })).toBe(false);
+    }
+  });
+
+  it('still throws when the article request fails, because nothing was made', async () => {
+    mockMcpFetch.mockRejectedValueOnce(new Error('API error (500): boom'));
+    await expect(mcpToolRegistry.execute(NAMES[1], { ...BLOG, publish: true }, { userId: 'user-1' })).rejects.toThrow('API error (500): boom');
+    expect(paths()).toEqual(['/api/emma/create-blog-article']);
+  });
+
   it('reports a successful publication with an unavailable URL honestly so it is not retried', async () => {
     mockMcpFetch.mockResolvedValueOnce(ARTICLE).mockResolvedValueOnce({ success: true, data: { cmsType: 'Webflow' } });
     expect(await run(NAMES[1], { ...BLOG, publish: true })).toMatchObject({ published: true, url: null, status: 'url_unavailable' });
