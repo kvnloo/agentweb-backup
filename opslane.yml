@@ -64,6 +64,9 @@ verify_setup:
     MCP (POST /mcp, Streamable HTTP): send initialize first, then put the mcp-session-id response
     header on every later request of that session (without it the app answers 404). Authenticate with
     an aw_ API key, or Bearer MCP_ACCESS_TOKEN for internal loopback calls.
+    Tools named emma_... (emma_create_landing_page, emma_find_leads and so on) exist only on this MCP server.
+    Emma's own chat agent doesn't have them, so in an agent-mode session the model correctly gets "Unknown
+    tool" (run 3742). Test them with tools/call on /mcp and an aw_ API key with the scope tools:execute.
     Zoma tool calls (POST /api/meta-toolkit/tools/<name>/call): the body is {"args": {...}} and every
     tool argument goes inside "args", `confirm` and `preview_token` included. An argument the tool lists
     also works next to "args"; when both have it, the one in "args" is used.
