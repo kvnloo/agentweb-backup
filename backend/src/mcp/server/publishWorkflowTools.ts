@@ -2,6 +2,7 @@
 import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
 import { ctx, jsonResult } from './toolHelpers';
+import { workItemBody } from './gtmTools';
 import { publishWithdrawnMidFlight } from '../../utils/scheduledPublishConsentGuard';
 
 const text = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
@@ -131,9 +132,10 @@ const itemProperties = {
   title: { type: 'string', description: 'Title.' },
   description: { type: 'string', description: 'Description.' },
   dri: { type: 'string', description: 'Accountable owner email.' },
-  dueDate: { type: 'string', description: 'Due date.' },
+  dueDate: { type: 'string', description: 'Due date YYYY-MM-DD' },
 };
 const itemFields = Object.keys(itemProperties);
+const TOOL = 'emma_create_gtm_plan';
 
 mcpToolRegistry.register({
   name: 'emma_create_gtm_plan',
@@ -164,31 +166,40 @@ mcpToolRegistry.register({
       (phase.work_items !== undefined && (!Array.isArray(phase.work_items) || phase.work_items.some((item: any) => !object(item) || !text(item.title))))
     )) return failed('Provide a plan title (or plan_id), phase titles (or phase_id), and work item titles.');
 
+    // Checked before anything is sent, with the rules of manage_gtm_items: a due date that isn't a date would show as "Invalid Date" in the status report.
+    const planBody = workItemBody(TOOL, select(args, ['title', 'description', 'dri']), 'dueDate', !text(args.plan_id));
+    const steps = phases.map((phase: any, p: number) => ({
+      phase_id: phase.phase_id,
+      body: text(phase.phase_id) ? undefined : workItemBody(`${TOOL} phases[${p}]`, select(phase, itemFields), 'dueDate'),
+      items: (phase.work_items ?? []).map((item: any, i: number) => workItemBody(`${TOOL} phases[${p}].work_items[${i}]`, select(item, itemFields), 'dueDate')),
+    }));
+
     const c = ctx(context);
     let plan: any = await mcpFetch({
       method: text(args.plan_id) ? 'PUT' : 'POST',
       path: text(args.plan_id) ? `/api/gtm-plan/${encodeURIComponent(args.plan_id)}` : '/api/gtm-plan',
-      context: c, body: select(args, ['title', 'description', 'dri']),
+      context: c, body: planBody,
     });
     const planId = plan?.data?.planId;
     if (plan?.success !== true || !text(planId)) return failed('Plan request did not return a plan ID.', { result: plan });
     const base = `/api/gtm-plan/${encodeURIComponent(planId)}`;
     let phaseId: any;
     try {
-      for (const phase of phases) {
+      for (const phase of steps) {
+        const { body } = phase;
         phaseId = phase.phase_id;
-        if (!text(phaseId)) {
+        if (body) {
           const previous = new Set(Array.isArray(plan?.data?.phases)
             ? plan.data.phases.filter((p: any) => object(p) && text(p.id)).map((p: any) => p.id) : []);
-          plan = await mcpFetch({ method: 'POST', path: `${base}/phases`, context: c, body: select(phase, itemFields) });
+          plan = await mcpFetch({ method: 'POST', path: `${base}/phases`, context: c, body });
           const added = Array.isArray(plan?.data?.phases) ? plan.data.phases.filter((p: any) =>
-            object(p) && text(p.id) && !previous.has(p.id) && p.title === phase.title) : [];
+            object(p) && text(p.id) && !previous.has(p.id) && p.title === body.title) : [];
           if (plan?.success !== true || added.length !== 1) return failed('Phase request did not identify one new phase.', { plan_id: planId, result: plan });
           phaseId = added[0].id;
         }
         // The existing REST route creates ONE item per request (despite the granular tool's plural name).
-        for (const item of phase.work_items ?? []) {
-          plan = await mcpFetch({ method: 'POST', path: `${base}/phases/${encodeURIComponent(phaseId)}/work-items`, context: c, body: select(item, itemFields) });
+        for (const item of phase.items) {
+          plan = await mcpFetch({ method: 'POST', path: `${base}/phases/${encodeURIComponent(phaseId)}/work-items`, context: c, body: item });
           if (plan?.success !== true) return failed('Work item creation failed.', { plan_id: planId, phase_id: phaseId, result: plan });
         }
       }
