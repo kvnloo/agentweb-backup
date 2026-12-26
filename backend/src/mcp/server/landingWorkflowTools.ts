@@ -23,7 +23,7 @@
 
 import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
-import { ctx, jsonResult, pageBuildCtx } from './toolHelpers';
+import { ctx, jsonResult, pageBuildCtx, unconfirmedResult } from './toolHelpers';
 import { publishWithdrawnMidFlight } from '../../utils/scheduledPublishConsentGuard';
 
 /** The reusable staging branch preview deployments build from. */
@@ -84,7 +84,7 @@ mcpToolRegistry.register({
       });
     } catch (error) {
       // ENG-3838: a refused request is thrown. The page exists and is paid for by now, so name it: an agent that isn't told makes a second one.
-      return { ...jsonResult({ status: 'unconfirmed', url: null, page_id: pageId, error: (error as Error).message }), isError: true };
+      return unconfirmedResult({ url: null, page_id: pageId }, error);
     }
     if (status?.status === 'deployed' && status?.deployedUrl) {
       return jsonResult({ status: 'deployed', url: status.deployedUrl, page_id: pageId, launch_readiness: status?.launchReadiness ?? null });
