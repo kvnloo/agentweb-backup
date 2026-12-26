@@ -37,6 +37,7 @@ import {
 import { INVITE_NOTE_MAX_CHARS, inviteStepProblem, withoutUnsetStepChoices } from '../utils/linkedInStep';
 import { parseSendWindowInput, type SequenceSendWindow } from '../services/dripSendWindowSetting';
 import { ACTION_COPY, actorOf, isContinuable, mayAct, notContinuableMessage, personOf, plausibleId, stateOf } from '../services/heldEnrollmentActions';
+import { validateEmail } from '../utils/validation';
 
 /**
  * ENG-2127: the by-list enrol accepts a `lifecycle` filter and hands it to
@@ -956,8 +957,7 @@ router.post(
       return res.status(400).json({ message: 'At least one recipient email is required' });
     }
 
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    const validEmails = recipients.filter((e: string) => emailRegex.test(e.trim()));
+    const validEmails = recipients.filter((e: string) => validateEmail(e.trim()));
 
     if (validEmails.length === 0) {
       return res.status(400).json({ message: 'No valid email addresses provided' });
