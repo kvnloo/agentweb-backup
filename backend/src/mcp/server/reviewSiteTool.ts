@@ -32,7 +32,7 @@ import {
 import { anonymousToolLimiter } from './anonymousToolLimits';
 import { CallGuard } from './callGuard';
 import { isAnonymousUserId } from '../anonymousToolAccess';
-import { hasMeta, htmlBlocks, metaContent, visibleText } from '../../utils/linearHtml';
+import { hasMeta, htmlBlocks, inputButtonLabels, metaContent, visibleText } from '../../utils/linearHtml';
 
 export const REVIEW_SITE_TOOL_NAME = 'emma_review_site';
 export const REVIEW_SITE_MAX_BYTES = 2 * 1024 * 1024;
@@ -90,7 +90,8 @@ const MAX_TEXT_CHARS = 300;
 /** A longer link is a card or a menu entry with its description, not a call to action. */
 const MAX_CTA_CHARS = 60;
 /** Whole words only: "registry" is not "try", "startups" is not "start" and "integrated" is not "rated" (ENG-3847). */
-const CTA = /\b(get started|start|sign up|try|book|booking|demos?|contact|buy|subscribe|request|talk to|join)\b/;
+const CTA =
+  /\b(get started|start|sign ?up|try|book|booking|demos?|contact(?! cent(er|re))|buy|subscribe|request|talk to|join|donate|schedule (an?|your)|get (an? |your )?(free )?(quote|estimate))\b/;
 const SOCIAL_PROOF = /\b(testimonials?|customers?|trusted by|case stud(y|ies)|reviews?|rated)\b|\d\+? (companies|teams|users)\b/;
 
 /** Pure: HTML in, review out. Exported for tests. */
@@ -98,7 +99,8 @@ export function analyseHtml(html: string, url: string, finalUrl: string): SiteRe
   const [titleBlock] = htmlBlocks(html, 'title');
   const title = (titleBlock && visibleText(titleBlock.inner).slice(0, MAX_TEXT_CHARS)) || null;
   const metaDescription = metaContent(html, 'description')?.trim().slice(0, MAX_TEXT_CHARS) || null;
-  const h1 = Array.from(htmlBlocks(html, 'h1'), b => visibleText(b.inner).slice(0, MAX_TEXT_CHARS)).filter(Boolean).slice(0, 5);
+  // One headline is often in the page twice, for wide and for narrow screens (ENG-3851).
+  const h1 = Array.from(new Set(Array.from(htmlBlocks(html, 'h1'), b => visibleText(b.inner).slice(0, MAX_TEXT_CHARS)).filter(Boolean))).slice(0, 5);
   const body = visibleText(html).toLowerCase();
   const wordCount = body ? body.split(' ').length : 0;
 
@@ -125,7 +127,8 @@ export function analyseHtml(html: string, url: string, finalUrl: string): SiteRe
   } else strengths.push('Pricing or plan information is visible.');
   if (wordCount < 80) offerClarity.push(`Very little readable copy (${wordCount} words); the offer is hard to understand without JavaScript.`);
 
-  const ctas = Array.from(htmlBlocks(html, 'a', 'button'), b => visibleText(b.inner).toLowerCase())
+  const ctas = [...Array.from(htmlBlocks(html, 'a', 'button'), b => visibleText(b.inner)), ...inputButtonLabels(html)]
+    .map(t => t.toLowerCase())
     .filter(t => t.length <= MAX_CTA_CHARS && CTA.test(t));
   if (ctas.length === 0) conversionBlockers.push('No clear call to action (e.g. "Get started", "Book a demo") found.');
   else strengths.push(`Calls to action found: ${Array.from(new Set(ctas)).slice(0, 4).map(c => `"${c}"`).join(', ')}.`);
