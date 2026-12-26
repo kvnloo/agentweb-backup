@@ -8,6 +8,12 @@ function cursorOf(next: unknown): string | null {
   try { return new URL(String(next)).searchParams.get('after'); } catch { return null; }
 }
 
+/** The cursor of the page after this one. Null when there is no next page, or when Meta names one without a cursor. */
+export function nextCursor(paging: any): string | null {
+  const after = paging?.next ? paging.cursors?.after || cursorOf(paging.next) : null;
+  return typeof after === 'string' && after ? after : null;
+}
+
 /**
  * The first page's response with the rows of every later page added. `paging` is the last page's, so `paging.next` is
  * still set when not everything was read. A first page without a list is returned as it is, for the caller to judge.
@@ -21,8 +27,8 @@ export async function readAllPages(
   const seen = new Set<string>();
   let last = first;
   for (let page = 1; page < MAX_PAGES && last.paging?.next; page += 1) {
-    const after = last.paging.cursors?.after || cursorOf(last.paging.next);
-    if (typeof after !== 'string' || !after || seen.has(after)) break;
+    const after = nextCursor(last.paging);
+    if (!after || seen.has(after)) break;
     seen.add(after);
     last = await read(path, { ...params, after });
     data.push(...requireMetaRows(last, 'Could not read from Meta: Meta request failed. Nothing was changed.'));

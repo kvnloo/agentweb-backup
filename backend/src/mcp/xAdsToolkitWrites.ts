@@ -744,7 +744,10 @@ export async function executeXAdsWrite(
     // A proven cut needs no browser approval on Databricks (zomaSpendDirection); a classification failure means it can raise spend.
     let cannotRise = false;
     try {
-      cannotRise = spendCannotRise(xWriteToCampaignChanges(userId, session.accountId, v, (state as any).prior), Object.keys(args));
+      // ENG-3814: a post on a PAUSED line item spends nothing until a separate ACTIVATE. The token is bound to that status.
+      cannotRise = v.op === 'PROMOTED_TWEET CREATE'
+        ? (state as any).parent?.entity_status === 'PAUSED'
+        : spendCannotRise(xWriteToCampaignChanges(userId, session.accountId, v, (state as any).prior), Object.keys(args));
     } catch {
       cannotRise = false;
     }
