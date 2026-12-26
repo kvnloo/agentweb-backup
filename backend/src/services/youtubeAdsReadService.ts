@@ -127,6 +127,9 @@ export const youtubeQueries = {
     'campaign.advertising_channel_type, campaign.start_date_time, campaign.end_date_time, campaign_budget.status, campaign_budget.amount_micros, campaign_budget.period, campaign_budget.total_amount_micros FROM campaign ' +
     `WHERE campaign.id = ${requireNumericId(campaignId, 'campaign_id')} AND campaign.status != 'REMOVED'`,
 
+  campaignType: (campaignId: string) =>
+    `SELECT campaign.id, campaign.advertising_channel_type FROM campaign WHERE campaign.id = ${requireNumericId(campaignId, 'campaign_id')}`,
+
   today: (campaignId: string, day: string) => {
     if (!validDay(day)) throw new MetaToolkitRefusal('Invalid date.');
     return `SELECT campaign.id, metrics.impressions, metrics.cost_micros FROM campaign WHERE campaign.id = ${requireNumericId(campaignId, 'campaign_id')} AND segments.date = '${day}'`;
@@ -151,6 +154,17 @@ export async function openYouTubeAdsSource(userId: string, customerId: string): 
       return rows;
     },
   };
+}
+
+const notYouTube = (campaignId: string, type: string) => `Campaign ${campaignId} is a ${type} campaign, not a YouTube one.`;
+const isYouTubeType = (type: string) => (YOUTUBE_CAMPAIGN_TYPES as readonly string[]).includes(type);
+
+/** ENG-3821: Google gives the same empty answer for a campaign that isn't in the account, or isn't a YouTube one, as for an empty one. */
+async function refuseUnlessYouTubeCampaign(src: YouTubeAdsSource, campaignId: string): Promise<void> {
+  const [row] = await src.query(youtubeQueries.campaignType(campaignId));
+  if (!row) throw new MetaToolkitRefusal(`Campaign ${campaignId} was not found in this Google Ads account.`);
+  const type = String(row.campaign?.advertisingChannelType);
+  if (!isYouTubeType(type)) throw new MetaToolkitRefusal(notYouTube(campaignId, type));
 }
 
 // ── Shaping ──────────────────────────────────────────────────────────────────
@@ -264,6 +278,7 @@ export async function listYouTubeCampaigns(src: YouTubeAdsSource) {
 
 export async function listYouTubeAdGroups(src: YouTubeAdsSource, campaignId: string) {
   const rows = await src.query(youtubeQueries.adGroups(campaignId));
+  if (!rows.length) await refuseUnlessYouTubeCampaign(src, campaignId);
   const ad_groups = rows.map((r: any) => {
     const channels = String(r.campaign?.advertisingChannelType) === 'DEMAND_GEN' ? summarizeChannels(r) : undefined;
     return {
@@ -322,6 +337,7 @@ function shapeAd(row: any, assets: Map<string, any>) {
 
 export async function listYouTubeAds(src: YouTubeAdsSource, campaignId: string) {
   const rows = await src.query(youtubeQueries.ads(campaignId));
+  if (!rows.length) await refuseUnlessYouTubeCampaign(src, campaignId);
   const assets = await readVideoAssets(src, rows);
   const ads = rows.map((r: any) => shapeAd(r, assets));
   return { success: true, campaign_id: campaignId, ads, count: ads.length, ...(ads.length >= YOUTUBE_LIST_LIMIT ? { truncated: true } : {}) };
@@ -331,6 +347,7 @@ export async function listYouTubeAds(src: YouTubeAdsSource, campaignId: string) 
 
 export async function reportYouTubeCampaigns(src: YouTubeAdsSource, args: { range: YouTubeReportRange; split: boolean; campaignId?: string }) {
   const [customerRows, rows] = await Promise.all([src.query(youtubeQueries.customer()), src.query(youtubeQueries.report(args.range, args.split, args.campaignId))]);
+  if (args.campaignId !== undefined && !rows.length) await refuseUnlessYouTubeCampaign(src, args.campaignId);
   const currency = customerRows[0]?.customer?.currencyCode ?? null;
   const totals = { impressions: 0, clicks: 0, cost: 0, conversions: 0, trueview_views: 0 };
   const lines = rows.map((r: any) => {
@@ -495,8 +512,8 @@ export async function diagnoseYouTubeCampaign(src: YouTubeAdsSource, campaignId:
     const campaignRows = await src.query(youtubeQueries.diagnoseCampaign(campaignId));
     if (campaignRows.length !== 1) throw new Error('Campaign not returned');
     const type = String(campaignRows[0].campaign?.advertisingChannelType);
-    if (!(YOUTUBE_CAMPAIGN_TYPES as readonly string[]).includes(type)) {
-      throw new MetaToolkitRefusal(`Campaign ${campaignId} is a ${type} campaign, not a YouTube one. For Search campaigns use call_google_ads_reporting_api with mode serving_chain.`);
+    if (!isYouTubeType(type)) {
+      throw new MetaToolkitRefusal(`${notYouTube(campaignId, type)} For Search campaigns use call_google_ads_reporting_api with mode serving_chain.`);
     }
     const [adGroupRows, adRows, todayRows] = await Promise.all([
       src.query(youtubeQueries.adGroups(campaignId)), src.query(youtubeQueries.ads(campaignId)), src.query(youtubeQueries.today(campaignId, today)),

@@ -2906,7 +2906,8 @@ export const taskDb = {
     }
   },
 
-  async getTasksByUserId(userId: string) {
+  /** Every task row of the user, without the per-task reads of addTaskDetails. */
+  async getTaskRowsByUserId(userId: string): Promise<any[]> {
     try {
       const params = {
         TableName: `${TABLE_PREFIX}AW-Tasks`,
@@ -2942,8 +2943,16 @@ export const taskDb = {
         lastEvaluatedKey = result.LastEvaluatedKey;
       } while (lastEvaluatedKey);
 
-      // Get latest execution, schedules and subscribers for each task
-      const tasksWithDetails = await Promise.all(
+      return tasks;
+    } catch (error) {
+      return handleDynamoDbError(error, "getTaskRowsByUserId");
+    }
+  },
+
+  /** Adds the latest execution and the schedule and subscriber counts: three reads per task, so page the rows first (ENG-1611). */
+  async addTaskDetails(tasks: any[]): Promise<any[]> {
+    try {
+      return await Promise.all(
         tasks.map(async (task) => {
           const [executions, schedules, subscribers] = await Promise.all([
             this.getTaskExecutions(task.taskId),
@@ -2965,11 +2974,13 @@ export const taskDb = {
           };
         })
       );
-
-      return tasksWithDetails;
     } catch (error) {
-      handleDynamoDbError(error, "getTasksByUserId");
+      return handleDynamoDbError(error, "addTaskDetails");
     }
+  },
+
+  async getTasksByUserId(userId: string) {
+    return this.addTaskDetails(await this.getTaskRowsByUserId(userId));
   },
 
   async getTaskById(taskId: string) {

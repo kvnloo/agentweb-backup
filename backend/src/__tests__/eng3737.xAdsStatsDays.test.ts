@@ -7,11 +7,13 @@ const part = (metrics: Record<string, unknown>, id = 'c1') => ({ id, id_data: [{
 const stats = async (end_date: string, parts: unknown[][], granularity = 'DAY') => {
   const fetchImpl = jest.fn();
   for (const data of parts.flatMap((rows) => [rows, [], []])) fetchImpl.mockResolvedValueOnce({ ok: true, status: 200, headers: { get: () => null }, text: async () => JSON.stringify({ data }), json: async () => ({ data }) });
+  // ENG-3822: a campaign without numbers is looked up afterwards; both are in the account.
+  fetchImpl.mockResolvedValue({ status: 200, text: async () => JSON.stringify({ data: [{ id: 'c1' }, { id: 'c2' }] }) });
   const res: any = await executeXAdsRead(
     { action: 'GET_STATS', entity: 'CAMPAIGN', entity_ids: ['c1', 'c2'], start_date: '2026-12-01', end_date, granularity },
     { accountId: 'a1', credentials: { consumerKey: 'a', consumerSecret: 'b', token: 'c', tokenSecret: 'd' }, fetchImpl: fetchImpl as any },
   );
-  expect(fetchImpl).toHaveBeenCalledTimes(parts.length * 3);
+  expect(fetchImpl.mock.calls.filter(([url]) => String(url).includes('/stats/'))).toHaveLength(parts.length * 3);
   return Object.fromEntries(res.data.map((row: any) => [row.id, row.metrics]));
 };
 

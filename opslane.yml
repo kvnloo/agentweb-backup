@@ -36,9 +36,15 @@ verify_setup:
     so is Meta when the run has a Meta twin.
     Counting Meta requests: don't use GET /__twin/requests?contains=... on the Meta twin. In runs 2207,
     3204 and 3402 it returned count 0 for Graph reads the app had made. Fetch GET /__twin/requests with
-    no filter and match the method and path yourself (paths look like /v25.0/act_<id>/campaigns). If
+    no filter and match the method and path yourself (paths look like /act_<id>/campaigns, see below). If
     that list is empty too, but the app's answer needs Meta's reply, report the count as something you
     couldn't test, not as a problem in the app.
+    Meta API version: the twin records paths without it. The app asks for /v25.0/act_<id>/insights, and in
+    run 3704 the twin listed "path": "/act_<id>/insights". So its list can't show which version the app
+    asked for. Report a check on the version as something you couldn't test, not as a problem in the app.
+    Nested values in Meta requests: the app sends some of them as JSON text, for example lookalike_spec
+    when it creates an audience. Parse the text before you read a field in it. In run 3703 a check read
+    the type as undefined, although the audience had been created and read back with type "similarity".
     There is no Postgres: check state through the API (and the logs), not SQL.
     Email addresses: the app treats test domains as unreachable (example.com/.net/.org/.edu and any
     .test, .example, .invalid or .localhost domain): such leads are skipped as "no email". Seed and
@@ -74,6 +80,8 @@ verify_setup:
     probably never applied. First request the same path from the twin yourself and check that this request
     is slow or dropped. If the rule has "times": 1, that check uses it up: set it again before you call the
     app. If you can't make the twin slow, report the check as something you couldn't test, not as a problem in the app.
+    Don't count requests in a disconnect check: in run 3586 the app answered the dropped read with the right
+    400, and /__twin/requests?contains=ad_studies still showed count 0. The app's answer is the proof.
     Revoked ad logins (needs_reconnect): the app marks a connection only on the platform's exact answer.
     Google Ads and LinkedIn Ads: to renew a login the app first reads its own client id from AWS Secrets
     Manager (dev/AgentWeb/Google/Ads, dev/AgentWeb/LinkedIn/Ads). Here that read fails, so the platform is

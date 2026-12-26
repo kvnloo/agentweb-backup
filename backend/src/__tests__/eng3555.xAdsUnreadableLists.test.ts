@@ -58,7 +58,8 @@ describe('ENG-3555 x_ads_read', () => {
 
   it('GET_STATS: complete and empty answers are as before', async () => {
     expect(await read(stats, week, none, none, week, none, none)).toMatchObject({ windows: 2, data: [{ id: 'c1', metrics: { impressions: 20 } }] });
-    expect(await read(stats, none, none, none, none, none, none)).toMatchObject({ success: true, data: [] });
+    // ENG-3822: a campaign without a row is looked up; this one is in the account.
+    expect(await read(stats, none, none, none, none, none, none, { data: [{ id: 'c1' }] })).toMatchObject({ success: true, data: [] });
   });
 });
 

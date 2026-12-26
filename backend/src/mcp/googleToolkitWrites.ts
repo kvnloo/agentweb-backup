@@ -33,12 +33,14 @@
  * the account currency's minor-unit precision (more precision than the currency has is
  * refused, not rounded) and echoed as both.
  */
+import { trackingMessageForZoma, ZOMA_NO_TRACKING_OVERRIDE } from '../services/googleAdsTrackingPreflight';
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, SPEND_CEILING_RAISE_PATH, type MetaSpendCeilingPolicy, type MetaSpendCeilingVerdict } from '../services/agentMode/metaSpendCeiling';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { spendCannotRise } from './zomaSpendDirection';
 import { youtubeAdsWritesEnabled } from './zomaToolDefinitions';
 import { assertBidTargetIsAddressable } from '../services/googleAdsBidTargets';
+import { pinnedPositions } from '../utils/googleAdPins';
 import { resolveZomaImageUrl } from './metaToolkitCreatives';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
@@ -66,7 +68,9 @@ export interface GoogleCampaignState {
 }
 export interface GoogleAdGroupState { resourceName: string; name?: string; status: string; campaign?: string; cpcBidMicros?: number }
 export interface GoogleKeywordState { resourceName: string; text: string; matchType: string; status?: string; negative: boolean; adGroup?: string }
-export interface GoogleAdState { resourceName: string; status: string; type?: string; adGroup?: string; finalUrls?: string[]; headlines?: string[]; descriptions?: string[] }
+export interface GoogleAdState { resourceName: string; status: string; type?: string; adGroup?: string; finalUrls?: string[]; headlines?: string[]; descriptions?: string[];
+  /** ENG-3817: pinned position (HEADLINE_1, ...) by text. */
+  headlinePins?: Record<string, string>; descriptionPins?: Record<string, string> }
 export interface GoogleAssetState { resourceName: string; name?: string; type: string; text?: string }
 export interface GoogleAssetGroupState { resourceName: string; name?: string; status: string; campaign?: string; finalUrls?: string[] }
 export interface GoogleCampaignBrand { businessName?: string; logoAssets: string[] }
@@ -185,7 +189,8 @@ export function mapGoogleReadRow(kind: GoogleReadKind, row: any): any | null {
   if (kind === 'ad') {
     const a = row.adGroupAd;
     return a?.resourceName ? ({ resourceName: a.resourceName, status: a.status, type: a.ad?.type, adGroup: a.adGroup, finalUrls: a.ad?.finalUrls,
-      headlines: a.ad?.responsiveSearchAd?.headlines?.map((h: any) => h.text), descriptions: a.ad?.responsiveSearchAd?.descriptions?.map((d: any) => d.text) } as GoogleAdState) : null;
+      headlines: a.ad?.responsiveSearchAd?.headlines?.map((h: any) => h.text), descriptions: a.ad?.responsiveSearchAd?.descriptions?.map((d: any) => d.text),
+      headlinePins: pinnedPositions(a.ad?.responsiveSearchAd?.headlines), descriptionPins: pinnedPositions(a.ad?.responsiveSearchAd?.descriptions) } as GoogleAdState) : null;
   }
   if (kind === 'asset') {
     const a = row.asset;
@@ -391,6 +396,8 @@ interface ValidatedWrite {
   expectedEdit?: { name?: string; cpcBidMicros?: number; searchPartners?: boolean; displayNetwork?: boolean };
   /** ENG-2979: AD UPDATE responsive search ad content — the values the read-back must show. */
   expectedAdContent?: { headlines?: string[]; descriptions?: string[]; finalUrl?: string };
+  /** ENG-3817: AD UPDATE — the pins of the texts that stay, which the read-back must still show. */
+  expectedPins?: { headlines: Record<string, string>; descriptions: Record<string, string> };
   /** KEYWORD ADD / ADD_NEGATIVE: what the read-back of the parent's keyword list must contain. */
   keywords?: ToolkitKeyword[];
   /** Keyword list read before (duplicates) and after (read-back) the write. */
@@ -440,6 +447,16 @@ const nonBlank = (v: unknown): v is string => typeof v === 'string' && v.trim() 
 const DOUBLE_WIDTH = /[\u1100-\u115F\u2E80-\u303E\u3041-\u33FF\u3400-\u4DBF\u4E00-\u9FFF\uA000-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6\u{20000}-\u{3FFFD}]/u;
 /** Characters as Google counts them for these limits: code points, double-width scripts weighted 2. */
 export const chars = (v: string) => [...v].reduce((n, ch) => n + (DOUBLE_WIDTH.test(ch) ? 2 : 1), 0);
+/** {KeyWord:default}, {LOCATION(City):default} and {CUSTOMIZER.name:default}: the default text is what has to fit. */
+const DEFAULT_TEXT_TAG = /\{(?:[Kk][Ee][Yy][Ww][Oo][Rr][Dd]|LOCATION(?:\([A-Za-z]+\))?|CUSTOMIZER\.[^:{}]+):([^{}]+)\}/g;
+const COUNTDOWN_TAG = /\{(?:GLOBAL_)?COUNTDOWN\(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}, ?\d+\)\}/g;
+/** Google: a countdown "could generate a string that's 8 characters long" (support.google.com/google-ads/answer/6193743). */
+const COUNTDOWN_CHARS = 8;
+/**
+ * ENG-3761: characters of a responsive search ad line as Google limits it, which is the text put in place of a tag, not the tag.
+ * A tag in any other form is counted letter by letter. https://developers.google.com/google-ads/api/docs/ads/customize-responsive-search-ads
+ */
+const searchAdChars = (v: string) => chars(v.replace(COUNTDOWN_TAG, '0'.repeat(COUNTDOWN_CHARS)).replace(DEFAULT_TEXT_TAG, (_tag, text: string) => text));
 const normalizeKeyword = (text: string) => text.trim().replace(/\s+/g, ' ').toLowerCase();
 const keywordKey = (k: { text: string; matchType: string }) => `${k.matchType}:${normalizeKeyword(k.text)}`;
 
@@ -473,12 +490,12 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
       throw new MetaToolkitRefusal('New campaigns, ad groups, keywords, ads and asset groups are always created PAUSED. Create it paused first, then enable it with a separate UPDATE status=ENABLED preview and approval.');
     }
   };
-  const texts = (field: string, limits: { min: number; max: number; chars: number }): string[] => {
+  const texts = (field: string, limits: { min: number; max: number; chars: number }, count = chars): string[] => {
     const v = args[field];
     need(Array.isArray(v) && v.length >= limits.min && v.length <= limits.max && v.every(nonBlank),
       `${field} must be ${limits.min}-${limits.max} non-empty strings.`);
-    const tooLong = (v as string[]).filter((t) => chars(t) > limits.chars);
-    need(!tooLong.length, `${field} must be at most ${limits.chars} characters each. Too long: ${tooLong.map((t) => `"${t}" (${chars(t)})`).join(', ')}.`);
+    const tooLong = (v as string[]).filter((t) => count(t) > limits.chars);
+    need(!tooLong.length, `${field} must be at most ${limits.chars} characters each. Too long: ${tooLong.map((t) => `"${t}" (${count(t)})`).join(', ')}.`);
     const seen = new Set<string>();
     for (const t of v as string[]) {
       const key = t.trim().toLowerCase();
@@ -686,8 +703,8 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
       return {
         dispatchArgs: {
           ...base, ad_group_resource_name: adGroup, type: 'RESPONSIVE_SEARCH_AD',
-          headlines: texts('headlines', GOOGLE_TEXT_LIMITS.rsaHeadlines),
-          descriptions: texts('descriptions', GOOGLE_TEXT_LIMITS.rsaDescriptions),
+          headlines: texts('headlines', GOOGLE_TEXT_LIMITS.rsaHeadlines, searchAdChars),
+          descriptions: texts('descriptions', GOOGLE_TEXT_LIMITS.rsaDescriptions, searchAdChars),
           final_url: httpsUrl('final_url'), status: 'PAUSED',
         },
         parent: { kind: 'ad_group', resourceName: adGroup },
@@ -705,8 +722,8 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
       const rn = resource('ad', 'ad_resource_name');
       const dispatchArgs: Record<string, unknown> = { ...base, ad_resource_name: rn };
       const expectedAdContent: NonNullable<ValidatedWrite['expectedAdContent']> = {};
-      if (args.headlines !== undefined) dispatchArgs.headlines = expectedAdContent.headlines = texts('headlines', GOOGLE_TEXT_LIMITS.rsaHeadlines);
-      if (args.descriptions !== undefined) dispatchArgs.descriptions = expectedAdContent.descriptions = texts('descriptions', GOOGLE_TEXT_LIMITS.rsaDescriptions);
+      if (args.headlines !== undefined) dispatchArgs.headlines = expectedAdContent.headlines = texts('headlines', GOOGLE_TEXT_LIMITS.rsaHeadlines, searchAdChars);
+      if (args.descriptions !== undefined) dispatchArgs.descriptions = expectedAdContent.descriptions = texts('descriptions', GOOGLE_TEXT_LIMITS.rsaDescriptions, searchAdChars);
       if (args.final_url !== undefined) dispatchArgs.final_url = expectedAdContent.finalUrl = httpsUrl('final_url');
       return { dispatchArgs, target: { kind: 'ad', resourceName: rn }, expectedAdContent };
     }
@@ -855,6 +872,10 @@ function verify(validated: ValidatedWrite, entity: string, readBack: any | null)
     if (e.finalUrl !== undefined && !Array.isArray(readBack.finalUrls)) return 'UNCONFIRMED';
     if (e.headlines && !same(readBack.headlines, e.headlines)) return 'MISMATCH';
     if (e.descriptions && !same(readBack.descriptions, e.descriptions)) return 'MISMATCH';
+    const pinsKept = (kept: Record<string, string> | undefined, now: Record<string, string> | undefined) =>
+      Object.entries(kept ?? {}).every(([text, position]) => now?.[text] === position);
+    if (!pinsKept(validated.expectedPins?.headlines, readBack.headlinePins)) return 'MISMATCH';
+    if (!pinsKept(validated.expectedPins?.descriptions, readBack.descriptionPins)) return 'MISMATCH';
     if (e.finalUrl !== undefined && !same(readBack.finalUrls, [e.finalUrl])) return 'MISMATCH';
     return 'CONFIRMED';
   }
@@ -949,7 +970,8 @@ function refuseRemoved(noun: string, ...states: Array<{ status?: string } | null
 
 const failedResult = (step: string, result: any) => ({
   status: 'FAILED', success: false, failed_step: step,
-  message: String(result?.error || result?.message || 'Google Ads did not apply the change.'),
+  message: trackingMessageForZoma(String(result?.error || result?.message || 'Google Ads did not apply the change.'))
+    + (result?.reason === 'tracking_preflight' ? ` ${ZOMA_NO_TRACKING_OVERRIDE}` : ''),
   ...(result?.errorCode ? { errorCode: result.errorCode } : {}),
   ...(result?.authError ? { authError: true } : {}),
   ...(result?.code ? { code: result.code } : {}),
@@ -1219,6 +1241,17 @@ export async function executeGoogleToolkitWrite(
       lines.push(`Responsive search ad ${prior.resourceName} (status ${prior.status}, unchanged):`);
       if (e.headlines) lines.push(`Headlines: ${list(prior.headlines)} → ${list(e.headlines)}.`);
       if (e.descriptions) lines.push(`Descriptions: ${list(prior.descriptions)} → ${list(e.descriptions)}.`);
+      // ENG-3817: a pinned text always shows in its position, for example a legal line. It stays pinned only while it is in the ad.
+      const pins = (now: Record<string, string> | undefined, next: string[] | undefined) => {
+        const all = next ? Object.entries(now ?? {}) : [];
+        const say = (some: Array<[string, string]>) => some.map(([text, position]) => `"${text}" (${position.toLowerCase().replace('_', ' ')})`).join(', ');
+        const kept = all.filter(([text]) => next!.includes(text));
+        const lost = all.filter(([text]) => !next!.includes(text));
+        if (kept.length) lines.push(`Pinned, stays pinned: ${say(kept)}.`);
+        if (lost.length) lines.push(`Pinned now, but no longer in the ad: ${say(lost)}. The new texts are not pinned, so Google decides what shows there.`);
+        return Object.fromEntries(kept);
+      };
+      validated.expectedPins = { headlines: pins(prior.headlinePins, e.headlines), descriptions: pins(prior.descriptionPins, e.descriptions) };
       if (e.finalUrl !== undefined) lines.push(`Final URL: ${prior.finalUrls?.[0] ?? '(none)'} → ${e.finalUrl}.`);
       lines.push('Edited ads go back through Google policy review; the ad may stop serving until it is approved again.');
     } else if (validated.expectedEdit) {

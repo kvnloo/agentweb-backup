@@ -24,7 +24,7 @@ import { databricksToolView } from '../mcp/zomaDatabricksOrigin';
 import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
 import { recordAgentPageRead, recordToolListRead } from '../services/signupAttributionService';
 import { recordMcpConnectionAttempt } from '../services/mcpUsageEventsService';
-import { metaCatalogsEnabledForUserId, metaCatalogsOnForEveryone } from '../mcp/zomaCatalogAccess';
+import { metaCatalogsOfferedTo, metaCatalogsOnForEveryone } from '../mcp/zomaCatalogAccess';
 import { rateLimiter } from '../middleware/rateLimiter';
 import { buildMcpAuthChallenge, getBackendUrl, META_TOOLKIT_MCP_RESOURCE_PATH } from '../mcp/oauth/authChallenge';
 import { validateRef } from '../services/journeyAttribution';
@@ -146,7 +146,7 @@ export function toolkitManifest(
  * ENG-3155: the measurement report tools are listed when the flag is on or this caller is allowlisted.
  */
 async function toolsFor(caller: { userId: string; databricksOrigin?: boolean; directoryClient?: ZomaDirectoryClient }) {
-  const [reports, catalogs] = await Promise.all([measurementReportsEnabledForUserId(caller.userId), metaCatalogsEnabledForUserId(caller.userId)]);
+  const [reports, catalogs] = await Promise.all([measurementReportsEnabledForUserId(caller.userId), metaCatalogsOfferedTo(caller)]);
   const tools = toolkitManifest(reports, catalogs, xAdsMediaEnabledForUser(caller.userId), linkedInAdsOfferedTo(caller));
   return caller?.databricksOrigin ? databricksToolView(tools) : tools;
 }
@@ -270,7 +270,8 @@ function argumentsBesideArgs(toolName: string, body: Record<string, unknown>): R
   const { args, session_id: _sessionId, ...beside } = body;
   if (!Object.keys(beside).length) return {};
   // Every tool any caller can be offered: this only names arguments, the gateway still decides who may call what.
-  const tools = toolkitManifest(true, true, true);
+  // The Databricks view adds approval_code (ENG-3603); the gateway drops it for everyone else.
+  const tools = databricksToolView(toolkitManifest(true, true, true));
   const advertised = tools.find((tool) => tool.name === toolName)?.inputSchema?.properties ?? {};
   const known = new Set(tools.flatMap((tool) => Object.keys(tool.inputSchema?.properties ?? {})));
   const bodyIsArguments = !args || typeof args !== 'object';
@@ -324,12 +325,14 @@ function rpcError(res: Response, id: unknown, code: number, message: string, htt
 /**
  * ENG-3134: the result as text (Emma-app references rewritten for Zoma), then — on every response
  * except the friend path and zoma_status, which carry their own — one "Next step:" line.
+ * ENG-3805: that block starts with a line break, because some clients (Hermes, on a failed call) join the blocks with
+ * nothing between them, and a link at the end of the first one then ran into the words after it.
  */
 function toolResultContent(result: unknown, nextStep: string | null) {
   // The friend path is exactly its one sentence (zoma_status for a "just a friend" answer).
   const friend = (result as any)?.ads_experience === 'not_interested' && typeof (result as any)?.summary === 'string';
   const text = friend ? (result as any).summary : toZomaVoice(typeof result === 'string' ? result : JSON.stringify(result ?? null));
-  return [{ type: 'text', text }, ...(nextStep ? [{ type: 'text', text: `Next step: ${nextStep}` }] : [])];
+  return [{ type: 'text', text }, ...(nextStep ? [{ type: 'text', text: `\nNext step: ${nextStep}` }] : [])];
 }
 
 /**

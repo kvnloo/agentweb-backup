@@ -8,6 +8,8 @@ import {
 
 const credentials = { consumerKey: 'ck', consumerSecret: 'cs', token: 't', tokenSecret: 'ts' };
 const ok = (body: unknown) => ({ status: 200, text: async () => JSON.stringify(body) });
+/** The requests for numbers; the lookup of a campaign without numbers (ENG-3822) comes after them and is not one. */
+const statsUrls = (fetchImpl: jest.Mock): string[] => fetchImpl.mock.calls.map(([u]) => String(u)).filter((u) => u.includes('/stats/'));
 const row = (id: string, metrics: Record<string, unknown>) => ({ id, id_data: [{ metrics }] });
 
 /** Answers each stats request from `byPlacement`, keyed on the request's placement. */
@@ -34,7 +36,7 @@ describe('ENG-3482 GET_STATS covers all three placements', () => {
       return ok({ data: [] });
     });
     await stats(fetchImpl, { end_date: '2026-11-11' });
-    const asked = fetchImpl.mock.calls.map(([u]: any) => { const s = new URL(u).searchParams; return [s.get('start_time'), s.get('placement')]; });
+    const asked = statsUrls(fetchImpl).map((u) => { const s = new URL(u).searchParams; return [s.get('start_time'), s.get('placement')]; });
     expect(asked).toEqual([
       ['2026-11-01', 'ALL_ON_TWITTER'], ['2026-11-01', 'SPOTLIGHT'], ['2026-11-01', 'TREND'],
       ['2026-11-07', 'ALL_ON_TWITTER'], ['2026-11-07', 'SPOTLIGHT'], ['2026-11-07', 'TREND'],
@@ -107,8 +109,7 @@ describe('ENG-3482 GET_STATS covers all three placements', () => {
     const fetchImpl = xByPlacement({});
     const result = await stats(fetchImpl, { entity_ids: Array.from({ length: 20 }, (_, i) => `c${i}`), start_date: '2026-01-01', end_date: '2026-04-01' });
     expect(result.windows).toBe(Math.ceil(X_ADS_STATS_MAX_RANGE_DAYS / X_ADS_SYNC_STATS_MAX_DAYS));
-    expect(fetchImpl).toHaveBeenCalledTimes(45);
-    expect(fetchImpl.mock.calls.length).toBeLessThanOrEqual(250);
+    expect(statsUrls(fetchImpl)).toHaveLength(45);
   });
 });
 

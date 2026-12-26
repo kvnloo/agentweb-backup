@@ -167,7 +167,7 @@ export function withMetaReadIds<T extends Record<string, any> | undefined>(legac
     if (ids.length > 1) throw new MetaToolkitRefusal(`A Meta read takes one ${id}, and this call has ${ids.length} different ones. Make one call for each.`);
     if (ids.length) [found[id]] = ids;
   }
-  const listIds = args.action === 'LIST' ? META_LIST_IDS[entity] : undefined;
+  const listIds = args.action === 'LIST' && Object.prototype.hasOwnProperty.call(META_LIST_IDS, entity) ? META_LIST_IDS[entity] : undefined;
   const filter = listIds && META_LIST_NO_FILTERS.find((name) => [args[name], params[name]].flat().some((v) => v !== undefined && v !== null && v !== '' && v !== false));
   if (filter) throw new MetaToolkitRefusal(`${entity} LIST doesn't filter by ${filter}. Send it without ${filter} and pick from the answer.`);
   // Without an id it looks at, the list is the whole account's.
