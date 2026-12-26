@@ -303,6 +303,17 @@ export async function checkUrlTracking(url: string, deps: PreflightDeps = {}): P
   }
 }
 
+/** Only Emma has the lander setting and the override; Zoma refuses the override (ENG-3779). */
+const EMMA_ONLY_ADVICE = 'For Emma-built landers, enable the conversion-tracking / GTM setting (see ENG-334). ' +
+  'If you use server-side or otherwise undetectable tracking, re-run with override_tracking_check=true ' +
+  'to launch anyway (the override is recorded).';
+
+/** The same message for a Zoma caller, without the advice only Emma can act on. */
+export const trackingMessageForZoma = (message: string): string => message.replace(` ${EMMA_ONLY_ADVICE}`, '');
+
+/** What a blocked Zoma caller is told instead. */
+export const ZOMA_NO_TRACKING_OVERRIDE = 'This check cannot be overridden through Zoma.';
+
 function buildBlockMessage(blocked: UrlTrackingResult[]): string {
   const lines = blocked.map((r) => {
     const reason = r.status === 'unverifiable'
@@ -317,9 +328,7 @@ function buildBlockMessage(blocked: UrlTrackingResult[]): string {
     '',
     `Checked each URL's served HTML for: ${TRACKING_MECHANISMS.join(', ')}.`,
     'Fix: install GA4, a GTM container, or a Google Ads conversion snippet on these pages. ' +
-      'For Emma-built landers, enable the conversion-tracking / GTM setting (see ENG-334). ' +
-      'If you use server-side or otherwise undetectable tracking, re-run with override_tracking_check=true ' +
-      'to launch anyway (the override is recorded).',
+      EMMA_ONLY_ADVICE,
   ].join('\n');
 }
 
