@@ -8,9 +8,9 @@ describe('a 2 MB page made to be slow', () => {
   const pieces = [
     '<', '<>', '<script', '<script>', '<style ', '<title>', '<title', '<h1>', '<h1 ', '<a>', '<a ', '<button>', '<a><button>', '<meta ', '<meta>',
     '<meta name="description" ', '<meta name="description">', '<meta name="description" content=', "<meta content='", '<meta name="viewport ', '<meta a="', "<meta a='>", '="',
-    '1', ' ', '<form', '<a></a>', '<h1></h1>', 'name="description"', '&', '&amp;', '&#',
+    '1', ' ', '<form', '<a></a>', '<h1></h1>', 'name="description"', '<input', '<input ', '<input type="submit" ', '<input type=submit value="', "<input type='submit' value='x'>", ' type=submit value=', '<input type=submit value =' + ' '.repeat(5000), '= ', '<meta name =' + ' '.repeat(5000), '&', '&amp;', '&#',
   ];
-  it.each(pieces)('of %j is reviewed quickly', (piece) => {
+  it.each(pieces.map((p) => [p.trim() || p, p]))('of %j is reviewed quickly', (_, piece) => {
     const page = piece.repeat(Math.floor(REVIEW_SITE_MAX_BYTES / piece.length));
     const started = Date.now();
     review(page);
