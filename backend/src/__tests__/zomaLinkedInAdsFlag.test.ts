@@ -60,7 +60,7 @@ const liAccount = (over: Record<string, unknown> = {}) => ({
   account_name: 'Acme',
   config: {
     account_type: 'ad_account', currency: 'USD', status: 'ACTIVE', access_token: 'LI-ACCESS-SECRET', refresh_token: 'LI-REFRESH-SECRET',
-    token_expires_at: NOW + 40 * 24 * 3600 * 1000, scopes: ['r_ads', 'r_ads_reporting', 'rw_ads'], ...over,
+    token_expires_at: Date.parse('2099-01-01T00:00:00Z'), scopes: ['r_ads', 'r_ads_reporting', 'rw_ads'], ...over,
   },
 });
 const metaAccount = () => ({
