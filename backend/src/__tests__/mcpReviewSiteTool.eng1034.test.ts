@@ -160,7 +160,7 @@ describe('AC6: no user data', () => {
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .replace(/\/\/.*$/gm, '');
     const imports = Array.from(src.matchAll(/from\s+'([^']+)'/g)).map(m => m[1]);
-    expect(imports.sort()).toEqual(['../../utils/ssrfGuard', '../anonymousToolAccess', './anonymousToolLimits', './callGuard', './registry', './toolHelpers'].sort());
+    expect(imports.sort()).toEqual(['../../utils/linearHtml', '../../utils/ssrfGuard', '../anonymousToolAccess', './anonymousToolLimits', './callGuard', './registry', './toolHelpers'].sort());
     expect(src).not.toMatch(/mcpFetch|userDb|dynamo|knowledge|crm/i);
   });
 
