@@ -295,6 +295,7 @@ import { effectiveDailyLimit } from '../services/senderUsageTracker';
 import { senderUsageTracker } from '../services/senderUsageTrackerFactory';
 import { brandMessagingContextFromGuidelines } from '../services/brandMessagingContext';
 import { recordAdminAudit } from '../services/adminAuditLog';
+import { validateEmail } from '../utils/validation';
 router.use(apolloSubRouter);
 
 const normalizeAlertEvents = (alertEvents: any) => {
@@ -1292,9 +1293,8 @@ router.post('/lists', async (req: Request, res: Response) => {
       if (alertCcEmails.length > 10) {
         return res.status(400).json({ message: 'alertCcEmails cannot have more than 10 entries' });
       }
-      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
       for (const email of alertCcEmails) {
-        if (typeof email !== 'string' || !emailRegex.test(email.trim())) {
+        if (typeof email !== 'string' || !validateEmail(email.trim())) {
           return res.status(400).json({ message: `Invalid email in alertCcEmails: ${email}` });
         }
       }
@@ -1610,9 +1610,8 @@ router.put('/lists/:listId', async (req: Request, res: Response) => {
       if (alertCcEmails.length > 10) {
         return res.status(400).json({ message: 'alertCcEmails cannot have more than 10 entries' });
       }
-      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
       for (const email of alertCcEmails) {
-        if (typeof email !== 'string' || !emailRegex.test(email.trim())) {
+        if (typeof email !== 'string' || !validateEmail(email.trim())) {
           return res.status(400).json({ message: `Invalid email in alertCcEmails: ${email}` });
         }
       }
@@ -8159,8 +8158,7 @@ router.post('/lists/:listId/group-email/test', async (req: Request, res: Respons
       return res.status(403).json({ message: CRM_EDITOR_REQUIRED_MESSAGE });
     }
 
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    const validEmails = recipients.filter((e: string) => emailRegex.test(e.trim()));
+    const validEmails = recipients.filter((e: string) => validateEmail(e.trim()));
 
     if (validEmails.length === 0) {
       return res.status(400).json({ message: 'No valid email addresses provided' });

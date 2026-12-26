@@ -148,6 +148,8 @@ export interface CreateTokenPairParams {
 // ─── Constants ───────────────────────────────────────────────────────────────
 
 const SUPPORTED_AUTH_METHODS = ['none', 'client_secret_basic', 'client_secret_post'];
+/** Ours are UUIDs or short fixed names. DynamoDB fails a read for a key over 2,048 bytes (ENG-3770). */
+const MAX_CLIENT_ID_LENGTH = 200;
 const AUTH_CODE_TTL_SEC = 600; // 10 minutes
 // A pending attribution row lives as long as a consent page plausibly stays open (sign-up included).
 const PENDING_AUTHORIZATION_TTL_SEC = 3600;
@@ -256,6 +258,7 @@ export class McpOAuthService {
   // ─── Client Lookup ──────────────────────────────────────────────────────
 
   async getClient(clientId: string): Promise<OAuthClient | null> {
+    if (clientId.length > MAX_CLIENT_ID_LENGTH) return null;
     const result = await dynamodb.get({
       TableName: this.clientsTable,
       Key: { clientId },

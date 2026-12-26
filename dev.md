@@ -1,3 +1,25 @@
+## ENG-3770: the sign-in routes answer when a database call fails (2026-12-26)
+
+- `GET /oauth/authorize` and `POST /oauth/authorize/decision` (`backend/src/mcp/oauth/oauthRoutes.ts`) are async, and
+  Express 4 doesn't pass on their errors. One failed DynamoDB call left the browser waiting without an answer. Both now
+  go through `answerFailures`, so the app's error handler answers 500.
+- `getClient` treats a client ID over 200 characters as unknown. DynamoDB fails a read for a key over 2,048 bytes.
+- The same pattern is still in other route files (Smartlead, lemlist, Twilio voice, some admin routes).
+
+## ENG-3769: a new campaign without spend keeps its measurement report schedule for 14 days (2026-12-26)
+
+- The job in `backend/src/mcp/zomaReportSchedule.ts` stopped a schedule as `dormant` at the first report, 7 days after
+  the launch, when there was no spend yet. A campaign that began to spend on day 8 never got its report.
+- Now a schedule launched less than 14 days ago is looked at again a week later. After 14 days without spend it goes
+  dormant, as before.
+- Measurement reports are still off in production (`ZOMA_MEASUREMENT_REPORTS_ENABLED`).
+
+## ENG-3768: one email check that is fast at any length (2026-12-25)
+
+- The usual email pattern (`[^\s@]+@[^\s@]+\.[^\s@]+`) takes seconds on a wrong address of 80,000 characters, and four times as long on twice the length. Node does nothing else in that time. `validateEmail` in `utils/validation.ts` now uses `[^\s@]+@[^\s@][^\s@.]*\.[^\s@]+`, which accepts the same addresses and is fast at any length. Use it for text from a request instead of a new copy of the pattern.
+- The public `POST /api/waitlist` had this problem. The routes for CRM, sequences and admin and the evaluation store had their own copies and now use the shared function (ENG-3766).
+- `/\/+$/` is slow in the same way on a long run of slashes that isn't at the end. `/(?<!\/)\/+$/` isn't.
+
 ## ENG-3767: Zoma finds the website behind catalog ads (2026-12-25)
 
 - `creativeLinks` in `mcp/zomaIndustryBenchmark.ts` is now the one list of places Meta keeps an ad's link. It includes `object_story_spec.template_data`, where catalog ads have it. The industry benchmark and the measurement report both use it.
