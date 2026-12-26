@@ -40,6 +40,7 @@ import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { spendCannotRise } from './zomaSpendDirection';
 import { youtubeAdsWritesEnabled } from './zomaToolDefinitions';
 import { assertBidTargetIsAddressable } from '../services/googleAdsBidTargets';
+import { pinnedPositions } from '../utils/googleAdPins';
 import { resolveZomaImageUrl } from './metaToolkitCreatives';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
@@ -67,7 +68,9 @@ export interface GoogleCampaignState {
 }
 export interface GoogleAdGroupState { resourceName: string; name?: string; status: string; campaign?: string; cpcBidMicros?: number }
 export interface GoogleKeywordState { resourceName: string; text: string; matchType: string; status?: string; negative: boolean; adGroup?: string }
-export interface GoogleAdState { resourceName: string; status: string; type?: string; adGroup?: string; finalUrls?: string[]; headlines?: string[]; descriptions?: string[] }
+export interface GoogleAdState { resourceName: string; status: string; type?: string; adGroup?: string; finalUrls?: string[]; headlines?: string[]; descriptions?: string[];
+  /** ENG-3817: pinned position (HEADLINE_1, ...) by text. */
+  headlinePins?: Record<string, string>; descriptionPins?: Record<string, string> }
 export interface GoogleAssetState { resourceName: string; name?: string; type: string; text?: string }
 export interface GoogleAssetGroupState { resourceName: string; name?: string; status: string; campaign?: string; finalUrls?: string[] }
 export interface GoogleCampaignBrand { businessName?: string; logoAssets: string[] }
@@ -186,7 +189,8 @@ export function mapGoogleReadRow(kind: GoogleReadKind, row: any): any | null {
   if (kind === 'ad') {
     const a = row.adGroupAd;
     return a?.resourceName ? ({ resourceName: a.resourceName, status: a.status, type: a.ad?.type, adGroup: a.adGroup, finalUrls: a.ad?.finalUrls,
-      headlines: a.ad?.responsiveSearchAd?.headlines?.map((h: any) => h.text), descriptions: a.ad?.responsiveSearchAd?.descriptions?.map((d: any) => d.text) } as GoogleAdState) : null;
+      headlines: a.ad?.responsiveSearchAd?.headlines?.map((h: any) => h.text), descriptions: a.ad?.responsiveSearchAd?.descriptions?.map((d: any) => d.text),
+      headlinePins: pinnedPositions(a.ad?.responsiveSearchAd?.headlines), descriptionPins: pinnedPositions(a.ad?.responsiveSearchAd?.descriptions) } as GoogleAdState) : null;
   }
   if (kind === 'asset') {
     const a = row.asset;
@@ -392,6 +396,8 @@ interface ValidatedWrite {
   expectedEdit?: { name?: string; cpcBidMicros?: number; searchPartners?: boolean; displayNetwork?: boolean };
   /** ENG-2979: AD UPDATE responsive search ad content — the values the read-back must show. */
   expectedAdContent?: { headlines?: string[]; descriptions?: string[]; finalUrl?: string };
+  /** ENG-3817: AD UPDATE — the pins of the texts that stay, which the read-back must still show. */
+  expectedPins?: { headlines: Record<string, string>; descriptions: Record<string, string> };
   /** KEYWORD ADD / ADD_NEGATIVE: what the read-back of the parent's keyword list must contain. */
   keywords?: ToolkitKeyword[];
   /** Keyword list read before (duplicates) and after (read-back) the write. */
@@ -866,6 +872,10 @@ function verify(validated: ValidatedWrite, entity: string, readBack: any | null)
     if (e.finalUrl !== undefined && !Array.isArray(readBack.finalUrls)) return 'UNCONFIRMED';
     if (e.headlines && !same(readBack.headlines, e.headlines)) return 'MISMATCH';
     if (e.descriptions && !same(readBack.descriptions, e.descriptions)) return 'MISMATCH';
+    const pinsKept = (kept: Record<string, string> | undefined, now: Record<string, string> | undefined) =>
+      Object.entries(kept ?? {}).every(([text, position]) => now?.[text] === position);
+    if (!pinsKept(validated.expectedPins?.headlines, readBack.headlinePins)) return 'MISMATCH';
+    if (!pinsKept(validated.expectedPins?.descriptions, readBack.descriptionPins)) return 'MISMATCH';
     if (e.finalUrl !== undefined && !same(readBack.finalUrls, [e.finalUrl])) return 'MISMATCH';
     return 'CONFIRMED';
   }
@@ -1231,6 +1241,17 @@ export async function executeGoogleToolkitWrite(
       lines.push(`Responsive search ad ${prior.resourceName} (status ${prior.status}, unchanged):`);
       if (e.headlines) lines.push(`Headlines: ${list(prior.headlines)} → ${list(e.headlines)}.`);
       if (e.descriptions) lines.push(`Descriptions: ${list(prior.descriptions)} → ${list(e.descriptions)}.`);
+      // ENG-3817: a pinned text always shows in its position, for example a legal line. It stays pinned only while it is in the ad.
+      const pins = (now: Record<string, string> | undefined, next: string[] | undefined) => {
+        const all = next ? Object.entries(now ?? {}) : [];
+        const say = (some: Array<[string, string]>) => some.map(([text, position]) => `"${text}" (${position.toLowerCase().replace('_', ' ')})`).join(', ');
+        const kept = all.filter(([text]) => next!.includes(text));
+        const lost = all.filter(([text]) => !next!.includes(text));
+        if (kept.length) lines.push(`Pinned, stays pinned: ${say(kept)}.`);
+        if (lost.length) lines.push(`Pinned now, but no longer in the ad: ${say(lost)}. The new texts are not pinned, so Google decides what shows there.`);
+        return Object.fromEntries(kept);
+      };
+      validated.expectedPins = { headlines: pins(prior.headlinePins, e.headlines), descriptions: pins(prior.descriptionPins, e.descriptions) };
       if (e.finalUrl !== undefined) lines.push(`Final URL: ${prior.finalUrls?.[0] ?? '(none)'} → ${e.finalUrl}.`);
       lines.push('Edited ads go back through Google policy review; the ad may stop serving until it is approved again.');
     } else if (validated.expectedEdit) {
