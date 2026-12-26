@@ -359,6 +359,27 @@ describe('GTM plan and work items in one call', () => {
     });
   });
 
+  it.each([
+    ['a phase date in words', { title: 'P', phases: [{ title: 'One', dueDate: 'end of March' }] }, 'phases[0]: dueDate must be a date written YYYY-MM-DD'],
+    ['a phase date as a number', { title: 'P', phases: [{ title: 'One', dueDate: 20270115 }] }, 'phases[0]: dueDate must be text written YYYY-MM-DD'],
+    ['a work item date that does not exist', { title: 'P', phases: [{ title: 'One' }, { phase_id: 'x', work_items: [{ title: 'a' }, { title: 'b', dueDate: '2027-02-30' }] }] }, 'phases[1].work_items[1]: dueDate must be'],
+    ['a plan contact that is not an email address', { plan_id: 'plan-1', dri: 'Jane' }, 'emma_create_gtm_plan: dri must be an email address'],
+    ['a work item contact that is not an email address', { title: 'P', phases: [{ title: 'One', work_items: [{ title: 'a', dri: 'Jane' }] }] }, 'phases[0].work_items[0]: dri must be an email address'],
+  ])('refuses %s before anything is sent (ENG-3840)', async (_label, args, message) => {
+    await expect(run(NAMES[2], args)).rejects.toThrow(message);
+    expect(mockMcpFetch).not.toHaveBeenCalled();
+  });
+
+  it('sends correct dates and contacts on, and an empty one as none (ENG-3840)', async () => {
+    mockMcpFetch.mockResolvedValueOnce({ success: true, data: { planId: 'plan-1', phases: [] } })
+      .mockResolvedValueOnce({ success: true, data: { planId: 'plan-1', phases: [{ id: 'phase-1', title: 'One' }] } })
+      .mockResolvedValue({ success: true, data: { planId: 'plan-1' } });
+    await run(NAMES[2], { title: 'P', dri: 'a@example.com', phases: [{ title: ' One ', dueDate: '2027-01-15', work_items: [{ title: 'a', dri: '', dueDate: '' }] }] });
+    expect(mockMcpFetch.mock.calls.map(([r]) => r.body)).toEqual([
+      { title: 'P', dri: 'a@example.com' }, { title: 'One', dueDate: '2027-01-15' }, { title: 'a', dri: '', dueDate: '' },
+    ]);
+  });
+
   it.each([null, { success: true, data: { planId: {} } }])('stops on a malformed plan response', async response => {
     mockMcpFetch.mockResolvedValueOnce(response);
     expect(await run(NAMES[2], { title: 'Launch', phases })).toMatchObject({ status: 'failed' });
