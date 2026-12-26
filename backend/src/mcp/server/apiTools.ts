@@ -19,6 +19,7 @@ import { KB_WRITE_REQUEST_REF_MAX_CHARS, runGatedKbWrite } from './kbWriteGate';
 import { API_KEY_SCOPE_KNOWLEDGE_DELETE, API_KEY_SCOPE_KNOWLEDGE_WRITE, KNOWLEDGE_API_KEY_SCOPES } from './apiKeyScopes';
 import { sendEmmaTurn } from './emmaTurnCall';
 import { sessionForExternalAgent } from './sessionForAgent';
+import { PUBLIC_NODE_BUDGET, publicNodeCount } from './publicResponseSanitizer';
 import './adminLookupTools';
 import './readEmailTool';
 // Smartlead for outside agents (aw_ keys with smartlead:read / smartlead:control only).
@@ -49,7 +50,7 @@ import './deepResearchTool';
 import './htmlTemplateTool';
 import type { AgentRunStatus } from '../../services/agentMode/runStore';
 import { fetchMergedPRs, formatDigestText } from '../../services/prDigestService';
-import { LIST_PAGE_DEFAULT_LIMIT, LIST_PAGE_MAX_LIMIT } from '../../utils/listPage';
+import { encodeListCursor, LIST_PAGE_DEFAULT_LIMIT, LIST_PAGE_MAX_LIMIT, parseListPage } from '../../utils/listPage';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -465,6 +466,29 @@ function listPageQueryParams(args: any): Record<string, string> {
   return { limit: String(limit), ...(typeof args?.cursor === 'string' && args.cursor ? { cursor: args.cursor } : {}) };
 }
 
+/** Room for nextCursor and the envelope around the tool's answer. */
+const LIST_PAGE_NODE_MARGIN = 100;
+
+/**
+ * The public sanitiser nulls everything past its node budget, so an outside agent's page ends before that and nextCursor points at the
+ * first row left out. The first row is always kept, or a row bigger than the budget would stop the walk; nextCursor goes first for that case.
+ */
+function listPageForCaller(data: any, args: any, context: any): any {
+  if (context?.externalMcp !== true || !Array.isArray(data?.items)) return data;
+  const { items, nextCursor, ...rest } = data;
+  let room = PUBLIC_NODE_BUDGET - LIST_PAGE_NODE_MARGIN;
+  let kept = 0;
+  while (kept < items.length) {
+    room -= publicNodeCount(items[kept]);
+    if (room < 0 && kept > 0) break;
+    kept += 1;
+  }
+  if (kept === items.length) return { nextCursor, ...rest, items };
+  const page = parseListPage(listPageQueryParams(args));
+  const offset = page && 'offset' in page ? page.offset : 0;
+  return { nextCursor: encodeListCursor(offset + kept), ...rest, items: items.slice(0, kept) };
+}
+
 // ─── Tasks ──────────────────────────────────────────────────────────────────
 
 mcpToolRegistry.register({
@@ -486,7 +510,7 @@ mcpToolRegistry.register({
       queryParams: listPageQueryParams(args),
       context: await resolveClientScopedContext(context, args?.client_id, 'list_tasks')
     });
-    return jsonResult(withoutSignedStorageLinks(data));
+    return jsonResult(listPageForCaller(withoutSignedStorageLinks(data), args, context));
   }
 });
 
@@ -670,7 +694,7 @@ mcpToolRegistry.register({
       queryParams: listPageQueryParams(args),
       context: await resolveClientScopedContext(context, args?.client_id, 'list_scheduled_chats')
     });
-    return jsonResult(data);
+    return jsonResult(listPageForCaller(data, args, context));
   }
 });
 
@@ -1123,7 +1147,7 @@ mcpToolRegistry.register({
       queryParams: listPageQueryParams(args),
       context: await resolveClientScopedContext(context, args?.client_id, 'list_lead_lists')
     });
-    return jsonResult(data);
+    return jsonResult(listPageForCaller(data, args, context));
   }
 });
 
