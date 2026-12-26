@@ -40,6 +40,7 @@ import {
   consumeToken, defaultConsumedTokenStore, isOutcomeUnknownFailure, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
   type WriteVerification,
 } from './zomaWriteGuard';
+import { trackingMessageForZoma, ZOMA_NO_TRACKING_OVERRIDE } from '../services/googleAdsTrackingPreflight';
 import { zomaWriteKindFor } from '../services/zomaWriteKind';
 
 // The pure parts live in youtubeAdsWriteValidation / Operations; the fixed queries and the read-back have their own modules.
@@ -354,7 +355,7 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
     `EU political advertising: declared as ${p.euPolitical ? 'CONTAINS' : 'does NOT contain'} political advertising targeted at the European Union (the user's own declaration).`,
     tracking === null ? 'Landing page: the measurement check could not run now; it runs again, and blocks, before any enable.'
       : tracking.ok ? `Landing page: ${tracking.warnings?.length ? 'measurable (a tag container was found, but no Google Ads conversion tag was seen)' : 'conversion measurement detected'}.`
-        : `WARNING — the landing page cannot be shown to measure conversions, and enabling this campaign will be blocked until it can: ${oneLine(tracking.message, TRACKING_MESSAGE_MAX)}`,
+        : `WARNING — the landing page cannot be shown to measure conversions, and enabling this campaign will be blocked until it can: ${oneLine(trackingMessageForZoma(tracking.message), TRACKING_MESSAGE_MAX)}`,
     `Status: PAUSED everywhere. Going live is three separate previews and approvals (campaign, ad group, ad); it is not live until all three are enabled. Daily budget limit for ${currency}: ${limits.minDaily}-${limits.maxDaily}.`,
   ];
 
@@ -580,7 +581,7 @@ async function runStatusUpdate(v: Extract<ValidatedYouTubeWrite, { kind: 'status
       } catch {
         measured = null;
       }
-      if (measured && !measured.ok) throw new MetaToolkitRefusal(`Blocked: the landing page cannot be shown to measure conversions. ${oneLine(measured.message, TRACKING_MESSAGE_MAX)} This check cannot be overridden through Zoma. Nothing was sent.`);
+      if (measured && !measured.ok) throw new MetaToolkitRefusal(`Blocked: the landing page cannot be shown to measure conversions. ${oneLine(trackingMessageForZoma(measured.message), TRACKING_MESSAGE_MAX)} ${ZOMA_NO_TRACKING_OVERRIDE} Nothing was sent.`);
       lines.push(measured?.ok ? 'Landing page: conversion measurement detected.' : 'Landing page: the measurement check could not run just now; it runs again before this is applied and blocks if it fails.');
     }
     state = { ...state, groups: groups.map((g) => [g.adGroup?.resourceName, g.adGroup?.status]), ads: ads.map((a: any) => [a.adGroupAd?.resourceName, a.adGroupAd?.status]), budget: budgetMicros };
@@ -599,7 +600,7 @@ async function runStatusUpdate(v: Extract<ValidatedYouTubeWrite, { kind: 'status
         const gate = await deps.trackingEnforce(userId, cid, String(campaign.resourceName));
         if (!gate.proceed) {
           return failed(
-            oneLine(gate.blockResult?.error ?? 'Blocked: the landing page cannot be shown to measure conversions.', TRACKING_MESSAGE_MAX),
+            `${oneLine(trackingMessageForZoma(gate.blockResult?.error ?? 'Blocked: the landing page cannot be shown to measure conversions.'), TRACKING_MESSAGE_MAX)} ${ZOMA_NO_TRACKING_OVERRIDE}`,
             { blocked: true, reason: gate.blockResult?.reason ?? 'tracking_preflight', note: 'Nothing was changed.' },
           );
         }
