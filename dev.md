@@ -1,3 +1,17 @@
+## ENG-3814: from Databricks, promoting a post on a running X line item needs the user's approval (2026-12-26)
+
+- `needsDatabricksApproval` let every X CREATE through, but a `PROMOTED_TWEET` on an ACTIVE line item delivers at once. Now only campaign, line item and ad post creates pass; anything else needs the approval.
+- The arguments don't show the line item's status, so the X preview sets `spend_cannot_rise` when it is PAUSED, and the agent gets the code without the browser step. The preview token is bound to that status.
+
+## ENG-3812: A/B test and lift study creates refuse deleted and archived campaigns (2026-12-26)
+
+- `ads_experiment_abtest_create_test` and `ads_experiment_lift_create_test` now refuse a deleted or archived campaign before the preview and again on the confirm, as `ads_experiment_check_eligibility` already said it can't run. Before, they previewed it like any other.
+
+## ENG-3811: the audience delete preview says when not every ad set was checked (2026-12-26)
+
+- `zoma_audiences_delete` said "No ad sets in this account use it." after the user had accepted a delete without the full check. The preview now repeats that there are too many ad sets to check them all, and a preview made after a full check no longer confirms a delete made without one.
+- `nextCursor` in `metaToolkitPaging.ts` takes the cursor from Meta's next-page link when `cursors` is missing. The audience lists and the A/B test in-use check use it; a next page without any cursor makes an audience list incomplete.
+
 ## ENG-3809: the measurement report no longer judges awareness and traffic campaigns on conversions (2026-12-26)
 
 - `measurementFindings` gives no "no conversions" finding and no scale or pause advice for campaigns with a traffic, awareness, engagement or video objective. They stay in the campaign table.
