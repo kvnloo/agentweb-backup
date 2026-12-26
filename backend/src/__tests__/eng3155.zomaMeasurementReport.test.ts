@@ -552,7 +552,7 @@ describe('ENG-3155 runner: exactly once per slot', () => {
 
   it('no spend in the last 14 days: goes dormant without emailing; internal accounts are skipped', async () => {
     const store = new MemoryStore();
-    await seed(store);
+    await seed(store, { launchedAt: iso(NOW - 15 * DAY) });
     const d = runnerDeps(store, { recentSpend: async () => 0 });
     expect(await runZomaMeasurementReports(d)).toMatchObject({ dormant: 1, sent: 0 });
     expect((await store.get('u1', '111'))!.status).toBe('dormant');
