@@ -1,3 +1,8 @@
+## ENG-3767: Zoma finds the website behind catalog ads (2026-12-25)
+
+- `creativeLinks` in `mcp/zomaIndustryBenchmark.ts` is now the one list of places Meta keeps an ad's link. It includes `object_story_spec.template_data`, where catalog ads have it. The industry benchmark and the measurement report both use it.
+- The measurement report says an engagement or link clicks campaign has no destination URL only when it could see that. For ads made from an existing post, or when Meta lists no ad, it says the destination could not be checked.
+
 ## ENG-3765: catalog health and diagnostics no longer stop at the first page without saying so (2026-12-25)
 
 - `meta_get_dynamic_ads_health` and `meta_get_catalog_data_sources` read every page of a catalog's product sets, feeds, event sources and issues (`readAllPages`). They read only the first 100 of each before, and reported 100 as the total.
