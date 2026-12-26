@@ -1,6 +1,6 @@
 /**
  * ENG-1611 acceptance: the list tools are bounded for large (admin client_id-scoped) accounts,
- * while the portal's unpaged responses are unchanged. The routes are in eng1611.listRoutes.test.ts.
+ * while the portal's unpaged responses are unchanged. The routes are in eng1611.tasksPage.test.ts and orgSharedCrm.test.ts.
  */
 jest.mock('../mcp/server/httpClient', () => ({ mcpFetch: jest.fn() }));
 jest.mock('../services/skillService', () => ({ skillService: {} }));
