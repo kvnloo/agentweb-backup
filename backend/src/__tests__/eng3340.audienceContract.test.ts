@@ -73,15 +73,14 @@ afterEach(() => {
 });
 
 describe('ENG-3340 malformed audience specs → structured refusal, nothing sent', () => {
-  const lal = (source: any) => ({ account_id: '111', action: 'CREATE', source: { type: 'lookalike', origin_audience_id: '501', country: 'US', ratio_percent: 1, ...source }, params: { name: 'LAL' } });
+  const lal = (source: any) => ({ account_id: '111', action: 'CREATE', source: { type: 'lookalike', origin_audience_id: '501', ratio_percent: 1, ...source }, params: { name: 'LAL' } });
 
   it.each([
     ['ratio 0', lal({ ratio_percent: 0 }), /ratio_percent/],
     ['ratio 11', lal({ ratio_percent: 11 }), /ratio_percent/],
     ['fractional ratio', lal({ ratio_percent: 1.5 }), /ratio_percent/],
     ['string ratio', lal({ ratio_percent: 'ten' }), /ratio_percent/],
-    ['3-letter country', lal({ country: 'USA' }), /country/],
-    ['missing country', lal({ country: undefined }), /country/],
+    ['a country, which Meta no longer takes', lal({ country: 'US' }), /does not accept: country/],
     ['non-numeric origin', lal({ origin_audience_id: 'abc' }), /numeric Meta id/],
     ['empty customer list', { account_id: '111', action: 'CREATE', source: { type: 'customer_list' }, params: { name: 'VIPs', emails: [], phones: [] } }, /None of the supplied/],
     ['all-invalid customer list', { account_id: '111', action: 'CREATE', source: { type: 'customer_list' }, params: { name: 'VIPs', emails: ['nope'] } }, /None of the supplied/],
@@ -110,7 +109,7 @@ describe('ENG-3340 malformed audience specs → structured refusal, nothing sent
 describe('ENG-3340 every audience write is preview + token gated', () => {
   const writeCases: Array<[string, any]> = [
     ['CREATE customer_list', { action: 'CREATE', source: { type: 'customer_list' }, params: { name: 'VIPs', emails: ['vip@shop.com'] } }],
-    ['CREATE lookalike', { action: 'CREATE', source: { type: 'lookalike', origin_audience_id: '501', country: 'US', ratio_percent: 2 }, params: { name: 'LAL' } }],
+    ['CREATE lookalike', { action: 'CREATE', source: { type: 'lookalike', origin_audience_id: '501', ratio_percent: 2 }, params: { name: 'LAL' } }],
     ['UPDATE', { action: 'UPDATE', audience_id: '501', params: { name: 'Renamed' } }],
     ['ADD_USERS', { action: 'ADD_USERS', audience_id: '501', params: { emails: ['a@b.com'] } }],
     ['REMOVE_USERS', { action: 'REMOVE_USERS', audience_id: '501', params: { emails: ['a@b.com'] } }],

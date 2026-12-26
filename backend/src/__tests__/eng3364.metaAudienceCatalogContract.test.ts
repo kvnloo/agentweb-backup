@@ -78,16 +78,16 @@ describe('ENG-3364 audience sources: parameter validation', () => {
     expect(ig.describe).toContain('Instagram account 42');
   });
 
-  it('lookalike validates origin, country and ratio and exposes originAudienceId for ownership checks', () => {
-    expect(() => buildAudienceSpec({ type: 'lookalike', origin_audience_id: 'a', country: 'US', ratio_percent: 1 })).toThrow(/origin_audience_id/);
-    expect(() => buildAudienceSpec({ type: 'lookalike', origin_audience_id: '1', country: 'USA', ratio_percent: 1 })).toThrow(/country/);
+  it('lookalike validates origin and ratio, takes no country, and exposes originAudienceId for ownership checks', () => {
+    expect(() => buildAudienceSpec({ type: 'lookalike', origin_audience_id: 'a', ratio_percent: 1 })).toThrow(/origin_audience_id/);
+    expect(() => buildAudienceSpec({ type: 'lookalike', origin_audience_id: '1', country: 'US', ratio_percent: 1 })).toThrow(/does not accept: country/);
     for (const ratio_percent of [0, 11, 2.5, undefined]) {
-      expect(() => buildAudienceSpec({ type: 'lookalike', origin_audience_id: '1', country: 'US', ratio_percent })).toThrow(/ratio_percent/);
+      expect(() => buildAudienceSpec({ type: 'lookalike', origin_audience_id: '1', ratio_percent })).toThrow(/ratio_percent/);
     }
-    const spec = buildAudienceSpec({ type: 'lookalike', origin_audience_id: '77', country: 'gb', ratio_percent: 3 });
+    const spec = buildAudienceSpec({ type: 'lookalike', origin_audience_id: '77', ratio_percent: 3 });
     expect(spec.originAudienceId).toBe('77');
     expect(spec.createParams.subtype).toBe('LOOKALIKE');
-    expect(JSON.parse(spec.createParams.lookalike_spec)).toEqual({ type: 'similarity', ratio: 0.03, country: 'GB' });
+    expect(JSON.parse(spec.createParams.lookalike_spec)).toEqual({ type: 'similarity', ratio: 0.03 });
   });
 });
 

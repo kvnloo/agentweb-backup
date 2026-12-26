@@ -112,13 +112,13 @@ describe('ENG-2914 audience sources (pluggable)', () => {
     expect(() => buildAudienceSpec({ type: 'nope' })).toThrow(MetaToolkitRefusal);
   });
 
-  it('lookalike: ratio 1-10% of a 2-letter country, sent as Meta ratio 0.01-0.10', () => {
-    const spec = buildAudienceSpec({ type: 'lookalike', origin_audience_id: '501', country: 'us', ratio_percent: 3 });
-    expect(spec.createParams).toEqual({ subtype: 'LOOKALIKE', origin_audience_id: '501', lookalike_spec: JSON.stringify({ type: 'similarity', ratio: 0.03, country: 'US' }) });
+  it('lookalike: ratio 1-10%, sent as Meta ratio 0.01-0.10 without a country (ENG-3794)', () => {
+    const spec = buildAudienceSpec({ type: 'lookalike', origin_audience_id: '501', ratio_percent: 3 });
+    expect(spec.createParams).toEqual({ subtype: 'LOOKALIKE', origin_audience_id: '501', lookalike_spec: JSON.stringify({ type: 'similarity', ratio: 0.03 }) });
     for (const bad of [0, 11, 2.5, undefined]) {
-      expect(() => buildAudienceSpec({ type: 'lookalike', origin_audience_id: '501', country: 'US', ratio_percent: bad })).toThrow(/ratio_percent/);
+      expect(() => buildAudienceSpec({ type: 'lookalike', origin_audience_id: '501', ratio_percent: bad })).toThrow(/ratio_percent/);
     }
-    expect(() => buildAudienceSpec({ type: 'lookalike', origin_audience_id: '501', country: 'USA', ratio_percent: 1 })).toThrow(/country/);
+    expect(() => buildAudienceSpec({ type: 'lookalike', origin_audience_id: '501', country: 'US', ratio_percent: 1 })).toThrow(/does not accept: country/);
   });
 
   it('website builds a pixel rule; engagement builds a page/IG rule', () => {
@@ -223,9 +223,9 @@ describe('ENG-2914 CREATE', () => {
 
   it('confirm without a valid token, or with changed arguments, is PREVIEW_MISMATCH and sends nothing', async () => {
     const { deps, meta } = makeDeps();
-    const args = { ...base, action: 'CREATE', source: { type: 'lookalike', origin_audience_id: '501', country: 'US', ratio_percent: 1 }, params: { name: 'LAL 1%' } };
+    const args = { ...base, action: 'CREATE', source: { type: 'lookalike', origin_audience_id: '501', ratio_percent: 1 }, params: { name: 'LAL 1%' } };
     const preview: any = await executeMetaToolkitAudience('u1', args, deps);
-    expect(preview.preview).toMatch(/closest 1% of people in US/);
+    expect(preview.preview).toMatch(/closest 1% of people\. It has no country of its own/);
     const changed: any = await executeMetaToolkitAudience('u1', {
       ...args, source: { ...args.source, ratio_percent: 10 }, confirm: true, preview_token: preview.preview_token,
     }, deps);
@@ -237,10 +237,10 @@ describe('ENG-2914 CREATE', () => {
 
   it('lookalike creates with ratio 0.0N after the source audience ownership check; foreign source refused', async () => {
     const { deps, meta } = makeDeps();
-    const { result } = await previewThenConfirm({ ...base, action: 'CREATE', source: { type: 'lookalike', origin_audience_id: '501', country: 'GB', ratio_percent: 5 }, params: { name: 'LAL' } }, deps);
+    const { result } = await previewThenConfirm({ ...base, action: 'CREATE', source: { type: 'lookalike', origin_audience_id: '501', ratio_percent: 5 }, params: { name: 'LAL' } }, deps);
     expect(result.verification).toBe('CONFIRMED');
-    expect(writesSent(meta.graph)[0][4]).toMatchObject({ subtype: 'LOOKALIKE', origin_audience_id: '501', lookalike_spec: JSON.stringify({ type: 'similarity', ratio: 0.05, country: 'GB' }) });
-    await expect(executeMetaToolkitAudience('u1', { ...base, action: 'CREATE', source: { type: 'lookalike', origin_audience_id: '900', country: 'GB', ratio_percent: 5 }, params: { name: 'x' } }, deps))
+    expect(writesSent(meta.graph)[0][4]).toMatchObject({ subtype: 'LOOKALIKE', origin_audience_id: '501', lookalike_spec: JSON.stringify({ type: 'similarity', ratio: 0.05 }) });
+    await expect(executeMetaToolkitAudience('u1', { ...base, action: 'CREATE', source: { type: 'lookalike', origin_audience_id: '900', ratio_percent: 5 }, params: { name: 'x' } }, deps))
       .rejects.toThrow(/not in the selected ad account/);
   });
 

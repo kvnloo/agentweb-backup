@@ -233,7 +233,7 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled(), xM
       description:
         'Meta custom audiences on the connected ad account. Reads: LIST; GET (audience_id); LIST_AD_SETS (audience_id → ad sets that include or exclude it). ' +
         'Writes use the same two-call PREVIEW → confirm=true + preview_token flow as other Zoma writes: ' +
-        'CREATE (params.name + source: customer_list | website {pixel_id, retention_days ≤180, url_contains?, event_name?} | engagement {source_type page|ig_business, source_id, event?, retention_days ≤365} | lookalike {origin_audience_id, country, ratio_percent 1-10}); ' +
+        'CREATE (params.name + source: customer_list | website {pixel_id, retention_days ≤180, url_contains?, event_name?} | engagement {source_type page|ig_business, source_id, event?, retention_days ≤365} | lookalike {origin_audience_id, ratio_percent 1-10; the ad set sets the locations}); ' +
         'UPDATE (audience_id; params.name / description / rule); ADD_USERS / REMOVE_USERS (audience_id; params.emails / params.phones as plain text — Zoma normalizes and SHA-256 hashes them, raw values are never stored); ' +
         'DELETE (audience_id; refused while an active ad set uses it unless confirm_in_use=true); ' +
         'EXCLUDE_CUSTOMERS (ad_set_ids + params.emails/phones or audience_id: creates or reuses a customer list and adds it to excluded_custom_audiences on those ad sets; the preview shows the targeting diff). ' +
@@ -258,7 +258,6 @@ export function zomaToolDefinitions(google: boolean = googleToolkitEnabled(), xM
               source_id: { type: 'string' },
               event: { type: 'string' },
               origin_audience_id: { type: 'string' },
-              country: { type: 'string' },
               ratio_percent: { type: 'number' },
             },
           },

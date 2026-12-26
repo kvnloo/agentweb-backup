@@ -33,7 +33,7 @@ describe('ENG-3734 audience settings are used or refused, never dropped', () => 
     ['event on a website source', { ...WEBSITE, event: 'Purchase' }, /website source does not accept: event\. It takes only: .*event_name/],
     ['an exclusion on a website source', { ...WEBSITE, url_not_contains: '/careers' }, /does not accept: url_not_contains/],
     ['event_name on an engagement source', { type: 'engagement', source_type: 'page', source_id: '7', event_name: 'page_messaged' }, /engagement source does not accept: event_name/],
-    ['a second country on a lookalike', { type: 'lookalike', origin_audience_id: '501', country: 'US', countries: ['CA'], ratio_percent: 1 }, /lookalike source does not accept: countries/],
+    ['countries on a lookalike', { type: 'lookalike', origin_audience_id: '501', countries: ['CA'], ratio_percent: 1 }, /lookalike source does not accept: countries/],
     ['a pixel on a customer list', { type: 'customer_list', pixel_id: '900' }, /customer_list source does not accept: pixel_id\. It takes no other settings/],
   ])('refuses %s', async (_what, source, message) => {
     await expect(create(source)).rejects.toThrow(message);
@@ -69,7 +69,7 @@ describe('ENG-3734 audience settings are used or refused, never dropped', () => 
     const texts = await Promise.all([
       create({ ...WEBSITE, retention_days: 60, url_contains: '/pricing', event_name: 'Purchase', event: '', country: null }, { description: 'd', rule: {} }),
       create({ type: 'engagement', source_type: 'page', source_id: '7', event: 'page_messaged', retention_days: 90 }),
-      create({ type: 'lookalike', origin_audience_id: '501', country: 'us', ratio_percent: 2 }),
+      create({ type: 'lookalike', origin_audience_id: '501', country: '', ratio_percent: 2 }),
       create({ type: 'customer_list' }, { emails: ['a@b.com'], phones: ['14155550123'] }),
     ]);
     expect(texts.map((r) => r.status)).toEqual(Array(4).fill('PREVIEW'));

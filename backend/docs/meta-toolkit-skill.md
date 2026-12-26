@@ -112,7 +112,7 @@ Writes use `zoma_audiences_write` (`DELETE` uses `zoma_audiences_delete`) with t
   - `{"type": "customer_list"}` — optionally with `params.emails` / `params.phones` as the first members.
   - `{"type": "website", "pixel_id": "…", "retention_days": 30, "url_contains": "/thank-you"}` (or `event_name: "Purchase"`; up to 180 days).
   - `{"type": "engagement", "source_type": "page" | "ig_business", "source_id": "…", "retention_days": 365}`.
-  - `{"type": "lookalike", "origin_audience_id": "…", "country": "US", "ratio_percent": 1}` (1–10%).
+  - `{"type": "lookalike", "origin_audience_id": "…", "ratio_percent": 1}` (1–10%). It has no country of its own: the locations of the ad sets that use it decide where it is shown.
 - `UPDATE` with `audience_id` and `params.name`, `params.description` or `params.rule` (website/engagement audiences).
 - `ADD_USERS` / `REMOVE_USERS` with `audience_id` and `params.emails` / `params.phones` as plain text (phones with country code). Zoma normalizes and hashes them before sending; raw values are never stored or logged. Large lists are batched automatically (up to 100,000 per call).
 - `DELETE` with `audience_id`. Refused while an active ad set uses the audience; repeat with `confirm_in_use: true` only if the user explicitly wants it deleted anyway.

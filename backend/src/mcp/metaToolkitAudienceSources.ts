@@ -135,21 +135,20 @@ const engagement: AudienceSource = {
 const lookalike: AudienceSource = {
   type: 'lookalike',
   available: true,
-  settings: ['origin_audience_id', 'country', 'ratio_percent'],
+  // No country: Meta ignores it since 2026-09 and will refuse it (ENG-3794). The ad set's locations decide.
+  settings: ['origin_audience_id', 'ratio_percent'],
   build: (source) => {
     const origin = numericId(source.origin_audience_id, 'origin_audience_id');
-    const country = String(source.country ?? '').trim().toUpperCase();
-    if (!/^[A-Z]{2}$/.test(country)) throw new MetaToolkitRefusal('source.country must be a 2-letter ISO country code, e.g. "US".');
     const pct = Number(source.ratio_percent);
-    if (!Number.isInteger(pct) || pct < 1 || pct > 10) throw new MetaToolkitRefusal('source.ratio_percent must be a whole number from 1 to 10 (1 = the closest 1% of people in the country).');
+    if (!Number.isInteger(pct) || pct < 1 || pct > 10) throw new MetaToolkitRefusal('source.ratio_percent must be a whole number from 1 to 10 (1 = the closest 1% of people).');
     return {
       type: 'lookalike',
       createParams: {
         subtype: 'LOOKALIKE',
         origin_audience_id: origin,
-        lookalike_spec: JSON.stringify({ type: 'similarity', ratio: pct / 100, country }),
+        lookalike_spec: JSON.stringify({ type: 'similarity', ratio: pct / 100 }),
       },
-      describe: `Lookalike of audience ${origin}: closest ${pct}% of people in ${country}.`,
+      describe: `Lookalike of audience ${origin}: closest ${pct}% of people. It has no country of its own: the locations of the ad sets that use it decide where it is shown.`,
       originAudienceId: origin,
     };
   },
