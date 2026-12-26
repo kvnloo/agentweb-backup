@@ -207,6 +207,9 @@ describe('flag "read": youtube_ads_read is a read and there is no write tool', (
   it('every query sent for every action is fixed: a SELECT with only digits, listed enums and validated dates', async () => {
     const deps = gatewayDeps([googleAccount()]);
     const base = { customer_id: '1234567890' };
+    // ENG-3821: campaign 11 is in the account and empty; an empty read of a missing one is refused.
+    mockedGoogle.search.mockImplementation(async (_customer: string, _token: string, query: string) =>
+      (query === youtubeQueries.campaignType('11') ? [{ campaign: { id: '11', advertisingChannelType: 'DEMAND_GEN' } }] : routeSearch(query)));
     await call(deps, 'youtube_ads_read', { ...base, entity_type: 'CAMPAIGN', action: 'LIST' });
     await call(deps, 'youtube_ads_read', { ...base, entity_type: 'AD_GROUP', action: 'LIST', campaign_id: '11' });
     await call(deps, 'youtube_ads_read', { ...base, entity_type: 'AD', action: 'LIST', campaign_id: '11' });
