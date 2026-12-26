@@ -67,7 +67,13 @@ it.each([[true], [false], [null], [undefined]])('include_inactive: %p reaches th
   expect(runHealthTool.mock.calls[0][3].include_inactive).toBe(value);
 });
 
-it.each([[false], [null], [undefined]])('confirm: %p is still a preview', async (confirm) => {
+it.each([[false], [null], [undefined], ['']])('confirm: %p is still a preview', async (confirm) => {
   expect(await call('meta_ads_delete', { ...ARCHIVE, confirm })).toMatchObject({ status: 'PREVIEW' });
   expect(sent).not.toHaveBeenCalled();
+});
+
+it('a read with an empty confirm still answers', async () => {
+  deps.execute = jest.fn(async () => ({ success: true, data: [] }));
+  await call('meta_ads_read', { entity_type: 'CAMPAIGN', action: 'LIST', confirm: '' });
+  expect(deps.execute).toHaveBeenCalledTimes(1);
 });

@@ -753,7 +753,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   // preview each time. It is refused and not converted, so text never confirms a change.
   for (const flag of ['confirm', 'confirm_in_use', 'update_only', 'include_inactive']) {
     const value = advertised.args?.[flag];
-    if (value !== undefined && value !== null && typeof value !== 'boolean') {
+    if (value !== undefined && value !== null && value !== '' && typeof value !== 'boolean') { // an empty text is an argument left blank
       throw new MetaToolkitRefusal(`${flag} must be true or false, not ${typeof value === 'string' ? 'text' : `a ${Array.isArray(value) ? 'list' : typeof value}`}. Nothing was changed.`);
     }
   }
