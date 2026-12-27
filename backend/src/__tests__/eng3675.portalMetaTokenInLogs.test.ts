@@ -31,6 +31,8 @@ import metaAuthRouter from '../routes/metaAuth';
 import metaV2Router from '../routes/metaV2';
 
 const TOKEN = `EAA${'b'.repeat(40)}`;
+// Inline, because the URL guard (ENG-3863) refuses the local server's address.
+const IMAGE = 'data:image/png;base64,iVBORw0KGgo=';
 const SECRETS = [TOKEN, 'app-secret-1'];
 const app = express().use(express.json()).use('/v2', metaV2Router).use('/auth', metaAuthRouter).use('/meta', metaRouter);
 
@@ -61,7 +63,7 @@ afterAll(async () => {
   await new Promise((done) => { meta.close(done); });
 });
 beforeEach(() => {
-  answers = { '/image.png': {} };
+  answers = {};
   logged = [];
   __clearPixelsCacheForTests();
   (userDb.getUserById as jest.Mock).mockResolvedValue({
@@ -87,9 +89,9 @@ const REFUSALS = [
 ];
 const ids = { campaign_id: '1', ad_set_id: '2', page_id: '3', ad_name: 'Ad' };
 const v2Bodies = () => ({
-  '/create-image-ad': { ...ids, image_url: `${base}/image.png` },
-  '/create-carousel-ad': { ...ids, images: [{ url: `${base}/image.png` }, { url: `${base}/image.png` }] },
-  '/create-video-ad': { ...ids, video_url: `${base}/v.mp4`, thumbnail_url: `${base}/image.png` },
+  '/create-image-ad': { ...ids, image_url: IMAGE },
+  '/create-carousel-ad': { ...ids, images: [{ url: IMAGE }, { url: IMAGE }] },
+  '/create-video-ad': { ...ids, video_url: `${base}/v.mp4`, thumbnail_url: IMAGE },
 });
 
 describe('/api/meta/v2, when Meta refuses', () => {
@@ -140,7 +142,7 @@ describe('/api/meta', () => {
 
   // Each row answers the calls before the refused one.
   const account = { '/act_123?': { name: 'A', account_status: 1, business: { id: '9' } } };
-  const image = { '/image.png': {}, '/adimages': { images: { a: { hash: 'h' } } } };
+  const image = { '/adimages': { images: { a: { hash: 'h' } } } };
   it.each([
     ['get', '/ad-performance', {}],
     ['get', '/ad-performance', { '/me?': { id: '1' } }],
@@ -148,13 +150,13 @@ describe('/api/meta', () => {
     ['get', '/campaigns-and-adsets', { '/campaigns': ok, '/adsets': ok }],
     ['get', '/campaigns-and-adsets', { '/campaigns': ok, '/adsets': ok, ...account }],
     ['post', '/create-ad', {}],
-    ['post', '/create-ad', { '/image.png': {}, ...account }],
+    ['post', '/create-ad', account],
     ['post', '/create-ad', { ...image, ...account }],
     ['post', '/create-ad', { ...image, ...account, '/adcreatives': { id: '5' } }],
   ] as ['get' | 'post', string, Record<string, unknown>][])('%s %s with %j answered logs the next refusal without the token', async (method, path, before) => {
     refusal = REFUSALS[1];
     answers = before;
-    const res = await request(app)[method](`/meta${path}`).send(method === 'post' ? { imageUrl: `${base}/image.png`, campaignId: '1', adSetId: '2', adName: 'Ad', pageId: '3' } : undefined);
+    const res = await request(app)[method](`/meta${path}`).send(method === 'post' ? { imageUrl: IMAGE, campaignId: '1', adSetId: '2', adName: 'Ad', pageId: '3' } : undefined);
     expect(res.status).toBeGreaterThanOrEqual(400);
     expect(logged.join('\n')).toContain('Malformed access token [redacted]');
     expectNoSecretLogged();
