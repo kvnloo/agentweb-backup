@@ -25,6 +25,8 @@ jest.mock('../services/linkedInService', () => ({
 jest.mock('../services/connectedAccountsDb', () => ({ updateAccountTokens: jest.fn() }));
 jest.mock('../config/integrations', () => ({ getYouTubeConfig: jest.fn().mockResolvedValue({}) }));
 jest.mock('axios');
+// The download goes through utils/callerUrlFetch (guarded, covered in callerUrlFetch.test.ts); here it is handed to the axios mock.
+jest.mock('../utils/callerUrlFetch', () => require('./helpers/callerUrlFetchAxiosBridge').callerUrlFetchViaAxiosMock());
 
 const WITHDRAWN = { success: false as const, error: 'post_on_connected_account was not executed: consent withdrawn.' };
 

@@ -54,10 +54,11 @@
  * `blog.moduleIsolation.test.ts` and `npm run typecheck`, not assumed.
  *
  * `isPublishConsentWithdrawn` (from `utils/publishConsentWithdrawn.ts`, a leaf
- * module with no imports of its own) and `axios` stay static top-level
- * imports — neither has any transitive-import risk.
+ * module with no imports of its own) and `utils/callerUrlFetch.ts` stay static
+ * top-level imports — neither has any transitive-import risk.
  */
-import axios from 'axios';
+import { CALLER_URL_MAX_TEXT_BYTES, fetchCallerUrlBuffer, fetchCallerUrlText } from '../../utils/callerUrlFetch';
+import { DEFAULT_MAX_IMAGE_BYTES } from '../../utils/ssrfGuard';
 import { isPublishConsentWithdrawn } from '../../utils/publishConsentWithdrawn';
 
 export async function createBlogArticle(
@@ -342,15 +343,7 @@ export async function publishBlogArticle(
     console.log('AgentMode: Publishing blog article - Title:', title, 'Status:', status);
 
     // Step 1: Fetch HTML and extract body content
-    const htmlResponse = await axios.get(blogHtmlUrl, {
-      timeout: 30000,
-      responseType: 'text',
-      headers: {
-        'User-Agent': 'AgentWeb-Backend/1.0',
-      },
-    });
-
-    const htmlContent = htmlResponse.data as string;
+    const htmlContent = await fetchCallerUrlText(blogHtmlUrl, { tool: 'publish_blog_article', userId, maxBytes: CALLER_URL_MAX_TEXT_BYTES });
 
     // Extract content from <div class="content"> — required for proper CMS publishing
     const contentDivStart = htmlContent.search(/<div[^>]*class=["'][^"']*content[^"']*["'][^>]*>/i);
@@ -504,15 +497,7 @@ export async function repairBlogArticle(
 
     // Step 1: Download and parse HTML
     console.log('AgentMode: Downloading HTML article...');
-    const htmlResponse = await axios.get(articleUrl, {
-      timeout: 30000,
-      responseType: 'text',
-      headers: {
-        'User-Agent': 'AgentWeb-Backend/1.0',
-      },
-    });
-
-    let htmlContent = htmlResponse.data as string;
+    let htmlContent = await fetchCallerUrlText(articleUrl, { tool: 'repair_blog_article', userId, maxBytes: CALLER_URL_MAX_TEXT_BYTES });
 
     // Step 1.5: Restructure HTML if missing <div class="content"> wrapper
     // This ensures the article is compatible with publishBlogArticle extraction
@@ -735,12 +720,7 @@ async function checkAndResizeImage(
   try {
     // Download image from S3
     console.log('AgentMode: Downloading image from S3:', imageUrl);
-    const imageResponse = await axios.get(imageUrl, {
-      responseType: 'arraybuffer',
-      timeout: 30000,
-    });
-
-    const imageBuffer = Buffer.from(imageResponse.data as ArrayBuffer);
+    const { buffer: imageBuffer } = await fetchCallerUrlBuffer(imageUrl, { tool: 'blog_image', userId, maxBytes: DEFAULT_MAX_IMAGE_BYTES });
     const originalSize = imageBuffer.length;
 
     console.log(`AgentMode: Original image size: ${originalSize} bytes (${(originalSize / 1024 / 1024).toFixed(2)} MB)`);

@@ -3,7 +3,12 @@ import { ConnectedAccount, YouTubeConfig, updateAccountTokens } from '../connect
 import { SocialPlatformAdapter, PostResult, PostMetric, AccountMetrics, PostAnalytics, AssertStillAuthorized } from './socialPlatformTypes';
 import { getYouTubeConfig } from '../../config/integrations';
 import { PublishConsentWithdrawn, isPublishConsentWithdrawn } from '../../utils/publishConsentWithdrawn';
+import { fetchCallerUrlBuffer } from '../../utils/callerUrlFetch';
 import { rethrowWithoutRequest, scrubRequestSecrets } from '../../utils/scrubHttpError';
+
+// The whole video is held in memory for the upload, so its size and the time to fetch it have a limit (ENG-3862).
+const VIDEO_MAX_BYTES = 1024 * 1024 * 1024;
+const VIDEO_DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
 
 const YOUTUBE_API_BASE = 'https://www.googleapis.com/youtube/v3';
 const YOUTUBE_UPLOAD_URL = 'https://www.googleapis.com/upload/youtube/v3/videos';
@@ -82,8 +87,9 @@ export class YouTubeAdapter implements SocialPlatformAdapter {
     try {
       result = await withTokenRefresh(account, async (token) => {
       // Download the video to upload
-      const videoResponse = await axios.get(videoUrl, { responseType: 'arraybuffer' });
-      const videoBuffer = Buffer.from(videoResponse.data as ArrayBuffer);
+      const { buffer: videoBuffer } = await fetchCallerUrlBuffer(videoUrl, {
+        tool: 'youtube_video', userId, maxBytes: VIDEO_MAX_BYTES, timeoutMs: VIDEO_DOWNLOAD_TIMEOUT_MS,
+      });
 
       // ENG-827: the download above pulls the whole video into memory and can take
       // minutes; the dispatcher's consent check ran before this method was entered.
