@@ -519,7 +519,7 @@ export async function applyPredefinedWorkPlan(
         .map(({ planId, title }) => ({ planId, title }));
       const hint = suggestions.length > 0
         ? ` Closest accessible templates: ${suggestions.map((s) => `"${s.title}" (planId ${s.planId})`).join(', ')}. Confirm with the user which one they meant, then call ${options?.forOutsideAgent ? 'emma_launch_work_plan with that ID as plan_id' : 'launch_predefined_work_plan with that planId'}.`
-        : ' Call list_predefined_work_plans to see the templates available to this user, then retry with an exact planId.';
+        : ` Call list_predefined_work_plans to see the templates available to this user, then retry with an exact ${options?.forOutsideAgent ? 'plan ID as plan_id' : 'planId'}.`;
       return {
         success: false,
         errorType: 'not_found',

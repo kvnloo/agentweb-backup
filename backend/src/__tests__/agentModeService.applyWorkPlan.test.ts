@@ -383,6 +383,7 @@ describe('AgentModeService - predefined work plan templates', () => {
           'confirmedDeclinedPlan=true', 'emma_create_session'],
         ['two plans with one title', {}, [systemTemplate, sibling], 'Client Onboarding', "that plan's planId", 'emma_launch_work_plan'],
         ['unknown plan', {}, [systemTemplate], 'Client Something', 'with that planId', 'emma_launch_work_plan'],
+        ['unknown plan, none similar', {}, [systemTemplate], 'Qwerty Nonsense', 'an exact planId', 'an exact plan ID as plan_id'],
       ];
 
       it.each(cases)('%s', async (_name, session, plans, asked, emmaText, outsideText) => {
@@ -393,11 +394,10 @@ describe('AgentModeService - predefined work plan templates', () => {
         const forOutside = await service.applyPredefinedWorkPlan(asked, sessionId, 'user-1', { forOutsideAgent: true });
 
         expect(forEmma.success).toBe(false);
-        expect(forEmma.message).toContain('launch_predefined_work_plan');
         expect(forEmma.message).toContain(emmaText);
         expect(forOutside).toEqual({ ...forEmma, message: forOutside.message });
         expect(forOutside.message).toContain(outsideText);
-        expect(forOutside.message).not.toMatch(/launch_predefined_work_plan|force=|confirmedDeclinedPlan/);
+        expect(forOutside.message).not.toMatch(/launch_predefined_work_plan|force=|confirmedDeclinedPlan|exact planId/);
         expect(chatbotDb.updateSessionWorkPlan).not.toHaveBeenCalled();
       });
     });
