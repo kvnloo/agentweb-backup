@@ -126,6 +126,30 @@ describe('ask_crm production lead loader', () => {
       expect(getUserByEmail.mock.calls.length).toBeLessThanOrEqual(500);
     });
 
+    it('reads the rest of a list with more than 200 leads, after the first 200 of every list (ENG-3874)', async () => {
+      const lists: Record<string, any[]> = {
+        big: Array.from({ length: 900 }, (_, i) => stored(`big${i}`, `b${i}@example.com`)),
+        small: [stored('small0', 's@example.com')],
+      };
+      const getLeadsByListId = jest.fn().mockImplementation(async (id: string, limit: number, startKey?: { at: number }) => {
+        const from = startKey?.at ?? 0;
+        const to = from + limit;
+        return { items: lists[id].slice(from, to), lastEvaluatedKey: to < lists[id].length ? { at: to } : null };
+      });
+      const d = deps({ getLeadListsForUser: jest.fn().mockResolvedValue([{ listId: 'big' }, { listId: 'small' }]), getLeadsByListId });
+
+      const ids = (await createAskCrmLeadLoader(d)('owner', { limit: 500 })).map((l) => l.leadId);
+      expect(ids).toHaveLength(500);
+      expect(new Set(ids).size).toBe(500);
+      expect(ids[200]).toBe('small0');
+      expect(ids).toContain('big498');
+
+      lists.big = lists.big.slice(0, 206);
+      const all = (await createAskCrmLeadLoader(d)('owner', { limit: 500 })).map((l) => l.leadId);
+      expect(all).toHaveLength(207);
+      expect(all).toContain('big205');
+    });
+
     it('falls back to stored signals when a getUserByEmail lookup rejects, and logs once per batch', async () => {
       const d = deps({
         getLeadsByListId: jest.fn().mockResolvedValue({ items: [stored('l1', 'a@example.com'), stored('l2', 'b@example.com')] }),
