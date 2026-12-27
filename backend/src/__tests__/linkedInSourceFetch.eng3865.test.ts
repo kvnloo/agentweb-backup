@@ -133,6 +133,31 @@ describe('the proxy of the browser', () => {
     } finally { proxy.close(); }
   });
 
+  it('ends open tunnels when it is closed, and opens none after that', async () => {
+    let answerDns = () => undefined as void;
+    const asked = { count: 0 };
+    const proxy = await startPublicOnlyProxy(async (url) => {
+      asked.count += 1;
+      if (url.includes('slow')) await new Promise<void>((resolve) => { answerDns = resolve; });
+      return { hostname: 'x', address: '127.0.0.1', family: 4 };
+    });
+    const connected = jest.fn();
+    site.on('connection', connected);
+    const open = (target: string) => {
+      const socket = net.connect(portOf(proxy), '127.0.0.1', () => socket.write(`CONNECT ${target} HTTP/1.1\r\n\r\n`));
+      return { ready: new Promise((resolve) => socket.once('data', resolve)), closed: new Promise((resolve) => socket.on('error', () => undefined).once('close', resolve)) };
+    };
+    const tunnelled = open(`public.example:${sitePort}`);
+    await tunnelled.ready;
+    const waiting = open(`slow.example:${sitePort}`);
+    while (asked.count < 2) await new Promise((resolve) => setTimeout(resolve, 5));
+    proxy.close();
+    await Promise.all([tunnelled.closed, waiting.closed]);
+    answerDns();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(connected).toHaveBeenCalledTimes(1);
+  });
+
   it('passes a public page and a tunnel on, to the address that was checked', async () => {
     const proxy = await startPublicOnlyProxy(async (url) => ({ hostname: new URL(url).hostname, address: '127.0.0.1', family: 4 }));
     try {
