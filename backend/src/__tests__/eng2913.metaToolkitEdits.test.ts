@@ -173,6 +173,7 @@ describe('ENG-2913 post-launch edits', () => {
       [{ end_time: start_time }, { start_time: '2027-01-10T09:00:00Z' }],
       [{ start_time }, { end_time: '2027-01-05T09:00:00Z' }],
       [{ start_time }, { end_time: '2027-01-10T10:00:00+0200' }],
+      [{ start_time }, { end_time: '1969-12-31T00:00:00Z' }],
     ];
     for (const [prior, params] of refused) {
       const { deps, answer } = update(prior, params);
