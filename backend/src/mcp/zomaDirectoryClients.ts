@@ -5,7 +5,7 @@
  * neutral (zomaBilling.ts restrictsInChatSelling). Claude's directory rules do not, so a Claude caller
  * keeps today's text, as does every other client; it is still detected for funnel dimensions.
  *
- * Recognised the same way as a Databricks caller (zomaDatabricksReadOnly.ts): from the redirect URIs
+ * Recognised the same way as a Databricks caller (zomaDatabricksOrigin.ts): from the redirect URIs
  * the client registered through DCR. Only the exact callbacks each platform documents count:
  *   - Claude (claude.ai web, Desktop, mobile, Cowork): https://claude.ai/api/mcp/auth_callback
  *     (https://claude.com/api/mcp/auth_callback is accepted too, in case the same callback is
@@ -17,6 +17,14 @@
  */
 
 export type ZomaDirectoryClient = 'claude' | 'chatgpt';
+
+/**
+ * App directories whose review of Zoma is still open. Tools added after the submission (LinkedIn Ads, Meta product
+ * catalogs) are held back from callers connected from them, so the reviewers see the tool list they scanned. Every
+ * other client (Claude Code, Cursor, Codex, Copilot, Databricks, Zoma tokens) gets them. Remove a directory once its
+ * verdict is in. Claude directory: submitted 2026-12-14. ChatGPT app directory: submitted 2026-12-16.
+ */
+export const DIRECTORIES_IN_REVIEW: ReadonlySet<ZomaDirectoryClient> = new Set<ZomaDirectoryClient>(['claude', 'chatgpt']);
 
 const CLAUDE_HOSTS = new Set(['claude.ai', 'claude.com']);
 const CLAUDE_CALLBACK_PATH = '/api/mcp/auth_callback';
@@ -39,7 +47,8 @@ export function directoryClientOfRedirectUri(uri: string): ZomaDirectoryClient |
   const url = parseHttps(uri);
   if (!url) return undefined;
   const host = url.hostname.toLowerCase();
-  const path = url.pathname.replace(/\/+$/, '');
+  // The lookbehind keeps this fast on a very long run of slashes (ENG-3768); the client chose this address itself.
+  const path = url.pathname.replace(/(?<!\/)\/+$/, '');
   if (CLAUDE_HOSTS.has(host) && path === CLAUDE_CALLBACK_PATH) return 'claude';
   if (host === CHATGPT_HOST && (path === CHATGPT_STABLE_PATH || CHATGPT_CALLBACK_PATH.test(path))) return 'chatgpt';
   return undefined;

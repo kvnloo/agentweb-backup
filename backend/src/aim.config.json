@@ -1,0 +1,7 @@
+{
+  "platform": "https://app.csuite.is",
+  "company": "agentweb",
+  "log_dir": "./aim-log",
+  "paths": ["web", "api", "cli", "mcp", "agent"],
+  "mode": "live"
+}

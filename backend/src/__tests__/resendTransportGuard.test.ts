@@ -99,10 +99,10 @@ describe('ENG-1112: the Resend transport is unreachable from tests', () => {
   it('blocks the domain-management calls too, not just sends', async () => {
     const { resendService } = await import('../services/resendService');
 
-    // These helpers swallow to null/[] by design (legacy contract), so assert on the
-    // absence of traffic rather than on a thrown error.
+    // createDomain swallows to null by design (legacy contract), so assert on the
+    // absence of traffic rather than on a thrown error. listDomains throws (ENG-3401).
     await expect(resendService.createDomain('example.com')).resolves.toBeNull();
-    await expect(resendService.listDomains()).resolves.toEqual([]);
+    await expect(resendService.listDomains()).rejects.toThrow(/real SDK was reached via Resend\.get\(\)/);
 
     expect(attemptedFetches).toEqual([]);
   });

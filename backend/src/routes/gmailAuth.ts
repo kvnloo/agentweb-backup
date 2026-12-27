@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import { getGmailConfig } from '../config/integrations';
 import { createAccount } from '../services/connectedAccountsDb';
+import { wakeHeldForDetached } from '../services/mailboxReconnectWake';
 import { redactAccountSecrets } from '../utils/accountSecretRedaction';
 import { authenticateToken } from '../middleware/auth';
 import { getJwtSecret } from '../config/jwt';
@@ -223,6 +224,10 @@ router.post('/connect', authenticateToken, async (req: any, res) => {
         granted_scopes: tokens.granted_scopes,
       },
     });
+
+    // ENG-3401 (B2): the new token is saved: leads held because this mailbox could not be read are looked at on the next tick (detached; never fails the
+    // connection). Only here: /finalize keeps the token in a one-time session, and nothing can read the mailbox with it until this save.
+    wakeHeldForDetached(userId, 'gmail', account.account_id);
 
     res.json({ success: true, account: redactAccountSecrets(account) });
   } catch (error: any) {

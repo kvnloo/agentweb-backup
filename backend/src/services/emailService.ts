@@ -1,14 +1,23 @@
 import { ZOMA_EMAIL_STYLE as Z, zomaEmail, zomaEmailButton } from './zomaBrandKit';
 import dotenv from 'dotenv';
 import { isSuppressedSendResult } from '../utils/nonProdEmailGuard';
+import { CALLER_URL_MAX_TEXT_BYTES, fetchCallerUrlText } from '../utils/callerUrlFetch';
 
 import { resendService } from './resendService';
 import { deriveBlockedByCost } from './tokenUsageService';
 import { RESEND_SYSTEM_EMAIL, RESEND_SYSTEM_NAME } from '../config';
 import { chatbotDb } from './chatbotService';
 import { userDb } from './db';
+import { taskCustomFromLine } from './senderAddressPolicy';
 import { reportContainsCrossAccountData, messagesReferenceCrossAccountTool, resolveAuthorizedReportRecipients, recordReportDeliveryState, deliveryEnforcementEnabled, logShadowDecision, recipientScopingEnabled } from './scheduledReportAccess';
 import { evaluateRunForRecipient, extractRunScope } from './scheduledReportScope';
+
+/**
+ * The HTML report of a task run, for its email. The address can come from text the user chose (ENG-3870), so only a public address is
+ * opened, within a size and a time limit. Throws on any failure, a 404 included.
+ */
+const fetchTaskReportHtml = (url: string, userId: string): Promise<string> =>
+  fetchCallerUrlText(url, { tool: 'task_execution_email', userId, maxBytes: CALLER_URL_MAX_TEXT_BYTES });
 
 /** Resolve `fallback` when `p` takes longer than `ms` or rejects; never rejects, never leaves a timer running. */
 function withTimeout<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
@@ -676,20 +685,11 @@ Unsubscribe from future updates: ${customerFrontendUrl}/unsubscribe?taskId=${tas
 
       const subject = `Welcome! You've subscribed to ${taskName}`;
 
-      // Determine email sender configuration: task-level -> account-level -> system default
-      let emailSender = task.emailSender;
-      let fromName = task.fromName;
-
-      // If task doesn't have custom email sender, use account-level configuration
-      if (!emailSender || !fromName) {
-        if (user.emailDomain && user.defaultSenderUsername && user.fromName) {
-          emailSender = `${user.defaultSenderUsername}@${user.emailDomain}`;
-          fromName = user.fromName;
-        }
-      }
-
-      const hasCustomSender = Boolean(emailSender && fromName);
-      const from = hasCustomSender ? `${fromName} <${emailSender}>` : SYSTEM_FROM;
+      // Sender: task-level -> account-level -> system default. ENG-3401: a custom sender is used only when its address is on one of the
+      // owner's own sending domains (taskCustomFromLine); otherwise the system address.
+      const customFrom = await taskCustomFromLine(task, user);
+      const hasCustomSender = customFrom !== null;
+      const from = customFrom ?? SYSTEM_FROM;
       const resendResult = await resendService.sendEmail({
         from,
         to: email,
@@ -721,16 +721,11 @@ Unsubscribe from future updates: ${customerFrontendUrl}/unsubscribe?taskId=${tas
       // The task name is chosen by the task's owner and this goes to an address the owner does not control: keep the subject short and on one line.
       const subjectName = String(taskName).replace(/[\r\n]+/g, ' ').trim().slice(0, 80) || 'this task';
 
-      let emailSender = task.emailSender;
-      let fromName = task.fromName;
-      if (!emailSender || !fromName) {
-        if (user.emailDomain && user.defaultSenderUsername && user.fromName) {
-          emailSender = `${user.defaultSenderUsername}@${user.emailDomain}`;
-          fromName = user.fromName;
-        }
-      }
-      const hasCustomSender = Boolean(emailSender && fromName);
-      const from = hasCustomSender ? `${fromName} <${emailSender}>` : SYSTEM_FROM;
+      // Sender: task-level -> account-level -> system default. ENG-3401: a custom sender is used only when its address is on one of the
+      // owner's own sending domains (taskCustomFromLine); otherwise the system address.
+      const customFrom = await taskCustomFromLine(task, user);
+      const hasCustomSender = customFrom !== null;
+      const from = customFrom ?? SYSTEM_FROM;
       // The owner's task name is shown only when the mail goes out from the owner's own sender. From the system address it would be text written
       // by an account owner, sent to strangers under AgentWeb's name.
       const forTask = hasCustomSender;
@@ -890,34 +885,25 @@ If it wasn't you, ignore this email: you won't be subscribed and you won't recei
         for (const file of execution.result_files) {
           if ((file.is_html || file.view_type === 'html') && file.url) {
             try {
-              // Import fetch
-              const fetch = require('node-fetch');
-              const response = await fetch(file.url);
+              const fetchedHtmlContent = await fetchTaskReportHtml(file.url, task.userId);
 
-              if (response.ok) {
-                const fetchedHtmlContent = await response.text();
-
-                if (task.sendHtmlReportOnly) {
-                  // For sendHTMLReportOnly, use raw HTML content without enhancement
-                  htmlContentFromFile = fetchedHtmlContent;
-                } else {
-                  // For regular emails, wrap with html-result div
-                  htmlContentFromFile = `
-                  <div class="html-result">
-                    ${fetchedHtmlContent}
-                  </div>
-                `;
-                }
-
-                htmlContentUrl = file.url; // Capture the URL for email history
-                console.log(`Successfully fetched HTML content from ${file.url}`);
-                break; // Use the first HTML file found
+              if (task.sendHtmlReportOnly) {
+                // For sendHTMLReportOnly, use raw HTML content without enhancement
+                htmlContentFromFile = fetchedHtmlContent;
               } else {
-                console.error(`Failed to fetch HTML content from ${file.url}: ${response.statusText}`);
-                // Don't set htmlContentFromFile for errors
+                // For regular emails, wrap with html-result div
+                htmlContentFromFile = `
+                <div class="html-result">
+                  ${fetchedHtmlContent}
+                </div>
+              `;
               }
+
+              htmlContentUrl = file.url; // Capture the URL for email history
+              console.log(`Successfully fetched HTML content from ${file.url}`);
+              break; // Use the first HTML file found
             } catch (error) {
-              console.error(`Error fetching HTML content from ${file.url}:`, error);
+              console.error(`Error fetching HTML content from ${file.url}:`, String((error as Error)?.message ?? error).slice(0, 200));
               // Don't set htmlContentFromFile for errors
             }
             break; // Process only the first HTML file found
@@ -950,20 +936,11 @@ If it wasn't you, ignore this email: you won't be subscribed and you won't recei
           const subject = `${task.name} - ${currentDate}`;
           const text = `Task Report: ${task.name}\n\nView the HTML report in the email body.${!task.sendHtmlReportOnly ? `\n\nManage task and history at: ${customerFrontendUrl}/tasks/${task.taskId}` : ''}`;
 
-          // Determine email sender configuration: task-level -> account-level -> system default
-          let emailSender = task.emailSender;
-          let fromName = task.fromName;
-
-          // If task doesn't have custom email sender, use account-level configuration
-          if (!emailSender || !fromName) {
-            if (user.emailDomain && user.defaultSenderUsername && user.fromName) {
-              emailSender = `${user.defaultSenderUsername}@${user.emailDomain}`;
-              fromName = user.fromName;
-            }
-          }
-
-          const hasCustomSender = Boolean(emailSender && fromName);
-          const from = hasCustomSender ? `${fromName} <${emailSender}>` : SYSTEM_FROM;
+          // Sender: task-level -> account-level -> system default. ENG-3401: a custom sender is used only when its address is on one of the
+          // owner's own sending domains (taskCustomFromLine); otherwise the system address.
+          const customFrom = await taskCustomFromLine(task, user);
+          const hasCustomSender = customFrom !== null;
+          const from = customFrom ?? SYSTEM_FROM;
           const resendResult = await resendService.sendEmail({
             from,
             to: toEmail,
@@ -1028,32 +1005,18 @@ If it wasn't you, ignore this email: you won't be subscribed and you won't recei
         for (const file of execution.result_files) {
           if ((file.is_html || file.view_type === 'html') && file.url) {
             try {
-              // Import fetch
-              const fetch = require('node-fetch');
-              const response = await fetch(file.url);
-
-              if (response.ok) {
-                const fetchedHtmlContent = await response.text();
-                htmlContentFromFile = `
-                <div class="html-result">
-                  <h3>HTML Result File:</h3>
-                  ${fetchedHtmlContent}
-                </div>
-              `;
-                htmlContentUrl = file.url; // Capture the URL for email history
-                console.log(`Successfully fetched HTML content from ${file.url}`);
-                break; // Use the first HTML file found
-              } else {
-                console.error(`Failed to fetch HTML content from ${file.url}: ${response.statusText}`);
-                htmlContentFromFile = `
-                <div class="html-result">
-                  <h3>HTML Result File:</h3>
-                  <p><i>Error fetching HTML content: ${response.statusText}</i></p>
-                </div>
-              `;
-              }
+              const fetchedHtmlContent = await fetchTaskReportHtml(file.url, task.userId);
+              htmlContentFromFile = `
+              <div class="html-result">
+                <h3>HTML Result File:</h3>
+                ${fetchedHtmlContent}
+              </div>
+            `;
+              htmlContentUrl = file.url; // Capture the URL for email history
+              console.log(`Successfully fetched HTML content from ${file.url}`);
+              break; // Use the first HTML file found
             } catch (error) {
-              console.error(`Error fetching HTML content from ${file.url}:`, error);
+              console.error(`Error fetching HTML content from ${file.url}:`, String((error as Error)?.message ?? error).slice(0, 200));
               htmlContentFromFile = `
               <div class="html-result">
                 <h3>HTML Result File:</h3>
@@ -1132,20 +1095,11 @@ If it wasn't you, ignore this email: you won't be subscribed and you won't recei
       const subject = `AgentWeb - Task Run Results: ${task.name}`;
       const text = `Task: ${task.name}\nStatus: ${execution.status.toUpperCase()}${!task.sendHtmlReportOnly ? `\nManage task and history at: ${customerFrontendUrl}/tasks/${task.taskId}` : ''}`;
 
-      // Determine email sender configuration: task-level -> account-level -> system default
-      let emailSender = task.emailSender;
-      let fromName = task.fromName;
-
-      // If task doesn't have custom email sender, use account-level configuration
-      if (!emailSender || !fromName) {
-        if (user.emailDomain && user.defaultSenderUsername && user.fromName) {
-          emailSender = `${user.defaultSenderUsername}@${user.emailDomain}`;
-          fromName = user.fromName;
-        }
-      }
-
-      const hasCustomSender = Boolean(emailSender && fromName);
-      const from = hasCustomSender ? `${fromName} <${emailSender}>` : SYSTEM_FROM;
+      // Sender: task-level -> account-level -> system default. ENG-3401: a custom sender is used only when its address is on one of the
+      // owner's own sending domains (taskCustomFromLine); otherwise the system address.
+      const customFrom = await taskCustomFromLine(task, user);
+      const hasCustomSender = customFrom !== null;
+      const from = customFrom ?? SYSTEM_FROM;
       const resendResult = await resendService.sendEmail({
         from,
         to: toEmail,
@@ -3415,10 +3369,10 @@ View Session: ${sessionUrl}`;
     message: string,
     context?: Record<string, any>,
     trackerUrl?: string
-  ) {
+  ): Promise<'filed' | 'emailed' | 'failed' | 'suppressed'> {
     if (process.env.NODE_ENV !== 'production') {
       console.log(`[DEV] Suppressed oncall alert: ${subject}`);
-      return;
+      return 'suppressed';
     }
     try {
       const oncallEmails = await getAlertEmails('oncall_emails', ['ruiw@agentweb.pro']);
@@ -3453,7 +3407,7 @@ View Session: ${sessionUrl}`;
       // noise, not actionable. Email only when filing failed, so nothing is silently lost.
       if (resolvedTrackerUrl) {
         console.log(`Oncall alert tracked, email skipped: ${resolvedTrackerUrl}`);
-        return;
+        return 'filed';
       }
 
       let html: string;
@@ -3524,11 +3478,13 @@ ${context ? Object.entries(context).map(([key, value]) => `${key}: ${typeof valu
         `.trim();
       }
 
-      await this.sendEmail(oncallEmails, `[${envLabel}] ${subject}`, text, html);
+      const outcome = await this.sendEmail(oncallEmails, `[${envLabel}] ${subject}`, text, html);
       console.log(`Oncall alert sent to: ${oncallEmails.join(', ')}`);
+      return outcome === 'sent' ? 'emailed' : 'failed'; // 'suppressed' and 'failed' both mean nobody got it
     } catch (error) {
       console.error('Error sending oncall alert:', error);
       // Don't throw - alert failure shouldn't break the main flow
+      return 'failed';
     }
   }
 }; 

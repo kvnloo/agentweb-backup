@@ -4,10 +4,12 @@
  *
  * Built from the chat rows (AW-ChatSessions.workPlan + AW-ChatMessages), not the spine: the spine
  * has no arguments or results. Read-only and bounded: every text field is capped and redacted
- * (secret-named keys in arguments; credentials, secret key/value pairs and opaque tokens in text),
+ * (secret-named keys in arguments; credentials, secret key/value pairs and opaque tokens in text;
+ * what a browser tool typed into a page, in that call's arguments, result and error),
  * and the model's reasoning and memory telemetry are never included.
  */
 
+import { isBrowserTypingTool, maskBrowserTypedValues } from '../utils/browserTypedValues';
 import { cutWithoutSplittingPair } from '../utils/surrogateSafeCut';
 import { SECRET_KEY_PATTERN } from '../loops/instances/agent-mode/runRecorder';
 
@@ -332,8 +334,10 @@ function buildCalls(messages: NormalizedMessage[]): { calls: AgentRunTraceCall[]
     const metaError = errorText(m?.error);
     const resultIsError = !!result && (TOOL_ERROR_PREFIX.test(result.content) || (tc.name === STEP_STATUS_TOOL && STATUS_REFUSED.test(result.content)));
     const status: TraceCallStatus = metaError || resultIsError ? 'failed' : result ? 'succeeded' : 'no_result';
-    const args = redactedArgs(tc.arguments);
-    const shownResult = result ? capRedacted(result.content, resultCap) : undefined;
+    const args = redactedArgs(tc.name, tc.arguments);
+    // The length and the cut describe the text shown: a mask can be longer than the value it replaces.
+    const maskedResult = result ? args.maskText(result.content) : undefined;
+    const shownResult = maskedResult !== undefined ? capRedacted(maskedResult, resultCap) : undefined;
     const error = metaError ?? (resultIsError ? reasonOf(result!.content) : undefined);
     return {
       id: tc.id,
@@ -346,9 +350,9 @@ function buildCalls(messages: NormalizedMessage[]): { calls: AgentRunTraceCall[]
       ...(typeof m?.duration === 'number' ? { durationMs: m.duration } : {}),
       ...(result?.ts ? { endedAt: result.ts } : {}),
       ...(shownResult ? { result: shownResult.text } : {}),
-      resultChars: result?.content.length ?? 0,
+      resultChars: maskedResult?.length ?? 0,
       resultTruncated: shownResult?.truncated ?? false,
-      ...(error ? { error: capRedacted(error, TRACE_LIMITS.errorChars).text } : {}),
+      ...(error ? { error: capRedacted(args.maskText(error), TRACE_LIMITS.errorChars).text } : {}),
     };
   });
 
@@ -468,25 +472,39 @@ function usageOf(messages: NormalizedMessage[]): Pick<AgentRunTrace, 'usage'> {
   return any ? { usage: { promptTokens: prompt, completionTokens: completion, estimatedCostUsd: Math.round(cost * 1e6) / 1e6 } } : {};
 }
 
-/** Arguments as redacted JSON (secret-named keys masked at any depth) plus a one-line preview. */
-function redactedArgs(raw: string): { json: string; preview: string; truncated: boolean } {
+/**
+ * Arguments as redacted JSON (secret-named keys masked at any depth) plus a one-line preview.
+ * `maskText` removes what a browser tool typed from the call's result and error (ENG-3576); it has
+ * to run before they are cut, because half a password no longer matches.
+ */
+function redactedArgs(toolName: string, raw: string): { json: string; preview: string; truncated: boolean; maskText: (text: string) => string } {
   let json: string;
   let preview: string;
+  let maskText: (text: string) => string;
+  let parsed: unknown;
   try {
-    const redacted = JSON.parse(JSON.stringify(JSON.parse(raw || '{}'), (key, value) => (key && isSecretKey(key) ? '[redacted]' : value)));
+    parsed = JSON.parse(raw || '{}');
+    const masked = maskBrowserTypedValues(toolName, parsed);
+    maskText = masked.maskText;
+    const redacted = JSON.parse(JSON.stringify(masked.args, (key, value) => (key && isSecretKey(key) ? '[redacted]' : value)));
     json = JSON.stringify(redacted, null, 2);
     preview = redacted && typeof redacted === 'object' && !Array.isArray(redacted)
       ? Object.entries(redacted).map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`).join(' ')
       : json;
   } catch {
-    json = raw;
-    preview = raw;
+    // Not valid JSON: a typing tool's arguments are hidden whole, and so is the part the parser's message quotes.
+    // Valid but too deeply nested to mask: what was typed is unknown, so the result and error are hidden whole too.
+    const typing = isBrowserTypingTool(toolName);
+    json = typing ? '[redacted]' : raw;
+    preview = json;
+    maskText = typing && parsed !== undefined ? () => '[redacted]' : maskBrowserTypedValues(toolName, undefined).maskText;
   }
   const capped = capRedacted(json, TRACE_LIMITS.argsJsonChars);
   return {
     json: capped.text,
     preview: capRedacted(preview.replace(/\s+/g, ' ').trim(), TRACE_LIMITS.argsPreviewChars).text,
     truncated: capped.truncated,
+    maskText,
   };
 }
 

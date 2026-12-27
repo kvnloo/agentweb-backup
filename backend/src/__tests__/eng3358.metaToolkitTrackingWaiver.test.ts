@@ -70,6 +70,8 @@ describe('Meta Toolkit preview states the tracking outcome', () => {
     const deps = makeDeps(blocked);
     const res: any = await executeMetaToolkitWrite('u1', activate, deps);
     expect(res.preview).toContain('TRACKING CHECK WILL BE WAIVED');
+    // The reason text can tell Emma users to use a tracking-check override; for Zoma the approval is that override.
+    expect(res.preview).toContain('Approving it is the tracking-check override the reason below may mention');
     expect(res.preview).toContain(BLOCK);
     expect(deps.trackingCheck).toBeDefined();
     expect(deps.dispatch).not.toHaveBeenCalled();

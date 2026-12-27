@@ -662,4 +662,22 @@ describe('AgentModeService - extractMinimalToolResult', () => {
     });
   });
 
+  describe('pause_outreach result extraction (ENG-3401)', () => {
+    const run = (r: any) => (agentModeService as any).extractMinimalToolResult(r, 'pause_outreach');
+    it('keeps success so the portal can refresh its banner', () => {
+      expect(run({ success: true, message: 'Outreach is now paused for this account: ...' })).toEqual({ success: true });
+    });
+    it('keeps alreadyPaused', () => {
+      expect(run({ success: true, alreadyPaused: true, message: 'x' })).toEqual({ success: true, alreadyPaused: true });
+    });
+    it('a refusal is not a success', () => {
+      expect(run({ success: false, blocked: true, error: 'Not available in a shared session.' }))
+        .toEqual({ success: false, blocked: true, error: 'Not available in a shared session.' });
+      expect(run({ success: false, error: 'Give a reason: say why outreach is being paused.' }).success).toBe(false);
+    });
+    it('a missing or odd result is not a success', () => {
+      expect(run(undefined)).toEqual({ success: false });
+      expect(run({ success: 'true' })).toEqual({ success: false });
+    });
+  });
 });

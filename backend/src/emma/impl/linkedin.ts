@@ -1310,6 +1310,18 @@ export async function linkedinOutreach(
   const lapsedList = await lapsedListSendRefusal(userId, action, args.list_id, account_id);
   if (lapsedList) return lapsedList;
 
+  // ENG-3401: a send to a CRM lead (list_id + lead_id, or found by profile_url) is refused when the lead is do-not-contact or replied to our outreach; while that
+  // setting stops anybody, a send by provider id alone is refused too (nobody to look up).
+  if (action === 'send-invite' || action === 'send-message' || action === 'send-inmail') {
+    // ENG-3401: the account-level outreach pause stops every LinkedIn invitation, message and InMail while it is on (asked first: it needs no lookup).
+    const { outreachPauseRefusal } = await import('../../services/outreachPause');
+    const paused = await outreachPauseRefusal([userId]);
+    if (paused) return { success: false, blocked: true, code: paused.code, error: paused.message };
+    const { linkedInLeadRefusal } = await import('../../services/outreachStop');
+    const refusal = await linkedInLeadRefusal(userId, args.list_id, args.lead_id, profile_url);
+    if (refusal) return refusal;
+  }
+
   // Write actions must use an account that is either owned by the calling user or
   // explicitly shared with the org (sharedWithOrg: true). This prevents an LLM from
   // reusing a shared enrichment account_id from a prior get-profile call.

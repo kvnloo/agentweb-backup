@@ -242,6 +242,14 @@ export async function assertPublicHostname(rawUrl: string): Promise<void> {
   await resolvePinnedPublicAddress(rawUrl);
 }
 
+/** The `lookup` of an axios request that connects to the address that was checked, instead of asking DNS again. */
+export function pinnedLookup(pinned: { address: string; family: number }) {
+  return (_hostname: string, options: any, callback: any) => {
+    if (typeof options === 'function') callback = options;
+    callback(null, pinned.address, pinned.family);
+  };
+}
+
 /** Minimal response shape shared by the injected and real HTTP transports. */
 export interface HttpResponseLike {
   status: number;
@@ -257,6 +265,8 @@ export interface RedirectFetchDeps {
     timeoutMs: number,
     maxBytes: number
   ) => Promise<HttpResponseLike>;
+  /** Request headers for the real transport, sent on every hop. Never put a credential here: a redirect can lead to another host. */
+  headers?: Record<string, string>;
 }
 
 export const DEFAULT_MAX_REDIRECTS = 5;
@@ -302,7 +312,7 @@ export async function fetchBufferFollowingRedirects(
   maxBytes: number = DEFAULT_MAX_IMAGE_BYTES
 ): Promise<{ buffer: Buffer; contentType: string; finalUrl: string }> {
   const resolvePinned = deps.resolvePinned ?? resolvePinnedPublicAddress;
-  const request = deps.request ?? defaultPinnedRequest;
+  const request = deps.request ?? ((u, pinned, ms, max) => defaultPinnedRequest(u, pinned, ms, max, deps.headers));
 
   // timeoutMs bounds the WHOLE fetch, not each hop. Per-hop it would multiply by
   // the redirect limit (6 hops x 30s = 180s), and this download runs OUTSIDE
@@ -363,11 +373,13 @@ async function defaultPinnedRequest(
   url: string,
   pinned: { address: string; family: number },
   timeoutMs: number,
-  maxBytes: number
+  maxBytes: number,
+  headers?: Record<string, string>
 ): Promise<HttpResponseLike> {
   const axios = (await import('axios')).default;
   return axios.get(url, {
     responseType: 'arraybuffer',
+    ...(headers ? { headers } : {}),
     timeout: timeoutMs,
     // axios `timeout` is a socket-idle timer on Node; the signal bounds total time, so a server
     // that trickles bytes cannot hold the call open.
@@ -380,10 +392,109 @@ async function defaultPinnedRequest(
     // hop; axios must therefore never follow one on its own.
     maxRedirects: 0,
     validateStatus: (s: number) => s >= 200 && s < 400,
-    lookup: (_hostname: string, options: any, callback: any) => {
-      if (typeof options === 'function') callback = options;
-      callback(null, pinned.address, pinned.family);
-    },
+    lookup: pinnedLookup(pinned),
+  } as any);
+}
+
+export interface PublicStream {
+  /** Declared Content-Length, when the server sent one. */
+  contentLength?: number;
+  contentType: string;
+  body: AsyncIterable<Uint8Array>;
+  /** Abort the transfer (refusals before the body is consumed). */
+  close: () => void;
+}
+
+/**
+ * ENG-3231: open a public URL as a byte STREAM (no buffering), with the same hop-by-hop pinned
+ * redirect rule as fetchBufferFollowingRedirects. A declared Content-Length above `maxBytes` is
+ * refused before the body is read; the body itself is cut off past `maxBytes`, so a server that
+ * lies about (or omits) its length still cannot push more. `timeoutMs` bounds the whole transfer;
+ * `deps.idleTimeoutMs`, when set, is how long a silent server is waited for.
+ */
+export async function openPublicStreamFollowingRedirects(
+  startUrl: string,
+  maxBytes: number,
+  timeoutMs: number = DEFAULT_TIMEOUT_MS,
+  deps: { resolvePinned?: RedirectFetchDeps['resolvePinned']; idleTimeoutMs?: number } = {},
+  maxRedirects: number = DEFAULT_MAX_REDIRECTS,
+): Promise<PublicStream> {
+  const resolvePinned = deps.resolvePinned ?? resolvePinnedPublicAddress;
+  const signal = AbortSignal.timeout(timeoutMs);
+  let url = startUrl;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const pinned = await resolvePinned(url);
+    const res = await defaultPinnedStreamRequest(url, pinned, deps.idleTimeoutMs ?? timeoutMs, signal);
+    const stream: any = res.data;
+    if (res.status >= 300 && res.status < 400) {
+      stream?.destroy?.();
+      const location = res.headers?.location ?? res.headers?.Location;
+      if (!location) throw new Error(`Redirect ${res.status} with no Location header`);
+      const next = new URL(String(location), url);
+      if (next.protocol !== 'http:' && next.protocol !== 'https:') throw new Error(`Refusing to follow non-http(s) redirect to ${next.protocol}`);
+      url = next.toString();
+      continue;
+    }
+    if (res.status < 200 || res.status >= 300) {
+      stream?.destroy?.();
+      throw new Error(`Request failed with status code ${res.status}`);
+    }
+    // We ask for identity, but a server may ignore Accept-Encoding. A compressed body would not
+    // be the file, and its length would not match what the upload declares, so refuse it.
+    const encodingHeader = res.headers?.['content-encoding'] ?? res.headers?.['Content-Encoding'];
+    if (encodingHeader !== undefined && encodingHeader !== null) {
+      const encoding = String(encodingHeader).trim().toLowerCase();
+      // S3 keeps "aws-chunked" from the upload as a header, but serves the file itself.
+      if (encoding !== 'identity' && encoding !== 'aws-chunked') {
+        stream?.destroy?.();
+        throw new Error(`Refusing response with Content-Encoding "${String(encodingHeader).trim()}": the file must be served uncompressed (identity)`);
+      }
+    }
+    const declared = Number(res.headers?.['content-length'] ?? res.headers?.['Content-Length']);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      stream?.destroy?.();
+      throw new Error(`file too large: declared ${declared} bytes exceeds the ${maxBytes}-byte limit`);
+    }
+    async function* capped(): AsyncGenerator<Uint8Array> {
+      let seen = 0;
+      for await (const chunk of stream as AsyncIterable<Uint8Array>) {
+        seen += chunk.byteLength;
+        if (seen > maxBytes) {
+          stream.destroy?.();
+          throw new Error(`file too large: more than ${maxBytes} bytes`);
+        }
+        yield chunk;
+      }
+    }
+    return {
+      ...(Number.isFinite(declared) && declared >= 0 ? { contentLength: declared } : {}),
+      contentType: String(res.headers?.['content-type'] ?? res.headers?.['Content-Type'] ?? '').split(';')[0].trim().toLowerCase(),
+      body: capped(),
+      close: () => stream?.destroy?.(),
+    };
+  }
+  throw new Error(`Too many redirects (>${maxRedirects})`);
+}
+
+/** Exported for tests (the request options); the network call itself is the boundary. */
+export async function defaultPinnedStreamRequest(
+  url: string,
+  pinned: { address: string; family: number },
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<HttpResponseLike> {
+  const axios = (await import('axios')).default;
+  return axios.get(url, {
+    responseType: 'stream',
+    timeout: timeoutMs,
+    signal,
+    maxRedirects: 0,
+    validateStatus: () => true,
+    // The bytes on the wire must be the file itself: a compressed response would not match its
+    // Content-Length once decoded, and the upload declares that length to X up front.
+    headers: { 'Accept-Encoding': 'identity' },
+    decompress: false,
+    lookup: pinnedLookup(pinned),
   } as any);
 }
 
@@ -473,10 +584,7 @@ async function defaultPinnedHeaderRequest(
     signal: AbortSignal.timeout(timeoutMs),
     maxRedirects: 0,
     validateStatus: () => true,
-    lookup: (_hostname: string, options: any, callback: any) => {
-      if (typeof options === 'function') callback = options;
-      callback(null, pinned.address, pinned.family);
-    },
+    lookup: pinnedLookup(pinned),
   } as any);
   (res.data as any)?.destroy?.();
   return { status: res.status, headers: res.headers as any };

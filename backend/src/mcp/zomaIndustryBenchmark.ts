@@ -11,7 +11,7 @@
  * no interpolation, no nearest-category substitute.
  */
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import {
   CONVERSION_KPIS,
   type ConversionKpi,
@@ -41,12 +41,12 @@ export const ZOMA_INDUSTRY_BENCHMARK_DEFINITION = {
     "Compares the connected Meta ad account's cost per acquisition (CPA) with a published industry benchmark. Read-only. " +
     'Use for "is my CPA good?", "how do my ads compare with my industry?". ' +
     'The KPI is purchases, else leads, else registrations (or kpi). Customer CPA = spend / conversions for the date range (same numbers as zoma_ads_report). ' +
-    'Pass industry when the user names it; otherwise the industry is classified from the ads\' destination website and returned so the user can correct it (call again with industry). ' +
+    'Pass industry when the user names it; otherwise it is classified from the destination links and text of the account\'s own ads (the website itself is not visited; one AI model call sees up to five short pieces of ad text and the link) and returned so the user can correct it (call again with industry). ' +
     'Every benchmark figure carries its source, year and URL. When no published figure exists for the industry and KPI the result is exactly "Industry benchmark: N/A"; never estimate one.',
   inputSchema: {
     type: 'object',
     properties: {
-      industry: { type: 'string', enum: [...BENCHMARK_INDUSTRIES], description: "The user's industry. Omit to classify it from the ads' destination website." },
+      industry: { type: 'string', enum: [...BENCHMARK_INDUSTRIES], description: "The user's industry. Omit to classify it from the destination links and text of the account's own ads." },
       kpi: { type: 'string', enum: [...CONVERSION_KPIS], description: 'The KPI to compare. Default: purchase, else lead, else registration, whichever the account records.' },
       date_preset: { type: 'string', enum: [...ZOMA_REPORT_DATE_PRESETS], description: 'Relative range in the ad account time zone. Default last_30d. Ignored when since/until are set.' },
       since: { type: 'string', description: 'Start date YYYY-MM-DD (inclusive). Needs until.' },
@@ -113,6 +113,9 @@ interface ParsedBenchmarkArgs {
 
 export function parseZomaIndustryBenchmarkArgs(args: any): ParsedBenchmarkArgs {
   const a = args && typeof args === 'object' ? args : {};
+  // ENG-3732: `campaign_id` was ignored, so the comparison covered the whole account.
+  const unused = unusedArgs(a, ['limit', ...Object.keys(ZOMA_INDUSTRY_BENCHMARK_DEFINITION.inputSchema.properties)]);
+  if (unused.length) throw new MetaToolkitRefusal(`${ZOMA_INDUSTRY_BENCHMARK_TOOL} does not accept: ${unused.slice(0, 5).join(', ')}.`);
   let industry: BenchmarkIndustry | null = null;
   if (a.industry !== undefined) {
     if (!isBenchmarkIndustry(a.industry)) throw new MetaToolkitRefusal(`industry must be one of: ${BENCHMARK_INDUSTRIES.join(', ')}.`);
@@ -233,16 +236,28 @@ const CLASSIFY_MODEL = 'gemini-3.1-flash-lite';
 const CLASSIFY_TIMEOUT_MS = 10000;
 const MAX_CREATIVES = 25;
 
+/** Every place Meta keeps the link of an ad creative (`template_data` is a catalog ad). Not filtered: a value may not be a URL. */
+export function creativeLinks(creative: any): unknown[] {
+  const spec = creative?.object_story_spec;
+  return [
+    ...[spec?.link_data, spec?.template_data].flatMap((d) => [d?.link, d?.call_to_action?.value?.link]),
+    spec?.video_data?.call_to_action?.value?.link,
+    creative?.link_url,
+    creative?.object_url,
+    ...(Array.isArray(creative?.asset_feed_spec?.link_urls) ? creative.asset_feed_spec.link_urls.map((l: any) => l?.website_url) : []),
+  ];
+}
+
 /** Destination links and copy of an account's ad creatives (from a Graph adcreatives read). */
 export function destinationsFromCreatives(creatives: any[]): { host: string | null; url: string | null; copy: string[] } {
   const urls: string[] = [];
   const copy: string[] = [];
   for (const c of creatives) {
     const spec = c?.object_story_spec ?? {};
-    for (const u of [c?.link_url, spec?.link_data?.link, spec?.video_data?.call_to_action?.value?.link, ...(Array.isArray(c?.asset_feed_spec?.link_urls) ? c.asset_feed_spec.link_urls.map((l: any) => l?.website_url) : [])]) {
+    for (const u of creativeLinks(c)) {
       if (typeof u === 'string' && /^https?:\/\//i.test(u)) urls.push(u);
     }
-    for (const t of [c?.title, c?.body, spec?.link_data?.name, spec?.link_data?.message]) {
+    for (const t of [c?.title, c?.body, spec?.link_data?.name, spec?.link_data?.message, spec?.template_data?.message]) {
       if (typeof t === 'string' && t.trim()) copy.push(t.trim().slice(0, 200));
     }
   }

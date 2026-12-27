@@ -25,6 +25,8 @@ import router from '../routes/crm';
 jest.mock('../services/emailDomainClaimService', () => ({
   ...jest.requireActual('../services/emailDomainClaimService'),
   releaseEmailDomainClaim: jest.fn().mockResolvedValue(undefined),
+  recordEmailDomainHolder: jest.fn().mockResolvedValue(undefined),
+  releaseEmailDomainHolder: jest.fn().mockResolvedValue(undefined),
 }));
 
 jest.mock('../services/db', () => ({
@@ -53,7 +55,7 @@ jest.mock('../services/db', () => ({
   subscriberDb: { getAllTaskSubscribers: jest.fn() },
   userDb: {
     getUserById: jest.fn(),
-    getUsersByEmailDomain: jest.fn(),
+    getUsersByEmailDomainAnyCase: jest.fn(),
     updateUser: jest.fn(),
   },
 }));
@@ -135,7 +137,7 @@ describe('CRM multi-domain endpoints (ENG-265)', () => {
     it('rejects a domain that collides with another account (data-integrity invariant)', async () => {
       mockRequest.body = { domain: 'taken.com' };
       (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'test-user-id', emailDomains: [] });
-      (userDb.getUsersByEmailDomain as jest.Mock).mockResolvedValue([
+      (userDb.getUsersByEmailDomainAnyCase as jest.Mock).mockResolvedValue([
         { userId: 'other-user-id', emailDomains: [{ id: 'd1', domain: 'taken.com', status: 'verified', addedAt: '2026-01-01T00:00:00.000Z' }] },
       ]);
 
@@ -156,7 +158,7 @@ describe('CRM multi-domain endpoints (ENG-265)', () => {
       await handle(mockRequest as Request, mockResponse as Response, mockNext);
 
       expect(mockResponse.status).toHaveBeenCalledWith(409);
-      expect(userDb.getUsersByEmailDomain).not.toHaveBeenCalled();
+      expect(userDb.getUsersByEmailDomainAnyCase).not.toHaveBeenCalled();
       expect(resendService.createDomain).not.toHaveBeenCalled();
     });
 
@@ -164,7 +166,7 @@ describe('CRM multi-domain endpoints (ENG-265)', () => {
       const first = { id: 'd1', domain: 'first.com', status: 'verified', addedAt: '2026-01-01T00:00:00.000Z' };
       mockRequest.body = { domain: 'second.com' };
       (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'test-user-id', emailDomains: [first] });
-      (userDb.getUsersByEmailDomain as jest.Mock).mockResolvedValue([]);
+      (userDb.getUsersByEmailDomainAnyCase as jest.Mock).mockResolvedValue([]);
       (resendService.listDomains as jest.Mock).mockResolvedValue([]);
       (resendService.createDomain as jest.Mock).mockResolvedValue({
         id: 'd2', name: 'second.com', status: 'not_started', records: [],
@@ -194,7 +196,7 @@ describe('CRM multi-domain endpoints (ENG-265)', () => {
       (userDb.getUserById as jest.Mock)
         .mockResolvedValueOnce({ userId: 'test-user-id', emailDomains: [first] })
         .mockResolvedValueOnce({ userId: 'test-user-id', emailDomains: [first, racedIn] });
-      (userDb.getUsersByEmailDomain as jest.Mock).mockResolvedValue([]);
+      (userDb.getUsersByEmailDomainAnyCase as jest.Mock).mockResolvedValue([]);
       (resendService.listDomains as jest.Mock).mockResolvedValue([]);
       (resendService.createDomain as jest.Mock).mockResolvedValue({
         id: 'd2', name: 'second.com', status: 'not_started', records: [],
@@ -239,7 +241,7 @@ describe('CRM multi-domain endpoints (ENG-265)', () => {
       (userDb.getUserById as jest.Mock)
         .mockResolvedValueOnce({ userId: 'test-user-id', emailDomains: nineteen })
         .mockResolvedValueOnce({ userId: 'test-user-id', emailDomains: twenty });
-      (userDb.getUsersByEmailDomain as jest.Mock).mockResolvedValue([]);
+      (userDb.getUsersByEmailDomainAnyCase as jest.Mock).mockResolvedValue([]);
       (resendService.listDomains as jest.Mock).mockResolvedValue([]);
       (resendService.createDomain as jest.Mock).mockResolvedValue({
         id: 'd-new', name: 'onemore.com', status: 'not_started', records: [],
@@ -270,7 +272,7 @@ describe('CRM multi-domain endpoints (ENG-265)', () => {
       (userDb.getUserById as jest.Mock)
         .mockResolvedValueOnce({ userId: 'test-user-id', emailDomains: eighteen, emailDomain: 'legacy.com', resendDomainId: 'legacy-id' })
         .mockResolvedValueOnce({ userId: 'test-user-id', emailDomains: nineteenStored, emailDomain: 'legacy.com', resendDomainId: 'legacy-id' });
-      (userDb.getUsersByEmailDomain as jest.Mock).mockResolvedValue([]);
+      (userDb.getUsersByEmailDomainAnyCase as jest.Mock).mockResolvedValue([]);
       (resendService.listDomains as jest.Mock).mockResolvedValue([]);
       (resendService.createDomain as jest.Mock).mockResolvedValue({
         id: 'd-new', name: 'onemore.com', status: 'not_started', records: [],
@@ -294,7 +296,7 @@ describe('CRM multi-domain endpoints (ENG-265)', () => {
       (userDb.getUserById as jest.Mock).mockResolvedValue({
         userId: 'test-user-id', emailDomain: 'legacy.com', resendDomainId: 'legacy-id',
       });
-      (userDb.getUsersByEmailDomain as jest.Mock).mockResolvedValue([]);
+      (userDb.getUsersByEmailDomainAnyCase as jest.Mock).mockResolvedValue([]);
       (resendService.listDomains as jest.Mock).mockResolvedValue([]);
       (resendService.createDomain as jest.Mock).mockResolvedValue({
         id: 'd2', name: 'second.com', status: 'not_started', records: [],

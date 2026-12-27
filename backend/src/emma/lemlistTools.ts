@@ -4,7 +4,7 @@ import { getLemlistAccountService, getLemlistPushService } from '../services/lem
 import * as gate from '../services/lemlistApprovalGate';
 import { isLooseningReplyChange, LEMLIST_DISABLED_MESSAGE, LEMLIST_LOOSENING_BLOCKED_MESSAGE, lemlistEnabled, lemlistPushEnabled } from '../services/lemlistFlags';
 import {
-  lemlistCampaignArg, lemlistPreviewSummary, lemlistPushArgs, onlyKeys, optionalAccountId, replySettingsChangeArg, unwrapLemlist,
+  LAUNCH_NOTES, lemlistCampaignArg, lemlistPreviewSummary, lemlistPushArgs, onlyKeys, optionalAccountId, replySettingsChangeArg, unwrapLemlist,
 } from '../services/lemlistToolShared';
 
 /**
@@ -140,7 +140,7 @@ emmaToolRegistry.register({
   name: 'get_lemlist_campaign_reply_settings',
   definition: {
     name: 'get_lemlist_campaign_reply_settings',
-    description: "How one of the user's Lemlist campaigns handles replies: what happens to a contact who replies (continue, pause or stop), whether Lemlist's out-of-office detection is on, and whether the emails carry an unsubscribe link. Read only.",
+    description: "How one of the user's Lemlist campaigns handles replies: what happens to a contact who replies (continue, pause or stop), whether Lemlist's out-of-office detection is on, whether the emails carry an unsubscribe link, and whether added contacts launch by themselves (autoReview false: they wait). Read only.",
     inputSchema: { type: 'object', properties: { campaignId: CAMPAIGN_ID, accountId: ACCOUNT_ID }, required: ['campaignId'], additionalProperties: false },
   },
   execute: async (args: unknown, context?: ToolContext) => {
@@ -219,7 +219,7 @@ emmaToolRegistry.register({
   name: 'start_lemlist_push',
   definition: {
     name: 'start_lemlist_push',
-    description: "Add contacts from a CRM list to one of the user's Lemlist campaigns. Lemlist then emails them from the customer's own mailboxes; this only adds the contacts. Real people are emailed, so the user approves on a card built from the live numbers: this tool first stops and shows that card, and adds nothing until the user clicks approve. Then call it again with the same arguments (it previews again; if anything changed, a new card is shown). Run preview_lemlist_push first. Contacts already pushed to the campaign are never added twice, contacts already in another Lemlist campaign are skipped (the result counts them as alreadyInOtherCampaign), and contacts with no value for a variable the campaign's emails use are left out (skipped as missing_<field>).",
+    description: "Add contacts from a CRM list to one of the user's Lemlist campaigns. Lemlist then emails them from the customer's own mailboxes (in a running campaign they may wait there for a manual launch; the result says so); this only adds the contacts. Real people are emailed, so the user approves on a card built from the live numbers: this tool first stops and shows that card, and adds nothing until the user clicks approve. Then call it again with the same arguments (it previews again; if anything changed, a new card is shown). Run preview_lemlist_push first. Contacts already pushed to the campaign are never added twice, contacts already in another Lemlist campaign are skipped (the result counts them as alreadyInOtherCampaign), and contacts with no value for a variable the campaign's emails use are left out (skipped as missing_<field>).",
     inputSchema: {
       type: 'object',
       properties: { ...PUSH_PROPERTIES, confirm: { type: 'boolean', description: 'Ignored. The user approves on the approval card, not through this argument.' } },
@@ -242,13 +242,13 @@ emmaToolRegistry.register({
       digestFor: sessionId => gate.computePushDigest({
         userId, sessionId, listId: p.listId, campaignId: p.campaignId, campaignStatus: preview.campaign.status, fingerprint: preview.fingerprint, cohort: preview.cohort.chosen,
         includeUnverified: p.includeUnverified, requiresActiveConfirmation: preview.requiresActiveConfirmation, requiresUnsubscribeAcknowledgement: preview.requiresUnsubscribeAcknowledgement,
-        requiresBlankAcknowledgement: preview.requiresBlankAcknowledgement, warnings: preview.warnings,
+        requiresBlankAcknowledgement: preview.requiresBlankAcknowledgement, warnings: preview.warnings, launchWait: preview.launchWait,
       }),
       question: kind => gate.buildPushQuestion({
         kind, listName, campaignName: preview.campaign.name, campaignStatus: preview.campaign.status, cohort: preview.cohort.chosen, eligible: preview.list.eligible, listTotal: preview.list.total,
         includeUnverified: p.includeUnverified, requiresActiveConfirmation: preview.requiresActiveConfirmation, requiresUnsubscribeAcknowledgement: preview.requiresUnsubscribeAcknowledgement,
         connection: { name: preview.connection.name, shared: preview.connection.shared },
-        skipped: preview.list.skipped, warnings: preview.warnings, requiresBlankAcknowledgement: preview.requiresBlankAcknowledgement,
+        skipped: preview.list.skipped, warnings: preview.warnings, requiresBlankAcknowledgement: preview.requiresBlankAcknowledgement, launchWait: preview.launchWait,
       }),
     });
     if (halt) return halt;
@@ -257,6 +257,6 @@ emmaToolRegistry.register({
       acknowledgements: { lawfulBasis: true, ...(preview.requiresActiveConfirmation ? { activeConfirmed: true } : {}), ...(preview.requiresUnsubscribeAcknowledgement ? { noUnsubscribeAccepted: true } : {}), ...(preview.requiresBlankAcknowledgement ? { blankFieldsAccepted: true } : {}) },
     }));
     const { ok: _ok, ...outcome } = result;
-    return { success: true, campaign: preview.campaign, ...outcome };
+    return { success: true, campaign: preview.campaign, ...outcome, ...(preview.launchWait ? { launchNote: LAUNCH_NOTES[preview.launchWait] } : {}) };
   },
 });

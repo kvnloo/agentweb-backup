@@ -178,6 +178,7 @@ async function validateLeadEmailOrThrowCredits(
   // email_validation keys without read-modify-writing the rest of customFields
   // (which would clobber concurrent user edits — see review M4).
   const validation = {
+    email: email.trim().toLowerCase(), // the address this result is for (ENG-3401): an edited lead address is then not covered by it
     status: result.status,
     confidence: result.confidence,
     isCatchAll: result.isCatchAll,

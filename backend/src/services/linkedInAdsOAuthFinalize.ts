@@ -172,6 +172,7 @@ export async function finalizeLinkedInAdsOAuth(params: { userId: string; code: s
  * unreachable) is not an answer either way, so it propagates and the connect is retried rather than guessed.
  */
 async function storedConnectionWorks(userId: string, row: ConnectedAccount, tokenDeps?: LinkedInTokenDeps): Promise<boolean> {
+  if ((row.config as { needs_reconnect?: boolean }).needs_reconnect) return false; // LinkedIn already refused this login (ENG-3517)
   try {
     await getFreshLinkedInAdsToken(userId, row, tokenDeps);
     return true;

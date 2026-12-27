@@ -122,4 +122,36 @@ describe('GET /org/:orgId/connected-accounts — Meta ads capability (ENG-3245)'
     expect(row.status).toBeUndefined();
     expect(row.ads_capable).toBeUndefined();
   });
+
+  // ENG-3506: the refresh token is still stored, so only the mark says the login is gone.
+  it.each([
+    ['google_ads', 'Disconnected — please reconnect'],
+    ['meta', 'Disconnected — please reconnect'],
+    ['hubspot', 'Reconnect required — HubSpot revoked the token'],
+    ['twitter', 'Reconnect required — X revoked the token'],
+  ])('a revoked %s login reads as disconnected, as it does in Settings', async (platform, expiry_message) => {
+    const config = { account_type: 'oauth', access_token: 't', refresh_token: 'r', token_expires_at: FAR };
+    setup({ ...metaAccount('app'), platform, config: { ...config, needs_reconnect: true } });
+    const marked = await request(app).get(`/org/${ORG_ID}/connected-accounts`);
+    expect(marked.body.data.find((a: any) => a.account_id === 'act_1')).toMatchObject({ status: 'disconnected', expiry_message });
+
+    setup({ ...metaAccount('app'), platform, config });
+    const healthy = await request(app).get(`/org/${ORG_ID}/connected-accounts`);
+    expect(healthy.body.data.find((a: any) => a.account_id === 'act_1').status).toBeUndefined();
+  });
+
+  it('ENG-3624: a Meta ad account with a revoked login keeps its missing ads permission in the row', async () => {
+    const account = metaAccount('asset');
+    setup({ ...account, config: { ...account.config, needs_reconnect: true } });
+    const res = await request(app).get(`/org/${ORG_ID}/connected-accounts`);
+    const row = res.body.data.find((a: any) => a.account_id === 'act_1');
+    expect(row).toMatchObject({ status: 'disconnected', expiry_message: 'Disconnected — please reconnect', ads_capable: false });
+    expect(row.ad_account_access_needed).toBeUndefined(); // only a new login helps, not an ad account admin
+  });
+
+  it('attio needs_reconnect is a missing webhook permission, not a dead login', async () => {
+    setup({ ...metaAccount('app'), platform: 'attio', config: { account_type: 'oauth', access_token: 't', needs_reconnect: true } });
+    const res = await request(app).get(`/org/${ORG_ID}/connected-accounts`);
+    expect(res.body.data.find((a: any) => a.account_id === 'act_1').status).toBeUndefined();
+  });
 });

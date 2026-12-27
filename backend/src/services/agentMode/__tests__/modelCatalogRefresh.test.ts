@@ -107,6 +107,22 @@ describe('catalog critical invariants', () => {
     expect(refreshScores(mixed, { data: [], intelligence_index_version: 5 }, 'd').reports.join()).toMatch(/AA INDEX VERSION.*1 registry score.*\(old\)/);
     expect(refreshScores(mixed, { data: [], intelligence_index_version: 4 }, 'd').reports.join()).toMatch(/AA INDEX VERSION.*1 registry score.*\(fresh\)/);
   });
+  it('does not flag a score as version-mixed when this refresh rescored it onto the feed version', () => {
+    const reg = {
+      'openrouter/deepseek/rescored': { client: null, supportsTemperature: true, provider: 'deepseek' as const, qualityScore: 36,
+        qualityScoreSource: 'Artificial Analysis Intelligence Index v4.3.2, snapshot 2026-10-07, rescored, Max' },
+      'openrouter/deepseek/gone': { client: null, supportsTemperature: true, provider: 'deepseek' as const, qualityScore: 30,
+        qualityScoreSource: 'Artificial Analysis Intelligence Index v4.3.2, snapshot 2026-10-07, gone, Max' },
+    };
+    const row = { slug: 'rescored', model_creator: { slug: 'deepseek' }, evaluations: { artificial_analysis_intelligence_index: 23 } };
+    const out = refreshScores(reg, { data: [row], intelligence_index_version: 5 }, '2026-12-11');
+    expect(out.changes['openrouter/deepseek/rescored'].qualityScore).toBe(23);
+    const warning = out.reports.find(r => r.includes('AA INDEX VERSION'));
+    expect(warning).toMatch(/1 registry score.*\(openrouter\/deepseek\/gone\)/);
+    // Everything rescored: no residual mix, no warning.
+    const all = refreshScores({ 'openrouter/deepseek/rescored': reg['openrouter/deepseek/rescored'] }, { data: [row], intelligence_index_version: 5 }, '2026-12-11');
+    expect(all.reports.some(r => r.includes('AA INDEX VERSION'))).toBe(false);
+  });
   it('merges additions into an override Set regardless of existing quote style, and is idempotent (ENG-2293)', () => {
     const singleQuoted = "const explicitCacheOverrides = new Set(['gpt-4o', 'openrouter/anthropic/claude-fable-5.1']);";
     const merged = mergeSetLiteral(singleQuoted, 'explicitCacheOverrides', ['openrouter/new/model-x']);

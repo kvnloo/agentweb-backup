@@ -49,6 +49,11 @@ const WRITE_ARGS = ['confirm', 'preview_token', 'status', 'amount', 'name', 'hea
 /** Overrides that no external caller may use on a write. */
 const OVERRIDE_ARGS = ['client_id', 'override_tracking_check', 'tracking_override_token'];
 
+/** The actions a surface table lists for an entity. Own keys only: "constructor" or "__proto__" is an unknown entity, not a lookup on Object.prototype. */
+function surfaceActions(surface: Readonly<Record<string, readonly string[]>>, entity: string): readonly string[] {
+  return Object.prototype.hasOwnProperty.call(surface, entity) ? surface[entity] : [];
+}
+
 export function isYouTubeAdsToolkitTool(name: string): boolean {
   return (YOUTUBE_ADS_TOOL_NAMES as readonly string[]).includes(name);
 }
@@ -140,7 +145,7 @@ function assertYouTubeWriteSurface(args: any): void {
   const overrides = sent.filter((k) => OVERRIDE_ARGS.includes(k) && args[k] !== undefined);
   if (overrides.length) throw new MetaToolkitRefusal(`${overrides.join(', ')} is not available to external YouTube Ads callers.`);
   if (typeof args?.entity_type !== 'string' || typeof args?.action !== 'string') throw new MetaToolkitRefusal('entity_type and action are required strings.');
-  if (!(YOUTUBE_WRITE_ENTITIES[args.entity_type] ?? []).includes(args.action)) {
+  if (!surfaceActions(YOUTUBE_WRITE_ENTITIES, args.entity_type).includes(args.action)) {
     throw new MetaToolkitRefusal(`${args.entity_type} ${args.action} is not part of the YouTube Ads write surface.`);
   }
 }
@@ -159,7 +164,7 @@ export function assertYouTubeAdsToolkitCall(name: string, args: any): void {
   if (typeof args?.entity_type !== 'string' || typeof args?.action !== 'string') {
     throw new MetaToolkitRefusal('entity_type and action are required strings.');
   }
-  if (!(YOUTUBE_READ_SURFACE[args.entity_type] ?? []).includes(args.action)) {
+  if (!surfaceActions(YOUTUBE_READ_SURFACE, args.entity_type).includes(args.action)) {
     throw new MetaToolkitRefusal(`${args.entity_type} ${args.action} is not part of the YouTube Ads read surface.`);
   }
 }

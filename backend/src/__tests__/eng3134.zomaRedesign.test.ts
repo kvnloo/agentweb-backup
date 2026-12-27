@@ -244,15 +244,18 @@ describe('ENG-3134 every tool response has an actionable next step', () => {
     accounts = [metaAccount];
     fetchMock.mockResolvedValue(graphJson({ data: [] }));
     const read = await call('zoma_ads_report').expect(200);
-    expect(texts(read)[1]).toMatch(/^Next step: \S/);
+    expect(texts(read)[1]).toMatch(/^\nNext step: \S/);
 
     const refused = await call('zoma_ads_report', { since: '2026-11-10' }).expect(200);
     expect(refused.body.result.isError).toBe(true);
-    expect(texts(refused)[1]).toMatch(/^Next step: \S/);
+    expect(texts(refused)[1]).toMatch(/^\nNext step: \S/);
 
     accounts = [];
-    const missing = await call('zoma_ads_report').expect(403);
-    expect(missing.body.error.message).toMatch(/No usable Meta ad account.*Next step: .*zoma_status/);
+    // A missing connection is a tool result the agent can act on, not an auth challenge.
+    const missing = await call('zoma_ads_report').expect(200);
+    expect(missing.body.result.isError).toBe(true);
+    expect(missing.body.result.structuredContent).toMatchObject({ error: 'not_connected', platform: 'meta', next_tool: 'zoma_status' });
+    expect(missing.body.result.structuredContent.message).toMatch(/No usable Meta ad account.*zoma_status/);
   });
 
   it('shared Meta refusals never point at the Emma settings screen', async () => {
@@ -309,7 +312,7 @@ describe('ENG-3134 zoma_ads_report', () => {
     expect(report.totals).toEqual({ spend: 150.5, impressions: 12000, clicks: 250, ctr: 2.08, cpc: 0.6, conversions: 6, conversion_value: 480, roas: 3.19 });
     expect(report.summary).toContain('Spring Sale');
     expect(json).not.toContain('EAAG-secret-token');
-    expect(next).toMatch(/^Next step: /);
+    expect(next).toMatch(/^\nNext step: /);
   });
 
   it('narrows to campaign_ids and a preset, and refuses bad input before calling Meta', async () => {

@@ -6,6 +6,9 @@
 
 import { processDueEnrollments } from '../services/dripSequenceWorker';
 
+jest.mock('../services/outreachStop', () => ({ isEnrollmentStopped: async () => false })); // has its own tests
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -17,6 +20,7 @@ jest.mock('../services/dripSequenceDb', () => ({
     setEnrollmentLinkedInProviderId: jest.fn(),
     claimEnrollment: jest.fn(),
     releaseEnrollmentClaim: jest.fn(),
+    renewEnrollmentClaim: jest.fn(),
   },
 }));
 
@@ -39,7 +43,7 @@ jest.mock('../services/linkedInOutreachService', () => ({
 }));
 
 jest.mock('../services/db', () => ({
-  crmDb: { getLeadById: jest.fn() },
+  crmDb: { getLeadById: jest.fn(), findAllLeadsByEmail: async () => [] },
   userDb: { getUserById: jest.fn() },
 }));
 
@@ -55,6 +59,7 @@ import { dripSequenceDb } from '../services/dripSequenceDb';
 import { crmDb, userDb } from '../services/db';
 import { emailEventsDb } from '../services/emailEventsDb';
 import { settingsService } from '../services/settingsService';
+import { verifyUnsubscribeSignature } from '../utils/unsubscribeUrl';
 import { buildLemlistMarker } from '../services/lemlistMarkers';
 
 const mockDripSequenceDb = dripSequenceDb as jest.Mocked<typeof dripSequenceDb>;
@@ -106,6 +111,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   mockEmailEventsDb.getEventsByEmailDomainAndLeadEmail.mockResolvedValue([]);
   mockDripSequenceDb.claimEnrollment.mockResolvedValue(true);
+  mockDripSequenceDb.renewEnrollmentClaim.mockResolvedValue(true); // ENG-3261: this pass still holds the enrollment right before its send
   mockDripSequenceDb.releaseEnrollmentClaim.mockResolvedValue(undefined as any);
   mockDripSequenceDb.getAllDueEnrollments.mockResolvedValue([baseEnrollment as any]);
   mockDripSequenceDb.getSequence.mockResolvedValue(sequenceWithStep as any);
@@ -157,7 +163,59 @@ describe('dripSequenceWorker sender routing — FAIL cases', () => {
   });
 });
 
+describe('ENG-3401: the send logs name no address', () => {
+  const logged = (spies: jest.SpyInstance[]) => JSON.stringify(spies.flatMap((spy) => spy.mock.calls.map((c) => c.map((a: unknown) => (a instanceof Error ? a.message : a)))));
+  it.each([
+    ['a send', () => mockSendAsSender.mockResolvedValue({ provider: 'resend', messageId: 'resend-1' })],
+    ['a failed send whose error quotes the recipient', () => mockSendAsSender.mockRejectedValue(new Error('550 mailbox unavailable: <lead@acme.io>'))],
+  ])('%s', async (_name, arrange) => {
+    const spies = (['log', 'error', 'warn'] as const).map((m) => jest.spyOn(console, m).mockImplementation(() => undefined));
+    try {
+      mockUserDb.getUserById.mockResolvedValue({ userId: 'user-1' } as any);
+      senderConfigWith([{ id: 's1', email: 'hi@acme.com', fromName: 'Acme' }], 's1');
+      arrange();
+      await processDueEnrollments();
+      expect(mockSendAsSender).toHaveBeenCalled();
+      expect(logged(spies)).not.toMatch(/lead@acme\.io/);
+    } finally {
+      spies.forEach((spy) => spy.mockRestore());
+    }
+  });
+});
+
 describe('dripSequenceWorker sender routing — SUCCESS cases', () => {
+  it('ENG-3401: the unsubscribe link is signed for this row and address, and the one-click header goes with it', async () => {
+    mockUserDb.getUserById.mockResolvedValue({ userId: 'user-1' } as any);
+    senderConfigWith([{ id: 's1', email: 'me@x.com', senderType: 'gmail', connectedAccountId: 'g-1' }], 's1');
+    mockSendAsSender.mockResolvedValue({ provider: 'gmail', messageId: 'm-1' });
+    await processDueEnrollments();
+
+    const { html, headers } = mockSendAsSender.mock.calls[0][2];
+    const link = new URL(/href="([^"]*crm-unsubscribe[^"]*)"/.exec(html)![1].replace(/&amp;/g, '&'));
+    const ids = { listId: link.searchParams.get('listId')!, leadId: link.searchParams.get('leadId')!, email: link.searchParams.get('email')! };
+    expect(ids).toEqual({ listId: 'list-1', leadId: 'lead-1', email: 'lead@acme.io' });
+    expect(verifyUnsubscribeSignature({ ...ids, sig: link.searchParams.get('sig')! })).toBe(true);
+    const oneClick = new URL(/^<(.*)>$/.exec(headers['List-Unsubscribe'])![1]);
+    expect(oneClick.pathname).toBe('/api/crm/public/lists/list-1/leads/lead-1/group-email-unsubscribe');
+    expect(oneClick.searchParams.get('sig')).toBe(link.searchParams.get('sig'));
+    expect(headers['List-Unsubscribe-Post']).toBe('List-Unsubscribe=One-Click');
+  });
+
+  it('ENG-3401: gives an Outlook send a correlation id and records the same one', async () => {
+    mockUserDb.getUserById.mockResolvedValue({ userId: 'user-1' } as any);
+    senderConfigWith([{ id: 's1', email: 'me@corp.com', fromName: 'M', senderType: 'outlook', connectedAccountId: 'me@corp.com' }], 's1');
+    mockSendAsSender.mockResolvedValue({ provider: 'outlook', messageId: 'outlook-x', threadId: '' });
+    mockDripSequenceDb.getSequence.mockResolvedValue({ ...sequenceWithStep, steps: [sequenceWithStep.steps[0], sequenceWithStep.steps[0]] } as any);
+
+    await processDueEnrollments();
+
+    const { correlationId } = mockSendAsSender.mock.calls[0][2];
+    expect(correlationId).toEqual(expect.any(String));
+    expect(mockDripSequenceDb.advanceEnrollment).toHaveBeenCalledWith('enroll-1', 1, expect.any(String), 'email', true, {
+      provider: 'outlook', accountId: 'me@corp.com', messageId: 'outlook-x', correlationId, to: 'lead@acme.io',
+    }, { step: 0 }); // ENG-3261: a sent step is recorded at its step, whoever holds the claim
+  });
+
   it('routes a resend-configured sender through sendAsSender identically to before', async () => {
     mockUserDb.getUserById.mockResolvedValue({ userId: 'user-1' } as any);
     senderConfigWith([{ id: 's1', email: 'hi@acme.com', fromName: 'Acme' }], 's1');
@@ -218,7 +276,7 @@ describe('dripSequenceWorker — leads pushed to Smartlead (ENG-673)', () => {
     expect(mockSendAsSender).not.toHaveBeenCalled();
     expect(stats.sent).toBe(0);
     expect(stats.skipped).toBe(1);
-    expect(mockDripSequenceDb.completeEnrollment).toHaveBeenCalledWith('enroll-1', 'completed_no_sends', 'completed', 'email', false); // the only step, skipped, delivered nothing
+    expect(mockDripSequenceDb.completeEnrollment).toHaveBeenCalledWith('enroll-1', 'completed_no_sends', 'completed', 'email', false, undefined, { step: 0, claimedAt: expect.any(String) }); // the only step, skipped, delivered nothing (ENG-3261: under this pass's claim)
   });
 
   it('does NOT email, and does not advance, when the lead could not be read (failing open would skip every per-lead check)', async () => {
@@ -241,7 +299,7 @@ describe('dripSequenceWorker — leads pushed to Smartlead (ENG-673)', () => {
     mockCrmDb.getLeadById.mockResolvedValue(pushed() as any);
     await processDueEnrollments();
     expect(mockSendAsSender).not.toHaveBeenCalled();
-    expect(mockDripSequenceDb.advanceEnrollment).toHaveBeenCalledWith('enroll-1', 1, expect.any(String), 'email', false);
+    expect(mockDripSequenceDb.advanceEnrollment).toHaveBeenCalledWith('enroll-1', 1, expect.any(String), 'email', false, undefined, { step: 0, claimedAt: expect.any(String) }); // ENG-3261: passed over, under this pass's claim
   });
 });
 
@@ -275,7 +333,7 @@ describe('dripSequenceWorker — leads pushed to Lemlist', () => {
     const stats = await processDueEnrollments();
     expect(mockSendAsSender).not.toHaveBeenCalled();
     expect(stats).toMatchObject({ sent: 0, skipped: 1 });
-    expect(mockDripSequenceDb.completeEnrollment).toHaveBeenCalledWith('enroll-1', 'completed_no_sends', 'completed', 'email', false);
+    expect(mockDripSequenceDb.completeEnrollment).toHaveBeenCalledWith('enroll-1', 'completed_no_sends', 'completed', 'email', false, undefined, { step: 0, claimedAt: expect.any(String) }); // ENG-3261: under this pass's claim
   });
 
   it('emails a lead whose marker was released', async () => {

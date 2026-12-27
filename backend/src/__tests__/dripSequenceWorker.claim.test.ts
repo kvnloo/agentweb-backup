@@ -6,6 +6,9 @@
  */
 import { processDueEnrollments } from '../services/dripSequenceWorker';
 
+jest.mock('../services/outreachStop', () => ({ isEnrollmentStopped: async () => false })); // has its own tests
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/dripSequenceDb', () => ({
   dripSequenceDb: {
     getAllDueEnrollments: jest.fn(),
@@ -16,6 +19,7 @@ jest.mock('../services/dripSequenceDb', () => ({
     snoozeEnrollment: jest.fn(),
     claimEnrollment: jest.fn(),
     releaseEnrollmentClaim: jest.fn(),
+    renewEnrollmentClaim: jest.fn(),
   },
 }));
 
@@ -33,7 +37,7 @@ jest.mock('../services/linkedInOutreachService', () => ({
 }));
 
 jest.mock('../services/db', () => ({
-  crmDb: { getLeadById: jest.fn() },
+  crmDb: { getLeadById: jest.fn(), findAllLeadsByEmail: async () => [] },
   userDb: { getUserById: jest.fn() },
 }));
 
@@ -50,6 +54,8 @@ jest.mock('../utils/emailVariables', () => ({
   injectUnsubscribeUrl: jest.fn((s: string) => s),
   rewriteS3ImageUrls: jest.fn((s: string) => s),
   normalizeYoutubeUrls: jest.fn((s: string) => s),
+  // ENG-3401: the worker's unrenderable-step check runs for real (fixtures must be renderable).
+  unsupportedVariablesInStep: jest.requireActual('../utils/emailVariables').unsupportedVariablesInStep,
 }));
 
 import { dripSequenceDb } from '../services/dripSequenceDb';
@@ -111,6 +117,7 @@ beforeEach(() => {
   mockDb.getAllDueEnrollments.mockResolvedValue([enrollment as any]);
   mockDb.getSequence.mockResolvedValue(sequence as any);
   mockDb.claimEnrollment.mockResolvedValue(true);
+  mockDb.renewEnrollmentClaim.mockResolvedValue(true); // ENG-3261: this pass still holds the enrollment right before its send
   mockDb.releaseEnrollmentClaim.mockResolvedValue(undefined as any);
   mockDb.completeEnrollment.mockResolvedValue(undefined as any);
   mockResend.sendEmail.mockResolvedValue({ id: 'msg-1' } as any);
@@ -120,7 +127,8 @@ describe('dripSequenceWorker - enrollment claim/release', () => {
   it('claims the enrollment before sending', async () => {
     await processDueEnrollments();
 
-    expect(mockDb.claimEnrollment).toHaveBeenCalledWith('enroll-1', expect.any(String));
+    // ENG-3261: only while the row is still at the step this copy is at (a copy read before another server sent it is not acted on).
+    expect(mockDb.claimEnrollment).toHaveBeenCalledWith('enroll-1', expect.any(String), undefined, 0, expect.any(String)); // the last: the claim's time, kept by the pass
     expect(mockResend.sendEmail).toHaveBeenCalledTimes(1);
   });
 
@@ -141,7 +149,8 @@ describe('dripSequenceWorker - enrollment claim/release', () => {
     const stats = await processDueEnrollments();
 
     expect(stats.errors).toBe(1);
-    expect(mockDb.releaseEnrollmentClaim).toHaveBeenCalledWith('enroll-1');
+    expect(mockDb.releaseEnrollmentClaim).toHaveBeenCalledWith('enroll-1', expect.objectContaining({ step: 0, claimedAt: expect.any(String) }), true); // ENG-3261: only this pass's own claim
+    // ENG-3401 B1-M: the release now says whether the pass's reply checks completed (true here: the error came after them), so a hold ends only then.
   });
 
   it('does NOT release the claim on success — the advance/complete write already clears it', async () => {

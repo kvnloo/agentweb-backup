@@ -255,6 +255,7 @@ router.post('/lists/:listId/leads/:leadId/group-email-unsubscribe', async (req: 
     // Authorisation check: prefer HMAC signature when present (signed URLs
     // produced by group-email send). Fall back to email-match for legacy
     // URLs in old emails.
+    let signedEmail: string | undefined; // set only once the signature over this list, lead and address has been verified
     if (typeof sig === 'string' && sig.length > 0) {
       const { verifyUnsubscribeSignature } = await import('../utils/unsubscribeUrl');
       const ok = verifyUnsubscribeSignature({
@@ -266,20 +267,49 @@ router.post('/lists/:listId/leads/:leadId/group-email-unsubscribe', async (req: 
       if (!ok) {
         return res.status(403).json({ message: 'Invalid unsubscribe signature' });
       }
+      signedEmail = email.trim().toLowerCase();
     } else if ((lead.email || '').toLowerCase() !== email.trim().toLowerCase()) {
       return res.status(403).json({ message: 'Email does not match lead record' });
     }
 
     const now = new Date().toISOString();
-    await crmDb.updateLead(listId, leadId, {
+    const optOut = {
       unsubscribedFromGroupEmail: true,
       unsubscribedFromGroupEmailAt: now,
-      contactStatus: 'unsubscribed',
-      contactStatusReason: 'opted-out',
+      contactStatus: 'unsubscribed' as const,
+      contactStatusReason: 'opted-out' as const,
       contactStatusNote: feedback || undefined,
       contactStatusUpdatedAt: now,
       contactStatusUpdatedBy: 'lead-self',
-    });
+    };
+    // A signed link marks the row it was sent for, also when the row's address was changed since: that is usually the same person with a newer address, and a request to
+    // stop must not be dropped. If it was a typo and a stranger clicked, the owner sees an opted-out lead and can set it back.
+    await crmDb.updateLead(listId, leadId, optOut);
+
+    // ENG-3401: a person opts out once, for every list of this customer, not only for the row the link names. Sequences and group emails check
+    // only their own row, so the other rows with this address (same owner or their org, the do-not-contact guard's ownership rule) are marked too.
+    // ONLY for a verified signature, and only while the row still holds the signed address: without a signature anyone who can add a lead to a
+    // public list could opt a stranger out of every list, and after an address is corrected the old link speaks for the old address.
+    // Best effort past the named row: the named row is already done; a failure is logged without the address and does not fail the request.
+    if (signedEmail && String((lead as any).email ?? '').trim().toLowerCase() === signedEmail) try {
+      const list: any = await crmDb.getLeadListById(listId);
+      const owner = list?.userId ?? (lead as any)?.userId;
+      if (owner) {
+        const { ourLeadRowsFor } = await import('../services/contactGuard');
+        const { isDoNotContact } = await import('../utils/leadContactStatus');
+        // A row already do-not-contact keeps its own reason (bounced, compliance, ...).
+        const others = (await ourLeadRowsFor([owner], signedEmail)).filter((r: any) => r?.listId && r?.leadId && !(r.listId === listId && r.leadId === leadId) && !isDoNotContact(r));
+        const mark = (r: any) => crmDb.updateLead(r.listId, r.leadId, optOut);
+        let failed = 0;
+        for (let i = 0; i < others.length; i += 20) {
+          const results = await Promise.allSettled(others.slice(i, i + 20).map((r: any) => mark(r).catch(() => mark(r)))); // one retry each
+          failed += results.filter((r) => r.status === 'rejected').length;
+        }
+        if (failed > 0) console.error(`[crmPublic] unsubscribe: ${failed} of ${others.length} other rows of this person could not be marked`);
+      }
+    } catch (error) {
+      console.error('[crmPublic] unsubscribe: other rows of this person could not be looked up:', error instanceof Error ? error.name : 'UnknownError');
+    }
 
     return res.json({ message: 'Successfully unsubscribed' });
   } catch (error) {

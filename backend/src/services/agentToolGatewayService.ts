@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import { toolResultError, ToolResultPolicyBlockedError } from '../utils/toolResultError';
 import { classifyToolErrorClass } from '../utils/toolErrorClassifier';
 import { getMetaAdsMetricsArgsSchema, repairMetaAdsMetricsAlias } from '../utils/metaCampaignIds';
+import { namesFromArg } from '../utils/metaInsightsFiltering';
 import { isFastTripErrorClass } from './agentMode/core/errorRetryability';
 import type { ZodIssue } from 'zod';
 import { suggestMemorySplitPoint } from '../utils/memoryContentLimit';
@@ -1260,6 +1261,15 @@ export function validateAndRepairToolArgs(
     }
   }
 
+  // ENG-3698: the report handler takes "age,gender" as a list of names; without this the type check below refuses it first.
+  if (input.toolName === 'call_meta_ads_insights_api') {
+    for (const name of ['fields', 'breakdowns', 'action_breakdowns']) {
+      if (typeof repairedArgs[name] !== 'string') continue;
+      repairedArgs[name] = namesFromArg(repairedArgs[name]);
+      repairs.push(`${name}:names_split`);
+    }
+  }
+
   for (const [name, propSchema] of Object.entries(properties)) {
     if (repairedArgs[name] === undefined || repairedArgs[name] === null) continue;
     const typeIssue = validateJsonSchemaType(name, repairedArgs[name], propSchema);
@@ -1550,6 +1560,8 @@ function classifyToolEffect(toolName: string, args: unknown): AgentToolEffect {
       return 'internal_write';
     // Only the known reads are reads; an action this list does not know is treated as a write (fail closed), not as safe to repeat.
     if (HUBSPOT_READ_ACTIONS.has(action)) return 'read';
+    // AgentWeb's own activity sync status: read from AW-Settings, no HubSpot call. Only for that entity (GET_STATUS elsewhere stays fail-closed).
+    if (action === 'GET_STATUS' && stringField(args, 'entity_type').toUpperCase() === 'ACTIVITY_SYNC') return 'read';
     return 'internal_write';
   }
 

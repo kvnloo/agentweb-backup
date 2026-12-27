@@ -60,6 +60,20 @@ describe('webhook auto-enroll is channel-aware', () => {
     expect(enrolledIdentity()).toBe('https://www.linkedin.com/in/ada/');
   });
 
+  it('marks a lead this post CREATED as auto-enrolled (ENG-3401: the outreach gate does not hold a person who sent their own address)', async () => {
+    mockGetSequencesByAutoEnrollList.mockResolvedValue([linkedInSeq]);
+    await autoEnrollLeadInSequences('user-1', 'list-1', 'lead-1', { linkedin: 'https://www.linkedin.com/in/ada' } as any, { isNew: true });
+    expect(mockBulkEnroll.mock.calls[0][0][0].autoEnrolled).toBe(true);
+  });
+
+  it('does NOT mark a lead the post merely updated (a cold lead imported while the sequence was a draft), nor a call that does not say', async () => {
+    mockGetSequencesByAutoEnrollList.mockResolvedValue([linkedInSeq]);
+    await autoEnrollLeadInSequences('user-1', 'list-1', 'lead-1', { linkedin: 'https://www.linkedin.com/in/ada' } as any, { isNew: false });
+    await autoEnrollLeadInSequences('user-1', 'list-1', 'lead-2', { linkedin: 'https://www.linkedin.com/in/bob' } as any);
+    expect(mockBulkEnroll.mock.calls[0][0][0]).not.toHaveProperty('autoEnrolled');
+    expect(mockBulkEnroll.mock.calls[1][0][0]).not.toHaveProperty('autoEnrolled');
+  });
+
   it('keys the enrollment on the CANONICAL profile, so two spellings are one person', async () => {
     mockGetSequencesByAutoEnrollList.mockResolvedValue([linkedInSeq]);
 

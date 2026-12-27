@@ -12,7 +12,12 @@
  */
 jest.mock('../services/linkedInAdsService', () => ({}));
 jest.mock('../services/linkedInAdsCredentials', () => {
-  class LinkedInConnectionError extends Error {}
+  class LinkedInConnectionError extends Error {
+    constructor(readonly kind: 'reconnect' | 'temporary', message: string) {
+      super(message);
+      this.name = 'LinkedInConnectionError';
+    }
+  }
   return { LinkedInConnectionError, getFreshLinkedInAdsToken: jest.fn() };
 });
 
@@ -116,7 +121,7 @@ describe('ENG-3359 linkedInAdsToolkitGateway', () => {
   });
 
   it('expired/revoked credentials map to the injected access error; other errors propagate', async () => {
-    const expired = deps({ getToken: jest.fn().mockRejectedValue(new LinkedInConnectionError('reconnect')) as any });
+    const expired = deps({ getToken: jest.fn().mockRejectedValue(new LinkedInConnectionError('reconnect', 'reconnect')) as any });
     await expect(handleLinkedInAdsToolkitCall(caller, { toolName: LINKEDIN_ADS_READ_TOOL, args: { action: 'LIST_CAMPAIGNS' } }, expired)).rejects.toThrow('ACCESS:reconnect');
     const boom = deps({ getToken: jest.fn().mockRejectedValue(new Error('dynamo down')) as any });
     await expect(handleLinkedInAdsToolkitCall(caller, { toolName: LINKEDIN_ADS_READ_TOOL, args: { action: 'LIST_CAMPAIGNS' } }, boom)).rejects.toThrow('dynamo down');

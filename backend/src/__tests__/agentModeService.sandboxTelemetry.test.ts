@@ -169,3 +169,35 @@ describe('ENG-1907: sandbox runs write no reliability telemetry', () => {
     expect(fakeRecorder.runCompleted).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('ENG-3533: the per-turn decision row', () => {
+  it('does not hold what was typed into a page, also when the call succeeded', () => {
+    fakeRecorder.decision.mockClear();
+    recordAgentModeToolTelemetry(
+      'run-typed-values',
+      'session-1',
+      1,
+      [
+        {
+          status: 'success',
+          duration: 5,
+          toolCall: { function: { name: 'playwright_browser_fill_form' } },
+          functionArgs: { fields: [{ name: 'Password', ref: 'e12', type: 'textbox', value: 'made-up-pass' }] },
+        },
+        {
+          status: 'success',
+          duration: 5,
+          toolCall: { function: { name: 'playwright_browser_navigate' } },
+          functionArgs: { url: 'https://example.com/login' },
+        },
+      ],
+      undefined,
+      REAL_USER,
+    );
+    expect(fakeRecorder.decision).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fakeRecorder.decision.mock.calls[0][1].toolArgsPreview)).toEqual([
+      { tool: 'playwright_browser_fill_form', args: { fields: [{ name: 'Password', ref: 'e12', type: 'textbox', value: '[redacted]' }] } },
+      { tool: 'playwright_browser_navigate', args: { url: 'https://example.com/login' } },
+    ]);
+  });
+});

@@ -1133,6 +1133,7 @@ export class McpClientService {
               // ENG-3170: a browser call of a share-link visitor who may not use the owner's logins is pooled under a session id of its own.
               const poolSessionId = context.browserPoolSessionId || context.sessionId;
               for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+              const attemptStart = performance.now();
                 let sessionClient: Client | undefined;
                 try {
                   const toolArgs = { ...callArgs };
@@ -1193,6 +1194,7 @@ export class McpClientService {
                       attempt,
                       maxAttempts,
                       phase: 'retry',
+                    durationMs: performance.now() - attemptStart,
                       error,
                     })));
                     await sleep(BROWSER_TOOL_RETRY_DELAY_MS);
@@ -1205,6 +1207,7 @@ export class McpClientService {
                       attempt,
                       maxAttempts,
                       phase: 'final_failure',
+                    durationMs: performance.now() - attemptStart,
                       error,
                     })));
                   }
@@ -1849,6 +1852,7 @@ export class McpClientService {
           // ENG-3170: a browser call of a share-link visitor who may not use the owner's logins is pooled under a session id of its own.
           const poolSessionId = context.browserPoolSessionId || context.sessionId;
           for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+              const attemptStart = performance.now();
             let sessionClient: Client | undefined;
             try {
               // Conditionally inject technical parameters if server is internal
@@ -1925,6 +1929,7 @@ export class McpClientService {
                   attempt,
                   maxAttempts,
                   phase: 'retry',
+                    durationMs: performance.now() - attemptStart,
                   error,
                 })));
                 await sleep(BROWSER_TOOL_RETRY_DELAY_MS);
@@ -1937,6 +1942,7 @@ export class McpClientService {
                   attempt,
                   maxAttempts,
                   phase: 'final_failure',
+                    durationMs: performance.now() - attemptStart,
                   error,
                 })));
               }

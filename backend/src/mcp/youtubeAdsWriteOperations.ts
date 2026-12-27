@@ -4,6 +4,14 @@ import type { YouTubeCreatePlan } from './youtubeAdsWriteValidation';
 const GENDER_ORDER = ['MALE', 'FEMALE'];
 
 /**
+ * Google switches these on by default for a Demand Gen video responsive ad: it may then serve reformatted or shortened
+ * versions of the video, or text taken from the landing page, that the user never approved. The create opts out of each.
+ * v26 also defaults OVERLAY_TEXT_ON_VIDEOS to on (not in the v24 enum): add it with the upgrade (ENG-3283).
+ * https://developers.google.com/google-ads/api/docs/assets/asset-automation-settings
+ */
+export const YOUTUBE_OPTED_OUT_AUTOMATIONS = ['GENERATE_VERTICAL_YOUTUBE_VIDEOS', 'GENERATE_SHORTER_YOUTUBE_VIDEOS', 'GENERATE_LANDING_PAGE_TEXT'] as const;
+
+/**
  * The one atomic GoogleAdsService.Mutate request that creates everything, all PAUSED, with negative temporary ids so the
  * parts reference each other. Any part failing fails the whole request: nothing is left half created.
  */
@@ -67,6 +75,7 @@ export function buildYouTubeCreateOperations(plan: YouTubeCreatePlan): any[] {
     adGroupAdOperation: {
       create: {
         adGroup, status: 'PAUSED',
+        adGroupAdAssetAutomationSettings: YOUTUBE_OPTED_OUT_AUTOMATIONS.map((assetAutomationType) => ({ assetAutomationType, assetAutomationStatus: 'OPTED_OUT' })),
         ad: {
           name: `${plan.name} ad`, finalUrls: [plan.finalUrl],
           demandGenVideoResponsiveAd: {

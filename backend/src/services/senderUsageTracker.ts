@@ -27,10 +27,35 @@ export interface SenderUsageRow {
   sentCount: number;
 }
 
+/**
+ * ENG-3401: the message never suggests switching to another sender (a limit is the customer's own pacing decision for that mailbox; a paused
+ * mailbox, limit 0, is a stop, and an agent told "try another sender" moved the send to a mailbox nobody chose). `mailbox` names it when known.
+ */
+export function senderLimitMessage(limit: number, mailbox?: string): string {
+  const who = mailbox ? mailbox : 'this sender';
+  return limit === 0
+    ? `Not sent: sending from ${who} is paused (its daily limit is 0 in the sender settings). Nothing more is sent from it until the limit is raised; do not switch to another sender to get around it.`
+    : `Not sent: ${who} has reached its daily sending limit (${limit} a day). It resets at midnight UTC; do not switch to another sender to get around it.`;
+}
+
 export class SenderDailyLimitExceededError extends Error {
-  constructor(public senderId: string, public limit: number) {
-    super(`This sender has reached its daily sending limit (${limit}/day). Try another sender or resume tomorrow.`);
+  constructor(public senderId: string, public limit: number, mailbox?: string) {
+    super(senderLimitMessage(limit, mailbox));
     this.name = 'SenderDailyLimitExceededError';
+  }
+}
+
+/**
+ * ENG-3401: the mailbox's daily limit could not be checked (sender settings unreadable or not a whole number, the sender no longer in the
+ * settings, the counter failing), so nothing was sent. A SUBCLASS of the limit error on purpose: every caller that already stops on the limit
+ * (the drip worker, group sends, Emma's sender tools, the CRM routes) stops on this too, instead of treating it as one failed recipient and
+ * moving on to the next. The drip worker tells the two apart to back off briefly instead of until midnight.
+ */
+export class SenderLimitUnverifiedError extends SenderDailyLimitExceededError {
+  constructor(senderId: string, public detail: string) {
+    super(senderId, 0);
+    this.message = `Not sent: could not check this mailbox's daily sending limit (${detail}), so nothing was sent. Try again shortly; do not switch to another sender to get around it.`;
+    this.name = 'SenderLimitUnverifiedError';
   }
 }
 

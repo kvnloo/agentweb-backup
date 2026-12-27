@@ -17,6 +17,7 @@
  * Nothing here logs or returns a token or a client secret. Errors carry LinkedIn's status only.
  */
 import type { ConnectedAccount } from './connectedAccountsDb';
+import { ZOMA_LINKEDIN_REQUEST_TIMEOUT_MS } from './linkedInRequestTimeout';
 
 export const LINKEDIN_TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
 
@@ -33,7 +34,8 @@ export function isFreshlyMintedLinkedInToken(tokenExpiresAt: number, now: number
 
 /** The connection cannot be used as stored: `reconnect` needs the customer, `temporary` is worth a retry. */
 export class LinkedInConnectionError extends Error {
-  constructor(readonly kind: 'reconnect' | 'temporary', message: string) {
+  /** `loginGone`: LinkedIn itself said the saved login is dead, so the connection may be marked as such. */
+  constructor(readonly kind: 'reconnect' | 'temporary', message: string, readonly loginGone = false) {
     super(message);
     this.name = 'LinkedInConnectionError';
   }
@@ -51,7 +53,9 @@ export interface LinkedInTokenDeps {
 export const defaultLinkedInTokenDeps: LinkedInTokenDeps = {
   now: () => Date.now(),
   loadOAuthConfig: async () => (await import('../config/integrations')).getLinkedInAdsConfig(),
-  refresh: async (refreshToken, clientId, clientSecret) => (await import('./linkedInAdsService')).refreshAccessToken(refreshToken, clientId, clientSecret),
+  // Concurrent calls wait for one refresh, so one that never ends would block the account (ENG-3657).
+  refresh: async (refreshToken, clientId, clientSecret) =>
+    (await import('./linkedInAdsService')).refreshAccessToken(refreshToken, clientId, clientSecret, { timeoutMs: ZOMA_LINKEDIN_REQUEST_TIMEOUT_MS }),
   saveTokens: async (ownerUserId, accountId, tokens) => {
     await (await import('./connectedAccountsDb')).updateAccountTokens(ownerUserId, 'linkedin_ads', tokens, accountId);
   },
@@ -88,6 +92,16 @@ async function reloadedToken(ownerUserId: string, accountId: string, staleAccess
   return null;
 }
 
+/**
+ * LinkedIn's definite answer that the refresh token is dead. Its docs give HTTP 400 `invalid_request` with this
+ * description; `invalid_grant` is the standard code. A refused app key (`invalid_client`) is neither: that is our
+ * fault and says nothing about the customer's login.
+ */
+const isDeadRefreshToken = (data: unknown): boolean => {
+  const body = data as { error?: unknown; error_description?: unknown } | null | undefined;
+  return body?.error === 'invalid_grant' || /refresh token is invalid, expired or revoked/i.test(String(body?.error_description ?? ''));
+};
+
 const RECONNECT = 'The LinkedIn Ads connection has expired or was revoked and could not be renewed. Reconnect LinkedIn Ads.';
 
 /**
@@ -104,6 +118,16 @@ export async function getFreshLinkedInAdsToken(
   if (cfg?.token_expires_at && cfg.token_expires_at > now + LINKEDIN_TOKEN_REFRESH_BUFFER_MS && cfg.access_token) {
     return { accessToken: String(cfg.access_token), fresh: isFreshlyMintedLinkedInToken(cfg.token_expires_at, now) };
   }
+  return { accessToken: await renewLinkedInAdsToken(ownerUserId, account, deps), fresh: true };
+}
+
+/** Trade the stored refresh token for a new access token, saved before it is returned. Concurrent calls for one account share it. */
+export async function renewLinkedInAdsToken(
+  ownerUserId: string,
+  account: ConnectedAccount,
+  deps: LinkedInTokenDeps = defaultLinkedInTokenDeps,
+): Promise<string> {
+  const cfg: any = account.config;
   if (!cfg?.refresh_token) throw new LinkedInConnectionError('reconnect', RECONNECT);
 
   const key = `${ownerUserId}|${account.account_id}`;
@@ -123,7 +147,7 @@ export async function getFreshLinkedInAdsToken(
           // Before asking the customer to reconnect, read the row once: if its tokens changed and are good, use them.
           const newer = await reloadedToken(ownerUserId, account.account_id, String(cfg.access_token ?? ''), deps);
           if (newer) return newer;
-          throw new LinkedInConnectionError('reconnect', RECONNECT);
+          throw new LinkedInConnectionError('reconnect', RECONNECT, isDeadRefreshToken(error?.response?.data));
         }
         throw new LinkedInConnectionError('temporary', 'LinkedIn could not renew the connection just now. Try again shortly.');
       }
@@ -143,5 +167,5 @@ export async function getFreshLinkedInAdsToken(
     const clear = () => { if (inFlight.get(key) === pending) inFlight.delete(key); };
     pending.then(clear, clear);
   }
-  return { accessToken: await pending, fresh: true };
+  return pending;
 }

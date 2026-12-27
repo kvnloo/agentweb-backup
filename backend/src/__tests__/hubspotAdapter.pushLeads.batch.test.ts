@@ -96,6 +96,46 @@ const dealMapping: FieldMapping[] = [
 
 describe('HubspotAdapter.pushLeads — batched push path', () => {
   let adapter: HubspotAdapter;
+
+  it('does not bisect email upserts after HubSpot exhausts its 429 retry', async () => {
+    mockBatchUpsertContacts.mockRejectedValue({ response: { status: 429 } });
+    const result = await adapter.pushLeads(auth, [
+      { leadId: 'l1', email: 'one@example.com' },
+      { leadId: 'l2', email: 'two@example.com' },
+    ], makeConfig());
+    expect(result).toMatchObject({ successCount: 0, errorCount: 2 });
+    expect(mockBatchUpsertContacts).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps writing to an existing property whose name already is a valid internal name, double underscore and all', async () => {
+    process.env.HUBSPOT_BATCH_PUSH_ENABLED = 'true';
+    await adapter.pushLeads(auth, [{ leadId: 'l1', email: 'one@example.com', customFields: { src: 'x' } }], makeConfig({
+      customFieldMapping: [{ agentwebField: 'src', crmProperty: 'utm__source', direction: 'push', enabled: true }],
+    }));
+    expect(mockBatchUpsertContacts.mock.calls[0][0][0].properties).toMatchObject({ utm__source: 'x' });
+  });
+
+  it("a disabled list-identity mapping does not make an email-less lead's first name look like list identity", async () => {
+    process.env.HUBSPOT_BATCH_PUSH_ENABLED = 'false';
+    mockCreateContact.mockResolvedValue({ id: 'hs-new' });
+    const result = await adapter.pushLeads(auth, [{ leadId: 'l1', firstName: 'Ada' }], makeConfig({
+      contactFieldMapping: [{ agentwebField: 'firstName', crmProperty: 'firstname', direction: 'push', enabled: true }],
+      customFieldMapping: [{ agentwebField: 'listName', crmProperty: 'FIRSTNAME', direction: 'push', enabled: false }],
+    }));
+    expect(result.errorCount).toBe(0);
+    expect(mockCreateContact).toHaveBeenCalledTimes(1); // synced, not skipped as "list identity only"
+  });
+
+  it("a pull-only list-identity mapping does not make an email-less lead's first name look like list identity", async () => {
+    process.env.HUBSPOT_BATCH_PUSH_ENABLED = 'false';
+    mockCreateContact.mockResolvedValue({ id: 'hs-new' });
+    await adapter.pushLeads(auth, [{ leadId: 'l1', firstName: 'Ada' }], makeConfig({
+      contactFieldMapping: [{ agentwebField: 'firstName', crmProperty: 'firstname', direction: 'push', enabled: true }],
+      customFieldMapping: [{ agentwebField: 'listName', crmProperty: 'firstname', direction: 'pull', enabled: true }],
+    }));
+    expect(mockCreateContact).toHaveBeenCalledTimes(1);
+  });
+
   const ORIGINAL_FLAG = process.env.HUBSPOT_BATCH_PUSH_ENABLED;
 
   beforeEach(() => {

@@ -9,6 +9,8 @@ import type {
   EmailSummary,
   EmailDetail,
   EmailBatchResult,
+  SentMessageRef,
+  ThreadMessage,
 } from './emailProviderService';
 
 // ── Custom Errors ──────────────────────────────────────────────────────────
@@ -46,6 +48,33 @@ export class OutlookQuotaError extends EmailProviderError {
 const GRAPH_BASE = 'https://graph.microsoft.com/v1.0';
 const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000; // refresh 5 min before expiry
 const MAIL_SEND_SCOPE = 'Mail.Send';
+// ENG-3401: named MAPI property holding our own id on a sent item. It stays in the sender's
+// mailbox (it is not an internet header), and Mail.Read is enough to look it up.
+const SEND_ID_PROPERTY = 'String {8f2c6a5e-3b1d-4c7a-9e40-5d2b7c1f0a34} Name AgentWebSendId';
+const MAX_PAGES = 10;
+
+interface GraphAddress {
+  emailAddress?: { address?: string };
+}
+
+/** The message fields the correlation reads select. */
+interface GraphMessage {
+  id: string;
+  conversationId?: string;
+  subject?: string;
+  isDraft?: boolean;
+  from?: GraphAddress;
+  toRecipients?: GraphAddress[];
+  receivedDateTime?: string;
+  internetMessageId?: string;
+  internetMessageHeaders?: Array<{ name?: string; value?: string }>;
+  body?: { content?: string };
+}
+
+interface GraphMessagePage {
+  value?: GraphMessage[];
+  '@odata.nextLink'?: string;
+}
 
 // Per-account refresh lock — prevents two concurrent sends both refreshing and
 // racing to persist a rotated refresh token (which would invalidate one of them).
@@ -62,7 +91,7 @@ const graphError = (error: any): Error => {
   if (status === 401) return new OutlookTokenRevokedError();
   if (status === 429 || status === 503) return new OutlookQuotaError();
   const detail = error?.response?.data?.error?.message || error?.message || 'Unknown Graph error';
-  return new Error(`Microsoft Graph request failed: ${detail}`);
+  return new Error(`Microsoft Graph request failed${status ? ` (HTTP ${status})` : ''}: ${detail}`);
 };
 
 // ── OutlookService ─────────────────────────────────────────────────────────
@@ -188,6 +217,10 @@ export class OutlookService implements IEmailService {
     const bcc = toRecipients(params.bcc);
     if (bcc) message.bccRecipients = bcc;
 
+    if (params.correlationId) {
+      message.singleValueExtendedProperties = [{ id: SEND_ID_PROPERTY, value: params.correlationId }];
+    }
+
     try {
       await axios.post(
         oauth.sendMailUrl,
@@ -306,6 +339,77 @@ export class OutlookService implements IEmailService {
     } catch (error: any) {
       throw graphError(error);
     }
+  }
+
+  // ── Sent-message correlation (ENG-3401) ──────────────────────────────────
+
+  /** Reads every page, or throws: a partial read could miss the reply. */
+  private async readAllMessages(userId: string, accountId: string, path: string): Promise<GraphMessage[]> {
+    const { headers } = await this.authHeader(userId, accountId);
+    const config = { headers: { ...headers, Prefer: 'outlook.body-content-type="text"' } };
+    const rows: GraphMessage[] = [];
+    let url: string | undefined = `${GRAPH_BASE}${path}`;
+    for (let page = 0; url; page++) {
+      // The token must never follow a link off Graph.
+      if (page >= MAX_PAGES || !url.startsWith(`${GRAPH_BASE}/`)) {
+        throw new Error('Microsoft Graph message list could not be read in full');
+      }
+      let data: GraphMessagePage;
+      try {
+        ({ data } = await axios.get<GraphMessagePage>(url, config));
+      } catch (error) {
+        throw graphError(error);
+      }
+      if (!Array.isArray(data?.value)) throw new Error('Microsoft Graph returned an unexpected message list');
+      rows.push(...data.value);
+      url = data['@odata.nextLink'];
+    }
+    return rows;
+  }
+
+  async getSentThread(userId: string, accountId: string, ref: SentMessageRef): Promise<ThreadMessage[]> {
+    let { messageId, threadId } = ref;
+    if (ref.correlationId) {
+      const filter =
+        `singleValueExtendedProperties/Any(ep: ep/id eq '${SEND_ID_PROPERTY}' and ep/value eq '${ref.correlationId.replace(/'/g, "''")}')`;
+      const [sent] = await this.readAllMessages(
+        userId, accountId, `/me/messages?$filter=${encodeURIComponent(filter)}&$select=id,conversationId`,
+      );
+      if (!sent) throw new Error('Outlook sent item not found');
+      messageId = sent.id;
+      threadId = sent.conversationId;
+    }
+    if (!threadId) throw new Error('Outlook sent message has no conversation id');
+
+    const rows = await this.readAllMessages(
+      userId,
+      accountId,
+      `/me/messages?$filter=${encodeURIComponent(`conversationId eq '${threadId.replace(/'/g, "''")}'`)}` +
+        '&$select=id,subject,from,isDraft,receivedDateTime,internetMessageId,internetMessageHeaders,body&$top=50',
+    );
+    if (!rows.length) throw new Error('Outlook returned an empty conversation');
+
+    const address = (m?: GraphMessage) => String(m?.from?.emailAddress?.address || '').toLowerCase();
+    // The connected account id is the mailbox address; the sent item may carry an alias.
+    const mailbox = new Set([accountId.toLowerCase(), address(rows.find((m) => m.id === messageId))].filter(Boolean));
+
+    return rows.map((m): ThreadMessage => {
+      const headers: Record<string, string | string[]> = {};
+      for (const h of m.internetMessageHeaders || []) {
+        if (h?.name) headers[String(h.name).toLowerCase()] = h.value || '';
+      }
+      if (m.internetMessageId) headers['message-id'] = m.internetMessageId;
+      return {
+        id: m.id,
+        isCorrelatedSend: m.id === messageId,
+        fromMailbox: !!m.isDraft || mailbox.has(address(m)),
+        from: address(m),
+        subject: m.subject || '',
+        headers,
+        bodyText: m.body?.content || '',
+        receivedAt: m.receivedDateTime || undefined,
+      };
+    });
   }
 
   async getEmails(userId: string, accountId: string, messageIds: string[]): Promise<EmailBatchResult[]> {

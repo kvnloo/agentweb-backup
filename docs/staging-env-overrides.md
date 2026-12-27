@@ -31,7 +31,10 @@ none is set.
 
 Each `set`/`restore` waits for the environment to return to `Ready`; EB
 restarts the app, which also clears the per-process lead-magnet rate-limit
-counters, so each probe starts from zero. Always `restore` when done.
+counters, so each probe starts from zero. One update has taken 22 minutes, so
+allow about 25 per `set` or `restore`. Always `restore` when done, and run
+`show` last: it must print nothing. An interrupted run leaves its overrides on
+staging, and later staging deploys keep them.
 
 ## No-spend guarantee for lead-magnet execute
 
@@ -46,7 +49,8 @@ staging call incurs no agent-engine/LLM spend. Re-check this
    returns 503 and no TaskExecution row is created. `restore` it.
 2. `set LEAD_MAGNET_MAX_EXECUTIONS_PER_DAY=1` -> first call 200; second call
    with a different email and `X-Forwarded-For` returns 429
-   ("Free task capacity reached"). `restore` it.
+   ("Free task capacity reached"). `restore` it. To prove the ceiling without
+   writing any row, use `0` instead: the first call returns the same 429.
 
 Required IAM: `elasticbeanstalk:UpdateEnvironment`, `DescribeEnvironments`,
 `DescribeConfigurationSettings` on the staging environment only.

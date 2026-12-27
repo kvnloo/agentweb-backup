@@ -9,7 +9,15 @@ process.env.JWT_SECRET = process.env.JWT_SECRET || 'eng-3125-test-secret';
 
 const getMetaCredentials = jest.fn();
 jest.mock('../utils/secretsManager', () => ({ getMetaCredentials: (...a: unknown[]) => getMetaCredentials(...a), getInstagramCredentials: jest.fn() }));
-jest.mock('../services/db', () => ({ userDb: { getUserById: jest.fn() } }));
+jest.mock('../services/db', () => ({ userDb: {
+  getUserById: jest.fn(),
+  getUserByIdConsistent: async (userId: string) => userId === 'user-1' ? { userId, isAdmin: false, zomaMetaCatalogs: true } : undefined,
+} }));
+import { metaCatalogsEnabledForUserId } from '../mcp/zomaCatalogAccess';
+test('catalog access is scoped to the linked user', async () => {
+  await expect(metaCatalogsEnabledForUserId('user-1', { ZOMA_META_CATALOGS: 'off' })).resolves.toBe(true);
+  await expect(metaCatalogsEnabledForUserId('other', { ZOMA_META_CATALOGS: 'off' })).resolves.toBe(false);
+});
 jest.mock('../services/stripeService', () => ({ stripeService: {} }));
 jest.mock('../services/connectedAccountsDb', () => ({ getAccountsByUserIdIncludingOrgShared: jest.fn() }));
 jest.mock('../mcp/oauth/oauthService', () => ({ mcpOAuthService: {} }));

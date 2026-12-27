@@ -46,6 +46,10 @@ export interface GroupEmailPendingBatch {
   /** ENG-2929: ISO time of the background run's latest progress write; a run silent for longer
    * than the stale window is treated as dead (instance restart) and may be superseded. */
   backgroundHeartbeatAt?: string;
+  /** ENG-3401: why the send stopped early, when it did: 'outreach_paused', 'outreach_pause_unverified', 'daily_cap',
+   * 'daily_cap_unverified' (the mailbox's daily limit could not be read), or the stopping error's own code. Optional and
+   * additive: records written before it, and records whose leads are owed only because their sends failed, have none. */
+  stopReason?: string;
 }
 
 let cachedClient: AWS.DynamoDB.DocumentClient | null = null;

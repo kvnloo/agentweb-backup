@@ -95,7 +95,8 @@ export class InMemoryMcpSessionStore implements McpSessionStore {
   }
 
   async touch(sessionId: string): Promise<void> {
-    const record = this.records.get(sessionId);
+    // Through get(), so a record already past its ttl is evicted, never revived (ENG-3441).
+    const record = await this.get(sessionId);
     if (!record) return;
     record.lastActivity = Date.now();
     record.ttl = secondsFromNow(this.sessionTtlMs);

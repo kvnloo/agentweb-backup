@@ -19,7 +19,7 @@ jest.mock('../messagingChannelService', () => ({
 }));
 jest.mock('../whatsappService', () => ({ TEMPLATES: {} }));
 
-import { buildSmartleadReplyAlertEmail, formatUtcTime, isSmartleadReplyAlert, smartleadReplyContactLabel, smartleadReplyHeadline } from '../smartleadReplyAlertEmail';
+import { buildSmartleadReplyAlertEmail, formatUtcTime, replyAlertProduct, smartleadReplyContactLabel, smartleadReplyHeadline } from '../smartleadReplyAlertEmail';
 import { leadListAlertService } from '../leadListAlertService';
 import { userDb } from '../db';
 import { emailService } from '../emailService';
@@ -182,14 +182,15 @@ describe('the Smartlead reply alert email', () => {
     expect(Date.now() - started).toBeLessThan(500);
   });
 
-  it('tells a Smartlead reply from every other alert', () => {
-    expect(isSmartleadReplyAlert('email.received', { source: 'smartlead' })).toBe(true);
-    expect(isSmartleadReplyAlert(' Email.Received ', { source: 'smartlead' })).toBe(true);
-    expect(isSmartleadReplyAlert('email.received', { source: 'resend' })).toBe(false);
-    expect(isSmartleadReplyAlert('email.received', {})).toBe(false);
-    expect(isSmartleadReplyAlert('email.received', undefined)).toBe(false);
-    expect(isSmartleadReplyAlert('email.bounced', { source: 'smartlead' })).toBe(false);
+  it('tells whose reply an alert is, and leaves every other alert alone', () => {
+    expect(replyAlertProduct('email.received', { source: 'smartlead' })).toBe('Smartlead');
+    expect(replyAlertProduct(' Email.Received ', { source: 'lemlist' })).toBe('Lemlist');
+    expect(replyAlertProduct('email.received', { source: 'resend' })).toBeUndefined();
+    expect(replyAlertProduct('email.received', {})).toBeUndefined();
+    expect(replyAlertProduct('email.received', undefined)).toBeUndefined();
+    expect(replyAlertProduct('email.bounced', { source: 'lemlist' })).toBeUndefined();
   });
+
 });
 
 describe('the lead list alert uses it only for a Smartlead reply', () => {

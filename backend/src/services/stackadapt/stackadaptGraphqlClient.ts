@@ -99,6 +99,8 @@ export function assertQueryOnly(doc: string): void {
 }
 
 export interface StackAdaptQueryOptions {
+  /** Dashboard reads require positive pagination evidence, including on empty pages. */
+  requireCompletePageInfo?: boolean;
   fetchImpl?: typeof fetch;
 }
 

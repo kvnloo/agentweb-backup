@@ -43,6 +43,7 @@ import {
 // or affect the characterization contract — telemetry only, never behavior.
 import { endExecuteToolSpan, startRunChildSpan } from '../../../observability/tracing';
 import { restrictionRefusal, SHARE_VISITOR_BLOCKED_TOOLS } from '../../toolRestrictionProfiles';
+import type { GuardTicket, WriteTargetGuard } from '../timeoutResumeGuard';
 import {
   ATTR_GEN_AI_OPERATION_NAME,
   ATTR_GEN_AI_TOOL_NAME,
@@ -388,6 +389,12 @@ export interface ToolDispatchPorts {
   crmDataChangedEvent: string;
   /** the socket emitter (or undefined when no socket is attached) */
   socketEmit?: (room: string, event: string, payload: any) => void;
+  /**
+   * ENG-3394: set only for a run that belongs to a portal timeout-resume chain. Admits each call
+   * before dispatch (refusing repeated targets/reads, claiming write intent) and settles it after.
+   * Absent = behaviour unchanged.
+   */
+  writeTargetGuard?: WriteTargetGuard;
 }
 
 /** Everything the dispatcher needs from the loop's current iteration + run context. */
@@ -718,6 +725,8 @@ export async function executePreparedTools(
   // handled. Suppression is neither success nor failure: no counter, no telemetry
   // through the success/failure path.
   const seenToolCallKeys = new Map<string, string>(); // dedupe key -> first tool_call_id
+  // ENG-3394: tool_call_id -> the writeTargetGuard ticket to settle once the call has run.
+  const guardTickets = new Map<string, GuardTicket>();
   const suppressedDuplicates: Array<{ toolCall: any; functionArgs: any; duplicateOfId: string }> = [];
 
   const appendSuppressedDuplicate = (
@@ -1075,6 +1084,18 @@ export async function executePreparedTools(
       }
       seenToolCallKeys.set(dedupeKey, toolCall.id);
 
+      // ENG-3394: last gate before dispatch (after same-turn dedupe, so an identical sibling is
+      // collapsed rather than read as a competing claim), so a claimed write intent is never left
+      // behind by a later preflight refusal.
+      if (ports.writeTargetGuard) {
+        const admission = await ports.writeTargetGuard.admit(toolCall.function.name, preparedFunctionArgs);
+        if (!admission.allow) {
+          appendPreflightToolFailure(toolCall, preparedFunctionArgs, admission.message, JSON.stringify({ error: admission.message, deniedBy: admission.deniedBy }), policyDecision);
+          continue;
+        }
+        if (admission.ticket) guardTickets.set(toolCall.id, admission.ticket);
+      }
+
       // ENG-426: count this call toward the session search-call budget only once it has
       // cleared same-turn/cross-iteration dedupe and is genuinely about to execute — an
       // exact-duplicate call suppressed above never reaches the gateway, so it shouldn't
@@ -1392,6 +1413,15 @@ export async function executePreparedTools(
       producedMediaCallKeys.set(pc.dedupeKey, pc.toolCall.id);
     }
   });
+  // ENG-3394: settle every admitted call with its post-downgrade outcome (settle never throws).
+  if (ports.writeTargetGuard && guardTickets.size > 0) {
+    const guard = ports.writeTargetGuard;
+    await Promise.all(toolResults.map((dr) => {
+      const ticket = guardTickets.get(dr.toolCall.id);
+      if (!ticket) return undefined;
+      return guard.settle(ticket, { status: dr.status, result: dr.result, error: dr.error }).catch(() => undefined);
+    }));
+  }
 
   // Deferred calls never executed, but they ARE forwarded to telemetry as their
   // own class (ENG-103): the telemetry layer records them via toolDeferred (not

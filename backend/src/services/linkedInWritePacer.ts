@@ -348,6 +348,22 @@ export function peekWriteCooldown(
 }
 
 /**
+ * ENG-3261: whether the account is at its rolling hourly ceiling now, read only (the short gap between two writes is not a refusal: reserveWriteSlot
+ * waits it out). Non-mutating, like peekWriteCooldown.
+ */
+export function peekHourlyCeiling(
+  accountId: string,
+  now: number = Date.now(),
+): { active: boolean; expiresAt: string | null; retryAfterMs: number } {
+  const hourlyCap = maxWritesPerHour();
+  if (hourlyCap <= 0) return { active: false, expiresAt: null, retryAfterMs: 0 };
+  const recent = (recentWritesByAccount.get(accountId) || []).filter((ts) => now - ts < HOUR_MS);
+  if (recent.length < hourlyCap) return { active: false, expiresAt: null, retryAfterMs: 0 };
+  const expiresAt = (recent[0] ?? now) + HOUR_MS;
+  return { active: true, expiresAt: new Date(expiresAt).toISOString(), retryAfterMs: Math.max(0, expiresAt - now) };
+}
+
+/**
  * DAILY send-volume ceiling (distinct from the hourly/burst pacer above).
  *
  * Before this, "5 invites / 10 messages per run" existed only as prose in the

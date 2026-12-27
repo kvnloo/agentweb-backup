@@ -2,6 +2,7 @@
 import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
 import { ctx, jsonResult } from './toolHelpers';
+import { workItemBody } from './gtmTools';
 import { publishWithdrawnMidFlight } from '../../utils/scheduledPublishConsentGuard';
 
 const text = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
@@ -109,14 +110,21 @@ mcpToolRegistry.register({
     if (created?.success !== true || !object(article) || ![article.title, article.description, article.heroImageUrl, article.htmlUrl].every(text)) {
       return failed('Article creation did not return the required publication assets.', { ...draft, result: created });
     }
-    const withdrawn = await publishWithdrawnMidFlight(context);
-    if (withdrawn) return jsonResult({ ...withdrawn, preview_url: article.htmlUrl });
-    const published: any = await mcpFetch({
-      method: 'POST', path: '/api/emma/publish-blog-article', context: ctx(context),
-      body: { title: article.title, description: article.description, hero_image_url: article.heroImageUrl,
-        blog_html_url: article.htmlUrl, status: 'published', ...select(args, ['author', 'categories']) },
-    });
-    return publicationResult(published, { preview_url: article.htmlUrl, title: article.title });
+    const made = { preview_url: article.htmlUrl, title: article.title };
+    try {
+      const withdrawn = await publishWithdrawnMidFlight(context);
+      if (withdrawn) return jsonResult({ ...withdrawn, preview_url: article.htmlUrl });
+      const published: any = await mcpFetch({
+        method: 'POST', path: '/api/emma/publish-blog-article', context: ctx(context),
+        body: { title: article.title, description: article.description, hero_image_url: article.heroImageUrl,
+          blog_html_url: article.htmlUrl, status: 'published', ...select(args, ['author', 'categories']) },
+      });
+      return publicationResult(published, made);
+    } catch (error) {
+      // ENG-3839: the article is written and paid for by now, and may be live, so the answer must name it. Still thrown, because the outside
+      // publish gate decides from the error whether the same call may be made again; the registry turns it into the answer.
+      throw Object.assign(error as Error, { made: { url: null, ...made } });
+    }
   },
 });
 
@@ -124,9 +132,10 @@ const itemProperties = {
   title: { type: 'string', description: 'Title.' },
   description: { type: 'string', description: 'Description.' },
   dri: { type: 'string', description: 'Accountable owner email.' },
-  dueDate: { type: 'string', description: 'Due date.' },
+  dueDate: { type: 'string', description: 'Due date YYYY-MM-DD' },
 };
 const itemFields = Object.keys(itemProperties);
+const TOOL = 'emma_create_gtm_plan';
 
 mcpToolRegistry.register({
   name: 'emma_create_gtm_plan',
@@ -153,35 +162,52 @@ mcpToolRegistry.register({
   execute: async (args: any, context: any) => {
     const phases = args?.phases ?? [];
     if ((!text(args?.plan_id) && !text(args?.title)) || !Array.isArray(phases) || phases.some(phase =>
-      !object(phase) || (!text(phase.phase_id) && !text(phase.title)) ||
-      (phase.work_items !== undefined && (!Array.isArray(phase.work_items) || phase.work_items.some((item: any) => !object(item) || !text(item.title))))
+      !object(phase) || (phase.work_items !== undefined && (!Array.isArray(phase.work_items) || !phase.work_items.every(object)))
     )) return failed('Provide a plan title (or plan_id), phase titles (or phase_id), and work item titles.');
+
+    // Checked before anything is sent, with the rules of manage_gtm_items: a due date that isn't a date would show as "Invalid Date" in the status report.
+    // A missing title is refused here too (ENG-3846), so the answer says which phase or work item it is.
+    const planBody = workItemBody(TOOL, select(args, ['title', 'description', 'dri']), 'dueDate', !text(args.plan_id));
+    const steps = phases.map((phase: any, p: number) => ({
+      phase_id: phase.phase_id,
+      body: text(phase.phase_id) ? undefined : workItemBody(`${TOOL} phases[${p}]`, select(phase, itemFields), 'dueDate'),
+      items: (phase.work_items ?? []).map((item: any, i: number) => workItemBody(`${TOOL} phases[${p}].work_items[${i}]`, select(item, itemFields), 'dueDate')),
+    }));
 
     const c = ctx(context);
     let plan: any = await mcpFetch({
       method: text(args.plan_id) ? 'PUT' : 'POST',
       path: text(args.plan_id) ? `/api/gtm-plan/${encodeURIComponent(args.plan_id)}` : '/api/gtm-plan',
-      context: c, body: select(args, ['title', 'description', 'dri']),
+      context: c, body: planBody,
     });
     const planId = plan?.data?.planId;
     if (plan?.success !== true || !text(planId)) return failed('Plan request did not return a plan ID.', { result: plan });
     const base = `/api/gtm-plan/${encodeURIComponent(planId)}`;
-    for (const phase of phases) {
-      let phaseId = phase.phase_id;
-      if (!text(phaseId)) {
-        const previous = new Set(Array.isArray(plan?.data?.phases)
-          ? plan.data.phases.filter((p: any) => object(p) && text(p.id)).map((p: any) => p.id) : []);
-        plan = await mcpFetch({ method: 'POST', path: `${base}/phases`, context: c, body: select(phase, itemFields) });
-        const added = Array.isArray(plan?.data?.phases) ? plan.data.phases.filter((p: any) =>
-          object(p) && text(p.id) && !previous.has(p.id) && p.title === phase.title) : [];
-        if (plan?.success !== true || added.length !== 1) return failed('Phase request did not identify one new phase.', { plan_id: planId, result: plan });
-        phaseId = added[0].id;
+    let phaseId: any;
+    let foundPhaseId: string | undefined; // ENG-3846: what a failed answer names. An ID that isn't in the plan would send the agent back with it.
+    try {
+      for (const phase of steps) {
+        const { body } = phase;
+        phaseId = phase.phase_id;
+        foundPhaseId = !body && Array.isArray(plan?.data?.phases) && plan.data.phases.some((p: any) => p?.id === phaseId) ? phaseId : undefined;
+        if (body) {
+          const previous = new Set(Array.isArray(plan?.data?.phases)
+            ? plan.data.phases.filter((p: any) => object(p) && text(p.id)).map((p: any) => p.id) : []);
+          plan = await mcpFetch({ method: 'POST', path: `${base}/phases`, context: c, body });
+          const added = Array.isArray(plan?.data?.phases) ? plan.data.phases.filter((p: any) =>
+            object(p) && text(p.id) && !previous.has(p.id) && p.title === body.title) : [];
+          if (plan?.success !== true || added.length !== 1) return failed('Phase request did not identify one new phase.', { plan_id: planId, result: plan });
+          phaseId = foundPhaseId = added[0].id;
+        }
+        // The existing REST route creates ONE item per request (despite the granular tool's plural name).
+        for (const item of phase.items) {
+          plan = await mcpFetch({ method: 'POST', path: `${base}/phases/${encodeURIComponent(phaseId)}/work-items`, context: c, body: item });
+          if (plan?.success !== true) return failed('Work item creation failed.', { plan_id: planId, phase_id: foundPhaseId, result: plan });
+        }
       }
-      // The existing REST route creates ONE item per request (despite the granular tool's plural name).
-      for (const item of phase.work_items ?? []) {
-        plan = await mcpFetch({ method: 'POST', path: `${base}/phases/${encodeURIComponent(phaseId)}/work-items`, context: c, body: select(item, itemFields) });
-        if (plan?.success !== true) return failed('Work item creation failed.', { plan_id: planId, phase_id: phaseId, result: plan });
-      }
+    } catch (error) {
+      // ENG-3837: a refused request is thrown. The plan exists by now, so say so: an agent that isn't told makes a second one.
+      return { ...failed((error as Error).message, { plan_id: planId, phase_id: foundPhaseId, plan: plan?.data }), isError: true };
     }
     return jsonResult({ plan_id: planId, plan: plan.data });
   },

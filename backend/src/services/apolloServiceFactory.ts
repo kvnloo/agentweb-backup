@@ -11,6 +11,7 @@
  */
 
 import axios from 'axios';
+import { installVendorCreditInterceptor } from './vendorCreditMonitor';
 import AWS from 'aws-sdk';
 import {
   ApolloService,
@@ -97,6 +98,8 @@ function buildHttpClient(apiKey: string): ApolloHttpClient {
     },
     timeout: 30_000,
   });
+  // ENG-3401: page the on-call when Apollo refuses us for credits or rejects our key.
+  installVendorCreditInterceptor(client, 'apollo');
 
   return {
     async match(input) {

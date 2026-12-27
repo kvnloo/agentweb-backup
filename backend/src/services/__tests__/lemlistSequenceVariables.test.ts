@@ -136,6 +136,12 @@ describe("variables Lemlist documents that it fills in itself", () => {
     expect(vars).toMatchObject({ required: [], unchecked: [], nearMisses: [] });
   });
 
+  // Seen live 2026-12-14: with "Add an unsubscribe link to new emails" on, Lemlist itself appends <a href="{{unsubscribeUrl}}">unsubscribe</a> to every step.
+  it("includes the unsubscribe link Lemlist writes into the email itself", () => {
+    const vars = readSequenceVariables([{ message: 'Hi {{firstName}},<br><br>Thanks<div><a href="{{unsubscribeUrl}}">unsubscribe</a></div>' }]);
+    expect(vars).toMatchObject({ required: ["firstName"], unchecked: [], nearMisses: [] });
+  });
+
   it("only the exact documented names: anything else is still reported", () => {
     const vars = readSequenceVariables([{ message: "{{Signature}} {{sender}} {{sender.nickname}} {{Sender.name}} {{senderName}} {{icebreaker}}" }]);
     expect(vars.unchecked).toEqual(["Signature", "sender", "sender.nickname", "Sender.name", "senderName", "icebreaker"]);

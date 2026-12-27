@@ -79,6 +79,13 @@ export function replySettingsChangeArg(a: Record<string, unknown>): ReplySetting
   return out;
 }
 
+/** For the model, so it never tells the user that added contacts are being emailed when they wait in Lemlist. */
+export const LAUNCH_NOTES = {
+  all: "Auto-launch is off in Lemlist: added contacts are NOT emailed until someone launches them there. Say so.",
+  some: "Lemlist auto-launch only takes contacts with a checked email: added contacts may wait, unsent, until someone launches them there. Say so.",
+  unknown: "Lemlist's auto-launch setting could not be read: added contacts may wait, unsent, until someone launches them there. Do not promise they are being emailed.",
+};
+
 /** What a model is told about a preview: numbers and findings, never the signed token. */
 export function lemlistPreviewSummary(p: any) {
   return {
@@ -92,6 +99,7 @@ export function lemlistPreviewSummary(p: any) {
     sequence: p.sequence,
     replySettings: p.replySettings,
     campaignAlreadySending: p.requiresActiveConfirmation === true,
+    ...(p.launchWait ? { launchNote: LAUNCH_NOTES[p.launchWait as keyof typeof LAUNCH_NOTES] } : {}),
     sendingWithNoUnsubscribeLink: p.requiresUnsubscribeAcknowledgement === true,
     emailsMayRenderBlank: p.requiresBlankAcknowledgement === true,
     canStart: p.canStart === true,

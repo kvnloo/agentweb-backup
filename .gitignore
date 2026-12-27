@@ -86,6 +86,8 @@ logs/
 */logs/
 *.log
 backend/logs/
+# The C-suite kit's working log (src/aim-signup.mjs), written where the server runs
+aim-log/
 frontend/logs/
 agent-engine/logs/
 

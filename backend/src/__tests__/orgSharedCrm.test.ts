@@ -13,6 +13,8 @@
 
 // ─── Auth middleware mock (must be before any route imports) ─────────────────
 
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null), carryOrgPauseToMembers: jest.fn(async () => []) }));
 jest.mock("../middleware/auth", () => ({
   authenticateToken: (req: any, _res: any, next: any) => { next(); },
   AuthenticatedRequest: {},
@@ -374,6 +376,57 @@ describe("CRM read access — crm.enabled flag", () => {
     const res = await request(makeCrmApp(memberId))
       .get(`/api/crm/lists/${ownerList.listId}`);
     expect(res.status).not.toBe(403);
+  });
+});
+
+// ENG-1611: GET /lists answers one bounded page when asked to, and the plain array otherwise.
+describe("GET /api/crm/lists pages (ENG-1611)", () => {
+  const listsOf = (uid: string, n: number) => Array.from({ length: n }, (_, i) => ({
+    listId: `${uid}-${i}`, userId: uid, createdAt: new Date(Date.UTC(2026, 0, 1) + i * 60_000).toISOString(),
+  }));
+  const get = (query = "") => request(makeCrmApp(memberId)).get(`/api/crm/lists${query}`);
+
+  beforeEach(() => {
+    mockGetUserById.mockImplementation((uid: string) => Promise.resolve({ userId: uid, orgId, orgRole: "member" }));
+    mockGetOrgById.mockResolvedValue(orgCrmOn);
+    mockGetOrgMembers.mockResolvedValue([{ userId: memberId }, { userId: ownerId }]);
+    mockGetLeadListsByUserId.mockImplementation((uid: string) => Promise.resolve(listsOf(uid, 150)));
+  });
+
+  it("keeps the plain array without limit or cursor", async () => {
+    const res = await get();
+    expect(res.body).toHaveLength(300);
+  });
+
+  it("walks 300 lists in capped pages with no repeat, the caller's own lists first", async () => {
+    const pages: any[][] = [];
+    let cursor: string | null = null;
+    do {
+      const res: any = await get(`?limit=1000${cursor ? `&cursor=${cursor}` : ""}`);
+      expect(res.status).toBe(200);
+      pages.push(res.body.items);
+      cursor = res.body.nextCursor;
+    } while (cursor && pages.length < 10);
+    expect(pages.map((p) => p.length)).toEqual([200, 100]);
+    const ids = pages.flat().map((l) => l.listId);
+    expect(new Set(ids).size).toBe(300);
+    expect([ids[0], ids[149], ids[150]]).toEqual([`${memberId}-149`, `${memberId}-0`, `${ownerId}-149`]);
+    expect(pages.flat().slice(150).every((l) => l.fromOrgMember === true)).toBe(true);
+  });
+
+  it("does not show an org member's lists in a page when crm sharing is off", async () => {
+    mockGetOrgById.mockResolvedValue(orgCrmOff);
+    const res = await get("?limit=200");
+    expect(res.body.items).toHaveLength(150);
+    expect(res.body.items.every((l: any) => l.userId === memberId)).toBe(true);
+    expect(res.body.nextCursor).toBeNull();
+  });
+
+  it("answers 400 to a malformed cursor before any list is read", async () => {
+    mockGetLeadListsByUserId.mockClear();
+    const res = await get("?cursor=%25%25");
+    expect(res.status).toBe(400);
+    expect(mockGetLeadListsByUserId).not.toHaveBeenCalled();
   });
 });
 

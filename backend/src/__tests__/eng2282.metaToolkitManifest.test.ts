@@ -90,6 +90,11 @@ describe('ENG-2282 Meta Toolkit manifest', () => {
     expect(mkt.inputSchema.properties.preview_token.type).toBe('string');
     expect(mkt.description).toMatch(/created PAUSED/);
     expect(mkt.inputSchema.properties.params.properties.override_tracking_check).toBeUndefined();
+    // Zoma's confirm is the top-level argument. Emma's inert params.confirm told the model it
+    // "does nothing" and pointed to an approval-deck UI Zoma does not have, contradicting the
+    // tool description (store review reads these definitions).
+    expect(mkt.inputSchema.properties.params.properties.confirm).toBeUndefined();
+    expect(JSON.stringify(mkt)).not.toMatch(/approval-deck|MANDATORY TARGET CONFIRMATION/);
   });
 
   it('does not mutate the shared Emma registry definitions', () => {
@@ -163,8 +168,8 @@ describe('ENG-2282 Meta Toolkit manifest', () => {
     }
   });
 
-  it.each(['LIST', 'GET', 'PREVIEW', 'SEARCH', 'GET_MATCH_QUALITY'])('allows marketing read %s', async action => {
-    await executeMetaToolkitCall('call_meta_marketing_api', { entity_type: 'AD', action, account_id: 'act_1' }, ctx);
+  it.each([['LIST', 'AD'], ['GET', 'AD'], ['PREVIEW', 'AD'], ['SEARCH', 'TARGETING'], ['GET_MATCH_QUALITY', 'DATASET']])('allows marketing read %s', async (action, entity_type) => {
+    await executeMetaToolkitCall('call_meta_marketing_api', { entity_type, action, account_id: 'act_1' }, ctx);
     expect(agentModeService.callMetaMarketingApi).toHaveBeenCalled();
   });
 

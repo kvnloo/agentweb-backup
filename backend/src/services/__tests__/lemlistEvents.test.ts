@@ -1,4 +1,4 @@
-import { ignoredReplyEventKey, INBOX_MATCH_WINDOW_MS, kindOfLemlistType, looksLikeLemlistAutoReply, parseLemlistEvent, verifyReplyAgainstInbox } from "../lemlistEvents";
+import { ignoredReplyEventKey, INBOX_MATCH_WINDOW_MS, kindOfLemlistType, looksLikeLemlistAutoReply, parseLemlistEvent, verifyReplyAgainstInbox, replyForAlert } from "../lemlistEvents";
 
 const reply = (extra: Record<string, unknown> = {}) => ({
   _id: "act_reply0001", type: "emailsReplied", campaignId: "cam_abcd1234", campaignName: "Q1", leadId: "lea_abcd1234",
@@ -395,7 +395,7 @@ describe("verifyReplyAgainstInbox (a polled reply read back from the contact's t
   const msg = (over: Record<string, unknown> = {}) => ({ type: "emailsReplied", subject: "Re: Quick question", body: "<p>Yes, call me.</p>", at: AT, ...over });
 
   it("a person's reply is real; an automatic one is an auto_reply (subject, or the text in `body`, which here is the HTML of Lemlist's `message`)", () => {
-    expect(verifyReplyAgainstInbox([msg()], AT)).toEqual({ verdict: "real" });
+    expect(verifyReplyAgainstInbox([msg()], AT)).toEqual({ verdict: "real", raw: "<p>Yes, call me.</p>" });
     expect(verifyReplyAgainstInbox([msg({ subject: "Automatic reply: Quick question" })], AT)).toEqual({ verdict: "auto_reply" });
     expect(verifyReplyAgainstInbox([msg({ body: "<div>I am out of the office until Monday.</div>" })], AT)).toEqual({ verdict: "auto_reply" });
     expect(verifyReplyAgainstInbox([msg({ body: "Thanks. I am currently out of the office and will return on January 5." })], AT)).toEqual({ verdict: "auto_reply" });
@@ -443,7 +443,8 @@ describe("the filter against the independent reviewer's samples", () => {
   it.each(rows)("%s", (_name, expected, subject, text) => {
     expect(looksLikeLemlistAutoReply(subject, text)).toBe(expected === "A");
     const parsed = parseLemlistEvent(reply({ subject, text }));
-    if (expected === "R") expect(parsed.ok).toBe(true);
+    // ENG-3401 AR, owner decision D7: a calendar accept or decline is a reply, although the wording filter (unchanged) calls it a machine label.
+    if (expected === "R" || /^(?:accepted|declined|tentative)\s*:/i.test(subject ?? "")) expect(parsed.ok).toBe(true);
     else expect(parsed).toEqual({ ok: false, reason: "out_of_office" });
   });
 
@@ -743,6 +744,21 @@ describe("a machine label behind 'Re:' is not enough on its own: the subject may
       expect([subject, auto(subject, "Yes, I'd love to talk, can we meet Friday?")]).toEqual([subject, true]);
     }
   });
+
+  it("ENG-3401 AR (D7): a calendar accept or decline is a reply; the wording filter itself is unchanged, and the rest of the machine labels still drop", () => {
+    for (const subject of ["Accepted: Meeting", "Declined: Meeting", "Tentative: Meeting", "[EXTERNAL] Accepted: Intro call"]) {
+      expect(auto(subject, "Jane has accepted this invitation.")).toBe(true);
+      const parsed = parseLemlistEvent(reply({ subject, text: "Jane has accepted this invitation." }));
+      expect([subject, parsed.ok]).toEqual([subject, true]);
+    }
+    // Behind "Re:" the words are our own subject: not a calendar answer, the filter decides as before.
+    expect(parseLemlistEvent(reply({ subject: "Re: Accepted", text: undefined })).ok).toBe(true);
+    for (const subject of ["Delivery failure: Intro", "Automatic reply: Intro", "Zoho Mail Auto-Reply"]) {
+      expect(parseLemlistEvent(reply({ subject, text: "Yes" }))).toEqual({ ok: false, reason: "out_of_office" });
+    }
+    // A daemon sender is still a bounce, calendar subject or not.
+    expect(parseLemlistEvent(reply({ subject: "Declined: Meeting", leadEmail: "mailer-daemon@googlemail.com" }))).toEqual({ ok: false, reason: "bounce" });
+  });
 });
 
 describe("a person's refusal or opt-out always counts, whatever absence line or signature follows it", () => {
@@ -949,5 +965,31 @@ describe("declining counts even after an absence line", () => {
     "I'm away until Friday. I'll pass.",
   ])("counts: %s", body => {
     expect(looksLikeLemlistAutoReply("Re: Quick question", body)).toBe(false);
+  });
+});
+
+describe("replyForAlert: only the person's own words", () => {
+  it.each([
+    ["a French Outlook header block", '<p>Oui.</p><div><p><b>De :</b> Manon &lt;x@y.com&gt;<br><b>Envoyé :</b> lundi<br><b>Objet :</b> Re: hi</p></div><p>OUR EMAIL</p>', "Oui."],
+    ["a German original-message rule", "Ja, gerne.\n\n-----Ursprüngliche Nachricht-----\nOUR EMAIL", "Ja, gerne."],
+    ["a Portuguese Gmail quote", '<div>Sim.</div><div class="gmail_quote"><div>Em seg., Manon escreveu:</div>OUR EMAIL</div>', "Sim."],
+    ["an Outlook quote marked only by its border", '<div>Yes.</div><div style="border:none;border-top:solid #E1E1E1 1.0pt">OUR EMAIL</div>', "Yes."],
+    ["letters that grow when lower-cased, before a quote block", "<p>İİİİ tamam.</p><blockquote>OUR EMAIL</blockquote>", "İİİİ tamam."],
+    ["plain text with angle brackets", "We want <5 seats, not >50.", "We want <5 seats, not >50."],
+    ["plain text that quotes an address in angle brackets", "We want <5 seats, not >50.\n\nOn Mon, 1 Dec 2026, Manon <m@x.com> wrote:\n> hi", "We want <5 seats, not >50."],
+    ["a Gmail quote whose header no rule knows", '<div>Sim.</div><div class="gmail_quote"><div>cabeçalho</div>OUR EMAIL</div>', "Sim."],
+    ["character references above a quote block", "I&#39;m in&nbsp;<blockquote>OUR EMAIL</blockquote>", "I'm in"],
+  ])("reads %s", (_what, raw, words) => {
+    expect(replyForAlert(raw)).toBe(words);
+  });
+
+  it("gives nothing when nothing stands above the quote", () => {
+    expect(replyForAlert("<blockquote>OUR EMAIL</blockquote><p>below</p>")).toBeUndefined();
+    expect(replyForAlert(undefined)).toBeUndefined();
+  });
+
+  it("a delivery that carries HTML keeps the quoted email out of the words the alert gets", () => {
+    const parsed = parseLemlistEvent({ type: "emailsReplied", _id: "act_words0001", campaignId: "cam_abcd1234", leadEmail: "ann@x.com", html: "<div>Yes please.</div><blockquote><div>Manon, citado:</div>OUR EMAIL</blockquote>" });
+    expect(parsed.ok && parsed.event.replyWords).toBe("Yes please.");
   });
 });

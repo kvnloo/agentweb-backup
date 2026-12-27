@@ -24,11 +24,11 @@
  * that ad account yet (see linkedInAdsErrors.ts). Writes are explained in linkedInAdsToolkitWrites.ts.
  */
 import * as linkedInAdsService from '../services/linkedInAdsService';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { linkedInAdsWritesEnabled } from './zomaToolDefinitions';
 import { withUseWhen } from './zomaUseWhen';
 import {
-  callLinkedIn, classifyLinkedInFailure, linkedInNotEnabledReadResult, linkedInRateLimitedResult, redactLinkedInText, type LinkedInAdsSession,
+  callLinkedIn, classifyLinkedInFailure, linkedInFailureReason, linkedInNotEnabledReadResult, linkedInRateLimitedResult, redactLinkedInText, type LinkedInAdsSession,
   type LinkedInCallResult,
 } from './linkedInAdsCall';
 
@@ -86,7 +86,7 @@ const TARGETING_CLAUSE = {
 const READ_PROPERTIES: Record<string, any> = {
   action: { type: 'string', enum: [...LINKEDIN_ADS_READ_ACTIONS], description: 'What to read. The tool description lists the inputs each action takes.' },
   account_id: ACCOUNT_ID,
-  status: { type: 'array', items: { type: 'string', enum: [...LIST_STATUSES] }, description: 'LIST_CAMPAIGN_GROUPS / LIST_CAMPAIGNS: statuses to include (default ACTIVE, PAUSED, DRAFT, ARCHIVED). Ignored on LIST_CAMPAIGNS when campaign_group_id is given.' },
+  status: { type: 'array', items: { type: 'string', enum: [...LIST_STATUSES] }, description: 'LIST_CAMPAIGN_GROUPS / LIST_CAMPAIGNS: statuses to include (default ACTIVE, PAUSED, DRAFT, ARCHIVED). COMPLETED applies to campaigns only. Ignored on LIST_CAMPAIGNS when campaign_group_id is given.' },
   campaign_group_id: { type: 'string', description: 'LIST_CAMPAIGNS: only the campaigns of this campaign group (numeric id or urn:li:sponsoredCampaignGroup:...).' },
   campaign_id: { type: 'string', description: 'LIST_CREATIVES (required): the campaign whose creatives to list (numeric id or urn:li:sponsoredCampaign:...).' },
   facet_urn: { type: 'string', description: 'SEARCH_TARGETING_ENTITIES (required): a facet from LIST_TARGETING_FACETS, e.g. urn:li:adTargetingFacet:locations.' },
@@ -133,6 +133,16 @@ const WRITE_PROPERTIES: Record<string, any> = {
   image_urn: { type: 'string', description: 'CREATIVE CREATE text ad: optional image URN (urn:li:image:...).' },
   confirm: { type: 'boolean', description: 'Omit to get a PREVIEW (nothing changes). Set true only after the user explicitly approved that preview, together with its preview_token.' },
   preview_token: { type: 'string', description: 'The preview_token returned by the preview the user approved. Single use, 15 minutes; the call must repeat the previewed arguments exactly.' },
+};
+
+/** ENG-3732: what each read uses besides the account. `fields`, `time_granularity` and the locale don't change which rows are meant, so they never cause a refusal. */
+const READ_ARGS: Record<string, readonly string[]> = {
+  LIST_CAMPAIGN_GROUPS: ['status'],
+  LIST_CAMPAIGNS: ['status', 'campaign_group_id'],
+  LIST_CREATIVES: ['campaign_id'],
+  SEARCH_TARGETING_ENTITIES: ['facet_urn', 'query'],
+  ESTIMATE_AUDIENCE: ['targeting_include', 'targeting_exclude'],
+  GET_ANALYTICS: ['pivot', 'start_date', 'end_date', 'campaign_group_ids', 'campaign_ids', 'creative_ids'],
 };
 
 const READ_KEYS = new Set(Object.keys(READ_PROPERTIES));
@@ -226,7 +236,7 @@ export type { LinkedInAdsSession };
 export type LinkedInAdsReadApi = Pick<
   typeof linkedInAdsService,
   'listAdAccounts' | 'listCampaignGroups' | 'listCampaigns' | 'listCreatives' | 'listTargetingFacets' | 'searchTargetingEntities'
-  | 'getAudienceCount' | 'getAdAnalytics' | 'resolveTargetingCriteria'
+  | 'getAudienceCount' | 'getAdAnalytics' | 'resolveTargetingCriteria' | 'getCampaignGroup' | 'getCampaign' | 'getCreative'
 >;
 
 const NUMERIC_ID = /^\d{1,20}$/;
@@ -282,9 +292,21 @@ function dateParts(raw: unknown, field: string) {
 
 const FIELD_NAME = /^[A-Za-z][A-Za-z0-9]{0,60}$/;
 
+/** ENG-3826: the ids a read can name. */
+const NAMED = {
+  group: { ids: 'campaign_group_ids', noun: 'campaign group', pivot: 'CAMPAIGN_GROUP' },
+  campaign: { ids: 'campaign_ids', noun: 'campaign', pivot: 'CAMPAIGN' },
+  creative: { ids: 'creative_ids', noun: 'creative', pivot: 'CREATIVE' },
+} as const;
+/** LinkedIn is asked for one id at a time, so a long filter is checked only in part. */
+const MAX_ID_CHECKS = 10;
+
 /** Execute one linkedin_ads_read call against the resolved account. */
 export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSession, api: LinkedInAdsReadApi = linkedInAdsService) {
   assertLinkedInAdsToolkitCall(LINKEDIN_ADS_READ_TOOL, args);
+  // A filter of another action was ignored, so the answer covered the whole account.
+  const unused = unusedArgs(args, ['action', 'account_id', 'fields', 'time_granularity', 'locale_language', 'locale_country', ...(READ_ARGS[args.action] ?? [])]);
+  if (unused.length) throw new MetaToolkitRefusal(`${args.action} does not accept: ${unused.slice(0, 5).join(', ')}.`);
   const account = { success: true, account_id: session.accountId };
 
   /**
@@ -300,7 +322,38 @@ export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSess
     const kind = classifyLinkedInFailure(result);
     if (kind === 'not_enabled') return { ok: false, body: linkedInNotEnabledReadResult(endpoint) };
     if (kind === 'rate_limited') return { ok: false, body: linkedInRateLimitedResult(`the ${what} read`, false) };
-    throw new MetaToolkitRefusal(`LinkedIn could not ${what}: ${redactLinkedInText(result.error || 'no details', [session.accessToken])}`);
+    throw new MetaToolkitRefusal(`LinkedIn could not ${what}: ${redactLinkedInText(result.error || 'no details', [session.accessToken])}`, linkedInFailureReason(result));
+  };
+
+  /** ENG-3552: a success without a list is a failed read. As an empty list it would tell the user they have no campaigns. */
+  const listStep = (what: string, endpoint: string, call: (token: string) => Promise<LinkedInCallResult>) => step(what, endpoint, async (t) => {
+    const answer = await call(t);
+    return answer.success && (answer.data?.unreadable || !Array.isArray(answer.data?.elements)) ? { success: false } : answer;
+  });
+
+  /**
+   * ENG-3826: for an id that isn't in the account LinkedIn answers as for one that is empty or had no delivery. So the requested ids
+   * without a row (`seen`) are looked up, and the answer names those LinkedIn answers 404 for. A lookup that fails otherwise never costs
+   * the caller the read: reporting works on ad accounts where LinkedIn refuses these lookups.
+   */
+  const namingMissing = async (answer: Record<string, any>, kind: keyof typeof NAMED, requested: string[] | undefined, seen: string[] = []): Promise<Record<string, any>> => {
+    const { ids, noun } = NAMED[kind];
+    const unseen = [...new Set(requested)].filter((id) => !seen.includes(id));
+    if (!unseen.length) return answer;
+    const get = { group: api.getCampaignGroup, campaign: api.getCampaign, creative: api.getCreative }[kind];
+    const found = await Promise.all(unseen.slice(0, MAX_ID_CHECKS).map((id) => callLinkedIn(session, (t) => get(t, session.accountId, id), { unauthorized: 'return' })));
+    const missing = unseen.filter((_, i) => found[i]?.status === 404);
+    const unchecked = unseen.filter((_, i) => !found[i]?.success && found[i]?.status !== 404);
+    const notes = [
+      ...missing.map((id) => `${noun} ${id} was not found on LinkedIn Ads account ${session.accountId}.`),
+      ...(unchecked.length ? [`Could not check whether ${noun} ${unchecked.join(', ')} is on LinkedIn Ads account ${session.accountId}.`] : []),
+    ];
+    return {
+      ...answer,
+      ...(missing.length ? { [`${ids}_not_in_account`]: missing } : {}),
+      ...(unchecked.length ? { [`${ids}_not_checked`]: unchecked } : {}),
+      ...(notes.length ? { note: [answer.note, ...notes].filter(Boolean).join(' ') } : {}),
+    };
   };
 
   const statuses = (): string | undefined => {
@@ -313,40 +366,45 @@ export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSess
 
   switch (args.action) {
     case 'LIST_ACCOUNTS': {
-      const r = await step('list ad accounts', 'ad accounts', (t) => api.listAdAccounts(t));
+      const r = await listStep('list ad accounts', 'ad accounts', (t) => api.listAdAccounts(t));
       if (!r.ok) return r.body;
       // Only the ad accounts this caller has connected: an org-shared connection's token also sees its owner's other accounts.
       const mine = new Set(session.connectedAccountIds ?? [session.accountId]);
-      const data = (r.result.data?.elements ?? []).filter((a: any) => mine.has(String(a?.id).replace(/^urn:li:sponsoredAccount:/, '')));
+      const data = r.result.data.elements.filter((a: any) => mine.has(String(a?.id).replace(/^urn:li:sponsoredAccount:/, '')));
       return { success: true, count: data.length, data };
     }
     case 'LIST_CAMPAIGN_GROUPS': {
-      const status = statuses();
-      const r = await step('list campaign groups', 'campaign groups', (t) => api.listCampaignGroups(t, session.accountId, status ? { status } : {}));
+      // COMPLETED is a campaign status only: LinkedIn rejects the whole group search when it is sent, and no group can match it.
+      const asked = statuses();
+      const status = asked?.split(',').filter((s) => s !== 'COMPLETED').join(',');
+      if (asked !== undefined && !status) return { ...account, count: 0, data: [], note: 'Campaign groups are never COMPLETED (that status applies to campaigns only).' };
+      const r = await listStep('list campaign groups', 'campaign groups', (t) => api.listCampaignGroups(t, session.accountId, status ? { status } : {}));
       if (!r.ok) return r.body;
-      const data = r.result.data?.elements ?? [];
+      const data = r.result.data.elements;
       return { ...account, count: data.length, data };
     }
     case 'LIST_CAMPAIGNS': {
       const status = statuses();
       const groupId = args.campaign_group_id === undefined ? undefined : linkedInId(args.campaign_group_id, 'group', 'campaign_group_id');
-      const r = await step('list campaigns', 'campaigns', (t) => api.listCampaigns(t, session.accountId, { ...(groupId ? { campaign_group_id: groupId } : {}), ...(status ? { status } : {}) }));
+      const r = await listStep('list campaigns', 'campaigns', (t) => api.listCampaigns(t, session.accountId, { ...(groupId ? { campaign_group_id: groupId } : {}), ...(status ? { status } : {}) }));
       if (!r.ok) return r.body;
-      const data = r.result.data?.elements ?? [];
-      return { ...account, count: data.length, data };
+      const data = r.result.data.elements;
+      const answer = { ...account, count: data.length, data };
+      return groupId && !data.length ? namingMissing(answer, 'group', [groupId]) : answer;
     }
     case 'LIST_CREATIVES': {
       if (args.campaign_id === undefined) throw new MetaToolkitRefusal('campaign_id is required for LIST_CREATIVES.');
       const campaignId = linkedInId(args.campaign_id, 'campaign', 'campaign_id');
-      const r = await step('list creatives', 'creatives', (t) => api.listCreatives(t, session.accountId, campaignId));
+      const r = await listStep('list creatives', 'creatives', (t) => api.listCreatives(t, session.accountId, campaignId));
       if (!r.ok) return r.body;
-      const data = r.result.data?.elements ?? [];
-      return { ...account, count: data.length, data };
+      const data = r.result.data.elements;
+      const answer = { ...account, count: data.length, data };
+      return data.length ? answer : namingMissing(answer, 'campaign', [campaignId]);
     }
     case 'LIST_TARGETING_FACETS': {
-      const r = await step('list targeting facets', 'targeting facets', (t) => api.listTargetingFacets(t));
+      const r = await listStep('list targeting facets', 'targeting facets', (t) => api.listTargetingFacets(t));
       if (!r.ok) return r.body;
-      const data = r.result.data?.elements ?? [];
+      const data = r.result.data.elements;
       return { success: true, count: data.length, data };
     }
     case 'SEARCH_TARGETING_ENTITIES': {
@@ -354,11 +412,11 @@ export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSess
       if (args.query !== undefined && (typeof args.query !== 'string' || args.query.length > 100)) throw new MetaToolkitRefusal('query must be text of at most 100 characters.');
       if (args.locale_language !== undefined && !/^[a-z]{2}$/.test(String(args.locale_language))) throw new MetaToolkitRefusal('locale_language must be a two-letter code, e.g. en.');
       if (args.locale_country !== undefined && !/^[A-Z]{2}$/.test(String(args.locale_country))) throw new MetaToolkitRefusal('locale_country must be a two-letter code, e.g. US.');
-      const r = await step('search targeting entities', 'targeting entities', (t) => api.searchTargetingEntities(t, {
+      const r = await listStep('search targeting entities', 'targeting entities', (t) => api.searchTargetingEntities(t, {
         facet_urn: args.facet_urn, query: args.query, locale_language: args.locale_language, locale_country: args.locale_country,
       }));
       if (!r.ok) return r.body;
-      const data = r.result.data?.elements ?? [];
+      const data = r.result.data.elements;
       return { success: true, count: data.length, data };
     }
     case 'ESTIMATE_AUDIENCE': {
@@ -385,10 +443,16 @@ export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSess
         campaign_ids: idList(args.campaign_ids, 'campaign', 'campaign_ids'),
         creative_ids: idList(args.creative_ids, 'creative', 'creative_ids'),
       };
-      const r = await step('fetch analytics', 'analytics', (t) => api.getAdAnalytics(t, session.accountId, args.pivot, granularity, { start, end }, fields, filters));
+      const r = await listStep('fetch analytics', 'analytics', (t) => api.getAdAnalytics(t, session.accountId, args.pivot, granularity, { start, end }, fields, filters));
       if (!r.ok) return r.body;
-      const data = r.result.data?.elements ?? r.result.data;
-      return { ...account, pivot: args.pivot, time_granularity: granularity, start_date: args.start_date, end_date: args.end_date, data };
+      const data = r.result.data.elements;
+      let answer: Record<string, any> = { ...account, pivot: args.pivot, time_granularity: granularity, start_date: args.start_date, end_date: args.end_date, data };
+      // Only rows grouped by the same kind say which ids they are about.
+      const rowIds: string[] = data.flatMap((row: any) => (Array.isArray(row?.pivotValues) ? row.pivotValues : [])).map((urn: unknown) => String(urn).split(':').pop()!);
+      for (const kind of ['group', 'campaign', 'creative'] as const) {
+        answer = await namingMissing(answer, kind, filters[NAMED[kind].ids], NAMED[kind].pivot === args.pivot ? rowIds : []);
+      }
+      return answer;
     }
     default:
       throw new MetaToolkitRefusal(`linkedin_ads_read action ${String(args.action)} is not supported.`);

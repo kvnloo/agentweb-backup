@@ -133,6 +133,22 @@ describe('GET /api/crm/sender-emails — usage surfacing (ENG-265)', () => {
     expect(jsonCall.senders[0].effectiveDailyLimit).toBe(10);
   });
 
+  it('ENG-3401: two entries for one mailbox share one counter, so both show the mailbox\'s count; another mailbox and a Resend sender keep their own', async () => {
+    const box = { email: 'rep@b.com', senderType: 'gmail', connectedAccountId: 'rep@b.com', dailyLimit: 30 };
+    (settingsService.getSetting as jest.Mock).mockResolvedValue({
+      settingValue: JSON.stringify({
+        senders: [{ ...box, id: '2' }, { ...box, id: '1' }, { ...box, id: '3', email: 'x@b.com', connectedAccountId: 'x@b.com' }, { id: '4', email: 'rep@b.com', dailyLimit: 5 }],
+        defaultSenderId: '1',
+      }),
+    });
+    (senderUsageTracker.getUsage as jest.Mock).mockResolvedValue({ date: '2026-08-25', sentCount: 7 });
+
+    const handle = getHandler('/sender-emails', 'get');
+    await handle(mockRequest as Request, mockResponse as Response, mockNext);
+
+    expect((senderUsageTracker.getUsage as jest.Mock).mock.calls.map((c) => c[1])).toEqual(['1', '1', '3', '4']);
+  });
+
   it('one sender\'s usage lookup failing does not blank the whole sender list (CodeRabbit)', async () => {
     (settingsService.getSetting as jest.Mock).mockResolvedValue({
       settingValue: JSON.stringify({

@@ -86,33 +86,33 @@ describe('ENG-3354 resolveProviderAccount', () => {
   const meta = acct('meta', 'act_9', { access_token: 't' });
 
   it('auto-selects the single usable account and ignores other platforms', () => {
-    const r = resolveProviderAccount(GOOGLE_ADS_PROVIDER, [g1, gDead, meta], undefined, NOW);
+    const r = resolveProviderAccount(GOOGLE_ADS_PROVIDER, [g1, gDead, meta], undefined, NOW, 'u1');
     expect(r).toEqual({ ok: true, accountId: '1111111111', account: g1 });
   });
 
   it('is ambiguous with multiple usable accounts and names the arg', () => {
-    const r = resolveProviderAccount(GOOGLE_ADS_PROVIDER, [g1, g2], undefined, NOW);
+    const r = resolveProviderAccount(GOOGLE_ADS_PROVIDER, [g1, g2], undefined, NOW, 'u1');
     expect(r).toMatchObject({ ok: false, kind: 'ambiguous' });
     expect((r as any).message).toContain('customer_id');
   });
 
   it('forbids when no usable account exists', () => {
-    expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [gDead], undefined, NOW)).toMatchObject({ ok: false, kind: 'forbidden' });
-    expect(resolveProviderAccount(X_ADS_PROVIDER, [], undefined, NOW)).toMatchObject({ ok: false, kind: 'forbidden' });
+    expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [gDead], undefined, NOW, 'u1')).toMatchObject({ ok: false, kind: 'forbidden' });
+    expect(resolveProviderAccount(X_ADS_PROVIDER, [], undefined, NOW, 'u1')).toMatchObject({ ok: false, kind: 'forbidden' });
   });
 
   it('resolves a requested account in any id format', () => {
-    expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [g1, g2], '2222222222', NOW)).toMatchObject({ ok: true, accountId: '2222222222', account: g2 });
+    expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [g1, g2], '2222222222', NOW, 'u1')).toMatchObject({ ok: true, accountId: '2222222222', account: g2 });
   });
 
   it('forbids a requested account that is not connected or not usable', () => {
-    expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [g1], '999', NOW)).toMatchObject({ ok: false, kind: 'forbidden' });
-    expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [gDead], '333-333-3333', NOW)).toMatchObject({ ok: false, kind: 'forbidden' });
+    expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [g1], '999', NOW, 'u1')).toMatchObject({ ok: false, kind: 'forbidden' });
+    expect(resolveProviderAccount(GOOGLE_ADS_PROVIDER, [gDead], '333-333-3333', NOW, 'u1')).toMatchObject({ ok: false, kind: 'forbidden' });
   });
 
   it('LinkedIn only counts ad_account rows', () => {
     const page = acct('linkedin_ads', '5', { account_type: 'organization', access_token: 'a' });
     const ad = acct('linkedin_ads', 'urn:li:sponsoredAccount:7', { account_type: 'ad_account', access_token: 'a' });
-    expect(resolveProviderAccount(LINKEDIN_ADS_PROVIDER, [page, ad], undefined, NOW)).toMatchObject({ ok: true, accountId: '7' });
+    expect(resolveProviderAccount(LINKEDIN_ADS_PROVIDER, [page, ad], undefined, NOW, 'u1')).toMatchObject({ ok: true, accountId: '7' });
   });
 });

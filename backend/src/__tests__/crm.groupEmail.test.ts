@@ -1,5 +1,7 @@
 // Unit tests for CRM group email endpoints
 
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../server', () => ({
   io: {
     to: jest.fn().mockReturnValue({
@@ -27,7 +29,9 @@ import { io } from '../server';
 import { senderUsageTracker } from '../services/senderUsageTrackerFactory';
 import { SenderDailyLimitExceededError } from '../services/senderUsageTracker';
 import { getPendingBatch, upsertPendingBatch, deletePendingBatch, PendingBatchConflictError } from '../services/groupEmailPendingBatchService';
-import router, { runMailboxGroupEmailBackground } from '../routes/crm';
+import router, { groupEmailStopReason, runMailboxGroupEmailBackground } from '../routes/crm';
+import { OutreachPausedError } from '../services/outreachPause';
+import { SenderLimitUnverifiedError } from '../services/senderUsageTracker';
 import { buildLemlistMarker } from '../services/lemlistMarkers';
 import * as sendAsSenderModule from '../services/sendAsSender';
 
@@ -55,10 +59,13 @@ jest.mock('../services/db', () => ({
     updateLeadEngagement: jest.fn(),
     deleteLeadEngagement: jest.fn(),
     getLeadEngagementCount: jest.fn(),
+    findAllLeadsByEmail: jest.fn().mockResolvedValue([]), // ENG-3401: every recipient is looked up across the account
   },
   taskDb: { getTaskById: jest.fn() },
   subscriberDb: { getAllTaskSubscribers: jest.fn() },
-  userDb: { getUserById: jest.fn() },
+  // ENG-3401: the sender's domain is the account's own.
+  userDb: { getUserById: jest.fn().mockResolvedValue({ userId: 'test-user-id', emailDomains: [{ domain: 'test.com' }] }) },
+  orgDb: { getOrgMembers: jest.fn().mockResolvedValue([]) },
 }));
 
 jest.mock('../services/emailEventsDb', () => ({
@@ -76,12 +83,23 @@ jest.mock('../utils/llmService', () => ({
   createLLMService: jest.fn(),
 }));
 
-jest.mock('../services/settingsService', () => ({
-  settingsService: {
-    getSetting: jest.fn(),
-    setSetting: jest.fn(),
-  },
-}));
+// CAN-SPAM: the company mailing address (services/mailingAddress). Set by default (a group email needs it); the refusals are tested below.
+const DEFAULT_MAILING_ADDRESS = 'Acme Inc.\n1 Main St, Austin TX 78701';
+const mockMailingAddress: { value: string | null; fails: boolean; reads: number } = { value: DEFAULT_MAILING_ADDRESS, fails: false, reads: 0 };
+jest.mock('../services/mailingAddress', () => {
+  const read = async () => { mockMailingAddress.reads += 1; if (mockMailingAddress.fails) throw new Error('dynamo down'); return mockMailingAddress.value; };
+  return {
+    ...jest.requireActual('../services/mailingAddress'),
+    getMailingAddress: jest.fn(read),
+    getMailingAddressOrNull: jest.fn(async () => { try { return await read(); } catch { return null; } }),
+  };
+});
+
+jest.mock('../services/settingsService', () => {
+  const getSetting = jest.fn();
+  // ENG-3401: the same stored value as getSetting, read consistently (a mailbox send checks its limit on it).
+  return { settingsService: { getSetting, getSettingConsistent: (name: string) => getSetting(name), setSetting: jest.fn() } };
+});
 
 jest.mock('../services/senderUsageTrackerFactory', () => ({
   senderUsageTracker: {
@@ -102,6 +120,10 @@ jest.mock('../services/emailProviderService', () => ({
   getEmailProvider: (...args: any[]) => mockGetEmailProvider(...args),
   bootstrapEmailProviders: jest.fn().mockResolvedValue(undefined),
 }));
+
+// ENG-3401: who replied to the customer's outreach (the store has its own tests); nobody unless a test says so.
+const mockStoppedAmong = jest.fn();
+jest.mock('../services/outreachStop', () => ({ ...jest.requireActual('../services/outreachStop'), stoppedAmong: (...a: any[]) => mockStoppedAmong(...a) }));
 
 jest.mock('../services/leadListAlertService', () => ({
   leadListAlertService: { handleLeadEvent: jest.fn() },
@@ -144,6 +166,8 @@ describe('CRM Group Email Endpoints', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    Object.assign(mockMailingAddress, { value: DEFAULT_MAILING_ADDRESS, fails: false, reads: 0 });
+    mockStoppedAmong.mockReset().mockResolvedValue(new Map());
     mockReq = {
       user: { userId: 'test-user-id', email: 'test@example.com' },
       params: { listId: 'list-1' },
@@ -207,6 +231,7 @@ describe('CRM Group Email Endpoints', () => {
         smartleadCount: 0,
         lemlistCount: 0,
         noEmailCount: 1,
+        repliedCount: 0,
         undeliverableCount: 0,
         riskyCount: 0,
         invalidCount: 0,
@@ -242,6 +267,7 @@ describe('CRM Group Email Endpoints', () => {
         smartleadCount: 0,
         lemlistCount: 0,
         noEmailCount: 0,
+        repliedCount: 0,
         undeliverableCount: 0,
         riskyCount: 0,
         invalidCount: 0,
@@ -376,6 +402,57 @@ describe('CRM Group Email Endpoints', () => {
       expect(response.skippedSmartlead).toBe(2);
       expect(response.sent).toBe(2);
       expect(response.total).toBe(2);
+    });
+  });
+
+  describe('people who replied to the customer\'s outreach (ENG-3401)', () => {
+    const items = [
+      { leadId: '1', email: 'plain@agentweb.pro' },
+      { leadId: '2', email: 'Replied@AgentWeb.pro' },
+      { leadId: '3', email: 'dnc@agentweb.pro', contactStatus: 'do-not-contact' },
+    ];
+    beforeEach(() => {
+      (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'test-user-id' });
+      (crmDb.getLeadsByListId as jest.Mock).mockResolvedValue({ items, lastEvaluatedKey: undefined });
+      mockStoppedAmong.mockResolvedValue(new Map([['replied@agentweb.pro', { kind: 'replied' }], ['dnc@agentweb.pro', { kind: 'replied' }]]));
+      (resendService.sendEmail as jest.Mock).mockResolvedValue({ id: 'msg-1' });
+    });
+
+    it('preview leaves them out and counts them (somebody also do-not-contact is counted once, as do-not-contact), asking for the caller and the list owner', async () => {
+      await findHandler('/lists/:listId/group-email/preview', 'post')!(mockReq, mockRes);
+      expect((mockRes.json as jest.Mock).mock.calls[0][0]).toMatchObject({ totalLeads: 3, eligibleLeads: 1, repliedCount: 1, doNotContactCount: 1 });
+      expect(mockStoppedAmong).toHaveBeenCalledWith(['test-user-id', 'test-user-id'], ['plain@agentweb.pro', 'Replied@AgentWeb.pro']);
+    });
+
+    it('prepare counts the same recipients as preview', async () => {
+      mockReq.body = { subject: 'Hello', htmlContent: '<p>No variables here</p>' };
+      await findHandler('/lists/:listId/group-email/prepare', 'post')!(mockReq, mockRes);
+      expect((mockRes.json as jest.Mock).mock.calls[0][0]).toMatchObject({ eligibleCount: 1, readyCount: 1 });
+    });
+
+    it('send never emails them, even when selected, and says how many it left out', async () => {
+      mockReq.body = { senderEmail: 'me@test.com', senderName: 'Me', subject: 'Hi', htmlContent: '<p>Hello</p>', leadIds: ['1', '2'] };
+      await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+      expect((resendService.sendEmail as jest.Mock).mock.calls.map((c) => c[0].to)).toEqual(['plain@agentweb.pro']);
+      expect((mockRes.json as jest.Mock).mock.calls[0][0]).toMatchObject({ total: 1, sent: 1, skippedReplied: 1 });
+    });
+
+    it.each([['preview', '/lists/:listId/group-email/preview', {}], ['prepare', '/lists/:listId/group-email/prepare', { subject: 'Hello', htmlContent: '<p>Hi</p>' }]])(
+      '%s: when who replied cannot be checked, 503 replied_unverified (not a 500)', async (_n, path, body) => {
+        mockStoppedAmong.mockRejectedValue(new Error('down'));
+        mockReq.body = body;
+        await findHandler(path, 'post')!(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(503);
+        expect(mockRes.json).toHaveBeenCalledWith({ code: 'replied_unverified', message: 'Could not check who has replied to your earlier outreach, so nothing was prepared. Try again in a minute.' });
+      });
+
+    it('send: when who replied cannot be checked, nothing is sent and the customer is told why', async () => {
+      mockStoppedAmong.mockRejectedValue(new Error('down'));
+      mockReq.body = { senderEmail: 'me@test.com', senderName: 'Me', subject: 'Hi', htmlContent: '<p>Hello</p>' };
+      await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+      expect(resendService.sendEmail).not.toHaveBeenCalled();
+      expect(mockRes.status).toHaveBeenCalledWith(503);
+      expect(mockRes.json).toHaveBeenCalledWith({ code: 'replied_unverified', message: 'Nothing was sent: could not check who has replied to your earlier outreach. Try again in a minute.' });
     });
   });
 
@@ -617,6 +694,86 @@ describe('CRM Group Email Endpoints', () => {
       const response = (mockRes.json as jest.Mock).mock.calls[0][0];
       expect(response.sent).toBe(1);
       expect(response.skippedUnsubscribed).toBe(1);
+    });
+
+    describe('CAN-SPAM: the company mailing address', () => {
+      afterEach(() => {
+        (settingsService.getSetting as jest.Mock).mockReset();
+        mockGetEmailProvider.mockReset();
+      });
+      const leadsSetup = (body: Record<string, unknown> = {}) => {
+        (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'test-user-id' });
+        (crmDb.getLeadsByListId as jest.Mock).mockResolvedValue({ items: [{ leadId: 'lead-9', email: 'a@test.com', firstName: 'A' }], lastEvaluatedKey: undefined });
+        mockReq.body = { senderEmail: 'me@test.com', senderName: 'Me', subject: 'Hi', htmlContent: '<p>Hi</p>', ...body };
+      };
+
+      it('no address: 422 mailing_address_required before anything is sent or queued', async () => {
+        mockMailingAddress.value = null;
+        leadsSetup();
+        await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(422);
+        expect(mockRes.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'mailing_address_required', message: expect.stringContaining('send this group email') }));
+        expect(resendService.sendEmail).not.toHaveBeenCalled();
+        expect(crmDb.getLeadsByListId).not.toHaveBeenCalled();
+        expect(upsertPendingBatch).not.toHaveBeenCalled();
+      });
+
+      it('the address unreadable: 503 mailing_address_unverified, nothing sent', async () => {
+        mockMailingAddress.fails = true;
+        leadsSetup();
+        await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(503);
+        expect(mockRes.json).toHaveBeenCalledWith(expect.objectContaining({ code: 'mailing_address_unverified' }));
+        expect(resendService.sendEmail).not.toHaveBeenCalled();
+      });
+
+      it('a list the caller may not send from is still 403 first (the address check says nothing about it)', async () => {
+        mockMailingAddress.value = null;
+        (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'someone-else' });
+        mockReq.body = { senderEmail: 'me@test.com', senderName: 'Me', subject: 'Hi', htmlContent: '<p>Hi</p>' };
+        await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+        expect(mockRes.status).not.toHaveBeenCalledWith(422);
+      });
+
+      it('with the address: the HTML footer (also after a custom footer) and the text part carry it, escaped in HTML', async () => {
+        mockMailingAddress.value = 'Acme & Co <HQ>\n1 Main St';
+        leadsSetup({ textContent: 'Hello {{firstName}}', unsubscribeFooterHtml: '<p><a href="{{unsubscribeUrl}}">Stop</a></p>' });
+        (resendService.sendEmail as jest.Mock).mockResolvedValue({ id: 'msg-1' });
+        await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+        const call = (resendService.sendEmail as jest.Mock).mock.calls[0][0];
+        expect(call.html).toMatch(/<a href="https:\/\/[^"]+crm-unsubscribe\?[^"]+">Stop<\/a><\/p><div [^>]*>Acme &amp; Co &lt;HQ&gt;<br>1 Main St<\/div>$/);
+        expect(call.text).toBe('Hello A\n\n--\nAcme & Co <HQ>\n1 Main St\n');
+        expect(call.headers['List-Unsubscribe-Post']).toBe('List-Unsubscribe=One-Click');
+      });
+
+      it('a resume (a new send scoped to leadIds) reads the address again: removed in between, the resume is refused', async () => {
+        leadsSetup();
+        (resendService.sendEmail as jest.Mock).mockResolvedValue({ id: 'msg-1' });
+        await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+        expect(resendService.sendEmail).toHaveBeenCalledTimes(1);
+        mockMailingAddress.value = null;
+        mockRes.status.mockClear();
+        mockReq.body = { ...mockReq.body, leadIds: ['lead-9'] };
+        await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(422);
+        expect(resendService.sendEmail).toHaveBeenCalledTimes(1);
+        expect(mockMailingAddress.reads).toBe(2);
+      });
+
+      it('a group TEST send is never refused for lack of an address, and shows it when set', async () => {
+        (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'test-user-id' });
+        (resendService.sendEmail as jest.Mock).mockResolvedValue({ id: 'msg-1' });
+        mockMailingAddress.value = null;
+        mockReq.body = { senderEmail: 'me@test.com', senderName: 'Me', subject: 'Hi', htmlContent: '<p>Hi</p>', textContent: 'Hi', recipients: ['test@example.com'] };
+        await findHandler('/lists/:listId/group-email/test', 'post')!(mockReq, mockRes);
+        expect(resendService.sendEmail).toHaveBeenCalledTimes(1);
+        expect((resendService.sendEmail as jest.Mock).mock.calls[0][0].text).toBe('Hi');
+        mockMailingAddress.value = '1 Main St';
+        await findHandler('/lists/:listId/group-email/test', 'post')!(mockReq, mockRes);
+        const second = (resendService.sendEmail as jest.Mock).mock.calls[1][0];
+        expect(second.html).toContain('1 Main St');
+        expect(second.text).toBe('Hi\n\n--\n1 Main St\n');
+      });
     });
 
     describe('ENG-2367 — RFC 8058 List-Unsubscribe headers', () => {
@@ -1010,8 +1167,9 @@ describe('CRM Group Email Endpoints', () => {
 
         expect(background).toEqual(inRequest);
         expect(inRequest.subject).toBe('Hi Ada');
-        expect(inRequest.text).toBe('Hello Ada');
+        expect(inRequest.text).toBe('Hello Ada\n\n--\nAcme Inc.\n1 Main St, Austin TX 78701\n'); // CAN-SPAM: the company address, in both paths alike
         expect(inRequest.html).toContain('<p>Hello Ada</p>');
+        expect(inRequest.html).toContain('Acme Inc.<br>1 Main St, Austin TX 78701');
         expect(inRequest.html).toMatch(/[?&]sig=[0-9a-f]+/);
         expect(inRequest.headers['List-Unsubscribe-Post']).toBe('List-Unsubscribe=One-Click');
 
@@ -1101,6 +1259,55 @@ describe('CRM Group Email Endpoints', () => {
         resetStore();
       });
 
+      describe('ENG-3401: the saved pending record says why the send stopped (stopReason)', () => {
+        const run = (n: number) => runMailboxGroupEmailBackground({
+          userId: 'test-user-id', listId: 'list-1', sender: { id: 'ol-1', email: 'hunter@baldwin.com', fromName: 'Hunter', senderProvider: 'outlook' } as any,
+          subject: 'Hi', htmlContent: '<p/>', leads: manyLeads(n), buildMessage: (l: any) => ({ to: l.email, subject: 'Hi', html: '<p/>', headers: {} }),
+        }, 'run-a');
+        const claimed = (extra: object = {}) => ({ listId: 'list-1', skippedLeadIds: ['0', '1', '2'], sentSoFar: 0, totalOriginal: 3, backgroundRunId: 'run-a', backgroundHeartbeatAt: new Date().toISOString(), updatedAt: 't0', createdAt: 'c', ...extra });
+
+        it.each([
+          ['a pause', new OutreachPausedError('ol-1'), 'outreach_paused'],
+          ['a pause that could not be checked', new OutreachPausedError('ol-1', true), 'outreach_pause_unverified'],
+          ['a full mailbox', new SenderDailyLimitExceededError('ol-1', 2), 'daily_cap'],
+          ['a mailbox limit that could not be read', new SenderLimitUnverifiedError('ol-1', 'dynamo down'), 'daily_cap_unverified'],
+        ])('a background run stopped by %s saves it, replacing an earlier reason', async (_n, err, reason) => {
+          const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockResolvedValueOnce(undefined as any).mockRejectedValueOnce(err);
+          const st = casStore(claimed({ stopReason: 'some_earlier_reason' }));
+          const result = await run(3);
+          expect(result.stoppedEarlyReason).toBe(err.message);
+          expect(st.record).toEqual(expect.objectContaining({ stopReason: reason, skippedLeadIds: ['1', '2'], sentSoFar: 1 }));
+          expect(st.record.backgroundRunId).toBeUndefined();
+          providerSend.mockRestore();
+          resetStore();
+        });
+
+        it('a background run that leaves only failed sends owed saves no stopReason (an earlier one is dropped)', async () => {
+          const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockRejectedValue(new Error('gmail 500'));
+          const st = casStore(claimed({ stopReason: 'daily_cap' }));
+          await run(3);
+          expect(st.record.skippedLeadIds).toEqual(['0', '1', '2']);
+          expect(st.record).not.toHaveProperty('stopReason');
+          providerSend.mockRestore();
+          resetStore();
+        });
+
+        it('an older record without the field still loads and resumes as before (the field is optional)', async () => {
+          const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockResolvedValue(undefined as any);
+          const st = casStore(claimed());
+          expect((await run(3)).sent).toBe(3);
+          expect(st.record).toBeNull(); // finished: the record is cleared
+          providerSend.mockRestore();
+          resetStore();
+        });
+
+        it('any other stop keeps its own code, else its name', () => {
+          expect(groupEmailStopReason(Object.assign(new Error('x'), { code: 'sender_not_allowed' }))).toBe('sender_not_allowed');
+          expect(groupEmailStopReason(new TypeError('x'))).toBe('TypeError');
+          expect(groupEmailStopReason(null)).toBe('unknown');
+        });
+      });
+
       const sender3236 = { id: 'gm-1', email: 'hunter@baldwin.com', fromName: 'Hunter', senderProvider: 'gmail' } as any;
       const runInput3236 = (n: number) => ({
         userId: 'test-user-id', listId: 'list-1', sender: sender3236, subject: 'Hi', htmlContent: '<p/>',
@@ -1158,6 +1365,28 @@ describe('CRM Group Email Endpoints', () => {
         await runMailboxGroupEmailBackground(runInput3236(2), 'run-a');
         expect(stopLogs(logSpy)).toEqual([expect.objectContaining({ reason: 'daily_limit' })]);
         providerSend.mockRestore(); logSpy.mockRestore();
+        resetStore();
+      });
+
+      it.each([
+        ['paused (limit 0)', 0, /paused/],
+        ['saved with a limit that cannot be read (text "0")', '0', /could not check/],
+      ])('ENG-3401: a mailbox %s while a background run is sending stops the run at the next lead, which stays owed', async (_name, limitNow, why) => {
+        const stored = (dailyLimit: any) => ({ settingValue: JSON.stringify({ senders: [{ id: 'gm-1', email: 'hunter@baldwin.com', senderType: 'gmail', connectedAccountId: 'hunter@baldwin.com', dailyLimit }] }) });
+        (settingsService.getSetting as jest.Mock).mockResolvedValue(stored(30));
+        const sendEmail = jest.fn(async () => {
+          (settingsService.getSetting as jest.Mock).mockResolvedValue(stored(limitNow)); // the customer changes it after the first email
+          return { messageId: 'm-1' };
+        });
+        mockGetEmailProvider.mockReturnValue({ sendEmail });
+        const logSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+        const st = casStore(ownedRecord(3));
+        const sender = { ...sender3236, connectedAccountId: 'hunter@baldwin.com', dailyLimit: 30 }; // the copy the run started with
+        const result = await runMailboxGroupEmailBackground({ ...runInput3236(3), sender }, 'run-a');
+        expect(sendEmail).toHaveBeenCalledTimes(1);
+        expect(result).toEqual(expect.objectContaining({ sent: 1, failed: 0, stoppedEarlyReason: expect.stringMatching(why) }));
+        expect(st.record.skippedLeadIds).toEqual(manyLeads(3).slice(1).map((l: any) => l.leadId));
+        logSpy.mockRestore();
         resetStore();
       });
 
@@ -1415,8 +1644,23 @@ describe('CRM Group Email Endpoints', () => {
           skippedLeadIds: ['3'],
           sentSoFar: 2,
           totalOriginal: 3,
+          stopReason: 'daily_cap',
         }), null);
         expect(deletePendingBatch).not.toHaveBeenCalled();
+      });
+
+      it('ENG-3401: a send stopped by the outreach pause saves stopReason outreach_paused', async () => {
+        cappedSenderConfig();
+        (getPendingBatch as jest.Mock).mockResolvedValue(null);
+        (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'test-user-id' });
+        (crmDb.getLeadsByListId as jest.Mock).mockResolvedValue({ items: [{ leadId: '1', email: 'a@test.com' }, { leadId: '2', email: 'b@test.com' }], lastEvaluatedKey: undefined });
+        (resendService.sendEmail as jest.Mock).mockResolvedValueOnce({ id: 'msg-1' });
+        (senderUsageTracker.reserveSend as jest.Mock).mockResolvedValue(undefined);
+        const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockResolvedValueOnce(undefined as any).mockRejectedValueOnce(new OutreachPausedError('r-1'));
+        mockReq.body = { senderId: 'r-1', senderEmail: 'me@test.com', senderName: 'Me', subject: 'Hi', htmlContent: '<p>Hello</p>' };
+        await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
+        expect(upsertPendingBatch).toHaveBeenCalledWith('test-user-id', expect.objectContaining({ skippedLeadIds: ['2'], sentSoFar: 1, stopReason: 'outreach_paused' }), null);
+        providerSend.mockRestore();
       });
 
       it('accumulates sentSoFar and preserves totalOriginal when a resume also stops early', async () => {

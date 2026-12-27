@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { normalizeHubSpotPropertyName } from '../utils/hubspotPropertyName';
 import { getHubSpotConfig } from '../config/integrations';
 import { getAccountsByUserId, getAccountById, getAccountsWithOwnerIncludingOrgShared, updateAccountTokens, updateAccountConfig } from './connectedAccountsDb';
 
@@ -6,6 +7,9 @@ import { getAccountsByUserId, getAccountById, getAccountsWithOwnerIncludingOrgSh
 // Falls back to the base axios object when axios.create returns falsy (e.g., in jest auto-mock).
 const _created = axios.create?.({ timeout: 15000 });
 const axiosInstance: typeof axios = (_created ?? axios) as typeof axios;
+
+/** Request config for the activity-sync calls: no sleep-and-retry on 429 (the interceptor below skips a request already marked retried). */
+const ACTIVITY_CALL = { __hubspotRetried: true } as const;
 
 // Retry once on 429 — respect Retry-After header, default 10s.
 if (_created) {
@@ -425,6 +429,9 @@ export class HubSpotService {
   private readonly _accountId?: string;
   private _tokenExpiresAt?: number;
   private readonly _portalId?: string;
+  // The scopes HubSpot granted the OAuth account this instance was built from (config.granted_scopes, written at connect time),
+  // or undefined on the pasted-token path and on accounts connected before scopes were recorded. Read by hubspotActivitySync.
+  private _grantedScopes?: readonly string[];
   // Per-instance caches of properties already ensured this connection, so a
   // multi-chunk push (which reuses one instance) ensures each property once
   // instead of issuing a redundant GET per 500-lead chunk. Instance-scoped so a
@@ -469,6 +476,11 @@ export class HubSpotService {
     return this._portalId;
   }
 
+  /** The scopes HubSpot granted this OAuth connection, or undefined when not known (pasted token, or an account connected before they were recorded). */
+  get grantedScopes(): readonly string[] | undefined {
+    return this._grantedScopes;
+  }
+
   // ─── Factories ────────────────────────────────────────────────────────────
 
   /**
@@ -491,8 +503,14 @@ export class HubSpotService {
     // proceed costs one API call on a genuinely dead grant and lets a recovered one heal
     // itself on the next use.
 
+    const granted: readonly string[] | undefined = Array.isArray(config.granted_scopes)
+      ? config.granted_scopes.filter((s: unknown): s is string => typeof s === 'string')
+      : undefined;
+
     if (expiresAt - Date.now() > TOKEN_REFRESH_BUFFER_MS) {
-      return new HubSpotService(config.access_token, ownerUserId, account.account_id, expiresAt, portalId);
+      const fresh = new HubSpotService(config.access_token, ownerUserId, account.account_id, expiresAt, portalId);
+      fresh._grantedScopes = granted;
+      return fresh;
     }
 
     if (!config.refresh_token) {
@@ -501,6 +519,7 @@ export class HubSpotService {
 
     // Token is expiring — create provisional instance, refresh, then return it.
     const instance = new HubSpotService(config.access_token, ownerUserId, account.account_id, expiresAt, portalId);
+    instance._grantedScopes = granted;
     await instance.doRefresh(ownerUserId, account.account_id, config.refresh_token, !!config.needs_reconnect);
     return instance;
   }
@@ -1311,7 +1330,26 @@ export class HubSpotService {
   // ─── Properties ──────────────────────────────────────────────────────────────
 
   async ensureContactProperty(key: string, label: string): Promise<string> {
+    // The name this method has always looked for or created (it collapses runs of underscores).
     const propertyName = key.toLowerCase().replace(/[^a-z0-9]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+    if (!propertyName) throw new Error(`HubSpot property key "${String(key ?? '').slice(0, 60)}" has no usable name (letters, digits or underscores)`);
+    // A key that already is an internal name with consecutive or trailing underscores (a customer's `lead_source___campaign`) names that exact property, which the write uses.
+    // When it EXISTS it is the answer, and nothing is created next to it (the collapsed name used to be created as a junk property). When it does not exist, nothing changes:
+    // the code below runs exactly as before, so no existing config starts creating or writing anything new.
+    const exact = normalizeHubSpotPropertyName(key);
+    if (exact && exact !== propertyName) {
+      if (this._ensuredContactProps.has(exact)) return exact;
+      try {
+        await axiosInstance.get(
+          `${HUBSPOT_API_BASE}/crm/v3/properties/contacts/${exact}`,
+          { headers: await this.authHeaders() }
+        );
+        this._ensuredContactProps.add(exact);
+        return exact;
+      } catch (err: any) {
+        if (err?.response?.status !== 404) throw err;
+      }
+    }
     if (this._ensuredContactProps.has(propertyName)) return propertyName;
     try {
       await axiosInstance.get(
@@ -2522,5 +2560,171 @@ export class HubSpotService {
 
     // Surface a 207 partial failure rather than silently treating it as success.
     throwIfBatchPartialFailure(res);
+  }
+
+  // ─── Activity sync (hubspotActivitySync) ──────────────────────────────────────
+  // Small, single-purpose calls. Errors are thrown as axios errors (callers classify by status); nothing here logs.
+  // They skip the module's 429 sleep-and-retry (ACTIVITY_CALL): the worker handles 429 itself (portal pause), and a call must end within the
+  // 15 s timeout so that the worker's lock and lease outlast every write it starts.
+
+  /**
+   * Candidate contacts for one address: ONE contacts search with three filter groups (OR between groups): `email EQ address`,
+   * `hs_additional_emails EQ address` (reported to work where CONTAINS_TOKEN finds nothing for a full address), and
+   * `hs_additional_emails CONTAINS_TOKEN address` (for a contact holding several additional emails). No free-text `query`: it matches by token, so a company domain could bring back every contact
+   * at that company. The CALLER must still compare addresses exactly (exactMatches). `truncated` is set when there are more than 100 results,
+   * and for an address holding `*` (CONTAINS_TOKEN's wildcard), which cannot be searched exactly: the caller treats either as ambiguous.
+   * Search results can lag recent writes: decide nothing from their property values (read the matched contact with getContactForActivity).
+   */
+  async searchContactsForAddress(address: string, properties: string[]): Promise<Array<{ id: string; properties: Record<string, any> }> & { truncated?: boolean }> {
+    const empty = [] as Array<{ id: string; properties: Record<string, any> }> & { truncated?: boolean };
+    if (address.includes('*')) { empty.truncated = true; return empty; }
+    const props = [...new Set(['email', 'hs_additional_emails', ...properties])];
+    const res = await axiosInstance.post(
+      `${HUBSPOT_API_BASE}/crm/v3/objects/contacts/search`,
+      {
+        filterGroups: [
+          { filters: [{ propertyName: 'email', operator: 'EQ', value: address }] },
+          { filters: [{ propertyName: 'hs_additional_emails', operator: 'EQ', value: address }] },
+          { filters: [{ propertyName: 'hs_additional_emails', operator: 'CONTAINS_TOKEN', value: address }] },
+        ],
+        properties: props,
+        limit: 100,
+      },
+      { headers: await this.authHeaders(), ...ACTIVITY_CALL } as any,
+    );
+    const out = new Map<string, { id: string; properties: Record<string, any> }>();
+    for (const r of (res.data as any)?.results ?? []) {
+      if (r && r.id !== undefined && r.id !== null) out.set(String(r.id), { id: String(r.id), properties: r.properties ?? {} });
+    }
+    const list = [...out.values()] as Array<{ id: string; properties: Record<string, any> }> & { truncated?: boolean };
+    if ((res.data as any)?.paging?.next?.after) list.truncated = true;
+    return list;
+  }
+
+  /**
+   * Creates a contact (activity sync's opt-in createMissingContacts, send events only). Returns its id. A 409 (another contact has this email) is
+   * thrown: the caller reads the existing id from it.
+   */
+  async createContactForActivity(properties: Record<string, string>): Promise<string> {
+    const res = await axiosInstance.post(
+      `${HUBSPOT_API_BASE}/crm/v3/objects/contacts`,
+      { properties },
+      { headers: await this.authHeaders(), ...ACTIVITY_CALL } as any,
+    );
+    const id = (res.data as any)?.id;
+    if (id === undefined || id === null || id === '') throw new Error('HubSpot created a contact without returning its id');
+    return String(id);
+  }
+
+  /** One contact read directly by id (consistent, unlike search): the given properties plus email and hs_additional_emails. 404 is thrown. */
+  async getContactForActivity(contactId: string, properties: string[]): Promise<{ id: string; properties: Record<string, any> }> {
+    const props = [...new Set(['email', 'hs_additional_emails', ...properties])];
+    const res = await axiosInstance.get(
+      `${HUBSPOT_API_BASE}/crm/v3/objects/contacts/${encodeURIComponent(contactId)}`,
+      { headers: await this.authHeaders(), params: { properties: props.join(','), archived: false }, ...ACTIVITY_CALL } as any,
+    );
+    const d = res.data as any;
+    return { id: String(d?.id ?? contactId), properties: d?.properties ?? {} };
+  }
+
+  /**
+   * Contacts a given app created (hs_object_source_id = the app id), with their addresses only. Read-only; pages through the search API
+   * (100 a page, HubSpot stops a search at 10,000 results: `capped` says so). Used by the activity-mapping backfill's report.
+   */
+  async listContactsCreatedBySource(sourceId: string): Promise<{ contacts: Array<{ id: string; addresses: string[] }>; capped: boolean }> {
+    const contacts: Array<{ id: string; addresses: string[] }> = [];
+    let after: string | undefined;
+    do {
+      const res = await axiosInstance.post(
+        `${HUBSPOT_API_BASE}/crm/v3/objects/contacts/search`,
+        {
+          filterGroups: [{ filters: [{ propertyName: 'hs_object_source_id', operator: 'EQ', value: sourceId }] }],
+          properties: ['email', 'hs_additional_emails'], limit: 100, sorts: [{ propertyName: 'hs_object_id', direction: 'ASCENDING' }],
+          ...(after ? { after } : {}),
+        },
+        { headers: await this.authHeaders() },
+      );
+      const d = res.data as any;
+      for (const r of d?.results ?? []) {
+        const addresses = [r?.properties?.email, ...String(r?.properties?.hs_additional_emails ?? '').split(';')].map((a) => String(a ?? '').trim().toLowerCase()).filter(Boolean);
+        contacts.push({ id: String(r?.id), addresses });
+      }
+      after = d?.paging?.next?.after ? String(d.paging.next.after) : undefined;
+      if (contacts.length >= 10000) return { contacts, capped: Boolean(after) };
+    } while (after);
+    return { contacts, capped: false };
+  }
+
+  /** One contact property's definition, or null when the portal has no such property (404). */
+  async getContactPropertyDefinition(name: string): Promise<{ name: string; type: string; fieldType?: string; readOnlyValue: boolean; calculated: boolean; archived: boolean; options: Array<{ value: string; label: string; hidden: boolean }> } | null> {
+    try {
+      const res = await axiosInstance.get(
+        `${HUBSPOT_API_BASE}/crm/v3/properties/contacts/${encodeURIComponent(name)}`,
+        { headers: await this.authHeaders(), ...ACTIVITY_CALL } as any,
+      );
+      const d = res.data as any;
+      return {
+        name: String(d?.name ?? name),
+        type: String(d?.type ?? ''),
+        ...(d?.fieldType ? { fieldType: String(d.fieldType) } : {}),
+        readOnlyValue: !!d?.modificationMetadata?.readOnlyValue,
+        calculated: !!d?.calculated,
+        archived: !!d?.archived,
+        options: (Array.isArray(d?.options) ? d.options : []).map((o: any) => ({ value: String(o?.value ?? ''), label: String(o?.label ?? o?.value ?? ''), hidden: !!o?.hidden })),
+      };
+    } catch (e: any) {
+      if (e?.response?.status === 404) return null;
+      throw e;
+    }
+  }
+
+  /** PATCH raw contact properties (already validated by the caller). */
+  async patchContactProperties(contactId: string, properties: Record<string, string>): Promise<void> {
+    await axiosInstance.patch(
+      `${HUBSPOT_API_BASE}/crm/v3/objects/contacts/${encodeURIComponent(contactId)}`,
+      { properties },
+      { headers: await this.authHeaders(), ...ACTIVITY_CALL } as any,
+    );
+  }
+
+  /** Logs an email on a contact's timeline (CRM v3 emails object, association 198 email -> contact). Returns its id. Sends nothing. */
+  async createEmailEngagement(contactId: string, properties: Record<string, string>): Promise<string> {
+    const res = await axiosInstance.post(
+      `${HUBSPOT_API_BASE}/crm/v3/objects/emails`,
+      { properties, associations: [{ to: { id: contactId }, types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 198 }] }] },
+      { headers: await this.authHeaders(), ...ACTIVITY_CALL } as any,
+    );
+    return String((res.data as any)?.id ?? '');
+  }
+
+  /** Adds a note to a contact's timeline (CRM v3 notes object, association 202 note -> contact). Returns its id. */
+  async createNoteEngagement(contactId: string, properties: Record<string, string>): Promise<string> {
+    const res = await axiosInstance.post(
+      `${HUBSPOT_API_BASE}/crm/v3/objects/notes`,
+      { properties, associations: [{ to: { id: contactId }, types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 202 }] }] },
+      { headers: await this.authHeaders(), ...ACTIVITY_CALL } as any,
+    );
+    return String((res.data as any)?.id ?? '');
+  }
+
+  /**
+   * The id of an email or note already on this contact with exactly this hs_timestamp (ms), or null. Used before re-creating a
+   * timeline entry on a retry, when an earlier attempt may have succeeded without our hearing it.
+   */
+  async findEngagementAt(objectType: 'emails' | 'notes', contactId: string, timestampMs: number): Promise<string | null> {
+    const res = await axiosInstance.post(
+      `${HUBSPOT_API_BASE}/crm/v3/objects/${objectType}/search`,
+      {
+        filterGroups: [{ filters: [
+          { propertyName: 'associations.contact', operator: 'EQ', value: contactId },
+          { propertyName: 'hs_timestamp', operator: 'EQ', value: String(timestampMs) },
+        ] }],
+        properties: ['hs_timestamp'],
+        limit: 1,
+      },
+      { headers: await this.authHeaders(), ...ACTIVITY_CALL } as any,
+    );
+    const first = ((res.data as any)?.results ?? [])[0];
+    return first?.id !== undefined && first?.id !== null ? String(first.id) : null;
   }
 }

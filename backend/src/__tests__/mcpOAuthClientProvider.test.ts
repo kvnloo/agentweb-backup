@@ -68,6 +68,14 @@ describe("McpOAuthClientProvider metadata", () => {
 describe("McpOAuthClientProvider token & client storage", () => {
   beforeEach(seedServer);
 
+  it("treats unreadable stored credentials as absent without changing the callback", async () => {
+    const provider = new McpOAuthClientProvider({ serverName: SERVER });
+    const callback = provider.redirectUrl;
+    store.set("mcp_servers", JSON.stringify([{ name: SERVER, oauthTokens: "broken-envelope" }]));
+    expect(await provider.tokens()).toBeUndefined();
+    expect(provider.clientMetadata.redirect_uris).toEqual([String(callback)]);
+  });
+
   it("round-trips tokens, stores them encrypted, and flips authType to oauth", async () => {
     const provider = new McpOAuthClientProvider({ serverName: SERVER });
     expect(await provider.tokens()).toBeUndefined();

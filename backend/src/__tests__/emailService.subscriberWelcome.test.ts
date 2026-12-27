@@ -84,6 +84,7 @@ describe('EmailService - Subscriber Welcome Email', () => {
 
       const mockUser = {
         userId: 'user-123',
+        emailDomains: [{ domain: 'customdomain.com' }], // ENG-3401: a custom sender must be on the account's own domain
       };
 
       (taskDb.getTaskById as jest.Mock).mockResolvedValue(mockTask);

@@ -24,7 +24,15 @@ jest.mock('../config/integrations', () => ({
 }));
 jest.mock('../utils/secretsManager', () => ({ getMetaCredentials: async () => ({ clientId: 'meta-app-id' }) }));
 let mockAccounts: any[] = [];
-jest.mock('../services/db', () => ({ userDb: { getUserById: async () => ({ userId: 'u1', email: 'owner@shop.example', zomaAdsExperience: 'runs_ads' }) } }));
+jest.mock('../services/db', () => ({ userDb: {
+  getUserById: async () => ({ userId: 'u1', email: 'owner@shop.example', zomaAdsExperience: 'runs_ads' }),
+  getUserByIdConsistent: async (userId: string) => userId === 'u1' ? { userId, isAdmin: false, zomaMetaCatalogs: true } : undefined,
+} }));
+import { metaCatalogsEnabledForUserId } from '../mcp/zomaCatalogAccess';
+test('catalog access is scoped to the linked user', async () => {
+  await expect(metaCatalogsEnabledForUserId('u1', { ZOMA_META_CATALOGS: 'off' })).resolves.toBe(true);
+  await expect(metaCatalogsEnabledForUserId('other', { ZOMA_META_CATALOGS: 'off' })).resolves.toBe(false);
+});
 jest.mock('../services/connectedAccountsDb', () => ({
   getAccountsByUserId: async () => [],
   getAccountsByUserIdIncludingOrgShared: async () => mockAccounts,

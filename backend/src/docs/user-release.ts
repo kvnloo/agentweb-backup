@@ -9,6 +9,20 @@ export interface UserReleaseNote {
 // Store the release notes data
 export const userReleaseNotes: UserReleaseNote[] = [
   {
+    date: '2026-12-17',
+    changes: [
+      'New: YouTube Ads in Zoma',
+      '- Ask how your YouTube ads are doing: views, spend and results, split by in-stream, in-feed and Shorts',
+      '- Ask why a YouTube campaign is not delivering',
+      '- Create a YouTube video ad campaign (Google Demand Gen, shown on YouTube only) from videos already on YouTube',
+      '- Every change is shown to you first and happens only after you approve it',
+      '- New campaigns are always created paused. Turning one on takes your approval for the campaign, the ad group and the ad',
+      '- It uses the Google Ads account you already connected',
+      '- Older "Video" campaigns can be viewed and reported on. To change them, use Google Ads',
+      '- Uploading a video file is not supported yet: paste a YouTube link',
+    ],
+  },
+  {
     date: '2026-11-23',
     changes: [
       'New: Choose How Much Control a Shared Chat Link Has',

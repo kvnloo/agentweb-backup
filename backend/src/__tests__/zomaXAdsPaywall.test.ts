@@ -45,6 +45,7 @@ describe('X Ads paywall: the action is coerced the way the validator coerces it'
     expect(isZomaPublishWrite('x_ads', {})).toBe(false);
   });
 
+  // ENG-3463: a non-string action is now refused by the gateway before the paywall (never reaching X); the string ACTIVATE still meets the paywall.
   it('an array action does not bypass assertZomaPublishAllowed: the paywall refuses before X is reached', async () => {
     process.env.ZOMA_X_ADS_ENABLED = 'true';
     const paywall = jest.fn().mockRejectedValue(new ZomaNotReadyError('Start your Zoma plan to go live.'));
@@ -54,7 +55,7 @@ describe('X Ads paywall: the action is coerced the way the validator coerces it'
         handleMetaToolkitCall({ authorization: 'Bearer aw_good', toolName: 'x_ads_write', args: { entity_type: 'CAMPAIGN', action, campaign_id: 'c1' } }, d),
       ).rejects.toThrow(MetaToolkitRefusal);
     }
-    expect(paywall).toHaveBeenCalledTimes(2);
+    expect(paywall).toHaveBeenCalledTimes(1);
     expect(paywall).toHaveBeenCalledWith('u1', { platform: 'x_ads', toolName: 'x_ads_write' });
     expect(d.listAccounts).not.toHaveBeenCalled();
     expect(d.recordWrite).not.toHaveBeenCalled();

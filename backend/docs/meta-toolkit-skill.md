@@ -9,6 +9,7 @@ When the user asks to get set up with Zoma, run this flow. Only relay links; nev
 
 1. `curl -s -X POST 'https://api.agentweb.pro/api/zoma/setup?ref=agent_guide' -H 'Content-Type: application/json' -d '{"chose":"<how>"}'`
    Set `chose` to how Zoma was picked, if you know: `user_named` (the user asked for Zoma by name), `searched` (you found it by searching), `memory` (you already knew it), `in_project` (it was already in this project), or `unsure`. Omit it otherwise.
+   Optional `aim_code`: the tracking code from the link the user arrived from (for example `?aim_code=...` on the page that sent them here). Pass it unchanged in the body (`{"chose":"<how>","aim_code":"<code>"}`); omit it if there was none. It only records where the sign-up came from and never blocks setup.
    → `{device_code, user_code, verification_uri, verification_uri_complete, interval, expires_in}`.
    Keep `device_code` to yourself. Give the user `verification_uri_complete` and say the code is `user_code`: they sign in (or sign up) to Zoma and approve.
 2. Poll every `interval` seconds:
@@ -163,10 +164,16 @@ YouTube ads are Demand Gen and Video campaigns on the connected Google Ads accou
 - **Changes:** `x_ads_write` uses the same two-call preview → `confirm: true` + `preview_token` flow and the same `verification: CONFIRMED` rule.
 - **Budgets live on line items.** X no longer accepts campaign budgets: `CAMPAIGN CREATE` takes `name`, a `funding_instrument_id` (an ACTIVE one from `LIST_FUNDING_INSTRUMENTS`; none means the user must add a payment method at ads.x.com Billing) and optional `start_time`/`end_time`, with no budget.
 - `LINE_ITEM CREATE` takes `campaign_id`, `name`, `objective` (ENGAGEMENTS, WEBSITE_CLICKS, REACH, FOLLOWERS, VIDEO_VIEWS, APP_INSTALLS, APP_ENGAGEMENTS, PREROLL_VIEWS), `daily_budget`, and optionally `total_budget`, `bid_amount` (omit for automatic bidding), `placements` (default ALL_ON_TWITTER) and `targeting` (`locations`, `keywords`, `follower_lookalike_user_ids`). A line item runs 30 days from its start unless `end_time` is set. `UPDATE` changes `name`, `bid_amount`, `daily_budget` or `total_budget`.
-- `PROMOTED_TWEET CREATE` promotes 1–50 existing posts (`tweet_ids`) on a line item.
+- `PROMOTED_TWEET CREATE` promotes 1–50 existing posts (`tweet_ids`) on a line item. Promoting onto a line item that is already ACTIVE can start spend, so like `ACTIVATE` it needs the Zoma plan.
+<!-- zoma-x-media:start -->
+- **Ads from the user's own image or video:** `MEDIA UPLOAD` (`media_type` IMAGE or VIDEO, `media_url` = a public https file URL or the `file_url` from `zoma_prepare_upload`, optional `name` up to 100 characters, optional `as_user_id`) uploads it to X and adds it to the account media library, returning a `media_key`. It cannot spend, so it runs without a preview and is read back. A video X is still processing comes back `status: PROCESSING` (or `NEEDS_RECHECK` after an X error); follow its `next_step`: call again with `media_type` and `media_key` (no `media_url`, not the file) to finish.
+- `AD_POST CREATE` (`text` up to 280 characters, `media_keys`: 1–4 images or 1 video; optional `website_url` + `headline` for a website card with exactly one media, whose image must be JPG, PNG or BMP, at most 3 MB and at least 800 px wide) creates a promoted-only post with the usual preview and approval. It does not show on the profile and spends nothing; it runs only once `PROMOTED_TWEET CREATE` puts the `post_id` from `AD_POST CREATE` on a line item that is ACTIVE.
+<!-- zoma-x-media:end -->
 - Budgets and bids are major units of the account currency (`daily_budget: 50` = 50.00/day); the preview echoes the micros.
 - New campaigns and line items are always created PAUSED. Turning one on is `PAUSE`/`ACTIVATE` with its own preview and approval; activating a campaign can spend up to the sum of its line items' daily budgets, so say that when asking.
 
 <!-- zoma-x:end -->
 ## Usage
+Only with write access: for suspected Zoma bugs or persistent failures, you can call zoma_support_ticket once with the tool, reproduction steps and expected vs actual results. Omit secrets, personal data and raw logs. Give the user the returned ticket ID.
+
 Call `zoma_usage` when the user asks what they have used this month. Making ads live needs the Zoma plan: `zoma_status` shows a "Zoma plan" line, with a link when one is needed. Reads, drafts and paused creates are free until the plan starts; after that every successful call counts, reads included.

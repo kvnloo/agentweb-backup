@@ -12,12 +12,14 @@ import { carryStoredStepModels } from '../../services/agentMode/workPlanStepMode
  */
 
 import { createHash } from 'node:crypto';
+import { describeSendWindow, parseSendWindowToolInput, sendWindowForTool, type SequenceSendWindow } from '../../services/dripSendWindowSetting';
 import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
 import { KB_WRITE_REQUEST_REF_MAX_CHARS, runGatedKbWrite } from './kbWriteGate';
 import { API_KEY_SCOPE_KNOWLEDGE_DELETE, API_KEY_SCOPE_KNOWLEDGE_WRITE, KNOWLEDGE_API_KEY_SCOPES } from './apiKeyScopes';
 import { sendEmmaTurn } from './emmaTurnCall';
 import { sessionForExternalAgent } from './sessionForAgent';
+import { PUBLIC_NODE_BUDGET, publicNodeCount } from './publicResponseSanitizer';
 import './adminLookupTools';
 import './readEmailTool';
 // Smartlead for outside agents (aw_ keys with smartlead:read / smartlead:control only).
@@ -26,7 +28,7 @@ import './stackadaptReportingTool';
 // Lemlist for outside agents (aw_ keys with lemlist:read only; read tools only).
 import './lemlistTools';
 import './conversionSummaryTool';
-import './memoryTools';
+import { exactArgs } from './memoryTools';
 import './gtmTools';
 import './gtmEmailTool';
 import './leadReadTools';
@@ -48,7 +50,7 @@ import './deepResearchTool';
 import './htmlTemplateTool';
 import type { AgentRunStatus } from '../../services/agentMode/runStore';
 import { fetchMergedPRs, formatDigestText } from '../../services/prDigestService';
-import { SCHEDULED_CHATS_DEFAULT_LIMIT, SCHEDULED_CHATS_MAX_LIMIT } from '../../utils/scheduledChatsPage';
+import { encodeListCursor, LIST_PAGE_DEFAULT_LIMIT, LIST_PAGE_MAX_LIMIT, parseListPage } from '../../utils/listPage';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -62,6 +64,7 @@ import { publishWithdrawnMidFlight } from '../../utils/scheduledPublishConsentGu
 import { resolveClientScopedContext } from './adminClientScope';
 import { executeCrossAccountLeadAdd, normalizeAddLeadPayload, previewLeadAdd, resolveDryRunFlag } from './manageLeadsCrossAccountAdd';
 import { executeBrandRead, executeBrandUpdate } from './manageBrandWrites';
+import { LEAD_FILTER_OPERATORS } from '../../utils/leadSchema';
 import { executeStrategyRead, executeStrategyUpdate } from './manageStrategyWrites';
 import { buildKbListQuery, KB_LIST_TYPES, MAX_KB_LIST_LIMIT, MAX_KB_LIST_OFFSET, withoutSignedStorageLinks } from './knowledgeBaseParams';
 import { buildLeadListQuery, executeLeadAdd, executeLeadDelete, executeLeadListDelete, executeLeadListUpdate, executeLeadUpdate, MAX_LEAD_ROWS_PER_CALL } from './manageLeadsWrites';
@@ -451,16 +454,52 @@ mcpToolRegistry.register({
   }
 });
 
+// ENG-1611: the list tools always ask for one bounded page, so a large client account cannot produce an unbounded response.
+const LIST_PAGE_SCHEMA_PROPERTIES = {
+  limit: { type: 'number', description: `Page size (default ${LIST_PAGE_DEFAULT_LIMIT}, max ${LIST_PAGE_MAX_LIMIT})` },
+  cursor: { type: 'string', description: 'Opaque nextCursor from a previous page' },
+};
+
+function listPageQueryParams(args: any): Record<string, string> {
+  // Models send null, '' or 0 for "not set": each of them means the default page, not a page of one row.
+  const asked = ['number', 'string'].includes(typeof args?.limit) ? Math.floor(Number(args.limit)) : 0;
+  const limit = asked >= 1 ? Math.min(LIST_PAGE_MAX_LIMIT, asked) : LIST_PAGE_DEFAULT_LIMIT;
+  return { limit: String(limit), ...(typeof args?.cursor === 'string' && args.cursor ? { cursor: args.cursor } : {}) };
+}
+
+/** Room for nextCursor and the envelope around the tool's answer. */
+const LIST_PAGE_NODE_MARGIN = 100;
+
+/**
+ * The public sanitiser nulls everything past its node budget, so an outside agent's page ends before that and nextCursor points at the
+ * first row left out. The first row is always kept, or a row bigger than the budget would stop the walk; nextCursor goes first for that case.
+ */
+function listPageForCaller(data: any, args: any, context: any): any {
+  if (context?.externalMcp !== true || !Array.isArray(data?.items)) return data;
+  const { items, nextCursor, ...rest } = data;
+  let room = PUBLIC_NODE_BUDGET - LIST_PAGE_NODE_MARGIN;
+  let kept = 0;
+  while (kept < items.length) {
+    room -= publicNodeCount(items[kept]);
+    if (room < 0 && kept > 0) break;
+    kept += 1;
+  }
+  if (kept === items.length) return { nextCursor, ...rest, items };
+  const page = parseListPage(listPageQueryParams(args));
+  const offset = page && 'offset' in page ? page.offset : 0;
+  return { nextCursor: encodeListCursor(offset + kept), ...rest, items: items.slice(0, kept) };
+}
+
 // ─── Tasks ──────────────────────────────────────────────────────────────────
 
 mcpToolRegistry.register({
   name: 'list_tasks',
   definition: {
     name: 'list_tasks',
-    description: 'List all tasks owned by the authenticated user, or a specific client (admin-only, via client_id).',
+    description: 'List tasks (newest first) for the authenticated user, or a specific client (admin-only, via client_id). Paginated: returns { items, nextCursor }; pass nextCursor back as cursor to get the next page (null = last page).',
     inputSchema: {
       type: 'object',
-      properties: { client_id: CLIENT_ID_SCHEMA_PROPERTY },
+      properties: { client_id: CLIENT_ID_SCHEMA_PROPERTY, ...LIST_PAGE_SCHEMA_PROPERTIES },
       required: []
     }
   },
@@ -469,9 +508,10 @@ mcpToolRegistry.register({
     const data = await mcpFetch({
       method: 'GET',
       path: '/api/tasks',
+      queryParams: listPageQueryParams(args),
       context: await resolveClientScopedContext(context, args?.client_id, 'list_tasks')
     });
-    return jsonResult(withoutSignedStorageLinks(data));
+    return jsonResult(listPageForCaller(withoutSignedStorageLinks(data), args, context));
   }
 });
 
@@ -640,30 +680,22 @@ mcpToolRegistry.register({
       type: 'object',
       properties: {
         client_id: CLIENT_ID_SCHEMA_PROPERTY,
-        limit: { type: 'number', description: `Page size (default ${SCHEDULED_CHATS_DEFAULT_LIMIT}, max ${SCHEDULED_CHATS_MAX_LIMIT})` },
-        cursor: { type: 'string', description: 'Opaque nextCursor from a previous page' },
+        ...LIST_PAGE_SCHEMA_PROPERTIES,
       },
       required: []
     }
   },
   /**
    * Lists scheduled chats for the caller, or (admin-only) for `args.client_id`'s account.
-   * ENG-1611: always requests a bounded page so a large client account cannot
-   * produce an unbounded response.
    */
   execute: async (args: any, context: any) => {
-    const limit = Number.isFinite(Number(args?.limit))
-      ? Math.min(SCHEDULED_CHATS_MAX_LIMIT, Math.max(1, Math.floor(Number(args.limit))))
-      : SCHEDULED_CHATS_DEFAULT_LIMIT;
-    const queryParams: Record<string, string> = { limit: String(limit) };
-    if (typeof args?.cursor === 'string' && args.cursor) queryParams.cursor = args.cursor;
     const data = await mcpFetch({
       method: 'GET',
       path: '/api/agent-mode/scheduled-chats',
-      queryParams,
+      queryParams: listPageQueryParams(args),
       context: await resolveClientScopedContext(context, args?.client_id, 'list_scheduled_chats')
     });
-    return jsonResult(data);
+    return jsonResult(listPageForCaller(data, args, context));
   }
 });
 
@@ -1096,10 +1128,10 @@ mcpToolRegistry.register({
   readOnly: true,
   definition: {
     name: 'list_lead_lists',
-    description: 'List all lead lists for the authenticated user, or for a specific client (admin-only, via client_id).',
+    description: 'List lead lists (your own first, newest first) for the authenticated user, or for a specific client (admin-only, via client_id). Paginated: returns { items, nextCursor }; pass nextCursor back as cursor to get the next page (null = last page).',
     inputSchema: {
       type: 'object',
-      properties: { client_id: CLIENT_ID_SCHEMA_PROPERTY },
+      properties: { client_id: CLIENT_ID_SCHEMA_PROPERTY, ...LIST_PAGE_SCHEMA_PROPERTIES },
       required: []
     }
   },
@@ -1113,9 +1145,10 @@ mcpToolRegistry.register({
     const data = await mcpFetch({
       method: 'GET',
       path: '/api/crm/lists',
+      queryParams: listPageQueryParams(args),
       context: await resolveClientScopedContext(context, args?.client_id, 'list_lead_lists')
     });
-    return jsonResult(data);
+    return jsonResult(listPageForCaller(data, args, context));
   }
 });
 
@@ -1245,6 +1278,8 @@ mcpToolRegistry.register({
 
 Use this to answer "are any email campaigns running for our CRM leads?". Each entry reports \`name\`, \`status\` (draft | active | paused | archived), \`audience\` (who the drip worker actually enrolls — auto-enroll lists, never the aspirational trigger), \`step_count\`, \`is_sending\` (true ONLY for \`active\` sequences, because the drip worker mails nothing for a draft/paused/archived sequence), and \`enrollment_count\` when a single sequence is inspected.
 
+\`mailing_address_missing: true\` means the account has no company mailing address: tell the user that emails from active sequences go out without the postal address US law (CAN-SPAM) requires, and that they set it themselves: in CRM, click Add mailing address on the Sequences tab, or open any lead list and click the Senders button with the envelope icon, then Company mailing address.
+
 An account with no sequences returns \`{ total: 0, sequences: [] }\` with a summary line. That is a valid answer meaning "no campaigns exist", not an error — report it as such instead of retrying or guessing.`,
     inputSchema: {
       type: 'object',
@@ -1297,6 +1332,7 @@ An account with no sequences returns \`{ total: 0, sequences: [] }\` with a summ
         }
         return jsonResult({
           ...summarizeSequence(sequence),
+          ...(data?.mailingAddressMissing === true ? { mailing_address_missing: true, mailing_address_note: (await import('../../services/mailingAddress')).MAILING_ADDRESS_MISSING_SEQUENCE_NOTE } : {}),
           enrollment_count,
           ...(enrollment_error ? { enrollment_error } : {}),
         });
@@ -1314,10 +1350,12 @@ An account with no sequences returns \`{ total: 0, sequences: [] }\` with a summ
       const sequences = filtered.map(summarizeSequence);
       const activeCount = sequences.filter((s: any) => s.is_sending).length;
 
+      const mailingAddressNote = data?.mailingAddressMissing === true ? (await import('../../services/mailingAddress')).MAILING_ADDRESS_MISSING_SEQUENCE_NOTE : null;
       return jsonResult({
         total: sequences.length,
         active_count: activeCount,
         sequences,
+        ...(mailingAddressNote ? { mailing_address_missing: true, mailing_address_note: mailingAddressNote } : {}),
         summary:
           sequences.length === 0
             ? typeof args?.status === 'string'
@@ -1345,14 +1383,15 @@ function mapSequenceSteps(steps: unknown): { steps?: any[]; error?: string } {
   if (!Array.isArray(steps) || steps.length === 0) return { error: 'steps must be a non-empty array' };
   const mapped: any[] = [];
   for (const [i, raw] of steps.entries()) {
-    const s: any = raw ?? {};
+    // Model-built clients often send null or '' for options they do not use: not set, so left out (the route takes the default).
+    const s: any = Object.fromEntries(Object.entries(raw && typeof raw === 'object' ? raw : {}).filter(([, v]) => !(v === null || (typeof v === 'string' && v.trim() === ''))));
     const channel = s.channel ?? 'email';
     const delayDays = Number(s.delay_days ?? 0);
     if (!Number.isFinite(delayDays) || delayDays < 0) return { error: `steps[${i}].delay_days must be a non-negative number` };
     if (channel === 'email' && (!s.subject || !s.body_html)) {
       return { error: `steps[${i}] is an email step and needs both subject and body_html` };
     }
-    if (channel === 'linkedin' && !s.message_text) return { error: `steps[${i}] is a LinkedIn step and needs message_text` };
+    if (channel === 'linkedin' && s.linkedin_action !== 'invite' && !s.message_text) return { error: `steps[${i}] is a LinkedIn step and needs message_text` };
     if (channel !== 'email' && channel !== 'linkedin') return { error: `steps[${i}].channel must be "email" or "linkedin"` };
     mapped.push({
       name: typeof s.name === 'string' && s.name.trim() ? s.name.trim() : `Step ${i + 1}`,
@@ -1362,6 +1401,9 @@ function mapSequenceSteps(steps: unknown): { steps?: any[]; error?: string } {
       ...(s.body_html !== undefined ? { bodyHtml: s.body_html } : {}),
       ...(s.message_text !== undefined ? { messageText: s.message_text } : {}),
       ...(s.sender_id !== undefined ? { senderId: s.sender_id } : {}),
+      // Judged by the route (utils/linkedInStep.ts), which refuses any value it does not know.
+      ...(s.linkedin_action !== undefined ? { linkedInAction: s.linkedin_action } : {}),
+      ...(s.on_note_refused !== undefined ? { onNoteRefused: s.on_note_refused } : {}),
     });
   }
   return { steps: mapped };
@@ -1414,6 +1456,18 @@ export function mapExitConditions(raw: unknown, isCreate: boolean): {
   return Object.keys(out).length ? { exitConditions: out } : {};
 }
 
+/**
+ * The tool's send_window: undefined (not given: create has no window, update leaves it), null (none: email steps go out at any hour, unpaced), or a
+ * validated window in the API shape; on update, fields left out keep the stored window's values. Validated here so the model reads a precise error; the
+ * route validates again.
+ */
+export function mapSendWindowArg(raw: unknown, current?: SequenceSendWindow | null): { sendWindow?: SequenceSendWindow | null; error?: string } {
+  if (raw === undefined) return {};
+  if (raw === null || raw === 'none' || raw === 'null') return { sendWindow: null };
+  const parsed = parseSendWindowToolInput(raw, current);
+  return parsed.ok ? { sendWindow: parsed.value } : { error: parsed.error };
+}
+
 mcpToolRegistry.register({
   name: 'manage_crm_sequence',
   definition: {
@@ -1425,9 +1479,10 @@ mcpToolRegistry.register({
 - "preview_activation": shows the user the exact steps, audience and timing and asks them to approve. Always do this before "activate".
 - "activate": starts sending. Only works in a live chat, after "preview_activation", once the user has picked "Activate" on the approval card, and only if the sequence has not changed since the preview. Never call it in the same turn as the preview — wait for the user's choice.
 - "pause": stops sending. Always allowed.
+- Send window (create/update, \`send_window\`): email steps go out only on these weekdays and local hours, and each mailbox's daily limit is spread across the window (one email every window length / daily limit, a little jitter; a mailbox with no limit is paced as 50 a day) instead of all at once; a backlog trickles out at that pace. Without one (the default, and every older sequence) emails go out at any hour as soon as due, unpaced: right for onboarding, welcome and conversion mail. For cold outreach to prospects, PROPOSE a window to the user (usually business hours: days [1,2,3,4,5], 9 to 17, timezone_mode recipient, timezone = the user's zone) and, whenever you set or change one, tell the user the window in plain words (the result's send_window.summary).
 - "external_activation_preview" / "external_activate_confirm" (external MCP callers only, e.g. an aw_ key acting on a human's out-of-chat approval): preview returns a digest bound to the current sequence version and the named \`approver\`, with no side effects; confirm activates only if the digest, approver and sequence are all unchanged since that preview.
 
-Use list_crm_sequences to find sequence ids.`,
+Use list_crm_sequences to find sequence ids. Activating a sequence with an email step needs the account's company mailing address (US law, CAN-SPAM; added to each email's footer): without it preview and activation are refused, and only the user can set it (in CRM, click Add mailing address on the Sequences tab, or open any lead list and click the Senders button with the envelope icon, then Company mailing address).`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -1452,7 +1507,9 @@ Use list_crm_sequences to find sequence ids.`,
               channel: { type: 'string', enum: ['email', 'linkedin'] },
               subject: { type: 'string' },
               body_html: { type: 'string' },
-              message_text: { type: 'string', description: 'LinkedIn steps only.' },
+              message_text: { type: 'string', description: 'LinkedIn steps only. For a connection request: the note, optional, at most 200 characters (300 with LinkedIn Premium).' },
+              linkedin_action: { type: 'string', enum: ['message', 'invite'], description: 'LinkedIn steps only. "message" (default) reaches existing connections only; "invite" sends a connection request.' },
+              on_note_refused: { type: 'string', enum: ['skip', 'send_without_note'], description: 'invite only: what to do when LinkedIn does not accept the note (free accounts get a few noted requests a month). Default skip: no request to that lead.' },
               sender_id: { type: 'string' },
             },
           },
@@ -1462,7 +1519,18 @@ Use list_crm_sequences to find sequence ids.`,
           description: 'create/update: when an enrolled lead leaves the sequence. On create, defaults to exiting on email reply. Unsubscribe always exits.',
           properties: {
             on_email_engagement: { type: 'array', items: { type: 'string', enum: ['opened', 'clicked', 'replied'] } },
-            on_linkedin_reply: { type: 'boolean', description: 'Exit when the lead replies to any LinkedIn message.' },
+            on_linkedin_reply: { type: 'boolean', description: 'Exit when the lead replies on LinkedIn. Defaults to true when a connection-request step is added.' },
+          },
+        },
+        send_window: {
+          type: ['object', 'null'],
+          description: 'create/update: when email steps may go out. Omit on create for no window (any hour, unpaced); propose business hours for cold outreach. On update omit to keep it, send only the fields to change (the rest keep their stored values), or null to remove it.',
+          properties: {
+            days: { type: 'array', items: { type: ['integer', 'string'] }, description: 'Weekdays allowed: 0=Sunday..6=Saturday, or names such as "mon".' },
+            start_hour: { type: 'integer', minimum: 0, maximum: 23, description: 'Local hour the window opens (inclusive).' },
+            end_hour: { type: 'integer', minimum: 1, maximum: 24, description: 'Local hour it closes (exclusive), after start_hour; 24 = midnight.' },
+            timezone: { type: 'string', description: 'IANA zone, e.g. America/Chicago: the sequence\'s zone, and the fallback when a lead\'s own zone is unknown.' },
+            timezone_mode: { type: 'string', enum: ['recipient', 'sequence'], description: '"recipient" (default): each lead\'s own zone when known; "sequence": always timezone.' },
           },
         },
         preview_token: { type: 'string', description: 'activate only: the preview_token returned by preview_activation.' },
@@ -1480,10 +1548,18 @@ Use list_crm_sequences to find sequence ids.`,
     const refuse = (code: string, error: string) => ({ success: false, blocked: true, code, error });
     const isSequenceConflict = (err: any) => /API error \(409\)/.test(String(err?.message ?? ''));
     const path = `/api/crm/sequences/${encodeURIComponent(sequenceId)}`;
+    let mailingAddressMissing = false; // from the last loadSequence: the account has no company mailing address (CAN-SPAM)
     const loadSequence = async () => {
       const data = await mcpFetch({ method: 'GET', path, context: ctx(context) });
       if (!data?.sequence) throw new Error(`Sequence not found: ${sequenceId}`);
+      mailingAddressMissing = data.mailingAddressMissing === true;
       return data.sequence;
+    };
+    /** Refused before any preview: an email sequence is not started without the company mailing address (the route refuses the activation too). */
+    const mailingAddressBlock = async (sequence: any) => {
+      if (!mailingAddressMissing) return null;
+      const { sequenceHasEmailStep, mailingAddressRequiredMessage } = await import('../../services/mailingAddress');
+      return sequenceHasEmailStep(sequence?.steps) ? refuse('mailing_address_required', `${mailingAddressRequiredMessage('activate this sequence')} Nothing was previewed or activated. Only the user can set it.`) : null;
     };
 
     try {
@@ -1499,13 +1575,18 @@ Use list_crm_sequences to find sequence ids.`,
           if (audience.error) return { success: false, error: audience.error };
           const exits = mapExitConditions(args?.exit_conditions, true);
           if (exits.error) return { success: false, error: exits.error };
+          const window = mapSendWindowArg(args?.send_window);
+          if (window.error) return { success: false, error: window.error };
           // No status, no enrollmentTrigger: the route defaults to draft, and the
           // drip worker enrolls from autoEnrollListIds, not the trigger.
           const created = await mcpFetch({
             method: 'POST',
             path: '/api/crm/sequences',
             context: ctx(context),
-            body: { name, description: args?.description, campaignType: args?.campaign_type, steps: steps.steps, exitConditions: exits.exitConditions },
+            body: {
+              name, description: args?.description, campaignType: args?.campaign_type, steps: steps.steps, exitConditions: exits.exitConditions,
+              ...(window.sendWindow !== undefined ? { sendWindow: window.sendWindow } : {}),
+            },
           });
           let sequence = created?.sequence;
           if (!sequence?.sequenceId) return { success: false, error: 'Sequence creation returned no sequence' };
@@ -1527,7 +1608,7 @@ Use list_crm_sequences to find sequence ids.`,
               };
             }
           }
-          return { success: true, sequence_id: sequence.sequenceId, status: sequence.status, audience: describeSequenceAudience(sequence) };
+          return { success: true, sequence_id: sequence.sequenceId, status: sequence.status, audience: describeSequenceAudience(sequence), send_window: sendWindowForTool(sequence.sendWindow) ?? describeSendWindow(null) };
         }
 
         case 'update': {
@@ -1548,6 +1629,9 @@ Use list_crm_sequences to find sequence ids.`,
           const exits = mapExitConditions(args?.exit_conditions, false);
           if (exits.error) return { success: false, error: exits.error };
           if (exits.exitConditions) body.exitConditions = exits.exitConditions;
+          const window = mapSendWindowArg(args?.send_window, existing.sendWindow); // a partial window keeps the stored values of the fields it leaves out
+          if (window.error) return { success: false, error: window.error };
+          if (window.sendWindow !== undefined) body.sendWindow = window.sendWindow;
           if (Object.keys(body).length === 0) return { success: false, error: 'Nothing to update' };
           // Atomic: the route refuses (409) if the sequence went active after the check above.
           body.requireStatusNot = 'active';
@@ -1558,7 +1642,10 @@ Use list_crm_sequences to find sequence ids.`,
             if (isSequenceConflict(err)) return refuse('active_sequence', 'This sequence became active while editing. Pause it before editing, then preview and activate it again.');
             throw err;
           }
-          return { success: true, sequence_id: sequenceId, status: data?.sequence?.status, audience: describeSequenceAudience(data?.sequence ?? {}) };
+          return {
+            success: true, sequence_id: sequenceId, status: data?.sequence?.status, audience: describeSequenceAudience(data?.sequence ?? {}),
+            send_window: sendWindowForTool(data?.sequence?.sendWindow) ?? describeSendWindow(null),
+          };
         }
 
         case 'pause': {
@@ -1587,6 +1674,8 @@ Use list_crm_sequences to find sequence ids.`,
           if (!Array.isArray(sequence.steps) || sequence.steps.length === 0) {
             return { success: false, error: 'This sequence has no steps, so there is nothing to send.' };
           }
+          const noAddressExternal = await mailingAddressBlock(sequence);
+          if (noAddressExternal) return noAddressExternal;
 
           if (action === 'external_activation_preview') {
             const digest = ext.buildExternalActivationPreview(sequence, { approverPrincipal: approver });
@@ -1597,6 +1686,7 @@ Use list_crm_sequences to find sequence ids.`,
                 sequence_id: sequenceId,
                 name: sequence.name,
                 audience: describeSequenceAudience(sequence),
+                send_window: sendWindowForTool(sequence.sendWindow) ?? describeSendWindow(null),
                 steps: sequence.steps.map((s: any) => ({
                   name: s.name,
                   delay_days: s.delayDays,
@@ -1604,6 +1694,8 @@ Use list_crm_sequences to find sequence ids.`,
                   subject: s.subject,
                   body_html: s.bodyHtml,
                   message_text: s.messageText,
+                  linkedin_action: s.linkedInAction,
+                  on_note_refused: s.onNoteRefused,
                 })),
               },
               message: 'Nothing was activated. Pass `digest` unchanged with the same approver to external_activate_confirm.',
@@ -1659,11 +1751,15 @@ Use list_crm_sequences to find sequence ids.`,
           if (!Array.isArray(sequence.steps) || sequence.steps.length === 0) {
             return { success: false, error: 'This sequence has no steps, so there is nothing to send.' };
           }
+          const noAddress = await mailingAddressBlock(sequence);
+          if (noAddress) return noAddress;
           const token = gate.computeSequencePreviewToken(sequence);
 
           if (action === 'preview_activation') {
             const audience = describeSequenceAudience(sequence);
-            const question = gate.buildActivationQuestion(sequence, token, audience);
+            const { inviteBacklogWarning } = await import('../../services/dripLinkedInInvite');
+            const inviteWarning = await inviteBacklogWarning(sequence).catch(() => null);
+            const question = gate.buildActivationQuestion(sequence, token, audience, inviteWarning);
             return {
               success: true,
               awaitingUserConfirmation: true,
@@ -1677,6 +1773,7 @@ Use list_crm_sequences to find sequence ids.`,
                 sequence_id: sequenceId,
                 name: sequence.name,
                 audience,
+                send_window: sendWindowForTool(sequence.sendWindow) ?? describeSendWindow(null),
                 steps: sequence.steps.map((s: any) => ({
                   name: s.name,
                   delay_days: s.delayDays,
@@ -1684,6 +1781,8 @@ Use list_crm_sequences to find sequence ids.`,
                   subject: s.subject,
                   body_html: s.bodyHtml,
                   message_text: s.messageText,
+                  linkedin_action: s.linkedInAction,
+                  on_note_refused: s.onNoteRefused,
                 })),
               },
               message: 'The run halts here until the user picks an option. Do NOT call activate yourself in this turn.',
@@ -1832,14 +1931,22 @@ mcpToolRegistry.register({
             type: 'object',
             properties: {
               field: { type: 'string' },
-              operator: { type: 'string' },
-              value: {}
+              // ENG-3866: the text is the one Emma's own search_leads has.
+              operator: {
+                type: 'string',
+                enum: LEAD_FILTER_OPERATORS,
+                description: 'Comparison operator. ilike supports SQL-style wildcards: % matches any sequence of characters, _ matches any single character (case-insensitive). Example: "%@gmail.com" matches any Gmail address.'
+              },
+              value: { description: 'The value to compare against (not required for is_empty/is_not_empty)' }
             },
             required: ['field', 'operator']
           },
           description: 'Array of filter conditions'
         },
+        // ENG-3876: the texts are the ones Emma's own search_leads and get_leads have.
+        search: { type: 'string', description: 'Optional keyword search across all fields (name, email, company, title, notes, custom fields, etc.). Applied in addition to filters (AND logic).' },
         limit: { type: 'number', description: 'Max results (default 20, max 50)' },
+        cursor: { type: 'string', description: 'Pagination cursor returned as next_cursor from a previous call. Pass this to retrieve the next page of results.' },
         client_id: CLIENT_ID_SCHEMA_PROPERTY
       },
       required: ['list_id', 'filters']
@@ -1849,7 +1956,7 @@ mcpToolRegistry.register({
   execute: async (args: any, context: any) => {
     const data = await mcpFetch({
       method: 'POST', path: '/api/emma/search-leads', context: await resolveClientScopedContext(context, args.client_id, 'search_leads'),
-      body: { list_id: args.list_id, filters: args.filters, limit: args.limit }
+      body: { list_id: args.list_id, filters: args.filters, limit: args.limit, search: args.search, cursor: args.cursor }
     });
     return jsonResult(data);
   }
@@ -2896,7 +3003,12 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
-    const leadListId = typeof args.lead_list_id === 'string' && args.lead_list_id.trim() ? args.lead_list_id.trim() : null;
+    // ENG-3852: nothing checks the inputs of an outside agent's call before this. Clearing the list loses the page's leads, so only a stated null (or empty text) does it.
+    if (args?.lead_list_id !== null && typeof args?.lead_list_id !== 'string') {
+      exactArgs('set_landing_page_lead_list', args, ['page_id', 'lead_list_id']);
+      throw new Error('set_landing_page_lead_list: lead_list_id is required: the id of a lead list as text, or null to remove the list from the page. Nothing was changed.');
+    }
+    const leadListId = args.lead_list_id?.trim() || null;
     const data = await mcpFetch({
       method: 'PATCH', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/lead-list`, context: ctx(context),
       body: { leadListId }
@@ -3297,10 +3409,12 @@ mcpToolRegistry.register({
       properties: {
         prompt: { type: 'string', description: 'Detailed description of the image to generate' },
         filename: { type: 'string', description: 'Filename for the generated image' },
-        size: { type: 'string', description: 'Image size (e.g., 1024x1024, auto)', default: 'auto' },
+        size: { type: 'string', description: 'Image size (e.g., 1024x1024, auto)', default: '1024x1024' },
         quality: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Quality', default: 'medium' },
         input_images: { type: 'array', items: { type: 'string' }, description: 'Input images for editing' },
         logo_image: { type: 'string', description: 'Logo image URL to add' },
+        // ENG-3859: without this input an edit could never be confirmed. Same text as Emma's own generate_image.
+        confirm: { type: 'boolean', description: 'EDITING existing images only (when input_images is set): on the first call, omit (or false) — the tool returns the source image(s) it will edit and asks the user to confirm. Set true ONLY after the user has seen those images and approved. Ignored for text-to-image (no input_images), which never needs confirmation.' },
         image_model: { type: 'string', description: 'Model to use' },
         category: { type: 'string', enum: ['ad', 'organic_post'], description: "Use-case declaration for the human eval queue: 'ad' for paid ad creatives, 'organic_post' for organic social/content imagery" }
       },
@@ -3314,7 +3428,7 @@ mcpToolRegistry.register({
         prompt: args.prompt, filename: args.filename,
         size: args.size || '1024x1024', quality: args.quality || 'medium',
         input_images: args.input_images || [],
-        image_model: args.image_model, logo_image: args.logo_image,
+        image_model: args.image_model, logo_image: args.logo_image, confirm: args.confirm,
         category: args.category
       }
     });
@@ -3345,7 +3459,8 @@ mcpToolRegistry.register({
         cc: { type: ['string', 'array'], description: 'CC recipients (send action)' },
         bcc: { type: ['string', 'array'], description: 'BCC recipients (send action)' },
         reply_to_message_id: { type: 'string', description: 'Message ID to reply to (send action)' },
-        is_html: { type: 'boolean', description: 'Body is HTML (send action)', default: false }
+        is_html: { type: 'boolean', description: 'Body is HTML (send action)', default: false },
+        acknowledge_unverified: { type: 'boolean', description: 'send action only: set true ONLY after the user has said, in their own message, that they want to send to recipients whose email addresses are not verified (or from a young sending domain with no warm-up). A send that needs this is refused with the numbers to show the user (HTTP 428); an address email validation found undeliverable is refused outright (409) and this does not override it.' }
       },
       required: ['account_id', 'action']
     }
@@ -5025,6 +5140,8 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    // ENG-3852: any other value, such as "deactivate", used to unfreeze the account.
+    if (args?.action !== 'freeze' && args?.action !== 'unfreeze') throw new Error('freeze_user_account: action must be "freeze" or "unfreeze". Nothing was changed.');
     const path = args.action === 'freeze'
       ? `/api/admin/users/${encodeURIComponent(args.user_id)}/deactivate`
       : `/api/admin/users/${encodeURIComponent(args.user_id)}/reactivate`;

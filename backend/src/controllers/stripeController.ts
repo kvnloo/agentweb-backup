@@ -25,7 +25,9 @@ import {
   PAYG_OVERAGE_PURCHASE_TYPE,
 } from '../services/stripeService';
 import { invoiceLinePriceId, invoiceSubscriptionId } from '../utils/stripeInvoiceFields';
-import { handleZomaBillingWebhookEvent } from '../mcp/zomaBilling';
+import { handleZomaBillingWebhookEvent, recordZomaStripeAttribution, zomaStripeAttributionLookups, ZOMA_MEASUREMENT_ONLY_EVENT_TYPES } from '../mcp/zomaBilling';
+import { signupPaymentAttribution } from '../services/signupAttributionService';
+import { recordZomaAdTrial } from '../mcp/zomaAdTrial';
 import { emitStripeSignals, emitAccountSignal } from '../services/serverSignalEmitter';
 import {
   InMemoryPaymentFeedbackAskLedger,
@@ -108,6 +110,14 @@ export async function handleWebhook(req: Request, res: Response) {
   }
 
   try {
+    // Measurement must not affect Stripe acknowledgement or existing billing handlers: it is started here and never awaited (its Stripe lookups and its disk write must not
+    // delay the answer Stripe is waiting for; a hang would make Stripe retry the delivery and, repeated, disable the endpoint).
+    void recordZomaStripeAttribution(event, { ...zomaStripeAttributionLookups, ...signupPaymentAttribution }).catch((error: unknown) => {
+      console.warn('[zoma-stripe-attribution]', error instanceof Error ? error.name : 'UnknownError');
+    });
+    void recordZomaAdTrial(event); // never throws; does nothing unless ZOMA ad measurement is on
+    // These events exist only for the measurement above (zomaBilling.ts says why): nothing else handles them, so they are acknowledged here.
+    if (ZOMA_MEASUREMENT_ONLY_EVENT_TYPES.has(event.type)) return res.json({ received: true });
     // ENG-3131: Zoma plan objects (own Stripe customer, tagged metadata) are handled on their own
     // and never reach the Emma subscription handlers or the CRM/billing-signal mirrors, which would
     // sync the user row's tier from a price they do not know.

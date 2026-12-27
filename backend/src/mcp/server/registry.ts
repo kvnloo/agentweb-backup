@@ -3,6 +3,7 @@ import { currentRunFunding, resolveRunFunding, withRunFunding } from '../../serv
 import { isAnonymousUserId, buildAnonymousToolRefusal } from '../anonymousToolAccess';
 import { refuseUnauthorizedScheduledPublish, attachPublishRevalidation } from '../../utils/scheduledPublishConsentGuard';
 import { admitOutsidePublish, liveAction } from './externalPublishGate';
+import { unconfirmedResult } from './toolHelpers';
 
 export interface McpToolHandler {
   name: string;
@@ -121,6 +122,8 @@ export class McpToolRegistry {
   private tools: Map<string, McpToolHandler> = new Map();
 
   register(handler: McpToolHandler) {
+    if (!handler.name?.trim() || typeof handler.execute !== 'function') throw new Error('Malformed tool registration');
+    if (this.tools.has(handler.name)) throw new Error(`Duplicate tool registration: ${handler.name}`);
     this.tools.set(handler.name, handler);
   }
 
@@ -229,7 +232,14 @@ export class McpToolRegistry {
     }
 
     const run = () => this.runFunded(handler, args, context, publishContext);
-    return outside ? outside.run(run) : run();
+    try {
+      return await (outside ? outside.run(run) : run());
+    } catch (error: any) {
+      // ENG-3839: a tool that failed after it made something says what it made.
+      if (!error?.made) throw error;
+      console.error(`[MCP] ${name} failed after it made something:`, error);
+      return unconfirmedResult(error.made, error);
+    }
   }
 
   private async runFunded(handler: McpToolHandler, args: any, context: any, publishContext: any) {

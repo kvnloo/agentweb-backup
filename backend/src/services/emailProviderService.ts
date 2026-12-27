@@ -108,11 +108,69 @@ export interface SendEmailParams {
   isHtml?: boolean;          // true = text/html body, false (default) = text/plain
   headers?: Record<string, string>; // ENG-2367: extra headers; Gmail honours, Outlook (Graph) ignores non-x- headers
   signal?: AbortSignal;              // ENG-3236: aborts the provider HTTP request (sendAsSender's per-send timeout)
+  /** ENG-3401: opaque id stamped on the sent item so it can be found again. Only Outlook needs it (Graph's sendMail returns no id). */
+  correlationId?: string;
+  /**
+   * ENG-3401: this is outreach (a sequence step, an agent's send to a lead): the send is recorded by its Gmail id with the lead addresses it went to (outreachStopStore),
+   * nothing is added to the message. `true`: the `to` addresses are the leads (never Cc or Bcc); otherwise the leads named. Gmail only; Outlook records nothing yet.
+   */
+  outreach?: true | { leads: string[] };
+  /**
+   * Send this as a real reply to one message this mailbox sent (a sequence follow-up), as getReplyThread found it. Gmail: the thread id and the
+   * In-Reply-To/References headers (no second read). Only Gmail reads it today: Outlook and custom-domain (Resend) senders never get one (see
+   * sequenceFollowUpThread). Takes the place of replyToMessageId when both are given.
+   */
+  replyThread?: ReplyThread;
+}
+
+/** What a reply to one sent message needs, in the provider's own terms (IEmailService.getReplyThread). */
+export interface ReplyThread {
+  /** The subject the answered message went out with. */
+  subject: string;
+  /** RFC 5322 Message-ID of the answered message, angle brackets included (Gmail). */
+  inReplyTo?: string;
+  /** The References header of the reply: the answered message's own References, then its Message-ID (Gmail). */
+  references?: string;
+  /** Gmail thread id. */
+  threadId?: string;
 }
 
 export interface SentEmailResult {
   messageId: string;
   threadId: string;
+}
+
+// ── Sent-message correlation (ENG-3401) ────────────────────────────────────
+
+/** Identifies one message we sent, in the provider's own ids. */
+export interface SentMessageRef {
+  messageId: string;
+  threadId?: string;
+  correlationId?: string;
+}
+
+/** One message of the conversation a sent message belongs to. */
+export interface ThreadMessage {
+  id: string;
+  /** This is the exact message the ref points at. */
+  isCorrelatedSend: boolean;
+  /** Written by the mailbox owner (sent or draft), so never a reply to them. */
+  fromMailbox: boolean;
+  from: string;
+  subject: string;
+  headers: Record<string, string | string[]>;
+  bodyText: string;
+  /** Machine-readable delivery-status part of a bounce, when the provider exposes it. */
+  deliveryStatusText?: string;
+  receivedAt?: string;
+  /** The provider's labels on the message (Gmail: INBOX, SPAM, TRASH ...). */
+  labelIds?: string[];
+  /** The FIRST Authentication-Results header (the one the receiving provider's own server added at the top; later ones can be written by the sender). Gmail only. */
+  authenticationResults?: string;
+  /** Every `To` header as written (Gmail only): a replayed notice is addressed to someone else. */
+  toHeaders?: string[];
+  /** Every `From` header as written (Gmail only). A mail with more than one has no known sender. */
+  fromHeaders?: string[];
 }
 
 // ── Provider interface ─────────────────────────────────────────────────────
@@ -122,6 +180,20 @@ export interface IEmailService {
   listEmails(userId: string, accountId: string, folder: string, maxResults: number): Promise<EmailSummary[]>;
   getEmails(userId: string, accountId: string, messageIds: string[]): Promise<EmailBatchResult[]>;
   sendEmail(userId: string, accountId: string, params: SendEmailParams): Promise<SentEmailResult>;
+  /** Every message in the conversation of one sent message. Throws when it cannot be read in full. */
+  getSentThread?(userId: string, accountId: string, ref: SentMessageRef): Promise<ThreadMessage[]>;
+  /** Mail this mailbox received from one address since a time, in any conversation (a reply that changed the subject starts a new one). Optional. */
+  findInboundFrom?(userId: string, accountId: string, query: { from: string; after: Date }): Promise<ThreadMessage[]>;
+  /** Delivery-failure notices (from mailer-daemon or postmaster) this mailbox received since a time, at most `max` (default 50). Optional. */
+  findDeliveryFailures?(userId: string, accountId: string, query: { after: Date; max?: number; /** Message ids already handled: they are not read. */ skip?: (messageId: string) => boolean }): Promise<ThreadMessage[]>;
+  /** The subject and recipients of an email this mailbox SENT, found by its Message-ID header; null when this mailbox did not send it. Optional. */
+  getSentRecipients?(userId: string, accountId: string, rfc822MessageId: string): Promise<{ recipients: string[]; subject: string; /** The From header of that sent email: a notice about it is addressed to this address. */ from: string; /** Its Gmail id (outreachStopStore.isOutreachSent). */ id: string } | null>;
+  /** The HEADERS (no body) of mail this mailbox received since a time, newest first, outside Spam and Trash: at most `max`. Optional. */
+  listInboundHeaders?(userId: string, accountId: string, query: { after: Date; max?: number; /** Message ids already handled: they are not read. */ skip?: (messageId: string) => boolean; /** ENG-3401: set true when the listing stopped before the end of the window (a cap). */ cut?: { value: boolean } }): Promise<ThreadMessage[]>;
+  /** One message in full, by the provider's own id. Optional. */
+  getInboundMessage?(userId: string, accountId: string, messageId: string): Promise<ThreadMessage>;
+  /** What a reply to this sent message needs (see ReplyThread); null when the message is no longer in the mailbox. Throws when it cannot be read. Optional. */
+  getReplyThread?(userId: string, accountId: string, ref: SentMessageRef, signal?: AbortSignal): Promise<ReplyThread | null>;
 }
 
 // ── Supported email platforms ──────────────────────────────────────────────

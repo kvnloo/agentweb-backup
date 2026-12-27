@@ -5,6 +5,8 @@
  */
 
 const mockResendSendEmail = jest.fn();
+// ENG-3401: the account-level outreach pause is off here (it is tested in services/__tests__/outreachPause*.test.ts).
+jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../services/resendService', () => ({
   resendService: {
     sendEmail: (...args: any[]) => mockResendSendEmail(...args),
@@ -18,6 +20,12 @@ jest.mock('../services/emailProviderService', () => ({
   bootstrapEmailProviders: (...args: any[]) => mockBootstrapEmailProviders(...args),
 }));
 
+// ENG-3401: a Resend sender must be on a domain registered to the account.
+jest.mock('../services/db', () => ({
+  userDb: { getUserById: jest.fn(async () => ({ userId: 'u1', emailDomains: [{ domain: 'acme.com' }] })) },
+  orgDb: { getOrgMembers: jest.fn(async () => []) },
+}));
+
 const mockReserveSend = jest.fn();
 const mockReleaseSend = jest.fn();
 jest.mock('../services/senderUsageTrackerFactory', () => ({
@@ -25,6 +33,18 @@ jest.mock('../services/senderUsageTrackerFactory', () => ({
     reserveSend: (...args: any[]) => mockReserveSend(...args),
     releaseSend: (...args: any[]) => mockReleaseSend(...args),
     getUsage: jest.fn(),
+  },
+}));
+
+// ENG-3401: a mailbox (Gmail/Outlook) send reads its limit fresh from the owner's sender settings. These suites hand in the
+// entries below with their limits set on the handed copy, so the stored entries carry no limit and the handed limit governs
+// (it is the floor). The fresh-settings rules have their own suite: sendAsSender.mailboxLimit.test.ts.
+jest.mock('../services/settingsService', () => ({
+  settingsService: {
+    getSettingConsistent: jest.fn(async () => ({ settingValue: JSON.stringify({ senders: [
+      { id: 's2', email: 'me@gmail.com', senderType: 'gmail', connectedAccountId: 'gm-acct-1' },
+      { id: 's3', email: 'hunter.alsaeed@baldwin.com', senderType: 'outlook', connectedAccountId: 'ol-acct-1' },
+    ] }) })),
   },
 }));
 
@@ -183,6 +203,7 @@ describe('sendAsSender — SUCCESS cases', () => {
     mockGetEmailProvider.mockReturnValue({ sendEmail: mockSendEmail });
 
     const result = await sendAsSender('u1', outlookSender, {
+      correlationId: 'corr-1',
       to: 'lead@example.com',
       subject: 'Hi',
       html: '<p>hi</p>',
@@ -193,7 +214,7 @@ describe('sendAsSender — SUCCESS cases', () => {
     expect(mockSendEmail).toHaveBeenCalledWith(
       'u1',
       'ol-acct-1',
-      expect.objectContaining({ replyToMessageId: 'some-arbitrary-id' }),
+      expect.objectContaining({ replyToMessageId: 'some-arbitrary-id', correlationId: 'corr-1' }),
     );
     expect(result).toEqual({ provider: 'outlook', messageId: 'ol-1', threadId: '' });
   });
@@ -364,5 +385,20 @@ describe('sendAsSender — mailbox send timeout (ENG-3236)', () => {
   it('a mailbox send that resolves in time still succeeds', async () => {
     mockGetEmailProvider.mockReturnValue({ sendEmail: jest.fn().mockResolvedValue({ messageId: 'gm-9', threadId: 't' }) });
     await expect(sendAsSender('u1', gmailSender, { to: 'a@b.com', subject: 's', html: 'h' })).resolves.toEqual({ provider: 'gmail', messageId: 'gm-9', threadId: 't' });
+  });
+});
+
+describe('sendAsSender — the account-level outreach pause (ENG-3401)', () => {
+  const { assertOutreachNotPaused, OutreachPausedError } = jest.requireMock('../services/outreachPause');
+
+  it.each([['Resend', () => resendSender], ['a mailbox', () => gmailSender]])('a paused account sends nothing through %s and uses no slot of the daily limit', async (_n, sender) => {
+    const providerSend = jest.fn();
+    mockGetEmailProvider.mockReturnValue({ sendEmail: providerSend });
+    assertOutreachNotPaused.mockRejectedValueOnce(new OutreachPausedError('s1'));
+    await expect(sendAsSender('u1', { ...sender(), dailyLimit: 10 }, { to: 'lead@example.com', subject: 's', text: 't' })).rejects.toBeInstanceOf(SenderDailyLimitExceededError);
+    expect(assertOutreachNotPaused).toHaveBeenCalledWith(['u1'], sender().id);
+    expect(mockResendSendEmail).not.toHaveBeenCalled();
+    expect(providerSend).not.toHaveBeenCalled();
+    expect(mockReserveSend).not.toHaveBeenCalled();
   });
 });

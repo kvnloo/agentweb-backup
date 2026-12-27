@@ -35,7 +35,11 @@ import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '..
 import { isMetaAdAccount } from '../services/metaTokenRefresh';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
+import type { LifecycleEntity } from '../services/agentMode/metaToolkitLifecycleGraph';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
+import { metaChangeReview } from './zomaChangeReview';
+import { spendCannotRise } from './zomaSpendDirection';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import { flattenNestedCampaignCreate } from '../services/agentMode/metaCampaignCreateParams';
 import { metaPageAccessRefusalText } from './metaPageAccessRefusal';
@@ -56,6 +60,18 @@ const UPDATE_FIELDS: Record<string, string[]> = {
   CAMPAIGN: ['status', 'daily_budget', 'lifetime_budget', 'budget_amount', 'bid_strategy', 'spend_cap', 'name'],
   AD_SET: ['status', 'daily_budget', 'lifetime_budget', 'bid_amount', 'bid_strategy', 'targeting', 'start_time', 'end_time', 'name'],
   AD: ['status', 'creative_id', 'name'],
+};
+/**
+ * ENG-3733: what a create sends to Meta (metaService createAdSet / createAd). Anything else was shown in the preview and then
+ * dropped, so a user could approve a spend_cap that never existed. A CAMPAIGN CREATE has its own check (validateCampaignParams).
+ */
+const CREATE_IDS = ['account_id', 'campaign_id', 'ad_set_id', 'adset_id'];
+const CREATE_FIELDS: Record<string, string[]> = {
+  AD_SET: [
+    'name', 'status', 'daily_budget', 'lifetime_budget', 'bid_strategy', 'bid_amount', 'billing_event', 'optimization_goal', 'targeting',
+    'start_time', 'end_time', 'promoted_object', 'destination_type', 'adset_schedule', 'pacing_type',
+  ],
+  AD: ['name', 'status', 'creative_id'],
 };
 // LOWEST_COST_WITH_MIN_ROAS is not offered: it needs a ROAS floor (bid_constraints) that no
 // allowed UPDATE field carries, and the create path rejects ROAS bidding as unsupported.
@@ -86,6 +102,8 @@ export interface MetaToolkitWriteDeps {
   ) => Promise<any>;
   dispatch: (userId: string, dispatch: any) => Promise<{ result: any; createdId?: string }>;
   readBack: (userId: string, accountId: string, entity: string, id: string) => Promise<Record<string, any> | null>;
+  /** ENG-3830: asked when an UPDATE target could not be read back; null = the account has no `entity` with this id. */
+  readEntity?: (userId: string, accountId: string, entity: LifecycleEntity, id: string) => Promise<unknown>;
   /** ENG-2913: throws unless the creative belongs to the selected ad account (creative ids are global). */
   assertCreativeOwned: (userId: string, accountId: string, creativeId: string) => Promise<void>;
   /** ENG-3129: one-click Meta reconnect link for the Page-access refusal. */
@@ -177,6 +195,7 @@ const defaultDeps: MetaToolkitWriteDeps = {
   preview: async (...a) => (await ams()).previewToolkitMetaWrite(...a),
   dispatch: async (userId, d) => (await ams()).dispatchToolkitConfirmedMetaWrite(userId, d),
   readBack: async (userId, accountId, entity, id) => (await ams()).readBackMetaWriteTarget(userId, accountId, entity, id),
+  readEntity: async (...a) => (await import('./metaToolkitLifecycle')).readMetaEntity(...a),
   assertCreativeOwned: async (userId, accountId, creativeId) => (await ams()).assertToolkitMetaCreativeOwned(userId, accountId, creativeId),
   conversionLookup: async (userId, accountId) => (await ams()).toolkitMetaConversionLookup(userId, accountId),
   trackingCheck: async (userId, d) => (await ams()).toolkitMetaTrackingCheck(userId, d),
@@ -218,6 +237,12 @@ function validateWriteShape(entity: string, action: string, args: any): any {
       throw new MetaToolkitRefusal(
         'New campaigns, ad sets and ads are always created PAUSED. Create it paused first, then activate it with a separate UPDATE status=ACTIVE preview and approval.',
       );
+    }
+    const settable = CREATE_FIELDS[entity];
+    // campaign_objective is only read to check the goal, never sent.
+    const unused = settable ? unusedArgs(params, [...settable, ...CREATE_IDS, 'campaign_objective']) : [];
+    if (unused.length) {
+      throw new MetaToolkitRefusal(`${entity} CREATE via the Meta Toolkit can set only: ${settable.join(', ')}. Not allowed: ${unused.join(', ')}.`);
     }
     params.status = 'PAUSED';
     return params;
@@ -414,10 +439,9 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   }
   const accounts = await deps.listAccounts(userId);
   assertAdsManagementGranted(accounts, accountId);
-  // Only an AD needs a Page here (creatives are gated in metaToolkitCreatives); CAMPAIGN / AD_SET carry none.
-  if (action === 'CREATE' && entity === 'AD') {
+  if (action === 'CREATE') {
     // A repeat confirm of a CREATE that already ran gets its recorded outcome, not a
-    // "nothing was sent" Page refusal; only new CREATE dispatch is gated.
+    // "nothing was sent" refusal from the Page or budget check; only new CREATE dispatch is gated.
     // The replay is bound to the request that recorded it: the same token with changed
     // arguments falls through to the gate (and later PREVIEW_MISMATCH), never a stale success.
     if (confirm === true && typeof previewToken === 'string') {
@@ -425,11 +449,24 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
       const replay = replayTokenOutcome(outcomes, previewToken, deps.now());
       if (replay && outcomes.get(previewToken)?.requestKey === createRequestKey(userId, args)) return replay;
     }
-    await assertMetaPageAccessForCreate(accounts, accountId, { connectLink: deps.connectLink && (() => deps.connectLink!(userId)) });
+    // Only an AD needs a Page here (creatives are gated in metaToolkitCreatives); CAMPAIGN / AD_SET carry none.
+    if (entity === 'AD') await assertMetaPageAccessForCreate(accounts, accountId, { connectLink: deps.connectLink && (() => deps.connectLink!(userId)) });
+  }
+
+  // ENG-3733: Meta takes a budget on the campaign or on its ad sets, not both, so the create drops this one. Say so before the preview promises it.
+  const ownBudget = ['daily_budget', 'lifetime_budget'].filter((f) => params[f] !== undefined && params[f] !== null);
+  if (entity === 'AD_SET' && action === 'CREATE' && ownBudget.length && args.campaign_id) {
+    const campaign = await deps.readBack(userId, accountId, 'CAMPAIGN', String(args.campaign_id)).catch(() => null);
+    if (campaign?.id === String(args.campaign_id) && (Number(campaign.daily_budget) > 0 || Number(campaign.lifetime_budget) > 0)) {
+      throw new MetaToolkitRefusal(
+        `Campaign ${args.campaign_id} has its own budget, which its ad sets share, so a new ad set there can't have ${ownBudget.join(' or ')}. ` +
+          'Nothing was sent. Tell the user, then send it without that budget, or use a campaign without one.',
+      );
+    }
   }
 
   // Currency echo + minor units, via the same normalizer the writers use.
-  let money: { params: any; confirmation: string } = { params, confirmation: '' };
+  let money: { params: any; currency?: string; confirmation: string } = { params, confirmation: '' };
   if (MONEY_FIELDS.some((f) => params[f] !== undefined)) {
     try {
       money = await deps.previewMoney(userId, accountId, params);
@@ -455,6 +492,12 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   }
   const priorId = targetId(entity, args);
   const prior = action === 'UPDATE' && priorId ? await deps.readBack(userId, accountId, entity, priorId).catch(() => null) : null;
+  // ENG-3830: Meta would apply the change to whatever has this id, e.g. pause a whole campaign sent as an ad set. If Meta can't be read
+  // here either, the preview goes on without the current values, as before.
+  if (action === 'UPDATE' && priorId && !prior && deps.readEntity
+    && await deps.readEntity(userId, accountId, entity as LifecycleEntity, String(priorId)).catch(() => undefined) === null) {
+    throw new MetaToolkitRefusal(`${entity} ${priorId} was not found in ad account ${accountId}. Nothing was changed.`);
+  }
   const diff = action === 'UPDATE' ? fieldDiffLines(params, money.params, prior) : [];
   // ENG-2364: updateCampaign adds the no-cap bid strategy when a budget lands on a campaign
   // with no strategy; the preview names it so what is approved is what is written.
@@ -472,9 +515,9 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     } catch (error: any) {
       // Only a confirmed "not in this account" answer says so; a Meta outage is not a verdict.
       if (error?.creativeLookupFailed) {
-        throw new MetaToolkitRefusal(`Could not check creative ${params.creative_id} with Meta right now (${error?.message || 'Meta request failed'}). Nothing was changed; try again shortly.`);
+        throw new MetaToolkitRefusal(`Could not check creative ${params.creative_id} with Meta right now (${error?.message || 'Meta request failed'}). Nothing was changed; try again shortly.`, metaFailureReason(error));
       }
-      throw new MetaToolkitRefusal(`Creative ${params.creative_id} was not found in ad account ${accountId}. Nothing was changed.`);
+      throw new MetaToolkitRefusal(`Creative ${params.creative_id} was not found in ad account ${accountId}. Nothing was changed.`, metaFailureReason(error));
     }
   }
   // ENG-2942: a custom conversion / custom pixel event is accepted only when the account has it.
@@ -543,7 +586,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     try {
       check = await deps.trackingCheck(userId, dispatchCall);
     } catch (error) {
-      throw new MetaToolkitRefusal(`Could not run the Meta tracking check, so nothing was prepared or sent: ${error instanceof Error ? error.message : String(error)}`);
+      throw new MetaToolkitRefusal(`Could not run the Meta tracking check, so nothing was prepared or sent: ${error instanceof Error ? error.message : String(error)}`, metaFailureReason(error));
     }
     if (check.gated) {
       tracking = check.proceed
@@ -554,7 +597,8 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   const trackingLines = !tracking ? [] : 'waived' in tracking
     ? [
       'TRACKING CHECK WILL BE WAIVED: the Meta tracking pre-flight blocks this launch. Approving this preview launches it ' +
-        'anyway without that check, so Meta may not be able to measure conversions from it. Why the check blocks it:',
+        'anyway without that check, so Meta may not be able to measure conversions from it. Approving it is the ' +
+        'tracking-check override the reason below may mention; nothing else is needed. Why the check blocks it:',
       tracking.reason,
     ]
     : tracking.notes;
@@ -588,7 +632,26 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     ...trackingLines,
     statusLine(action, params),
   ].filter(Boolean).join('\n');
-  const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText });
+  const review = metaChangeReview({
+    entity, action, accountId,
+    accountName: (findMetaAdAccount(accounts, accountId) as any)?.account_name,
+    params, minorParams: money.params, currency: money.currency, prior,
+    addedBidStrategy: action === 'UPDATE' && entity === 'CAMPAIGN' ? campaignBidStrategyDefault(params, prior) || undefined : undefined,
+    notes: [
+      params.targeting !== undefined ? 'The new targeting replaces the current targeting completely; anything not in it is removed.' : '',
+      scheduleChange && prior?.status === 'ACTIVE' ? 'This ad set is running: the new schedule can start or extend delivery, and spending, as soon as it is applied.' : '',
+      tracking && 'waived' in tracking ? 'Meta\'s tracking check blocks this launch. Approving launches it anyway, so Meta may not be able to measure conversions from it.' : '',
+    ],
+  });
+  // A proven cut needs no browser approval on Databricks (zomaDatabricksApproval spendCannotRise). Same classification
+  // as the shadow risk policy below; any failure to classify means it can raise spend.
+  let cannotRise = false;
+  try {
+    cannotRise = spendCannotRise(metaWriteToCampaignChanges(userId, accountId, entity, action, priorId, money.params, prior), Object.keys(params));
+  } catch {
+    cannotRise = false;
+  }
+  const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText, review, spendCannotRise: cannotRise });
 
   if (confirm !== true) {
     // Shadow mode (ENG-3267): no standing authorization is passed; classification is telemetry only.
@@ -639,6 +702,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
         verification: 'UNCONFIRMED' as WriteVerification,
         id: action === 'CREATE' ? null : (targetId(entity, args) ?? null),
         message: `UNCONFIRMED: the ${action} ${entity} request failed without a definite answer from Meta (${error instanceof Error ? error.message : String(error)}), so it may or may not have been applied. Do not report this as done and do not retry blindly — check the ${entity} first.`,
+        ...unansweredChangeReason(error),
       };
     }
     const { result, createdId } = dispatched;
@@ -656,11 +720,13 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
         verification: 'UNCONFIRMED' as WriteVerification,
         id: action === 'CREATE' ? null : (targetId(entity, args) ?? null),
         message: `UNCONFIRMED: the ${action} ${entity} request failed without a definite answer from Meta (${errorText(result)}), so it may or may not have been applied. Do not report this as done and do not retry blindly — check the ${entity} first.`,
+        ...unansweredChangeReason(result),
       };
     }
     if (!result?.success || result?.blocked || result?.throttled) {
       return {
-        status: 'FAILED', success: false, message: errorText(result),
+        status: 'FAILED', success: false, failed_step: `${action} ${entity}`, message: errorText(result),
+        ...(result?.blocked || result?.throttled ? { errorCode: result.reason } : metaFailureReason(result)),
         ...(result?.retryAfterMs ? { retry_after_ms: result.retryAfterMs } : {}),
       };
     }
@@ -754,7 +820,8 @@ function verify(action: string, params: any, minor: any, readBack: Record<string
  * Meta enriches targeting on read (names, defaults, automation flags), so objects are checked
  * by containment: every key sent must be present in what Meta reports. Lists must match
  * exactly as sets (Meta does not add list items): objects by `id`/`key` when they have one,
- * primitives by value. An empty list (or null) sent means "none", matched by an absent field.
+ * primitives by value. Such an object's name is not compared: Meta answers with its own name for the id (ENG-3743).
+ * An empty list (or null) sent means "none", matched by an absent field.
  */
 export function targetingApplied(sent: any, got: any): boolean {
   if (sent === null || (Array.isArray(sent) && sent.length === 0)) {
@@ -762,11 +829,13 @@ export function targetingApplied(sent: any, got: any): boolean {
   }
   if (Array.isArray(sent)) {
     if (!Array.isArray(got) || got.length !== sent.length) return false;
+    const left = [...got]; // each item Meta answers with matches one sent item, so a repeated id can't hide another one
     return sent.every((item) => {
       if (item && typeof item === 'object') {
         const k = item.id !== undefined ? 'id' : item.key !== undefined ? 'key' : null;
-        const match = k ? got.find((g: any) => g && String(g[k]) === String(item[k])) : undefined;
-        return k ? match !== undefined && targetingApplied(item, match) : got.some((g: any) => targetingApplied(item, g));
+        if (!k) return got.some((g: any) => targetingApplied(item, g));
+        const at = left.findIndex((g: any) => g && String(g[k]) === String(item[k]) && targetingApplied({ ...item, name: undefined }, g));
+        return at >= 0 && left.splice(at, 1).length === 1;
       }
       return got.map(String).includes(String(item));
     });
