@@ -1293,7 +1293,7 @@ export async function removeC2PAFromImage(
         imageBuffer = Buffer.from(base64Data, 'base64');
       } else {
         // Download from URL
-        imageBuffer = (await fetchCallerImage(imageUrl, { tool: 'remove_c2pa', userId })).buffer;
+        imageBuffer = (await fetchCallerImage(imageUrl, { tool: 'remove_c2pa_from_image', userId })).buffer;
       }
 
       // Remove C2PA metadata using the imageService's method

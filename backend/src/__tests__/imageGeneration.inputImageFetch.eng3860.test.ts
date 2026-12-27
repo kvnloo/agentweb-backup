@@ -108,6 +108,16 @@ describe('pictures that worked before', () => {
   });
 });
 
+it('sends a data: picture with the type it names', async () => {
+  await generate(MODELS[0], { inputImages: ['data:image/jpeg;base64,/9j/'] });
+  expect(sentImage().mimeType).toBe('image/jpeg');
+});
+
+it('refuses a data: picture over 40 MB', async () => {
+  const result = await generate(MODELS[0], { inputImages: [`data:image/png;base64,${'A'.repeat(56 * 1024 * 1024)}`] });
+  expect(result).toMatchObject({ success: false, errorClass: 'invalid_args' });
+});
+
 it('refuses a picture over 40 MB', async () => {
   mockGet.mockResolvedValue({ status: 200, headers: { 'content-type': 'image/png', 'content-length': String(41 * 1024 * 1024) }, data: png });
   const result = await generate(MODELS[0], { inputImages: ['https://example.com/a.png'] });

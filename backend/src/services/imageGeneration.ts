@@ -914,8 +914,10 @@ export class ImageService {
     let imageBuffer: Buffer;
     let contentType: string | undefined;
     if (/^data:/i.test(imageUrl)) {
-      const decoded = await axios.get<ArrayBuffer>(imageUrl, { responseType: 'arraybuffer', maxContentLength: DEFAULT_MAX_IMAGE_BYTES } as any);
+      const decoded = await axios.get<ArrayBuffer>(imageUrl, { responseType: 'arraybuffer', maxContentLength: DEFAULT_MAX_IMAGE_BYTES } as any)
+        .catch((error: any) => { throw /maxContentLength/.test(error?.message) ? new CallerUrlTooLargeError(DEFAULT_MAX_IMAGE_BYTES) : error; });
       imageBuffer = Buffer.from(decoded.data);
+      contentType = /^data:(image\/[^;,]+)/i.exec(imageUrl)?.[1].toLowerCase();
     } else {
       ({ buffer: imageBuffer, contentType } = await fetchCallerImage(imageUrl, { tool: 'generate_image', userId }));
     }
