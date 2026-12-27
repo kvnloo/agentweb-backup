@@ -237,7 +237,7 @@ mcpToolRegistry.register({
       // Confirmed only when we actually verified it: a synchronous return IS
       // the completion signal, but only once the session read has ruled out a
       // blocking question. A failed check is not a negative result.
-      completion_confirmed: !stillBuilding && !confirmationFailed && !waitsForPerson && !waitsForPlanInput,
+      completion_confirmed: !stillBuilding && !confirmationFailed && !waiting,
       result: data?.content ?? data?.message ?? null,
       // PR2: always null now — kept in the response shape (not removed) so an
       // existing MCP client's destructuring/type expectations don't break.
