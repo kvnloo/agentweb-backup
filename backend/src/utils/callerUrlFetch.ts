@@ -25,9 +25,11 @@
 import {
   DEFAULT_MAX_IMAGE_BYTES,
   DEFAULT_MAX_REDIRECTS,
+  PublicStream,
   RedirectFetchDeps,
   SsrfBlockedError,
   fetchBufferFollowingRedirects,
+  openPublicStreamFollowingRedirects,
 } from './ssrfGuard';
 
 /** Default cap for a caller URL whose body is text we hand to a model or edit (HTML pages, research text). */
@@ -82,15 +84,8 @@ function refuse(opts: CallerUrlFetchOptions, host: string, notAUrl = false): nev
   throw new CallerUrlBlockedError();
 }
 
-/**
- * Fetch `rawUrl` as bytes. Throws `CallerUrlBlockedError` for anything the SSRF guard refuses (one generic message),
- * `CallerUrlTooLargeError` over the cap, and the underlying error unchanged for everything else (a 404, a timeout), so a tool keeps
- * telling those apart as it did before.
- */
-export async function fetchCallerUrlBuffer(
-  rawUrl: string,
-  opts: CallerUrlFetchOptions,
-): Promise<{ buffer: Buffer; contentType: string; finalUrl: string }> {
+/** Runs `fetchIt` for an http(s) address and turns every refusal of the guard into the one generic error. */
+async function guarded<T>(rawUrl: string, opts: CallerUrlFetchOptions, fetchIt: () => Promise<T>): Promise<T> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -100,18 +95,39 @@ export async function fetchCallerUrlBuffer(
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return refuse(opts, 'not-http');
 
   try {
-    return await fetchBufferFollowingRedirects(
-      rawUrl,
-      opts.deps ?? {},
-      DEFAULT_MAX_REDIRECTS,
-      opts.timeoutMs ?? CALLER_URL_TIMEOUT_MS,
-      opts.maxBytes,
-    );
+    return await fetchIt();
   } catch (error: any) {
     if (error instanceof SsrfBlockedError || NON_HTTP_REDIRECT.test(String(error?.message || ''))) return refuse(opts, parsed.hostname);
     if (TOO_LARGE.test(String(error?.message || ''))) throw new CallerUrlTooLargeError(opts.maxBytes);
     throw error;
   }
+}
+
+/**
+ * Fetch `rawUrl` as bytes. Throws `CallerUrlBlockedError` for anything the SSRF guard refuses (one generic message),
+ * `CallerUrlTooLargeError` over the cap, and the underlying error unchanged for everything else (a 404, a timeout), so a tool keeps
+ * telling those apart as it did before.
+ */
+export async function fetchCallerUrlBuffer(
+  rawUrl: string,
+  opts: CallerUrlFetchOptions,
+): Promise<{ buffer: Buffer; contentType: string; finalUrl: string }> {
+  return guarded(rawUrl, opts, () =>
+    fetchBufferFollowingRedirects(rawUrl, opts.deps ?? {}, DEFAULT_MAX_REDIRECTS, opts.timeoutMs ?? CALLER_URL_TIMEOUT_MS, opts.maxBytes),
+  );
+}
+
+/**
+ * Open `rawUrl` as a stream, for a file too big to hold in memory. Refuses like `fetchCallerUrlBuffer`. A body that turns out larger than
+ * the cap while it is read ends the stream with the helper's own "file too large" error.
+ */
+export async function openCallerUrlStream(
+  rawUrl: string,
+  opts: Omit<CallerUrlFetchOptions, 'deps'> & { idleTimeoutMs?: number },
+): Promise<PublicStream> {
+  return guarded(rawUrl, opts, () =>
+    openPublicStreamFollowingRedirects(rawUrl, opts.maxBytes, opts.timeoutMs ?? CALLER_URL_TIMEOUT_MS, { idleTimeoutMs: opts.idleTimeoutMs }),
+  );
 }
 
 /**
