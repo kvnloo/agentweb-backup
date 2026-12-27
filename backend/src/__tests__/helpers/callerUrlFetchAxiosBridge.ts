@@ -15,6 +15,19 @@
  */
 import axios from 'axios';
 
+/** The same for suites that answer the download through their `global.fetch` mock. */
+export function callerImageViaFetchMock() {
+  const actual = jest.requireActual('../../utils/callerUrlFetch');
+  return {
+    ...actual,
+    fetchCallerImage: jest.fn(async (url: string) => {
+      const response: any = await (global.fetch as any)(url);
+      if (response.ok === false) throw Object.assign(new Error(`Request failed with status code ${response.status}`), { response });
+      return { buffer: Buffer.from(await response.arrayBuffer()), contentType: '', finalUrl: url };
+    }),
+  };
+}
+
 export function callerUrlFetchViaAxiosMock() {
   const actual = jest.requireActual('../../utils/callerUrlFetch');
   const asBuffer = (data: any): Buffer => (Buffer.isBuffer(data) ? data : Buffer.from(data ?? []));
@@ -24,8 +37,9 @@ export function callerUrlFetchViaAxiosMock() {
       const response: any = await (axios as any).get(url, { responseType: 'arraybuffer', timeout: opts?.timeoutMs });
       return { buffer: asBuffer(response?.data), contentType: response?.headers?.['content-type'] ?? '', finalUrl: url };
     }),
-    fetchCallerImage: jest.fn(async (url: string) => {
-      const response: any = await (axios as any).get(url, { responseType: 'arraybuffer', timeout: 30000 });
+    fetchCallerImage: jest.fn(async (url: string, opts: any) => {
+      if (/^data:/i.test(url)) return actual.fetchCallerImage(url, opts);
+      const response: any = await (axios as any).get(url, { responseType: 'arraybuffer', timeout: opts?.timeoutMs ?? 30000 });
       return { buffer: asBuffer(response?.data), contentType: response?.headers?.['content-type'] ?? '', finalUrl: url };
     }),
     fetchCallerUrlText: jest.fn(async (url: string, opts: { timeoutMs?: number }) => {
