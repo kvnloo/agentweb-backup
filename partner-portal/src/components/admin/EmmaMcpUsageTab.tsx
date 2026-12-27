@@ -157,8 +157,8 @@ export default function EmmaMcpUsageTab() {
       { label: "Token users", value: summary.tokenIssuedUsers, caption: "MCP client received tokens" },
       { label: "Connections", value: summary.connectionAttempts, caption: `${summary.connectedUsers} users connected` },
       { label: "Tool calls", value: summary.toolCalls, caption: "Successful external calls" },
-      { label: "First-use users", value: summary.firstUseUsers, caption: "First successful tool call" },
-      { label: "First-use rate", value: formatPercent(summary.firstUseRate), caption: "First use / connected users" },
+      { label: "First-use users", value: summary.firstUseUsers, caption: "First successful tool call, including users who connected before the start date" },
+      { label: "First-use rate", value: formatPercent(summary.firstUseRate), caption: "Users who connected in these dates and used a tool" },
     ];
   }, [report]);
 

@@ -183,6 +183,9 @@ export const planPaymentPending = (state: ZomaPlanState) => state.status === 'tr
 /** A plan that exists but whose payment failed: fix the card on that plan, never buy a second one. */
 export const planPaymentFailed = (state: ZomaPlanState) => state.status === 'past_due' || state.status === 'unpaid';
 
+/** Stripe could not be read: never word this as "no plan". */
+const PLAN_CHECK_FAILED_MESSAGE = 'Could not check the Zoma plan right now. Try zoma_status again shortly.';
+
 export const PAYMENT_PENDING_MESSAGE =
   'Your Zoma payment is still being confirmed, so nothing went live. Wait a minute and ask again. If it keeps failing, check your card with Stripe.';
 
@@ -263,9 +266,9 @@ export function calendarMonth(now: number): { start: string; end: string } {
   };
 }
 
-/** Billing period for usage: the subscription's current period when there is one, else the UTC month. */
+/** Billing period for usage: the current period of a plan that still runs, else the UTC month (Stripe keeps an ended plan's last period, ENG-3803). */
 export function usagePeriod(state: ZomaPlanState, now: number): { start: string; end: string } {
-  return state.periodStart && state.periodEnd ? { start: state.periodStart, end: state.periodEnd } : calendarMonth(now);
+  return isHeldStatus(state.status) && state.periodStart && state.periodEnd ? { start: state.periodStart, end: state.periodEnd } : calendarMonth(now);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -620,8 +623,51 @@ export async function getZomaPlanSummary(
     return summary;
   } catch (error) {
     console.error('[zoma-billing] plan summary failed:', error instanceof Error ? error.message : error);
-    return { status: 'none', publish_enabled: false, error: 'Could not check the Zoma plan right now. Try zoma_status again shortly.', check_failed: true };
+    return { status: 'none', publish_enabled: false, error: PLAN_CHECK_FAILED_MESSAGE, check_failed: true };
   }
+}
+
+/** The Zoma plan a customer holds, as Settings > Subscription shows it (ENG-3686). Never a Stripe id. */
+export interface ZomaHeldPlan {
+  status: 'active' | 'trialing' | 'past_due' | 'unpaid';
+  priceCents: number;
+  /** When the trial ends or the plan renews; the last day when `cancelsAtPeriodEnd`. */
+  periodEnd: string | null;
+  cancelsAtPeriodEnd: boolean;
+}
+
+const isHeldStatus = (status: ZomaPlanStatus): status is ZomaHeldPlan['status'] =>
+  status === 'active' || status === 'trialing' || status === 'past_due' || status === 'unpaid';
+
+/** Calls over the included ones cost money. Stripe doesn't bill usage recorded during a trial (docs.stripe.com/billing/subscriptions/trials/free-trials). */
+const chargesOverage = (status: ZomaPlanStatus) => isHeldStatus(status) && status !== 'trialing';
+
+/** Null without a plan. A Stripe error throws: the page must never read it as "no plan". */
+export async function getZomaHeldPlan(
+  userId: string,
+  deps: Pick<ZomaBillingDeps, 'config' | 'findCustomerId' | 'listSubscriptions'> = defaultZomaBillingDeps,
+): Promise<ZomaHeldPlan | null> {
+  const cfg = deps.config();
+  if (!cfg.enabled) return null;
+  const state = await getZomaPlanState(userId, deps);
+  const { status } = state;
+  if (!isHeldStatus(status)) return null;
+  return {
+    status,
+    priceCents: cfg.planCents,
+    periodEnd: (status === 'trialing' ? state.trialEnd : state.periodEnd) ?? null,
+    cancelsAtPeriodEnd: state.cancelAtPeriodEnd === true,
+  };
+}
+
+/** ENG-3692: the Stripe customer that holds the user's Zoma plan, for Stripe's portal. Null without a plan; a Stripe error throws. */
+export async function getZomaPlanCustomerId(
+  userId: string,
+  deps: Pick<ZomaBillingDeps, 'config' | 'findCustomerId' | 'listSubscriptions'> = defaultZomaBillingDeps,
+): Promise<string | null> {
+  if (!deps.config().enabled) return null;
+  const { status, customerId } = await getZomaPlanState(userId, deps);
+  return isHeldStatus(status) ? customerId ?? null : null;
 }
 
 export function formatZomaPlanLine(plan: ZomaPlanSummary, cfg: ZomaBillingConfig, audience: ZomaBillingAudience = {}): string {
@@ -670,15 +716,19 @@ export interface ZomaBillingUsage {
   overage_cents: number;
   overage_cents_per_call: number;
   plan_price_cents: number;
+  /** The plan could not be read: `plan` is a placeholder, not the user's real state. */
+  check_failed?: true;
 }
 
 /** zoma_usage billing block: calls in the plan's current period (or the UTC month without one). */
 export async function getZomaBillingUsage(userId: string, deps: ZomaBillingDeps = defaultZomaBillingDeps): Promise<ZomaBillingUsage | undefined> {
   const cfg = deps.config();
   if (!cfg.enabled) return undefined;
-  const state = await getZomaPlanState(userId, deps).catch((error) => {
+  let checkFailed = false;
+  const state = await getZomaPlanState(userId, deps).catch((error): ZomaPlanState => {
     console.error('[zoma-billing] plan read failed:', error instanceof Error ? error.message : error);
-    return { status: 'none' } as ZomaPlanState;
+    checkFailed = true;
+    return { status: 'none' };
   });
   const period = usagePeriod(state, deps.now());
   const usage = await deps.getUsage(userId, period);
@@ -689,9 +739,10 @@ export async function getZomaBillingUsage(userId: string, deps: ZomaBillingDeps 
     included: bill.included,
     used: bill.used,
     overage: bill.overage,
-    overage_cents: bill.overageCents,
+    overage_cents: chargesOverage(state.status) ? bill.overageCents : 0,
     overage_cents_per_call: cfg.overageCentsPerCall,
     plan_price_cents: cfg.planCents,
+    ...(checkFailed ? { check_failed: true as const } : {}),
   };
 }
 
@@ -701,23 +752,23 @@ export type ZomaDirectoryBillingUsage = Omit<ZomaBillingUsage, 'overage_cents' |
 /** zoma_usage billing block for this audience: price fields dropped for a directory caller. */
 export function zomaBillingUsageFor(b: ZomaBillingUsage, audience: ZomaBillingAudience = {}): ZomaBillingUsage | ZomaDirectoryBillingUsage {
   if (!restrictsInChatSelling(audience)) return b;
-  return { plan: b.plan, period: b.period, included: b.included, used: b.used, overage: b.overage };
+  return { plan: b.plan, period: b.period, included: b.included, used: b.used, overage: b.overage, ...(b.check_failed ? { check_failed: true as const } : {}) };
 }
 
 export function formatZomaBillingUsage(b: ZomaBillingUsage, audience: ZomaBillingAudience = {}): string[] {
   if (restrictsInChatSelling(audience)) {
     return [
-      `Zoma plan: ${b.plan === 'none' ? 'not active' : b.plan}`,
+      `Zoma plan: ${b.check_failed ? PLAN_CHECK_FAILED_MESSAGE : b.plan === 'none' ? 'not active' : b.plan}`,
       `  Billing period: ${b.period.start.slice(0, 10)} → ${b.period.end.slice(0, 10)}`,
       `  Successful calls: ${b.used.toLocaleString('en-US')} of ${b.included.toLocaleString('en-US')} included`,
       `  Calls over the included amount: ${b.overage.toLocaleString('en-US')}`,
     ];
   }
   return [
-    `Zoma plan: ${b.plan === 'none' ? 'not started (reads and drafts are free)' : b.plan}`,
+    `Zoma plan: ${b.check_failed ? PLAN_CHECK_FAILED_MESSAGE : b.plan === 'none' ? 'not started (reads and drafts are free)' : b.plan}`,
     `  Billing period: ${b.period.start.slice(0, 10)} → ${b.period.end.slice(0, 10)}`,
     `  Successful calls: ${b.used.toLocaleString('en-US')} of ${b.included.toLocaleString('en-US')} included`,
-    `  Overage: ${b.overage.toLocaleString('en-US')} calls × ${b.overage_cents_per_call}¢ = ${dollars(b.overage_cents)}`,
+    ...(chargesOverage(b.plan) ? [`  Overage: ${b.overage.toLocaleString('en-US')} calls × ${b.overage_cents_per_call}¢ = ${dollars(b.overage_cents)}`] : []),
   ];
 }
 
@@ -762,24 +813,42 @@ export async function reportZomaBillableCall(
 // Webhook
 // ---------------------------------------------------------------------------------------------
 
-type StripeAttributionDeps = Pick<import('../services/signupAttribution').SignupAttributionSink, 'paid' | 'refunded'> & {
+type StripeAttributionDeps = Pick<import('../services/signupAttribution').SignupAttributionSink, 'paid' | 'refunded' | 'subscriptionEnded'> & {
   /** False when nothing would be recorded (no connection key): the Stripe lookups are then skipped too. */
   ready?: () => Promise<boolean>;
   retrievePayment: (id: string) => Promise<Pick<Stripe.PaymentIntent, 'id' | 'customer'>>;
   retrieveCustomer: (id: string) => Promise<Pick<Stripe.Customer, 'id' | 'metadata' | 'deleted'> | Stripe.DeletedCustomer>;
 };
 
-/** The events the measurement looks at. `payment_intent.succeeded` is observed only: it already had its own handling (the CRM mirror of a one-time payment) and keeps it unchanged. */
-export const ZOMA_MEASUREMENT_EVENT_TYPES: ReadonlySet<string> = new Set(['payment_intent.succeeded', 'refund.created', 'refund.updated', 'charge.refund.updated']);
+/** The events the measurement looks at. `customer.subscription.deleted` is observed only: its billing handling is separate and unchanged. */
+export const ZOMA_MEASUREMENT_EVENT_TYPES: ReadonlySet<string> = new Set(['payment_intent.succeeded', 'refund.created', 'refund.updated', 'charge.refund.updated', 'customer.subscription.deleted']);
 
-/** The refund events are new to this backend: nothing else handles them, so they are acknowledged after attribution and do not reach the CRM mirror (which can only log "no email" for them: a refund carries no customer) or the signal emitter. */
-export const ZOMA_REFUND_ONLY_EVENT_TYPES: ReadonlySet<string> = new Set(['refund.created', 'refund.updated', 'charge.refund.updated']);
+/** Events only the measurement uses, acknowledged right after it. `payment_intent.succeeded` is one of them: the live Stripe endpoint is not subscribed to it (read 24 December 2026), and without this, switching it on would also start a payer lookup over the whole user table and a CRM row for every Emma payment.
+ * The refund events are new to this backend: nothing else handles them, so they are acknowledged after attribution and do not reach the CRM mirror (which can only log "no email" for them: a refund carries no customer) or the signal emitter. */
+export const ZOMA_MEASUREMENT_ONLY_EVENT_TYPES: ReadonlySet<string> = new Set(['payment_intent.succeeded', 'refund.created', 'refund.updated', 'charge.refund.updated']);
 
 const stripeObjectId = (ref: unknown, prefix: string | readonly string[]): string | undefined => {
   const id = typeof ref === 'object' && ref !== null && 'id' in ref ? ref.id : ref;
   const prefixes = typeof prefix === 'string' ? [prefix] : prefix;
   return typeof id === 'string' && prefixes.some((p) => id.startsWith(p) && id.length > p.length) && SAFE_ID.test(id) ? id : undefined;
 };
+/** What a subscription brought in per month, in whole cents: its fixed prices only (the metered overage has none). Undefined when it had no fixed price. */
+export function monthlyCents(items: unknown): number | undefined {
+  let total = 0;
+  for (const item of Array.isArray(items) ? items : []) {
+    const price = item?.price;
+    const every = price?.recurring?.interval_count ?? 1;
+    const months = ({ day: 12 / 365, week: 12 / 52, month: 1, year: 12 } as Record<string, number>)[price?.recurring?.interval];
+    if (!Number.isSafeInteger(price?.unit_amount) || !months || !(every > 0)) continue;
+    total += (price.unit_amount * (item.quantity ?? 1)) / (months * every);
+  }
+  return total > 0 ? Math.round(total) : undefined;
+}
+
+/** Cancelled during (or right at the end of) the trial, before a full plan payment. */
+const endedInTrial = (sub: any): boolean =>
+  typeof sub?.trial_end === 'number' && typeof sub.ended_at === 'number' && sub.ended_at <= sub.trial_end + TRIAL_END_GRACE_S;
+
 const positiveCents = (amount: unknown): amount is number => typeof amount === 'number' && Number.isSafeInteger(amount) && amount > 0;
 
 /** Call only with a verified Stripe event. Stripe object IDs, not delivery IDs, identify sink records. */
@@ -822,6 +891,14 @@ export async function recordZomaStripeAttribution(
     if (payment.id !== paymentId) return;
     const accountId = await accountFor(payment);
     if (accountId) checkDelivery(await deps.refunded({ accountId, paymentId, refundId, amount: obj.amount }));
+  } else if (event.type === 'customer.subscription.deleted' && deps.subscriptionEnded) {
+    // Only a Zoma plan. A trial that ended without converting never brought in the monthly price, so it is not revenue lost.
+    const accountId = obj?.metadata?.userId;
+    const subscriptionId = stripeObjectId(obj?.id, 'sub_');
+    if (!isZomaPlanObject(obj) || typeof accountId !== 'string' || !accountId || !subscriptionId || endedInTrial(obj)) return;
+    const monthlyAmount = monthlyCents(obj.items?.data);
+    const currency = typeof obj.currency === 'string' ? obj.currency.toLowerCase() : '';
+    if (monthlyAmount && /^[a-z]{3}$/.test(currency)) checkDelivery(await deps.subscriptionEnded({ accountId, subscriptionId, monthlyAmount, currency, livemode: event.livemode === true }));
   }
 }
 
@@ -886,8 +963,7 @@ export async function handleZomaBillingWebhookEvent(
       }
       break;
     case 'customer.subscription.deleted': {
-      const endedInTrial = typeof obj.trial_end === 'number' && typeof obj.ended_at === 'number' && obj.ended_at <= obj.trial_end + TRIAL_END_GRACE_S;
-      await record(endedInTrial ? 'trial_canceled' : 'subscription_canceled', { subscriptionId: obj.id });
+      await record(endedInTrial(obj) ? 'trial_canceled' : 'subscription_canceled', { subscriptionId: obj.id });
       break;
     }
     case 'invoice.paid':

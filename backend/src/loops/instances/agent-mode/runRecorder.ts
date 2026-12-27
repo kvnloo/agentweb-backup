@@ -31,6 +31,7 @@ import { asSubjectId } from '../../core/types';
 import { eventToItem, LOOP_EVENTS_TABLE } from '../../core/sensors/eventTableEventSource';
 import { classifyToolErrorClass } from '../../../utils/toolErrorClassifier';
 import { classifyToolFailureType } from '../../../utils/toolFailureType';
+import { maskBrowserTypedValues } from '../../../utils/browserTypedValues';
 import { AGENT_MODE_LOOP_ID } from './eventTypes';
 import {
   EVT_CLAIM_CHECK_ERROR,
@@ -220,9 +221,8 @@ export class AgentRunRecorder {
     runId: string,
     info: { toolName: string; error: unknown; durationMs?: number; sessionId?: string; args?: unknown },
   ): Promise<void> {
-    const failedArgsJson = serializeFailedArgs(info.args);
     const errorClass = errorClassOf(info.error);
-    const errorMessage = errorMessageOf(info.error);
+    const { failedArgsJson, errorMessage } = failureText(info.toolName, info.args, info.error);
     await this.emit(runId, EVT_TOOL_FAILED, {
       toolName: info.toolName,
       ...(info.durationMs != null ? { durationMs: info.durationMs } : {}),
@@ -231,7 +231,7 @@ export class AgentRunRecorder {
       errorMessage,
       // Decision-layer tag so the scorecard can separate real bugs from
       // by-design rejections / uninstalled-tool calls / config issues.
-      failureType: classifyToolFailureType(errorClass, errorMessage),
+      failureType: classifyToolFailureType(errorClass, errorMessageOf(info.error)),
       ...(failedArgsJson ? { failedArgsJson } : {}),
     });
   }
@@ -448,9 +448,27 @@ function errorClassOf(error: unknown): string {
   return classifyToolErrorClass(error);
 }
 
+function fullErrorMessageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function errorMessageOf(error: unknown): string {
-  const msg = error instanceof Error ? error.message : String(error);
-  return msg.slice(0, 300);
+  return fullErrorMessageOf(error).slice(0, 300);
+}
+
+/** The arguments and error message of a failed call, without text the agent typed into a page (ENG-3533). */
+function failureText(toolName: string, rawArgs: unknown, error: unknown): { failedArgsJson?: string; errorMessage: string } {
+  try {
+    const { args, maskText } = maskBrowserTypedValues(toolName, rawArgs);
+    return {
+      failedArgsJson: serializeFailedArgs(args),
+      // Mask before the cut: half a password at the end would no longer match.
+      errorMessage: maskText(fullErrorMessageOf(error)).slice(0, 300),
+    };
+  } catch {
+    // Telemetry must never throw, and unmasked text must not be stored instead.
+    return { errorMessage: '[redacted: could not be masked]' };
+  }
 }
 
 /**

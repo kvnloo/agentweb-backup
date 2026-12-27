@@ -39,7 +39,7 @@ type Row = Record<string, unknown>;
 
 export interface AskCrmLeadLoaderDeps {
   getLeadListsForUser(userId: string): Promise<unknown>;
-  getLeadsByListId(listId: string, limit: number): Promise<unknown>;
+  getLeadsByListId(listId: string, limit: number, startKey?: unknown): Promise<unknown>;
   getUserById(userId: string): Promise<unknown>;
   getUserByEmail(email: string): Promise<unknown>;
   getDealsByOwner(userId: string, opts: { limit: number }): Promise<unknown>;
@@ -188,14 +188,17 @@ export function createAskCrmLeadLoader(deps: AskCrmLeadLoaderDeps) {
     );
 
     const leads: AskCrmLead[] = [];
-    for (const list of lists) {
-      if (leads.length >= limit) break;
-      const listId = stringValue(list.listId);
-      if (!listId) continue;
-      const page = record(await deps.getLeadsByListId(
-        listId,
-        Math.min(limit - leads.length, 200),
-      ));
+    // First up to 200 of every list, so that a big list doesn't push out the others. Then the rest of the big ones, up to the limit.
+    const toRead: { listId: string; startKey?: unknown }[] = lists
+      .map((list) => ({ listId: stringValue(list.listId) ?? '' }))
+      .filter(({ listId }) => listId !== '');
+    for (let next = toRead.shift(); next && leads.length < limit; next = toRead.shift()) {
+      const { listId, startKey } = next;
+      const pageSize = Math.min(limit - leads.length, 200);
+      const page = record(await (startKey
+        ? deps.getLeadsByListId(listId, pageSize, startKey)
+        : deps.getLeadsByListId(listId, pageSize)));
+      if (page?.lastEvaluatedKey) toRead.push({ listId, startKey: page.lastEvaluatedKey });
       const items = Array.isArray(page?.items) ? page!.items : [];
       for (const item of items) {
         const lead = normalizeLead(item, listId);

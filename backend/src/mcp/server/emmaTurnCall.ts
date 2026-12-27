@@ -14,6 +14,11 @@ export const EMMA_STILL_WORKING_MESSAGE =
   'Follow it with emma_get_session for this session id: isGenerating true means she is still working, and her reply appears there as a new message. ' +
   'isGenerating false or missing with no new reply does not mean the work finished: check again later, and check what was done before sending anything else.';
 
+/** ENG-3902: refuses a goal or message without text before anything is made. The route only refuses '', so spaces started a real turn. */
+export function requireTurnText(tool: string, field: string, value: unknown): void {
+  if (typeof value !== 'string' || value.trim() === '') throw new Error(`${tool}: ${field} must not be empty. Nothing was changed.`);
+}
+
 type FetchContext = Parameters<typeof mcpFetch>[0]['context'];
 
 export async function sendEmmaTurn(context: FetchContext, body: Record<string, unknown>): Promise<any> {

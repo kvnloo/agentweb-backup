@@ -60,7 +60,7 @@ const liAccount = (over: Record<string, unknown> = {}) => ({
   account_name: 'Acme',
   config: {
     account_type: 'ad_account', currency: 'USD', status: 'ACTIVE', access_token: 'LI-ACCESS-SECRET', refresh_token: 'LI-REFRESH-SECRET',
-    token_expires_at: NOW + 40 * 24 * 3600 * 1000, scopes: ['r_ads', 'r_ads_reporting', 'rw_ads'], ...over,
+    token_expires_at: Date.parse('2099-01-01T00:00:00Z'), scopes: ['r_ads', 'r_ads_reporting', 'rw_ads'], ...over,
   },
 });
 const metaAccount = () => ({
@@ -147,8 +147,8 @@ describe('flag OFF: the product is exactly what Meta, Google and X alone produce
 
   it('the advertised tool list equals the Meta + Google + X list, and names LinkedIn nowhere', () => {
     const advertised = toolkitManifest(false);
-    // ENG-3226: every list leaves out the tools no customer can use today.
-    const expected = annotateToolkitTools(withoutUnavailableTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest(), ...getXAdsToolkitManifest()]));
+    // ENG-3226: every list leaves out the Ad Library, which no customer can use.
+    const expected = annotateToolkitTools(withoutUnavailableTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest(), ...getXAdsToolkitManifest()], true));
     expect(JSON.stringify(advertised)).toBe(JSON.stringify(expected));
     expect(JSON.stringify(advertised)).not.toMatch(LINKEDIN);
     expect(advertised.map((t: any) => t.name)).not.toEqual(expect.arrayContaining(['linkedin_ads_read']));
@@ -388,6 +388,9 @@ describe('flag "true": both tools', () => {
     const readOnlyConsent: any = await getZomaReadiness('u1', onboardingDeps([liAccount({ scopes: ['r_ads', 'r_ads_reporting'] })]));
     expect(readOnlyConsent.linkedin_ads).toMatchObject({ ready: true, writes_enabled: false, reason: 'linkedin_reconnect_for_changes', link: expect.any(String) });
     expect(formatZomaStatus(readOnlyConsent)).toContain('reconnect LinkedIn Ads');
+    // ENG-3517: a login LinkedIn refused is not a connection, whatever its stored expiry: the status offers a connect link.
+    const refused: any = await getZomaReadiness('u1', onboardingDeps([liAccount({ needs_reconnect: true })]));
+    expect(refused.linkedin_ads).toMatchObject({ ready: false, accounts: [], link: expect.any(String) });
   });
 
   it('the guide serves the part about changes too, including the default safety limit', () => {
@@ -444,7 +447,7 @@ describe('flag "true" while a directory still reviews Zoma: ChatGPT and claude.a
 
   it('a held-back caller is listed exactly the flag-off tool list; others are listed both LinkedIn tools', () => {
     const held: any[] = toolkitManifest(false, undefined, undefined, linkedInAdsOfferedTo({ directoryClient: 'chatgpt' }));
-    const expected = annotateToolkitTools(withoutUnavailableTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest(), ...getXAdsToolkitManifest()]));
+    const expected = annotateToolkitTools(withoutUnavailableTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest(), ...getXAdsToolkitManifest()], true));
     expect(JSON.stringify(held)).toBe(JSON.stringify(expected));
     expect(JSON.stringify(held)).not.toMatch(LINKEDIN);
     const open: any[] = toolkitManifest(false, undefined, undefined, linkedInAdsOfferedTo({}));

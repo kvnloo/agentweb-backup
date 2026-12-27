@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import { toolResultError, ToolResultPolicyBlockedError } from '../utils/toolResultError';
 import { classifyToolErrorClass } from '../utils/toolErrorClassifier';
 import { getMetaAdsMetricsArgsSchema, repairMetaAdsMetricsAlias } from '../utils/metaCampaignIds';
+import { namesFromArg } from '../utils/metaInsightsFiltering';
 import { isFastTripErrorClass } from './agentMode/core/errorRetryability';
 import type { ZodIssue } from 'zod';
 import { suggestMemorySplitPoint } from '../utils/memoryContentLimit';
@@ -1257,6 +1258,15 @@ export function validateAndRepairToolArgs(
         return JSON.stringify(entry) ?? String(entry);
       });
       repairs.push('emails:entry_stringify');
+    }
+  }
+
+  // ENG-3698: the report handler takes "age,gender" as a list of names; without this the type check below refuses it first.
+  if (input.toolName === 'call_meta_ads_insights_api') {
+    for (const name of ['fields', 'breakdowns', 'action_breakdowns']) {
+      if (typeof repairedArgs[name] !== 'string') continue;
+      repairedArgs[name] = namesFromArg(repairedArgs[name]);
+      repairs.push(`${name}:names_split`);
     }
   }
 

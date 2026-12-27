@@ -513,3 +513,14 @@ describe('StorageAccessLookups', () => {
     expect(getOrg).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('call list exports (users/<id>/exports/call-lists/...): the exporter alone', () => {
+  const key = 'users/me/exports/call-lists/1797-abc/Fintech_call_list.csv';
+  it('the exporter may read it; a teammate, another org and a delegated session of someone else may not; a real admin may', async () => {
+    expect(await decideStorageAccess(ME, key, 'read')).toEqual({ allow: true });
+    expect((await decideStorageAccess({ userId: 'mate', isRealAdmin: false }, key, 'read')).allow).toBe(false);
+    expect((await decideStorageAccess({ userId: 'boss', isRealAdmin: false }, key, 'read')).allow).toBe(false);
+    expect((await decideStorageAccess({ userId: 'other', isRealAdmin: false }, key, 'read')).allow).toBe(false);
+    expect((await decideStorageAccess(ADMIN, key, 'read')).allow).toBe(true);
+  });
+});

@@ -8662,9 +8662,9 @@ const DEFAULT_ADMIN_USAGE_CREDIT_USD = 500;
 
 // Image API models offered in the Agent Mode settings dropdown below.
 // Keep in sync with the backend AgentModeService.IMAGE_API_MODELS.
-// 'gemini-3.1-flash-image-preview' is retained as a legacy alias of the GA
-// 'gemini-3.1-flash-image' so a previously-saved default still renders/validates.
-export const IMAGE_API_MODELS = ['gemini-3-pro-image-preview', 'gemini-3.1-flash-image', 'gemini-3.1-flash-image-preview', 'gpt-image-1', 'gpt-image-2', 'gemini-2.5-flash-image'];
+// The '-preview' ids are retained as legacy aliases of their GA ids so a
+// previously-saved default still renders/validates.
+export const IMAGE_API_MODELS = ['gemini-3-pro-image', 'gemini-3-pro-image-preview', 'gemini-3.1-flash-image', 'gemini-3.1-flash-image-preview', 'gpt-image-1', 'gpt-image-2', 'gemini-2.5-flash-image'];
 
 // Agent Mode Settings Component
 const AgentModeSettings = () => {
@@ -9159,7 +9159,7 @@ const AgentModeSettings = () => {
       if (imageApiDefaultModel) {
         await axios.put(buildApiUrl('/api/settings/agent_mode_image_api_default_model'), {
           settingValue: imageApiDefaultModel,
-          description: 'Default image API model for generate_image tool (e.g. gemini-3-pro-image-preview)'
+          description: 'Default image API model for generate_image tool (e.g. gemini-3-pro-image)'
         }, {
           headers: { Authorization: `Bearer ${token}` }
         });
@@ -10128,7 +10128,7 @@ const AgentModeSettings = () => {
               onChange={(e) => setImageApiDefaultModel(e.target.value as string)}
             >
               <MenuItem value="">
-                <em>Use hardcoded default (gemini-3-pro-image-preview)</em>
+                <em>Use hardcoded default (gemini-3-pro-image)</em>
               </MenuItem>
               {IMAGE_API_MODELS.map((model) => (
                 <MenuItem key={model} value={model}>

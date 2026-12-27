@@ -60,6 +60,51 @@ describe('ENG-3297 AgentSuite approval gate', () => {
     expect(await decideApproval(r.approvalId, 'approve', 'U2', deps)).toEqual({ ok: false, reason: 'already_decided' });
   });
 
+  describe('a rejection after an approval (ENG-3823)', () => {
+    const call = { taskId: 'task-1', actionClass: 'spend' as const, actorUserId: 'bot' };
+    async function answer(s: ReturnType<typeof setup>, decision: 'approve' | 'reject', over: Partial<typeof base> | { actionClass: 'publish' } = {}) {
+      const r = await requestApproval({ ...base, ...over }, s.deps);
+      expect((await decideApproval(r.approvalId, decision, 'U2', s.deps)).ok).toBe(true);
+    }
+
+    it('ends the earlier approval, and a newer approval counts again', async () => {
+      const s = setup();
+      await answer(s, 'approve');
+      s.advance(1);
+      await answer(s, 'reject');
+      expect(await authorizeTaskAction(call, s.deps)).toEqual({ allowed: false, reason: 'rejected' });
+      s.advance(1);
+      await answer(s, 'approve');
+      expect(await authorizeTaskAction(call, s.deps)).toEqual({ allowed: true, approvalId: 'ap-3' });
+    });
+
+    it('counts on equal times', async () => {
+      const s = setup();
+      await answer(s, 'approve');
+      await answer(s, 'reject');
+      expect(await authorizeTaskAction(call, s.deps)).toEqual({ allowed: false, reason: 'rejected' });
+    });
+
+    it('says rejected, not expired, when the ended approval has also run out', async () => {
+      const s = setup();
+      await answer(s, 'approve');
+      s.advance(1);
+      await answer(s, 'reject');
+      s.advance(60_000);
+      expect(await authorizeTaskAction(call, s.deps)).toEqual({ allowed: false, reason: 'rejected' });
+    });
+
+    it('leaves the approval alone when it is for another action class or task, or the new request has no answer yet', async () => {
+      const s = setup();
+      await answer(s, 'approve');
+      s.advance(1);
+      await answer(s, 'reject', { actionClass: 'publish' });
+      await answer(s, 'reject', { taskId: 'task-2' });
+      await requestApproval(base, s.deps);
+      expect(await authorizeTaskAction(call, s.deps)).toEqual({ allowed: true, approvalId: 'ap-1' });
+    });
+  });
+
   it('expiry: cannot approve after expiry, and an approval stops covering once expired', async () => {
     const a = setup();
     const r1 = await requestApproval(base, a.deps);

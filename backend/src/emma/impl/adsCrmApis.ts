@@ -152,6 +152,7 @@
  * four names; none matched.
  */
 import { googleAdsService } from '../../services/googleAdsService';
+import { googleAdsFailureCode } from '../../services/googleAdsOAuthErrors';
 import { stampGoogleAssetUpload, stampGoogleAdCreated } from '../../services/creativeLineage';
 import {
   NegativeCampaignCriteriaValidationError,
@@ -159,6 +160,7 @@ import {
   validateNegativeCampaignCriteria,
 } from '../../services/googleAdsCampaignCriteria';
 import { preflightTrackingGate } from '../../services/googleAdsTrackingPreflight';
+import { namesFromArg } from '../../utils/metaInsightsFiltering';
 import { HubSpotService } from '../../services/hubspotService';
 import { handleAttioApi } from '../../services/agentMode/attioTools';
 import { getJwtSecret } from '../../config/jwt';
@@ -1419,7 +1421,7 @@ export async function handleCallGoogleAdsApi(userId: string, args: {
         code,
       };
     }
-    return { success: false, error: gadsError || error.message || 'Unknown error', code };
+    return { success: false, errorCode: googleAdsFailureCode(error), error: gadsError || error.message || 'Unknown error', code };
   }
 }
 
@@ -1440,15 +1442,18 @@ export async function handleCallGoogleAdsReportingApi(userId: string, args: {
       );
       userId = scope.effectiveUserId;
     }
+    // ENG-3722: AI clients also send the ids as text or numbers. Anything else goes on as an id that is refused, so it
+    // can't turn into a report on every campaign.
+    const campaignIds = namesFromArg(args.campaign_ids)?.map((id: unknown) => String(id));
     if (args.mode === 'serving_chain') {
-      const report = await googleAdsService.getServingChainStatus(userId, args.customer_id, args.campaign_ids);
+      const report = await googleAdsService.getServingChainStatus(userId, args.customer_id, campaignIds);
       const success = report.state === 'READY' || report.state === 'DELIVERING';
-      return { success, report, ...(success ? {} : { error: JSON.stringify(report) }) };
+      return { success, report, ...(success ? {} : { errorCode: report.state, error: JSON.stringify(report) }) };
     }
 
     if (args.mode === 'dashboard') {
       const summary = await googleAdsService.getQuickMetrics(userId, args.customer_id, {
-        campaignIds: args.campaign_ids,
+        campaignIds,
         datePreset: args.date_preset || 'LAST_30_DAYS',
       });
       const { campaigns, totals, currency } = summary;
@@ -1474,7 +1479,7 @@ export async function handleCallGoogleAdsReportingApi(userId: string, args: {
     console.error('[AgentMode] handleCallGoogleAdsReportingApi error:', error);
     const gadsErrors: any[] = error?.response?.data?.error?.details?.[0]?.errors || [];
     const gadsError = gadsErrors.length ? gadsErrors.map((e: any) => e.message).join('; ') : undefined;
-    return { success: false, error: gadsError || error.message || 'Unknown error', code };
+    return { success: false, errorCode: googleAdsFailureCode(error), error: gadsError || error.message || error.code || 'Unknown error', code };
   }
 }
 

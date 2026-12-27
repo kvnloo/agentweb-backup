@@ -1,5 +1,5 @@
 import {
-  classifyExistingChanges, classifyReport, endpointPriceReport, evaluateAutoMerge, guardReport, oneLine,
+  aaIndexMajor, classifyExistingChanges, classifyReport, endpointPriceReport, evaluateAutoMerge, guardReport, oneLine,
   priceOverrideReports, smokeReports, smokeTestAll, smokeTestModel, summarizePriceOverrides,
 } from '../catalogReview';
 
@@ -203,6 +203,44 @@ describe('classifyExistingChanges', () => {
   });
   it('does not compare slugs when the old source was hand-written', () => {
     expect(classifyExistingChanges(reg, { hand: { qualityScore: 31, qualityScoreSource: src('anything') } }, []).blockers).toEqual([]);
+  });
+  describe('Artificial Analysis index-version rebaseline', () => {
+    const v5 = (slug: string) => `Artificial Analysis Intelligence Index v5, API v2, snapshot 2026-12-11, ${slug} (https://x)`;
+    const unlabelled = (date: string, slug: string) => `Artificial Analysis Intelligence Index, API v2, snapshot ${date}, ${slug} (https://x)`;
+    const regV4 = {
+      pre: { qualityScore: 43.4, qualityScoreSource: unlabelled('2026-10-07', 'haiku') },
+      labelled: { qualityScore: 30, qualityScoreSource: 'Artificial Analysis Intelligence Index v4.3.2, snapshot 2026-09-22, Hand Written, Max' },
+      post: { qualityScore: 40, qualityScoreSource: unlabelled('2026-11-25', 'post') },
+      fresh: { qualityScore: 40, qualityScoreSource: v5('fresh') },
+    };
+    it('treats a big move onto a newer labelled index major as a rebaseline, listed but not blocking', () => {
+      const r = classifyExistingChanges(regV4, { pre: { qualityScore: 37, qualityScoreSource: v5('haiku') }, labelled: { qualityScore: 48, qualityScoreSource: v5('hw') } }, []);
+      expect(r.blockers).toEqual([]);
+      expect(r.rebaselined).toEqual(['pre: 43.4 (v4) -> 37 (v5)', 'labelled: 30 (v4) -> 48 (v5)']);
+    });
+    it('still blocks a big move when the old version is unknown (unlabelled snapshot after v5 launched)', () => {
+      expect(classifyExistingChanges(regV4, { post: { qualityScore: 30, qualityScoreSource: v5('post') } }, []).blockers[0]).toMatch(/40 -> 30/);
+    });
+    it('still blocks a big move on the same major version, and an unlabelled new source', () => {
+      expect(classifyExistingChanges(regV4, { fresh: { qualityScore: 50, qualityScoreSource: v5('fresh') } }, []).blockers[0]).toMatch(/40 -> 50/);
+      expect(classifyExistingChanges(regV4, { pre: { qualityScore: 30, qualityScoreSource: unlabelled('2026-12-11', 'haiku') } }, []).blockers[0]).toMatch(/43.4 -> 30/);
+    });
+    it('a rebaseline never excuses a changed slug', () => {
+      expect(classifyExistingChanges(regV4, { pre: { qualityScore: 30, qualityScoreSource: v5('other') } }, []).blockers[0]).toMatch(/haiku -> other/);
+    });
+    it('aaIndexMajor reads the label, infers v4 only before the v5 launch, otherwise unknown', () => {
+      expect(aaIndexMajor(regV4.labelled.qualityScoreSource)).toBe(4);
+      expect(aaIndexMajor(regV4.pre.qualityScoreSource)).toBe(4);
+      expect(aaIndexMajor(regV4.post.qualityScoreSource)).toBeUndefined();
+      expect(aaIndexMajor(v5('x'))).toBe(5);
+      expect(aaIndexMajor('hand-picked')).toBeUndefined();
+    });
+    it('names rebaselines in the passing verdict detail', () => {
+      const v = evaluateAutoMerge({ additions: [], reports: [], smoke: {}, observationDegraded: false,
+        existingChanges: { changed: 1, blockers: [], rebaselined: ['pre: 43.4 (v4) -> 37 (v5)'] } });
+      expect(v.eligible).toBe(true);
+      expect(v.checks[3].detail).toMatch(/1 rebaselined .*pre: 43.4 \(v4\) -> 37 \(v5\)/);
+    });
   });
   it('blocks a first-ever score and any non-score field, ignores new additions and the inferred-family backfill', () => {
     const empty = { n: {} as Record<string, unknown> };

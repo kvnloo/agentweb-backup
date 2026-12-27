@@ -12,6 +12,7 @@
 
 import { settingsService } from './settingsService';
 import { emailService } from './emailService';
+import { metaErrorForLog } from '../utils/metaReadErrorClass';
 
 export const META_CONNECTION_ALERT_EMAILS_SETTING = 'meta_connection_alert_emails';
 export const DEFAULT_META_CONNECTION_ALERT_EMAILS = [
@@ -29,7 +30,7 @@ export interface MetaConnectionExpiredInput {
   userId?: string;
   /** Epoch ms the stored token expired, when known. */
   expiredAt?: number;
-  /** Meta's error, verbatim. */
+  /** Meta's error. The access token is cut out of it here. */
   error?: string;
   now?: number;
 }
@@ -58,7 +59,7 @@ export async function sendMetaConnectionExpiredAlert(input: MetaConnectionExpire
       `Customer: ${who}`,
       `Ad account: ${account}`,
       `Token expired: ${input.expiredAt ? new Date(input.expiredAt).toISOString() : 'unknown'}`,
-      `Meta error: ${input.error || 'none recorded'}`,
+      `Meta error: ${metaErrorForLog(input.error || 'none recorded')}`,
     ];
     const subject = `Meta connection expired: ${who} — ${account}`;
     const text = lines.join('\n');

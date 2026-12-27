@@ -153,7 +153,13 @@ export function hardenSlackConnectClient(
         };
         for (let n = 1; n <= maxNameAttempts; n++) {
           const name = channelNameCandidate(args.name, n);
-          last = await callWithRetry(() => client.conversations.create({ ...args, name }), opts);
+          try {
+            last = await callWithRetry(() => client.conversations.create({ ...args, name }), opts);
+          } catch (err) {
+            // The real @slack/web-api client throws API errors instead of returning them (ENG-3523).
+            if (mapSlackError(err) !== "name_taken") throw err;
+            last = { ok: false, error: "name_taken" };
+          }
           if (last?.ok || mapSlackError(last?.error) !== "name_taken") return last;
         }
         return last;

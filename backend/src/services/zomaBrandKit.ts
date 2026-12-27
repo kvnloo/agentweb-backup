@@ -158,6 +158,10 @@ export const ZOMA_PAGE_CSS =
   `.change dt{color:${C.fgFaint};font-size:.86rem}.change dd{margin:0;color:${C.fg};overflow-wrap:anywhere}` +
   `.change .text{margin:0;white-space:pre-wrap;color:${C.fg};font-size:.92rem}` +
   `button.choice.center{text-align:center}` +
+  // A result page's status mark above the title (routes/zoma.ts approval result), in the picker's status tones.
+  `.result-icon{display:flex;align-items:center;justify-content:center;width:64px;height:64px;margin:0 auto 1rem;border:2px solid;border-radius:50%}.result-icon svg{width:34px;height:34px}` +
+  `.result-good{border-color:#7fd39a;background:rgba(127,211,154,.14);color:#7fd39a}.result-bad{border-color:#f39a86;background:rgba(243,154,134,.14);color:#f39a86}.result-other{border-color:#e9c47c;background:rgba(233,196,124,.14);color:#e9c47c}` +
+  `@media(prefers-reduced-motion:no-preference){.result-icon{animation:zoma-pop .35s ease-out}}@keyframes zoma-pop{from{transform:scale(.6);opacity:0}to{transform:scale(1);opacity:1}}` +
   `@media(max-width:30rem){main{padding:1.6rem 1.25rem}.change dl{grid-template-columns:1fr;gap:.1rem}.change dd{margin:0 0 .45rem}}`;
 
 const escapeHtml = (s: string) =>
@@ -172,11 +176,27 @@ export function zomaMessageParts(message: string): { body: string; next: string 
   return { body: `<p>${escapeHtml(body)}</p>`, next: rest.map((p) => `<p class="next">${escapeHtml(p)}</p>`).join('') };
 }
 
-/** A whole Zoma browser page. `title` is escaped here; `bodyHtml` is the caller's markup. */
-export function zomaPageDocument(title: string, bodyHtml: string): string {
+/** A result page's status: done (green tick), not done (red cross), or not known (amber mark). */
+export type ZomaResultIcon = 'good' | 'bad' | 'other';
+
+const RESULT_ICON_PATHS: Record<ZomaResultIcon, string> = {
+  good: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  bad: '<path d="M7 7l10 10M17 7L7 17"/>',
+  other: '<path d="M12 6.5v7"/><path d="M12 17.6v.1"/>',
+};
+
+function resultIconHtml(icon: ZomaResultIcon): string {
+  return `<div class="result-icon result-${icon}" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">${RESULT_ICON_PATHS[icon]}</svg></div>`;
+}
+
+/**
+ * A whole Zoma browser page. `title` is escaped here; `bodyHtml` is the caller's markup. `icon` puts a status
+ * mark above the title; the title itself still says the result in words.
+ */
+export function zomaPageDocument(title: string, bodyHtml: string, icon?: ZomaResultIcon): string {
   return (
     `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
     `<meta name="theme-color" content="${C.night}"><title>${escapeHtml(title)}</title><style>${ZOMA_PAGE_CSS}</style></head>` +
-    `<body><main><div class="brand">${ZOMA_MARK_SVG}<span>Zoma</span></div><h1>${escapeHtml(title)}</h1>${bodyHtml}</main></body></html>`
+    `<body><main><div class="brand">${ZOMA_MARK_SVG}<span>Zoma</span></div>${icon ? resultIconHtml(icon) : ''}<h1>${escapeHtml(title)}</h1>${bodyHtml}</main></body></html>`
   );
 }

@@ -16,6 +16,12 @@ export interface AuthenticatedRequest extends Request {
     adminEmail: string;
     isDelegated: boolean;
     isContractor?: boolean;
+    /**
+     * True only when the verified delegate token carries `delegateAccess.via = 'staff_portal'` (minted by the admin route's browser flow,
+     * mintStaffPortalDelegateToken) AND the delegator is still an admin and not a contractor (read on this request). Agents' `client_id`
+     * tokens, contractor tokens, evaluation tokens and older tokens never have it.
+     */
+    viaStaffPortal?: boolean;
   };
   /**
    * ENG-2962: true when the login token is a self-call token (`_svc`), which only mcpFetch mints: the request was made by an MCP
@@ -63,6 +69,8 @@ export interface UserPayload {
   // Delegation fields
   delegateAccess?: {
     scope?: 'evaluation';
+    /** Set only by mintStaffPortalDelegateToken (admin route, staff browser flow). */
+    via?: 'staff_portal';
     adminUserId: string;
     adminEmail: string;
     targetUserId: string;
@@ -83,7 +91,7 @@ export interface UserPayload {
 export async function getUserFromToken(req: Request, { rethrowErrors = false }: { rethrowErrors?: boolean } = {}): Promise<{
   user: { userId: string; email: string; isAdmin: boolean; roles?: ('partner' | 'customer' | 'free')[] } | null;
   decoded?: UserPayload;
-  adminUser?: { userId: string; email: string; isContractor?: boolean };
+  adminUser?: { userId: string; email: string; isContractor?: boolean; isAdmin?: boolean };
 }> {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
@@ -124,7 +132,8 @@ export async function getUserFromToken(req: Request, { rethrowErrors = false }: 
       const adminUser = await userDb.getUserById(decoded.delegateAccess.adminUserId);
       const targetUser = await userDb.getUserById(decoded.delegateAccess.targetUserId);
 
-      if (!adminUser || !targetUser) {
+      // A frozen delegator (a contractor; admins can't be frozen) loses access. A frozen target stays open to support.
+      if (!adminUser || adminUser.isActive === false || !targetUser) {
         return { user: null };
       }
 
@@ -176,6 +185,7 @@ export async function getUserFromToken(req: Request, { rethrowErrors = false }: 
           userId: adminUser.userId,
           email: adminUser.email,
           isContractor: !!isContractor && !isAdmin,
+          isAdmin: isAdmin === true,
         }
       };
     } else if (decoded._svc) {
@@ -199,7 +209,8 @@ export async function getUserFromToken(req: Request, { rethrowErrors = false }: 
 
       const user = await userDb.getUserById(decoded.userId);
 
-      if (!user) {
+      // ENG-3620: a frozen account's logins stop at the next request; they work again after an unfreeze.
+      if (!user || user.isActive === false) {
         return { user: null };
       }
 
@@ -249,10 +260,15 @@ export async function delegateTokenStanding(token: string): Promise<DelegateStan
     const req = { headers: { authorization: `Bearer ${token}` } } as unknown as Request;
     return (await getUserFromToken(req, { rethrowErrors: true })).user ? 'stands' : 'refused';
   } catch (error) {
-    if (error instanceof EvaluationDenied || !isLoginToken(token)) return 'refused';
+    if (isRefusal(error, token)) return 'refused';
     console.warn('[auth] a delegate token could not be checked:', (error as Error)?.message);
     return 'unchecked';
   }
+}
+
+/** Whether what `getUserFromToken` threw says no to this login. Anything else means the accounts could not be read. */
+function isRefusal(error: unknown, token: string): boolean {
+  return error instanceof EvaluationDenied || !isLoginToken(token);
 }
 
 function isLoginToken(token: string): boolean {
@@ -292,7 +308,17 @@ export function isOutsideAgentToken(decoded: UserPayload | undefined): boolean {
 }
 
 export async function authenticateToken(req: Request, res: Response, next: NextFunction) {
-  const result = await getUserFromToken(req);
+  let result: Awaited<ReturnType<typeof getUserFromToken>>;
+  try {
+    result = await getUserFromToken(req, { rethrowErrors: true });
+  } catch (error) {
+    // ENG-3889: the portal ends the session on a 401 `session_invalid`, and accounts that can't be read say nothing about the login.
+    if (!isRefusal(error, req.headers['authorization']?.split(' ')[1] ?? '')) {
+      console.error('[auth] a login could not be checked:', (error as Error)?.message);
+      return res.status(503).json({ message: 'Service temporarily unavailable' });
+    }
+    result = { user: null };
+  }
 
   if (!result.user) {
     const authHeader = req.headers['authorization'];
@@ -323,6 +349,7 @@ export async function authenticateToken(req: Request, res: Response, next: NextF
       adminEmail: result.adminUser.email,
       isDelegated: true,
       isContractor: result.adminUser.isContractor,
+      viaStaffPortal: result.decoded.delegateAccess.via === 'staff_portal' && result.adminUser.isAdmin === true && result.adminUser.isContractor !== true,
     };
   }
 

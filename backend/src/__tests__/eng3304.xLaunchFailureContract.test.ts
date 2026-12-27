@@ -79,7 +79,7 @@ describe('ENG-3304 X launch failures never report success', () => {
   it.each([
     ['read-back throws', 'throw' as const, 'UNCONFIRMED'],
     ['read-back 404', '404' as const, 'MISMATCH'],
-    ['read-back empty', 'empty' as const, 'MISMATCH'],
+    ['read-back empty', 'empty' as const, 'UNCONFIRMED'], // ENG-3566: no object in the answer is a failed read
   ])('partial creation (id returned, %s) is not success', async (_label, readBack, expected) => {
     const { d } = deps({ readBack });
     const res: any = await previewThenConfirm(d);
