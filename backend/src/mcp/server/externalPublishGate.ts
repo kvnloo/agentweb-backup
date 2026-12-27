@@ -290,7 +290,7 @@ export function admitOutsidePublish(
           log('unconfirmed');
         }
         if (writing && timedOut) {
-          throw new Error(`${tool}: AgentWeb stopped waiting before the ${words.noun} finished. It may still be going out. Do not send it again; check the account or page first.`);
+          throw Object.assign(new Error(`${tool}: AgentWeb stopped waiting before the ${words.noun} finished. It may still be going out. Do not send it again; check the account or page first.`), { made: (error as any).made });
         }
         throw error;
       }

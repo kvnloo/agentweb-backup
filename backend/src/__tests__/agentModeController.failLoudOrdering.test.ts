@@ -248,9 +248,10 @@ describe('/generate validates the model before ANY session mutation', () => {
   it.each([
     ['another ID while the question is open', 'other', 'awaiting', 'No open question has this request ID. Nothing was saved.'],
     ['the same ID a second time', 'req-1', 'answered', 'Input request already answered — cannot re-answer'],
+    ['no question in the session', 'req-1', null, 'No open question has this request ID. Nothing was saved.'],
   ])('work-plan input answer, %s: 409, nothing saved, no run', async (_name, requestId, status, error) => {
     const fields = [{ id: 'a', label: 'A', type: 'text', required: true }];
-    mockChatbotDb.getChatSession.mockResolvedValue({ ...baseSession('gpt-5.5'), pendingWorkPlanInput: { requestId: 'req-1', status, fields } } as any);
+    mockChatbotDb.getChatSession.mockResolvedValue({ ...baseSession('gpt-5.5'), pendingWorkPlanInput: status && { requestId: 'req-1', status, fields } } as any);
     const res = makeRes();
     await agentModeController.generateResponse(generateReq({ workPlanInputAnswer: { requestId, values: { a: 'b' } } }), res);
     expect(res.status).toHaveBeenCalledWith(409);

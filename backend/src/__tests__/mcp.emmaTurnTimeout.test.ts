@@ -64,6 +64,29 @@ describe('emma_run_marketing_task when the wait runs out', () => {
     expect(mockMcpFetch.mock.calls.map((c) => c[0].path)).toEqual(['/api/agent-mode/sessions', GENERATE]);
   });
 
+  // ENG-3839: the session exists by then, and Emma may have done part of the work in it.
+  it.each([
+    ['a new session', {}, 'sess-new'],
+    ['the caller\'s own task_id', { task_id: 'sess-own' }, 'sess-own'],
+  ])('names %s when the turn fails, and is a failed call', async (_label, args, taskId) => {
+    if (taskId === 'sess-new') mockMcpFetch.mockResolvedValueOnce({ sessionId: 'sess-new' });
+    mockMcpFetch.mockRejectedValueOnce(new Error('API error (500): boom'));
+
+    const result: any = await run('emma_run_marketing_task', { goal: 'invite 20 traders', ...args });
+
+    expect(result.isError).toBe(true);
+    expect(sanitizePublicToolResult(result, 'emma_run_marketing_task').isError).toBe(true);
+    expect(decode('emma_run_marketing_task', result)).toEqual({ status: 'unconfirmed', task_id: taskId, completion_confirmed: false, error: 'API error (500): boom' });
+    expect(mockMcpFetch.mock.calls[mockMcpFetch.mock.calls.length - 1][0].path).toBe(GENERATE);
+  });
+
+  it('still throws when the session request fails, because nothing was made', async () => {
+    mockMcpFetch.mockRejectedValueOnce(new Error('API error (500): boom'));
+
+    await expect(run('emma_run_marketing_task', { goal: 'invite 20 traders' })).rejects.toThrow('API error (500): boom');
+    expect(mockMcpFetch).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the long-build wording when the route itself says it detached', async () => {
     mockMcpFetch
       .mockResolvedValueOnce({ sessionId: 'sess-new' })
@@ -137,5 +160,22 @@ describe('emma_get_session on a long session, as an outside agent receives it', 
 
     expect(answer.messages).toHaveLength(3000);
     expect(answer).not.toHaveProperty('omittedEarlierMessages');
+  });
+});
+
+// ENG-3902: an empty goal left an empty chat behind and answered "unconfirmed"; spaces started a real turn on nothing.
+describe('a goal or message without text', () => {
+  it.each([undefined, null, 7, '', ' \n\t'])('%j is refused before a chat is made or a turn starts', async (blank) => {
+    await expect(run('emma_run_marketing_task', { goal: blank })).rejects.toThrow('emma_run_marketing_task: goal must not be empty. Nothing was changed.');
+    await expect(run('emma_run_marketing_task', { goal: blank, task_id: 'sess-9' })).rejects.toThrow('goal must not be empty');
+    await expect(run('emma_send_message', { session_id: 'sess-9', message: blank, media_urls: [] })).rejects.toThrow('emma_send_message: message must not be empty. Nothing was changed.');
+    expect(mockMcpFetch).not.toHaveBeenCalled();
+  });
+
+  it('spaces still go with an image, and a message is sent as it was given', async () => {
+    mockMcpFetch.mockResolvedValue({ content: 'ok' });
+    await run('emma_send_message', { session_id: 'sess-9', message: ' ', media_urls: ['https://x.test/a.png'] });
+    await run('emma_send_message', { session_id: 'sess-9', message: ' hi ' });
+    expect(mockMcpFetch.mock.calls.map((c) => c[0].body.userMessage)).toEqual([' ', ' hi ']);
   });
 });
