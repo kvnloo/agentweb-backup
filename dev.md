@@ -1,3 +1,11 @@
+## ENG-3862: publishing fetches the addresses it is given through the URL guard (2026-12-27)
+
+Publishing and repairing a blog article, the WordPress and Webflow picture steps, a YouTube post and the thumbnail of a LinkedIn link post downloaded any address with a plain request. They now use `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request. A YouTube video may be up to 1 GB and take up to 10 minutes to download; there was no limit before.
+
+## ENG-3860: image tools fetch the pictures they are given through the URL guard (2026-12-27)
+
+`generate_image` (`inputImages`, `logo_image`), `remove_c2pa_from_image` and `remove_image_background` downloaded any address with a plain request. An address that leads into our own network, directly or after a redirect, is now refused without a request, and so is a picture over 40 MB. The shared function is `fetchCallerImage` in `backend/src/utils/callerUrlFetch.ts`.
+
 ## ENG-3850: a new API key works as soon as it is returned (2026-12-26)
 
 - The first call with a brand-new `aw_` key was sometimes answered 401 "Invalid API key" (4 times on 2026-12-26, all our own scripts). Most likely `KeyHashIndex`, which `validateKey` reads, was not updated yet.
