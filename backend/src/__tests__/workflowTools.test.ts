@@ -213,26 +213,61 @@ describe('ENG-982: one call completes the job', () => {
     expect(body.next).toMatch(/emma_answer_question_deck/);
   });
 
-  it('emma_run_marketing_task does NOT treat a genuine multi-item deck as a blocking single-question halt', async () => {
+  // ENG-3891: each of these stops Emma until somebody answers, so none is "complete".
+  const plainItem = (n: number) => ({ itemId: `item-${n}`, kind: 'plan_choice', question: `Question ${n}?` });
+  async function runWithSession(session: unknown) {
     mockMcpFetch
       .mockResolvedValueOnce({ sessionId: 'task-42' })
       .mockResolvedValueOnce({ content: 'here is your plan' })
-      .mockResolvedValueOnce({
-        pendingApprovalDeck: {
-          deckId: 'deck-1',
-          status: 'awaiting',
-          items: [
-            { itemId: 'item-1', kind: 'plan_choice', question: 'Budget?' },
-            { itemId: 'item-2', kind: 'plan_choice', question: 'Audience?' },
-          ],
-        },
-      });
-
+      .mockResolvedValueOnce(session);
     const res: any = await tool('emma_run_marketing_task').execute({ goal: 'launch' }, CALLER);
-    const body = JSON.parse(res.content[0].text);
+    return JSON.parse(res.content[0].text);
+  }
+
+  it.each([
+    ['several questions', [plainItem(1), plainItem(2)]],
+    ['one Meta change', [{ itemId: 'item-1', kind: 'meta_write', question: 'Pause it?', metaWriteManifestDigest: 'digest' }]],
+  ])('emma_run_marketing_task sends a card with %s to a person, not to the single-question tool', async (_label, items) => {
+    const body = await runWithSession({ pendingApprovalDeck: { deckId: 'deck-1', status: 'awaiting', items } });
+
+    expect(body.status).toBe('awaiting_input');
+    expect(body.completion_confirmed).toBe(false);
+    expect(body.result).toBe('here is your plan');
+    expect(body.awaiting_question_deck).toBeNull();
+    expect(body.next).toContain('/agent-mode/task-42');
+    expect(body.next).not.toMatch(/emma_answer_question_deck/);
+  });
+
+  it('emma_run_marketing_task counts a card in a continued task only when this turn opened it', async () => {
+    const deck = (deckId: string) => ({ deckId, status: 'awaiting', items: [plainItem(1), plainItem(2)] });
+    const statusFor = async (reply: object) => {
+      mockMcpFetch.mockResolvedValueOnce({ content: 'done', ...reply }).mockResolvedValueOnce({ pendingApprovalDeck: deck('deck-1') });
+      const res: any = await tool('emma_run_marketing_task').execute({ goal: 'go on', task_id: 'task-42' }, CALLER);
+      return JSON.parse(res.content[0].text).status;
+    };
+
+    expect(await statusFor({ pendingApprovalDeck: deck('deck-1') })).toBe('awaiting_input');
+    expect(await statusFor({})).toBe('complete');
+  });
+
+  it('emma_run_marketing_task reports a work plan that waits for details', async () => {
+    const body = await runWithSession({ pendingWorkPlanInput: { requestId: 'req-1', status: 'awaiting', fields: [] } });
+
+    expect(body.status).toBe('awaiting_input');
+    expect(body.completion_confirmed).toBe(false);
+    expect(body.next).toMatch(/emma_get_session with session_id/);
+    expect(body.next).toMatch(/emma_answer_work_plan_input/);
+  });
+
+  it('emma_run_marketing_task is complete when the card and the details were already answered', async () => {
+    const body = await runWithSession({
+      pendingApprovalDeck: { deckId: 'deck-1', status: 'answered', items: [plainItem(1), plainItem(2)] },
+      pendingWorkPlanInput: { requestId: 'req-1', status: 'answered' },
+    });
 
     expect(body.status).toBe('complete');
-    expect(body.awaiting_question_deck).toBeNull();
+    expect(body.completion_confirmed).toBe(true);
+    expect(body.next).toBeUndefined();
   });
 
   it('emma_run_marketing_task does not spend a confirmation read when the run detached', async () => {
