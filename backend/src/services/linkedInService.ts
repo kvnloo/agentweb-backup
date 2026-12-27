@@ -1,5 +1,7 @@
 import axios from 'axios';
 import { PublishConsentWithdrawn } from '../utils/publishConsentWithdrawn';
+import { fetchCallerUrlBuffer } from '../utils/callerUrlFetch';
+import { DEFAULT_MAX_IMAGE_BYTES } from '../utils/ssrfGuard';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -978,14 +980,10 @@ export class LinkedInService {
   async uploadImageFromUrl(accessToken: string, ownerUrn: string, imageUrl: string): Promise<string> {
     return this.safeRequest(async () => {
       // Download image from URL (e.g., S3)
-      const imageResponse = await axios.get(imageUrl, {
-        responseType: 'arraybuffer',
-        timeout: 30000,
-      });
-
-      const imageBuffer = Buffer.from(imageResponse.data as ArrayBuffer);
-      assertImageDownload(imageResponse.headers['content-type'], imageBuffer);
-      const contentType = String(imageResponse.headers['content-type'] || 'image/png');
+      const image = await fetchCallerUrlBuffer(imageUrl, { tool: 'linkedin_image', maxBytes: DEFAULT_MAX_IMAGE_BYTES });
+      const imageBuffer = image.buffer;
+      assertImageDownload(image.contentType || undefined, imageBuffer);
+      const contentType = image.contentType || 'image/png';
 
       // Step 1: Initialize upload
       const { uploadUrl, imageUrn } = await this.initializeImageUpload(accessToken, ownerUrn);
