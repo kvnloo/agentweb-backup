@@ -97,6 +97,22 @@ describe('ENG-1004: emma_create_landing_page generates, waits, and returns a liv
     expect(JSON.stringify(body)).toMatch(/out of memory|build failed/i);
   });
 
+  it('sends prompt + name, the fields /generate requires', async () => {
+    mockMcpFetch
+      .mockResolvedValueOnce({ id: 'page-3', status: 'deploying' })
+      .mockResolvedValueOnce({ status: 'deployed', deployedUrl: 'https://page-3.vercel.app', launchReadiness: { ready: true, reasons: [] } });
+
+    await tool('emma_create_landing_page').execute(
+      { description: 'a launch page', name: 'Launch' },
+      CALLER,
+    );
+
+    const generate = mockMcpFetch.mock.calls.find(c => c[0]?.path === '/api/landing-pages/v0/generate');
+    expect(generate[0]?.method).toBe('POST');
+    expect(generate[0]?.body?.prompt).toMatch(/a launch page/);
+    expect(generate[0]?.body?.name).toBe('Launch');
+  });
+
   it.each([
     ['generating', { status: 'generating' }],
     ['generating, while an older build of the same site had failed', { status: 'generating', buildStatus: 'error', buildError: 'old error' }],
@@ -129,22 +145,6 @@ describe('ENG-1004: emma_create_landing_page generates, waits, and returns a liv
     const body = JSON.parse(res.content[0].text);
     expect(body).toMatchObject({ status: 'failed', url: null, page_id: 'page-6' });
     expect(body.error).toMatch(reason);
-  });
-
-  it('sends prompt + name, the fields /generate requires', async () => {
-    mockMcpFetch
-      .mockResolvedValueOnce({ id: 'page-3', status: 'deploying' })
-      .mockResolvedValueOnce({ status: 'deployed', deployedUrl: 'https://page-3.vercel.app', launchReadiness: { ready: true, reasons: [] } });
-
-    await tool('emma_create_landing_page').execute(
-      { description: 'a launch page', name: 'Launch' },
-      CALLER,
-    );
-
-    const generate = mockMcpFetch.mock.calls.find(c => c[0]?.path === '/api/landing-pages/v0/generate');
-    expect(generate[0]?.method).toBe('POST');
-    expect(generate[0]?.body?.prompt).toMatch(/a launch page/);
-    expect(generate[0]?.body?.name).toBe('Launch');
   });
 });
 
