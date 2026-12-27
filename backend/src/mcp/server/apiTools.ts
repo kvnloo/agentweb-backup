@@ -424,7 +424,8 @@ mcpToolRegistry.register({
       // Terminal means the request ended, not that all detached or continuation work did.
       completion_confirmed: run !== null && run.status !== 'running' &&
         !['detached_still_building', 'timeout_partial_media', 'timeout_partial_work'].includes(run.finishReason ?? '') &&
-        data?.pendingUserQuestion?.status !== 'awaiting' && data?.pendingWorkPlanInput?.status !== 'awaiting',
+        data?.pendingUserQuestion?.status !== 'awaiting' && data?.pendingApprovalDeck?.status !== 'awaiting' &&
+        data?.pendingWorkPlanInput?.status !== 'awaiting',
     };
     return jsonResult(context?.externalMcp ? sessionForExternalAgent(answer) : answer);
   }
