@@ -116,12 +116,20 @@ export async function fetchCallerUrlBuffer(
 
 /**
  * A picture an image tool was given. Some hosts (Wikimedia) refuse the HTTP client's own user agent, so this sends the one the image
- * tools have always sent.
+ * tools have always sent. An inline picture (data:) holds its bytes itself, so it is decoded and nothing is requested.
  */
 export async function fetchCallerImage(
   rawUrl: string,
-  opts: Pick<CallerUrlFetchOptions, 'tool' | 'userId' | 'deps'>,
+  opts: Pick<CallerUrlFetchOptions, 'tool' | 'userId' | 'timeoutMs' | 'deps'>,
 ): Promise<{ buffer: Buffer; contentType: string; finalUrl: string }> {
+  const inline = /^data:([^;,]*)([^,]*),/i.exec(rawUrl);
+  if (inline) {
+    const body = rawUrl.slice(inline[0].length);
+    const text = /%[0-9a-f]{2}/i.test(body) ? decodeURIComponent(body) : body;
+    const buffer = Buffer.from(text, /;base64$/i.test(inline[2]) ? 'base64' : 'utf8');
+    if (buffer.length > DEFAULT_MAX_IMAGE_BYTES) throw new CallerUrlTooLargeError(DEFAULT_MAX_IMAGE_BYTES);
+    return { buffer, contentType: inline[1].toLowerCase(), finalUrl: rawUrl };
+  }
   return fetchCallerUrlBuffer(rawUrl, {
     ...opts,
     maxBytes: DEFAULT_MAX_IMAGE_BYTES,

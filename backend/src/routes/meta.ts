@@ -6,6 +6,7 @@ import { applyLeadMetrics, finalizeLeadCosts } from "../utils/metaActionFamilies
 import { ADSET_DELIVERY_FIELDS, CAMPAIGN_DELIVERY_FIELDS, extractDeliveryConfig } from "../utils/metaDeliveryConfig";
 import { sandboxManagementUrl } from "../services/sandboxManagementUrl";
 import { isEvaluationUser } from "../services/evaluationPolicy";
+import { CallerUrlBlockedError, CallerUrlTooLargeError, fetchCallerImage } from "../utils/callerUrlFetch";
 import { stampMetaImageUpload, stampMetaPublish } from "../services/creativeLineage";
 
 const router = express.Router();
@@ -752,8 +753,7 @@ router.post("/create-ad", async (req, res) => {
     
     // Download the image
     console.log("=== Downloading Image ===");
-    const imageResponse = await fetch(imageUrl);
-    const imageBuffer = await imageResponse.arrayBuffer();
+    const { buffer: imageBuffer } = await fetchCallerImage(imageUrl, { tool: 'meta_create_ad', userId });
     
     // Get file extension from URL for proper filename
     const urlParts = imageUrl.split('.');
@@ -1001,7 +1001,7 @@ router.post("/create-ad", async (req, res) => {
     
     // Return the actual error message from Meta API
     const errorMessage = error.message || "Unknown error";
-    const statusCode = error.message?.includes('Graph API Error') || error.message?.includes('Creative API Error') || error.message?.includes('Image upload failed') ? 400 : 500;
+    const statusCode = error instanceof CallerUrlBlockedError || error instanceof CallerUrlTooLargeError || error.message?.includes('Graph API Error') || error.message?.includes('Creative API Error') || error.message?.includes('Image upload failed') ? 400 : 500;
     
     res.status(statusCode).json({ 
       message: errorMessage,
