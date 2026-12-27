@@ -1,3 +1,35 @@
+## ENG-3870: the email of a task run opens only public addresses (2026-12-27)
+
+The email of a task run and the prompt of a task that is run again in a workflow downloaded the run's result files with a plain request. An address in Emma's reply could get into those files when `.amazonaws.com/` was anywhere in it, for example in the query. Now `amazonaws.com` has to be the host, and the three downloads go through `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request, and a file over 20 MB or slower than 30 seconds counts as a failed download.
+
+## ENG-3868: the PDF export only opens public addresses (2026-12-27)
+
+- HTML given to `renderHtmlToPdf` (`POST /api/files/export-pdf`, `convert_to_pdf`) could make Chrome open an address inside our own network, and the answer appeared in the PDF. Chrome now starts behind `utils/publicOnlyProxy.ts`, as the LinkedIn link preview does. The PDF is still made, without the refused part. A `url` that is internal, or redirects to an internal address, still fails with an error.
+- ENG-3869: Chrome behind that proxy gets `--webrtc-ip-handling-policy=disable_non_proxied_udp`, because WebRTC doesn't use the proxy and could send small UDP packets inside our network.
+
+## ENG-3867: book pictures and enrichment pages come from public addresses only (2026-12-27)
+
+The PDF export of a book (cover, and pictures in the text) and lead enrichment (the first two search results) now download through `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request. The export goes on without that picture and the enrichment without that page. A book picture over 40 MB, or slower than 30 seconds, is left out. Enrichment still reads the first 1 MB of a page, but skips a page over 20 MB. An inline picture written as `data:image/png; base64,...`, with a space, is decoded as base64 again.
+
+## ENG-3866: search_leads refuses a filter operator it doesn't know (2026-12-27)
+
+- With an operator such as `eq`, the answer was "Found 0 matching lead(s)", so the agent reported that no such leads exist. The call is now refused and names the operators that work. The same for `filters` that is not a list, which used to return the whole list.
+- A `limit` that isn't a number counts as not given (20 leads). Before, every match came back.
+- Over MCP, `search_leads` now lists the operators.
+
+## ENG-3865: LinkedIn posts open only public addresses (2026-12-27)
+
+The media of a LinkedIn post and the link preview of a post without media downloaded any address with a plain request. Both now go through `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request. A post with such a link is still published, with a title taken from the address. When a page can only be read with the headless browser, the browser is started behind `backend/src/utils/publicOnlyProxy.ts`, which connects to public addresses only, whatever the page does.
+
+## ENG-3863: brand logo and Meta ad picture downloads go through the URL guard (2026-12-27)
+
+The download and the check of a brand logo, and the picture of an ad created from the portal (`/api/meta/create-ad` and `/api/meta/v2`), used a plain request. They now use `fetchCallerImage`: an address that leads into our own network, directly or after a redirect, is refused without a request. `fetchCallerImage` also decodes inline `data:` pictures now, so its callers no longer do that themselves. `/api/meta/create-ad` no longer uploads the error page of a picture that is gone.
+
+## ENG-3859: generate_image over MCP can edit an image (2026-12-27)
+
+- An outside agent that passed `input_images` was asked to confirm, but the tool had no `confirm` input and the route dropped it, so it was asked again without end. `confirm` now goes from the tool through `/api/emma/generate-image` to the existing check. Only `true` counts.
+- The tool said `size` defaults to `auto`; it has always sent `1024x1024`, and now says so.
+
 ## ENG-3862: publishing fetches the addresses it is given through the URL guard (2026-12-27)
 
 Publishing and repairing a blog article, the WordPress and Webflow picture steps, a YouTube post and the thumbnail of a LinkedIn link post downloaded any address with a plain request. They now use `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request. A YouTube video may be up to 1 GB and take up to 10 minutes to download; there was no limit before.

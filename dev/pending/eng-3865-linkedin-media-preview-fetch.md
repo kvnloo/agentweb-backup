@@ -1,3 +1,0 @@
-## ENG-3865: LinkedIn posts open only public addresses (2026-12-27)
-
-The media of a LinkedIn post and the link preview of a post without media downloaded any address with a plain request. Both now go through `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request. A post with such a link is still published, with a title taken from the address. When a page can only be read with the headless browser, the browser is started behind `backend/src/utils/publicOnlyProxy.ts`, which connects to public addresses only, whatever the page does.

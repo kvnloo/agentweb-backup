@@ -120,6 +120,72 @@ export function classifyIntent(question: string): AskCrmIntent {
   return 'hot_leads';
 }
 
+/** ENG-3836: words that belong to the question or to a company's legal form. They would match contacts who have nothing to do with it. */
+const NOT_A_NAME =
+  /^(customers?|clients?|contacts?|leads?|prospects?|deals?|sales|active|paying|there|here|yet|still|today|now|who|has|show|inc|llc|ltd|corp|gmbh)$/;
+
+/** Before "of the", these make it a part of a group and not a company: "is Bob one of the leads?". */
+const SOME_OF = /^(one|two|three|any|some|all|each|every|many|most|none|which|who|part)$/;
+
+/** Words without the punctuation around them and without a final 's: "acme?" and "Acme's" are "acme". Cut at 500: a long run of punctuation is slow. */
+function cleanWords(text: string): string[] {
+  return text.slice(0, 500).split(/\s+/).map(w => w.replace(/^[^\p{L}\p{N}+]+|[^\p{L}\p{N}]+$/gu, '').replace(/['’]s$/, '')).filter(Boolean);
+}
+
+/**
+ * ENG-3836: the words to look for. Emails and phone numbers stay whole. A NOT_A_NAME word is only a name directly after "at", "from",
+ * "with" or "of", also with "the" between ("a customer of the Sales team"), but not in "some of the leads"; a few that companies are
+ * called also after "is", "our", "named" or "called".
+ * "our" and "ours" never are: "one of our customers", "a customer of ours".
+ * `named` is the word after "at" or "from", else the one after "with" or "of": who the question is about.
+ */
+function searchWords(all: string[]): { words: string[]; named: string[] } {
+  const found = all
+    .map((word, i) => {
+      const beforeThe = all[i - 1] === 'the' && !(all[i - 2] === 'of' && SOME_OF.test(all[i - 3] ?? ''));
+      return { word, before: all[beforeThe ? i - 2 : i - 1] ?? '' };
+    })
+    .filter(({ word, before }) =>
+      word.length > 2 && !/^(the|does|ours?|yours?|mine)$/.test(word) &&
+      (!NOT_A_NAME.test(word) || /^(at|from|with|of)$/.test(before) || (/^(is|our|named|called)$/.test(before) && /^(sales|deals?|active|today|show)$/.test(word))));
+  const after = (prepositions: RegExp) => found.filter(f => prepositions.test(f.before)).map(f => f.word);
+  const place = after(/^(at|from)$/);
+  return { words: found.map(f => f.word), named: place.length > 0 ? place : after(/^(with|of)$/) };
+}
+
+/**
+ * The company's whole name stands in the question, so it is found even when all its words are NOT_A_NAME words: "is Sales Inc a customer
+ * of ours?". A name of one word must stand where a name does: "is Sales a customer of ours?", not "is anyone at Acme in sales?".
+ */
+function namesCompany(asked: string[], company: string): boolean {
+  const text = ` ${asked.join(' ')} `;
+  const name = cleanWords(company.toLowerCase());
+  if (name.length > 1 && text.includes(` ${name.join(' ')} `)) return true;
+  const short = name.filter(w => !/^(inc|llc|ltd|corp|gmbh)$/.test(w)).join(' ');
+  return short.length > 2 && ['is', 'does', 'has', 'at', 'from', 'with', 'of'].some(before => text.includes(` ${before} ${short} `));
+}
+
+/** Any part of the text is enough, but a word of three letters must start one: "ben" finds Benjamin, "any" doesn't find Tiffany. */
+function hasWord(text: string, word: string): boolean {
+  if (word.length > 3) return text.includes(word);
+  const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}`, 'u').test(text);
+}
+
+/**
+ * How many digits one number has in front of the other, or null when they are different numbers. The country code or the leading zero may
+ * be missing from one: "212 555 9876" is +1 212 555 9876, with 1 digit more.
+ */
+function phoneGap(a: string, b: string): number | null {
+  const [short, long] = [a, b].map(n => n.replace(/\D/g, '').replace(/^0+/, '')).sort((x, y) => x.length - y.length);
+  if (!short) return null;
+  if (short === long) return 0;
+  // Both have a country code, so a difference is a different number: +1 202 555 0123 is not the end of +91 20 2555 0123.
+  if ([a, b].every(n => /^\D*(\+|00)/.test(n))) return null;
+  const gap = long.length - short.length;
+  return short.length >= 9 && gap <= 3 && long.endsWith(short) ? gap : null;
+}
+
 function fullName(lead: AskCrmLead): string {
   const parts = [lead.firstName, lead.lastName].filter(Boolean);
   // phone before '(unnamed)': a phone-only lead has a real handle, and answering
@@ -312,8 +378,10 @@ export async function askCrm(
       break;
     }
     case 'specific_contact': {
-      const qLower = question.toLowerCase();
-      filtered = enriched.filter(e => {
+      const asked = cleanWords(question.toLowerCase().replace(/\bone of (our|your|my|the)\b/g, ' '));
+      const { words, named } = searchWords(asked);
+      const phones = question.match(/\+?\d[\d\s().-]{5,}\d/g) ?? [];
+      const matches = (e: (typeof enriched)[number]) => {
         const hay = [
           e.lead.email,
           // ENG-2082: without this, asking about a phone-only lead by their number
@@ -326,10 +394,21 @@ export async function askCrm(
           .filter(Boolean)
           .join(' ')
           .toLowerCase();
-        // Very loose — if any named token from the question hits the haystack.
-        const tokens = qLower.split(/\s+/).filter(t => t.length > 2 && !/^(the|who|is|at|does|has|show)$/.test(t));
-        return tokens.some(t => hay.includes(t));
-      });
+        const company = namesCompany(asked, e.lead.company ?? '');
+        const gaps = phones.map(p => phoneGap(p, e.lead.phone ?? '')).filter((gap): gap is number => gap !== null);
+        // The exact email or phone number comes first (of two phone numbers, the one with the fewest digits added), then the company or
+        // person after "at", then the number of words that match.
+        const rank = words.some(w => w === e.lead.email?.toLowerCase()) ? 5
+          : gaps.length > 0 ? 5 - Math.min(...gaps)
+          : (named.length > 0 ? named.some(w => hasWord(hay, w)) : company) ? 1 : 0;
+        return words.filter(w => hasWord(hay, w)).length + (company ? 1 : 0) + rank * (words.length + 2);
+      };
+      // Very loose: any word is enough. The best match comes first, so "Jane at Acme" is not cut off behind ten others at Acme.
+      filtered = enriched
+        .map(e => ({ e, n: matches(e) }))
+        .filter(m => m.n > 0)
+        .sort((a, b) => b.n - a.n)
+        .map(m => m.e);
       summary = filtered.length === 0
         ? 'No contacts matched the question.'
         : `${filtered.length} contact(s) matched.`;
