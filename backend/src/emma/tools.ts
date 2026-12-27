@@ -13,6 +13,7 @@ import { metaAdReadPort, googleAdReadPort, linkedInAdReadPort } from '../service
 import { userDb } from '../services/db';
 import { MEMORY_AUTOSPLIT_MAX_CHARS } from '../utils/memoryContentLimit';
 import { MEMORY_CATEGORIES } from '../utils/memoryCategories';
+import { LIST_PAGE_DEFAULT_LIMIT, LIST_PAGE_MAX_LIMIT } from '../utils/listPage';
 import { crmDb } from '../services/db';
 import { askCrm } from '../services/askCrmService';
 import { createAskCrmLeadLoader, USER_LOOKUP_BUDGET } from '../services/askCrmLeadLoader';
@@ -3842,7 +3843,7 @@ emmaToolRegistry.register({
     // authorization and partial-read semantics cannot drift from ask_crm.
     const loadLeadsForUser = createAskCrmLeadLoader({
       getLeadListsForUser: (uid) => crmDb.getLeadListsForUser(uid),
-      getLeadsByListId: (listId, limit) => crmDb.getLeadsByListId(listId, limit),
+      getLeadsByListId: (listId, limit, startKey) => crmDb.getLeadsByListId(listId, limit, startKey),
       getUserById: (uid) => userDb.getUserById(uid),
       getUserByEmail: (email) => userDb.getUserByEmail(email),
       getDealsByOwner: (uid, opts) => dealDb.getDealsByOwner(uid, opts),
@@ -7815,7 +7816,7 @@ const SELF_ONLY_BRIDGE_DEFINITIONS: Record<string, { description: string; inputS
     inputSchema: {
       type: 'object',
       properties: {
-        limit: { type: 'number', description: 'Page size (default 50, max 100)' },
+        limit: { type: 'number', description: `Page size (default ${LIST_PAGE_DEFAULT_LIMIT}, max ${LIST_PAGE_MAX_LIMIT})` },
         cursor: { type: 'string', description: 'Opaque nextCursor from a previous page' },
       },
       required: [],
