@@ -38,6 +38,7 @@ import { ctx, jsonResult, unconfirmedResult } from './toolHelpers';
 import { resolveClientScopedContext } from './adminClientScope';
 import { withoutSignedStorageLinks } from './knowledgeBaseParams';
 import { chatUrl } from '../../utils/chatUrl';
+import { isPersonOnlyItem } from '../../services/personOnlyApprovals';
 
 /**
  * Read one profile section.
@@ -179,9 +180,10 @@ mcpToolRegistry.register({
     // ENG-1635/1644 (ask_user_question retirement): pendingUserQuestion is
     // legacy-only now — ask_user_question and the Meta objective gate build a
     // single-item pendingApprovalDeck instead. Only such a deck-of-one (single
-    // item, not a Meta write) can be answered with emma_answer_question_deck.
-    // ENG-3891: a deck with several questions, a Meta write or a work plan that
-    // waits for details stops Emma just the same, so none of them is "complete".
+    // item, not a Meta write or another card only a person may approve) can be
+    // answered with emma_answer_question_deck. ENG-3891: any other open deck, or
+    // a work plan that waits for details, still needs somebody, so it is not
+    // "complete" — also when an earlier turn of a continued task opened it.
     // PR2: pendingUserQuestion is dead — nothing populates it anymore
     // (updateSessionAskUserQuestion, its only writer, is deleted), so the
     // deck-of-one slot below is the only thing this check needs to look at.
@@ -198,9 +200,9 @@ mcpToolRegistry.register({
         });
         const deck = session?.pendingApprovalDeck;
         if (deck?.status === 'awaiting') {
-          if (Array.isArray(deck.items) && deck.items.length === 1 && !deck.items[0]?.metaWriteManifestDigest) pendingDeck = deck;
-          // A card that a plain message passed by stays 'awaiting', so in a continued task only a card this turn opened counts.
-          else waitsForPerson = !args?.task_id || data?.pendingApprovalDeck?.deckId === deck.deckId;
+          const only = Array.isArray(deck.items) && deck.items.length === 1 ? deck.items[0] : null;
+          if (only && !only.metaWriteManifestDigest && !isPersonOnlyItem(only)) pendingDeck = deck;
+          else waitsForPerson = true;
         }
         waitsForPlanInput = session?.pendingWorkPlanInput?.status === 'awaiting';
       } catch {

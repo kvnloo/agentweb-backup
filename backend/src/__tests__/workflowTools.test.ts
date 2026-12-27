@@ -17,6 +17,7 @@ import { mcpToolRegistry } from '../mcp/server/registry';
 import '../mcp/server/apiTools';
 import { WORKFLOW_TOOL_NAMES, usageWithoutBlockWhenAllowed } from '../mcp/server/workflowTools';
 import { toCustomerTokenUsage } from '../services/tokenUsageService';
+import { SMARTLEAD_APPROVAL_KIND_PREFIX } from '../services/smartleadPushApprovalGate';
 
 const CALLER = { userId: 'user-1', sessionId: 'sess-1' };
 
@@ -227,6 +228,8 @@ describe('ENG-982: one call completes the job', () => {
   it.each([
     ['several questions', [plainItem(1), plainItem(2)]],
     ['one Meta change', [{ itemId: 'item-1', kind: 'meta_write', question: 'Pause it?', metaWriteManifestDigest: 'digest' }]],
+    ['one CRM sequence activation', [{ itemId: 'item-1', kind: 'crm_sequence_activation', question: 'Switch it on?' }]],
+    ['one Smartlead push', [{ itemId: 'item-1', kind: `${SMARTLEAD_APPROVAL_KIND_PREFIX}x`, question: 'Add them?' }]],
   ])('emma_run_marketing_task sends a card with %s to a person, not to the single-question tool', async (_label, items) => {
     const body = await runWithSession({ pendingApprovalDeck: { deckId: 'deck-1', status: 'awaiting', items } });
 
@@ -238,16 +241,16 @@ describe('ENG-982: one call completes the job', () => {
     expect(body.next).not.toMatch(/emma_answer_question_deck/);
   });
 
-  it('emma_run_marketing_task counts a card in a continued task only when this turn opened it', async () => {
-    const deck = (deckId: string) => ({ deckId, status: 'awaiting', items: [plainItem(1), plainItem(2)] });
-    const statusFor = async (reply: object) => {
-      mockMcpFetch.mockResolvedValueOnce({ content: 'done', ...reply }).mockResolvedValueOnce({ pendingApprovalDeck: deck('deck-1') });
-      const res: any = await tool('emma_run_marketing_task').execute({ goal: 'go on', task_id: 'task-42' }, CALLER);
-      return JSON.parse(res.content[0].text).status;
-    };
+  it('emma_run_marketing_task still reports an open card that an earlier turn of a continued task left', async () => {
+    mockMcpFetch
+      .mockResolvedValueOnce({ content: 'done' })
+      .mockResolvedValueOnce({ pendingApprovalDeck: { deckId: 'deck-1', status: 'awaiting', items: [plainItem(1), plainItem(2)] } });
+    const res: any = await tool('emma_run_marketing_task').execute({ goal: 'go on', task_id: 'task-42' }, CALLER);
+    const body = JSON.parse(res.content[0].text);
 
-    expect(await statusFor({ pendingApprovalDeck: deck('deck-1') })).toBe('awaiting_input');
-    expect(await statusFor({})).toBe('complete');
+    expect(body.status).toBe('awaiting_input');
+    expect(body.completion_confirmed).toBe(false);
+    expect(body.result).toBe('done');
   });
 
   it('emma_run_marketing_task reports a work plan that waits for details', async () => {
