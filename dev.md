@@ -1,3 +1,18 @@
+## ENG-3880: an answer with success: false is a failed call for outside agents (2026-12-27)
+
+- Most Emma tools put a refusal only in the text (`{"success": false}`, or only `{"error": "..."}`), so over MCP the call counted as successful. `mcpServerCore.ts` now adds `isError: true` for API key and OAuth callers. The text is the same, and Emma's own calls are unchanged.
+- An answer that asks for a confirmation (`requiresConfirmation`, `requires_confirmation`, `awaitingUserConfirmation`) stays a successful call. A new tool that asks for one with `success: false` must set one of these.
+
+## ENG-3879: an MCP answer with status "failed" is a failed call (2026-12-27)
+
+The plan, schedule, post, article and landing page tools answered some failures
+with `status: "failed"` but without `isError`, so MCP reported a successful
+call. They now set it, through `failed()` in `publishWorkflowTools.ts` and in
+`landingWorkflowTools.ts`. The text of the answers is unchanged.
+
+`emma_review_site` and the `success: false` answers in `apiTools.ts` still don't
+set it.
+
 ## ENG-3876: search_leads over MCP can read past the first page (2026-12-27)
 
 - The answer told outside agents to "pass next_cursor to continue", but the tool had no `cursor` input and dropped one that was sent, so every page was the first page again. `cursor` and `search` now reach the search that Emma's own tool uses.
