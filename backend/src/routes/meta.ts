@@ -787,7 +787,7 @@ router.post("/create-ad", async (req, res) => {
     }
     
     const filename = `ad_image.${finalExtension}`;
-    const imageBlob = new Blob([finalBuffer], { type: finalMimeType });
+    const imageBlob = new Blob([new Uint8Array(finalBuffer)], { type: finalMimeType });
     
     console.log("Image prepared for upload:", filename, "Size:", imageBlob.size, "bytes");
     
