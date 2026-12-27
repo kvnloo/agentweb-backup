@@ -77,7 +77,7 @@ export function withoutUnseen(html: string, { keepScripts = false } = {}): strin
       continue;
     }
     open.lastIndex = end + 1;
-    if (name === 'title' || name === 'textarea' || (name && keepScripts)) continue;
+    if (name === 'title' || name === 'textarea' || (name === 'script' && keepScripts)) continue;
     // A comment doesn't separate words: React writes "$9" as `$<!-- -->9`.
     out += html.slice(from, m.index) + (name ? ' ' : '');
     from = end + 1;

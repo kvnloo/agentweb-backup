@@ -56,7 +56,7 @@ describe('a comment, a script and a style', () => {
     expect(review('<img alt="x><!-- <h1>Old</h1> --><h1>New</h1>').h1).toEqual(['New']);
   });
 
-  it.each(['<!-- <form></form> -->', '<!-- <a href="mailto:a@x.test">Mail</a> -->', '<!-- HubSpot tracking -->'])('%s is not a way to capture a lead', (html) => {
+  it.each(['<!-- <form></form> -->', '<!-- <a href="mailto:a@x.test">Mail</a> -->', '<!-- HubSpot tracking -->', '<style>.hubspot{}</style>'])('%s is not a way to capture a lead', (html) => {
     expect(review(html).conversionBlockers.join()).toContain('No form');
   });
 
