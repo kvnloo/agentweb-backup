@@ -25,6 +25,8 @@ const LEVELS = ['campaign', 'account'] as const;
 const MAX_PAGES = 10;
 const READ_TIMEOUT_MS = 20_000;
 const MAX_CAMPAIGN_IDS = 50;
+/** Every status a campaign can have. Meta leaves archived campaigns out of a filtered insights read unless the filter names their status. */
+const EVERY_CAMPAIGN_STATUS = ['ACTIVE', 'PAUSED', 'ARCHIVED', 'DELETED', 'IN_PROCESS', 'WITH_ISSUES'];
 
 /** Conversion actions tried in order when the caller does not name one. Each group is one concept. */
 const CONVERSION_PRIORITY: ReadonlyArray<readonly string[]> = [
@@ -248,7 +250,12 @@ export async function runZomaAdsReport(
   });
   if ('preset' in parsed.range) params.set('date_preset', parsed.range.preset);
   else params.set('time_range', JSON.stringify(parsed.range));
-  if (parsed.campaignIds.length) params.set('filtering', JSON.stringify([{ field: 'campaign.id', operator: 'IN', value: parsed.campaignIds }]));
+  if (parsed.campaignIds.length) {
+    params.set('filtering', JSON.stringify([
+      { field: 'campaign.id', operator: 'IN', value: parsed.campaignIds },
+      { field: 'campaign.effective_status', operator: 'IN', value: EVERY_CAMPAIGN_STATUS },
+    ]));
+  }
   params.set('access_token', token);
 
   const raw: any[] = [];
