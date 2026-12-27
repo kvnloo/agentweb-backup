@@ -83,7 +83,7 @@ describe('link preview of a post', () => {
     expect((await postWith('https://example.com/my-page')).title).toBe('From the browser');
     expect(mockGet.mock.calls.map((c) => c[1].headers['User-Agent'])).toEqual([expect.stringContaining('facebookexternalhit'), expect.stringContaining('Chrome')]);
     const args: string[] = mockLaunch.mock.calls[0][0].args;
-    expect(args).toEqual(expect.arrayContaining([expect.stringMatching(/^--proxy-server=http:\/\/127\.0\.0\.1:\d+$/), '--proxy-bypass-list=<-loopback>']));
+    expect(args).toEqual(expect.arrayContaining([expect.stringMatching(/^--proxy-server=http:\/\/127\.0\.0\.1:\d+$/), '--proxy-bypass-list=<-loopback>', '--webrtc-ip-handling-policy=disable_non_proxied_udp']));
     expect(close).toHaveBeenCalled();
     // The proxy is gone with the browser.
     const port = Number(args.find((a) => a.startsWith('--proxy-server'))!.split(':').pop());
