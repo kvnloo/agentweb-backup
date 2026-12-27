@@ -1930,8 +1930,13 @@ mcpToolRegistry.register({
             type: 'object',
             properties: {
               field: { type: 'string' },
-              operator: { type: 'string' },
-              value: {}
+              // ENG-3866: the operators and their text are the ones Emma's own search_leads has.
+              operator: {
+                type: 'string',
+                enum: ['equals', 'contains', 'starts_with', 'greater_than', 'less_than', 'not_equals', 'is_empty', 'is_not_empty', 'ilike'],
+                description: 'Comparison operator. ilike supports SQL-style wildcards: % matches any sequence of characters, _ matches any single character (case-insensitive). Example: "%@gmail.com" matches any Gmail address.'
+              },
+              value: { description: 'The value to compare against (not required for is_empty/is_not_empty)' }
             },
             required: ['field', 'operator']
           },
