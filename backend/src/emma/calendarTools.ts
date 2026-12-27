@@ -186,6 +186,8 @@ emmaToolRegistry.register({
         time_min: timeMin,
         time_max: timeMax,
         count: events.length,
+        // Google can end a page before maxResults; only its page token says whether more events exist.
+        ...(response.data.nextPageToken ? { has_more: true } : {}),
         events,
       };
     } catch (error: any) {
@@ -364,6 +366,7 @@ emmaToolRegistry.register({
       return {
         success: true,
         count: calendars.length,
+        ...(response.data.nextPageToken ? { has_more: true } : {}),
         calendars,
       };
     } catch (error: any) {

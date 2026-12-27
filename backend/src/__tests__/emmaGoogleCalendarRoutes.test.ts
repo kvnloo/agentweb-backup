@@ -121,6 +121,13 @@ describe('answers', () => {
     mockExecute.mockResolvedValueOnce({ success: true, count: 1, calendars: [{ id: 'c1' }], nextPageToken: 'p' });
     expect((await post({ tool: 'google_calendar_list_calendars' })).body).toStrictEqual({ success: true, count: 1, calendars: [{ id: 'c1' }] });
   });
+
+  it('passes on that Google has more (ENG-3910)', async () => {
+    mockExecute.mockResolvedValueOnce({ success: true, count: 1, has_more: true, events: [{ id: 'e1' }] });
+    expect((await post({ tool: 'google_calendar_list_events', args: RANGE })).body).toStrictEqual({ success: true, count: 1, has_more: true, events: [{ id: 'e1' }] });
+    mockExecute.mockResolvedValueOnce({ success: true, count: 1, has_more: true, calendars: [{ id: 'c1' }] });
+    expect((await post({ tool: 'google_calendar_list_calendars' })).body).toStrictEqual({ success: true, count: 1, has_more: true, calendars: [{ id: 'c1' }] });
+  });
 });
 
 describe('refusals and errors: fixed texts only, Google\'s raw message never leaves', () => {

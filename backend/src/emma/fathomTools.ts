@@ -135,6 +135,7 @@ emmaToolRegistry.register({
       return {
         success: true,
         count: meetings.length,
+        ...(cursor ? { has_more: true } : {}),
         meetings,
       };
     } catch (error: any) {

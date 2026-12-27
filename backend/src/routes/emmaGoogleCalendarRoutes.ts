@@ -10,8 +10,8 @@
  * that account can read. The registry adds its own checks for that user (an evaluation sandbox's policy, an anonymous account).
  *
  * Answers:
- *  - `{ success: true, ... }` with Emma's top-level fields only (list_events: calendar_id, time_min, time_max, count, events; get_event:
- *    event; list_calendars: count, calendars).
+ *  - `{ success: true, ... }` with Emma's top-level fields only (list_events: calendar_id, time_min, time_max, count, has_more, events;
+ *    get_event: event; list_calendars: count, has_more, calendars). `has_more` is there only when Google has more than was read.
  *  - `{ success: false, reason, message }` (HTTP 200) when Emma refused or Google answered an error: a fixed text chosen here from Emma's
  *    fixed refusals (no Gmail connected, no calendar scope) or Google's HTTP status. Emma's own message carries Google's raw error text
  *    (`Failed to fetch ...: <error.message>`) and echoes the ids; it is never passed on.
@@ -69,9 +69,9 @@ export function calendarRefusal(result: Record<string, unknown>): { reason: Cale
 
 /** Emma's top-level answer fields per tool: nothing else leaves. */
 const ANSWER_KEYS: Record<GoogleCalendarReadTool, readonly string[]> = {
-  google_calendar_list_events: ['calendar_id', 'time_min', 'time_max', 'count', 'events'],
+  google_calendar_list_events: ['calendar_id', 'time_min', 'time_max', 'count', 'has_more', 'events'],
   google_calendar_get_event: ['event'],
-  google_calendar_list_calendars: ['count', 'calendars'],
+  google_calendar_list_calendars: ['count', 'has_more', 'calendars'],
 };
 
 function answer(tool: GoogleCalendarReadTool, result: Record<string, unknown>): Record<string, unknown> {

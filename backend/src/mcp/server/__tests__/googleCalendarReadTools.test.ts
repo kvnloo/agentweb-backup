@@ -258,6 +258,33 @@ describe('answers: fixed fields only', () => {
   });
 });
 
+describe('more than was read (ENG-3910)', () => {
+  it.each([
+    ['google_calendar_list_events', 'events'],
+    ['google_calendar_list_calendars', 'calendars'],
+  ])('%s: has_more and no total when Google has more; a total and no has_more otherwise', async (name, key) => {
+    mockFetch.mockResolvedValueOnce({ success: true, has_more: true, [key]: [{ id: 'x1' }] });
+    const more = parse(await call(name, {}));
+    expect(more).toMatchObject({ has_more: true, count: 1 });
+    expect(more).not.toHaveProperty('total');
+    for (const has_more of [undefined, false, 'true']) {
+      mockFetch.mockResolvedValueOnce({ success: true, has_more, [key]: [{ id: 'x1' }] });
+      const all = parse(await call(name, {}));
+      expect(all).toMatchObject({ total: 1, count: 1 });
+      expect(all).not.toHaveProperty('has_more');
+    }
+  });
+
+  it('keeps has_more when the answer is also cut for size', async () => {
+    const events = Array.from({ length: 100 }, (_, i) => ({ id: `ev${i}`, title: 't'.repeat(200), description: 'd'.repeat(500), location: 'l'.repeat(200) }));
+    mockFetch.mockResolvedValueOnce({ success: true, has_more: true, events });
+    const a = parse(await call('google_calendar_list_events', { max_results: 100 }));
+    expect(a).toMatchObject({ has_more: true, truncated: true });
+    expect(a.count).toBeLessThan(100);
+    expect(a).not.toHaveProperty('total');
+  });
+});
+
 describe('size cap: about 60 KB as sent, attendee lists cut first', () => {
   const attendees = (n: number) => Array.from({ length: n }, (_, i) => ({ email: `person${i}@example.com`, name: `Person ${i}`, response: 'accepted', self: false }));
 

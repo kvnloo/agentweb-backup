@@ -145,6 +145,7 @@ describe('fathom_get_meetings', () => {
     // All three meetings across both pages must be present — not just the first page.
     expect(result.meetings).toHaveLength(3);
     expect(result.count).toBe(3);
+    expect(result).not.toHaveProperty('has_more');
     const titles = result.meetings.map((m: any) => m.title);
     expect(titles).toContain('Florence Sync');
 
@@ -203,6 +204,9 @@ describe('fathom_get_meetings', () => {
     expect(result.success).toBe(true);
     // Must not exceed the safety cap of HTTP calls.
     expect((mockedAxios.get as jest.Mock).mock.calls.length).toBeLessThanOrEqual(20);
+    // ENG-3910: what was left unread is said, without the cursor itself.
+    expect(result.has_more).toBe(true);
+    expect(JSON.stringify(result)).not.toContain('NEVER_ENDING');
   });
 
   it('passes date filters to the API', async () => {
