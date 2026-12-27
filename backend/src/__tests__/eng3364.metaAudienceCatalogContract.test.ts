@@ -56,6 +56,7 @@ describe('ENG-3364 audience sources: parameter validation', () => {
     ['Schedule Demo', 'event "Schedule Demo"'],
     ['book-demo.v2', 'event "book-demo.v2"'],
     ['Démo réservée', 'event "Démo réservée"'],
+    ['می\u200cخواهم', 'event "می\u200cخواهم"'],
     ['A", last 1 days', 'event "A\\", last 1 days"'],
   ])('website sends event name %p as given', (event_name, shown) => {
     const spec = buildAudienceSpec({ type: 'website', pixel_id: '1', event_name });

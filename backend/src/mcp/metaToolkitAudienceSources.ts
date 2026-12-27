@@ -78,9 +78,9 @@ const website: AudienceSource = {
       filters.push({ field: 'url', operator: 'i_contains', value: v });
     }
     if (source.event_name !== undefined) {
-      // ENG-3912: a pixel's own event can have any text as its name, e.g. "Schedule Demo". No line breaks: the preview shows it.
+      // ENG-3912: a pixel's own event can have any text as its name, e.g. "Schedule Demo". No line breaks or hidden characters, because the preview shows it, except the two joiners that Persian words and emoji need.
       const v = typeof source.event_name === 'string' ? source.event_name.trim() : '';
-      if (!/^[^\p{C}\p{Zl}\p{Zp}]{1,100}$/u.test(v)) throw new MetaToolkitRefusal('source.event_name must be a pixel event name such as Purchase or AddToCart.');
+      if (!/^(?:[^\p{C}\p{Zl}\p{Zp}]|\u200c|\u200d){1,100}$/u.test(v)) throw new MetaToolkitRefusal('source.event_name must be a pixel event name such as Purchase or AddToCart.');
       filters.push({ field: 'event', operator: 'eq', value: v });
     }
     const rule = {
