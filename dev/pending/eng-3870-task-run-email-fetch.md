@@ -1,3 +1,0 @@
-## ENG-3870: the email of a task run opens only public addresses (2026-12-27)
-
-The email of a task run and the prompt of a task that is run again in a workflow downloaded the run's result files with a plain request. An address in Emma's reply could get into those files when `.amazonaws.com/` was anywhere in it, for example in the query. Now `amazonaws.com` has to be the host, and the three downloads go through `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request, and a file over 20 MB or slower than 30 seconds counts as a failed download.
