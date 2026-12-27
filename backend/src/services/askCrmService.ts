@@ -135,7 +135,7 @@ const MAX_READ = 500;
  * its own (macOS does this in file names) is joined with its letter, so both ways of writing "Études" are the same word.
  */
 function cleanWords(text: string): string[] {
-  return text.slice(0, MAX_READ).normalize('NFC').split(/\s+/).map(w => w.replace(/^[^\p{L}\p{N}+]+|[^\p{L}\p{N}\p{M}]+$/gu, '').replace(/['’]s$/, '')).filter(Boolean);
+  return text.slice(0, MAX_READ).normalize('NFC').split(/\s+/).map(w => w.replace(/^[^\p{L}\p{N}+]+|[^\p{L}\p{N}]+$/gu, '').replace(/['’]s$/, '')).filter(Boolean);
 }
 
 /**
@@ -194,14 +194,27 @@ function phoneGap(a: string, b: string): number | null {
 
 /**
  * The phone numbers in the question. Another number can follow after a space ("2125557391 2nd floor"), so when the whole run is nobody's
- * number, groups are left out from its end until it is somebody's.
+ * number, groups are left out from its end until it is somebody's. What is left out can be the next contact's number.
  */
 function askedPhones(question: string, leads: AskCrmLead[]): string[] {
   const runs = question.slice(0, MAX_READ).match(/\+?\d[\d\s().-]{5,}\d/g) ?? [];
-  return runs.map(run => {
+  const digits = (text: string) => text.replace(/\D/g, '').length;
+  return runs.flatMap(run => {
     const groups = run.split(/\s+/);
-    const candidates = groups.map((_, i) => groups.slice(0, groups.length - i).join(' '));
-    return candidates.find(c => leads.some(l => phoneGap(c, l.phone ?? '') !== null)) ?? run;
+    const phones: string[] = [];
+    let start = 0;
+    while (start < groups.length) {
+      // No phone number is longer than 20 digits, so longer candidates are not tried.
+      let end = start + 1;
+      while (end < groups.length && digits(groups.slice(start, end + 1).join('')) <= 20) end++;
+      const isSomebodys = () => leads.some(l => phoneGap(groups.slice(start, end).join(' '), l.phone ?? '') !== null);
+      while (end > start && !isSomebodys()) end--;
+      if (end > start) phones.push(groups.slice(start, end).join(' '));
+      // Nobody's: only a group that is a whole number by itself is passed over. A short one may be the country code of the next.
+      else if (digits(groups[start]) < 9) break;
+      start = Math.max(end, start + 1);
+    }
+    return phones.length > 0 ? phones : [run];
   });
 }
 
@@ -421,13 +434,19 @@ export async function askCrm(
         const rank = words.some(w => w === e.lead.email?.toLowerCase()) ? 5
           : gaps.length > 0 ? 5 - Math.min(...gaps)
           : (named.length > 0 ? named.some(w => hasWord(hay, w)) : company) ? 1 : 0;
-        return words.filter(w => hasWord(hay, w)).length + (company ? 1 : 0) + rank * (words.length + 2);
+        // Between equal matches, whole words come before parts of words, and a word of the company before one of the email address.
+        const whole = new Set(hay.split(/[^\p{L}\p{N}\p{M}]+/u));
+        const inCompany = new Set(cleanWords((e.lead.company ?? '').toLowerCase()));
+        return {
+          n: words.filter(w => hasWord(hay, w)).length + (company ? 1 : 0) + rank * (words.length + 2),
+          whole: words.filter(w => whole.has(w)).length * 2 + (words.some(w => inCompany.has(w)) ? 1 : 0),
+        };
       };
       // Very loose: any word is enough. The best match comes first, so "Jane at Acme" is not cut off behind ten others at Acme.
       filtered = enriched
-        .map(e => ({ e, n: matches(e) }))
+        .map(e => ({ e, ...matches(e) }))
         .filter(m => m.n > 0)
-        .sort((a, b) => b.n - a.n)
+        .sort((a, b) => b.n - a.n || b.whole - a.whole)
         .map(m => m.e);
       summary = filtered.length === 0
         ? 'No contacts matched the question.'

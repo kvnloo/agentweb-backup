@@ -383,6 +383,28 @@ describe('askCrm — ENG-3874 accents, phone numbers and "part of the"', () => {
     expect(await found('is Bob one of the leads?', leads)).toEqual(['b@x.com']);
   });
 
+  it.each(['Acme™️', 'Acme❤️'])('finds a name with a symbol typed directly after it: %s', async (name) => {
+    expect(await found(`is anyone at ${name}`, [{ email: 'a@x.com', company: 'Acme' }, { email: 'b@x.com', company: 'Globex' }])).toEqual(['a@x.com']);
+  });
+
+  it.each([
+    ['who is at 2125557391 4155550123?', ['a@x.com', 'b@x.com']],
+    ['who is at 212-555-7391 415-555-0123?', ['a@x.com', 'b@x.com']],
+    ['who is at 9995550000 4155550123?', ['b@x.com']],
+  ])('finds every one of several phone numbers side by side: %s', async (question, expected) => {
+    const leads = [{ email: 'c@x.com', phone: '+1-646-222-3333' }, { email: 'a@x.com', phone: '+1-212-555-7391' }, { email: 'b@x.com', phone: '+1-415-555-0123' }];
+    expect((await found(question, leads)).sort()).toEqual(expected);
+  });
+
+  it('puts the company called Active before contacts who only have "active" in the email or inside another word', async () => {
+    const leads = [
+      { email: 'active-billing@x.com', company: 'Billing Services' },
+      { email: 'ina@x.com', company: 'Inactive Corpora' },
+      { email: 'at-active@x.com', company: 'Active' },
+    ];
+    expect(await found('is anyone part of the Active team?', leads)).toEqual(['at-active@x.com', 'active-billing@x.com', 'ina@x.com']);
+  });
+
   it('answers a very long question of phone numbers quickly', async () => {
     const leads = Array.from({ length: 500 }, (_, i) => ({ email: `${i}@x.com`, phone: `+1 212 555 ${1000 + i}` }));
     const started = Date.now();

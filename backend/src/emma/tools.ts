@@ -3843,7 +3843,7 @@ emmaToolRegistry.register({
     // authorization and partial-read semantics cannot drift from ask_crm.
     const loadLeadsForUser = createAskCrmLeadLoader({
       getLeadListsForUser: (uid) => crmDb.getLeadListsForUser(uid),
-      getLeadsByListId: (listId, limit) => crmDb.getLeadsByListId(listId, limit),
+      getLeadsByListId: (listId, limit, startKey) => crmDb.getLeadsByListId(listId, limit, startKey),
       getUserById: (uid) => userDb.getUserById(uid),
       getUserByEmail: (email) => userDb.getUserByEmail(email),
       getDealsByOwner: (uid, opts) => dealDb.getDealsByOwner(uid, opts),

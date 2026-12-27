@@ -7,3 +7,7 @@ does. Other CRM searches were not checked.
 
 When a phone number in a question is followed by another number ("2125557391 2nd
 floor"), groups are left out from its end until it belongs to a contact.
+
+`ask_crm` reads up to 500 leads. Until now it stopped after the first 200 of
+each list, so a list of 206 lost six even when nothing else was in the CRM. It
+now reads 200 of every list first, then the rest of the big ones.
