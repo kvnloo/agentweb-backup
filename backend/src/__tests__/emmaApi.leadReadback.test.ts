@@ -158,7 +158,7 @@ describe('POST /api/emma/search-leads (unchanged)', () => {
     mockService.searchLeads.mockResolvedValue({ leads: [] });
     const res = await request(app).post('/api/emma/search-leads').send({ list_id: 'list-1', filters: [], limit: 5 });
     expect(res.status).toBe(200);
-    expect(mockService.searchLeads).toHaveBeenCalledWith('list-1', [], 'caller-1', 5);
+    expect(mockService.searchLeads).toHaveBeenCalledWith('list-1', [], 'caller-1', 5, {});
   });
 });
 
