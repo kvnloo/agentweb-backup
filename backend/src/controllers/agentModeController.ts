@@ -3549,7 +3549,8 @@ async function syncEmailCampaignExecution(
     const assistantMessages = Array.isArray(session.messages)
       ? session.messages.filter((m: any) => m && m.role === 'assistant' && typeof m.content === 'string')
       : [];
-    const htmlUrlRegex = /(https?:\/\/[^\s\"]+\.amazonaws\.com\/[^\s\"]+\.html)/gi;
+    // ENG-3870: `amazonaws.com` has to be the host. The user can make Emma write any address, and the run's email downloads what is stored here.
+    const htmlUrlRegex = /(https?:\/\/[a-z0-9._-]+\.amazonaws\.com\/[^\s\"]+\.html)/gi;
     const foundUrlsSet = new Set<string>();
     assistantMessages.forEach((msg: any) => {
       let match;
