@@ -278,6 +278,25 @@ describe('askCrm — specific_contact intent', () => {
     expect(result.items.map(i => i.email)).toEqual(emails);
   });
 
+  // Opslane run 3769 on #5047: a contact whose company or surname is such a word was reported as missing.
+  it.each(['is our Sales contact a customer of ours?', 'is Sales a customer of ours?', 'is anyone named Sales a customer of ours?'])('finds everyone called Sales: %s', async (question) => {
+    const leads = [
+      lead({ email: 'dana@r.test', firstName: 'Dana', lastName: 'Reed', company: 'Sales' }),
+      lead({ email: 'priya@i.test', firstName: 'Priya', lastName: 'Sales', company: 'Initech' }),
+      lead({ email: 'sam@s.test', firstName: 'Sam', company: 'Sales Inc' }),
+      lead({ email: 'olga@o.test', firstName: 'Olga', lastName: 'Ours', company: 'Oursons Ltd' }),
+    ];
+    const result = await askCrm(question, 'u1', makeDeps(leads));
+    expect(result.items.map(i => i.email).sort()).toEqual(['dana@r.test', 'priya@i.test', 'sam@s.test']);
+  });
+
+  it('a very long company name does not hold up the server', async () => {
+    const leads = [lead({ email: 'x@y.com', company: `a${'!'.repeat(80_000)}a` }), lead({ email: 'dana@acme.com', company: 'Acme' })];
+    const started = Date.now();
+    expect((await askCrm('is anyone at Acme?', 'u1', makeDeps(leads))).items.map(i => i.email)).toEqual(['dana@acme.com']);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
   it.each(['who is at 2125559876?', 'who is at 212-555-9876?'])('puts the phone number with the fewest added digits first: %s', async (question) => {
     const leads = [
       lead({ email: 'none@x.com', phone: '000-0000' }),
