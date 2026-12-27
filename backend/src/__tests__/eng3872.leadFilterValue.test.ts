@@ -36,9 +36,13 @@ const incomplete = [
   { field: 'dealValue', operator: 'less_than', value: '' },
   { field: 'company', operator: 'equals' },
   { field: 'company', operator: 'not_equals' },
+  { field: 'company', operator: 'contains', value: { x: 1 } },
+  { field: 'company', operator: 'equals', value: ['Acme'] },
+  { field: 'icpScore', operator: 'less_than', value: { v: 30 } },
 ];
+const badLists = ['in', 'not_in'].flatMap(operator => ['Acme', [], [{ x: 1 }], null].map(value => ({ field: 'company', operator, value })));
 
-it.each([...incomplete, { field: 'company', operator: 'ilike' }, { field: 'company', operator: 'in' }, { field: 'company', operator: 'not_in' }])(
+it.each([...incomplete, ...badLists, { field: 'company', operator: 'ilike' }, { field: 'company', operator: 'in' }, { field: 'company', operator: 'not_in' }])(
   'search_leads refuses %j', async (filter) => {
     const result = await search(filter);
     expect(result).toMatchObject({ success: false, message: 'Nothing was searched' });
@@ -83,4 +87,38 @@ it.each([
   expect(db.deleteLead).not.toHaveBeenCalled();
   expect(await remove([filter], true)).toMatchObject({ success: true, successCount: ids.length });
   expect(deleted()).toEqual(ids);
+});
+
+describe('0, false and an empty field are three different values', () => {
+  beforeEach(() => {
+    db.getLeadsByListId.mockResolvedValue({
+      items: [
+        { leadId: 'zero', dealValue: 0, engagementCount: 0, icpMatch: { score: 0, isMatch: false }, customFields: { vip: false } },
+        { leadId: 'none', customFields: {} },
+        { leadId: 'five', dealValue: 5, engagementCount: 5, icpMatch: { score: 90, isMatch: true }, customFields: { vip: true } },
+      ],
+      lastEvaluatedKey: null,
+    } as any);
+  });
+
+  it.each([
+    ['icpScore', 'equals', 0, ['zero']],
+    ['dealValue', 'equals', 0, ['zero']],
+    ['dealValue', 'equals', '0', ['zero']],
+    ['dealValue', 'equals', '', ['none']],
+    ['dealValue', 'not_equals', 0, ['none', 'five']],
+    ['vip', 'equals', false, ['zero']],
+    ['vip', 'equals', 'true', ['five']],
+    // search_leads shows these two as 0 and false when the lead has none
+    ['engagementCount', 'equals', 0, ['zero', 'none']],
+    ['engagementCount', 'equals', '', ['none']],
+    ['icpMatch', 'equals', false, ['zero', 'none']],
+    ['icpMatch', 'equals', 'false', ['zero', 'none']],
+    ['icpMatch', 'not_equals', false, ['five']],
+  ])('%s %s %j finds and deletes %j', async (field, operator, value, ids) => {
+    const filter = { field, operator, value };
+    expect((await search(filter)).leads.map((l: any) => l.leadId)).toEqual(ids);
+    expect(await remove([filter], true)).toMatchObject({ success: true, successCount: ids.length });
+    expect(deleted()).toEqual(ids);
+  });
 });

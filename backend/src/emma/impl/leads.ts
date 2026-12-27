@@ -758,16 +758,21 @@ function leadMatchesSearchAndFilters(
         fieldValue = lead.customFields?.[field];
       }
 
+      // ENG-3872: 0 and false are values: "icpScore equals 0" matched every lead without a score. search_leads shows a missing
+      // engagementCount as 0 and a missing icpMatch as false, so for those two a missing field equals that.
+      const text = (v: any) => String(v ?? '').toLowerCase();
+      const shownAs = text(value) === '' ? undefined : field === 'engagementCount' ? 0 : field === 'icpMatch' ? false : undefined;
+      const isEqual = text(fieldValue ?? shownAs) === text(value);
+
       switch (operator) {
         case 'is_empty':
           return fieldValue === null || fieldValue === undefined || fieldValue === '';
         case 'is_not_empty':
           return fieldValue !== null && fieldValue !== undefined && fieldValue !== '';
         case 'equals':
-          if (typeof fieldValue === 'boolean') return fieldValue === value;
-          return String(fieldValue || '').toLowerCase() === String(value || '').toLowerCase();
+          return isEqual;
         case 'not_equals':
-          return String(fieldValue || '').toLowerCase() !== String(value || '').toLowerCase();
+          return !isEqual;
         case 'contains':
           return String(fieldValue ?? '').toLowerCase().includes(String(value ?? '').toLowerCase());
         case 'starts_with':
@@ -826,8 +831,16 @@ function leadFiltersProblem(filters: unknown, operators: readonly string[]): str
     if (!operators.includes(operator)) return `filters[${i}].operator must be one of ${operators.join(', ')}.`;
     if (operator === 'is_empty' || operator === 'is_not_empty') continue;
     if (value === undefined) return `filters[${i}] needs a value for ${operator}.`;
-    // "equals" nothing means that the field is empty, and in / not_in take a list, which may be empty
-    if (['equals', 'not_equals', 'in', 'not_in'].includes(operator)) continue;
+    if (operator === 'in' || operator === 'not_in') {
+      // not_in with an empty list matched every lead, and a plain text in place of the list matched none
+      if (!Array.isArray(value) || value.length === 0 || value.some(v => v !== null && typeof v === 'object')) {
+        return `filters[${i}].value must be a list with at least one text or number for ${operator}.`;
+      }
+      continue;
+    }
+    if (value !== null && typeof value === 'object') return `filters[${i}].value must be a single text or number for ${operator}.`;
+    // "equals" nothing means that the field is empty
+    if (operator === 'equals' || operator === 'not_equals') continue;
     if (String(value ?? '') === '') return `filters[${i}].value must not be empty for ${operator}. To find leads by whether the field is filled in, use is_empty or is_not_empty.`;
   }
   return null;
