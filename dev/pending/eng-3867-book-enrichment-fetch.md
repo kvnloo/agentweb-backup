@@ -1,0 +1,3 @@
+## ENG-3867: book pictures and enrichment pages come from public addresses only (2026-12-27)
+
+The PDF export of a book (cover, and pictures in the text) and lead enrichment (the first two search results) now download through `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request. The export goes on without that picture and the enrichment without that page. A book picture over 40 MB, or slower than 30 seconds, is left out. Enrichment still reads the first 1 MB of a page, but skips a page over 20 MB. An inline picture written as `data:image/png; base64,...`, with a space, is decoded as base64 again.

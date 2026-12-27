@@ -110,6 +110,7 @@ it('decodes the ways a data: picture can be written, and refuses one without a c
   const hex = PNG.toString('hex');
   expect(await read(`data:image/png;base64,${PNG.toString('base64')}`)).toEqual([hex, 'image/png']);
   expect(await read(`data:image/png;base64,${encodeURIComponent(PNG.toString('base64'))}`)).toEqual([hex, 'image/png']);
+  expect(await read(`data:image/png; base64,${PNG.toString('base64')}`)).toEqual([hex, 'image/png']);
   expect(await read(`data:image/png,${hex.replace(/../g, '%$&')}`)).toEqual([hex, 'image/png']);
   expect(await read('data:image/svg+xml;charset=utf-8,<svg>é%C3%A9,</svg>')).toEqual([Buffer.from('<svg>éé,</svg>').toString('hex'), 'image/svg+xml']);
   const started = Date.now();

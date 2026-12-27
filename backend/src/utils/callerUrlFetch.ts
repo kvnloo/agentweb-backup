@@ -156,7 +156,7 @@ export async function fetchCallerImage(
     const body = rawUrl.slice(inline[0].length);
     // Percent escapes stand for bytes, not for characters: a picture written that way isn't valid UTF-8.
     const bytes = percentDecode(Buffer.from(body, 'utf8'));
-    const buffer = /;base64$/i.test(inline[2]) ? Buffer.from(bytes.toString('latin1'), 'base64') : bytes;
+    const buffer = /; *base64 *$/i.test(inline[2]) ? Buffer.from(bytes.toString('latin1'), 'base64') : bytes;
     if (buffer.length > DEFAULT_MAX_IMAGE_BYTES) throw new CallerUrlTooLargeError(DEFAULT_MAX_IMAGE_BYTES);
     return { buffer, contentType: inline[1].toLowerCase(), finalUrl: rawUrl };
   }
