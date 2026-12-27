@@ -9,7 +9,10 @@ import net, { AddressInfo } from 'net';
 import { resolvePinnedPublicAddress } from './ssrfGuard';
 
 export interface PublicOnlyProxy {
-  /** Start Chrome with these. The second one sends loopback and link-local addresses through the proxy too; Chrome skips it for them. */
+  /**
+   * Start Chrome with these. The second one sends loopback and link-local addresses through the proxy too; Chrome skips it for them.
+   * The third stops WebRTC, which doesn't use the proxy, from sending UDP itself (ENG-3869; `--force-webrtc-...` has no effect).
+   */
   chromeArgs: string[];
   close: () => void;
 }
@@ -70,7 +73,11 @@ export async function startPublicOnlyProxy(resolvePinned = resolvePinnedPublicAd
   server.on('connection', track);
   await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
   return {
-    chromeArgs: [`--proxy-server=http://127.0.0.1:${(server.address() as AddressInfo).port}`, '--proxy-bypass-list=<-loopback>'],
+    chromeArgs: [
+      `--proxy-server=http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      '--proxy-bypass-list=<-loopback>',
+      '--webrtc-ip-handling-policy=disable_non_proxied_udp',
+    ],
     close: () => { closed = true; server.close(); for (const socket of open) socket.destroy(); },
   };
 }
