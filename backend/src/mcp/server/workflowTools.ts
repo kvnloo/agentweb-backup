@@ -33,7 +33,7 @@
 
 import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
-import { sendEmmaTurn } from './emmaTurnCall';
+import { requireTurnText, sendEmmaTurn } from './emmaTurnCall';
 import { ctx, jsonResult, unconfirmedResult } from './toolHelpers';
 import { resolveClientScopedContext } from './adminClientScope';
 import { withoutSignedStorageLinks } from './knowledgeBaseParams';
@@ -134,6 +134,7 @@ mcpToolRegistry.register({
     },
   },
   execute: async (args: any, context: any) => {
+    requireTurnText('emma_run_marketing_task', 'goal', args?.goal);
     // One tool call, not two: create the session only when the caller has not
     // already got one. Previously this was emma_create_session followed by
     // emma_send_message, and an agent had to know to chain them.
