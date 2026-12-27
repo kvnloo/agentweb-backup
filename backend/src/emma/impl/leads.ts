@@ -967,6 +967,8 @@ export async function searchLeads(
 
       let stopIdx = -1;
       let stopLeadId: string | null = null;
+      // ENG-3883: what is left after the lead that filled the limit, as far as it is known without another read
+      let mayHaveMore = false;
 
       outer:
       for (let listIdx = cursorStartIdx; listIdx < lists.length; listIdx++) {
@@ -988,12 +990,15 @@ export async function searchLeads(
           const pageResult = await crmDb.getLeadsByListId(curListId, 200, inputCursor);
           const leads = pageResult.items || [];
 
-          for (const lead of leads) {
+          for (const [i, lead] of leads.entries()) {
             lastScannedLeadId = lead.leadId;
             if (leadMatchesSearchAndFilters(lead, filters, searchQuery, standardFields)) {
               matchingLeads.push({ lead, listId: curListId, listName: list.name });
               if (matchingLeads.length >= effectiveLimit) {
                 hitLimit = true;
+                mayHaveMore = Boolean(pageResult.lastEvaluatedKey)
+                  || lists.slice(listIdx + 1).some(Boolean)
+                  || leads.slice(i + 1).some((rest: any) => leadMatchesSearchAndFilters(rest, filters, searchQuery, standardFields));
                 break;
               }
             }
@@ -1014,7 +1019,7 @@ export async function searchLeads(
       // Build next cursor. Use the multi-list shape when in multi-list mode so
       // callers can resume; legacy mode keeps the {listId, leadId} shape.
       let cursorOut: any = null;
-      if (stopIdx >= 0 && stopLeadId) {
+      if (mayHaveMore && stopIdx >= 0 && stopLeadId) {
         if (isMultiList) {
           cursorOut = { listIds: cursorListIds, currentIdx: stopIdx, leadId: stopLeadId };
         } else {

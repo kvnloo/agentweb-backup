@@ -1,3 +1,64 @@
+## ENG-3900: a tool's own default must pass its own checks (2026-12-27)
+
+`list_connected_account_posts` filled in `limit` 10 and then refused it when `include_metrics` was true, because metrics allow at most 5 posts. The default is now 5 with metrics. When one argument lowers the limit of another, test the call that leaves the second one out.
+
+## ENG-3896: two scheduled chat emails ignored the opt-out (2026-12-27)
+
+A schedule's emails about the owner's own runs must take their recipients from `resolveScheduleAlertRecipients` (`controllers/agentModeController.ts`), which knows `emailOptOut`. The email for a run that stopped on a question and the one that asks for variables worked it out themselves and wrote to the owner anyway. The LinkedIn reconnect email still goes to the owner on purpose.
+
+## ENG-3894: LinkedIn's job function facet is `jobFunctions` (2026-12-27)
+
+LinkedIn refuses `urn:li:adTargetingFacet:functions` ("Failed to fully deserialize expression"). The name is `jobFunctions`, and it can only be listed (`q=adTargetingFacet`), not searched by text. `services/linkedInTargetingFacets.ts` holds the wrong names we correct (`functions`, `jobTitles`); it applies to targeting searches, audience estimates and new campaigns, for Emma and Zoma. A raw `targeting_criteria` on a campaign update is still sent as given.
+
+## ENG-3889: a login that can't be checked is a 503, not a dead login (2026-12-27)
+
+- The portal ends the session on any `401` with `code: "session_invalid"`. `authenticateToken` gave that for a failed database read too, so one failed read logged people out.
+- `authenticateToken` now answers `503` when the accounts can't be read. A refused login is still `401 session_invalid`.
+- `getUserFromToken` is unchanged. Its other callers only ask whether somebody is signed in, and "no" is the safe answer there.
+- Sandbox (`eval_*`) logins keep `401` in an outage: `evaluationHttpBoundary` runs first, and `evaluationAccess.test.ts` pins that.
+- On a page load the portal drops the login after any error of `/api/auth/me` (ENG-3890).
+
+## ENG-3888: a landing page that is deployed again loses the error message of its failed attempt (2026-12-27)
+
+- `errorMessage` in `AW-LandingPages` was written on failure and removed only by the auto-heal in `getDeploymentStatus`. A retry that worked left a `deployed` record with a build error, and `get_landing_page` and `list_landing_pages` passed it on.
+- `deployLandingPage` and `addPageToExistingRepo` now remove it when the page becomes `deploying` and again when it becomes `deployed`. The second one matters because the stuck-build janitor can mark a slow build failed while it is still running.
+- The page list heals a stale status in its answer; it now drops the message there too.
+- Records that already have an old message are unchanged. Keep the check from ENG-3886 (`landingWorkflowTools.ts`) for them.
+
+## ENG-3887: publishing or undoing a landing page answers with the page's own domain (2026-12-27)
+
+- `emma_edit_landing_page` returned the raw `*.vercel.app` address after a publish, although the publish route also gives `live_url`, the domain attached to the page. It now returns `live_url`, and the Vercel address only when there is no live one.
+- The undo route (`revert-publish`) names the live address in its message and also returns `live_url`. `deployed_url` is unchanged.
+
+## ENG-3886: emma_create_landing_page no longer answers with the reason of an earlier attempt (2026-12-27)
+
+- The generate call can return a page another call is already building. If that page failed before, its record still has the old `errorMessage`, and the tool gave that as the reason (since ENG-3884). `errorMessage` now counts only when the generate call says the page is `failed`; otherwise the reason is the build error or the deployment status.
+
+## ENG-3884: emma_create_landing_page gives the real reason a page failed (2026-12-27)
+
+- The reason is now the generation's `errorMessage`, else the build error, else the deployment status. Launch readiness (for example missing tracking) is no longer given as the reason, and the error is never empty.
+- `emma_edit_landing_page` marks its two answers for a publish right withdrawn during the call with `isError`.
+
+## ENG-3883: search_leads no longer says "more remain" after the last matching lead (2026-12-27)
+
+- When the limit is reached, `searchLeads` checks the rest of the page it already read. If nothing there matches and there is no further page or list, the answer is "Found N matching lead(s)" without a cursor. No extra read.
+- With a further page or list it still says "more remain" without looking there, so the last page can still be empty for lists of more than 200 leads.
+
+## ENG-3880: an answer with success: false is a failed call for outside agents (2026-12-27)
+
+- Most Emma tools put a refusal only in the text (`{"success": false}`, or only `{"error": "..."}`), so over MCP the call counted as successful. `mcpServerCore.ts` now adds `isError: true` for API key and OAuth callers. The text is the same, and Emma's own calls are unchanged.
+- An answer that asks for a confirmation (`requiresConfirmation`, `requires_confirmation`, `awaitingUserConfirmation`) stays a successful call. A new tool that asks for one with `success: false` must set one of these.
+
+## ENG-3879: an MCP answer with status "failed" is a failed call (2026-12-27)
+
+The plan, schedule, post, article and landing page tools answered some failures
+with `status: "failed"` but without `isError`, so MCP reported a successful
+call. They now set it, through `failed()` in `publishWorkflowTools.ts` and in
+`landingWorkflowTools.ts`. The text of the answers is unchanged.
+
+`emma_review_site` and the `success: false` answers in `apiTools.ts` still don't
+set it.
+
 ## ENG-3876: search_leads over MCP can read past the first page (2026-12-27)
 
 - The answer told outside agents to "pass next_cursor to continue", but the tool had no `cursor` input and dropped one that was sent, so every page was the first page again. `cursor` and `search` now reach the search that Emma's own tool uses.
