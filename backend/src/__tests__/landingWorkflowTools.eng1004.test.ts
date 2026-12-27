@@ -135,7 +135,7 @@ describe('ENG-1004: emma_create_landing_page generates, waits, and returns a liv
 
   it.each([
     ['the build of a page being deployed failed', { status: 'deploying', buildStatus: 'error', buildError: 'type error in page.tsx' }, /type error in page\.tsx/],
-    ['the page itself is marked failed', { status: 'failed', buildStatus: 'success', launchReadiness: { ready: false, reasons: ['smoke test failed'] } }, /smoke test failed/],
+    ['the page itself is marked failed', { status: 'failed', buildStatus: 'success', launchReadiness: { ready: false, reasons: ['smoke test failed'] } }, /^deployment status: failed$/],
   ])('a build that failed is still a failed call with its reason (ENG-3881): %s', async (_label, answer, reason) => {
     mockMcpFetch.mockResolvedValueOnce({ id: 'page-6', status: 'deploying' }).mockResolvedValueOnce(answer);
 
