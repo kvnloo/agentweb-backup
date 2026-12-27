@@ -24,6 +24,7 @@
  * that ad account yet (see linkedInAdsErrors.ts). Writes are explained in linkedInAdsToolkitWrites.ts.
  */
 import * as linkedInAdsService from '../services/linkedInAdsService';
+import { canonicalTargetingFacet } from '../services/linkedInTargetingFacets';
 import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { linkedInAdsWritesEnabled } from './zomaToolDefinitions';
 import { withUseWhen } from './zomaUseWhen';
@@ -277,7 +278,8 @@ export function validateTargetingClauses(raw: unknown, field: string, opts: { re
     if (!Array.isArray(values) || values.length === 0 || values.length > 200 || !values.every((v) => typeof v === 'string' && VALUE_URN.test(v))) {
       throw new MetaToolkitRefusal(`${field}[${i}].values must be 1-200 LinkedIn URNs (e.g. urn:li:geo:103644278).`);
     }
-    return { facet_urn: facet, values: [...new Set(values as string[])] };
+    // Named as it is sent, so a write preview shows what LinkedIn gets.
+    return { facet_urn: canonicalTargetingFacet(facet), values: [...new Set(values as string[])] };
   });
 }
 
