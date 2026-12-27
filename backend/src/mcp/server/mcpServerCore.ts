@@ -52,6 +52,22 @@ async function isAdminUser(userId: string): Promise<boolean> {
   }
 }
 
+/**
+ * ENG-3880: an answer with success: false is a failed call for an outside agent. Most tools report a refusal only in the text, and a client that
+ * reads isError then took it for done. An answer that only asks for a confirmation is not a failure, and neither is a failed row deeper inside.
+ */
+function reportsFailure(result: any): boolean {
+  const text = result?.content?.[0]?.text;
+  if (typeof text !== 'string' || !/"success"\s*:\s*false/.test(text)) return false;
+  try {
+    const answer = JSON.parse(text);
+    return answer?.success === false
+      && ![answer.requiresConfirmation, answer.requires_confirmation, answer.awaitingUserConfirmation].includes(true);
+  } catch {
+    return false;
+  }
+}
+
 export interface McpSessionContext {
   agentUserId?: string;
   sessionId?: string;               // MCP session ID
@@ -196,11 +212,7 @@ export function createMcpServer(serverName: string = "Emma - GTM Automation Spec
         });
       }
       
-      if (result && typeof result === 'object' && 'content' in result) {
-        return result;
-      }
-
-      return {
+      const answer = result && typeof result === 'object' && 'content' in result ? result : {
         content: [
           {
             type: "text",
@@ -208,6 +220,7 @@ export function createMcpServer(serverName: string = "Emma - GTM Automation Spec
           },
         ],
       };
+      return context.externalMcp && reportsFailure(answer) ? { ...answer, isError: true } : answer;
     } catch (error: any) {
       console.error(`[MCP] Error executing tool ${name}:`, error);
       return {
