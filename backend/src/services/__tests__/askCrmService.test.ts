@@ -337,6 +337,82 @@ describe('askCrm — specific_contact intent', () => {
   });
 });
 
+describe('askCrm — ENG-3874 accents, phone numbers and "part of the"', () => {
+  const found = async (question: string, leads: Partial<AskCrmLead>[]) =>
+    (await askCrm(question, 'u1', makeDeps(leads.map(lead)))).items.map((i) => i.email);
+
+  const joined = 'Zoë Études'.normalize('NFC');
+  const separate = 'Zoë Études'.normalize('NFD');
+  it.each([
+    ['joined', 'separate', joined, separate],
+    ['separate', 'joined', separate, joined],
+    ['separate', 'separate', separate, separate],
+  ])('finds a company with accents: %s in the question, %s in the CRM', async (_q, _c, asked, stored) => {
+    const leads = [{ email: 'a@x.com', company: stored }, { email: 'b@x.com', company: 'Globex' }];
+    expect(await found(`show contacts at ${asked.split(' ')[1]}`, leads)).toEqual(['a@x.com']);
+    expect(await found(`who is at ${asked}?`, leads)).toEqual(['a@x.com']);
+  });
+
+  it('finds a three-letter name with a separate accent', async () => {
+    const leads = [{ email: 'a@x.com', firstName: 'Zoë' }, { email: 'b@x.com', firstName: 'Bob' }];
+    expect(await found(`is ${'Zoë'.normalize('NFD')} from Acme here?`, leads)).toEqual(['a@x.com']);
+  });
+
+  it.each([
+    'who is at 2125557391 2nd',
+    'who is at 2125557391 22',
+    'who is at 212 555 7391 22 5?',
+    'who is at +1 212 555 7391 2nd floor',
+  ])('finds a phone number followed by another number: %s', async (question) => {
+    // Groups of digits are also looked for as words, so "555" may list others, but after the contact who has the number.
+    expect((await found(question, [{ email: 'b@x.com', phone: '+1-312-555-0000' }, { email: 'a@x.com', phone: '+1-212-555-7391' }]))[0]).toBe('a@x.com');
+  });
+
+  it('takes the whole number, and not its beginning, when both are in the CRM', async () => {
+    const leads = [{ email: 'short@x.com', phone: '+49 30 1234567' }, { email: 'long@x.com', phone: '+49 30 1234567 89' }];
+    expect((await found('who is at +49 30 1234567 89?', leads))[0]).toBe('long@x.com');
+  });
+
+  it('still keeps numbers with different country codes apart', async () => {
+    expect(await found('who is at +1-202-555-0123 2nd', [{ email: 'a@x.com', phone: '+91 20 2555 0123' }])).toEqual([]);
+  });
+
+  it('reads "part of the" as the name of a team, and "one of the" as a part of a group', async () => {
+    const leads = [{ email: 'a@x.com', company: 'Sales' }, { email: 'b@x.com', firstName: 'Bob' }, { email: 'c@x.com', company: 'Leads' }];
+    expect(await found('is anyone part of the Sales team?', leads)).toEqual(['a@x.com']);
+    expect(await found('is Bob one of the leads?', leads)).toEqual(['b@x.com']);
+  });
+
+  it.each(['Acme™️', 'Acme❤️'])('finds a name with a symbol typed directly after it: %s', async (name) => {
+    expect(await found(`is anyone at ${name}`, [{ email: 'a@x.com', company: 'Acme' }, { email: 'b@x.com', company: 'Globex' }])).toEqual(['a@x.com']);
+  });
+
+  it.each([
+    ['who is at 2125557391 4155550123?', ['a@x.com', 'b@x.com']],
+    ['who is at 212-555-7391 415-555-0123?', ['a@x.com', 'b@x.com']],
+    ['who is at 9995550000 4155550123?', ['b@x.com']],
+  ])('finds every one of several phone numbers side by side: %s', async (question, expected) => {
+    const leads = [{ email: 'c@x.com', phone: '+1-646-222-3333' }, { email: 'a@x.com', phone: '+1-212-555-7391' }, { email: 'b@x.com', phone: '+1-415-555-0123' }];
+    expect((await found(question, leads)).sort()).toEqual(expected);
+  });
+
+  it('puts the company called Active before contacts who only have "active" in the email or inside another word', async () => {
+    const leads = [
+      { email: 'active-billing@x.com', company: 'Billing Services' },
+      { email: 'ina@x.com', company: 'Inactive Corpora' },
+      { email: 'at-active@x.com', company: 'Active' },
+    ];
+    expect(await found('is anyone part of the Active team?', leads)).toEqual(['at-active@x.com', 'active-billing@x.com', 'ina@x.com']);
+  });
+
+  it('answers a very long question of phone numbers quickly', async () => {
+    const leads = Array.from({ length: 500 }, (_, i) => ({ email: `${i}@x.com`, phone: `+1 212 555 ${1000 + i}` }));
+    const started = Date.now();
+    await found(`who is at ${'212 555 7391 '.repeat(8000)}?`, leads);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+});
+
 describe('askCrm — citationUrl', () => {
   it('builds per-lead deep link', async () => {
     const leads = [lead({ email: 'a@x.com', leadId: 'LEAD_1', listId: 'LIST_1', lifecycle: 'inbox', contactStatus: 'active' })];

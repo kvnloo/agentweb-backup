@@ -125,11 +125,17 @@ const NOT_A_NAME =
   /^(customers?|clients?|contacts?|leads?|prospects?|deals?|sales|active|paying|there|here|yet|still|today|now|who|has|show|inc|llc|ltd|corp|gmbh)$/;
 
 /** Before "of the", these make it a part of a group and not a company: "is Bob one of the leads?". */
-const SOME_OF = /^(one|two|three|any|some|all|each|every|many|most|none|which|who|part)$/;
+const SOME_OF = /^(one|two|three|any|some|all|each|every|many|most|none|which|who)$/;
 
-/** Words without the punctuation around them and without a final 's: "acme?" and "Acme's" are "acme". Cut at 500: a long run of punctuation is slow. */
+/** Only this much of a question is read: a long run of punctuation or digits is slow. */
+const MAX_READ = 500;
+
+/**
+ * Words without the punctuation around them and without a final 's: "acme?" and "Acme's" are "acme". An accent typed as a character of
+ * its own (macOS does this in file names) is joined with its letter, so both ways of writing "Études" are the same word.
+ */
 function cleanWords(text: string): string[] {
-  return text.slice(0, 500).split(/\s+/).map(w => w.replace(/^[^\p{L}\p{N}+]+|[^\p{L}\p{N}]+$/gu, '').replace(/['’]s$/, '')).filter(Boolean);
+  return text.slice(0, MAX_READ).normalize('NFC').split(/\s+/).map(w => w.replace(/^[^\p{L}\p{N}+]+|[^\p{L}\p{N}]+$/gu, '').replace(/['’]s$/, '')).filter(Boolean);
 }
 
 /**
@@ -184,6 +190,32 @@ function phoneGap(a: string, b: string): number | null {
   if ([a, b].every(n => /^\D*(\+|00)/.test(n))) return null;
   const gap = long.length - short.length;
   return short.length >= 9 && gap <= 3 && long.endsWith(short) ? gap : null;
+}
+
+/**
+ * The phone numbers in the question. Another number can follow after a space ("2125557391 2nd floor"), so when the whole run is nobody's
+ * number, groups are left out from its end until it is somebody's. What is left out can be the next contact's number.
+ */
+function askedPhones(question: string, leads: AskCrmLead[]): string[] {
+  const runs = question.slice(0, MAX_READ).match(/\+?\d[\d\s().-]{5,}\d/g) ?? [];
+  const digits = (text: string) => text.replace(/\D/g, '').length;
+  return runs.flatMap(run => {
+    const groups = run.split(/\s+/);
+    const phones: string[] = [];
+    let start = 0;
+    while (start < groups.length) {
+      // No phone number is longer than 20 digits, so longer candidates are not tried.
+      let end = start + 1;
+      while (end < groups.length && digits(groups.slice(start, end + 1).join('')) <= 20) end++;
+      const isSomebodys = () => leads.some(l => phoneGap(groups.slice(start, end).join(' '), l.phone ?? '') !== null);
+      while (end > start && !isSomebodys()) end--;
+      if (end > start) phones.push(groups.slice(start, end).join(' '));
+      // Nobody's: only a group that is a whole number by itself is passed over. A short one may be the country code of the next.
+      else if (digits(groups[start]) < 9) break;
+      start = Math.max(end, start + 1);
+    }
+    return phones.length > 0 ? phones : [run];
+  });
 }
 
 function fullName(lead: AskCrmLead): string {
@@ -380,7 +412,7 @@ export async function askCrm(
     case 'specific_contact': {
       const asked = cleanWords(question.toLowerCase().replace(/\bone of (our|your|my|the)\b/g, ' '));
       const { words, named } = searchWords(asked);
-      const phones = question.match(/\+?\d[\d\s().-]{5,}\d/g) ?? [];
+      const phones = askedPhones(question, leads);
       const matches = (e: (typeof enriched)[number]) => {
         const hay = [
           e.lead.email,
@@ -393,6 +425,7 @@ export async function askCrm(
         ]
           .filter(Boolean)
           .join(' ')
+          .normalize('NFC')
           .toLowerCase();
         const company = namesCompany(asked, e.lead.company ?? '');
         const gaps = phones.map(p => phoneGap(p, e.lead.phone ?? '')).filter((gap): gap is number => gap !== null);
@@ -401,13 +434,19 @@ export async function askCrm(
         const rank = words.some(w => w === e.lead.email?.toLowerCase()) ? 5
           : gaps.length > 0 ? 5 - Math.min(...gaps)
           : (named.length > 0 ? named.some(w => hasWord(hay, w)) : company) ? 1 : 0;
-        return words.filter(w => hasWord(hay, w)).length + (company ? 1 : 0) + rank * (words.length + 2);
+        // Between equal matches, whole words come before parts of words, and a word of the company before one of the email address.
+        const whole = new Set(hay.split(/[^\p{L}\p{N}\p{M}]+/u));
+        const inCompany = new Set(cleanWords((e.lead.company ?? '').toLowerCase()));
+        return {
+          n: words.filter(w => hasWord(hay, w)).length + (company ? 1 : 0) + rank * (words.length + 2),
+          whole: words.filter(w => whole.has(w)).length * 2 + (words.some(w => inCompany.has(w)) ? 1 : 0),
+        };
       };
       // Very loose: any word is enough. The best match comes first, so "Jane at Acme" is not cut off behind ten others at Acme.
       filtered = enriched
-        .map(e => ({ e, n: matches(e) }))
+        .map(e => ({ e, ...matches(e) }))
         .filter(m => m.n > 0)
-        .sort((a, b) => b.n - a.n)
+        .sort((a, b) => b.n - a.n || b.whole - a.whole)
         .map(m => m.e);
       summary = filtered.length === 0
         ? 'No contacts matched the question.'
