@@ -196,7 +196,7 @@
  * `getSenderForLead` is bound off the singleton the same way.
  */
 import { suppressLeadSideEffects } from '../../utils/sessionList';
-import { LEAD_STANDARD_FILTER_FIELDS, projectLeadAttribution, defaultStatusConfigFor, isLeadListType, missingReviewDraftError } from '../../utils/leadSchema';
+import { LEAD_FILTER_OPERATORS, LEAD_STANDARD_FILTER_FIELDS, projectLeadAttribution, defaultStatusConfigFor, isLeadListType, missingReviewDraftError } from '../../utils/leadSchema';
 import type { LeadImportRowOutcome, LeadListType } from '../../utils/leadSchema';
 import { providerLabel } from '../../services/crmSenderTypes';
 import { mergeCustomFields } from '../../utils/customFieldsGuard';
@@ -814,6 +814,17 @@ function leadMatchesSearchAndFilters(
     });
   }
 
+/** ENG-3866: why these filters can't be used, or null. They can come from a model or an outside agent, so they can be anything. */
+function leadFiltersProblem(filters: unknown): string | null {
+  if (filters === undefined || filters === null) return null;
+  if (!Array.isArray(filters)) return 'filters must be a list of { field, operator, value }.';
+  for (const [i, filter] of filters.entries()) {
+    if (typeof filter?.field !== 'string' || !filter.field.trim()) return `filters[${i}] needs a field.`;
+    if (!LEAD_FILTER_OPERATORS.includes(filter.operator)) return `filters[${i}].operator must be one of ${LEAD_FILTER_OPERATORS.join(', ')}.`;
+  }
+  return null;
+}
+
 export async function searchLeads(
     listId: string | undefined,
     filters: Array<{ field: string; operator: string; value?: any }>,
@@ -825,7 +836,10 @@ export async function searchLeads(
       const { crmDb } = await import('../../services/db');
       const { sanitizeEnrichmentMetadataForResponse, stripCardRevenueKeys, shouldHideCardRevenueForViewer } = await import('../../utils/enrichmentMetadataPresentation');
       const hideCardRevenueForCaller = shouldHideCardRevenueForViewer(userId);
-      const effectiveLimit = Math.min(Math.max(limit || 20, 1), 100);
+      const effectiveLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
+
+      const filtersProblem = leadFiltersProblem(filters);
+      if (filtersProblem) return { success: false, message: 'Nothing was searched', error: filtersProblem };
 
       // ENG-2360: a list-scoped read (non-empty list_id or list_ids) with no
       // filters/search is a valid "page through these lists" intent. Only a
@@ -838,7 +852,7 @@ export async function searchLeads(
           error: 'Provide at least one filter criterion, a search query, or list_id/list_ids to scope the read',
         };
       }
-      filters = Array.isArray(filters) ? filters : [];
+      filters = filters ?? [];
 
       // Resolve target list set. list_ids takes precedence over single list_id.
       let targetListIds: string[];

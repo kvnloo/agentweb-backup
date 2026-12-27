@@ -7,8 +7,7 @@ const mockPost = jest.fn();
 const mockLookup = jest.fn();
 const mockStream = jest.fn();
 jest.mock('axios', () => {
-  const real = jest.requireActual('axios');
-  const get = (url: string, config: any) => (/^data:/i.test(url) ? real.get(url, config) : mockGet(url, config));
+  const get = (url: string, config: any) => mockGet(url, config);
   return { __esModule: true, default: { get, post: mockPost }, get, post: mockPost };
 });
 jest.mock('dns/promises', () => ({ lookup: (...a: unknown[]) => mockLookup(...a) }));
@@ -76,7 +75,7 @@ describe('an address inside our own network', () => {
 
   it('is refused by the C2PA and background tools too', async () => {
     for (const tool of [removeC2PAFromImage, removeImageBackground]) {
-      expect(await tool('http://localhost/a.png', 'a.png', 'u1')).toMatchObject({ success: false, error: CALLER_URL_BLOCKED_MESSAGE });
+      expect(await tool('http://localhost/a.png', 'a.png', 'u1')).toMatchObject({ success: false, error: CALLER_URL_BLOCKED_MESSAGE, errorClass: 'invalid_args' });
     }
     expect(mockGet).not.toHaveBeenCalled();
   });
@@ -111,6 +110,12 @@ describe('pictures that worked before', () => {
 it('sends a data: picture with the type it names', async () => {
   await generate(MODELS[0], { inputImages: ['data:image/jpeg;base64,/9j/'] });
   expect(sentImage().mimeType).toBe('image/jpeg');
+});
+
+it.each([removeC2PAFromImage, removeImageBackground])('the C2PA and background tools read a DATA: picture in capitals', async (tool) => {
+  const large = await sharp({ create: { width: 40, height: 40, channels: 3, background: 'white' } }).composite([{ input: png, left: 18, top: 18 }]).png().toBuffer();
+  expect(await tool(`DATA:image/PNG;base64,${large.toString('base64')}`, 'a.png', 'u1')).toMatchObject({ success: true });
+  expect(mockGet).not.toHaveBeenCalled();
 });
 
 it('refuses a data: picture over 40 MB', async () => {
