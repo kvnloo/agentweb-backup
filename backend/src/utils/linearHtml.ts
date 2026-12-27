@@ -117,15 +117,15 @@ export function inputButtonLabels(html: string): string[] {
   return labels;
 }
 
+/** `<meta name=viewport/>` is meant as "viewport", although a browser reads the "/" as part of the value. */
 function isNamed(attributes: Map<string, string>, name: string): boolean {
-  return attributes.get('name')?.trim().toLowerCase() === name;
+  return attributes.get('name')?.trim().replace(/\/$/, '').toLowerCase() === name;
 }
 
 /** The attributes of a tag from `openTags`. As in a browser, the first of two with one name counts, and text inside a value is not an attribute. */
 function attributesOf(tag: string): Map<string, string> {
   const attributes = new Map<string, string>();
-  const inside = tag.replace(/^<[a-z]+/i, '').replace(/\/$/, '');
-  for (const m of inside.matchAll(/([^\s"'/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"']\S*)))?/g)) {
+  for (const m of tag.replace(/^<[a-z]+/i, '').matchAll(/([^\s"'/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"']\S*)))?/g)) {
     const name = m[1].toLowerCase();
     if (!attributes.has(name)) attributes.set(name, m[2] ?? m[3] ?? m[4] ?? '');
   }

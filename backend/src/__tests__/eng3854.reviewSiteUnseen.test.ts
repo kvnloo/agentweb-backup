@@ -59,6 +59,10 @@ describe('text inside another attribute', () => {
     expect(ctaLine(review(html))).toBe('Calls to action found: "buy now".');
   });
 
+  it('a "/" at the end of a value without quotes stays', () => {
+    expect(review('<meta name=description content=and/or/>').metaDescription).toBe('and/or/');
+  });
+
   it('is not the type of an input', () => {
     expect(review('<input title="a type=submit" value="Buy now">').conversionBlockers).toContain(NO_CTA);
   });
