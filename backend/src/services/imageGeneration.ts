@@ -5,7 +5,6 @@ import axios from "axios";
 import { getSecret } from "../utils/secretsManager";
 import { uploadFileToS3 } from "../utils/s3Utils";
 import { CallerUrlBlockedError, CallerUrlTooLargeError, fetchCallerImage } from "../utils/callerUrlFetch";
-import { DEFAULT_MAX_IMAGE_BYTES } from "../utils/ssrfGuard";
 import { getOpenAIClient, getGeminiClient } from "../utils/llmClients";
 import { recordUsage, meterUserUsage } from "./usageRecorderService";
 import { imageGenerationCostUsd, LLM_PRICE_BOOK_PROVENANCE } from "../utils/llmPricing";
@@ -909,18 +908,10 @@ export class ImageService {
    * Process input image (download, convert SVG if needed, determine MIME type)
    */
   private async processInputImage(imageUrl: string, userId?: string): Promise<{ buffer: Buffer; mimeType: string }> {
-    // ENG-3860: the caller chooses this address, so it is fetched through the guard, which refuses private ones. A data: picture
-    // makes no request; axios only decodes it.
-    let imageBuffer: Buffer;
-    let contentType: string | undefined;
-    if (/^data:/i.test(imageUrl)) {
-      const decoded = await axios.get<ArrayBuffer>(imageUrl, { responseType: 'arraybuffer', maxContentLength: DEFAULT_MAX_IMAGE_BYTES } as any)
-        .catch((error: any) => { throw /maxContentLength/.test(error?.message) ? new CallerUrlTooLargeError(DEFAULT_MAX_IMAGE_BYTES) : error; });
-      imageBuffer = Buffer.from(decoded.data);
-      contentType = /^data:(image\/[^;,]+)/i.exec(imageUrl)?.[1].toLowerCase();
-    } else {
-      ({ buffer: imageBuffer, contentType } = await fetchCallerImage(imageUrl, { tool: 'generate_image', userId }));
-    }
+    // ENG-3860: the caller chooses this address, so it is fetched through the guard, which refuses private ones.
+    const fetched = await fetchCallerImage(imageUrl, { tool: 'generate_image', userId });
+    let imageBuffer: Buffer = fetched.buffer;
+    const { contentType } = fetched;
     let mimeType = this.getImageMimeType(imageUrl, contentType);
     
     // Check if it's an SVG and convert to PNG

@@ -354,6 +354,9 @@ async function normalizeLogoToPng(
   }
 }
 
+/** Timeout for one download of a logo, and for the one-shot usability probe (ENG-792). */
+const LOGO_FETCH_TIMEOUT_MS = 15_000;
+
 /**
  * Download a discovered logo and pin it to S3 under
  * `users/{userId}/brand/logo`. The download + upload mechanics are the block
@@ -367,21 +370,18 @@ export async function downloadBrandLogoToS3(
   logoUrl: string,
   userId: string,
 ): Promise<BrandLogoDownloadOutcome> {
-  let logoResponse: { headers: Record<string, string>; data: unknown };
+  let logo: { buffer: Buffer; contentType: string };
   try {
-    console.log(`Downloading logo from ${logoUrl}...`);
-    const axios = (await import('axios')).default;
-    logoResponse = await axios.get(logoUrl, {
-      responseType: 'arraybuffer',
-      timeout: 15000,
-    });
+    console.log(`Downloading logo from ${logoUrl.slice(0, 200)}...`);
+    const { fetchCallerImage } = await import('../../utils/callerUrlFetch');
+    logo = await fetchCallerImage(logoUrl, { tool: 'brand_logo', userId, timeoutMs: LOGO_FETCH_TIMEOUT_MS });
   } catch (logoErr: any) {
     const detail = logoErr?.message ?? String(logoErr);
     console.warn('Failed to download logo:', detail);
     return { status: 'download-failed', detail };
   }
-  let contentType = logoResponse.headers['content-type'] || '';
-  let body = Buffer.from(logoResponse.data as ArrayBuffer);
+  let contentType = logo.contentType;
+  let body = logo.buffer;
   const normalized = await normalizeLogoToPng(body, contentType);
   if (normalized.png) {
     console.log(`Converted logo to PNG (was ${contentType || 'unknown type'})`);
@@ -454,13 +454,10 @@ export async function downloadBrandLogoToS3(
  */
 export type BrandLogoUsability = 'usable' | 'broken' | 'unknown';
 
-/** Timeout for the one-shot logo usability probe (ENG-792). */
-const LOGO_PROBE_TIMEOUT_MS = 15_000;
-
 export interface BrandLogoProbeDeps {
   /**
-   * One-shot fetch. Defaults to a real axios GET. May either reject (real
-   * axios rejects non-2xx) or resolve with a non-2xx `status`; both shapes
+   * One-shot fetch. Defaults to `fetchLogoOnce`. May either reject (axios
+   * rejects a 4xx and a 5xx) or resolve with a non-2xx `status`; both shapes
    * are classified.
    */
   httpGet?: (url: string) => Promise<{
@@ -468,6 +465,28 @@ export interface BrandLogoProbeDeps {
     headers?: Record<string, unknown>;
     data?: unknown;
   }>;
+}
+
+/**
+ * ENG-3863: like `fetchCallerImage`, but keeps the guard's own error, which says
+ * whether an address was refused or a name just did not resolve.
+ */
+async function fetchLogoOnce(url: string) {
+  const { fetchCallerImage } = await import('../../utils/callerUrlFetch');
+  let guardError: unknown;
+  const { resolvePinnedPublicAddress } = await import('../../utils/ssrfGuard');
+  const resolvePinned = (hop: string) =>
+    resolvePinnedPublicAddress(hop).catch((err) => { guardError = err; throw err; });
+  try {
+    const { buffer, contentType } = await fetchCallerImage(url, {
+      tool: 'brand_logo_probe',
+      timeoutMs: LOGO_FETCH_TIMEOUT_MS,
+      deps: { resolvePinned },
+    });
+    return { status: 200, headers: { 'content-type': contentType }, data: buffer };
+  } catch (err) {
+    throw guardError ?? err;
+  }
 }
 
 /**
@@ -486,15 +505,7 @@ export async function classifyBrandLogoUrl(
 ): Promise<BrandLogoUsability> {
   if (typeof logoUrl !== 'string' || logoUrl.trim() === '') return 'broken';
   const httpGet =
-    deps.httpGet ??
-    (async (url: string) => {
-      const axios = (await import('axios')).default;
-      return axios.get(url, {
-        responseType: 'arraybuffer',
-        timeout: LOGO_PROBE_TIMEOUT_MS,
-        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; AgentWeb/1.0)' },
-      });
-    });
+    deps.httpGet ?? fetchLogoOnce;
   try {
     const resp = await httpGet(logoUrl);
     const status = resp?.status;
@@ -522,6 +533,11 @@ export async function classifyBrandLogoUrl(
       contentType.startsWith('application/json');
     return isTextual ? 'broken' : 'usable';
   } catch (err: any) {
+    // Refused by the guard: the image tools refuse this address too. A name that
+    // does not resolve is refused as well, but that can be a blip.
+    if (err?.name === 'SsrfBlockedError') {
+      return /^(DNS lookup failed|Hostname did not resolve)/.test(err.message) ? 'unknown' : 'broken';
+    }
     const status = err?.response?.status;
     // Real axios rejects on non-2xx and carries the response. A 4xx is a
     // definitive "not there"; everything else (timeout, DNS, 5xx, and any
