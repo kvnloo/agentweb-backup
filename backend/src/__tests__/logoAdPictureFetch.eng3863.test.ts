@@ -27,7 +27,7 @@ import metaV2Router from '../routes/metaV2';
 import { metaService } from '../services/metaService';
 import { userDb } from '../services/db';
 import { classifyBrandLogoUrl, downloadBrandLogoToS3 } from '../services/agentMode/brandLogo';
-import { CALLER_URL_BLOCKED_MESSAGE } from '../utils/callerUrlFetch';
+import { CALLER_URL_BLOCKED_MESSAGE, fetchCallerImage } from '../utils/callerUrlFetch';
 
 const app = express();
 app.use(express.json());
@@ -103,6 +103,18 @@ describe('a public logo', () => {
     mockLookup.mockRejectedValueOnce(new Error('getaddrinfo EAI_AGAIN example.com'));
     expect(await classifyBrandLogoUrl('https://example.com/logo.png')).toBe('unknown');
   });
+});
+
+it('decodes the ways a data: picture can be written, and refuses one without a comma at once', async () => {
+  const read = async (url: string) => { const { buffer, contentType } = await fetchCallerImage(url, { tool: 't' }); return [buffer.toString('hex'), contentType]; };
+  const hex = PNG.toString('hex');
+  expect(await read(`data:image/png;base64,${PNG.toString('base64')}`)).toEqual([hex, 'image/png']);
+  expect(await read(`data:image/png;base64,${encodeURIComponent(PNG.toString('base64'))}`)).toEqual([hex, 'image/png']);
+  expect(await read(`data:image/png,${hex.replace(/../g, '%$&')}`)).toEqual([hex, 'image/png']);
+  expect(await read('data:image/svg+xml;charset=utf-8,<svg>é%C3%A9,</svg>')).toEqual([Buffer.from('<svg>éé,</svg>').toString('hex'), 'image/svg+xml']);
+  const started = Date.now();
+  await expect(read(`data:${'a'.repeat(1_000_000)}`)).rejects.toThrow(CALLER_URL_BLOCKED_MESSAGE);
+  expect(Date.now() - started).toBeLessThan(1000);
 });
 
 it('hands a public ad picture to Meta, and names the status of one that is gone', async () => {

@@ -122,11 +122,12 @@ export async function fetchCallerImage(
   rawUrl: string,
   opts: Pick<CallerUrlFetchOptions, 'tool' | 'userId' | 'timeoutMs' | 'deps'>,
 ): Promise<{ buffer: Buffer; contentType: string; finalUrl: string }> {
-  const inline = /^data:([^;,]*)([^,]*),/i.exec(rawUrl);
+  const inline = /^data:([^;,]*)((?:;[^,]*)?),/i.exec(rawUrl);
   if (inline) {
     const body = rawUrl.slice(inline[0].length);
-    const text = /%[0-9a-f]{2}/i.test(body) ? decodeURIComponent(body) : body;
-    const buffer = Buffer.from(text, /;base64$/i.test(inline[2]) ? 'base64' : 'utf8');
+    // Percent escapes stand for bytes, not for characters: a picture written that way isn't valid UTF-8.
+    const bytes = Buffer.from(body, 'utf8').toString('latin1').replace(/%([0-9a-f]{2})/gi, (_match, hex) => String.fromCharCode(parseInt(hex, 16)));
+    const buffer = Buffer.from(bytes, /;base64$/i.test(inline[2]) ? 'base64' : 'latin1');
     if (buffer.length > DEFAULT_MAX_IMAGE_BYTES) throw new CallerUrlTooLargeError(DEFAULT_MAX_IMAGE_BYTES);
     return { buffer, contentType: inline[1].toLowerCase(), finalUrl: rawUrl };
   }
