@@ -196,7 +196,7 @@
  * `getSenderForLead` is bound off the singleton the same way.
  */
 import { suppressLeadSideEffects } from '../../utils/sessionList';
-import { LEAD_FILTER_OPERATORS, LEAD_STANDARD_FILTER_FIELDS, projectLeadAttribution, defaultStatusConfigFor, isLeadListType, missingReviewDraftError } from '../../utils/leadSchema';
+import { LEAD_DELETE_FILTER_OPERATORS, LEAD_FILTER_OPERATORS, LEAD_STANDARD_FILTER_FIELDS, projectLeadAttribution, defaultStatusConfigFor, isLeadListType, missingReviewDraftError } from '../../utils/leadSchema';
 import type { LeadImportRowOutcome, LeadListType } from '../../utils/leadSchema';
 import { providerLabel } from '../../services/crmSenderTypes';
 import { mergeCustomFields } from '../../utils/customFieldsGuard';
@@ -769,9 +769,9 @@ function leadMatchesSearchAndFilters(
         case 'not_equals':
           return String(fieldValue || '').toLowerCase() !== String(value || '').toLowerCase();
         case 'contains':
-          return String(fieldValue || '').toLowerCase().includes(String(value || '').toLowerCase());
+          return String(fieldValue ?? '').toLowerCase().includes(String(value ?? '').toLowerCase());
         case 'starts_with':
-          return String(fieldValue || '').toLowerCase().startsWith(String(value || '').toLowerCase());
+          return String(fieldValue ?? '').toLowerCase().startsWith(String(value ?? '').toLowerCase());
         case 'ilike': {
           const pattern = String(value ?? '');
           const regexStr = pattern.split('').map((c: string) => {
@@ -814,13 +814,22 @@ function leadMatchesSearchAndFilters(
     });
   }
 
-/** ENG-3866: why these filters can't be used, or null. They can come from a model or an outside agent, so they can be anything. */
-function leadFiltersProblem(filters: unknown): string | null {
+/**
+ * ENG-3866: why these filters can't be used, or null. They can come from a model or an outside agent, so they can be anything.
+ * ENG-3872: a filter without the value it needs matched every lead ("contains" nothing), and delete_leads_by_filter deletes what matches.
+ */
+function leadFiltersProblem(filters: unknown, operators: readonly string[]): string | null {
   if (filters === undefined || filters === null) return null;
   if (!Array.isArray(filters)) return 'filters must be a list of { field, operator, value }.';
   for (const [i, filter] of filters.entries()) {
     if (typeof filter?.field !== 'string' || !filter.field.trim()) return `filters[${i}] needs a field.`;
-    if (!LEAD_FILTER_OPERATORS.includes(filter.operator)) return `filters[${i}].operator must be one of ${LEAD_FILTER_OPERATORS.join(', ')}.`;
+    const { operator, value } = filter;
+    if (!operators.includes(operator)) return `filters[${i}].operator must be one of ${operators.join(', ')}.`;
+    if (operator === 'is_empty' || operator === 'is_not_empty') continue;
+    if (value === undefined) return `filters[${i}] needs a value for ${operator}.`;
+    // "equals" nothing means that the field is empty, and in / not_in take a list, which may be empty
+    if (['equals', 'not_equals', 'in', 'not_in'].includes(operator)) continue;
+    if (String(value ?? '') === '') return `filters[${i}].value must not be empty for ${operator}. To find leads by whether the field is filled in, use is_empty or is_not_empty.`;
   }
   return null;
 }
@@ -838,7 +847,7 @@ export async function searchLeads(
       const hideCardRevenueForCaller = shouldHideCardRevenueForViewer(userId);
       const effectiveLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
 
-      const filtersProblem = leadFiltersProblem(filters);
+      const filtersProblem = leadFiltersProblem(filters, LEAD_FILTER_OPERATORS);
       if (filtersProblem) return { success: false, message: 'Nothing was searched', error: filtersProblem };
 
       // ENG-2360: a list-scoped read (non-empty list_id or list_ids) with no
@@ -1971,74 +1980,11 @@ export async function deleteLeadsByFilter(listId: string, filters: Array<{ field
         return { success: false, message: 'At least one filter is required', error: 'Provide at least one filter criterion to identify leads to delete' };
       }
 
-      // Must stay in step with the searchLeads resolver — this path is the
-      // destructive one, so a field it fails to resolve does not merely return a
-      // wrong answer, it selects the wrong rows for deletion. `clickIds` falling
-      // through to `customFields.clickIds` (undefined on essentially every lead)
-      // made `is_empty` match EVERYTHING, so "delete the leads with no click ID"
-      // selected the attributed leads too. The two-phase confirm gate was the
-      // only thing between that and data loss, and its preview looked correct.
-      // ENG-1218: shared with the other filter resolver. A field missing here
-      // does not error — it resolves to customFields[field], so `is_empty`
-      // matches EVERY lead. On the destructive path that is data loss behind a
-      // confirm gate whose preview looks correct.
-      const standardFields = LEAD_STANDARD_FILTER_FIELDS as readonly string[];
-
-      // Helper function to check if a lead matches all filters
-      const leadMatchesFilters = (lead: any): boolean => {
-        return filters.every((filter: any) => {
-          const { field, operator, value } = filter;
-          const lifecyclePresenceMatch = matchLifecyclePresenceFilter(field, operator);
-          if (lifecyclePresenceMatch !== undefined) return lifecyclePresenceMatch;
-
-          let fieldValue: any;
-          if (field === 'icpScore') {
-            fieldValue = lead.icpMatch?.score;
-          } else if (field === 'icpMatch') {
-            fieldValue = lead.icpMatch?.isMatch;
-          } else if (field === 'engagementCount') {
-            fieldValue = lead.engagementCount;
-          } else if (standardFields.includes(field)) {
-            fieldValue = lead[field];
-          } else if (field.includes('.')) {
-            // Dot-notation path (e.g. "customFields.createdAt" → lead.customFields?.createdAt)
-            const parts = field.split('.');
-            fieldValue = parts.reduce((obj: any, part: string) => obj?.[part], lead);
-          } else {
-            fieldValue = lead.customFields?.[field];
-          }
-
-          switch (operator) {
-            case 'is_empty':
-              return fieldValue === null || fieldValue === undefined || fieldValue === '';
-            case 'is_not_empty':
-              return fieldValue !== null && fieldValue !== undefined && fieldValue !== '';
-            case 'equals':
-              if (typeof fieldValue === 'boolean') return fieldValue === value;
-              return String(fieldValue || '').toLowerCase() === String(value || '').toLowerCase();
-            case 'not_equals':
-              return String(fieldValue || '').toLowerCase() !== String(value || '').toLowerCase();
-            case 'contains':
-              return String(fieldValue || '').toLowerCase().includes(String(value || '').toLowerCase());
-            case 'starts_with':
-              return String(fieldValue || '').toLowerCase().startsWith(String(value || '').toLowerCase());
-            case 'greater_than': {
-              const numFv = Number(fieldValue);
-              const numV = Number(value);
-              if (!isNaN(numFv) && !isNaN(numV)) return numFv > numV;
-              return String(fieldValue || '') > String(value || '');
-            }
-            case 'less_than': {
-              const numFv = Number(fieldValue);
-              const numV = Number(value);
-              if (!isNaN(numFv) && !isNaN(numV)) return numFv < numV;
-              return String(fieldValue || '') < String(value || '');
-            }
-            default:
-              return false;
-          }
-        });
-      };
+      // ENG-3872: the same check and the same matcher as searchLeads. This path used to have its own copy, and when the two differ the
+      // wrong leads are deleted (ENG-1176, ENG-1218).
+      const filtersProblem = leadFiltersProblem(filters, LEAD_DELETE_FILTER_OPERATORS);
+      if (filtersProblem) return { success: false, message: 'Nothing was deleted', error: filtersProblem };
+      const leadMatchesFilters = (lead: any): boolean => leadMatchesSearchAndFilters(lead, filters, '', LEAD_STANDARD_FILTER_FIELDS);
 
       // Phase 1: Count matching leads and return preview (if confirm not explicitly true)
       if (confirm !== true) {
