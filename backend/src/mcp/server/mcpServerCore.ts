@@ -53,14 +53,16 @@ async function isAdminUser(userId: string): Promise<boolean> {
 }
 
 /**
- * ENG-3880: an answer with success: false is a failed call for an outside agent. Most tools report a refusal only in the text, and a client that
- * reads isError then took it for done. An answer that only asks for a confirmation is not a failure, and neither is a failed row deeper inside.
+ * ENG-3880: an answer with success: false, or with nothing but an error, is a failed call for an outside agent. Most tools report a refusal only
+ * in the text, and a client that reads isError then took it for done. An answer that only asks for a confirmation is not a failure, and neither
+ * is a failed row deeper inside.
  */
 function reportsFailure(result: any): boolean {
   const text = result?.content?.[0]?.text;
-  if (typeof text !== 'string' || !/"success"\s*:\s*false/.test(text)) return false;
+  if (typeof text !== 'string' || !/"success"\s*:\s*false|^\s*\{\s*"error"/.test(text)) return false;
   try {
     const answer = JSON.parse(text);
+    if (typeof answer?.error === 'string' && Object.keys(answer).length === 1) return true;
     return answer?.success === false
       && ![answer.requiresConfirmation, answer.requires_confirmation, answer.awaitingUserConfirmation].includes(true);
   } catch {

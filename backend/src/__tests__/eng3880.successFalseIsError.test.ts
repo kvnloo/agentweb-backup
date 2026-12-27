@@ -86,6 +86,12 @@ describe('success: false over MCP (ENG-3880)', () => {
     expect(await call(refused)).toEqual({ ...asText(refused), isError: true });
   });
 
+  it('is a failed call when the answer is nothing but an error', async () => {
+    const unknown = asText({ error: 'Unknown action: nope' });
+    expect(await call(unknown)).toEqual({ ...unknown, isError: true });
+    expect(await call(unknown, { isInternal: true, agentUserId: 'user-1' })).toEqual(unknown);
+  });
+
   it.each(['requiresConfirmation', 'requires_confirmation', 'awaitingUserConfirmation'])('stays successful when it asks for a confirmation (%s)', async (flag) => {
     const ask = asText({ success: false, message: 'Replace the active plan?', [flag]: true });
     expect(await call(ask)).toEqual(ask);
@@ -98,6 +104,8 @@ describe('success: false over MCP (ENG-3880)', () => {
   it.each([
     ['success: true', { success: true, leads: [] }],
     ['no success field', { leads: [] }],
+    ['an error next to data', { error: 'One list could not be read', leads: [] }],
+    ['an empty error field', { error: null }],
     ['one failed row', { success: true, rows: [{ success: false }] }],
     ['a failed row without a top-level success', { rows: [{ success: false }] }],
     ['a list', [{ success: false }]],
