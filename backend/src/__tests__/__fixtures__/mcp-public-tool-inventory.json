@@ -5988,9 +5988,25 @@
                 "type": "string"
               },
               "operator": {
-                "type": "string"
+                "type": "string",
+                "enum": [
+                  "equals",
+                  "contains",
+                  "starts_with",
+                  "greater_than",
+                  "less_than",
+                  "not_equals",
+                  "is_empty",
+                  "is_not_empty",
+                  "ilike",
+                  "in",
+                  "not_in"
+                ],
+                "description": "Comparison operator. ilike supports SQL-style wildcards: % matches any sequence of characters, _ matches any single character (case-insensitive). Example: \"%@gmail.com\" matches any Gmail address."
               },
-              "value": {}
+              "value": {
+                "description": "The value to compare against (not required for is_empty/is_not_empty)"
+              }
             },
             "required": [
               "field",
