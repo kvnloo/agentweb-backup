@@ -32,7 +32,7 @@ import {
 import { anonymousToolLimiter } from './anonymousToolLimits';
 import { CallGuard } from './callGuard';
 import { isAnonymousUserId } from '../anonymousToolAccess';
-import { hasMeta, htmlBlocks, inputButtonLabels, metaContent, visibleText } from '../../utils/linearHtml';
+import { hasMeta, htmlBlocks, inputButtonLabels, metaContent, visibleText, withoutUnseen } from '../../utils/linearHtml';
 
 export const REVIEW_SITE_TOOL_NAME = 'emma_review_site';
 export const REVIEW_SITE_MAX_BYTES = 2 * 1024 * 1024;
@@ -95,7 +95,8 @@ const CTA =
 const SOCIAL_PROOF = /\b(testimonials?|customers?|trusted by|case stud(y|ies)|reviews?|rated)\b|\d\+? (companies|teams|users)\b/;
 
 /** Pure: HTML in, review out. Exported for tests. */
-export function analyseHtml(html: string, url: string, finalUrl: string): SiteReview {
+export function analyseHtml(source: string, url: string, finalUrl: string): SiteReview {
+  const html = withoutUnseen(source);
   const [titleBlock] = htmlBlocks(html, 'title');
   const title = (titleBlock && visibleText(titleBlock.inner).slice(0, MAX_TEXT_CHARS)) || null;
   const metaDescription = metaContent(html, 'description')?.trim().slice(0, MAX_TEXT_CHARS) || null;
@@ -133,7 +134,9 @@ export function analyseHtml(html: string, url: string, finalUrl: string): SiteRe
   if (ctas.length === 0) conversionBlockers.push('No clear call to action (e.g. "Get started", "Book a demo") found.');
   else strengths.push(`Calls to action found: ${Array.from(new Set(ctas)).slice(0, 4).map(c => `"${c}"`).join(', ')}.`);
 
-  if (!/<form[\s>]/i.test(html) && !/(calendly|hubspot|typeform|mailto:)/i.test(html)) {
+  // Forms and booking widgets are often put in the page by a script, so this looks at the scripts too, but not at comments.
+  const withScripts = withoutUnseen(source, { keepScripts: true });
+  if (!/<form[\s>]/i.test(withScripts) && !/(calendly|hubspot|hsforms|hbspt|typeform|mailto:)/i.test(withScripts)) {
     conversionBlockers.push('No form, booking widget, or email link: there is no on-page way to capture a lead.');
   }
   if (!SOCIAL_PROOF.test(body)) {
