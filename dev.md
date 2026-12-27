@@ -1,3 +1,12 @@
+## ENG-3887: publishing or undoing a landing page answers with the page's own domain (2026-12-27)
+
+- `emma_edit_landing_page` returned the raw `*.vercel.app` address after a publish, although the publish route also gives `live_url`, the domain attached to the page. It now returns `live_url`, and the Vercel address only when there is no live one.
+- The undo route (`revert-publish`) names the live address in its message and also returns `live_url`. `deployed_url` is unchanged.
+
+## ENG-3886: emma_create_landing_page no longer answers with the reason of an earlier attempt (2026-12-27)
+
+- The generate call can return a page another call is already building. If that page failed before, its record still has the old `errorMessage`, and the tool gave that as the reason (since ENG-3884). `errorMessage` now counts only when the generate call says the page is `failed`; otherwise the reason is the build error or the deployment status.
+
 ## ENG-3884: emma_create_landing_page gives the real reason a page failed (2026-12-27)
 
 - The reason is now the generation's `errorMessage`, else the build error, else the deployment status. Launch readiness (for example missing tracking) is no longer given as the reason, and the error is never empty.
