@@ -67,6 +67,14 @@ describe('list_connected_account_posts request', () => {
     expect(() => postsRequest({ account_id: 'a', include_metrics: 'true' })).toThrow(/include_metrics must be true or false/);
     expect(POSTS_MAX_LIMIT).toBe(50);
   });
+  it('include_metrics without a limit reads the most posts metrics allow; without metrics the default stays 10 (ENG-3900)', () => {
+    for (const limit of [undefined, null]) {
+      const r = postsRequest({ account_id: 'a', limit, include_metrics: true });
+      expect(r.query).toMatchObject({ limit: '5', include_metrics: 'true' });
+      expect(r.normalized.limit).toBe(5); // the allowance is charged from this
+      expect(postsRequest({ account_id: 'a', limit, include_metrics: false }).query!.limit).toBe('10');
+    }
+  });
   it('force_reload and every identity argument are refused by name', () => {
     for (const extra of ['force_reload', 'userId', 'user_id', 'client_id', 'orgId', 'platform']) {
       expect(() => postsRequest({ account_id: 'a', [extra]: 'x' })).toThrow(new RegExp(`"${extra}" is not an input of list_connected_account_posts`));

@@ -216,7 +216,8 @@ export function postsRequest(args: unknown): RouteRequest & { accountId: string;
   const tool = 'list_connected_account_posts';
   const a = exactArgs(tool, args, POSTS_INPUTS);
   const accountId = accountIdArg(tool, a.account_id);
-  let limit = POSTS_DEFAULT_LIMIT;
+  const metrics = a.include_metrics === true;
+  let limit = metrics ? POSTS_MAX_LIMIT_WITH_METRICS : POSTS_DEFAULT_LIMIT;
   if (a.limit !== undefined && a.limit !== null) {
     if (typeof a.limit !== 'number' || !Number.isInteger(a.limit) || a.limit < 1 || a.limit > POSTS_MAX_LIMIT) {
       refuse(tool, `limit must be a whole number from 1 to ${POSTS_MAX_LIMIT} (default ${POSTS_DEFAULT_LIMIT}).`);
@@ -224,7 +225,6 @@ export function postsRequest(args: unknown): RouteRequest & { accountId: string;
     limit = a.limit;
   }
   if (a.include_metrics !== undefined && a.include_metrics !== null && typeof a.include_metrics !== 'boolean') refuse(tool, 'include_metrics must be true or false.');
-  const metrics = a.include_metrics === true;
   if (metrics && limit > POSTS_MAX_LIMIT_WITH_METRICS) refuse(tool, `with include_metrics the most posts is ${POSTS_MAX_LIMIT_WITH_METRICS} (a personal LinkedIn post with metrics can cost five provider calls).`);
   return {
     method: 'GET',
