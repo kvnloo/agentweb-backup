@@ -64,6 +64,29 @@ describe('emma_run_marketing_task when the wait runs out', () => {
     expect(mockMcpFetch.mock.calls.map((c) => c[0].path)).toEqual(['/api/agent-mode/sessions', GENERATE]);
   });
 
+  // ENG-3839: the session exists by then, and Emma may have done part of the work in it.
+  it.each([
+    ['a new session', {}, 'sess-new'],
+    ['the caller\'s own task_id', { task_id: 'sess-own' }, 'sess-own'],
+  ])('names %s when the turn fails, and is a failed call', async (_label, args, taskId) => {
+    if (taskId === 'sess-new') mockMcpFetch.mockResolvedValueOnce({ sessionId: 'sess-new' });
+    mockMcpFetch.mockRejectedValueOnce(new Error('API error (500): boom'));
+
+    const result: any = await run('emma_run_marketing_task', { goal: 'invite 20 traders', ...args });
+
+    expect(result.isError).toBe(true);
+    expect(sanitizePublicToolResult(result, 'emma_run_marketing_task').isError).toBe(true);
+    expect(decode('emma_run_marketing_task', result)).toEqual({ status: 'unconfirmed', task_id: taskId, completion_confirmed: false, error: 'API error (500): boom' });
+    expect(mockMcpFetch.mock.calls[mockMcpFetch.mock.calls.length - 1][0].path).toBe(GENERATE);
+  });
+
+  it('still throws when the session request fails, because nothing was made', async () => {
+    mockMcpFetch.mockRejectedValueOnce(new Error('API error (500): boom'));
+
+    await expect(run('emma_run_marketing_task', { goal: 'invite 20 traders' })).rejects.toThrow('API error (500): boom');
+    expect(mockMcpFetch).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the long-build wording when the route itself says it detached', async () => {
     mockMcpFetch
       .mockResolvedValueOnce({ sessionId: 'sess-new' })

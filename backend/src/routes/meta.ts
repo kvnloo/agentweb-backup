@@ -7,6 +7,7 @@ import { metaErrorForLog } from "../utils/metaReadErrorClass";
 import { ADSET_DELIVERY_FIELDS, CAMPAIGN_DELIVERY_FIELDS, extractDeliveryConfig } from "../utils/metaDeliveryConfig";
 import { sandboxManagementUrl } from "../services/sandboxManagementUrl";
 import { isEvaluationUser } from "../services/evaluationPolicy";
+import { CallerUrlBlockedError, CallerUrlTooLargeError, fetchCallerImage } from "../utils/callerUrlFetch";
 import { stampMetaImageUpload, stampMetaPublish } from "../services/creativeLineage";
 
 const router = express.Router();
@@ -753,8 +754,9 @@ router.post("/create-ad", async (req, res) => {
     
     // Download the image
     console.log("=== Downloading Image ===");
-    const imageResponse = await fetch(imageUrl);
-    const imageBuffer = await imageResponse.arrayBuffer();
+    const { buffer: imageBuffer } = await fetchCallerImage(imageUrl, { tool: 'meta_create_ad', userId }).catch((error: any) => {
+      throw error?.response?.status ? new Error(`Failed to download image from ${imageUrl}: ${error.response.status}`) : error;
+    });
     
     // Get file extension from URL for proper filename
     const urlParts = imageUrl.split('.');
@@ -788,7 +790,7 @@ router.post("/create-ad", async (req, res) => {
     }
     
     const filename = `ad_image.${finalExtension}`;
-    const imageBlob = new Blob([finalBuffer], { type: finalMimeType });
+    const imageBlob = new Blob([new Uint8Array(finalBuffer)], { type: finalMimeType });
     
     console.log("Image prepared for upload:", filename, "Size:", imageBlob.size, "bytes");
     
@@ -1002,7 +1004,7 @@ router.post("/create-ad", async (req, res) => {
     
     // Return the actual error message from Meta API
     const errorMessage = error.message || "Unknown error";
-    const statusCode = error.message?.includes('Graph API Error') || error.message?.includes('Creative API Error') || error.message?.includes('Image upload failed') ? 400 : 500;
+    const statusCode = error instanceof CallerUrlBlockedError || error instanceof CallerUrlTooLargeError || error.message?.includes('Graph API Error') || error.message?.includes('Creative API Error') || error.message?.includes('Image upload failed') || error.message?.includes('Failed to download image') ? 400 : 500;
     
     res.status(statusCode).json({ 
       message: errorMessage,

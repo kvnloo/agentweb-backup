@@ -18,6 +18,10 @@ const dynamodb = new AWS.DynamoDB.DocumentClient({
   },
 });
 
+/** The longest that making a key waits for the index to show it (ENG-3850). */
+const NEW_KEY_WAIT_MS = 2000;
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 export interface AgentApiKey {
   keyId: string;
   keyHash: string;
@@ -92,21 +96,42 @@ export class AgentApiKeyService {
     } });
 
     if (isEvaluationUser(userId)) await requireActiveEvaluation(userId);
+    await Promise.race([this.waitForIndex(keyHash), pause(NEW_KEY_WAIT_MS)]);
     return { rawKey, keyRecord };
+  }
+
+  /**
+   * ENG-3850: validateKey finds a key through KeyHashIndex, which DynamoDB updates a moment after the table. A caller that uses its new key
+   * at once was told that the key is not recognized. The key is stored by now, so a failure here is only logged.
+   */
+  private async waitForIndex(keyHash: string): Promise<void> {
+    const deadline = Date.now() + NEW_KEY_WAIT_MS;
+    try {
+      while (Date.now() < deadline) {
+        if ((await this.queryByHash(keyHash)).Items?.length) return;
+        await pause(50);
+      }
+    } catch (error) {
+      console.error("Error waiting for the new API key to be indexed:", error);
+    }
+  }
+
+  private queryByHash(keyHash: string) {
+    return dynamodb
+      .query({
+        TableName: this.tableName,
+        IndexName: "KeyHashIndex",
+        KeyConditionExpression: "keyHash = :keyHash",
+        ExpressionAttributeValues: { ":keyHash": keyHash },
+      })
+      .promise();
   }
 
   async validateKey(rawKey: string): Promise<AgentApiKey | null> {
     const keyHash = crypto.createHash("sha256").update(rawKey).digest("hex");
 
     try {
-      const result = await dynamodb
-        .query({
-          TableName: this.tableName,
-          IndexName: "KeyHashIndex",
-          KeyConditionExpression: "keyHash = :keyHash",
-          ExpressionAttributeValues: { ":keyHash": keyHash },
-        })
-        .promise();
+      const result = await this.queryByHash(keyHash);
 
       if (!Array.isArray(result.Items) || result.Items.length === 0) {
         return null;

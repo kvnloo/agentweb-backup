@@ -6,6 +6,7 @@ import { metaService } from '../services/metaService';
 import { getCachedPixels, setCachedPixels } from '../services/metaPixelsCache';
 import { sandboxManagementUrl } from '../services/sandboxManagementUrl';
 import { isEvaluationUser } from '../services/evaluationPolicy';
+import { fetchCallerImage } from '../utils/callerUrlFetch';
 import { stampMetaImageUpload, stampMetaPublish } from '../services/creativeLineage';
 import {
   getConnectedMetaAccountsList,
@@ -31,11 +32,10 @@ async function downloadAndPrepareImage(
   imageUrl: string,
   fallbackName = 'ad-image.jpg'
 ): Promise<{ buffer: Buffer; filename: string }> {
-  const response = await fetch(imageUrl);
-  if (!response.ok) {
-    throw new Error(`Failed to download image from ${imageUrl}: ${response.status}`);
-  }
-  let buffer = Buffer.from(await response.arrayBuffer());
+  // ENG-3863: the caller chooses this address, so it is fetched through the guard, which refuses private ones.
+  let { buffer } = await fetchCallerImage(imageUrl, { tool: 'meta_ad_image' }).catch((error: any) => {
+    throw error?.response?.status ? new Error(`Failed to download image from ${imageUrl}: ${error.response.status}`) : error;
+  });
 
   // Resolve filename from URL
   let filename = fallbackName;

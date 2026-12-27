@@ -84,7 +84,9 @@ describe('ENG-3732 reads', () => {
     [{ action: 'ESTIMATE_AUDIENCE', targeting_include: [GEO], targeting_exclude: [GEO] }],
     [{ action: 'GET_ANALYTICS', pivot: 'CAMPAIGN', time_granularity: 'ALL', start_date: '2026-12-01', end_date: '2026-12-02', fields: ['clicks'], campaign_group_ids: ['1'], campaign_ids: ['5'], creative_ids: ['6'] }],
   ])('still takes the LinkedIn read %j', async (args) => {
-    expect(await liRead(args)).toEqual({ error: null, asked: 1 });
+    const { error, asked } = await liRead(args);
+    expect(error).toBeNull();
+    expect(asked).toBeGreaterThan(0); // an id without a row is also looked up (ENG-3826)
   });
 
   it('refuses an argument the benchmark does not have, and takes its own', () => {

@@ -1,3 +1,135 @@
+## ENG-3870: the email of a task run opens only public addresses (2026-12-27)
+
+The email of a task run and the prompt of a task that is run again in a workflow downloaded the run's result files with a plain request. An address in Emma's reply could get into those files when `.amazonaws.com/` was anywhere in it, for example in the query. Now `amazonaws.com` has to be the host, and the three downloads go through `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request, and a file over 20 MB or slower than 30 seconds counts as a failed download.
+
+## ENG-3868: the PDF export only opens public addresses (2026-12-27)
+
+- HTML given to `renderHtmlToPdf` (`POST /api/files/export-pdf`, `convert_to_pdf`) could make Chrome open an address inside our own network, and the answer appeared in the PDF. Chrome now starts behind `utils/publicOnlyProxy.ts`, as the LinkedIn link preview does. The PDF is still made, without the refused part. A `url` that is internal, or redirects to an internal address, still fails with an error.
+- ENG-3869: Chrome behind that proxy gets `--webrtc-ip-handling-policy=disable_non_proxied_udp`, because WebRTC doesn't use the proxy and could send small UDP packets inside our network.
+
+## ENG-3867: book pictures and enrichment pages come from public addresses only (2026-12-27)
+
+The PDF export of a book (cover, and pictures in the text) and lead enrichment (the first two search results) now download through `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request. The export goes on without that picture and the enrichment without that page. A book picture over 40 MB, or slower than 30 seconds, is left out. Enrichment still reads the first 1 MB of a page, but skips a page over 20 MB. An inline picture written as `data:image/png; base64,...`, with a space, is decoded as base64 again.
+
+## ENG-3866: search_leads refuses a filter operator it doesn't know (2026-12-27)
+
+- With an operator such as `eq`, the answer was "Found 0 matching lead(s)", so the agent reported that no such leads exist. The call is now refused and names the operators that work. The same for `filters` that is not a list, which used to return the whole list.
+- A `limit` that isn't a number counts as not given (20 leads). Before, every match came back.
+- Over MCP, `search_leads` now lists the operators.
+
+## ENG-3865: LinkedIn posts open only public addresses (2026-12-27)
+
+The media of a LinkedIn post and the link preview of a post without media downloaded any address with a plain request. Both now go through `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request. A post with such a link is still published, with a title taken from the address. When a page can only be read with the headless browser, the browser is started behind `backend/src/utils/publicOnlyProxy.ts`, which connects to public addresses only, whatever the page does.
+
+## ENG-3863: brand logo and Meta ad picture downloads go through the URL guard (2026-12-27)
+
+The download and the check of a brand logo, and the picture of an ad created from the portal (`/api/meta/create-ad` and `/api/meta/v2`), used a plain request. They now use `fetchCallerImage`: an address that leads into our own network, directly or after a redirect, is refused without a request. `fetchCallerImage` also decodes inline `data:` pictures now, so its callers no longer do that themselves. `/api/meta/create-ad` no longer uploads the error page of a picture that is gone.
+
+## ENG-3859: generate_image over MCP can edit an image (2026-12-27)
+
+- An outside agent that passed `input_images` was asked to confirm, but the tool had no `confirm` input and the route dropped it, so it was asked again without end. `confirm` now goes from the tool through `/api/emma/generate-image` to the existing check. Only `true` counts.
+- The tool said `size` defaults to `auto`; it has always sent `1024x1024`, and now says so.
+
+## ENG-3862: publishing fetches the addresses it is given through the URL guard (2026-12-27)
+
+Publishing and repairing a blog article, the WordPress and Webflow picture steps, a YouTube post and the thumbnail of a LinkedIn link post downloaded any address with a plain request. They now use `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request. A YouTube video may be up to 1 GB and take up to 10 minutes to download; there was no limit before.
+
+## ENG-3860: image tools fetch the pictures they are given through the URL guard (2026-12-27)
+
+`generate_image` (`inputImages`, `logo_image`), `remove_c2pa_from_image` and `remove_image_background` downloaded any address with a plain request. An address that leads into our own network, directly or after a redirect, is now refused without a request, and so is a picture over 40 MB. The shared function is `fetchCallerImage` in `backend/src/utils/callerUrlFetch.ts`.
+
+## ENG-3850: a new API key works as soon as it is returned (2026-12-26)
+
+- The first call with a brand-new `aw_` key was sometimes answered 401 "Invalid API key" (4 times on 2026-12-26, all our own scripts). Most likely `KeyHashIndex`, which `validateKey` reads, was not updated yet.
+- `generateKey` now waits until the index shows the key, at most about 2 seconds. If the index stays behind or can't be read, the key is returned as before. Checking a key is unchanged.
+
+## ENG-3846: emma_create_gtm_plan says which phase is wrong (2026-12-26)
+
+- A phase or work item without a title is refused with its place, for example `phases[1]`, in the words the due date check already uses.
+- When a work item is refused, the answer names `phase_id` only if that phase is in the plan or was made by this call. Before, it gave back an unknown ID, and a retry with it failed the same way.
+
+## ENG-3840: emma_create_gtm_plan checks due dates and contacts (2026-12-26)
+
+- The tool stored any text as a due date, and the status report then showed "Invalid Date". A date sent as a number failed with a 500 after the plan was already made.
+- Due dates, contacts, titles and descriptions now go through `workItemBody` in `gtmTools.ts`, the function `manage_gtm_items` uses, before the first request is sent.
+
+## ENG-3839: a failed blog post or marketing task names what was already made (2026-12-26)
+
+- `emma_publish_blog_post` writes the article before it publishes. When the publish request failed, the agent got the error alone and would pay for a second article. The answer now has `preview_url`, `title`, `status: "unconfirmed"` and the reason, and the call still counts as failed.
+- `emma_run_marketing_task` does the same with `task_id` when the turn fails.
+- The outside publish gate still decides from the thrown error whether the same call may be made again. A tool attaches `made` to the error; the registry turns it into the answer.
+
+## ENG-3834: a stranger's HTML needs linear-time reading (2026-12-26)
+
+`emma_review_site` runs for any signed-in caller (and without an account once `MCP_ANONYMOUS_DISCOVERY` is on; it is off in production). It read up to 2 MB of any page with patterns such as `<[^>]+>` and `<h1[^>]*>([\s\S]*?)<\/h1>`.
+When the closing part is missing, each "<" scans to the end of the page: 2.4 s for 80,000 characters, and about 26 squared times that at 2 MB,
+with the event loop blocked. `backend/src/utils/linearHtml.ts` has forward scans that find the same matches. Use it for any HTML we didn't write.
+
+## ENG-3830: a campaign id sent as an ad or ad set id is refused (2026-12-26)
+
+- Meta archives, deletes, copies or updates whatever has the id. `meta_ads_delete` DELETE AD with a campaign's id gave the preview `DELETE AD "<campaign name>"`.
+- `readOwnedMetaNode` now also asks for a field the other two kinds don't have (`objective`, `campaign_id` + `bid_strategy`, `adset_id`). Meta answers "nonexisting field" for another kind, and that counts as not found.
+- An UPDATE asks the same when its target can't be read back. If that read fails too, the preview goes on as before.
+- AD COPY: a top-level `ad_set_id` is now the destination. It was dropped, so the copy landed in the ad's own ad set.
+
+## ENG-3829: emma_review_site counts a signed-in caller by user (2026-12-26)
+
+- The tool put everyone under the limits for callers without an account (5 an hour per address, 200 a day in total), so a signed-in user was refused after five reviews and told to connect an account.
+- A signed-in caller now goes through `CallGuard`, like the other Emma MCP tools: 60 reviews an hour per user, 5 at a time per user, 20 at a time per process. The counts are per server process. The texts are the guard's existing ones.
+- Callers without an account keep the limits and texts of ENG-1034.
+- `CallGuard` moved from `contentTools.ts` to `callGuard.ts` (no imports) and takes an optional number of parallel calls per caller; the other tools stay at one.
+
+## ENG-3831: a database error during the MCP sign-in is a server error (2026-12-26)
+
+- A refresh token that is sent twice within 60 seconds gets new tokens. If saving them failed, the error was swallowed and the whole sign-in was revoked. Now the call fails with a 500 and the client can try again.
+- In `replayGraceSuccessor` (`backend/src/mcp/oauth/oauthService.ts`), `null` means "revoke this sign-in". Never return it for a storage error.
+- `POST /oauth/register` answered a database error with a 400 and the AWS message. It now goes to the app's error handler.
+
+## ENG-3828: a credit note with more than 10 lines takes referral commission back (2026-12-26)
+
+- Stripe sends a credit note with at most 10 lines. A longer one ended as `unsafe: lines_truncated`, so the referrer kept commission on refunded money. `zomaReferralWebhook.ts` now reads the other lines first, as it already did for invoices.
+- If that read fails, the webhook answers 5xx and Stripe sends the event again. The referral program is off (`ZOMA_REFERRAL_ENABLED`).
+
+## ENG-3827: a voided credit note no longer takes referral commission back (2026-12-26)
+
+- Stripe repeats `credit_note.created` with the note's old state. If the note was voided in between, the repeat took the referrer's commission back for good. `onCreditNoteCreated` in `zomaReferralWebhook.ts` now reads the note's current state from Stripe first.
+- One more Stripe read per credit note on a Zoma invoice. If it fails, the webhook answers 5xx and Stripe sends the event again. The referral program is off (`ZOMA_REFERRAL_ENABLED`).
+
+## ENG-3826: LinkedIn Ads reads name ids that aren't in the ad account (2026-12-26)
+
+- For an unknown campaign, campaign group or creative, `linkedin_ads_read` answered as for one with nothing in it. It now looks up the requested ids that have no row (at most 10 per kind) and names those LinkedIn answers 404 for in `<kind>_ids_not_in_account`.
+- A lookup that fails otherwise never fails the read: reporting works on ad accounts LinkedIn hasn't enabled for the app, the lookups may not. Those ids are in `<kind>_ids_not_checked`.
+- Same idea as ENG-3821 (Google, YouTube) and ENG-3822 (X).
+
+## ENG-3823: AgentSuite, a rejection ends earlier approvals of the same task (2026-12-26)
+
+`authorizeTaskAction` took any approval that was still valid, so an approval kept counting after the person rejected a later request for the same task and action class. Now only approvals given after the last rejection count. Nothing calls the gate yet.
+
+## ENG-3822: an X Ads read names a campaign or line item that isn't in the account (2026-12-26)
+
+- X answers a list or stats read for an unknown id like one for an empty campaign: no rows, or metrics that are all null. `x_ads_read` now looks up the requested campaign and line item ids that came back without rows or numbers (`with_deleted=true`, `with_draft=true`), and names the ones X doesn't have in `campaign_ids_not_in_account` / `line_item_ids_not_in_account` and in `note`.
+- One extra X call, only when an id came back empty. If it fails, the read fails. If its list is cut off, nothing is called missing. Stats of promoted posts and funding instruments are not checked.
+
+## ENG-3821: Zoma says when a Google campaign or ad group isn't in the account (2026-12-26)
+
+- Google answers a list for an unknown campaign or ad group with the same empty list as for an empty one. When `google_ads_read` LIST (AD_GROUP, KEYWORD, AD, CAMPAIGN_CONVERSION_GOAL with a campaign) or `youtube_ads_read` (AD_GROUP LIST, AD LIST, REPORT with a campaign) gets no rows, it now asks Google whether the parent exists, and refuses with its name when it doesn't. A YouTube read of another campaign type says which type it is.
+- One extra Google call, only on an empty answer. If that call fails, the read is reported as failed. Emma's tools are unchanged.
+
+## ENG-3816: the catalog delete preview says when not everything was checked (2026-12-26)
+
+- `meta_catalog_delete` named the active campaigns and ad sets it found as if they were all of them, also when it had read only the first 500 of each or the first 100 product sets. The refusal and the preview now say that more can use the catalog, the number of product sets reads "at least 100", and a preview made after a full check no longer confirms a delete made without one.
+- The refusal of `meta_product_set_delete` says the same about ad sets; its preview already did.
+
+## ENG-3813: the Zoma scoreboard counts X and LinkedIn go-lives and pauses as such (2026-12-26)
+
+- X and LinkedIn turn delivery on and off with the actions ACTIVATE and PAUSE. `classifyZomaWrite` now reads them as approve and pause; before, both were counted as an edit. Rows recorded earlier are read the same way.
+- `goLiveApprovalsAwaitingProof` counts only Meta and Google (YouTube included), the platforms the first-ad check can read.
+
+## ENG-3817: editing a Google search ad keeps its pinned headlines (2026-12-26)
+
+- `google_ads_write` AD UPDATE sent all headlines (or descriptions) as plain text, which removed every pinned position, also from texts that stayed. `updateResponsiveSearchAdContent` now reads the ad first and sends the pin of each text that stays.
+- The preview names the pins that stay and those that go with their text. A pin that is missing on read-back is a MISMATCH.
+
 ## ENG-3814: from Databricks, promoting a post on a running X line item needs the user's approval (2026-12-26)
 
 - `needsDatabricksApproval` let every X CREATE through, but a `PROMOTED_TWEET` on an ACTIVE line item delivers at once. Now only campaign, line item and ad post creates pass; anything else needs the approval.
