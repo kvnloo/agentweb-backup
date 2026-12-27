@@ -31,6 +31,10 @@ const PREVIEW_BRANCH = 'draft/agentweb-preview';
 
 // ─── 1. Generate + deploy a live landing page ───────────────────────────────
 
+const CHECK_LATER =
+  'Check it later with get_deployment_status and that page_id (if your client does not list that tool, find it with ' +
+  'emma_search_tools), and do not create the page again.';
+
 mcpToolRegistry.register({
   name: 'emma_create_landing_page',
   requiresUserAccount: true,
@@ -38,7 +42,8 @@ mcpToolRegistry.register({
     name: 'emma_create_landing_page',
     description:
       'Generate and deploy a live landing page from a description, using this account\'s brand guidelines. Returns the live URL. ' +
-      'One call generates, waits for deployment to reach a terminal state, and returns a URL that resolves — never an intermediate id to poll with another tool. ' +
+      'One call generates the page and normally waits until it is deployed. ' +
+      `If the page is still being built, the answer has status "building" and the page_id instead of a URL. ${CHECK_LATER} ` +
       'Do NOT use this to tweak an existing page — write the change with update_landing_page_files, then preview and publish it with emma_edit_landing_page. ' +
       'A failed deploy is reported as failed with the reason, not as a URL.',
     inputSchema: {
@@ -82,6 +87,11 @@ mcpToolRegistry.register({
     });
     if (status?.status === 'deployed' && status?.deployedUrl) {
       return jsonResult({ status: 'deployed', url: status.deployedUrl, page_id: pageId, launch_readiness: status?.launchReadiness ?? null });
+    }
+    // ENG-3881: a call that reuses a page another call is already building returns before that build ends. In `generating` the page
+    // has not been pushed yet, so a build error there is of an older build of the site, not of this page.
+    if (status?.status === 'generating' || (status?.status === 'deploying' && status?.buildStatus !== 'error')) {
+      return jsonResult({ status: 'building', url: null, page_id: pageId, message: `The page is still being built. ${CHECK_LATER}` });
     }
     const reason =
       status?.buildError ??

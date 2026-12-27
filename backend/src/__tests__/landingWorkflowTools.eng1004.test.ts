@@ -97,6 +97,40 @@ describe('ENG-1004: emma_create_landing_page generates, waits, and returns a liv
     expect(JSON.stringify(body)).toMatch(/out of memory|build failed/i);
   });
 
+  it.each([
+    ['generating', { status: 'generating' }],
+    ['generating, while an older build of the same site had failed', { status: 'generating', buildStatus: 'error', buildError: 'old error' }],
+    ['deploying', { status: 'deploying', buildStatus: 'building', deployedUrl: 'https://not-live-yet.vercel.app' }],
+    ['deploying, its address not live yet', { status: 'deploying', buildStatus: 'route_not_live', deployedUrl: 'https://not-live-yet.vercel.app' }],
+  ])('a page that is still being built is not reported as failed (ENG-3881): %s', async (_label, answer) => {
+    mockMcpFetch
+      .mockResolvedValueOnce({ id: 'page-5', status: 'deploying' })
+      .mockResolvedValueOnce({ ...answer, launchReadiness: { ready: false, reasons: ['not deployed yet'] } });
+
+    const res: any = await tool('emma_create_landing_page').execute({ description: 'a launch page', name: 'Launch' }, CALLER);
+
+    expect(res.isError).toBeUndefined();
+    const body = JSON.parse(res.content[0].text);
+    expect(body).toEqual({ status: 'building', url: null, page_id: 'page-5', message: expect.stringContaining('get_deployment_status') });
+    expect(body.message).not.toMatch(/fail/i);
+    // The tool it names must be one an outside agent can call.
+    expect(tool('get_deployment_status').internalOnly).toBeFalsy();
+  });
+
+  it.each([
+    ['the build of a page being deployed failed', { status: 'deploying', buildStatus: 'error', buildError: 'type error in page.tsx' }, /type error in page\.tsx/],
+    ['the page itself is marked failed', { status: 'failed', buildStatus: 'success', launchReadiness: { ready: false, reasons: ['smoke test failed'] } }, /smoke test failed/],
+  ])('a build that failed is still a failed call with its reason (ENG-3881): %s', async (_label, answer, reason) => {
+    mockMcpFetch.mockResolvedValueOnce({ id: 'page-6', status: 'deploying' }).mockResolvedValueOnce(answer);
+
+    const res: any = await tool('emma_create_landing_page').execute({ description: 'a launch page', name: 'Launch' }, CALLER);
+
+    expect(res.isError).toBe(true);
+    const body = JSON.parse(res.content[0].text);
+    expect(body).toMatchObject({ status: 'failed', url: null, page_id: 'page-6' });
+    expect(body.error).toMatch(reason);
+  });
+
   it('sends prompt + name, the fields /generate requires', async () => {
     mockMcpFetch
       .mockResolvedValueOnce({ id: 'page-3', status: 'deploying' })

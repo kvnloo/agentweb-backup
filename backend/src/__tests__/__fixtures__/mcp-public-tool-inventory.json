@@ -1471,7 +1471,7 @@
   {
     "name": "emma_create_landing_page",
     "listed": true,
-    "description": "Generate and deploy a live landing page from a description, using this account's brand guidelines. Returns the live URL. One call generates, waits for deployment to reach a terminal state, and returns a URL that resolves — never an intermediate id to poll with another tool. Do NOT use this to tweak an existing page — write the change with update_landing_page_files, then preview and publish it with emma_edit_landing_page. A failed deploy is reported as failed with the reason, not as a URL.",
+    "description": "Generate and deploy a live landing page from a description, using this account's brand guidelines. Returns the live URL. One call generates the page and normally waits until it is deployed. If the page is still being built, the answer has status \"building\" and the page_id instead of a URL. Check it later with get_deployment_status and that page_id (if your client does not list that tool, find it with emma_search_tools), and do not create the page again. Do NOT use this to tweak an existing page — write the change with update_landing_page_files, then preview and publish it with emma_edit_landing_page. A failed deploy is reported as failed with the reason, not as a URL.",
     "inputSchema": {
       "type": "object",
       "properties": {
