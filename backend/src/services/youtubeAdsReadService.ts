@@ -22,6 +22,8 @@ export type YouTubeReportPreset = (typeof YOUTUBE_REPORT_PRESETS)[number];
 export const YOUTUBE_LIST_LIMIT = 200;
 /** Ad group rows the channel-label read asks for: up to this many ad groups per listed campaign, so a label never rests on a cut list. */
 export const YOUTUBE_CHANNEL_ROWS_LIMIT = YOUTUBE_LIST_LIMIT * 5;
+/** Video assets one query asks for; more are read in several queries. */
+const VIDEO_ASSETS_PER_QUERY = 50;
 /** Longest custom report range, in days. */
 export const YOUTUBE_REPORT_MAX_DAYS = 366;
 
@@ -100,10 +102,10 @@ export const youtubeQueries = {
     `SELECT ${AD_FIELDS} FROM ad_group_ad WHERE campaign.id = ${requireNumericId(campaignId, 'campaign_id')} ` +
     `AND campaign.advertising_channel_type IN (${TYPE_LIST}) AND ad_group_ad.status != 'REMOVED' ORDER BY ad_group_ad.ad.id LIMIT ${YOUTUBE_LIST_LIMIT}`,
 
-  /** Video assets by resource name (customers/<id>/assets/<id>), at most 50. */
+  /** Video assets by resource name (customers/<id>/assets/<id>), at most VIDEO_ASSETS_PER_QUERY. */
   videoAssets: (assetNames: string[]) => {
     const names = [...new Set(assetNames)];
-    if (!names.length || names.length > 50 || !names.every((n) => /^customers\/\d+\/assets\/\d+$/.test(n))) {
+    if (!names.length || names.length > VIDEO_ASSETS_PER_QUERY || !names.every((n) => /^customers\/\d+\/assets\/\d+$/.test(n))) {
       throw new MetaToolkitRefusal('Invalid video asset list.');
     }
     return 'SELECT asset.resource_name, asset.youtube_video_asset.youtube_video_id, asset.youtube_video_asset.youtube_video_title, ' +
@@ -303,10 +305,12 @@ function adVideoAssetNames(row: any): string[] {
 }
 
 async function readVideoAssets(src: YouTubeAdsSource, adRows: any[]) {
-  const names = [...new Set(adRows.flatMap(adVideoAssetNames))].slice(0, 50);
+  const names = [...new Set(adRows.flatMap(adVideoAssetNames))];
   const assets = new Map<string, { youtube_video_id: string | null; title: string | null; approval: string | null; review: string | null }>();
-  if (!names.length) return assets;
-  for (const r of await src.query(youtubeQueries.videoAssets(names))) {
+  // ENG-3911: every video is read. One left out would hide a disapproval from the delivery diagnosis.
+  const batches: string[][] = [];
+  for (let i = 0; i < names.length; i += VIDEO_ASSETS_PER_QUERY) batches.push(names.slice(i, i + VIDEO_ASSETS_PER_QUERY));
+  for (const r of (await Promise.all(batches.map((batch) => src.query(youtubeQueries.videoAssets(batch))))).flat()) {
     assets.set(String(r.asset?.resourceName), {
       youtube_video_id: r.asset?.youtubeVideoAsset?.youtubeVideoId ?? null,
       title: r.asset?.youtubeVideoAsset?.youtubeVideoTitle ?? null,
