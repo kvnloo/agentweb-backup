@@ -26,6 +26,7 @@ import { mcpFetch } from './httpClient';
 import { ctx, jsonResult } from './toolHelpers';
 import { exactArgs } from './memoryTools';
 import { CallGuard, requireOk } from './contentTools';
+import { totalOrMore } from './googleCalendarReadTools';
 import {
   checkArgs,
   LUMA_CURSOR_RE,
@@ -244,7 +245,7 @@ mcpToolRegistry.register({
     const result = await call(tool, context, body);
     const all: unknown[] = Array.isArray(result.meetings) ? result.meetings : [];
     const meetings = all.slice(0, absent(limit) ? MAX_MEETINGS : (limit as number)).map(shapeMeeting);
-    return jsonResult(fit({ total: all.length }, 'meetings', meetings,
+    return jsonResult(fit(totalOrMore(result, all.length), 'meetings', meetings,
       () => ({ truncated_note: 'Not every meeting fit in one answer: narrow created_after / created_before to see the rest.' })));
   },
 });
