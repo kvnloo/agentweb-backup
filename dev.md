@@ -1,3 +1,13 @@
+## ENG-3884: emma_create_landing_page gives the real reason a page failed (2026-12-27)
+
+- The reason is now the generation's `errorMessage`, else the build error, else the deployment status. Launch readiness (for example missing tracking) is no longer given as the reason, and the error is never empty.
+- `emma_edit_landing_page` marks its two answers for a publish right withdrawn during the call with `isError`.
+
+## ENG-3883: search_leads no longer says "more remain" after the last matching lead (2026-12-27)
+
+- When the limit is reached, `searchLeads` checks the rest of the page it already read. If nothing there matches and there is no further page or list, the answer is "Found N matching lead(s)" without a cursor. No extra read.
+- With a further page or list it still says "more remain" without looking there, so the last page can still be empty for lists of more than 200 leads.
+
 ## ENG-3880: an answer with success: false is a failed call for outside agents (2026-12-27)
 
 - Most Emma tools put a refusal only in the text (`{"success": false}`, or only `{"error": "..."}`), so over MCP the call counted as successful. `mcpServerCore.ts` now adds `isError: true` for API key and OAuth callers. The text is the same, and Emma's own calls are unchanged.
