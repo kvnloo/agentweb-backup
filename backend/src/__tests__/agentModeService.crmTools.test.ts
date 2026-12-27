@@ -509,32 +509,12 @@ describe('AgentModeService - CRM Tools', () => {
       expect(result.leads.map((l: any) => l.leadId).sort()).toEqual(['lead-1', 'lead-2']);
     });
 
-    it("'in' with an empty array matches no leads", async () => {
-      mockCrmDb.getLeadListById.mockResolvedValue(mockList as any);
-      mockCrmDb.getLeadsByListId.mockResolvedValue({
-        items: [mockLead],
-        lastEvaluatedKey: undefined,
-      } as any);
+    // ENG-3872: not_in [] matched every lead and in "Acme Corp" none, so both gave a wrong answer without an error
+    it.each([['in', []], ['in', 'Acme Corp'], ['not_in', []], ['not_in', 'Acme Corp']])('%s with %j is refused, it is not a list with a value', async (operator, value) => {
+      const result = await service.searchLeads(listId, [{ field: 'company', operator, value }], userId);
 
-      const result = await service.searchLeads(listId, [
-        { field: 'company', operator: 'in', value: [] },
-      ], userId);
-
-      expect(result.leads).toHaveLength(0);
-    });
-
-    it("'in' with a non-array value matches no leads (malformed filter, fail safe)", async () => {
-      mockCrmDb.getLeadListById.mockResolvedValue(mockList as any);
-      mockCrmDb.getLeadsByListId.mockResolvedValue({
-        items: [mockLead],
-        lastEvaluatedKey: undefined,
-      } as any);
-
-      const result = await service.searchLeads(listId, [
-        { field: 'company', operator: 'in', value: 'Acme Corp' as any },
-      ], userId);
-
-      expect(result.leads).toHaveLength(0);
+      expect(result).toMatchObject({ success: false, message: 'Nothing was searched' });
+      expect(result.error).toContain('must be a list');
     });
 
     it("should filter by 'not_in' operator (negation of in)", async () => {
@@ -552,20 +532,6 @@ describe('AgentModeService - CRM Tools', () => {
 
       expect(result.leads).toHaveLength(1);
       expect(result.leads[0].leadId).toBe('lead-2');
-    });
-
-    it("'not_in' with empty array matches ALL leads (exclude list is empty)", async () => {
-      mockCrmDb.getLeadListById.mockResolvedValue(mockList as any);
-      mockCrmDb.getLeadsByListId.mockResolvedValue({
-        items: [mockLead, { ...mockLead, leadId: 'lead-2', company: 'Other' }],
-        lastEvaluatedKey: undefined,
-      } as any);
-
-      const result = await service.searchLeads(listId, [
-        { field: 'company', operator: 'not_in', value: [] },
-      ], userId);
-
-      expect(result.leads).toHaveLength(2);
     });
 
     it("'in' works on customFields too (industry in [SaaS, Tech])", async () => {

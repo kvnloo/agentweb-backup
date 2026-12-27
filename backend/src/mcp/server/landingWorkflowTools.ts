@@ -70,7 +70,7 @@ mcpToolRegistry.register({
     });
     const pageId = generated?.id;
     if (!pageId) {
-      return jsonResult({ status: 'failed', url: null, error: 'Generation did not return a page id.' });
+      return { ...jsonResult({ status: 'failed', url: null, error: 'Generation did not return a page id.' }), isError: true };
     }
     // The job is generate → confirm deployment succeeded → return a URL the
     // caller can actually open. The status check happens inside this call so
@@ -87,7 +87,7 @@ mcpToolRegistry.register({
       status?.buildError ??
       (Array.isArray(status?.launchReadiness?.reasons) ? status.launchReadiness.reasons.join('; ') : null) ??
       `deployment status: ${status?.status ?? 'unknown'}`;
-    return jsonResult({ status: 'failed', url: null, page_id: pageId, error: reason });
+    return { ...jsonResult({ status: 'failed', url: null, page_id: pageId, error: reason }), isError: true };
   },
 });
 
@@ -146,12 +146,12 @@ mcpToolRegistry.register({
     // draft branch, so a publish afterwards would put live whatever else the draft held, without the change.
     // Checked before the revert too: a call carrying both says two things, and one of them changes the live page.
     if (String(args?.instructions ?? '').trim() !== '') {
-      return jsonResult({
+      return { ...jsonResult({
         status: 'failed',
         published: false,
         page_id: pageId ?? null,
         error: `This tool cannot write edits, so nothing was changed or published. To undo a publish, send revert_last_publish without instructions. ${HOW_TO_EDIT}`,
-      });
+      }), isError: true };
     }
     if (args?.revert_last_publish === true) {
       const withdrawn = await publishWithdrawnMidFlight(context);
