@@ -2,6 +2,7 @@ import axios from 'axios';
 import { INTEGRATION_CONFIG } from '../config/integrations';
 import { buildUtmSpec, mergeUtmIntoUrl, readUtmKeys } from '../utils/adUtm';
 import { currentLinkedInRequestTimeout } from './linkedInRequestTimeout';
+import { canonicalTargetingFacet } from './linkedInTargetingFacets';
 
 const LI_API_BASE = 'https://api.linkedin.com';
 const LI_API_VERSION = INTEGRATION_CONFIG.linkedinAds.apiVersion;
@@ -655,7 +656,8 @@ export async function getCampaign(
 function mergeFacets(clauses: Array<Record<string, any>>): Record<string, any> {
   const merged: Record<string, any> = {};
   for (const clause of clauses) {
-    for (const [facet, values] of Object.entries(clause ?? {})) {
+    for (const [name, values] of Object.entries(clause ?? {})) {
+      const facet = canonicalTargetingFacet(name);
       merged[facet] = facet in merged ? [...new Set([].concat(merged[facet], values))] : values;
     }
   }
@@ -686,7 +688,7 @@ function buildTargetingCriteria(
   const tc: any = {
     include: {
       and: include.map(({ facet_urn, values }) => ({
-        or: { [facet_urn]: values },
+        or: { [canonicalTargetingFacet(facet_urn)]: values },
       })),
     },
   };
@@ -703,7 +705,7 @@ function normalizeOrClause(or: any): Record<string, any> {
   if (Array.isArray(or)) {
     return mergeFacets(or);
   }
-  return or;
+  return isPlainObject(or) ? mergeFacets([or]) : or;
 }
 
 function normalizeTargetingCriteria(tc: any): any {
@@ -1533,11 +1535,7 @@ export async function searchTargetingEntities(
     return { success: false, error: 'TARGETING SEARCH requires facet_urn' };
   }
 
-  // Normalize common facet URN aliases
-  const FACET_ALIASES: Record<string, string> = {
-    'urn:li:adTargetingFacet:jobTitles': 'urn:li:adTargetingFacet:titles',
-  };
-  const facetUrn = FACET_ALIASES[params.facet_urn] || params.facet_urn;
+  const facetUrn = canonicalTargetingFacet(params.facet_urn);
   const encodedFacet = encodeURIComponent(facetUrn);
   let path: string;
 
@@ -1546,10 +1544,10 @@ export async function searchTargetingEntities(
     'urn:li:adTargetingFacet:staffCountRanges',
     'urn:li:adTargetingFacet:seniorities',
     'urn:li:adTargetingFacet:industries',
-    'urn:li:adTargetingFacet:functions',
+    'urn:li:adTargetingFacet:jobFunctions',
   ];
 
-  const supportsTypeahead = !TYPEAHEAD_UNSUPPORTED_FACETS.includes(params.facet_urn);
+  const supportsTypeahead = !TYPEAHEAD_UNSUPPORTED_FACETS.includes(facetUrn);
 
   if (params.query && supportsTypeahead) {
     // Typeahead search within a facet

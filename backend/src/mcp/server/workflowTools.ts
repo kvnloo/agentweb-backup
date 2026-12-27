@@ -37,6 +37,8 @@ import { sendEmmaTurn } from './emmaTurnCall';
 import { ctx, jsonResult, unconfirmedResult } from './toolHelpers';
 import { resolveClientScopedContext } from './adminClientScope';
 import { withoutSignedStorageLinks } from './knowledgeBaseParams';
+import { chatUrl } from '../../utils/chatUrl';
+import { isPersonOnlyItem } from '../../services/personOnlyApprovals';
 
 /**
  * Read one profile section.
@@ -177,16 +179,17 @@ mcpToolRegistry.register({
     //
     // ENG-1635/1644 (ask_user_question retirement): pendingUserQuestion is
     // legacy-only now — ask_user_question and the Meta objective gate build a
-    // single-item pendingApprovalDeck instead. Check both; scoped narrowly to
-    // a deck-of-one (single item, not a Meta write) — the same scope
-    // resolveAwaitingUserQuestion uses server-side — a genuine multi-item
-    // present_question_deck or a write-deck always needs a live interactive
-    // human and isn't something this synchronous status check resolves either
-    // way.
+    // single-item pendingApprovalDeck instead. Only such a deck-of-one (single
+    // item, not a Meta write or another card only a person may approve) can be
+    // answered with emma_answer_question_deck. ENG-3891: any other open deck, or
+    // a work plan that waits for details, still needs somebody, so it is not
+    // "complete" — also when an earlier turn of a continued task opened it.
     // PR2: pendingUserQuestion is dead — nothing populates it anymore
     // (updateSessionAskUserQuestion, its only writer, is deleted), so the
     // deck-of-one slot below is the only thing this check needs to look at.
     let pendingDeck: any = null;
+    let waitsForPerson = false;
+    let waitsForPlanInput = false;
     let confirmationFailed = false;
     if (!stillBuilding) {
       try {
@@ -196,9 +199,12 @@ mcpToolRegistry.register({
           context: ctx(context),
         });
         const deck = session?.pendingApprovalDeck;
-        if (deck?.status === 'awaiting' && Array.isArray(deck.items) && deck.items.length === 1 && !deck.items[0]?.metaWriteManifestDigest) {
-          pendingDeck = deck;
+        if (deck?.status === 'awaiting') {
+          const only = Array.isArray(deck.items) && deck.items.length === 1 ? deck.items[0] : null;
+          if (only && !only.metaWriteManifestDigest && !isPersonOnlyItem(only)) pendingDeck = deck;
+          else waitsForPerson = true;
         }
+        waitsForPlanInput = session?.pendingWorkPlanInput?.status === 'awaiting';
       } catch {
         // The turn succeeded, so the result is real and worth returning — but a
         // failed check is NOT a negative result. Swallowing it to `pending =
@@ -215,7 +221,8 @@ mcpToolRegistry.register({
     // still be blocked on their answer — the exact failure this confirmation
     // step exists to prevent. An unconfirmed turn gets its own non-terminal
     // status so the contract and the flag cannot disagree.
-    const status = pendingDeck
+    const waiting = Boolean(pendingDeck) || waitsForPerson || waitsForPlanInput;
+    const status = waiting
       ? 'awaiting_input'
       : stillBuilding
         ? 'running'
@@ -230,7 +237,7 @@ mcpToolRegistry.register({
       // Confirmed only when we actually verified it: a synchronous return IS
       // the completion signal, but only once the session read has ruled out a
       // blocking question. A failed check is not a negative result.
-      completion_confirmed: !stillBuilding && !confirmationFailed,
+      completion_confirmed: !stillBuilding && !confirmationFailed && !waitsForPerson && !waitsForPlanInput,
       result: data?.content ?? data?.message ?? null,
       // PR2: always null now — kept in the response shape (not removed) so an
       // existing MCP client's destructuring/type expectations don't break.
@@ -239,6 +246,10 @@ mcpToolRegistry.register({
       awaiting_question_deck: pendingDeck ?? null,
       next: pendingDeck
         ? 'Emma is waiting on an answer. Use emma_answer_question_deck — a plain message abandons the question.'
+        : waitsForPerson
+          ? `Emma is waiting for a person to answer a card in AgentWeb. Ask the user to open ${chatUrl(taskId)} and choose on the card there. Do not answer it with a plain message.`
+        : waitsForPlanInput
+          ? 'Emma is waiting for details for the work plan. Call emma_get_session with session_id set to this task_id, then answer its pendingWorkPlanInput with emma_answer_work_plan_input.'
         : data?.waitTimedOut === true
           ? 'Emma may still be working on this goal. Do not call this tool again for it: that could repeat actions already taken. Call emma_get_session with session_id set to this task_id until her reply appears; isGenerating false with no new reply does not mean the work finished. A question deck waiting there is answered with emma_answer_question_deck.'
         : stillBuilding

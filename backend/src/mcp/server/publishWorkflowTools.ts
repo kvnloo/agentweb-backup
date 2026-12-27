@@ -246,6 +246,8 @@ mcpToolRegistry.register({
     for (const [source, target] of Object.entries({ next_run_time: 'nextRunTime', timezone: 'timezone', email_notifications: 'emailNotifications', required_function_calls: 'requiredFunctionCalls', variable_values: 'variableValues' })) {
       if (args[source] !== undefined) body[target] = args[source];
     }
+    // ENG-3892: the route takes a bare [] for "not set" and emails the caller, so an empty list has to say that it is meant (as in manage_scheduled_chat).
+    if (Array.isArray(args.email_notifications) && args.email_notifications.length === 0) body.emailNotificationsOptOut = true;
     const schedule: any = await mcpFetch({ method: 'POST', path: '/api/agent-mode/scheduled-chats', context: ctx(context), body });
     if (!text(schedule?.scheduleId)) return failed('Schedule creation did not return a schedule ID.', { result: schedule });
     return jsonResult({ ...schedule, schedule_id: schedule.scheduleId });
