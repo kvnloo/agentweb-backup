@@ -22,7 +22,7 @@ export function callerUrlFetchViaAxiosMock() {
     ...actual,
     fetchCallerUrlBuffer: jest.fn(async (url: string, opts: { timeoutMs?: number }) => {
       const response: any = await (axios as any).get(url, { responseType: 'arraybuffer', timeout: opts?.timeoutMs });
-      return { buffer: asBuffer(response?.data), contentType: '', finalUrl: url };
+      return { buffer: asBuffer(response?.data), contentType: response?.headers?.['content-type'] ?? '', finalUrl: url };
     }),
     fetchCallerUrlText: jest.fn(async (url: string, opts: { timeoutMs?: number }) => {
       const response: any = await (axios as any).get(url, { responseType: 'arraybuffer', timeout: opts?.timeoutMs });
