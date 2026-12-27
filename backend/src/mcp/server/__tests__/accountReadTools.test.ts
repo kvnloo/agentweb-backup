@@ -74,6 +74,8 @@ describe('list_connected_account_posts request', () => {
       expect(r.normalized.limit).toBe(5); // the allowance is charged from this
       expect(postsRequest({ account_id: 'a', limit, include_metrics: false }).query!.limit).toBe('10');
     }
+    expect(() => postsRequest({ account_id: 'a', limit: 0, include_metrics: true })).toThrow(/\(default 5\)/);
+    expect(() => postsRequest({ account_id: 'a', limit: 0 })).toThrow(/\(default 10\)/);
   });
   it('force_reload and every identity argument are refused by name', () => {
     for (const extra of ['force_reload', 'userId', 'user_id', 'client_id', 'orgId', 'platform']) {

@@ -220,7 +220,7 @@ export function postsRequest(args: unknown): RouteRequest & { accountId: string;
   let limit = metrics ? POSTS_MAX_LIMIT_WITH_METRICS : POSTS_DEFAULT_LIMIT;
   if (a.limit !== undefined && a.limit !== null) {
     if (typeof a.limit !== 'number' || !Number.isInteger(a.limit) || a.limit < 1 || a.limit > POSTS_MAX_LIMIT) {
-      refuse(tool, `limit must be a whole number from 1 to ${POSTS_MAX_LIMIT} (default ${POSTS_DEFAULT_LIMIT}).`);
+      refuse(tool, `limit must be a whole number from 1 to ${POSTS_MAX_LIMIT} (default ${limit}).`);
     }
     limit = a.limit;
   }
