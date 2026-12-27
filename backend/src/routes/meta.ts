@@ -753,7 +753,9 @@ router.post("/create-ad", async (req, res) => {
     
     // Download the image
     console.log("=== Downloading Image ===");
-    const { buffer: imageBuffer } = await fetchCallerImage(imageUrl, { tool: 'meta_create_ad', userId });
+    const { buffer: imageBuffer } = await fetchCallerImage(imageUrl, { tool: 'meta_create_ad', userId }).catch((error: any) => {
+      throw error?.response?.status ? new Error(`Failed to download image from ${imageUrl}: ${error.response.status}`) : error;
+    });
     
     // Get file extension from URL for proper filename
     const urlParts = imageUrl.split('.');
@@ -1001,7 +1003,7 @@ router.post("/create-ad", async (req, res) => {
     
     // Return the actual error message from Meta API
     const errorMessage = error.message || "Unknown error";
-    const statusCode = error instanceof CallerUrlBlockedError || error instanceof CallerUrlTooLargeError || error.message?.includes('Graph API Error') || error.message?.includes('Creative API Error') || error.message?.includes('Image upload failed') ? 400 : 500;
+    const statusCode = error instanceof CallerUrlBlockedError || error instanceof CallerUrlTooLargeError || error.message?.includes('Graph API Error') || error.message?.includes('Creative API Error') || error.message?.includes('Image upload failed') || error.message?.includes('Failed to download image') ? 400 : 500;
     
     res.status(statusCode).json({ 
       message: errorMessage,

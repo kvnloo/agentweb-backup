@@ -130,6 +130,19 @@ export async function openCallerUrlStream(
   );
 }
 
+/** Decodes %XX in place, byte by byte: String.replace with a callback runs out of memory on a body of 50 MB. */
+function percentDecode(bytes: Buffer): Buffer {
+  const hex = (c: number) => (c >= 48 && c <= 57 ? c - 48 : (c | 32) >= 97 && (c | 32) <= 102 ? (c | 32) - 87 : -1);
+  let end = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    const high = bytes[i] === 37 && i + 2 < bytes.length ? hex(bytes[i + 1]) : -1;
+    const low = high >= 0 ? hex(bytes[i + 2]) : -1;
+    if (low >= 0) i += 2;
+    bytes[end++] = low >= 0 ? high * 16 + low : bytes[i];
+  }
+  return bytes.subarray(0, end);
+}
+
 /**
  * A picture an image tool was given. Some hosts (Wikimedia) refuse the HTTP client's own user agent, so this sends the one the image
  * tools have always sent. An inline picture (data:) holds its bytes itself, so it is decoded and nothing is requested.
@@ -142,8 +155,8 @@ export async function fetchCallerImage(
   if (inline) {
     const body = rawUrl.slice(inline[0].length);
     // Percent escapes stand for bytes, not for characters: a picture written that way isn't valid UTF-8.
-    const bytes = Buffer.from(body, 'utf8').toString('latin1').replace(/%([0-9a-f]{2})/gi, (_match, hex) => String.fromCharCode(parseInt(hex, 16)));
-    const buffer = Buffer.from(bytes, /;base64$/i.test(inline[2]) ? 'base64' : 'latin1');
+    const bytes = percentDecode(Buffer.from(body, 'utf8'));
+    const buffer = /;base64$/i.test(inline[2]) ? Buffer.from(bytes.toString('latin1'), 'base64') : bytes;
     if (buffer.length > DEFAULT_MAX_IMAGE_BYTES) throw new CallerUrlTooLargeError(DEFAULT_MAX_IMAGE_BYTES);
     return { buffer, contentType: inline[1].toLowerCase(), finalUrl: rawUrl };
   }

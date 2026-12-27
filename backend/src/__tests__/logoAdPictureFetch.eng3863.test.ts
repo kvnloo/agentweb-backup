@@ -117,10 +117,22 @@ it('decodes the ways a data: picture can be written, and refuses one without a c
   expect(Date.now() - started).toBeLessThan(1000);
 });
 
+it('decodes a 50 MB percent-escaped picture without running out of time or memory', async () => {
+  const count = Math.floor((50 * 1024 * 1024) / 3);
+  const started = Date.now();
+  const { buffer } = await fetchCallerImage(`data:image/png,${'%41'.repeat(count)}`, { tool: 't' });
+  expect(Date.now() - started).toBeLessThan(5000);
+  expect([buffer.length, buffer[0], buffer[count - 1]]).toEqual([count, 0x41, 0x41]);
+  // An escape that is cut off or isn't hex stays as it is.
+  expect((await fetchCallerImage('data:image/png,%4g%zz%41%4', { tool: 't' })).buffer.toString()).toBe('%4g%zzA%4');
+});
+
 it('hands a public ad picture to Meta, and names the status of one that is gone', async () => {
   (metaService.uploadImage as jest.Mock).mockResolvedValue({ hash: 'h' });
   await viaV2('https://example.com/ad.png');
   expect(metaService.uploadImage).toHaveBeenCalledWith('1', 't', 'ad.png', PNG);
   mockGet.mockRejectedValueOnce(Object.assign(new Error('x'), { response: { status: 404 } }));
   expect(await viaV2('https://example.com/ad.png')).toEqual([400, 'Failed to download image from https://example.com/ad.png: 404']);
+  mockGet.mockRejectedValueOnce(Object.assign(new Error('x'), { response: { status: 404 } }));
+  expect(await viaV1('https://example.com/ad.png')).toEqual([400, 'Failed to download image from https://example.com/ad.png: 404']);
 });
