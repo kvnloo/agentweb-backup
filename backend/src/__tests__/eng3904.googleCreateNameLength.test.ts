@@ -60,6 +60,10 @@ describe('ENG-3904 google_ads_write CREATE and the length of the name', () => {
     await expect(run({ entity_type, name: 'n'.repeat(max), ...rest }).result).resolves.toMatchObject({ status: 'PREVIEW', preview_token: expect.any(String) });
   });
 
+  it.each(CASES)('%s: a trailing space counts, because it is sent too', async (entity_type, max, rest) => {
+    await expect(run({ entity_type, name: `${'n'.repeat(max)} `, ...rest }).result).rejects.toThrow(`at most ${max} characters`);
+  });
+
   it.each(CASES)('%s: an empty name keeps its own sentence', async (entity_type, _max, rest) => {
     await expect(run({ entity_type, name: ' ', ...rest }).result).rejects.toThrow(`${entity_type} CREATE requires name.`);
   });

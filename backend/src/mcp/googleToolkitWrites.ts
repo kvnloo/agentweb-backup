@@ -486,7 +486,7 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
     return args[field] as string;
   };
   /** ENG-3904: Google refuses a longer name, on a new object as on a rename. */
-  const nameFits = (max = 255, count = chars) => need(nonBlank(args.name) && count(args.name.trim()) <= max, `name must be a non-empty string of at most ${max} characters.`);
+  const nameFits = (name: unknown = args.name, max = 255, count = chars) => need(nonBlank(name) && count(name) <= max, `name must be a non-empty string of at most ${max} characters.`);
   const createdPaused = () => {
     if (args.status !== undefined && args.status !== 'PAUSED') {
       throw new MetaToolkitRefusal('New campaigns, ad groups, keywords, ads and asset groups are always created PAUSED. Create it paused first, then enable it with a separate UPDATE status=ENABLED preview and approval.');
@@ -566,7 +566,7 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
       else expectedEdit.displayNetwork = args[key];
     }
     if (args.name !== undefined) {
-      nameFits();
+      nameFits(typeof args.name === 'string' ? args.name.trim() : args.name);
       dispatchArgs.name = expectedEdit.name = (args.name as string).trim();
     }
     if (args.cpc_bid !== undefined) dispatchArgs.cpc_bid_micros = expectedEdit.cpcBidMicros = positiveMicros(args.cpc_bid, currency, 'cpc_bid');
@@ -750,7 +750,7 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
       createdPaused();
       need(nonBlank(args.name), 'ASSET_GROUP CREATE requires name.');
       // Google's limit here is 128, with no mention of double-width characters.
-      nameFits(128, (v) => [...v].length);
+      nameFits(args.name, 128, (v) => [...v].length);
       const campaign = resource('campaign', 'campaign_resource_name');
       const descriptions = texts('descriptions', GOOGLE_TEXT_LIMITS.pmaxDescriptions);
       need(descriptions.some((d) => chars(d) <= 60), 'Performance Max needs at least one description of 60 characters or fewer.');
