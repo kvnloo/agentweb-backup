@@ -1,3 +1,21 @@
+## ENG-3911: YouTube Ads reads look up every video (2026-12-27)
+
+`readVideoAssets` stopped at the first 50 different videos of a campaign, so the ad list had empty fields for the rest and `DIAGNOSE` missed a disapproved one. It now reads them in groups of 50. One failed group fails the whole read.
+
+## ENG-3905: a LinkedIn audience estimate without a list is a failed read (2026-12-27)
+
+`linkedin_ads_read` `ESTIMATE_AUDIENCE` goes through `listStep` like the other list reads (ENG-3552), so an answer without `elements` is an error instead of `success: true`.
+
+## ENG-3904: a name that is too long is refused before the preview of a new Google object (2026-12-27)
+
+`google_ads_write` `CREATE` checks the name like a rename does: at most 255 characters for a budget, campaign or ad group, 128 for an asset group (Google's own limits; `nameFits` in `mcp/googleToolkitWrites.ts`).
+
+## ENG-3902: an empty goal or message is refused before Emma starts (2026-12-27)
+
+- `emma_run_marketing_task` made the chat first and only then sent the goal. The chat route refuses `''`, so the answer was "unconfirmed" with an empty chat's id.
+- The route's check is `!userMessage`: text of only spaces passes and starts a real turn, which uses the customer's allowance.
+- Both tools now check their text first (`requireTurnText` in `emmaTurnCall.ts`). Only spaces together with `media_urls` still goes through, because the route needs some text to accept an image.
+
 ## ENG-3900: a tool's own default must pass its own checks (2026-12-27)
 
 `list_connected_account_posts` filled in `limit` 10 and then refused it when `include_metrics` was true, because metrics allow at most 5 posts. The default is now 5 with metrics. When one argument lowers the limit of another, test the call that leaves the second one out.
