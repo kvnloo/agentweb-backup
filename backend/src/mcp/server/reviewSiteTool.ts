@@ -134,8 +134,9 @@ export function analyseHtml(source: string, url: string, finalUrl: string): Site
   if (ctas.length === 0) conversionBlockers.push('No clear call to action (e.g. "Get started", "Book a demo") found.');
   else strengths.push(`Calls to action found: ${Array.from(new Set(ctas)).slice(0, 4).map(c => `"${c}"`).join(', ')}.`);
 
-  // Forms and booking widgets are often put in the page by a script, so this looks at the scripts too.
-  if (!/<form[\s>]/i.test(source) && !/(calendly|hubspot|typeform|mailto:)/i.test(source)) {
+  // Forms and booking widgets are often put in the page by a script, so this looks at the scripts too, but not at comments.
+  const withScripts = withoutUnseen(source, { keepScripts: true });
+  if (!/<form[\s>]/i.test(withScripts) && !/(calendly|hubspot|hsforms|hbspt|typeform|mailto:)/i.test(withScripts)) {
     conversionBlockers.push('No form, booking widget, or email link: there is no on-page way to capture a lead.');
   }
   if (!SOCIAL_PROOF.test(body)) {

@@ -42,28 +42,45 @@ export function* htmlBlocks(html: string, ...tags: string[]): Generator<HtmlBloc
 }
 
 /**
- * `html` without what a visitor never sees: comments, scripts and styles, in the order a browser meets them, so `<!--` inside a script is
- * not a comment. One without an end stays, because removing it would hide the rest of the page (ENG-3854).
+ * `html` without what a visitor never sees: comments, scripts and styles, in the order a browser meets them. `<!--` inside a script, a title,
+ * a text box or a quoted attribute is not a comment. One without an end stays, because removing it would hide the rest of the page (ENG-3854).
  */
-export function withoutUnseen(html: string): string {
+export function withoutUnseen(html: string, { keepScripts = false } = {}): string {
   const lower = asciiLower(html);
-  const open = /<(?:!--|(script|style)(?=[\s/>]))/g;
+  const open = /<(?:!--|(script|style|title|textarea)(?=[\s/>])|\/?[a-z])/g;
   const neverClosed = new Set<string>();
+  const openQuotes = new Set<string>();
   let out = '';
   let from = 0;
   for (let m = open.exec(lower); m; m = open.exec(lower)) {
-    const close = m[1] ? `</${m[1]}>` : '-->';
-    if (neverClosed.has(close)) continue;
-    // `<!-->` is a whole comment, so its end may start two characters after its start.
-    const inner = m[1] ? lower.indexOf('>', open.lastIndex) : m.index + 2;
-    const at = inner < 0 ? -1 : lower.indexOf(close, inner);
-    if (at < 0) {
-      neverClosed.add(close);
+    const name = m[1];
+    if (!name && m[0] !== '<!--') {
+      open.lastIndex = tagEnd(lower, open.lastIndex, /[<>]|=\s*["']/g, openQuotes);
       continue;
     }
+    const kind = name ?? '-->';
+    if (neverClosed.has(kind)) continue;
+    let end = -1;
+    if (name) {
+      // As in a browser, `</script >` ends a script too.
+      const close = new RegExp(`</${name}(?=[\\s/>])`, 'g');
+      const bracket = lower.indexOf('>', open.lastIndex);
+      close.lastIndex = bracket;
+      if (bracket >= 0 && close.test(lower)) end = lower.indexOf('>', close.lastIndex);
+    } else {
+      // `<!-->` is a whole comment, so its end may start two characters after its start.
+      end = lower.indexOf('-->', m.index + 2);
+      if (end >= 0) end += 2;
+    }
+    if (end < 0) {
+      neverClosed.add(kind);
+      continue;
+    }
+    open.lastIndex = end + 1;
+    if (name === 'title' || name === 'textarea' || (name && keepScripts)) continue;
     // A comment doesn't separate words: React writes "$9" as `$<!-- -->9`.
-    out += html.slice(from, m.index) + (m[1] ? ' ' : '');
-    from = open.lastIndex = at + close.length;
+    out += html.slice(from, m.index) + (name ? ' ' : '');
+    from = end + 1;
   }
   return out + html.slice(from);
 }
@@ -135,22 +152,23 @@ function attributesOf(tag: string): Map<string, string> {
 /** Each opening tag with that name, up to the ">" that ends it, never overlapping. A ">" inside a quoted value doesn't end the tag. */
 function* openTags(html: string, name: 'meta' | 'input'): Generator<string> {
   const open = new RegExp(`<${name}(?=[\\s/>])`, 'gi');
-  const step = />|=\s*["']/g;
-  const neverClosed = new Set<string>();
+  const openQuotes = new Set<string>();
   for (let m = open.exec(html); m; m = open.exec(html)) {
-    let end = html.length;
-    step.lastIndex = open.lastIndex;
-    for (let s = step.exec(html); s; s = step.exec(html)) {
-      if (s[0] === '>') {
-        end = s.index;
-        break;
-      }
-      const quote = s[0].slice(-1);
-      const close = neverClosed.has(quote) ? -1 : html.indexOf(quote, step.lastIndex);
-      if (close < 0) neverClosed.add(quote);
-      else step.lastIndex = close + 1;
-    }
+    const end = tagEnd(html, open.lastIndex, />|=\s*["']/g, openQuotes);
     yield html.slice(m.index, end);
     open.lastIndex = end;
   }
+}
+
+/** Where a tag ends: the first match of `step` that is not the start of a quoted value. `openQuotes` remembers quotes that never close. */
+function tagEnd(html: string, from: number, step: RegExp, openQuotes: Set<string>): number {
+  step.lastIndex = from;
+  for (let s = step.exec(html); s; s = step.exec(html)) {
+    if (s[0] === '>' || s[0] === '<') return s.index;
+    const quote = s[0].slice(-1);
+    const close = openQuotes.has(quote) ? -1 : html.indexOf(quote, step.lastIndex);
+    if (close < 0) openQuotes.add(quote);
+    else step.lastIndex = close + 1;
+  }
+  return html.length;
 }

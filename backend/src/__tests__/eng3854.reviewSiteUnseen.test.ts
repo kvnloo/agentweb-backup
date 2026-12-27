@@ -32,6 +32,10 @@ describe('a comment, a script and a style', () => {
     '<!-->',
     '<!--->',
     '<!--[if !IE]><!-->',
+    '<img alt="<!-- hero image">',
+    `<a title='>' data-x = '<!-- x'></a>`,
+    '<textarea><!-- sample</textarea>',
+    '<title>The <!-- tag</title>',
   ])('%s does not hide the rest of the page', (html) => {
     const r = review(`${html}<h1>Payroll</h1><a>Get started</a><!-- end --><p>x</p>`);
     expect(r.h1).toEqual(['Payroll']);
@@ -44,7 +48,19 @@ describe('a comment, a script and a style', () => {
     expect(r.strengths).toContain('Pricing or plan information is visible.');
   });
 
-  it.each(['<script>render("<form>")</script>', '<script src="https://js.hubspot.com/x.js"></script>'])('%s still counts as a way to capture a lead', (html) => {
+  it.each(['</script >', '</SCRIPT\n>', '</script/>'])('a script ends at %j', (end) => {
+    expect(review(`<script>'<h1>Old</h1> trusted by $9'${end}<h1>New</h1>`).h1).toEqual(['New']);
+  });
+
+  it('a missing quote does not bring a comment back or hide the page', () => {
+    expect(review('<img alt="x><!-- <h1>Old</h1> --><h1>New</h1>').h1).toEqual(['New']);
+  });
+
+  it.each(['<!-- <form></form> -->', '<!-- <a href="mailto:a@x.test">Mail</a> -->', '<!-- HubSpot tracking -->'])('%s is not a way to capture a lead', (html) => {
+    expect(review(html).conversionBlockers.join()).toContain('No form');
+  });
+
+  it.each(['<script>render("<form>")</script>', '<script src="https://js.hubspot.com/x.js"></script>', '<script src="//js.hsforms.net/forms/embed/v2.js"></script>', '<script>hbspt.forms.create({})</script>'])('%s still counts as a way to capture a lead', (html) => {
     expect(review(html).conversionBlockers.join()).not.toContain('No form');
   });
 });
