@@ -36,7 +36,7 @@ function expDeps(opts: ExpOpts = {}) {
       stored[id] = {
         id, type: params.type ?? 'SPLIT_TEST', name: params.name ?? 'Old', description: params.description,
         start_time: iso(Number(params.start_time ?? NOW_S + DAY)), end_time: iso(Number(params.end_time ?? NOW_S + 10 * DAY)),
-        cells: { data: params.cells ? JSON.parse(params.cells).map((c: any) => ({ name: c.name, treatment_percentage: c.treatment_percentage })) : [] },
+        cells: { data: params.cells ? JSON.parse(params.cells).map((c: any) => ({ name: c.name, treatment_percentage: c.treatment_percentage, campaigns: { data: (c.campaigns ?? []).map((id: string) => ({ id })) } })) : [] },
       };
       if (opts.postResult !== undefined) return opts.postResult;
       return path === 'act_123/ad_studies' ? { id: '900' } : { success: true };
