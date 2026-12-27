@@ -157,6 +157,18 @@ describe('ENG-1004: emma_edit_landing_page previews, publishes only when asked, 
     expect(JSON.parse(res.content[0].text)).toMatchObject({ published: true, url: 'https://live.vercel.app' });
   });
 
+  it.each([
+    ['the page\'s own domain', { live_url: 'https://pages.acme.com/launch', deployed_url: 'https://live.vercel.app' }, 'https://pages.acme.com/launch'],
+    ['the Vercel address when there is no live one', { live_url: '', deployed_url: 'https://live.vercel.app' }, 'https://live.vercel.app'],
+    ['no address when neither is known', { live_url: '' }, null],
+  ])('a publish answers with %s (ENG-3887)', async (_label, answer, url) => {
+    mockMcpFetch.mockResolvedValueOnce({ previewUrl: 'https://preview-abc.vercel.app' }).mockResolvedValueOnce({ success: true, ...answer });
+
+    const res: any = await tool('emma_edit_landing_page').execute({ page_id: 'page-9', publish: true }, CALLER);
+
+    expect(JSON.parse(res.content[0].text)).toMatchObject({ published: true, url });
+  });
+
   // It used to send the text to the generator's revise route under a name the route does not read. Sending it
   // correctly would still not reach the draft, so publishing after it would ship the draft without the change.
   it.each([

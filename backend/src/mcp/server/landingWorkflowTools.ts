@@ -186,7 +186,8 @@ mcpToolRegistry.register({
         page_id: pageId,
         preview_url: previewUrl,
         build_status: preview?.buildStatus ?? null,
-        url: published?.deployed_url ?? published?.deployedUrl ?? null,
+        // live_url is the page's own domain; deployed_url is the raw Vercel address (ENG-3887).
+        url: published?.live_url || published?.deployed_url || published?.deployedUrl || null,
       });
     }
     return jsonResult({
