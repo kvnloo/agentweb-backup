@@ -214,9 +214,9 @@ describe('answers: fixed fields, no phone, untrusted text bounded', () => {
   });
 
   it('fathom_get_meetings says has_more, and gives no total, when Fathom has more than was read (ENG-3910)', async () => {
-    mockFetch.mockResolvedValueOnce({ success: true, count: 2, has_more: true, meetings: [{ recording_id: 1 }, { recording_id: 2 }] });
+    mockFetch.mockResolvedValueOnce({ success: true, count: 2, has_more: true, more_note: 'N', meetings: [{ recording_id: 1 }, { recording_id: 2 }] });
     const a = parse(await call('fathom_get_meetings', { limit: 1 }));
-    expect(a).toMatchObject({ has_more: true, count: 1 });
+    expect(a).toMatchObject({ has_more: true, more_note: 'N', count: 1 });
     expect(a).not.toHaveProperty('total');
   });
 

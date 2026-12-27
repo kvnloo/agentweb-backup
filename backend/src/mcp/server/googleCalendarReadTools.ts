@@ -216,8 +216,10 @@ function shapeCalendar(c: any): Record<string, unknown> {
 
 const withAttendees = (event: Shaped, k: number): Shaped => (event.attendees.length > k ? { ...event, attendees: event.attendees.slice(0, k) } : event);
 
-/** How many were read, or `has_more` when the provider has more than that: the full number is not known then. */
-export const totalOrMore = (result: Record<string, unknown>, read: number) => (result.has_more === true ? { has_more: true } : { total: read });
+/** How many were read, or `has_more` (and Emma's note on how to see the rest) when the provider has more: the full number is not known then. */
+export const totalOrMore = (result: Record<string, unknown>, read: number) => (result.has_more === true
+  ? { has_more: true, ...(typeof result.more_note === 'string' ? { more_note: result.more_note } : {}) }
+  : { total: read });
 
 /**
  * list_events: every event with its attendee lists when that fits; else every event with each attendee list cut to the most that fits

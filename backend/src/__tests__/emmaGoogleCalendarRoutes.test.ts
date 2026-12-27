@@ -123,8 +123,8 @@ describe('answers', () => {
   });
 
   it('passes on that Google has more (ENG-3910)', async () => {
-    mockExecute.mockResolvedValueOnce({ success: true, count: 1, has_more: true, events: [{ id: 'e1' }] });
-    expect((await post({ tool: 'google_calendar_list_events', args: RANGE })).body).toStrictEqual({ success: true, count: 1, has_more: true, events: [{ id: 'e1' }] });
+    mockExecute.mockResolvedValueOnce({ success: true, count: 1, has_more: true, more_note: 'N', events: [{ id: 'e1' }] });
+    expect((await post({ tool: 'google_calendar_list_events', args: RANGE })).body).toStrictEqual({ success: true, count: 1, has_more: true, more_note: 'N', events: [{ id: 'e1' }] });
     mockExecute.mockResolvedValueOnce({ success: true, count: 1, has_more: true, calendars: [{ id: 'c1' }] });
     expect((await post({ tool: 'google_calendar_list_calendars' })).body).toStrictEqual({ success: true, count: 1, has_more: true, calendars: [{ id: 'c1' }] });
   });

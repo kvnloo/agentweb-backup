@@ -94,11 +94,14 @@ describe('has_more (ENG-3910)', () => {
     list.mockResolvedValueOnce({ data: { items: [{ id: 'a' }], nextPageToken: 'PAGE2' } });
     const more = await run();
     expect(more).toMatchObject({ success: true, count: 1, has_more: true });
+    expect(more.more_note).toBe(key === 'events' ? 'More exist: raise max_results or narrow time_min / time_max to see the rest.' : undefined);
     expect(JSON.stringify(more)).not.toContain('PAGE2');
     list.mockResolvedValueOnce({ data: { items: [], nextPageToken: 'PAGE2' } });
     expect(await run()).toMatchObject({ success: true, count: 0, has_more: true, [key]: [] });
     list.mockResolvedValueOnce({ data: { items: [{ id: 'a' }] } });
-    expect(await run()).not.toHaveProperty('has_more');
+    const all = await run();
+    expect(all).not.toHaveProperty('has_more');
+    expect(all).not.toHaveProperty('more_note');
   });
 });
 

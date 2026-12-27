@@ -206,6 +206,7 @@ describe('fathom_get_meetings', () => {
     expect((mockedAxios.get as jest.Mock).mock.calls.length).toBeLessThanOrEqual(20);
     // ENG-3910: what was left unread is said, without the cursor itself.
     expect(result.has_more).toBe(true);
+    expect(result.more_note).toBe('More exist: narrow created_after / created_before to see the rest.');
     expect(JSON.stringify(result)).not.toContain('NEVER_ENDING');
   });
 

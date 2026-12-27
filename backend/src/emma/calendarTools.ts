@@ -187,7 +187,7 @@ emmaToolRegistry.register({
         time_max: timeMax,
         count: events.length,
         // Google can end a page before maxResults; only its page token says whether more events exist.
-        ...(response.data.nextPageToken ? { has_more: true } : {}),
+        ...(response.data.nextPageToken ? { has_more: true, more_note: 'More exist: raise max_results or narrow time_min / time_max to see the rest.' } : {}),
         events,
       };
     } catch (error: any) {

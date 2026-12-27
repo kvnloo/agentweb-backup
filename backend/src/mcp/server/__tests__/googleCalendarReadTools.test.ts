@@ -267,6 +267,9 @@ describe('more than was read (ENG-3910)', () => {
     const more = parse(await call(name, {}));
     expect(more).toMatchObject({ has_more: true, count: 1 });
     expect(more).not.toHaveProperty('total');
+    expect(more).not.toHaveProperty('more_note');
+    mockFetch.mockResolvedValueOnce({ success: true, has_more: true, more_note: 'N', [key]: [{ id: 'x1' }] });
+    expect(parse(await call(name, {}))).toMatchObject({ has_more: true, more_note: 'N' });
     for (const has_more of [undefined, false, 'true']) {
       mockFetch.mockResolvedValueOnce({ success: true, has_more, [key]: [{ id: 'x1' }] });
       const all = parse(await call(name, {}));
