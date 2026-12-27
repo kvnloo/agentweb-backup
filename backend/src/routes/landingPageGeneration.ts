@@ -998,6 +998,7 @@ router.get("/generated", async (req, res: Response) => {
         healResults.forEach((result, idx) => {
           if (result.status === "fulfilled" && result.value.status === "deployed") {
             stalePages[idx].status = "deployed";
+            delete stalePages[idx].errorMessage; // getDeploymentStatus removed it from the record too (ENG-3888)
           }
         });
       } catch {
