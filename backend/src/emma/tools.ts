@@ -129,6 +129,7 @@ import * as videoImpl from './impl/video';
 // entirely on the class instead (deep out-of-scope skills-subsystem
 // coupling), also explained in emma/impl/misc.ts's module header.
 import * as miscImpl from './impl/misc';
+import { LEAD_DELETE_FILTER_OPERATORS } from '../utils/leadSchema';
 
 // Register browser cookie persistence tools
 import './browserCookieTools';
@@ -4071,7 +4072,7 @@ emmaToolRegistry.register({
               },
               operator: {
                 type: 'string',
-                enum: ['equals', 'not_equals', 'contains', 'starts_with', 'is_empty', 'is_not_empty', 'greater_than', 'less_than'],
+                enum: LEAD_DELETE_FILTER_OPERATORS,
                 description: 'Comparison operator'
               },
               value: {

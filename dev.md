@@ -1,3 +1,53 @@
+## ENG-3876: search_leads over MCP can read past the first page (2026-12-27)
+
+- The answer told outside agents to "pass next_cursor to continue", but the tool had no `cursor` input and dropped one that was sent, so every page was the first page again. `cursor` and `search` now reach the search that Emma's own tool uses.
+- A cursor that isn't from an earlier answer for the same list is refused with 400 instead of starting again from the first page.
+
+## ENG-3874: ask_crm reads both ways of writing an accent (2026-12-27)
+
+"É" can be one character or an E followed by an accent character (U+0301), which
+is how macOS writes file names. The two don't compare as equal. Compare text a
+person typed only after `normalize('NFC')` on both sides; `askCrmService.ts` now
+does. Other CRM searches were not checked.
+
+When a phone number in a question is followed by another number ("2125557391 2nd
+floor"), groups are left out from its end until it belongs to a contact.
+
+`ask_crm` reads up to 500 leads. Until now it stopped after the first 200 of
+each list, so a list of 206 lost six even when nothing else was in the CRM. It
+now reads 200 of every list first, then the rest of the big ones.
+
+## ENG-3872: a lead filter without a value no longer matches every lead (2026-12-27)
+
+- `search_leads` answered "Found 3" of 3 leads for `company contains` with the value left out or misspelled, and `delete_leads_by_filter` selected the same leads for deletion. Both now refuse such a filter and say which one it is. `is_empty` and `is_not_empty` need no value, and `equals ""` still finds leads where the field is empty.
+- `delete_leads_by_filter` also refuses an operator it doesn't know instead of saying that no leads matched.
+- Both tools use the same matching code; the delete tool had its own copy.
+- `less_than` and `greater_than` no longer match a lead whose field is empty: "ICP score below 30" found, and would have deleted, every lead without a score. A lead without an engagement count still counts as 0.
+- Both also refuse a value of the wrong kind: an object or a list where one text or number is needed, and for `in` / `not_in` anything but a list with at least one text or number. `not_in []` matched every lead, and `in "Acme"` answered "Found 0".
+- `equals` and `not_equals` tell 0, false and an empty field apart: "ICP score equals 0" found, and would have deleted, every lead without a score. A missing engagement count still equals 0 and a missing ICP match still equals false, because `search_leads` shows them that way.
+
+## ENG-3689: the twin suites have their own Jest config (2026-12-27)
+
+`npm run test:twins` now uses `backend/jest.twins.config.js`: the default config
+without the `@slack/web-api` stand-in, which throws on every call. With it the
+Slack twin suite could not pass from 2026-08-06 on. A stand-in added to
+`jest.config.js` for a service that has a twin suite must be left out of the
+twin config too; `twinsJestConfig.test.ts` checks this for Slack and Stripe.
+
+`npm run test:twins:setup` needs the twin's name (`-- slack` or `-- stripe`),
+because the free Arga plan allows one twin per run.
+
+Checked against a small local stand-in for the twin, not against Arga.
+
+## ENG-3836: ask_crm finds a contact when the name is followed by a question mark (2026-12-26)
+
+- "is anyone at Acme?" answered "No contacts matched the question." for a contact who is in the CRM, because the question mark was searched for too. Punctuation around a word, and a final 's, is now left out. Emails and phone numbers inside a question stay whole.
+- The contact with the exact email or phone number comes first, then contacts who match the word after "at" or "from" (else "with" or "of"), then the one who matches the most words. "is anyone at Acme in marketing?" shows Acme before Marketing Partners, and "is Jane at Acme?" shows Jane even when more than ten people at Acme match.
+- Words such as "customer", "contact", "sales", "today" and "Inc" are not searched for, unless they come directly after "at", "from", "with" or "of", also with "the" between ("a customer of the Sales team"), but not in "some of the leads". "Sales", "deals", "active", "today" and "show" also count directly after "is", "our", "named" or "called" ("is our Sales contact a customer?"). A word of three letters must start a word in the contact's data: "Ben" finds Benjamin, "any" no longer finds Tiffany.
+- A company whose whole name stands in the question is found even when it is made of such words ("is Sales Inc a customer of ours?"). "our" and "ours" are never searched for.
+- A phone number is found with or without its country code: "212 555 9876" finds +1 212 555 9876. When several numbers fit, the one with the fewest added digits comes first.
+- Same code for Emma in chat and for `ask_crm` over MCP.
+
 ## ENG-3870: the email of a task run opens only public addresses (2026-12-27)
 
 The email of a task run and the prompt of a task that is run again in a workflow downloaded the run's result files with a plain request. An address in Emma's reply could get into those files when `.amazonaws.com/` was anywhere in it, for example in the query. Now `amazonaws.com` has to be the host, and the three downloads go through `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request, and a file over 20 MB or slower than 30 seconds counts as a failed download.

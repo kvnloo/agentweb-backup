@@ -7,7 +7,7 @@ import { publishWithdrawnMidFlight } from '../../utils/scheduledPublishConsentGu
 
 const text = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 const object = (value: any): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value);
-const failed = (error: string, extra: object = {}) => jsonResult({ status: 'failed', published: false, url: null, error, ...extra });
+const failed = (error: string, extra: object = {}) => ({ ...jsonResult({ status: 'failed', published: false, url: null, error, ...extra }), isError: true });
 const select = (args: any, keys: string[]) => Object.fromEntries(keys.filter(key => args?.[key] !== undefined).map(key => [key, args[key]]));
 const DEEP_RESEARCH_REFUSAL = 'deep_research is not available in this tool: the research alone can take longer than this call can wait. '
   + 'Run perform_deep_research first, then call this tool again with its report as researchContext. Nothing was created or published.';
@@ -207,7 +207,7 @@ mcpToolRegistry.register({
       }
     } catch (error) {
       // ENG-3837: a refused request is thrown. The plan exists by now, so say so: an agent that isn't told makes a second one.
-      return { ...failed((error as Error).message, { plan_id: planId, phase_id: foundPhaseId, plan: plan?.data }), isError: true };
+      return failed((error as Error).message, { plan_id: planId, phase_id: foundPhaseId, plan: plan?.data });
     }
     return jsonResult({ plan_id: planId, plan: plan.data });
   },
