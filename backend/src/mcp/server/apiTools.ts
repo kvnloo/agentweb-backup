@@ -3406,10 +3406,12 @@ mcpToolRegistry.register({
       properties: {
         prompt: { type: 'string', description: 'Detailed description of the image to generate' },
         filename: { type: 'string', description: 'Filename for the generated image' },
-        size: { type: 'string', description: 'Image size (e.g., 1024x1024, auto)', default: 'auto' },
+        size: { type: 'string', description: 'Image size (e.g., 1024x1024, auto)', default: '1024x1024' },
         quality: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Quality', default: 'medium' },
         input_images: { type: 'array', items: { type: 'string' }, description: 'Input images for editing' },
         logo_image: { type: 'string', description: 'Logo image URL to add' },
+        // ENG-3859: without this input an edit could never be confirmed. Same text as Emma's own generate_image.
+        confirm: { type: 'boolean', description: 'EDITING existing images only (when input_images is set): on the first call, omit (or false) — the tool returns the source image(s) it will edit and asks the user to confirm. Set true ONLY after the user has seen those images and approved. Ignored for text-to-image (no input_images), which never needs confirmation.' },
         image_model: { type: 'string', description: 'Model to use' },
         category: { type: 'string', enum: ['ad', 'organic_post'], description: "Use-case declaration for the human eval queue: 'ad' for paid ad creatives, 'organic_post' for organic social/content imagery" }
       },
@@ -3423,7 +3425,7 @@ mcpToolRegistry.register({
         prompt: args.prompt, filename: args.filename,
         size: args.size || '1024x1024', quality: args.quality || 'medium',
         input_images: args.input_images || [],
-        image_model: args.image_model, logo_image: args.logo_image,
+        image_model: args.image_model, logo_image: args.logo_image, confirm: args.confirm,
         category: args.category
       }
     });

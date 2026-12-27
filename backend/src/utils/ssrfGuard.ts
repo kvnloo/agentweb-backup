@@ -409,13 +409,14 @@ export interface PublicStream {
  * ENG-3231: open a public URL as a byte STREAM (no buffering), with the same hop-by-hop pinned
  * redirect rule as fetchBufferFollowingRedirects. A declared Content-Length above `maxBytes` is
  * refused before the body is read; the body itself is cut off past `maxBytes`, so a server that
- * lies about (or omits) its length still cannot push more. `timeoutMs` bounds the whole transfer.
+ * lies about (or omits) its length still cannot push more. `timeoutMs` bounds the whole transfer;
+ * `deps.idleTimeoutMs`, when set, is how long a silent server is waited for.
  */
 export async function openPublicStreamFollowingRedirects(
   startUrl: string,
   maxBytes: number,
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
-  deps: { resolvePinned?: RedirectFetchDeps['resolvePinned'] } = {},
+  deps: { resolvePinned?: RedirectFetchDeps['resolvePinned']; idleTimeoutMs?: number } = {},
   maxRedirects: number = DEFAULT_MAX_REDIRECTS,
 ): Promise<PublicStream> {
   const resolvePinned = deps.resolvePinned ?? resolvePinnedPublicAddress;
@@ -423,7 +424,7 @@ export async function openPublicStreamFollowingRedirects(
   let url = startUrl;
   for (let hop = 0; hop <= maxRedirects; hop++) {
     const pinned = await resolvePinned(url);
-    const res = await defaultPinnedStreamRequest(url, pinned, timeoutMs, signal);
+    const res = await defaultPinnedStreamRequest(url, pinned, deps.idleTimeoutMs ?? timeoutMs, signal);
     const stream: any = res.data;
     if (res.status >= 300 && res.status < 400) {
       stream?.destroy?.();
@@ -443,7 +444,8 @@ export async function openPublicStreamFollowingRedirects(
     const encodingHeader = res.headers?.['content-encoding'] ?? res.headers?.['Content-Encoding'];
     if (encodingHeader !== undefined && encodingHeader !== null) {
       const encoding = String(encodingHeader).trim().toLowerCase();
-      if (encoding !== 'identity') {
+      // S3 keeps "aws-chunked" from the upload as a header, but serves the file itself.
+      if (encoding !== 'identity' && encoding !== 'aws-chunked') {
         stream?.destroy?.();
         throw new Error(`Refusing response with Content-Encoding "${String(encodingHeader).trim()}": the file must be served uncompressed (identity)`);
       }
