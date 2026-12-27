@@ -40,7 +40,7 @@ import { getJwtSecret } from '../config/jwt';
 import { buildUtmSpec, mergeUtmIntoUrl } from '../utils/adUtm';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import * as linkedInAdsService from '../services/linkedInAdsService';
-import { facetsNotTakenTogether } from '../services/linkedInTargetingFacets';
+import { targetingRefusal } from '../services/linkedInTargetingFacets';
 import { formatMicros, googleSpendCeilingPolicyFromEnv, majorToMicros } from './googleToolkitWrites';
 import {
   assertLinkedInAdsToolkitCall, LINKEDIN_ADS_WRITE_TOOL, LINKEDIN_CAMPAIGN_TYPES, LINKEDIN_COST_TYPES, LINKEDIN_OBJECTIVE_TYPES,
@@ -447,8 +447,8 @@ export function validateLinkedInAdsWriteShape(rawArgs: any, currency: string): V
       if (end !== undefined && end <= start) throw new MetaToolkitRefusal('end_time must be after start_time.');
       const include = validateTargetingClauses(a.targeting_include, 'targeting_include', { required: true });
       const exclude = validateTargetingClauses(a.targeting_exclude, 'targeting_exclude', { required: false });
-      const clash = facetsNotTakenTogether(include!.map((clause) => clause.facet_urn));
-      if (clash) throw new MetaToolkitRefusal(`LinkedIn does not take ${clash[0]} and ${clash[1]} together in targeting_include. Keep one of them.`);
+      const refusal = targetingRefusal(include!.map((clause) => clause.facet_urn), (exclude ?? []).map((clause) => clause.facet_urn));
+      if (refusal) throw new MetaToolkitRefusal(refusal);
       const params: Record<string, any> = {
         name, status: 'DRAFT', type, objective_type: objective, cost_type: costType,
         unit_cost_amount: unit.amount, unit_cost_currency: cur,

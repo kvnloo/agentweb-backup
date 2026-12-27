@@ -23,13 +23,22 @@ const NOT_TOGETHER: Array<[string[], string[]]> = [
   [['employers', 'employersAll', 'employersPast'], ['industries', 'staffCountRanges']],
 ];
 
-/** Two included facets that LinkedIn refuses together, or undefined. Takes canonical facet URNs. */
-export function facetsNotTakenTogether(includedFacetUrns: string[]): [string, string] | undefined {
-  const firstOf = (names: string[]) => names.map((name) => FACET + name).find((urn) => includedFacetUrns.includes(urn));
+/** Facets LinkedIn takes only in the include targeting (same reference). */
+const INCLUDE_ONLY = ['ageRanges', 'genders', 'groups', 'interfaceLocales'];
+
+/** Why LinkedIn refuses this targeting, for the agent; undefined if none of the rules above applies. Takes canonical facet URNs. */
+export function targetingRefusal(included: string[], excluded: string[]): string | undefined {
+  const firstOf = (names: string[], urns: string[]) => names.map((name) => FACET + name).find((urn) => urns.includes(urn));
   for (const [left, right] of NOT_TOGETHER) {
-    const a = firstOf(left);
-    const b = firstOf(right);
-    if (a && b) return [a, b];
+    const a = firstOf(left, included);
+    const b = firstOf(right, included);
+    if (a && b) return `LinkedIn does not take ${a} and ${b} together in targeting_include. Keep one of them.`;
+  }
+  const includeOnly = firstOf(INCLUDE_ONLY, excluded);
+  if (includeOnly) return `LinkedIn takes ${includeOnly} only in targeting_include, not in targeting_exclude.`;
+  const staffCount = `${FACET}staffCountRanges`;
+  if (included.includes(staffCount) && excluded.includes(staffCount)) {
+    return `LinkedIn takes ${staffCount} in targeting_include or in targeting_exclude, not in both.`;
   }
   return undefined;
 }

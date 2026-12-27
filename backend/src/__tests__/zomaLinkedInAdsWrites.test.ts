@@ -1335,7 +1335,21 @@ describe('targeting facets LinkedIn does not take together', () => {
     [['seniorities'], ['titles']],
     [['titles'], ['seniorities']],
     [['industries'], ['employers']],
+    [['genders', 'ageRanges', 'groups', 'interfaceLocales'], ['seniorities']],
+    [['seniorities'], ['staffCountRanges']],
   ])('previews include %j with exclude %j as before', async (include, exclude) => {
     expect((await run(include, exclude)).status).toBe('PREVIEW');
+  });
+
+  it.each(['ageRanges', 'genders', 'groups', 'interfaceLocales'])('refuses %s in targeting_exclude before the preview', async (name) => {
+    const refused = await run([], ['seniorities', name]);
+    expect(refused).toBeInstanceOf(MetaToolkitRefusal);
+    expect(refused.message).toBe(`LinkedIn takes urn:li:adTargetingFacet:${name} only in targeting_include, not in targeting_exclude.`);
+  });
+
+  it('refuses staffCountRanges in both lists before the preview', async () => {
+    const refused = await run(['staffCountRanges'], ['staffCountRanges']);
+    expect(refused).toBeInstanceOf(MetaToolkitRefusal);
+    expect(refused.message).toBe('LinkedIn takes urn:li:adTargetingFacet:staffCountRanges in targeting_include or in targeting_exclude, not in both.');
   });
 });
