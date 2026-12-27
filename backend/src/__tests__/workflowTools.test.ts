@@ -209,6 +209,7 @@ describe('ENG-982: one call completes the job', () => {
     const body = JSON.parse(res.content[0].text);
 
     expect(body.status).toBe('awaiting_input');
+    expect(body.completion_confirmed).toBe(false); // ENG-3898: emma_get_session says the same about this card
     expect(body.awaiting_question).toBeNull();
     expect(body.awaiting_question_deck).toMatchObject({ deckId: 'deck-1', status: 'awaiting' });
     expect(body.next).toMatch(/emma_answer_question_deck/);
