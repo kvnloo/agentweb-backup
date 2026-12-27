@@ -255,6 +255,40 @@ describe('askCrm — specific_contact intent', () => {
     expect(result.items.map(i => i.email)).toEqual(['Jane@acme.com']);
   });
 
+  // Opslane run 3761 and QA on #5047: a company made of common words was not found, and "our" and "ours" were taken for the name.
+  it.each([
+    ['is Sales Inc a customer of ours?', ['sam@x.com']],
+    ['is Sales a customer of ours?', ['sam@x.com']],
+    ['is Sales Inc one of our customers?', ['sam@x.com']],
+    ['is Acme a customer of ours?', ['dana@acme.com']],
+    ['is Acme one of our customers?', ['dana@acme.com']],
+    ['is anyone at Acme in sales?', ['dana@acme.com']],
+    ['is anyone at Show?', ['zoe@z.com']],
+    ['show me anyone at Acme', ['dana@acme.com']],
+  ])('%s finds only %j', async (question, emails) => {
+    const leads = [
+      lead({ email: 'olga@o.com', firstName: 'Olga', company: 'Oursons Ltd' }),
+      lead({ email: 'ourt@b.com', firstName: 'Ourt', company: 'Our Family Bakery' }),
+      lead({ email: 'sam@x.com', firstName: 'Sam', company: 'Sales, Inc.' }),
+      lead({ email: 'zoe@z.com', firstName: 'Zoe', company: 'Show' }),
+      lead({ email: 'dana@acme.com', firstName: 'Dana', company: 'Acme' }),
+    ];
+    const result = await askCrm(question, 'u1', makeDeps(leads));
+    expect(result.intent).toBe('specific_contact');
+    expect(result.items.map(i => i.email)).toEqual(emails);
+  });
+
+  it.each(['who is at 2125559876?', 'who is at 212-555-9876?'])('puts the phone number with the fewest added digits first: %s', async (question) => {
+    const leads = [
+      lead({ email: 'none@x.com', phone: '000-0000' }),
+      lead({ email: 'bob@x.com', phone: '+91 212-555-9876' }),
+      lead({ email: 'ann@x.com', phone: '+1 (212) 555 9876' }),
+      lead({ email: 'cat@x.com', phone: '2125559876' }),
+    ];
+    const deps = makeDeps(leads);
+    expect((await askCrm(question, 'u1', deps)).items.map(i => i.email)).toEqual(['cat@x.com', 'ann@x.com', 'bob@x.com']);
+  });
+
   it('empty result set yields a descriptive summary', async () => {
     const leads = [lead({ email: 'bob@other.com', firstName: 'Bob' })];
     const result = await askCrm('does Jane at acme pay us', 'u1', makeDeps(leads));
