@@ -125,11 +125,17 @@ const NOT_A_NAME =
   /^(customers?|clients?|contacts?|leads?|prospects?|deals?|sales|active|paying|there|here|yet|still|today|now|who|has|show|inc|llc|ltd|corp|gmbh)$/;
 
 /** Before "of the", these make it a part of a group and not a company: "is Bob one of the leads?". */
-const SOME_OF = /^(one|two|three|any|some|all|each|every|many|most|none|which|who|part)$/;
+const SOME_OF = /^(one|two|three|any|some|all|each|every|many|most|none|which|who)$/;
 
-/** Words without the punctuation around them and without a final 's: "acme?" and "Acme's" are "acme". Cut at 500: a long run of punctuation is slow. */
+/** Only this much of a question is read: a long run of punctuation or digits is slow. */
+const MAX_READ = 500;
+
+/**
+ * Words without the punctuation around them and without a final 's: "acme?" and "Acme's" are "acme". An accent typed as a character of
+ * its own (macOS does this in file names) is joined with its letter, so both ways of writing "Études" are the same word.
+ */
 function cleanWords(text: string): string[] {
-  return text.slice(0, 500).split(/\s+/).map(w => w.replace(/^[^\p{L}\p{N}+]+|[^\p{L}\p{N}]+$/gu, '').replace(/['’]s$/, '')).filter(Boolean);
+  return text.slice(0, MAX_READ).normalize('NFC').split(/\s+/).map(w => w.replace(/^[^\p{L}\p{N}+]+|[^\p{L}\p{N}\p{M}]+$/gu, '').replace(/['’]s$/, '')).filter(Boolean);
 }
 
 /**
@@ -184,6 +190,19 @@ function phoneGap(a: string, b: string): number | null {
   if ([a, b].every(n => /^\D*(\+|00)/.test(n))) return null;
   const gap = long.length - short.length;
   return short.length >= 9 && gap <= 3 && long.endsWith(short) ? gap : null;
+}
+
+/**
+ * The phone numbers in the question. Another number can follow after a space ("2125557391 2nd floor"), so when the whole run is nobody's
+ * number, groups are left out from its end until it is somebody's.
+ */
+function askedPhones(question: string, leads: AskCrmLead[]): string[] {
+  const runs = question.slice(0, MAX_READ).match(/\+?\d[\d\s().-]{5,}\d/g) ?? [];
+  return runs.map(run => {
+    const groups = run.split(/\s+/);
+    const candidates = groups.map((_, i) => groups.slice(0, groups.length - i).join(' '));
+    return candidates.find(c => leads.some(l => phoneGap(c, l.phone ?? '') !== null)) ?? run;
+  });
 }
 
 function fullName(lead: AskCrmLead): string {
@@ -380,7 +399,7 @@ export async function askCrm(
     case 'specific_contact': {
       const asked = cleanWords(question.toLowerCase().replace(/\bone of (our|your|my|the)\b/g, ' '));
       const { words, named } = searchWords(asked);
-      const phones = question.match(/\+?\d[\d\s().-]{5,}\d/g) ?? [];
+      const phones = askedPhones(question, leads);
       const matches = (e: (typeof enriched)[number]) => {
         const hay = [
           e.lead.email,
@@ -393,6 +412,7 @@ export async function askCrm(
         ]
           .filter(Boolean)
           .join(' ')
+          .normalize('NFC')
           .toLowerCase();
         const company = namesCompany(asked, e.lead.company ?? '');
         const gaps = phones.map(p => phoneGap(p, e.lead.phone ?? '')).filter((gap): gap is number => gap !== null);
