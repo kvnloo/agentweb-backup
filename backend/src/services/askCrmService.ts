@@ -124,6 +124,9 @@ export function classifyIntent(question: string): AskCrmIntent {
 const NOT_A_NAME =
   /^(customers?|clients?|contacts?|leads?|prospects?|deals?|sales|active|paying|there|here|yet|still|today|now|who|has|show|inc|llc|ltd|corp|gmbh)$/;
 
+/** Before "of the", these make it a part of a group and not a company: "is Bob one of the leads?". */
+const SOME_OF = /^(one|two|three|any|some|all|each|every|many|most|none|which|who|part)$/;
+
 /** Words without the punctuation around them and without a final 's: "acme?" and "Acme's" are "acme". Cut at 500: a long run of punctuation is slow. */
 function cleanWords(text: string): string[] {
   return text.slice(0, 500).split(/\s+/).map(w => w.replace(/^[^\p{L}\p{N}+]+|[^\p{L}\p{N}]+$/gu, '').replace(/['’]s$/, '')).filter(Boolean);
@@ -131,13 +134,17 @@ function cleanWords(text: string): string[] {
 
 /**
  * ENG-3836: the words to look for. Emails and phone numbers stay whole. A NOT_A_NAME word is only a name directly after "at", "from",
- * "with" or "of", or after "at the" ("the Sales team"); a few that companies are called also after "is", "our", "named" or "called".
+ * "with" or "of", also with "the" between ("a customer of the Sales team"), but not in "some of the leads"; a few that companies are
+ * called also after "is", "our", "named" or "called".
  * "our" and "ours" never are: "one of our customers", "a customer of ours".
  * `named` is the word after "at" or "from", else the one after "with" or "of": who the question is about.
  */
 function searchWords(all: string[]): { words: string[]; named: string[] } {
   const found = all
-    .map((word, i) => ({ word, before: all[i - 1] === 'the' && all[i - 2] !== 'of' ? all[i - 2] ?? '' : all[i - 1] ?? '' }))
+    .map((word, i) => {
+      const beforeThe = all[i - 1] === 'the' && !(all[i - 2] === 'of' && SOME_OF.test(all[i - 3] ?? ''));
+      return { word, before: all[beforeThe ? i - 2 : i - 1] ?? '' };
+    })
     .filter(({ word, before }) =>
       word.length > 2 && !/^(the|does|ours?|yours?|mine)$/.test(word) &&
       (!NOT_A_NAME.test(word) || /^(at|from|with|of)$/.test(before) || (/^(is|our|named|called)$/.test(before) && /^(sales|deals?|active|today|show)$/.test(word))));

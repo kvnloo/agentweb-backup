@@ -290,6 +290,27 @@ describe('askCrm — specific_contact intent', () => {
     expect(result.items.map(i => i.email).sort()).toEqual(['dana@r.test', 'priya@i.test', 'sam@s.test']);
   });
 
+  // Opslane run 3772 and QA on #5047: "of the ..." was always read as part of a group, so the company was not searched for.
+  it.each([
+    ['is anyone a customer of the Active team?', ['ann@a.test']],
+    ['is anyone a customer of the Sales team?', ['sal@s.test']],
+    ['is anyone a customer of the Contact team?', ['con@c.test']],
+    ['is Bob a customer of the Leads team?', ['bob@b.test', 'leo@l.test']],
+    ['is Bob one of the leads?', ['bob@b.test']],
+    ['show any of the leads with Acme', ['bob@b.test']],
+  ])('%s finds %j', async (question, emails) => {
+    const leads = [
+      lead({ email: 'ann@a.test', firstName: 'Ann', company: 'Active' }),
+      lead({ email: 'con@c.test', firstName: 'Connie', company: 'Contact' }),
+      lead({ email: 'sal@s.test', firstName: 'Sal', company: 'Sales' }),
+      lead({ email: 'leo@l.test', firstName: 'Leo', company: 'Leads' }),
+      lead({ email: 'bob@b.test', firstName: 'Bob', company: 'Acme' }),
+    ];
+    const result = await askCrm(question, 'u1', makeDeps(leads));
+    expect(result.intent).toBe('specific_contact');
+    expect(result.items.map(i => i.email).sort()).toEqual(emails);
+  });
+
   it('a very long company name does not hold up the server', async () => {
     const leads = [lead({ email: 'x@y.com', company: `a${'!'.repeat(80_000)}a` }), lead({ email: 'dana@acme.com', company: 'Acme' })];
     const started = Date.now();
