@@ -4,6 +4,8 @@ import { resolveModelForUser } from './modelRoles';
 import axios from "axios";
 import { getSecret } from "../utils/secretsManager";
 import { uploadFileToS3 } from "../utils/s3Utils";
+import { CallerUrlBlockedError, CallerUrlTooLargeError, fetchCallerImage } from "../utils/callerUrlFetch";
+import { DEFAULT_MAX_IMAGE_BYTES } from "../utils/ssrfGuard";
 import { getOpenAIClient, getGeminiClient } from "../utils/llmClients";
 import { recordUsage, meterUserUsage } from "./usageRecorderService";
 import { imageGenerationCostUsd, LLM_PRICE_BOOK_PROVENANCE } from "../utils/llmPricing";
@@ -121,6 +123,18 @@ export function classifyImageProviderError(error: unknown): ImageErrorClass {
 
 export function imageErrorAction(errorClass: ImageErrorClass): string {
   return IMAGE_ERROR_ACTIONS[errorClass];
+}
+
+/** The answer when an input picture can't be used. `which` names it when there can be several; it holds the address, so it isn't logged. */
+function inputImageFailure(error: any, which = ""): ImageGenerationResult {
+  // ENG-3860: a refused or oversized picture stays refused, so its class says that a retry won't help.
+  const refused = error instanceof CallerUrlBlockedError || error instanceof CallerUrlTooLargeError;
+  console.error("❌ Failed to process input image:", error.message);
+  return {
+    success: false,
+    error: `Failed to process input image${which}: ${error.message}${refused ? "" : ". Please check if the image URL is accessible."}`,
+    ...(refused ? { errorClass: "invalid_args" as const } : {}),
+  };
 }
 
 export class ImageService {
@@ -728,8 +742,12 @@ export class ImageService {
       const inputImageUrl = params.inputImages![0];
       
       // Download the input image
-      const imageResponse = await axios.get(inputImageUrl, { responseType: 'arraybuffer' });
-      const imageBuffer = Buffer.from(imageResponse.data);
+      let imageBuffer: Buffer;
+      try {
+        imageBuffer = (await this.processInputImage(inputImageUrl, params.userId)).buffer;
+      } catch (error: any) {
+        return inputImageFailure(error);
+      }
       
       // Use FormData for image editing
       const FormData = require('form-data');
@@ -890,20 +908,20 @@ export class ImageService {
   /**
    * Process input image (download, convert SVG if needed, determine MIME type)
    */
-  private async processInputImage(imageUrl: string): Promise<{ buffer: Buffer; mimeType: string }> {
-    // Download the image
-    const imageResponse = await axios.get(imageUrl, { 
-      responseType: 'arraybuffer',
-      timeout: 30000,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; AgentWeb/1.0)'
-      }
-    });
-    
-    // Convert ArrayBufferLike to Buffer
-    const data = imageResponse.data as ArrayBuffer;
-    let imageBuffer: Buffer = Buffer.from(data);
-    let mimeType = this.getImageMimeType(imageUrl, imageResponse.headers['content-type'] as string);
+  private async processInputImage(imageUrl: string, userId?: string): Promise<{ buffer: Buffer; mimeType: string }> {
+    // ENG-3860: the caller chooses this address, so it is fetched through the guard, which refuses private ones. A data: picture
+    // makes no request; axios only decodes it.
+    let imageBuffer: Buffer;
+    let contentType: string | undefined;
+    if (/^data:/i.test(imageUrl)) {
+      const decoded = await axios.get<ArrayBuffer>(imageUrl, { responseType: 'arraybuffer', maxContentLength: DEFAULT_MAX_IMAGE_BYTES } as any)
+        .catch((error: any) => { throw /maxContentLength/.test(error?.message) ? new CallerUrlTooLargeError(DEFAULT_MAX_IMAGE_BYTES) : error; });
+      imageBuffer = Buffer.from(decoded.data);
+      contentType = /^data:(image\/[^;,]+)/i.exec(imageUrl)?.[1].toLowerCase();
+    } else {
+      ({ buffer: imageBuffer, contentType } = await fetchCallerImage(imageUrl, { tool: 'generate_image', userId }));
+    }
+    let mimeType = this.getImageMimeType(imageUrl, contentType);
     
     // Check if it's an SVG and convert to PNG
     if (mimeType === 'image/svg+xml') {
@@ -1003,13 +1021,9 @@ export class ImageService {
         // Process the input image (download, convert SVG if needed, determine MIME type)
         let processedImage;
         try {
-          processedImage = await this.processInputImage(params.inputImages![0]);
+          processedImage = await this.processInputImage(params.inputImages![0], params.userId);
         } catch (error: any) {
-          console.error("❌ Failed to process input image:", error.message);
-          return {
-            success: false,
-            error: `Failed to process input image: ${error.message}. Please check if the image URL is accessible.`
-          };
+          return inputImageFailure(error);
         }
         
         const imageBase64 = processedImage.buffer.toString('base64');
@@ -1098,7 +1112,7 @@ export class ImageService {
           const imageUrl = params.inputImages![i];
           
           try {
-            const processedImage = await this.processInputImage(imageUrl);
+            const processedImage = await this.processInputImage(imageUrl, params.userId);
             const imageBase64 = processedImage.buffer.toString('base64');
             
             parts.push({
@@ -1108,11 +1122,7 @@ export class ImageService {
               }
             });
           } catch (error: any) {
-            console.error(`❌ Failed to process input image ${i + 1}:`, error.message);
-            return {
-              success: false,
-              error: `Failed to process input image ${i + 1} (${imageUrl}): ${error.message}. Please check if the image URL is accessible.`
-            };
+            return inputImageFailure(error, ` ${i + 1} (${imageUrl})`);
           }
         }
         
@@ -1334,7 +1344,7 @@ export class ImageService {
           const imageUrl = params.inputImages![i];
           
           try {
-            const processedImage = await this.processInputImage(imageUrl);
+            const processedImage = await this.processInputImage(imageUrl, params.userId);
             const imageBase64 = processedImage.buffer.toString('base64');
             
             parts.push({
@@ -1344,11 +1354,7 @@ export class ImageService {
               }
             });
           } catch (error: any) {
-            console.error(`❌ Failed to process input image ${i + 1}:`, error.message);
-            return {
-              success: false,
-              error: `Failed to process input image ${i + 1} (${imageUrl}): ${error.message}. Please check if the image URL is accessible.`
-            };
+            return inputImageFailure(error, ` ${i + 1} (${imageUrl})`);
           }
         }
         
@@ -1469,18 +1475,14 @@ export class ImageService {
               referenceImages.push({ uri: imageUrl });
             } else {
               // Download and convert to base64 data URL
-              const processedImage = await this.processInputImage(imageUrl);
+              const processedImage = await this.processInputImage(imageUrl, params.userId);
               const imageBase64 = processedImage.buffer.toString('base64');
               const mimeType = processedImage.mimeType;
               const dataUrl = `data:${mimeType};base64,${imageBase64}`;
               referenceImages.push({ uri: dataUrl });
             }
           } catch (error: any) {
-            console.error(`❌ Failed to process input image ${imageUrl}:`, error.message);
-            return {
-              success: false,
-              error: `Failed to process input image: ${error.message}. Please check if the image URL is accessible.`
-            };
+            return inputImageFailure(error);
           }
         }
         

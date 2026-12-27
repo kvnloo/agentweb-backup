@@ -23,6 +23,7 @@
  * Kept out of `ssrfGuard.ts` on purpose: that file stays free of anything that logs or knows about tools.
  */
 import {
+  DEFAULT_MAX_IMAGE_BYTES,
   DEFAULT_MAX_REDIRECTS,
   RedirectFetchDeps,
   SsrfBlockedError,
@@ -111,6 +112,21 @@ export async function fetchCallerUrlBuffer(
     if (TOO_LARGE.test(String(error?.message || ''))) throw new CallerUrlTooLargeError(opts.maxBytes);
     throw error;
   }
+}
+
+/**
+ * A picture an image tool was given. Some hosts (Wikimedia) refuse the HTTP client's own user agent, so this sends the one the image
+ * tools have always sent.
+ */
+export async function fetchCallerImage(
+  rawUrl: string,
+  opts: Pick<CallerUrlFetchOptions, 'tool' | 'userId' | 'deps'>,
+): Promise<{ buffer: Buffer; contentType: string; finalUrl: string }> {
+  return fetchCallerUrlBuffer(rawUrl, {
+    ...opts,
+    maxBytes: DEFAULT_MAX_IMAGE_BYTES,
+    deps: { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; AgentWeb/1.0)' }, ...opts.deps },
+  });
 }
 
 /** Same as `fetchCallerUrlBuffer`, decoded as UTF-8 text. */

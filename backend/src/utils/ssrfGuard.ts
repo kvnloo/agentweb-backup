@@ -265,6 +265,8 @@ export interface RedirectFetchDeps {
     timeoutMs: number,
     maxBytes: number
   ) => Promise<HttpResponseLike>;
+  /** Request headers for the real transport, sent on every hop. Never put a credential here: a redirect can lead to another host. */
+  headers?: Record<string, string>;
 }
 
 export const DEFAULT_MAX_REDIRECTS = 5;
@@ -310,7 +312,7 @@ export async function fetchBufferFollowingRedirects(
   maxBytes: number = DEFAULT_MAX_IMAGE_BYTES
 ): Promise<{ buffer: Buffer; contentType: string; finalUrl: string }> {
   const resolvePinned = deps.resolvePinned ?? resolvePinnedPublicAddress;
-  const request = deps.request ?? defaultPinnedRequest;
+  const request = deps.request ?? ((u, pinned, ms, max) => defaultPinnedRequest(u, pinned, ms, max, deps.headers));
 
   // timeoutMs bounds the WHOLE fetch, not each hop. Per-hop it would multiply by
   // the redirect limit (6 hops x 30s = 180s), and this download runs OUTSIDE
@@ -371,11 +373,13 @@ async function defaultPinnedRequest(
   url: string,
   pinned: { address: string; family: number },
   timeoutMs: number,
-  maxBytes: number
+  maxBytes: number,
+  headers?: Record<string, string>
 ): Promise<HttpResponseLike> {
   const axios = (await import('axios')).default;
   return axios.get(url, {
     responseType: 'arraybuffer',
+    ...(headers ? { headers } : {}),
     timeout: timeoutMs,
     // axios `timeout` is a socket-idle timer on Node; the signal bounds total time, so a server
     // that trickles bytes cannot hold the call open.
