@@ -10,6 +10,7 @@ jest.mock('axios', () => {
 
 import { createCampaign, getAudienceCount, resolveTargetingCriteria, searchTargetingEntities } from '../services/linkedInAdsService';
 import { validateTargetingClauses } from '../mcp/linkedInAdsToolkitManifest';
+import { checkReadArgs } from '../routes/emmaLinkedInAdsReadRoutes';
 
 const facet = (name: string) => `urn:li:adTargetingFacet:${name}`;
 const IT = 'urn:li:function:13';
@@ -83,4 +84,13 @@ describe('audience estimate and new campaign', () => {
 it('Zoma: the checked targeting, which a write preview shows, has the name that is sent', () => {
   expect(validateTargetingClauses([{ facet_urn: facet('functions'), values: [IT] }], 'targeting_include', { required: true }))
     .toEqual([{ facet_urn: facet('jobFunctions'), values: [IT] }]);
+});
+
+it('outside agents: one facet under both names is refused as given twice, because two entries must both match', () => {
+  const estimate = (names: string[]) => checkReadArgs({
+    entity_type: 'TARGETING', action: 'ESTIMATE_REACH', account_id: '1',
+    params: { targeting_include: names.map((name, i) => ({ facet_urn: facet(name), values: [`urn:li:function:${i + 1}`] })) },
+  });
+  expect(() => estimate(['functions', 'jobFunctions'])).toThrow(/has the facet urn:li:adTargetingFacet:jobFunctions twice/);
+  expect(estimate(['functions']).params.targeting_include).toEqual([{ facet_urn: facet('jobFunctions'), values: ['urn:li:function:1'] }]);
 });
