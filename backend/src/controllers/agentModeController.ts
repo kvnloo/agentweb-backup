@@ -223,16 +223,12 @@ import { getEffectiveLlmUsagePolicy } from '../services/llmUsagePolicyResolverSe
 import { parseListPage, pageOf, newestFirst } from '../utils/listPage';
 import { describeScheduledRunFailureReasons } from '../utils/scheduledRunFailureReasons';
 import { resolveScheduleRunTime, formatRunTimeInZone } from '../utils/scheduleRunTime';
+import { chatUrl } from '../utils/chatUrl';
 import {
   selectPolicyModel,
   type ModelBackupSource,
   type PolicyModelDecision,
 } from '../services/llmUsagePolicyService';
-
-/** Where the person approves: the chat the card is in. */
-function approvalChatUrl(sessionId: string): string {
-  return `${(process.env.CUSTOMER_FRONTEND_URL || 'https://app.agentweb.pro').replace(/\/$/, '')}/agent-mode/${encodeURIComponent(sessionId)}`;
-}
 
 const ZERO_ASSISTANT_REQUEUE_BASE_MS = 15 * 60 * 1000;
 const ZERO_ASSISTANT_REQUEUE_MAX_MS = 2 * 60 * 60 * 1000;
@@ -11915,7 +11911,7 @@ export const agentModeController = {
           const blocked = personOnlyApprovalsIn(session.pendingApprovalDeck, deckAnswer.answers);
           if (blocked.length > 0) {
             console.warn(JSON.stringify({ event: 'approval_needs_person', sessionId, actions: blocked.map(b => b.action) }));
-            return res.status(403).json({ error: personOnlyRefusal(approvalChatUrl(sessionId)), code: 'APPROVAL_NEEDS_PERSON' });
+            return res.status(403).json({ error: personOnlyRefusal(chatUrl(sessionId)), code: 'APPROVAL_NEEDS_PERSON' });
           }
         }
         const result = await agentModeService.submitApprovalDeckAnswers(
@@ -11924,7 +11920,7 @@ export const agentModeController = {
         );
         if (result.outcome === 'needs_person') {
           console.warn(JSON.stringify({ event: 'approval_needs_person', sessionId, actions: result.actions, stage: 'submit' }));
-          return res.status(403).json({ error: personOnlyRefusal(approvalChatUrl(sessionId)), code: 'APPROVAL_NEEDS_PERSON' });
+          return res.status(403).json({ error: personOnlyRefusal(chatUrl(sessionId)), code: 'APPROVAL_NEEDS_PERSON' });
         }
         if (result.outcome === 'invalid') {
           return res.status(409).json({ error: result.reason, code: 'APPROVAL_DECK_INVALID' });
