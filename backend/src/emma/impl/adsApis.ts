@@ -1052,8 +1052,17 @@ const LIST_CAMPAIGNS_RETRY_BACKOFF_MS = 1000;
 // ============================================================================
 
 /**
- * ENG-3919: Meta's lists leave out archived objects, but its insights report them. An object that is only in the
- * insights joins the list with the name and parents its insights row gives, so its spend is not dropped.
+ * ENG-3919: every status an ad, ad set or campaign can have. An insights read with any filter leaves out archived
+ * objects at the level it reports, unless the filter asks for their status.
+ */
+const EVERY_META_STATUS = [
+  'ACTIVE', 'PAUSED', 'ARCHIVED', 'DELETED', 'CAMPAIGN_PAUSED', 'ADSET_PAUSED', 'IN_PROCESS', 'WITH_ISSUES',
+  'DISAPPROVED', 'PENDING_REVIEW', 'PENDING_BILLING_INFO', 'PREAPPROVED',
+];
+
+/**
+ * ENG-3919: Meta's lists leave out archived objects. One that is only in the insights joins the list with the name
+ * and parents its insights row gives, so its spend is not dropped.
  */
 function withReportedObjects(listed: any[], insights: any[], level: 'campaign' | 'adset' | 'ad'): any[] {
   const known = new Set(listed.map((object) => object.id));
@@ -1758,7 +1767,10 @@ export async function getMetaAdsMetrics(
     const filteringParam = campaignFilterIds.length > 0
       ? `&filtering=${encodeURIComponent(JSON.stringify([{ field: 'campaign.id', operator: 'IN', value: campaignFilterIds }]))}`
       : '';
-
+    const insightsFilter = (level: 'campaign' | 'adset' | 'ad') => `&level=${level}&filtering=${encodeURIComponent(JSON.stringify([
+      { field: 'campaign.id', operator: 'IN', value: campaignFilterIds },
+      { field: `${level}.effective_status`, operator: 'IN', value: EVERY_META_STATUS },
+    ]))}`;
 
     // Get campaigns, ad sets, ads, and insights using Graph API - fetch at multiple levels
     // Using fetchWithRetryAndPaging to automatically handle pagination if there are multiple pages
@@ -1772,17 +1784,17 @@ export async function getMetaAdsMetrics(
       // entirely absent; the encoded form returns real thumbnail_url/title/body/image_url.
       fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/ads?fields=id,name,status,adset_id,campaign_id,${encodeURIComponent('creative{thumbnail_url,title,body,image_url}')}${filteringParam}&access_token=${accessToken}`),
       // Ad-level insights for ads processing
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,adset_id,ad_id,ad_name,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=ad${filteringParam}&access_token=${accessToken}`),
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,adset_id,ad_id,ad_name,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('ad')}&access_token=${accessToken}`),
       // Adset-level insights for ad sets processing
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,adset_id,adset_name,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=adset${filteringParam}&access_token=${accessToken}`),
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,adset_id,adset_name,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('adset')}&access_token=${accessToken}`),
       // Campaign-level insights for campaigns processing
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,campaign_name,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=campaign${filteringParam}&access_token=${accessToken}`),
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,campaign_name,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('campaign')}&access_token=${accessToken}`),
       // Demographics breakdown (age/gender)
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=age,gender&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=campaign${filteringParam}&access_token=${accessToken}`),
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=age,gender&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('campaign')}&access_token=${accessToken}`),
       // Placement breakdown (publisher platform and position)
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=publisher_platform,platform_position&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=campaign${filteringParam}&access_token=${accessToken}`),
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=publisher_platform,platform_position&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('campaign')}&access_token=${accessToken}`),
       // Device breakdown (mobile/desktop, etc.)
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=impression_device&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=campaign${filteringParam}&access_token=${accessToken}`)
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=impression_device&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('campaign')}&access_token=${accessToken}`)
     ]);
 
 

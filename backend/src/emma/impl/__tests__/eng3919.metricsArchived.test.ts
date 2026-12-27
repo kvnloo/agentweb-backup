@@ -10,16 +10,21 @@ import { formatMetricsSummary, getMetaAdsMetrics } from '../adsApis';
 
 const numbers = (spend: number) => ({ spend: String(spend), impressions: '1000', clicks: '10', reach: '500', actions: [{ action_type: 'lead', value: '2' }] });
 
+const ARCHIVED: Record<string, string> = { campaign: 'c2', adset: 's2', ad: 'a2' };
+
 /** A fake ad account: `lists` is what Meta lists, `insights` what it reports. */
 async function read(lists: Record<string, any[]>, insights: Record<string, any[]>) {
   mockGraph.mockImplementation(async (raw: string) => {
     const url = new URL(raw);
     const edge = url.pathname.split('/').pop()!;
     if (edge !== 'insights') return { data: lists[edge] ?? [] };
-    if (url.searchParams.has('breakdowns')) return { data: [] };
+    const level = url.searchParams.get('level')!;
+    const status = JSON.parse(url.searchParams.get('filtering')!).find((f: any) => f.field === `${level}.effective_status`);
+    // Like Meta: a filtered read leaves out archived objects unless their status is asked for, and a row holds only the fields asked for.
+    const rows = (insights[level] ?? []).filter((row) => row[`${level}_id`] !== ARCHIVED[level] || status?.value.includes('ARCHIVED'));
+    if (url.searchParams.has('breakdowns')) return { data: rows };
     const fields = url.searchParams.get('fields')!.split(',');
-    // Like Meta: a row holds only the fields that were asked for.
-    return { data: (insights[url.searchParams.get('level')!] ?? []).map((row) => Object.fromEntries(Object.entries(row).filter(([k]) => fields.includes(k)))) };
+    return { data: rows.map((row) => Object.fromEntries(Object.entries(row).filter(([k]) => fields.includes(k)))) };
   });
   let formatted: any;
   const result = await getMetaAdsMetrics('7d', 'u1', ['c1', 'c2'], undefined, undefined, {
@@ -48,6 +53,8 @@ describe('ENG-3919 get_meta_ads_metrics', () => {
     expect(formatted.adPerformance.find((c: any) => c.id === 'c2')).toMatchObject({ name: 'Archived', spend: 90, totalLeads: 2 });
     expect(formatted.adSetsData.find((s: any) => s.id === 's2')).toMatchObject({ name: 'Archived set', campaignName: 'Archived', spend: 90 });
     expect(formatted.adsData.find((a: any) => a.id === 'a2')).toMatchObject({ name: 'Archived ad', adSetName: 'Archived set', campaignName: 'Archived', spend: 90 });
+    // The age, placement and device rows are read per campaign and hold the archived one too.
+    for (const key of ['demographicsBreakdown', 'placementBreakdown', 'deviceBreakdown']) expect(formatted[key].map((r: any) => r.campaign_id)).toEqual(['c1', 'c2']);
     expect(result.formattedContent).toContain('| Total Spend | $100.00 |');
     expect(result.formattedContent).not.toContain('Unknown');
   });
