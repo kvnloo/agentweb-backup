@@ -1,4 +1,4 @@
-/** ENG-3872: a filter without the value it needs matched every lead: a wrong answer in search_leads, the whole list in delete_leads_by_filter. */
+/** ENG-3872: a filter without the value it needs matched every lead: a wrong answer in search_leads, the whole list in delete_leads_by_filter. less_than matched empty fields. */
 jest.mock('../services/db', () => ({
   crmDb: { getLeadListById: jest.fn(), getLeadsByListId: jest.fn(), canOrgMemberAccessList: jest.fn(), deleteLead: jest.fn() },
 }));
@@ -18,8 +18,8 @@ beforeEach(() => {
   db.getLeadListById.mockImplementation(async (id: string) => ({ listId: id, userId: 'user-1', name: id }) as any);
   db.getLeadsByListId.mockResolvedValue({
     items: [
-      { leadId: 'acme', email: 'a@x.com', company: 'Acme', phone: '+1 200', dealValue: 5, customFields: {} },
-      { leadId: 'other', email: 'b@x.com', company: 'Other Co', phone: '+1 333', dealValue: 50, customFields: {} },
+      { leadId: 'acme', email: 'a@x.com', company: 'Acme', phone: '+1 200', dealValue: 5, icpMatch: { score: 0 }, customFields: {} },
+      { leadId: 'other', email: 'b@x.com', company: 'Other Co', phone: '+1 333', dealValue: 50, engagementCount: 2, customFields: {} },
       { leadId: 'none', email: 'c@x.com', company: '', customFields: {} },
     ],
     lastEvaluatedKey: null,
@@ -72,6 +72,11 @@ it.each([
   [{ field: 'company', operator: 'is_empty' }, ['none']],
   [{ field: 'company', operator: 'is_not_empty' }, ['acme', 'other']],
   [{ field: 'dealValue', operator: 'greater_than', value: 0 }, ['acme', 'other']],
+  [{ field: 'dealValue', operator: 'greater_than', value: -1 }, ['acme', 'other']],
+  [{ field: 'dealValue', operator: 'less_than', value: 10 }, ['acme']],
+  [{ field: 'company', operator: 'less_than', value: 'B' }, ['acme']],
+  [{ field: 'icpScore', operator: 'less_than', value: 30 }, ['acme']],
+  [{ field: 'engagementCount', operator: 'less_than', value: 1 }, ['acme', 'none']],
 ])('%j finds and deletes %j', async (filter, ids) => {
   expect((await search(filter)).leads.map((l: any) => l.leadId)).toEqual(ids);
   expect(await remove([filter])).toMatchObject({ success: true, matchCount: ids.length, requiresConfirmation: true });

@@ -781,17 +781,16 @@ function leadMatchesSearchAndFilters(
           }).join('');
           return new RegExp(`^${regexStr}$`, 'i').test(String(fieldValue ?? ''));
         }
-        case 'greater_than': {
-          const numFv = Number(fieldValue);
-          const numV = Number(value);
-          if (!isNaN(numFv) && !isNaN(numV)) return numFv > numV;
-          return String(fieldValue || '') > String(value || '');
-        }
+        case 'greater_than':
         case 'less_than': {
-          const numFv = Number(fieldValue);
-          const numV = Number(value);
-          if (!isNaN(numFv) && !isNaN(numV)) return numFv < numV;
-          return String(fieldValue || '') < String(value || '');
+          // ENG-3872: an empty field is not a low number: "icpScore less_than 30" matched every lead without a score. Only a lead without
+          // an engagementCount has none, which is 0.
+          const known = field === 'engagementCount' ? fieldValue ?? 0 : fieldValue;
+          if (known === null || known === undefined || known === '') return false;
+          const [a, b] = [Number(known), Number(value)];
+          const [textA, textB] = [String(known), String(value)];
+          const order = isNaN(a) || isNaN(b) ? Number(textA > textB) - Number(textA < textB) : a - b;
+          return operator === 'greater_than' ? order > 0 : order < 0;
         }
         case 'in': {
           // Membership test against a value array. Used by v3.1 enrichment-
