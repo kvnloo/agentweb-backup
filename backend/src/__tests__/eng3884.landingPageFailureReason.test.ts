@@ -19,13 +19,17 @@ const noTracking = { ready: false, reasons: ['No conversion tracking (GTM) insta
 beforeEach(() => mockMcpFetch.mockReset());
 
 it.each([
-  ['the reason of the generation', { errorMessage: 'v0 returned no files' }, { status: 'failed', launchReadiness: noTracking }, 'v0 returned no files'],
-  ['the generation before the build', { errorMessage: 'v0 returned no files' }, { status: 'failed', buildError: 'old error' }, 'v0 returned no files'],
+  ['the reason of the generation', { status: 'failed', errorMessage: 'v0 returned no files' }, { status: 'failed', launchReadiness: noTracking }, 'v0 returned no files'],
+  ['the generation before the build', { status: 'failed', errorMessage: 'v0 returned no files' }, { status: 'failed', buildError: 'old error' }, 'v0 returned no files'],
   ['the build error', {}, { status: 'failed', buildError: 'out of memory', launchReadiness: noTracking }, 'out of memory'],
-  ['the build error after an empty reason', { errorMessage: ' ' }, { status: 'failed', buildError: 'out of memory' }, 'out of memory'],
+  ['the build error after an empty reason', { status: 'failed', errorMessage: ' ' }, { status: 'failed', buildError: 'out of memory' }, 'out of memory'],
   ['the status, not a missing launch step', {}, { status: 'failed', launchReadiness: noTracking }, 'deployment status: failed'],
   ['the status when there are no reasons', {}, { status: 'failed', buildError: '', launchReadiness: { ready: false, reasons: [] } }, 'deployment status: failed'],
-  ['an unknown status', { errorMessage: { code: 1 } }, null, 'deployment status: unknown'],
+  // ENG-3886: a page that failed before and is being deployed again still has the message of the earlier attempt.
+  ['the new build error, not an earlier one', { status: 'deploying', errorMessage: 'old error' }, { status: 'deploying', buildStatus: 'error', buildError: 'new error' }, 'new error'],
+  ['the build error of a page that was live before', { status: 'deployed', errorMessage: 'old error' }, { status: 'failed', buildStatus: 'error', buildError: 'new error' }, 'new error'],
+  ['the status, not an earlier error', { status: 'deploying', errorMessage: 'old error' }, { status: 'failed' }, 'deployment status: failed'],
+  ['an unknown status', { status: 'failed', errorMessage: { code: 1 } }, null, 'deployment status: unknown'],
 ])('a failed page answers with %s', async (_label, generated, status, error) => {
   expect(await create(generated, status)).toEqual({ isError: true, body: { status: 'failed', url: null, page_id: 'page-1', error } });
 });

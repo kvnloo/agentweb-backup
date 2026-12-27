@@ -84,8 +84,9 @@ mcpToolRegistry.register({
       return jsonResult({ status: 'deployed', url: status.deployedUrl, page_id: pageId, launch_readiness: status?.launchReadiness ?? null });
     }
     // ENG-3884: launch readiness says what is missing before launch (tracking, for example), not why a page failed.
+    // ENG-3886: a page that is being deployed again still carries the errorMessage of its earlier attempt.
     const reason =
-      [generated.errorMessage, status?.buildError].find(text => typeof text === 'string' && text.trim() !== '') ??
+      [generated.status === 'failed' ? generated.errorMessage : null, status?.buildError].find(text => typeof text === 'string' && text.trim() !== '') ??
       `deployment status: ${status?.status || 'unknown'}`;
     return { ...jsonResult({ status: 'failed', url: null, page_id: pageId, error: reason }), isError: true };
   },
