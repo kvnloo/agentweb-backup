@@ -41,13 +41,29 @@ export function* htmlBlocks(html: string, ...tags: string[]): Generator<HtmlBloc
   }
 }
 
-/** `html` with each `tag` block replaced by a space. */
-export function withoutBlocks(html: string, tag: string): string {
+/**
+ * `html` without what a visitor never sees: comments, scripts and styles, in the order a browser meets them, so `<!--` inside a script is
+ * not a comment. One without an end stays, because removing it would hide the rest of the page (ENG-3854).
+ */
+export function withoutUnseen(html: string): string {
+  const lower = asciiLower(html);
+  const open = /<(?:!--|(script|style)(?=[\s/>]))/g;
+  const neverClosed = new Set<string>();
   let out = '';
   let from = 0;
-  for (const block of htmlBlocks(html, tag)) {
-    out += `${html.slice(from, block.start)} `;
-    from = block.end;
+  for (let m = open.exec(lower); m; m = open.exec(lower)) {
+    const close = m[1] ? `</${m[1]}>` : '-->';
+    if (neverClosed.has(close)) continue;
+    // `<!-->` is a whole comment, so its end may start two characters after its start.
+    const inner = m[1] ? lower.indexOf('>', open.lastIndex) : m.index + 2;
+    const at = inner < 0 ? -1 : lower.indexOf(close, inner);
+    if (at < 0) {
+      neverClosed.add(close);
+      continue;
+    }
+    // A comment doesn't separate words: React writes "$9" as `$<!-- -->9`.
+    out += html.slice(from, m.index) + (m[1] ? ' ' : '');
+    from = open.lastIndex = at + close.length;
   }
   return out + html.slice(from);
 }
@@ -69,48 +85,56 @@ export function tagsToSpaces(html: string): string {
   return out + html.slice(from);
 }
 
-/** The text a visitor reads: no tags, scripts or styles, characters such as `&amp;` decoded, one space between words. */
+/** The text of a page from `withoutUnseen`, or of a part of it: no tags, characters such as `&amp;` decoded, one space between words. */
 export function visibleText(html: string): string {
-  return decode(tagsToSpaces(withoutBlocks(withoutBlocks(html, 'script'), 'style'))).replace(/\s+/g, ' ').trim();
+  return decode(tagsToSpaces(html)).replace(/\s+/g, ' ').trim();
 }
 
-/** The value of the first `<meta name="...">` with that name, decoded, or null. An attribute value may contain ">", or the other kind of quote. */
+/** The content of the first `<meta name="...">` with that name, decoded, or null. */
 export function metaContent(html: string, name: string): string | null {
-  for (const { start, text } of openTags(html, 'meta')) {
-    if (!hasName(text, name)) continue;
-    const content = /content\s*=\s*["']/i.exec(text);
-    if (!content) continue;
-    const from = start + content.index + content[0].length;
-    const to = html.indexOf(html[from - 1], from);
-    return to < 0 ? null : decode(html.slice(from, to), { scope: 'attribute' });
+  for (const tag of openTags(html, 'meta')) {
+    const attributes = attributesOf(tag);
+    const content = attributes.get('content');
+    if (content !== undefined && isNamed(attributes, name)) return decode(content, { scope: 'attribute' });
   }
   return null;
 }
 
 export function hasMeta(html: string, name: string): boolean {
-  for (const { text } of openTags(html, 'meta')) if (hasName(text, name)) return true;
+  for (const tag of openTags(html, 'meta')) if (isNamed(attributesOf(tag), name)) return true;
   return false;
 }
 
 /** The label of each `<input type="submit">` or `<input type="button">`, decoded. */
 export function inputButtonLabels(html: string): string[] {
   const labels: string[] = [];
-  for (const { text } of openTags(html, 'input')) {
-    if (!/\stype\s*=\s*["']?(submit|button)(?![\w-])/i.test(text)) continue;
-    const value = /\svalue\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"']+))/i.exec(text);
-    const label = value?.[1] ?? value?.[2] ?? value?.[3];
+  for (const tag of openTags(html, 'input')) {
+    const attributes = attributesOf(tag);
+    if (!/^\s*(submit|button)\s*$/i.test(attributes.get('type') ?? '')) continue;
+    const label = attributes.get('value');
     if (label) labels.push(decode(label, { scope: 'attribute' }).replace(/\s+/g, ' ').trim());
   }
   return labels;
 }
 
-function hasName(tag: string, name: string): boolean {
-  return new RegExp(`name\\s*=\\s*["']?${name}(?:["'\\s/]|$)`, 'i').test(tag);
+function isNamed(attributes: Map<string, string>, name: string): boolean {
+  return attributes.get('name')?.trim().toLowerCase() === name;
+}
+
+/** The attributes of a tag from `openTags`. As in a browser, the first of two with one name counts, and text inside a value is not an attribute. */
+function attributesOf(tag: string): Map<string, string> {
+  const attributes = new Map<string, string>();
+  const inside = tag.replace(/^<[a-z]+/i, '').replace(/\/$/, '');
+  for (const m of inside.matchAll(/([^\s"'/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"']\S*)))?/g)) {
+    const name = m[1].toLowerCase();
+    if (!attributes.has(name)) attributes.set(name, m[2] ?? m[3] ?? m[4] ?? '');
+  }
+  return attributes;
 }
 
 /** Each opening tag with that name, up to the ">" that ends it, never overlapping. A ">" inside a quoted value doesn't end the tag. */
-function* openTags(html: string, name: 'meta' | 'input'): Generator<{ start: number; text: string }> {
-  const open = new RegExp(`<${name}`, 'gi');
+function* openTags(html: string, name: 'meta' | 'input'): Generator<string> {
+  const open = new RegExp(`<${name}(?=[\\s/>])`, 'gi');
   const step = />|=\s*["']/g;
   const neverClosed = new Set<string>();
   for (let m = open.exec(html); m; m = open.exec(html)) {
@@ -126,7 +150,7 @@ function* openTags(html: string, name: 'meta' | 'input'): Generator<{ start: num
       if (close < 0) neverClosed.add(quote);
       else step.lastIndex = close + 1;
     }
-    yield { start: m.index, text: html.slice(m.index, end) };
+    yield html.slice(m.index, end);
     open.lastIndex = end;
   }
 }
