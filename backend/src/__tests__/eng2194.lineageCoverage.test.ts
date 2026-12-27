@@ -13,6 +13,7 @@ import { recordGeneratedCreative, stampMetaImageUpload, stampMetaPublish } from 
 import { userDb } from '../services/db';
 import { metaService } from '../services/metaService';
 
+jest.mock('../utils/callerUrlFetch', () => require('./helpers/callerUrlFetchAxiosBridge').callerImageViaFetchMock());
 jest.mock('../middleware/auth', () => ({
   authenticateToken: (req: express.Request, _res: express.Response, next: express.NextFunction) => {
     Object.assign(req, { user: { userId: 'user123' } });
