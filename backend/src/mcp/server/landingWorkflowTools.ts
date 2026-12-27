@@ -83,10 +83,10 @@ mcpToolRegistry.register({
     if (status?.status === 'deployed' && status?.deployedUrl) {
       return jsonResult({ status: 'deployed', url: status.deployedUrl, page_id: pageId, launch_readiness: status?.launchReadiness ?? null });
     }
+    // ENG-3884: launch readiness says what is missing before launch (tracking, for example), not why a page failed.
     const reason =
-      status?.buildError ??
-      (Array.isArray(status?.launchReadiness?.reasons) ? status.launchReadiness.reasons.join('; ') : null) ??
-      `deployment status: ${status?.status ?? 'unknown'}`;
+      [generated.errorMessage, status?.buildError].find(text => typeof text === 'string' && text.trim() !== '') ??
+      `deployment status: ${status?.status || 'unknown'}`;
     return { ...jsonResult({ status: 'failed', url: null, page_id: pageId, error: reason }), isError: true };
   },
 });
@@ -155,7 +155,7 @@ mcpToolRegistry.register({
     }
     if (args?.revert_last_publish === true) {
       const withdrawn = await publishWithdrawnMidFlight(context);
-      if (withdrawn) return jsonResult({ reverted: false, page_id: pageId, error: withdrawn.error });
+      if (withdrawn) return { ...jsonResult({ reverted: false, page_id: pageId, error: withdrawn.error }), isError: true };
       const reverted: any = await mcpFetch({
         method: 'POST',
         path: `/api/landing-pages/v0/generated/${encodedPageId}/revert-publish`,
@@ -173,7 +173,7 @@ mcpToolRegistry.register({
     const previewUrl = preview?.previewUrl ?? preview?.preview_url ?? null;
     if (args?.publish === true) {
       const withdrawn = await publishWithdrawnMidFlight(context);
-      if (withdrawn) return jsonResult({ published: false, page_id: pageId, preview_url: previewUrl, error: withdrawn.error });
+      if (withdrawn) return { ...jsonResult({ published: false, page_id: pageId, preview_url: previewUrl, error: withdrawn.error }), isError: true };
       const published: any = await mcpFetch({
         method: 'POST',
         path: `/api/landing-pages/v0/generated/${encodedPageId}/publish`,
