@@ -103,6 +103,20 @@ describe('ENG-3556 conversion check before an ad set', () => {
     expect(await check(conversion, expired)).toMatch(/Session has expired .*[Rr]econnect/);
   });
 
+  // ENG-3913: like Meta, the fake reports the last 24 hours when no start time is sent.
+  it.each([[0, true], [2, true], [27, true], [29, false]])('an event last reported %i days ago: allowed %p', async (daysAgo, allowed) => {
+    const now = Date.now() / 1000;
+    const firedAt = now - daysAgo * 86_400;
+    const stats = (path: string, params: any) => {
+      expect(path).toBe('9/stats');
+      const from = params.start_time === undefined ? now - 86_400 : Number(params.start_time);
+      return { data: firedAt >= from ? [{ aggregation: 'event', data: [{ value: 'BookedCall', count: 1 }] }] : [] };
+    };
+    const result = await check(pixelEvent, stats);
+    if (allowed) expect(result).toBe('allowed');
+    else expect(result).toMatch(/^Pixel 9 has not reported a "BookedCall" event/);
+  });
+
   it('a real empty list keeps today\'s messages', async () => {
     expect(await check(conversion, () => ({ data: [] }))).toMatch(/^Custom conversion 42 is not configured in this ad account\./);
     expect(await check(pixelEvent, () => ({ data: [] }))).toMatch(/^Pixel 9 has not reported a "BookedCall" event/);
