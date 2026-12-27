@@ -1943,7 +1943,10 @@ mcpToolRegistry.register({
           },
           description: 'Array of filter conditions'
         },
+        // ENG-3876: the texts are the ones Emma's own search_leads and get_leads have.
+        search: { type: 'string', description: 'Optional keyword search across all fields (name, email, company, title, notes, custom fields, etc.). Applied in addition to filters (AND logic).' },
         limit: { type: 'number', description: 'Max results (default 20, max 50)' },
+        cursor: { type: 'string', description: 'Pagination cursor returned as next_cursor from a previous call. Pass this to retrieve the next page of results.' },
         client_id: CLIENT_ID_SCHEMA_PROPERTY
       },
       required: ['list_id', 'filters']
@@ -1953,7 +1956,7 @@ mcpToolRegistry.register({
   execute: async (args: any, context: any) => {
     const data = await mcpFetch({
       method: 'POST', path: '/api/emma/search-leads', context: await resolveClientScopedContext(context, args.client_id, 'search_leads'),
-      body: { list_id: args.list_id, filters: args.filters, limit: args.limit }
+      body: { list_id: args.list_id, filters: args.filters, limit: args.limit, search: args.search, cursor: args.cursor }
     });
     return jsonResult(data);
   }
