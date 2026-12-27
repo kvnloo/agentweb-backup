@@ -1,3 +1,114 @@
+## ENG-3876: search_leads over MCP can read past the first page (2026-12-27)
+
+- The answer told outside agents to "pass next_cursor to continue", but the tool had no `cursor` input and dropped one that was sent, so every page was the first page again. `cursor` and `search` now reach the search that Emma's own tool uses.
+- A cursor that isn't from an earlier answer for the same list is refused with 400 instead of starting again from the first page.
+
+## ENG-3874: ask_crm reads both ways of writing an accent (2026-12-27)
+
+"É" can be one character or an E followed by an accent character (U+0301), which
+is how macOS writes file names. The two don't compare as equal. Compare text a
+person typed only after `normalize('NFC')` on both sides; `askCrmService.ts` now
+does. Other CRM searches were not checked.
+
+When a phone number in a question is followed by another number ("2125557391 2nd
+floor"), groups are left out from its end until it belongs to a contact.
+
+`ask_crm` reads up to 500 leads. Until now it stopped after the first 200 of
+each list, so a list of 206 lost six even when nothing else was in the CRM. It
+now reads 200 of every list first, then the rest of the big ones.
+
+## ENG-3872: a lead filter without a value no longer matches every lead (2026-12-27)
+
+- `search_leads` answered "Found 3" of 3 leads for `company contains` with the value left out or misspelled, and `delete_leads_by_filter` selected the same leads for deletion. Both now refuse such a filter and say which one it is. `is_empty` and `is_not_empty` need no value, and `equals ""` still finds leads where the field is empty.
+- `delete_leads_by_filter` also refuses an operator it doesn't know instead of saying that no leads matched.
+- Both tools use the same matching code; the delete tool had its own copy.
+- `less_than` and `greater_than` no longer match a lead whose field is empty: "ICP score below 30" found, and would have deleted, every lead without a score. A lead without an engagement count still counts as 0.
+- Both also refuse a value of the wrong kind: an object or a list where one text or number is needed, and for `in` / `not_in` anything but a list with at least one text or number. `not_in []` matched every lead, and `in "Acme"` answered "Found 0".
+- `equals` and `not_equals` tell 0, false and an empty field apart: "ICP score equals 0" found, and would have deleted, every lead without a score. A missing engagement count still equals 0 and a missing ICP match still equals false, because `search_leads` shows them that way.
+
+## ENG-3689: the twin suites have their own Jest config (2026-12-27)
+
+`npm run test:twins` now uses `backend/jest.twins.config.js`: the default config
+without the `@slack/web-api` stand-in, which throws on every call. With it the
+Slack twin suite could not pass from 2026-08-06 on. A stand-in added to
+`jest.config.js` for a service that has a twin suite must be left out of the
+twin config too; `twinsJestConfig.test.ts` checks this for Slack and Stripe.
+
+`npm run test:twins:setup` needs the twin's name (`-- slack` or `-- stripe`),
+because the free Arga plan allows one twin per run.
+
+Checked against a small local stand-in for the twin, not against Arga.
+
+## ENG-3836: ask_crm finds a contact when the name is followed by a question mark (2026-12-26)
+
+- "is anyone at Acme?" answered "No contacts matched the question." for a contact who is in the CRM, because the question mark was searched for too. Punctuation around a word, and a final 's, is now left out. Emails and phone numbers inside a question stay whole.
+- The contact with the exact email or phone number comes first, then contacts who match the word after "at" or "from" (else "with" or "of"), then the one who matches the most words. "is anyone at Acme in marketing?" shows Acme before Marketing Partners, and "is Jane at Acme?" shows Jane even when more than ten people at Acme match.
+- Words such as "customer", "contact", "sales", "today" and "Inc" are not searched for, unless they come directly after "at", "from", "with" or "of", also with "the" between ("a customer of the Sales team"), but not in "some of the leads". "Sales", "deals", "active", "today" and "show" also count directly after "is", "our", "named" or "called" ("is our Sales contact a customer?"). A word of three letters must start a word in the contact's data: "Ben" finds Benjamin, "any" no longer finds Tiffany.
+- A company whose whole name stands in the question is found even when it is made of such words ("is Sales Inc a customer of ours?"). "our" and "ours" are never searched for.
+- A phone number is found with or without its country code: "212 555 9876" finds +1 212 555 9876. When several numbers fit, the one with the fewest added digits comes first.
+- Same code for Emma in chat and for `ask_crm` over MCP.
+
+## ENG-3870: the email of a task run opens only public addresses (2026-12-27)
+
+The email of a task run and the prompt of a task that is run again in a workflow downloaded the run's result files with a plain request. An address in Emma's reply could get into those files when `.amazonaws.com/` was anywhere in it, for example in the query. Now `amazonaws.com` has to be the host, and the three downloads go through `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request, and a file over 20 MB or slower than 30 seconds counts as a failed download.
+
+## ENG-3868: the PDF export only opens public addresses (2026-12-27)
+
+- HTML given to `renderHtmlToPdf` (`POST /api/files/export-pdf`, `convert_to_pdf`) could make Chrome open an address inside our own network, and the answer appeared in the PDF. Chrome now starts behind `utils/publicOnlyProxy.ts`, as the LinkedIn link preview does. The PDF is still made, without the refused part. A `url` that is internal, or redirects to an internal address, still fails with an error.
+- ENG-3869: Chrome behind that proxy gets `--webrtc-ip-handling-policy=disable_non_proxied_udp`, because WebRTC doesn't use the proxy and could send small UDP packets inside our network.
+
+## ENG-3867: book pictures and enrichment pages come from public addresses only (2026-12-27)
+
+The PDF export of a book (cover, and pictures in the text) and lead enrichment (the first two search results) now download through `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request. The export goes on without that picture and the enrichment without that page. A book picture over 40 MB, or slower than 30 seconds, is left out. Enrichment still reads the first 1 MB of a page, but skips a page over 20 MB. An inline picture written as `data:image/png; base64,...`, with a space, is decoded as base64 again.
+
+## ENG-3866: search_leads refuses a filter operator it doesn't know (2026-12-27)
+
+- With an operator such as `eq`, the answer was "Found 0 matching lead(s)", so the agent reported that no such leads exist. The call is now refused and names the operators that work. The same for `filters` that is not a list, which used to return the whole list.
+- A `limit` that isn't a number counts as not given (20 leads). Before, every match came back.
+- Over MCP, `search_leads` now lists the operators.
+
+## ENG-3865: LinkedIn posts open only public addresses (2026-12-27)
+
+The media of a LinkedIn post and the link preview of a post without media downloaded any address with a plain request. Both now go through `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request. A post with such a link is still published, with a title taken from the address. When a page can only be read with the headless browser, the browser is started behind `backend/src/utils/publicOnlyProxy.ts`, which connects to public addresses only, whatever the page does.
+
+## ENG-3863: brand logo and Meta ad picture downloads go through the URL guard (2026-12-27)
+
+The download and the check of a brand logo, and the picture of an ad created from the portal (`/api/meta/create-ad` and `/api/meta/v2`), used a plain request. They now use `fetchCallerImage`: an address that leads into our own network, directly or after a redirect, is refused without a request. `fetchCallerImage` also decodes inline `data:` pictures now, so its callers no longer do that themselves. `/api/meta/create-ad` no longer uploads the error page of a picture that is gone.
+
+## ENG-3859: generate_image over MCP can edit an image (2026-12-27)
+
+- An outside agent that passed `input_images` was asked to confirm, but the tool had no `confirm` input and the route dropped it, so it was asked again without end. `confirm` now goes from the tool through `/api/emma/generate-image` to the existing check. Only `true` counts.
+- The tool said `size` defaults to `auto`; it has always sent `1024x1024`, and now says so.
+
+## ENG-3862: publishing fetches the addresses it is given through the URL guard (2026-12-27)
+
+Publishing and repairing a blog article, the WordPress and Webflow picture steps, a YouTube post and the thumbnail of a LinkedIn link post downloaded any address with a plain request. They now use `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request. A YouTube video may be up to 1 GB and take up to 10 minutes to download; there was no limit before.
+
+## ENG-3860: image tools fetch the pictures they are given through the URL guard (2026-12-27)
+
+`generate_image` (`inputImages`, `logo_image`), `remove_c2pa_from_image` and `remove_image_background` downloaded any address with a plain request. An address that leads into our own network, directly or after a redirect, is now refused without a request, and so is a picture over 40 MB. The shared function is `fetchCallerImage` in `backend/src/utils/callerUrlFetch.ts`.
+
+## ENG-3850: a new API key works as soon as it is returned (2026-12-26)
+
+- The first call with a brand-new `aw_` key was sometimes answered 401 "Invalid API key" (4 times on 2026-12-26, all our own scripts). Most likely `KeyHashIndex`, which `validateKey` reads, was not updated yet.
+- `generateKey` now waits until the index shows the key, at most about 2 seconds. If the index stays behind or can't be read, the key is returned as before. Checking a key is unchanged.
+
+## ENG-3846: emma_create_gtm_plan says which phase is wrong (2026-12-26)
+
+- A phase or work item without a title is refused with its place, for example `phases[1]`, in the words the due date check already uses.
+- When a work item is refused, the answer names `phase_id` only if that phase is in the plan or was made by this call. Before, it gave back an unknown ID, and a retry with it failed the same way.
+
+## ENG-3840: emma_create_gtm_plan checks due dates and contacts (2026-12-26)
+
+- The tool stored any text as a due date, and the status report then showed "Invalid Date". A date sent as a number failed with a 500 after the plan was already made.
+- Due dates, contacts, titles and descriptions now go through `workItemBody` in `gtmTools.ts`, the function `manage_gtm_items` uses, before the first request is sent.
+
+## ENG-3839: a failed blog post or marketing task names what was already made (2026-12-26)
+
+- `emma_publish_blog_post` writes the article before it publishes. When the publish request failed, the agent got the error alone and would pay for a second article. The answer now has `preview_url`, `title`, `status: "unconfirmed"` and the reason, and the call still counts as failed.
+- `emma_run_marketing_task` does the same with `task_id` when the turn fails.
+- The outside publish gate still decides from the thrown error whether the same call may be made again. A tool attaches `made` to the error; the registry turns it into the answer.
+
 ## ENG-3834: a stranger's HTML needs linear-time reading (2026-12-26)
 
 `emma_review_site` runs for any signed-in caller (and without an account once `MCP_ANONYMOUS_DISCOVERY` is on; it is off in production). It read up to 2 MB of any page with patterns such as `<[^>]+>` and `<h1[^>]*>([\s\S]*?)<\/h1>`.

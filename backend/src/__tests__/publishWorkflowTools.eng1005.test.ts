@@ -353,6 +353,21 @@ describe('GTM plan and work items in one call', () => {
       expect(await run(NAMES[2], { title: 'Go to market', phases: [{ title: 'Launch' }, { title: 'Grow' }] })).not.toHaveProperty('phase_id');
     });
 
+    it.each([
+      ['does not give back a phase ID that is not in the plan', 'gone', undefined],
+      ['names an existing phase of the plan', 'phase-1', 'phase-1'],
+    ])('%s (ENG-3846)', async (_label, phase_id, named) => {
+      const args = { plan_id: 'plan-1', phases: [{ phase_id, work_items: [{ title: 'a' }] }] };
+      mockMcpFetch.mockResolvedValueOnce({ success: true, data: withPhase }).mockRejectedValueOnce(new Error('Phase not found'));
+      const thrown = await run(NAMES[2], args);
+      expect(thrown).toMatchObject({ status: 'failed', error: 'Phase not found', plan_id: 'plan-1', plan: withPhase });
+      expect(thrown.phase_id).toBe(named);
+      mockMcpFetch.mockResolvedValueOnce({ success: true, data: withPhase }).mockResolvedValueOnce({ success: false });
+      const answered = await run(NAMES[2], args);
+      expect(answered).toMatchObject({ status: 'failed', plan_id: 'plan-1' });
+      expect(answered.phase_id).toBe(named);
+    });
+
     it('still throws when the plan itself is refused, because nothing was made', async () => {
       mockMcpFetch.mockRejectedValueOnce(new Error(refusal));
       await expect(run(NAMES[2], { title: 'Go to market', phases })).rejects.toThrow(refusal);
@@ -365,7 +380,10 @@ describe('GTM plan and work items in one call', () => {
     ['a work item date that does not exist', { title: 'P', phases: [{ title: 'One' }, { phase_id: 'x', work_items: [{ title: 'a' }, { title: 'b', dueDate: '2027-02-30' }] }] }, 'phases[1].work_items[1]: dueDate must be'],
     ['a plan contact that is not an email address', { plan_id: 'plan-1', dri: 'Jane' }, 'emma_create_gtm_plan: dri must be an email address'],
     ['a work item contact that is not an email address', { title: 'P', phases: [{ title: 'One', work_items: [{ title: 'a', dri: 'Jane' }] }] }, 'phases[0].work_items[0]: dri must be an email address'],
-  ])('refuses %s before anything is sent (ENG-3840)', async (_label, args, message) => {
+    ['a phase without a title', { title: 'P', phases: [{ title: 'One' }, { work_items: [{ title: 'a' }] }] }, 'emma_create_gtm_plan phases[1]: title is required.'],
+    ['a phase with an empty title', { title: 'P', phases: [{ title: ' ' }] }, 'phases[0]: title is required and cannot be empty.'],
+    ['a work item without a title', { title: 'P', phases: [{ title: 'One', work_items: [{ title: 'a' }, { description: 'b' }] }] }, 'phases[0].work_items[1]: title is required.'],
+  ])('refuses %s before anything is sent (ENG-3840, ENG-3846)', async (_label, args, message) => {
     await expect(run(NAMES[2], args)).rejects.toThrow(message);
     expect(mockMcpFetch).not.toHaveBeenCalled();
   });
@@ -413,5 +431,45 @@ describe('one-call recurring work', () => {
     await run(NAMES[3], { schedule_name: 'Report', starting_message: 'Summarize {{company}}', cadence: 'monthly', variable_values: { company: 'Acme' } });
     expect(mockMcpFetch).toHaveBeenCalledTimes(1);
     expect(mockMcpFetch.mock.calls[0][0].body.variableValues).toEqual({ company: 'Acme' });
+  });
+});
+
+describe('a failed or refused call is marked as one (ENG-3879)', () => {
+  const REFUSED = { success: false, message: 'Denied' };
+  const PLAN = { success: true, data: { planId: 'plan-1', phases: [{ id: 'phase-1' }] } };
+  it.each([
+    ['a post without text', NAMES[0], { ...SOCIAL, content: ' ' }, []],
+    ['a post with a media list that is not URLs', NAMES[0], { ...SOCIAL, media_urls: [1] }, []],
+    ['a post the platform refused', NAMES[0], { ...SOCIAL, publish: true }, [REFUSED]],
+    ['an article without text', NAMES[1], { ...BLOG, content_draft: '' }, []],
+    ['an article without categories', NAMES[1], { ...BLOG, categories: [], publish: true }, []],
+    ['deep research while publishing', NAMES[1], { ...BLOG, deep_research: true, publish: true }, []],
+    ['an article that was not made', NAMES[1], { ...BLOG, publish: true }, [REFUSED]],
+    ['an article the CMS refused', NAMES[1], { ...BLOG, publish: true }, [ARTICLE, REFUSED]],
+    ['a null phase', NAMES[2], { title: 'P', phases: [null] }, []],
+    ['a null work item', NAMES[2], { title: 'P', phases: [{ title: 'One', work_items: [null] }] }, []],
+    ['a plan that was not made', NAMES[2], { title: 'P' }, [REFUSED]],
+    ['a phase that was not added', NAMES[2], { title: 'P', phases: [{ title: 'One' }] }, [PLAN, REFUSED]],
+    ['a work item that was not added', NAMES[2], { plan_id: 'plan-1', phases: [{ phase_id: 'phase-1', work_items: [{ title: 'a' }] }] }, [PLAN, REFUSED]],
+    ['an unknown cadence', NAMES[3], { schedule_name: 'R', starting_message: 'Go', cadence: 'hourly' }, []],
+    ['a schedule that was not made', NAMES[3], { schedule_name: 'R', starting_message: 'Go', cadence: 'daily' }, [REFUSED]],
+  ])('%s', async (_label, name, args, answers) => {
+    for (const answer of answers) mockMcpFetch.mockResolvedValueOnce(answer);
+    const result = await tool(name).execute(args, CALLER);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({ status: 'failed', error: expect.any(String) });
+    expect(result.isError).toBe(true);
+    expect(mockMcpFetch).toHaveBeenCalledTimes(answers.length);
+  });
+
+  it.each([
+    ['a post preview', NAMES[0], SOCIAL, []],
+    ['the list of accounts', NAMES[0], {}, [{ accounts: [] }]],
+    ['a post without a known URL', NAMES[0], { ...SOCIAL, publish: true }, [{ success: true }]],
+    ['an article preview', NAMES[1], BLOG, []],
+    ['a plan', NAMES[2], { title: 'P' }, [PLAN]],
+    ['a schedule that needs variables', NAMES[3], { schedule_name: 'R', starting_message: 'Go {{x}}', cadence: 'daily' }, []],
+  ])('but not %s', async (_label, name, args, answers) => {
+    for (const answer of answers) mockMcpFetch.mockResolvedValueOnce(answer);
+    expect(await tool(name).execute(args, CALLER)).not.toHaveProperty('isError');
   });
 });

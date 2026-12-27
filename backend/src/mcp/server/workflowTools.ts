@@ -433,7 +433,7 @@ mcpToolRegistry.register({
           description: 'A lead must match every filter.',
         },
         limit: { type: 'number', description: 'Maximum leads to return. Defaults to 50, at most 100.' },
-        cursor: { type: 'string', description: 'The next_cursor of the previous answer, to get the next leads. Keep the list and the filters the same.' },
+        cursor: { type: 'string', description: 'Pagination cursor returned as next_cursor from a previous call. Pass this to retrieve the next page of results.' },
       },
       required: ['list_id', 'filters'],
     },

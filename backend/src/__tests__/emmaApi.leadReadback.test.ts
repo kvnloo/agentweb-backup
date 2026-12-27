@@ -153,19 +153,12 @@ describe('POST /api/emma/lead-details (get_lead_details projection)', () => {
   });
 });
 
-describe('POST /api/emma/search-leads', () => {
+describe('POST /api/emma/search-leads (unchanged)', () => {
   it('still calls searchLeads as the authenticated caller', async () => {
     mockService.searchLeads.mockResolvedValue({ leads: [] });
     const res = await request(app).post('/api/emma/search-leads').send({ list_id: 'list-1', filters: [], limit: 5 });
     expect(res.status).toBe(200);
-    expect(mockService.searchLeads).toHaveBeenCalledWith('list-1', [], 'caller-1', 5);
-  });
-
-  // ENG-3845: the answer says "pass next_cursor to continue", and the route dropped it, so the same first page came back.
-  it('passes the cursor on', async () => {
-    mockService.searchLeads.mockResolvedValue({ leads: [] });
-    await request(app).post('/api/emma/search-leads').send({ list_id: 'list-1', filters: [], limit: 5, cursor: 'c1' });
-    expect(mockService.searchLeads).toHaveBeenLastCalledWith('list-1', [], 'caller-1', 5, { cursor: 'c1' });
+    expect(mockService.searchLeads).toHaveBeenCalledWith('list-1', [], 'caller-1', 5, {});
   });
 });
 

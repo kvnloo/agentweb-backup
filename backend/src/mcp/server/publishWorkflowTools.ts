@@ -7,7 +7,7 @@ import { publishWithdrawnMidFlight } from '../../utils/scheduledPublishConsentGu
 
 const text = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 const object = (value: any): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value);
-const failed = (error: string, extra: object = {}) => jsonResult({ status: 'failed', published: false, url: null, error, ...extra });
+const failed = (error: string, extra: object = {}) => ({ ...jsonResult({ status: 'failed', published: false, url: null, error, ...extra }), isError: true });
 const select = (args: any, keys: string[]) => Object.fromEntries(keys.filter(key => args?.[key] !== undefined).map(key => [key, args[key]]));
 const DEEP_RESEARCH_REFUSAL = 'deep_research is not available in this tool: the research alone can take longer than this call can wait. '
   + 'Run perform_deep_research first, then call this tool again with its report as researchContext. Nothing was created or published.';
@@ -162,11 +162,11 @@ mcpToolRegistry.register({
   execute: async (args: any, context: any) => {
     const phases = args?.phases ?? [];
     if ((!text(args?.plan_id) && !text(args?.title)) || !Array.isArray(phases) || phases.some(phase =>
-      !object(phase) || (!text(phase.phase_id) && !text(phase.title)) ||
-      (phase.work_items !== undefined && (!Array.isArray(phase.work_items) || phase.work_items.some((item: any) => !object(item) || !text(item.title))))
+      !object(phase) || (phase.work_items !== undefined && (!Array.isArray(phase.work_items) || !phase.work_items.every(object)))
     )) return failed('Provide a plan title (or plan_id), phase titles (or phase_id), and work item titles.');
 
     // Checked before anything is sent, with the rules of manage_gtm_items: a due date that isn't a date would show as "Invalid Date" in the status report.
+    // A missing title is refused here too (ENG-3846), so the answer says which phase or work item it is.
     const planBody = workItemBody(TOOL, select(args, ['title', 'description', 'dri']), 'dueDate', !text(args.plan_id));
     const steps = phases.map((phase: any, p: number) => ({
       phase_id: phase.phase_id,
@@ -184,10 +184,12 @@ mcpToolRegistry.register({
     if (plan?.success !== true || !text(planId)) return failed('Plan request did not return a plan ID.', { result: plan });
     const base = `/api/gtm-plan/${encodeURIComponent(planId)}`;
     let phaseId: any;
+    let foundPhaseId: string | undefined; // ENG-3846: what a failed answer names. An ID that isn't in the plan would send the agent back with it.
     try {
       for (const phase of steps) {
         const { body } = phase;
         phaseId = phase.phase_id;
+        foundPhaseId = !body && Array.isArray(plan?.data?.phases) && plan.data.phases.some((p: any) => p?.id === phaseId) ? phaseId : undefined;
         if (body) {
           const previous = new Set(Array.isArray(plan?.data?.phases)
             ? plan.data.phases.filter((p: any) => object(p) && text(p.id)).map((p: any) => p.id) : []);
@@ -195,17 +197,17 @@ mcpToolRegistry.register({
           const added = Array.isArray(plan?.data?.phases) ? plan.data.phases.filter((p: any) =>
             object(p) && text(p.id) && !previous.has(p.id) && p.title === body.title) : [];
           if (plan?.success !== true || added.length !== 1) return failed('Phase request did not identify one new phase.', { plan_id: planId, result: plan });
-          phaseId = added[0].id;
+          phaseId = foundPhaseId = added[0].id;
         }
         // The existing REST route creates ONE item per request (despite the granular tool's plural name).
         for (const item of phase.items) {
           plan = await mcpFetch({ method: 'POST', path: `${base}/phases/${encodeURIComponent(phaseId)}/work-items`, context: c, body: item });
-          if (plan?.success !== true) return failed('Work item creation failed.', { plan_id: planId, phase_id: phaseId, result: plan });
+          if (plan?.success !== true) return failed('Work item creation failed.', { plan_id: planId, phase_id: foundPhaseId, result: plan });
         }
       }
     } catch (error) {
       // ENG-3837: a refused request is thrown. The plan exists by now, so say so: an agent that isn't told makes a second one.
-      return { ...failed((error as Error).message, { plan_id: planId, phase_id: phaseId, plan: plan?.data }), isError: true };
+      return failed((error as Error).message, { plan_id: planId, phase_id: foundPhaseId, plan: plan?.data });
     }
     return jsonResult({ plan_id: planId, plan: plan.data });
   },

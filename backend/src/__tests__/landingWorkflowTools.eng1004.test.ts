@@ -211,3 +211,22 @@ describe('ENG-1004: emma_edit_landing_page previews, publishes only when asked, 
     }
   });
 });
+
+describe('ENG-3879: a landing page answer with status failed is a failed call', () => {
+  beforeEach(() => mockMcpFetch.mockReset());
+  it.each([
+    ['no page came back', 'emma_create_landing_page', { name: 'N', description: 'D' }, [{}]],
+    ['the page did not deploy', 'emma_create_landing_page', { name: 'N', description: 'D' }, [{ id: 'page-1' }, { status: 'failed', buildError: 'out of memory' }]],
+    ['instructions the tool cannot write', 'emma_edit_landing_page', { page_id: 'page-1', instructions: 'Make it blue' }, []],
+  ])('%s', async (_label, name, args, answers) => {
+    for (const answer of answers) mockMcpFetch.mockResolvedValueOnce(answer);
+    const result: any = await tool(name).execute(args, CALLER);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({ status: 'failed', error: expect.any(String) });
+    expect(result.isError).toBe(true);
+  });
+
+  it('a deployed page is not', async () => {
+    mockMcpFetch.mockResolvedValueOnce({ id: 'page-1' }).mockResolvedValueOnce({ status: 'deployed', deployedUrl: 'https://x.example.com' });
+    expect(await tool('emma_create_landing_page').execute({ name: 'N', description: 'D' }, CALLER)).not.toHaveProperty('isError');
+  });
+});
