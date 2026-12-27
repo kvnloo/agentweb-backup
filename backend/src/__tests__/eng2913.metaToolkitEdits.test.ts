@@ -162,6 +162,35 @@ describe('ENG-2913 post-launch edits', () => {
     expect(deps.dispatch).not.toHaveBeenCalled();
   });
 
+  it('ENG-3901: one new time is compared with the stored other one, before the preview', async () => {
+    const update = (prior: any, params: any) => {
+      const deps = makeDeps({ readBack: jest.fn().mockResolvedValue({ id: '5', status: 'PAUSED', ...prior }) });
+      return { deps, answer: executeMetaToolkitWrite('u1', upd('AD_SET', params, { ad_set_id: '5' }), deps) as Promise<any> };
+    };
+    const start_time = '2027-01-10T09:00:00+0000';
+    const refused: Array<[any, any]> = [
+      [{ end_time: start_time }, { start_time: '2027-01-15T09:00:00Z' }],
+      [{ end_time: start_time }, { start_time: '2027-01-10T09:00:00Z' }],
+      [{ start_time }, { end_time: '2027-01-05T09:00:00Z' }],
+      [{ start_time }, { end_time: '2027-01-10T10:00:00+0200' }],
+    ];
+    for (const [prior, params] of refused) {
+      const { deps, answer } = update(prior, params);
+      await expect(answer).rejects.toThrow('end_time must be after start_time.');
+      expect(deps.preview).not.toHaveBeenCalled();
+    }
+    const allowed: Array<[any, any]> = [
+      [{ end_time: start_time }, { start_time: '2027-01-09T09:00:00Z' }],
+      [{ start_time }, { end_time: '2027-01-11T09:00:00Z' }],
+      [{ start_time }, { start_time: '2027-01-15T09:00:00Z' }],
+      [{ start_time, end_time: '1970-01-01T00:00:00+0000' }, { start_time: '2027-01-15T09:00:00Z' }], // 0: no end
+      [{ start_time, end_time: 0 }, { start_time: '2027-01-15T09:00:00Z' }],
+      [{ start_time, end_time: '0' }, { start_time: '2027-01-15T09:00:00Z' }],
+      [{ start_time, end_time: '2027-01-12T09:00:00+0000' }, { start_time: '2027-01-15T09:00:00Z', end_time: '2027-01-20T09:00:00Z' }],
+    ];
+    for (const [prior, params] of allowed) expect((await update(prior, params).answer).status).toBe('PREVIEW');
+  });
+
   it('CAMPAIGN bid_strategy and spend_cap are allowed as separate UPDATEs; spend_cap verified in minor units', async () => {
     // spend_cap is coalesced by the write rate shaper like a budget, so it is its own UPDATE
     // (a bundled bid_strategy could otherwise be dropped as "no change").
