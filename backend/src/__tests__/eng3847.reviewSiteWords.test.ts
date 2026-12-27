@@ -42,7 +42,7 @@ describe('social proof', () => {
 describe('texts from the page', () => {
   it('have a limit', () => {
     const long = 'word '.repeat(20_000);
-    const r = review(`<h1>${long}</h1><h1>${long}</h1><a>start ${long}</a>`, `<title>${long}</title><meta name="description" content="${long}">`);
+    const r = review(`<h1>${long}</h1><h1>two ${long}</h1><a>start ${long}</a>`, `<title>${long}</title><meta name="description" content="${long}">`);
     expect([r.title, r.metaDescription, ...r.h1].map((t) => t!.length)).toEqual([300, 300, 300, 300]);
     expect(JSON.stringify(r).length).toBeLessThan(4_000);
   });

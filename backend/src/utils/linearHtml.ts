@@ -76,9 +76,9 @@ export function visibleText(html: string): string {
 
 /** The value of the first `<meta name="...">` with that name, decoded, or null. An attribute value may contain ">", or the other kind of quote. */
 export function metaContent(html: string, name: string): string | null {
-  for (const { start, text } of metaTags(html)) {
+  for (const { start, text } of openTags(html, 'meta')) {
     if (!hasName(text, name)) continue;
-    const content = /content=["']/i.exec(text);
+    const content = /content\s*=\s*["']/i.exec(text);
     if (!content) continue;
     const from = start + content.index + content[0].length;
     const to = html.indexOf(html[from - 1], from);
@@ -88,18 +88,30 @@ export function metaContent(html: string, name: string): string | null {
 }
 
 export function hasMeta(html: string, name: string): boolean {
-  for (const { text } of metaTags(html)) if (hasName(text, name)) return true;
+  for (const { text } of openTags(html, 'meta')) if (hasName(text, name)) return true;
   return false;
 }
 
-function hasName(tag: string, name: string): boolean {
-  return new RegExp(`name=["']${name}["']`, 'i').test(tag);
+/** The label of each `<input type="submit">` or `<input type="button">`, decoded. */
+export function inputButtonLabels(html: string): string[] {
+  const labels: string[] = [];
+  for (const { text } of openTags(html, 'input')) {
+    if (!/\stype\s*=\s*["']?(submit|button)(?![\w-])/i.test(text)) continue;
+    const value = /\svalue\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"']+))/i.exec(text);
+    const label = value?.[1] ?? value?.[2] ?? value?.[3];
+    if (label) labels.push(decode(label, { scope: 'attribute' }).replace(/\s+/g, ' ').trim());
+  }
+  return labels;
 }
 
-/** Each `<meta` up to the ">" that ends it, never overlapping. A ">" inside a quoted value doesn't end the tag. */
-function* metaTags(html: string): Generator<{ start: number; text: string }> {
-  const open = /<meta/gi;
-  const step = />|=["']/g;
+function hasName(tag: string, name: string): boolean {
+  return new RegExp(`name\\s*=\\s*["']?${name}(?:["'\\s/]|$)`, 'i').test(tag);
+}
+
+/** Each opening tag with that name, up to the ">" that ends it, never overlapping. A ">" inside a quoted value doesn't end the tag. */
+function* openTags(html: string, name: 'meta' | 'input'): Generator<{ start: number; text: string }> {
+  const open = new RegExp(`<${name}`, 'gi');
+  const step = />|=\s*["']/g;
   const neverClosed = new Set<string>();
   for (let m = open.exec(html); m; m = open.exec(html)) {
     let end = html.length;
@@ -109,7 +121,7 @@ function* metaTags(html: string): Generator<{ start: number; text: string }> {
         end = s.index;
         break;
       }
-      const quote = s[0][1];
+      const quote = s[0].slice(-1);
       const close = neverClosed.has(quote) ? -1 : html.indexOf(quote, step.lastIndex);
       if (close < 0) neverClosed.add(quote);
       else step.lastIndex = close + 1;
