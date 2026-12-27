@@ -132,10 +132,13 @@ describe('ENG-2917 runMetaHealthTool meta_optimization_event_check', () => {
     expect(JSON.stringify(r)).not.toContain('SECRET');
   });
 
-  it('include_inactive drops the delivering-only filter', async () => {
+  it('include_inactive asks for paused and archived ad sets too, but not deleted ones', async () => {
     const readAccountGraph = jest.fn().mockResolvedValue({ data: [] });
     await runMetaHealthTool(TOOL as any, 'u', '9', { include_inactive: true }, { readAccountGraph });
-    expect(readAccountGraph.mock.calls[0][3].filtering).toBeUndefined();
+    const [status] = JSON.parse(readAccountGraph.mock.calls[0][3].filtering);
+    expect(status.field).toBe('effective_status');
+    expect(status.value).toEqual(expect.arrayContaining(['ACTIVE', 'PAUSED', 'ARCHIVED']));
+    expect(status.value).not.toContain('DELETED');
   });
 
   it('rejects a non-numeric campaign_id before any read', async () => {

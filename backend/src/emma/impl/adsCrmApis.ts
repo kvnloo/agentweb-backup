@@ -152,7 +152,7 @@
  * four names; none matched.
  */
 import { googleAdsService } from '../../services/googleAdsService';
-import { googleAdsErrorCodes } from '../../services/googleAdsOAuthErrors';
+import { googleAdsFailureCode } from '../../services/googleAdsOAuthErrors';
 import { stampGoogleAssetUpload, stampGoogleAdCreated } from '../../services/creativeLineage';
 import {
   NegativeCampaignCriteriaValidationError,
@@ -160,6 +160,7 @@ import {
   validateNegativeCampaignCriteria,
 } from '../../services/googleAdsCampaignCriteria';
 import { preflightTrackingGate } from '../../services/googleAdsTrackingPreflight';
+import { namesFromArg } from '../../utils/metaInsightsFiltering';
 import { HubSpotService } from '../../services/hubspotService';
 import { handleAttioApi } from '../../services/agentMode/attioTools';
 import { getJwtSecret } from '../../config/jwt';
@@ -541,9 +542,6 @@ export function googleAdsPolicyReasons(e: any): string | undefined {
   if (path && (reasons.length || isPolicy)) reasons.push(`at ${path}`);
   return reasons.length ? [...new Set(reasons)].join(', ') : undefined;
 }
-
-/** ENG-3622: Google's own code for a refused call, or the connection's code (ETIMEDOUT) when Google never answered. */
-const googleAdsFailureCode = (error: any): string | undefined => googleAdsErrorCodes(error)[0] ?? (error?.response ? undefined : error?.code);
 
 export async function handleCallGoogleAdsApi(userId: string, args: {
   customer_id: string;
@@ -1444,15 +1442,18 @@ export async function handleCallGoogleAdsReportingApi(userId: string, args: {
       );
       userId = scope.effectiveUserId;
     }
+    // ENG-3722: AI clients also send the ids as text or numbers. Anything else goes on as an id that is refused, so it
+    // can't turn into a report on every campaign.
+    const campaignIds = namesFromArg(args.campaign_ids)?.map((id: unknown) => String(id));
     if (args.mode === 'serving_chain') {
-      const report = await googleAdsService.getServingChainStatus(userId, args.customer_id, args.campaign_ids);
+      const report = await googleAdsService.getServingChainStatus(userId, args.customer_id, campaignIds);
       const success = report.state === 'READY' || report.state === 'DELIVERING';
       return { success, report, ...(success ? {} : { errorCode: report.state, error: JSON.stringify(report) }) };
     }
 
     if (args.mode === 'dashboard') {
       const summary = await googleAdsService.getQuickMetrics(userId, args.customer_id, {
-        campaignIds: args.campaign_ids,
+        campaignIds,
         datePreset: args.date_preset || 'LAST_30_DAYS',
       });
       const { campaigns, totals, currency } = summary;

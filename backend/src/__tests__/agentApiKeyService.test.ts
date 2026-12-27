@@ -34,6 +34,31 @@ describe('AgentApiKeyService', () => {
   });
 
   describe('generateKey', () => {
+    const found = (Items: unknown[]) => ({ promise: jest.fn().mockResolvedValue({ Items }) });
+    beforeEach(() => { mockQuery.mockReturnValue(found([{}])); });
+
+    it('ENG-3850: returns the key only once the index validateKey reads shows it', async () => {
+      mockQuery.mockReturnValueOnce(found([])).mockReturnValueOnce(found([]));
+      const { keyRecord } = await service.generateKey('user-123', 'My Key');
+      expect(mockQuery).toHaveBeenCalledTimes(3);
+      expect(mockQuery.mock.calls[2][0]).toMatchObject({ IndexName: 'KeyHashIndex', ExpressionAttributeValues: { ':keyHash': keyRecord.keyHash } });
+    });
+
+    it.each([
+      ['never shows it', () => found([])],
+      ['does not answer', () => ({ promise: () => new Promise(() => undefined) })],
+      ['fails', () => ({ promise: () => Promise.reject(new Error('throttled')) })],
+    ])('ENG-3850: still returns the stored key within about 2 seconds when the index %s', async (_name, answer) => {
+      jest.spyOn(console, 'error').mockImplementationOnce(() => undefined);
+      mockQuery.mockImplementation(answer);
+      const started = Date.now();
+      const { rawKey } = await service.generateKey('user-123', 'My Key');
+      expect(rawKey).toMatch(/^aw_/);
+      expect(mockPut).toHaveBeenCalledTimes(1);
+      expect(Date.now() - started).toBeLessThan(3000);
+      mockQuery.mockReset();
+    });
+
     it('should generate a key with aw_ prefix', async () => {
       const result = await service.generateKey('user-123', 'My Test Key');
 

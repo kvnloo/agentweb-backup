@@ -8,8 +8,8 @@ import { v4 as uuidv4 } from "uuid";
 import PDFDocument from "pdfkit";
 import fs from "fs";
 import path from "path";
-import axios from "axios";
 import sharp from "sharp";
+import { fetchCallerImage } from "../utils/callerUrlFetch";
 
 const s3 = new S3();
 
@@ -71,10 +71,10 @@ async function getMarked() {
 async function fetchImageBuffer(url?: string): Promise<Buffer | null> {
   if (!url) return null;
   try {
-    const resp = await axios.get<ArrayBuffer>(url, { responseType: "arraybuffer" });
-    return Buffer.from(resp.data);
+    // The address is the user's choice (cover, or a picture in the book's text), so only a public one is opened (ENG-3867).
+    return (await fetchCallerImage(url, { tool: "book_export" })).buffer;
   } catch (err) {
-    console.warn("Failed to fetch cover image", err);
+    console.warn("Failed to fetch book image", String((err as Error)?.message ?? err).slice(0, 200));
     return null;
   }
 }

@@ -295,6 +295,8 @@ import { effectiveDailyLimit } from '../services/senderUsageTracker';
 import { senderUsageTracker } from '../services/senderUsageTrackerFactory';
 import { brandMessagingContextFromGuidelines } from '../services/brandMessagingContext';
 import { recordAdminAudit } from '../services/adminAuditLog';
+import { validateEmail } from '../utils/validation';
+import { parseListPage, pageOf, newestFirst } from '../utils/listPage';
 router.use(apolloSubRouter);
 
 const normalizeAlertEvents = (alertEvents: any) => {
@@ -1085,7 +1087,14 @@ router.get('/lists', async (req: Request, res: Response) => {
       return res.status(401).json({ message: 'Unauthorized' });
     }
 
+    // ENG-1611: with `limit` or `cursor` the answer is one page; without them it stays the plain array.
+    const page = parseListPage(req.query);
+    if (page && 'error' in page) {
+      return res.status(400).json({ message: page.error });
+    }
+
     const ownLists = await crmDb.getLeadListsByUserId(userId);
+    const newest = newestFirst('listId');
 
     // Also include org members' lists — gated on shareSettings.crm.enabled
     // (ENG-686 follow-up: this route pre-dated the org-share model and
@@ -1097,10 +1106,11 @@ router.get('/lists', async (req: Request, res: Response) => {
         memberIds.map((id) => crmDb.getLeadListsByUserId(id))
       );
       const memberLists = memberListArrays.flat().filter(Boolean).map((l) => ({ ...l, fromOrgMember: true }));
+      if (page) return res.json(pageOf([...(ownLists || []).sort(newest), ...memberLists.sort(newest)], page));
       return res.json([...(ownLists || []), ...memberLists]);
     }
 
-    res.json(ownLists);
+    res.json(page ? pageOf((ownLists || []).sort(newest), page) : ownLists);
   } catch (error: any) {
     console.error('Error fetching lead lists:', error);
     res.status(500).json({ message: error.message || 'Failed to fetch lead lists' });
@@ -1292,9 +1302,8 @@ router.post('/lists', async (req: Request, res: Response) => {
       if (alertCcEmails.length > 10) {
         return res.status(400).json({ message: 'alertCcEmails cannot have more than 10 entries' });
       }
-      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
       for (const email of alertCcEmails) {
-        if (typeof email !== 'string' || !emailRegex.test(email.trim())) {
+        if (typeof email !== 'string' || !validateEmail(email.trim())) {
           return res.status(400).json({ message: `Invalid email in alertCcEmails: ${email}` });
         }
       }
@@ -1610,9 +1619,8 @@ router.put('/lists/:listId', async (req: Request, res: Response) => {
       if (alertCcEmails.length > 10) {
         return res.status(400).json({ message: 'alertCcEmails cannot have more than 10 entries' });
       }
-      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
       for (const email of alertCcEmails) {
-        if (typeof email !== 'string' || !emailRegex.test(email.trim())) {
+        if (typeof email !== 'string' || !validateEmail(email.trim())) {
           return res.status(400).json({ message: `Invalid email in alertCcEmails: ${email}` });
         }
       }
@@ -8159,8 +8167,7 @@ router.post('/lists/:listId/group-email/test', async (req: Request, res: Respons
       return res.status(403).json({ message: CRM_EDITOR_REQUIRED_MESSAGE });
     }
 
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    const validEmails = recipients.filter((e: string) => emailRegex.test(e.trim()));
+    const validEmails = recipients.filter((e: string) => validateEmail(e.trim()));
 
     if (validEmails.length === 0) {
       return res.status(400).json({ message: 'No valid email addresses provided' });

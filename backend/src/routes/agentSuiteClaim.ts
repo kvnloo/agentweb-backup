@@ -6,7 +6,7 @@
  */
 import { Router, type Request, type Response, type NextFunction } from "express";
 import { timingSafeEqual } from "crypto";
-import { claimReply, InMemoryClaimStore, type ClaimStore } from "../services/agentSuiteReplyClaim";
+import { claimReply, InMemoryClaimStore, InvalidClaimError, type ClaimStore } from "../services/agentSuiteReplyClaim";
 
 export const AGENTSUITE_CLAIM_SECRET_ENV = "AGENTSUITE_CLAIM_SERVICE_SECRET";
 
@@ -33,11 +33,15 @@ export function requireAgentSuiteServiceSecret(req: Request, res: Response, next
 
 export function createAgentSuiteClaimRouter(store: ClaimStore = new InMemoryClaimStore()): Router {
   const router = Router();
-  router.post("/claim", requireAgentSuiteServiceSecret, async (req: Request, res: Response) => {
+  router.post("/claim", requireAgentSuiteServiceSecret, async (req: Request, res: Response, next: NextFunction) => {
     const { channel, ts, agent, ttlMs } = req.body ?? {};
-    if (!channel || !ts || !agent) return res.status(400).json({ error: "channel, ts and agent are required" });
-    const result = await claimReply({ channel, ts, agent, ttlMs }, store);
-    return res.status(result.claimed ? 200 : 409).json(result);
+    try {
+      const result = await claimReply({ channel, ts, agent, ttlMs }, store);
+      return res.status(result.claimed ? 200 : 409).json(result);
+    } catch (error) {
+      if (error instanceof InvalidClaimError) return res.status(400).json({ error: error.message });
+      return next(error); // Express 4 doesn't answer when an async handler fails
+    }
   });
   return router;
 }

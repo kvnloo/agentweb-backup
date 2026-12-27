@@ -48,6 +48,7 @@ const stripeError = (statusCode: number, code: string) => Object.assign(new Erro
 function harness(over: {
   retrieveInvoice?: jest.Mock;
   listCreditNotes?: jest.Mock;
+  listCreditNoteLines?: jest.Mock;
   isZomaPlanObject?: (obj: unknown) => boolean;
   deps?: Partial<AccrualDeps>;
 } = {}) {
@@ -73,13 +74,15 @@ function harness(over: {
   } as AccrualDeps;
   const retrieveInvoice = over.retrieveInvoice ?? jest.fn(async () => paidInvoice as never);
   const listCreditNotes = over.listCreditNotes ?? jest.fn(async () => [] as never);
+  const listCreditNoteLines = over.listCreditNoteLines ?? jest.fn(async () => { throw new Error('no line was missing'); });
   const handler = createZomaReferralWebhookHandler({
     isZomaPlanObject: over.isZomaPlanObject ?? (() => true),
     accrualDeps: () => deps,
     retrieveInvoice,
     listCreditNotes,
+    listCreditNoteLines,
   });
-  return { rows, ledger, deps, handler, retrieveInvoice, listCreditNotes, net: () => rows.reduce((sum, r) => sum + r.commissionCents, 0) };
+  return { rows, ledger, deps, handler, retrieveInvoice, listCreditNotes, listCreditNoteLines, net: () => rows.reduce((sum, r) => sum + r.commissionCents, 0) };
 }
 
 describe('the switch is exact', () => {
@@ -227,6 +230,100 @@ describe('upstream failures are thrown so Stripe redelivers, and the redelivery 
     const h = harness({ deps: { registry: { create: jest.fn(), revoke: jest.fn(), get: jest.fn(async () => { throw new Error('registry down'); }) } } });
     await expect(h.handler.onInvoicePaid(paidInvoice as never)).rejects.toThrow('registry down');
     expect(h.rows).toHaveLength(0);
+  });
+});
+
+describe('ENG-3827: credit_note.created is repeated after the note was voided', () => {
+  const voidNote = { ...issuedNote, status: 'void' };
+
+  it('takes no commission back when the void came before the first successful delivery', async () => {
+    const listCreditNotes = jest.fn(async () => [] as never);
+    const h = harness({ listCreditNotes });
+    await h.handler.onInvoicePaid(paidInvoice as never);
+    h.ledger.append.mockRejectedValueOnce(new Error('dynamo down'));
+    await expect(h.handler.onCreditNoteCreated(issuedNote as never)).rejects.toThrow('dynamo down');
+    listCreditNotes.mockResolvedValue([voidNote] as never);
+    await h.handler.onCreditNoteVoided(voidNote as never);
+    await h.handler.onCreditNoteCreated(issuedNote as never);
+    expect(h.listCreditNotes).toHaveBeenLastCalledWith('in_1');
+    expect(h.rows).toHaveLength(1);
+    expect(h.net()).toBe(1000);
+  });
+
+  it('reverses a note that is still issued once, also next to another voided note', async () => {
+    const h = harness({ listCreditNotes: jest.fn().mockResolvedValueOnce([]).mockResolvedValue([{ ...voidNote, id: 'cn_0' }, issuedNote]) });
+    await h.handler.onInvoicePaid(paidInvoice as never);
+    await h.handler.onCreditNoteCreated(issuedNote as never);
+    await h.handler.onCreditNoteCreated(issuedNote as never);
+    expect(h.rows).toHaveLength(2);
+    expect(h.net()).toBe(0);
+  });
+
+  it('throws and writes nothing when the state cannot be read, so that Stripe sends the event again', async () => {
+    const error = stripeError(500, 'api_error');
+    const h = harness({ listCreditNotes: jest.fn().mockResolvedValueOnce([]).mockRejectedValueOnce(error).mockResolvedValue([issuedNote]) });
+    await h.handler.onInvoicePaid(paidInvoice as never);
+    await expect(h.handler.onCreditNoteCreated(issuedNote as never)).rejects.toBe(error);
+    expect(h.net()).toBe(1000);
+    await h.handler.onCreditNoteCreated(issuedNote as never);
+    expect(h.net()).toBe(0);
+  });
+
+  it("reads nothing extra for an invoice that isn't Zoma's", async () => {
+    const h = harness({ isZomaPlanObject: () => false });
+    await h.handler.onCreditNoteCreated(issuedNote as never);
+    expect(h.listCreditNotes).not.toHaveBeenCalled();
+  });
+});
+
+describe('ENG-3828: a credit note that came with only its first lines', () => {
+  /** Refunds 1000 of the plan's 3000 and the whole fee, which never earns. The fee's line is the one that is missing. */
+  const allLines = [
+    { invoice_line_item: 'il_plan', amount: 1000, discount_amount: 0 },
+    { invoice_line_item: 'il_fee', amount: 2000, discount_amount: 0 },
+  ];
+  const withFee = { ...paidInvoice, lines: { data: [
+    { id: 'il_plan', amount: 3000, pricing: { price_details: { price: 'price_plan' } } },
+    { id: 'il_fee', amount: 2000, pricing: { price_details: { price: 'price_fee' } } },
+  ] } };
+  const longNote = { ...issuedNote, total_excluding_tax: 3000, lines: { data: allLines.slice(0, 1), has_more: true } };
+  const setup = (listCreditNoteLines: jest.Mock, notes: unknown[] = []) =>
+    harness({ retrieveInvoice: jest.fn(async () => withFee as never), listCreditNotes: jest.fn(async () => notes as never), listCreditNoteLines });
+
+  it('reads the other lines and takes the right commission back, once', async () => {
+    const h = setup(jest.fn(async () => allLines));
+    await h.handler.onInvoicePaid(withFee as never);
+    expect(h.net()).toBe(600); // 20% of 3000
+    for (let i = 0; i < 2; i += 1) await h.handler.onCreditNoteCreated(longNote as never);
+    expect(h.listCreditNoteLines).toHaveBeenCalledWith('cn_1');
+    expect(h.rows[1]).toMatchObject({ kind: 'reversal', baseCents: -1000, commissionCents: -200 }); // the fee isn't counted as plan money
+    expect(h.rows).toHaveLength(2);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it('does the same for a note that is applied when the invoice is paid', async () => {
+    const h = setup(jest.fn(async () => allLines), [longNote]);
+    await h.handler.onInvoicePaid(withFee as never);
+    expect(h.rows).toHaveLength(2);
+    expect(h.net()).toBe(400);
+  });
+
+  it('throws and writes nothing when the other lines cannot be read; the retry lands once', async () => {
+    const error = stripeError(500, 'api_error');
+    const h = setup(jest.fn().mockRejectedValueOnce(error).mockResolvedValue(allLines));
+    await h.handler.onInvoicePaid(withFee as never);
+    await expect(h.handler.onCreditNoteCreated(longNote as never)).rejects.toBe(error);
+    expect(h.rows).toHaveLength(1);
+    await h.handler.onCreditNoteCreated(longNote as never);
+    expect(h.net()).toBe(400);
+  });
+
+  it('reads nothing extra for a note that has all its lines', async () => {
+    const h = harness();
+    await h.handler.onInvoicePaid(paidInvoice as never);
+    await h.handler.onCreditNoteCreated(issuedNote as never);
+    expect(h.listCreditNoteLines).not.toHaveBeenCalled();
+    expect(h.net()).toBe(0);
   });
 });
 

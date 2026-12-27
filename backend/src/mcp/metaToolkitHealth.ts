@@ -23,6 +23,7 @@
  */
 
 import { redactMetaToken } from '../utils/metaReadErrorClass';
+import { metaFailureReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { INSIGHTS_FAMILY_BY_OPTIMISATION, resolveOptimisationEvent } from '../services/metaOptimisationCoverage';
 import { collapseActions, type ConversionFamily } from '../utils/metaActionFamilies';
@@ -395,6 +396,8 @@ const defaultDeps: MetaHealthDeps = {
 };
 
 const MAX_ADSETS = 200;
+/** Meta leaves archived ad sets out of a list unless they are asked for by status, so include_inactive names every status but DELETED. */
+const NOT_DELETED = ['ACTIVE', 'PAUSED', 'CAMPAIGN_PAUSED', 'ARCHIVED', 'IN_PROCESS', 'WITH_ISSUES'];
 
 export async function runMetaHealthTool(
   name: MetaHealthToolName,
@@ -416,7 +419,7 @@ export async function runMetaHealthTool(
       return body;
     } catch (error: any) {
       const what = edge === 'adsets' ? 'ad sets' : edge === 'recommendations' ? 'recommendations' : 'the ad account';
-      throw new MetaToolkitRefusal(`Could not read ${what} from Meta: ${error?.metaError?.message || error?.message || 'Meta request failed'}.`);
+      throw new MetaToolkitRefusal(`Could not read ${what} from Meta: ${error?.metaError?.message || error?.message || 'Meta request failed'}.`, metaFailureReason(error));
     }
   };
   if (name === 'ads_get_opportunity_score') {
@@ -434,10 +437,9 @@ export async function runMetaHealthTool(
     if (!/^\d+$/.test(campaignId)) throw new MetaToolkitRefusal('campaign_id must be a numeric Meta campaign id.');
     filtering.push({ field: 'campaign.id', operator: 'IN', value: [campaignId] });
   }
-  if (args?.include_inactive !== true) filtering.push({ field: 'effective_status', operator: 'IN', value: ['ACTIVE'] });
+  filtering.push({ field: 'effective_status', operator: 'IN', value: args?.include_inactive === true ? NOT_DELETED : ['ACTIVE'] });
   const optimization = name === 'meta_optimization_event_check';
-  const params: Record<string, string> = { fields: optimization ? OPTIMIZATION_ADSET_FIELDS : ADSET_FIELDS, limit: String(MAX_ADSETS) };
-  if (filtering.length) params.filtering = JSON.stringify(filtering);
+  const params: Record<string, string> = { fields: optimization ? OPTIMIZATION_ADSET_FIELDS : ADSET_FIELDS, limit: String(MAX_ADSETS), filtering: JSON.stringify(filtering) };
   const res = await read('adsets', params);
   return {
     account_id: accountId,
