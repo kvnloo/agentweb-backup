@@ -420,6 +420,16 @@ describe('one-call recurring work', () => {
       body: { scheduleName: 'Report', startingMessage: 'Summarize traffic', scheduleFrequency: cadence } });
   });
 
+  // ENG-3892: the route reads a bare [] as "not set" and fills in the caller's own address, so "no email" has to be said.
+  it.each([
+    ['an empty list', [], { emailNotifications: [], emailNotificationsOptOut: true }],
+    ['addresses', ['a@example.com'], { emailNotifications: ['a@example.com'] }],
+  ])('passes %s for the result emails on as it was meant', async (_label, email_notifications, sent) => {
+    mockMcpFetch.mockResolvedValueOnce({ scheduleId: 'schedule-1' });
+    await run(NAMES[3], { schedule_name: 'Report', starting_message: 'Summarize traffic', cadence: 'daily', email_notifications });
+    expect(mockMcpFetch.mock.calls[0][0].body).toEqual({ scheduleName: 'Report', startingMessage: 'Summarize traffic', scheduleFrequency: 'daily', ...sent });
+  });
+
   it('names missing variables explicitly before creating an unusable schedule', async () => {
     expect(await run(NAMES[3], { schedule_name: 'Report', starting_message: 'Summarize {{company}} for {{audience}}', cadence: 'weekly', variable_values: { company: 'Acme' } }))
       .toMatchObject({ missing_variables: ['audience'] });
