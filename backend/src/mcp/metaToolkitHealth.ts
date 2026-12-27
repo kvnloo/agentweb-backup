@@ -207,12 +207,12 @@ export const LEARNING_EVENTS_PER_WEEK = 50;
 export const OPTIMIZATION_WINDOW = 'last_7d';
 /**
  * One adsets read carries each ad set's own 7-day insights. Ad-set insights are the evidence,
- * not the pixel /stats edge: /stats serves about 24 hours and cannot be widened (see
- * metaOptimisationCoverage), so it cannot support a weekly count, and a pixel-wide count
- * would let a busy sibling ad set vouch for this one.
+ * not the pixel /stats edge: a pixel-wide count would let a busy sibling ad set vouch for
+ * this one. `conversions` is read too, because Meta lists Schedule, Submit application,
+ * Contact and Subscribe there and not under `actions` (ENG-3917).
  */
 export const OPTIMIZATION_ADSET_FIELDS =
-  `id,name,campaign_id,effective_status,optimization_goal,promoted_object,insights.date_preset(${OPTIMIZATION_WINDOW}){spend,actions}`;
+  `id,name,campaign_id,effective_status,optimization_goal,promoted_object,insights.date_preset(${OPTIMIZATION_WINDOW}){spend,actions,conversions}`;
 
 /**
  * Optimization goals that deliver against the promoted conversion event. Other goals (for
@@ -237,6 +237,13 @@ export interface OptimizationEventRow {
   verdict: OptimizationVerdict;
   note: string;
 }
+
+/** Pure. Meta names these `schedule_total`; the `_website` and `_mobile_app` rows beside it are parts of that total. */
+const conversionsTotal = (conversions: unknown, family: string): number => {
+  const row = Array.isArray(conversions) ? conversions.find((x) => x?.action_type === `${family}_total`) : undefined;
+  const n = Number(row?.value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
 
 const hasAppEvents = (actions: unknown): boolean =>
   Array.isArray(actions) &&
@@ -279,7 +286,8 @@ export function summarizeOptimizationEvents(adSets: any[]) {
     if (!row || !Number.isFinite(spend) || spend <= 0) {
       return notJudged('No spend in the last 7 days, so there is nothing to judge yet.');
     }
-    const events = collapseActions(row.actions).get(family as ConversionFamily)?.total ?? 0;
+    // The larger of the two lists, never their sum: an event in both is the same conversions.
+    const events = Math.max(collapseActions(row.actions).get(family as ConversionFamily)?.total ?? 0, conversionsTotal(row.conversions, family));
     // Meta may report app conversions only as app_custom_event.* (for example fb_mobile_purchase),
     // which the shared family map does not count, so a low count here could be an undercount.
     if (events < LEARNING_EVENTS_PER_WEEK && hasAppEvents(row.actions)) {

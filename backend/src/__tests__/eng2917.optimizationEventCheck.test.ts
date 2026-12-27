@@ -52,6 +52,24 @@ describe('ENG-2917 summarizeOptimizationEvents', () => {
     expect(r.ad_sets[0]).toMatchObject({ events_7d: 30, verdict: 'low_volume' });
   });
 
+  // Meta lists these only under `conversions`; the check called such an ad set no_events.
+  describe('events Meta lists under conversions', () => {
+    const act = (action_type: string, value: any) => ({ action_type, value });
+    it.each([
+      ['SCHEDULE', 'only the total, not its parts', [], [act('schedule_total', '7'), act('schedule_website', '7')], 7, 'low_volume'],
+      ['SUBMIT_APPLICATION', 'only in conversions', [], [act('submit_application_total', '60')], 60, 'ok'],
+      ['CONTACT', 'only in conversions', undefined, [act('contact_total', '3')], 3, 'low_volume'],
+      ['SUBSCRIBE', 'only in conversions', [], [act('subscribe_total', '2')], 2, 'low_volume'],
+      ['SCHEDULE', 'in both lists, counted once', [act('schedule', '7')], [act('schedule_total', '7')], 7, 'low_volume'],
+      ['SCHEDULE', 'another event only', [], [act('contact_total', '9')], 0, 'no_events'],
+      ['SCHEDULE', 'unreadable rows', [], [null, act('schedule_total', 'x')], 0, 'no_events'],
+      ['LEAD', 'conversions is not a list', [act('lead', '4')], 'x', 4, 'low_volume'],
+    ])('%s, %s', (event, _label, actions: any, conversions: any, events, verdict) => {
+      const [row] = summarizeOptimizationEvents([{ id: '1', promoted_object: pixel(event), insights: { data: [{ spend: '20', actions, conversions }] } }]).ad_sets;
+      expect(row).toMatchObject({ events_7d: events, verdict });
+    });
+  });
+
   it('never reports zero for an ad set it cannot judge', () => {
     const r = summarizeOptimizationEvents([
       { id: 'traffic', optimization_goal: 'LINK_CLICKS', insights: insights('10') },
@@ -123,7 +141,7 @@ describe('ENG-2917 runMetaHealthTool meta_optimization_event_check', () => {
     const [userId, accountId, edge, params] = readAccountGraph.mock.calls[0];
     expect([userId, accountId, edge]).toEqual(['u', '9', 'adsets']);
     expect(params.fields).toContain('promoted_object');
-    expect(params.fields).toContain('insights.date_preset(last_7d){spend,actions}');
+    expect(params.fields).toContain('insights.date_preset(last_7d){spend,actions,conversions}');
     expect(JSON.parse(params.filtering)).toEqual([
       { field: 'campaign.id', operator: 'IN', value: ['123'] },
       { field: 'effective_status', operator: 'IN', value: ['ACTIVE'] },
