@@ -47,7 +47,7 @@ const UNREADABLE: Array<[string, unknown]> = [
 
 const read = (method: string, args: any, data: unknown) =>
   executeLinkedInAdsRead(args, { accountId: '5001', accessToken: 'tok', currency: 'USD', freshToken: false } as any,
-    { [method]: jest.fn().mockResolvedValue({ success: true, status: 200, data }) } as any);
+    { [method]: jest.fn().mockResolvedValue({ success: true, status: 200, data }), getCampaign: jest.fn().mockResolvedValue({ success: true, status: 200, data: { id: 11 } }) } as any);
 
 describe('ENG-3552 linkedin_ads_read', () => {
   describe.each(READS)('%s', (method, what, args) => {

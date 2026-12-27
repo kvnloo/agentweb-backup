@@ -34,7 +34,7 @@
 import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
 import { sendEmmaTurn } from './emmaTurnCall';
-import { ctx, jsonResult } from './toolHelpers';
+import { ctx, jsonResult, unconfirmedResult } from './toolHelpers';
 import { resolveClientScopedContext } from './adminClientScope';
 import { withoutSignedStorageLinks } from './knowledgeBaseParams';
 
@@ -149,7 +149,13 @@ mcpToolRegistry.register({
     // The endpoint's field is `userMessage`, not `message` — see
     // agentModeController. emma_send_message maps its own `message` argument
     // onto `userMessage` for exactly this reason.
-    const data: any = await sendEmmaTurn(ctx(context), { sessionId: taskId, userMessage: args?.goal });
+    let data: any;
+    try {
+      data = await sendEmmaTurn(ctx(context), { sessionId: taskId, userMessage: args?.goal });
+    } catch (error) {
+      // ENG-3839: the session exists and Emma may have done part of the work in it, so name it: an agent that isn't told starts from nothing.
+      return unconfirmedResult({ task_id: taskId, completion_confirmed: false }, error);
+    }
 
     // `/api/agent-mode/generate` is SYNCHRONOUS in the normal case: it returns
     // `{ content }` once the turn is finished. It returns early, with

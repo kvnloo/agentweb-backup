@@ -236,7 +236,7 @@ export type { LinkedInAdsSession };
 export type LinkedInAdsReadApi = Pick<
   typeof linkedInAdsService,
   'listAdAccounts' | 'listCampaignGroups' | 'listCampaigns' | 'listCreatives' | 'listTargetingFacets' | 'searchTargetingEntities'
-  | 'getAudienceCount' | 'getAdAnalytics' | 'resolveTargetingCriteria'
+  | 'getAudienceCount' | 'getAdAnalytics' | 'resolveTargetingCriteria' | 'getCampaignGroup' | 'getCampaign' | 'getCreative'
 >;
 
 const NUMERIC_ID = /^\d{1,20}$/;
@@ -292,6 +292,15 @@ function dateParts(raw: unknown, field: string) {
 
 const FIELD_NAME = /^[A-Za-z][A-Za-z0-9]{0,60}$/;
 
+/** ENG-3826: the ids a read can name. */
+const NAMED = {
+  group: { ids: 'campaign_group_ids', noun: 'campaign group', pivot: 'CAMPAIGN_GROUP' },
+  campaign: { ids: 'campaign_ids', noun: 'campaign', pivot: 'CAMPAIGN' },
+  creative: { ids: 'creative_ids', noun: 'creative', pivot: 'CREATIVE' },
+} as const;
+/** LinkedIn is asked for one id at a time, so a long filter is checked only in part. */
+const MAX_ID_CHECKS = 10;
+
 /** Execute one linkedin_ads_read call against the resolved account. */
 export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSession, api: LinkedInAdsReadApi = linkedInAdsService) {
   assertLinkedInAdsToolkitCall(LINKEDIN_ADS_READ_TOOL, args);
@@ -321,6 +330,31 @@ export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSess
     const answer = await call(t);
     return answer.success && (answer.data?.unreadable || !Array.isArray(answer.data?.elements)) ? { success: false } : answer;
   });
+
+  /**
+   * ENG-3826: for an id that isn't in the account LinkedIn answers as for one that is empty or had no delivery. So the requested ids
+   * without a row (`seen`) are looked up, and the answer names those LinkedIn answers 404 for. A lookup that fails otherwise never costs
+   * the caller the read: reporting works on ad accounts where LinkedIn refuses these lookups.
+   */
+  const namingMissing = async (answer: Record<string, any>, kind: keyof typeof NAMED, requested: string[] | undefined, seen: string[] = []): Promise<Record<string, any>> => {
+    const { ids, noun } = NAMED[kind];
+    const unseen = [...new Set(requested)].filter((id) => !seen.includes(id));
+    if (!unseen.length) return answer;
+    const get = { group: api.getCampaignGroup, campaign: api.getCampaign, creative: api.getCreative }[kind];
+    const found = await Promise.all(unseen.slice(0, MAX_ID_CHECKS).map((id) => callLinkedIn(session, (t) => get(t, session.accountId, id), { unauthorized: 'return' })));
+    const missing = unseen.filter((_, i) => found[i]?.status === 404);
+    const unchecked = unseen.filter((_, i) => !found[i]?.success && found[i]?.status !== 404);
+    const notes = [
+      ...missing.map((id) => `${noun} ${id} was not found on LinkedIn Ads account ${session.accountId}.`),
+      ...(unchecked.length ? [`Could not check whether ${noun} ${unchecked.join(', ')} is on LinkedIn Ads account ${session.accountId}.`] : []),
+    ];
+    return {
+      ...answer,
+      ...(missing.length ? { [`${ids}_not_in_account`]: missing } : {}),
+      ...(unchecked.length ? { [`${ids}_not_checked`]: unchecked } : {}),
+      ...(notes.length ? { note: [answer.note, ...notes].filter(Boolean).join(' ') } : {}),
+    };
+  };
 
   const statuses = (): string | undefined => {
     if (args.status === undefined) return undefined;
@@ -355,7 +389,8 @@ export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSess
       const r = await listStep('list campaigns', 'campaigns', (t) => api.listCampaigns(t, session.accountId, { ...(groupId ? { campaign_group_id: groupId } : {}), ...(status ? { status } : {}) }));
       if (!r.ok) return r.body;
       const data = r.result.data.elements;
-      return { ...account, count: data.length, data };
+      const answer = { ...account, count: data.length, data };
+      return groupId && !data.length ? namingMissing(answer, 'group', [groupId]) : answer;
     }
     case 'LIST_CREATIVES': {
       if (args.campaign_id === undefined) throw new MetaToolkitRefusal('campaign_id is required for LIST_CREATIVES.');
@@ -363,7 +398,8 @@ export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSess
       const r = await listStep('list creatives', 'creatives', (t) => api.listCreatives(t, session.accountId, campaignId));
       if (!r.ok) return r.body;
       const data = r.result.data.elements;
-      return { ...account, count: data.length, data };
+      const answer = { ...account, count: data.length, data };
+      return data.length ? answer : namingMissing(answer, 'campaign', [campaignId]);
     }
     case 'LIST_TARGETING_FACETS': {
       const r = await listStep('list targeting facets', 'targeting facets', (t) => api.listTargetingFacets(t));
@@ -410,7 +446,13 @@ export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSess
       const r = await listStep('fetch analytics', 'analytics', (t) => api.getAdAnalytics(t, session.accountId, args.pivot, granularity, { start, end }, fields, filters));
       if (!r.ok) return r.body;
       const data = r.result.data.elements;
-      return { ...account, pivot: args.pivot, time_granularity: granularity, start_date: args.start_date, end_date: args.end_date, data };
+      let answer: Record<string, any> = { ...account, pivot: args.pivot, time_granularity: granularity, start_date: args.start_date, end_date: args.end_date, data };
+      // Only rows grouped by the same kind say which ids they are about.
+      const rowIds: string[] = data.flatMap((row: any) => (Array.isArray(row?.pivotValues) ? row.pivotValues : [])).map((urn: unknown) => String(urn).split(':').pop()!);
+      for (const kind of ['group', 'campaign', 'creative'] as const) {
+        answer = await namingMissing(answer, kind, filters[NAMED[kind].ids], NAMED[kind].pivot === args.pivot ? rowIds : []);
+      }
+      return answer;
     }
     default:
       throw new MetaToolkitRefusal(`linkedin_ads_read action ${String(args.action)} is not supported.`);
