@@ -485,6 +485,8 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
     need(isCustomerResource(cid, kind, args[field]), `${field} must be a ${RESOURCE[kind]} resource name in customer ${cid} (customers/${cid}/${RESOURCE[kind]}/<id>).`);
     return args[field] as string;
   };
+  /** ENG-3904: Google refuses a longer name, on a new object as on a rename. */
+  const nameFits = (max = 255, count = chars) => need(nonBlank(args.name) && count(args.name.trim()) <= max, `name must be a non-empty string of at most ${max} characters.`);
   const createdPaused = () => {
     if (args.status !== undefined && args.status !== 'PAUSED') {
       throw new MetaToolkitRefusal('New campaigns, ad groups, keywords, ads and asset groups are always created PAUSED. Create it paused first, then enable it with a separate UPDATE status=ENABLED preview and approval.');
@@ -564,7 +566,7 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
       else expectedEdit.displayNetwork = args[key];
     }
     if (args.name !== undefined) {
-      need(nonBlank(args.name) && chars(args.name.trim()) <= 255, 'name must be a non-empty string of at most 255 characters.');
+      nameFits();
       dispatchArgs.name = expectedEdit.name = (args.name as string).trim();
     }
     if (args.cpc_bid !== undefined) dispatchArgs.cpc_bid_micros = expectedEdit.cpcBidMicros = positiveMicros(args.cpc_bid, currency, 'cpc_bid');
@@ -579,6 +581,7 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
     }
     case 'BUDGET CREATE': {
       need(nonBlank(args.name), 'BUDGET CREATE requires name.');
+      nameFits();
       need(args.explicitly_shared === undefined || typeof args.explicitly_shared === 'boolean', 'explicitly_shared must be true or false.');
       const micros = positiveMicros(args.amount, currency, 'amount');
       return {
@@ -594,6 +597,7 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
     case 'CAMPAIGN CREATE': {
       createdPaused();
       need(nonBlank(args.name), 'CAMPAIGN CREATE requires name.');
+      nameFits();
       // Display is not offered: Zoma cannot create Display ads, so a Display campaign could never serve.
       need(['SEARCH', 'PERFORMANCE_MAX'].includes(args.type), 'type must be SEARCH or PERFORMANCE_MAX (Display campaigns are not available in Zoma).');
       for (const key of ['target_search_network', 'target_content_network']) {
@@ -654,6 +658,7 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
     case 'AD_GROUP CREATE': {
       createdPaused();
       need(nonBlank(args.name), 'AD_GROUP CREATE requires name.');
+      nameFits();
       need(args.type === 'SEARCH_STANDARD', 'type must be SEARCH_STANDARD (Display ad groups are not available in Zoma).');
       const campaign = resource('campaign', 'campaign_resource_name');
       return {
@@ -744,6 +749,8 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
     case 'ASSET_GROUP CREATE': {
       createdPaused();
       need(nonBlank(args.name), 'ASSET_GROUP CREATE requires name.');
+      // Google's limit here is 128, with no mention of double-width characters.
+      nameFits(128, (v) => [...v].length);
       const campaign = resource('campaign', 'campaign_resource_name');
       const descriptions = texts('descriptions', GOOGLE_TEXT_LIMITS.pmaxDescriptions);
       need(descriptions.some((d) => chars(d) <= 60), 'Performance Max needs at least one description of 60 characters or fewer.');
