@@ -180,6 +180,7 @@ import { videoGenerationCostUsd, imageGenerationCostUsd } from '../../utils/llmP
 import { normalizeImageModel } from '../../services/imageModelRegistry';
 import { isTransientLLMError } from '../../utils/agentModeErrors';
 import { fetchBufferFollowingRedirects, DEFAULT_MAX_IMAGE_BYTES } from '../../utils/ssrfGuard';
+import { fetchCallerImage } from '../../utils/callerUrlFetch';
 import {
   getPersistedBrandLogoUrlForUser,
   missingBrandLogoToolResult,
@@ -1281,7 +1282,6 @@ export async function removeC2PAFromImage(
       }
 
       // Import required services
-      const axios = require('axios');
       const { uploadFileToS3 } = await import('../../utils/s3Utils');
       const { imageService } = await import('../../services/imageGeneration');
 
@@ -1293,14 +1293,7 @@ export async function removeC2PAFromImage(
         imageBuffer = Buffer.from(base64Data, 'base64');
       } else {
         // Download from URL
-        const response = await axios.get(imageUrl, {
-          responseType: 'arraybuffer',
-          timeout: 30000,
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (compatible; AgentWeb/1.0)'
-          }
-        });
-        imageBuffer = Buffer.from(response.data);
+        imageBuffer = (await fetchCallerImage(imageUrl, { tool: 'remove_c2pa_from_image', userId })).buffer;
       }
 
       // Remove C2PA metadata using the imageService's method
@@ -1421,7 +1414,6 @@ export async function removeImageBackground(
         };
       }
 
-      const axios = require('axios');
       const { uploadFileToS3 } = await import('../../utils/s3Utils');
       const { imageService, ImageService } = await import('../../services/imageGeneration');
 
@@ -1431,14 +1423,7 @@ export async function removeImageBackground(
         const base64Data = imageUrl.split(',')[1];
         imageBuffer = Buffer.from(base64Data, 'base64');
       } else {
-        const response = await axios.get(imageUrl, {
-          responseType: 'arraybuffer',
-          timeout: 30000,
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (compatible; AgentWeb/1.0)'
-          }
-        });
-        imageBuffer = Buffer.from(response.data);
+        imageBuffer = (await fetchCallerImage(imageUrl, { tool: 'remove_image_background', userId })).buffer;
       }
 
       const { buffer, detectedBackground, removedRatio } = await imageService.removeImageBackground(
