@@ -1423,7 +1423,7 @@
               },
               "dueDate": {
                 "type": "string",
-                "description": "Due date."
+                "description": "Due date YYYY-MM-DD"
               },
               "phase_id": {
                 "type": "string",
@@ -1448,7 +1448,7 @@
                     },
                     "dueDate": {
                       "type": "string",
-                      "description": "Due date."
+                      "description": "Due date YYYY-MM-DD"
                     }
                   },
                   "required": [
@@ -2342,7 +2342,7 @@
         "size": {
           "type": "string",
           "description": "Image size (e.g., 1024x1024, auto)",
-          "default": "auto"
+          "default": "1024x1024"
         },
         "quality": {
           "type": "string",
@@ -2364,6 +2364,10 @@
         "logo_image": {
           "type": "string",
           "description": "Logo image URL to add"
+        },
+        "confirm": {
+          "type": "boolean",
+          "description": "EDITING existing images only (when input_images is set): on the first call, omit (or false) — the tool returns the source image(s) it will edit and asks the user to confirm. Set true ONLY after the user has seen those images and approved. Ignored for text-to-image (no input_images), which never needs confirmation."
         },
         "image_model": {
           "type": "string",
@@ -3574,13 +3578,21 @@
   {
     "name": "list_lead_lists",
     "listed": false,
-    "description": "List all lead lists for the authenticated user, or for a specific client (admin-only, via client_id).",
+    "description": "List lead lists (your own first, newest first) for the authenticated user, or for a specific client (admin-only, via client_id). Paginated: returns { items, nextCursor }; pass nextCursor back as cursor to get the next page (null = last page).",
     "inputSchema": {
       "type": "object",
       "properties": {
         "client_id": {
           "type": "string",
           "description": "Admin-only. Scope this call to a specific client's account instead of the caller's own — accepts the client's email or userId. Non-admin callers are rejected."
+        },
+        "limit": {
+          "type": "number",
+          "description": "Page size (default 50, max 200)"
+        },
+        "cursor": {
+          "type": "string",
+          "description": "Opaque nextCursor from a previous page"
         }
       },
       "required": []
@@ -3729,7 +3741,7 @@
         },
         "limit": {
           "type": "number",
-          "description": "Page size (default 50, max 100)"
+          "description": "Page size (default 50, max 200)"
         },
         "cursor": {
           "type": "string",
@@ -3845,13 +3857,21 @@
   {
     "name": "list_tasks",
     "listed": false,
-    "description": "List all tasks owned by the authenticated user, or a specific client (admin-only, via client_id).",
+    "description": "List tasks (newest first) for the authenticated user, or a specific client (admin-only, via client_id). Paginated: returns { items, nextCursor }; pass nextCursor back as cursor to get the next page (null = last page).",
     "inputSchema": {
       "type": "object",
       "properties": {
         "client_id": {
           "type": "string",
           "description": "Admin-only. Scope this call to a specific client's account instead of the caller's own — accepts the client's email or userId. Non-admin callers are rejected."
+        },
+        "limit": {
+          "type": "number",
+          "description": "Page size (default 50, max 200)"
+        },
+        "cursor": {
+          "type": "string",
+          "description": "Opaque nextCursor from a previous page"
         }
       },
       "required": []
@@ -5968,9 +5988,25 @@
                 "type": "string"
               },
               "operator": {
-                "type": "string"
+                "type": "string",
+                "enum": [
+                  "equals",
+                  "contains",
+                  "starts_with",
+                  "greater_than",
+                  "less_than",
+                  "not_equals",
+                  "is_empty",
+                  "is_not_empty",
+                  "ilike",
+                  "in",
+                  "not_in"
+                ],
+                "description": "Comparison operator. ilike supports SQL-style wildcards: % matches any sequence of characters, _ matches any single character (case-insensitive). Example: \"%@gmail.com\" matches any Gmail address."
               },
-              "value": {}
+              "value": {
+                "description": "The value to compare against (not required for is_empty/is_not_empty)"
+              }
             },
             "required": [
               "field",

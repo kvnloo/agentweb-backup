@@ -25,6 +25,9 @@ jest.mock('../services/db', () => ({
 const mockDeleteScopeStops = jest.fn();
 jest.mock('../services/outreachStopStore', () => ({ deleteScopeStops: (...a: any[]) => mockDeleteScopeStops(...a) }));
 
+const mockDropSockets = jest.fn();
+jest.mock('../services/sessionSockets', () => ({ disconnectStaleUserSockets: (...a: any[]) => mockDropSockets(...a) }));
+
 import { userDb } from '../services/db';
 const mockUserDb = userDb as jest.Mocked<typeof userDb>;
 
@@ -67,6 +70,9 @@ describe('POST /api/admin/users/:userId/deactivate', () => {
     expect(res.status).toBe(200);
     expect(res.body.isActive).toBe(false);
     expect(mockUserDb.deactivateUser).toHaveBeenCalledWith('user-1');
+    // ENG-3620: after the freeze is stored, so a reconnect is refused.
+    expect(mockDropSockets).toHaveBeenCalledWith('user-1', Infinity);
+    expect(mockDropSockets.mock.invocationCallOrder[0]).toBeGreaterThan(mockUserDb.deactivateUser.mock.invocationCallOrder[0]);
   });
 });
 
