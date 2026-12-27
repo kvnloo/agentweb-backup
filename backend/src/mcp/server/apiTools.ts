@@ -64,6 +64,7 @@ import { publishWithdrawnMidFlight } from '../../utils/scheduledPublishConsentGu
 import { resolveClientScopedContext } from './adminClientScope';
 import { executeCrossAccountLeadAdd, normalizeAddLeadPayload, previewLeadAdd, resolveDryRunFlag } from './manageLeadsCrossAccountAdd';
 import { executeBrandRead, executeBrandUpdate } from './manageBrandWrites';
+import { LEAD_FILTER_OPERATORS } from '../../utils/leadSchema';
 import { executeStrategyRead, executeStrategyUpdate } from './manageStrategyWrites';
 import { buildKbListQuery, KB_LIST_TYPES, MAX_KB_LIST_LIMIT, MAX_KB_LIST_OFFSET, withoutSignedStorageLinks } from './knowledgeBaseParams';
 import { buildLeadListQuery, executeLeadAdd, executeLeadDelete, executeLeadListDelete, executeLeadListUpdate, executeLeadUpdate, MAX_LEAD_ROWS_PER_CALL } from './manageLeadsWrites';
@@ -1930,10 +1931,10 @@ mcpToolRegistry.register({
             type: 'object',
             properties: {
               field: { type: 'string' },
-              // ENG-3866: the operators and their text are the ones Emma's own search_leads has.
+              // ENG-3866: the text is the one Emma's own search_leads has.
               operator: {
                 type: 'string',
-                enum: ['equals', 'contains', 'starts_with', 'greater_than', 'less_than', 'not_equals', 'is_empty', 'is_not_empty', 'ilike'],
+                enum: LEAD_FILTER_OPERATORS,
                 description: 'Comparison operator. ilike supports SQL-style wildcards: % matches any sequence of characters, _ matches any single character (case-insensitive). Example: "%@gmail.com" matches any Gmail address.'
               },
               value: { description: 'The value to compare against (not required for is_empty/is_not_empty)' }

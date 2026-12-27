@@ -196,7 +196,7 @@
  * `getSenderForLead` is bound off the singleton the same way.
  */
 import { suppressLeadSideEffects } from '../../utils/sessionList';
-import { LEAD_STANDARD_FILTER_FIELDS, projectLeadAttribution, defaultStatusConfigFor, isLeadListType, missingReviewDraftError } from '../../utils/leadSchema';
+import { LEAD_FILTER_OPERATORS, LEAD_STANDARD_FILTER_FIELDS, projectLeadAttribution, defaultStatusConfigFor, isLeadListType, missingReviewDraftError } from '../../utils/leadSchema';
 import type { LeadImportRowOutcome, LeadListType } from '../../utils/leadSchema';
 import { providerLabel } from '../../services/crmSenderTypes';
 import { mergeCustomFields } from '../../utils/customFieldsGuard';
@@ -813,9 +813,6 @@ function leadMatchesSearchAndFilters(
       }
     });
   }
-
-/** What leadMatchesSearchAndFilters understands. ENG-3866: any other operator matched no lead, so the answer was "Found 0". */
-const LEAD_FILTER_OPERATORS = ['equals', 'contains', 'starts_with', 'greater_than', 'less_than', 'not_equals', 'is_empty', 'is_not_empty', 'ilike', 'in', 'not_in'];
 
 /** ENG-3866: why these filters can't be used, or null. They can come from a model or an outside agent, so they can be anything. */
 function leadFiltersProblem(filters: unknown): string | null {

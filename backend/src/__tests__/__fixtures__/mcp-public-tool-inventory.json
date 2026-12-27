@@ -5994,7 +5994,9 @@
                   "not_equals",
                   "is_empty",
                   "is_not_empty",
-                  "ilike"
+                  "ilike",
+                  "in",
+                  "not_in"
                 ],
                 "description": "Comparison operator. ilike supports SQL-style wildcards: % matches any sequence of characters, _ matches any single character (case-insensitive). Example: \"%@gmail.com\" matches any Gmail address."
               },
