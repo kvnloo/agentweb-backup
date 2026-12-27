@@ -6015,9 +6015,17 @@
           },
           "description": "Array of filter conditions"
         },
+        "search": {
+          "type": "string",
+          "description": "Optional keyword search across all fields (name, email, company, title, notes, custom fields, etc.). Applied in addition to filters (AND logic)."
+        },
         "limit": {
           "type": "number",
           "description": "Max results (default 20, max 50)"
+        },
+        "cursor": {
+          "type": "string",
+          "description": "Pagination cursor returned as next_cursor from a previous call. Pass this to retrieve the next page of results."
         },
         "client_id": {
           "type": "string",
