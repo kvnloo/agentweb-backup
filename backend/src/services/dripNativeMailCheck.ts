@@ -9,6 +9,7 @@
 import type { DripSequence, ExitCause, HeldSend, SequenceEmailSend, SequenceEnrollment } from './dripSequenceDb';
 import { bootstrapEmailProviders, getEmailProvider, type ThreadMessage } from './emailProviderService';
 import { classifyReply, CLASSIFIER_VERSION } from './dripInboundReplyClassifier';
+import { replyExitCause } from './dripEngagementExit';
 import { plainAddress, plainMailbox, plainMailboxList } from './strictAddress';
 import { suppressAddress } from './bounceSuppression';
 import { answeredMessageId, citedMessageIds } from './gmailOptOutSweep';
@@ -617,9 +618,13 @@ function latestStop(a: RuleOutcome['stop'] | undefined, b: NonNullable<RuleOutco
  * the exit is the customer's own setting, as before) and a stop was written; an unsubscribe never carries one.
  */
 function ruleVerdict(outcome: RuleOutcome, exitOnReply: boolean): NativeMailVerdict {
-  if (outcome.exit !== 'engagement' || !outcome.stop || exitOnReply) return { exit: outcome.exit };
-  const stopAt = Number.isFinite(Date.parse(outcome.stop.at)) ? new Date(Date.parse(outcome.stop.at)).toISOString() : undefined;
-  return { exit: 'engagement', cause: { cause: 'reply_rule', at: new Date().toISOString(), ...(stopAt ? { stopAt } : {}), stopKind: outcome.stop.kind, channel: outcome.stop.channel } };
+  if (outcome.exit !== 'engagement') return { exit: outcome.exit };
+  const stopAt = outcome.stop && Number.isFinite(Date.parse(outcome.stop.at)) ? new Date(Date.parse(outcome.stop.at)).toISOString() : undefined;
+  if (outcome.stop && !exitOnReply) {
+    return { exit: 'engagement', cause: { cause: 'reply_rule', at: new Date().toISOString(), ...(stopAt ? { stopAt } : {}), stopKind: outcome.stop.kind, channel: outcome.stop.channel } };
+  }
+  // The sequence's own end-on-reply (or a reply whose stop was not kept): a person's reply all the same, recorded as such with the stop it wrote, if any.
+  return { exit: 'engagement', cause: replyExitCause(outcome.stop ? { ...(stopAt ? { stopAt } : {}), stopKind: outcome.stop.kind, channel: outcome.stop.channel } : {}) };
 }
 
 /** Marks the person do-not-contact everywhere, trying up to three times. False when it did not succeed. */
@@ -746,7 +751,7 @@ export async function checkNativeMailbox(
           if (optOut && mode === 'detect') console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: a reply asks to unsubscribe (detect only, nobody marked)`);
           const stopped = person ? await stopForReplies(enrollment, person, replies, replyVia(enrollment, send)) : null;
           if (stopped) return ruleVerdict(stopped, exitOnReply);
-          if (exitOnReply) return { exit: 'engagement' };
+          if (exitOnReply) return { exit: 'engagement', cause: replyExitCause({ channel: send.provider }) }; // a person's reply: recorded as one (not an open or click)
         } else if (verdict.replied) {
           const optOut = provenOptOutReply(messages, send.to, Date.parse(enrollment.enrolledAt));
           const mode = optOut ? await getReplyOptOutMode() : 'off';
@@ -754,7 +759,7 @@ export async function checkNativeMailbox(
           if (optOut && mode === 'detect') console.log(`[dripNativeMailCheck] Enrollment ${enrollment.enrollmentId}: a reply asks to unsubscribe (detect only, nobody marked)`);
           const stopped = await stopAfterReply(enrollment, send, messages);
           if (stopped) return ruleVerdict(stopped, exitOnReply);
-          if (exitOnReply) return { exit: 'engagement' };
+          if (exitOnReply) return { exit: 'engagement', cause: replyExitCause({ channel: send.provider }) }; // a person's reply: recorded as one (not an open or click)
         }
         if (superseded) continue;
         if (verdict.bounce === 'hard') { hardBounce = true; if (verdict.bounceProven) provenHardBounce = true; }

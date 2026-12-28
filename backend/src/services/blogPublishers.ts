@@ -1,6 +1,8 @@
 import axios from 'axios';
 import { getWebflowConfig, getWordPressConfig, type CmsConfigOptions } from '../controllers/blog';
 import { getSecret } from '../utils/secretsManager';
+import { fetchCallerUrlBuffer } from '../utils/callerUrlFetch';
+import { DEFAULT_MAX_IMAGE_BYTES } from '../utils/ssrfGuard';
 import { PublishConsentWithdrawn } from '../utils/publishConsentWithdrawn';
 
 export type BlogPublishStatus = 'draft' | 'published';
@@ -409,12 +411,9 @@ export class WordPressBlogPublisher implements BlogPublisher {
     if (input.heroImageUrl) {
       try {
         console.log('AgentMode: Uploading featured image to WordPress...');
-        const imgResponse = await axios.get(input.heroImageUrl, {
-          responseType: 'arraybuffer',
-          timeout: 30000,
-        });
-        const imageBuffer = Buffer.from(imgResponse.data as ArrayBuffer);
-        const contentType = imgResponse.headers['content-type'] || 'image/png';
+        const image = await fetchCallerUrlBuffer(input.heroImageUrl, { tool: 'wordpress_image', userId: ctx.userId, maxBytes: DEFAULT_MAX_IMAGE_BYTES });
+        const imageBuffer = image.buffer;
+        const contentType = image.contentType || 'image/png';
         const ext = contentType.includes('jpeg') || contentType.includes('jpg') ? 'jpg' : 'png';
         const filename = `blog-hero-${Date.now()}.${ext}`;
 

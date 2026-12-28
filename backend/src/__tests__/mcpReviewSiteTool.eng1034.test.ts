@@ -160,17 +160,17 @@ describe('AC6: no user data', () => {
       .replace(/\/\*[\s\S]*?\*\//g, '')
       .replace(/\/\/.*$/gm, '');
     const imports = Array.from(src.matchAll(/from\s+'([^']+)'/g)).map(m => m[1]);
-    expect(imports.sort()).toEqual(['../../utils/ssrfGuard', './anonymousToolLimits', './registry', './toolHelpers'].sort());
+    expect(imports.sort()).toEqual(['../../utils/linearHtml', '../../utils/ssrfGuard', '../anonymousToolAccess', './anonymousToolLimits', './callGuard', './registry', './toolHelpers'].sort());
     expect(src).not.toMatch(/mcpFetch|userDb|dynamo|knowledge|crm/i);
   });
 
-  it('the registered handler ignores userId/session and reads only clientIp', async () => {
+  it('the registered handler reads only clientIp and, to count a signed-in caller (ENG-3829), userId', async () => {
     const { mcpToolRegistry } = require('../mcp/server/registry');
     const handler = mcpToolRegistry.getTool('emma_review_site');
     expect(handler.requiresUserAccount).toBeFalsy();
     const ctx = new Proxy({ clientIp: '203.0.113.9' } as any, {
       get(t, k) {
-        if (k !== 'clientIp' && k !== 'then') throw new Error(`handler read context.${String(k)}`);
+        if (k !== 'clientIp' && k !== 'userId' && k !== 'then') throw new Error(`handler read context.${String(k)}`);
         return t[k];
       },
     });

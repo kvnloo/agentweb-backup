@@ -140,6 +140,7 @@ describe('apiTools', () => {
       expect(mockMcpFetch).toHaveBeenCalledWith({
         method: 'GET',
         path: '/api/tasks',
+        queryParams: { limit: '50' },
         context: { userId: 'user-123', agentUserId: 'user-123' },
       });
     });
@@ -237,6 +238,7 @@ describe('apiTools', () => {
       expect(mockMcpFetch).toHaveBeenCalledWith({
         method: 'GET',
         path: '/api/tasks',
+        queryParams: { limit: '50' },
         context: { userId: 'user-123', agentUserId: 'user-123' },
       });
       expect(result.content[0].text).toContain('t1');
@@ -2253,6 +2255,11 @@ describe('ENG-1015 durable session polling', () => {
     mockMcpFetch.mockResolvedValueOnce({ ...session, pendingUserQuestion: { status: 'awaiting' } })
       .mockResolvedValueOnce({ runId: 'r1', sessionId: 's1', status: 'completed' });
     expect((await poll('r1')).completion_confirmed).toBe(false);
+  });
+  it.each([['awaiting', false], ['answered', true]])('a card that is %s: confirmed %s (ENG-3898)', async (status, confirmed) => {
+    mockMcpFetch.mockResolvedValueOnce({ ...session, pendingApprovalDeck: { deckId: 'd1', status, items: [] } })
+      .mockResolvedValueOnce({ runId: 'r1', sessionId: 's1', status: 'completed' });
+    expect((await poll('r1')).completion_confirmed).toBe(confirmed);
   });
   it('does not call a task complete while the session awaits work-plan input', async () => {
     mockMcpFetch.mockResolvedValueOnce({ ...session, pendingWorkPlanInput: { status: 'awaiting' } })

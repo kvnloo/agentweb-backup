@@ -34,12 +34,14 @@ export interface ZomaProvider {
   accountIds(account: ConnectedAccount): string[];
 }
 
-/** ENG-2303: a Meta connection is unusable once its ads scope was revoked or its token expired. */
+/** The token's end date passed, or Meta said the login is gone before that (metaLogin.ts). Only a reconnect fixes either. */
+const metaLoginIsGone = (config: any, now: number): boolean =>
+  Boolean(config?.needs_reconnect) || (typeof config?.token_expires_at === 'number' && config.token_expires_at < now);
+
+/** ENG-2303: a Meta connection is unusable once its ads scope was revoked or its login is gone. */
 export function metaConnectionIsUsable(account: ConnectedAccount, now: number): boolean {
   const config: any = account.config;
-  if (config?.ads_scope_revoked_at) return false;
-  const expiresAt = config?.token_expires_at;
-  return !(typeof expiresAt === 'number' && expiresAt < now);
+  return !config?.ads_scope_revoked_at && !metaLoginIsGone(config, now);
 }
 
 /**
@@ -49,7 +51,7 @@ export function metaConnectionIsUsable(account: ConnectedAccount, now: number): 
  */
 export function metaUnusableMessage(account: ConnectedAccount, now: number): string | undefined {
   const config: any = account.config;
-  if (typeof config?.token_expires_at === 'number' && config.token_expires_at < now) return undefined;
+  if (metaLoginIsGone(config, now)) return undefined;
   if (config?.ads_scope_revoked_at && config?.ads_scope_tier === 'asset') return META_ADS_ASSET_ACCESS_MESSAGE;
   return undefined;
 }

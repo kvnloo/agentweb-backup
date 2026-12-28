@@ -82,6 +82,43 @@ describe("ENG-3295 claim route auth", () => {
       .expect(409);
     expect(r.body.claimed_by).toBe("remy");
   });
+
+  describe("ENG-3787 malformed claims", () => {
+    const post = (a: express.Express, claim: object) =>
+      request(a).post("/api/agentsuite/claim").set("x-service-secret", "s3cret").timeout(2000).send(claim);
+    beforeEach(() => {
+      process.env.SLACK_START_PROVISION_ENABLED = "true";
+      process.env.AGENTSUITE_CLAIM_SERVICE_SECRET = "s3cret";
+    });
+
+    it.each([
+      ["ttlMs as text", { ttlMs: "10m" }],
+      ["ttlMs as a list", { ttlMs: [1, 2] }],
+      ["ts as a number", { ts: 1766730000.12345 }],
+      ["a blank channel", { channel: "  " }],
+      ["a blank agent", { agent: " " }],
+      ["channel as an object", { channel: { id: "C1" } }],
+    ])("refuses %s and leaves the message free", async (_name, bad) => {
+      const a = app();
+      await post(a, { ...body, ...bad }).expect(400);
+      await post(a, { ...body, agent: "hue" }).expect(200);
+    });
+
+    it("ttlMs null means the default, and the claim holds", async () => {
+      const a = app();
+      await post(a, { ...body, ttlMs: null }).expect(200);
+      await post(a, { ...body, agent: "hue" }).expect(409);
+    });
+
+    it("answers with an error when the store fails", async () => {
+      const a = express();
+      a.use(express.json());
+      const down = async () => { throw new Error("store down"); };
+      a.use("/api/agentsuite", createAgentSuiteClaimRouter({ get: down, putIfAvailable: down }));
+      a.use((_e: Error, _q: express.Request, res: express.Response, _n: express.NextFunction) => { res.status(500).json({ error: "failed" }); });
+      await post(a, body).expect(500);
+    });
+  });
 });
 
 describe("ENG-3295 welcome builder + member_joined_channel", () => {

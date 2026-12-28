@@ -36,7 +36,7 @@ import { withoutUnavailableTools } from '../mcp/zomaUnavailableTools';
 import { youtubeAdsMode, youtubeAdsToolkitEnabled } from '../mcp/zomaToolDefinitions';
 import { assertYouTubeAdsToolkitCall } from '../mcp/youtubeAdsToolkitManifest';
 import {
-  campaignChannelLabel, diagnoseFromRows, diagnoseYouTubeCampaign, listYouTubeCampaigns, parseReportRange, summarizeChannels, YOUTUBE_CHANNEL_ROWS_LIMIT, YOUTUBE_LIST_LIMIT,
+  campaignChannelLabel, diagnoseFromRows, diagnoseYouTubeCampaign, listYouTubeAds, listYouTubeCampaigns, parseReportRange, summarizeChannels, YOUTUBE_CHANNEL_ROWS_LIMIT, YOUTUBE_LIST_LIMIT,
   youtubeQueries, type YouTubeAdsSource,
 } from '../services/youtubeAdsReadService';
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -116,7 +116,7 @@ describe('flag OFF: nothing about YouTube is listed, routed or served', () => {
   });
 
   it('the advertised tool list equals the Meta + Google list', () => {
-    const expected = annotateToolkitTools(withoutUnavailableTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest()]));
+    const expected = annotateToolkitTools(withoutUnavailableTools([...getMetaToolkitManifest(), ...getGoogleToolkitManifest()], true));
     expect(JSON.stringify(toolkitManifest(false))).toBe(JSON.stringify(expected));
     expect(JSON.stringify(toolkitManifest(false))).not.toMatch(/youtube_ads/);
   });
@@ -207,6 +207,9 @@ describe('flag "read": youtube_ads_read is a read and there is no write tool', (
   it('every query sent for every action is fixed: a SELECT with only digits, listed enums and validated dates', async () => {
     const deps = gatewayDeps([googleAccount()]);
     const base = { customer_id: '1234567890' };
+    // ENG-3821: campaign 11 is in the account and empty; an empty read of a missing one is refused.
+    mockedGoogle.search.mockImplementation(async (_customer: string, _token: string, query: string) =>
+      (query === youtubeQueries.campaignType('11') ? [{ campaign: { id: '11', advertisingChannelType: 'DEMAND_GEN' } }] : routeSearch(query)));
     await call(deps, 'youtube_ads_read', { ...base, entity_type: 'CAMPAIGN', action: 'LIST' });
     await call(deps, 'youtube_ads_read', { ...base, entity_type: 'AD_GROUP', action: 'LIST', campaign_id: '11' });
     await call(deps, 'youtube_ads_read', { ...base, entity_type: 'AD', action: 'LIST', campaign_id: '11' });
@@ -286,6 +289,62 @@ describe('where a campaign serves is never assumed', () => {
   });
 });
 
+describe('ENG-3911: every video behind the ads is looked up, however many there are', () => {
+  const name = (n: number) => `customers/1/assets/${n}`;
+  /** One enabled, approved ad per five videos; `disapproved` are the video numbers Google refused. */
+  const source = (videos: number, disapproved: number[] = [], failOn?: number) => {
+    const asked: string[][] = [];
+    const src: YouTubeAdsSource = {
+      query: async (q) => {
+        if (q.includes('FROM customer')) return [{ customer: { currencyCode: 'USD', timeZone: 'UTC' } }];
+        if (q.includes('FROM ad_group_ad')) {
+          return Array.from({ length: Math.ceil(videos / 5) }, (_, a) => ({
+            campaign: { id: '11' }, adGroup: { id: '21' },
+            adGroupAd: {
+              status: 'ENABLED', policySummary: { approvalStatus: 'APPROVED', reviewStatus: 'REVIEWED' },
+              ad: { id: String(100 + a), demandGenVideoResponsiveAd: { videos: Array.from({ length: Math.min(5, videos - a * 5) }, (_v, v) => ({ asset: name(a * 5 + v + 1) })) } },
+            },
+          }));
+        }
+        if (q.includes('FROM asset')) {
+          const names: string[] = q.match(/customers\/1\/assets\/\d+/g) ?? [];
+          asked.push(names);
+          if (failOn !== undefined && names.includes(name(failOn))) throw new Error('asset read failed');
+          return names.map((resourceName) => {
+            const n = Number(resourceName.split('/').pop());
+            return { asset: { resourceName, youtubeVideoAsset: { youtubeVideoId: `vid${n}`, youtubeVideoTitle: `Video ${n}` }, policySummary: { approvalStatus: disapproved.includes(n) ? 'DISAPPROVED' : 'APPROVED', reviewStatus: 'REVIEWED' } } };
+          });
+        }
+        if (q.includes('FROM ad_group')) return [{ ...youtubeOnlyGroup(), campaign: { id: '11', advertisingChannelType: 'DEMAND_GEN' } }];
+        if (q.includes('segments.date')) return [];
+        return [{ campaign: { id: '11', status: 'ENABLED', advertisingChannelType: 'DEMAND_GEN' }, campaignBudget: { status: 'ENABLED', amountMicros: '10000000' } }];
+      },
+    };
+    return { src, asked };
+  };
+
+  it.each([[1, [1]], [50, [50]], [51, [50, 1]], [120, [50, 50, 20]]])('%i videos: each is listed with its id, title and review result', async (videos, sizes) => {
+    const { src, asked } = source(videos, [videos]);
+    const { ads } = await listYouTubeAds(src, '11');
+    const listed = ads.flatMap((a) => a.videos);
+    expect(listed.map((v) => v.youtube_video_id)).toEqual(Array.from({ length: videos }, (_, i) => `vid${i + 1}`));
+    expect(listed[videos - 1]).toMatchObject({ title: `Video ${videos}`, approval: 'DISAPPROVED', review: 'REVIEWED' });
+    expect(asked.map((names) => names.length)).toEqual(sizes);
+  });
+
+  it('the delivery check sees a disapproved video after the 50th', async () => {
+    const one = await diagnoseYouTubeCampaign(source(60, [58]).src, '11', new Date(NOW));
+    expect(one).toMatchObject({ state: 'READY', ad_issues: [{ ad_id: '111', issues: ['video vid58 is DISAPPROVED'] }] });
+    const all = await diagnoseYouTubeCampaign(source(60, Array.from({ length: 12 }, (_, i) => i * 5 + 1)).src, '11', new Date(NOW));
+    expect(all).toMatchObject({ state: 'BLOCKED_BY_POLICY', ready: false });
+  });
+
+  it('a lookup that fails fails the read: never part of the videos', async () => {
+    await expect(listYouTubeAds(source(60, [], 58).src, '11')).rejects.toThrow('asset read failed');
+    expect(await diagnoseYouTubeCampaign(source(60, [], 58).src, '11', new Date(NOW))).toMatchObject({ success: false, state: 'UNVERIFIED' });
+  });
+});
+
 describe('delivery diagnosis names the first blocker and never guesses', () => {
   const ad = (over: any = {}) => ({
     adGroup: { id: '21' },
@@ -317,6 +376,48 @@ describe('delivery diagnosis names the first blocker and never guesses', () => {
     };
     const assets = new Map([['customers/1/assets/9', { youtube_video_id: 'abcdefghijk', title: null, approval: 'DISAPPROVED', review: 'REVIEWED' }]]);
     expect(diagnoseFromRows(input({ adRows: [video], assets })).blockers).toEqual([expect.objectContaining({ state: 'BLOCKED_BY_POLICY' })]);
+  });
+
+  it.each([undefined, '0'])('ENG-3640: a total budget is judged on its total, not on a daily amount of %s', (amountMicros) => {
+    const run = (over: Record<string, unknown>) => {
+      const i = input();
+      Object.assign(i.campaignRow.campaignBudget, { period: 'CUSTOM_PERIOD', amountMicros, totalAmountMicros: '3000000000', ...over });
+      return diagnoseFromRows(i);
+    };
+    expect(run({})).toMatchObject({ state: 'READY', blockers: [] });
+    expect(run({ totalAmountMicros: '0' }).blockers).toEqual([expect.objectContaining({ state: 'BLOCKED_BY_BUDGET', reason: 'total budget is 0' })]);
+    expect(run({ status: 'REMOVED' }).state).toBe('BLOCKED_BY_BUDGET');
+  });
+
+  it.each([['daily', {}], ['total', { period: 'CUSTOM_PERIOD', amountMicros: '0' }]])('ENG-3642: a %s budget returned without its amount is not a budget of 0', (_kind, budget) => {
+    const run = (over: any = {}, status = 'ENABLED') => {
+      const i = input(over);
+      i.campaignRow.campaignBudget = { status, ...budget } as any;
+      return diagnoseFromRows(i);
+    };
+    const unread = run();
+    expect(unread).toMatchObject({ success: false, state: 'UNVERIFIED', ready: false, serving: false, blockers: [] });
+    expect(unread.error).toMatch(/did not return the campaign's budget amount/);
+    // Delivery today is proof on its own, and the other blockers are still reported.
+    expect(run({ todayRow: { metrics: { impressions: '5', costMicros: '0' } } })).toMatchObject({ success: true, state: 'DELIVERING' });
+    expect(run({ adRows: [] })).toMatchObject({ success: true, state: 'BLOCKED_BY_AD' });
+    expect(run({}, 'REMOVED').blockers).toEqual([expect.objectContaining({ state: 'BLOCKED_BY_BUDGET', reason: 'budget REMOVED' })]);
+  });
+
+  it('ENG-3642: a daily budget Google returns as 0 still blocks', () => {
+    const i = input();
+    i.campaignRow.campaignBudget.amountMicros = '0';
+    expect(diagnoseFromRows(i).blockers).toEqual([expect.objectContaining({ state: 'BLOCKED_BY_BUDGET', reason: 'daily budget is 0' })]);
+  });
+
+  it('ENG-3640: CAMPAIGN LIST gives a total budget as total_budget, never as a daily one', async () => {
+    const list = (campaignBudget: any) => listYouTubeCampaigns({
+      query: async (q: string) => (q.includes('bidding_strategy_type') ? [{ ...campaignRows[0], campaignBudget }] : routeSearch(q)),
+    } as any);
+    expect((await list({ period: 'CUSTOM_PERIOD', amountMicros: '0', totalAmountMicros: '3000000000' })).campaigns[0]).toMatchObject({ daily_budget: null, total_budget: 3000 });
+    const daily = (await list({ period: 'DAILY', amountMicros: '10000000' })).campaigns[0];
+    expect(daily.daily_budget).toBe(10);
+    expect(daily).not.toHaveProperty('total_budget');
   });
 
   it('a rejected video blocks the campaign only when no enabled ad can still serve', () => {

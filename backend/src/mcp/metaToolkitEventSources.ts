@@ -17,8 +17,11 @@
  * read back from the catalog's external_event_sources edge; only CONFIRMED is success.
  */
 import { getJwtSecret } from '../config/jwt';
+import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
+import { redactMetaToken } from '../utils/metaReadErrorClass';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
-import { readBusinessCatalogs } from './metaToolkitCatalogs';
+import { readAllPages, readForEach } from './metaToolkitPaging';
+import { DIAGNOSTIC_FIELDS, readBusinessCatalogs } from './metaToolkitCatalogs';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
@@ -141,7 +144,8 @@ const defaultDeps: MetaEventSourceDeps = {
   tokenOutcomes: new Map(),
 };
 
-const metaMessage = (error: any) => String(error?.metaError?.message || error?.message || 'Meta request failed');
+// Redacted here: some of these texts go into an answer with success true, where the gateway doesn't (ENG-3728).
+const metaMessage = (error: any) => redactMetaToken(String(error?.metaError?.message || error?.message || 'Meta request failed'));
 const numericId = (v: unknown) => /^\d+$/.test(String(v ?? ''));
 const list = (res: any): any[] => requireMetaRows(res, 'Could not read from Meta: Meta request failed. Nothing was changed.');
 
@@ -195,17 +199,19 @@ export async function runMetaEventSourceTool(
     try {
       return await deps.readGraph(userId, accountId, path, params);
     } catch (error: any) {
-      throw new MetaToolkitRefusal(`Could not read from Meta: ${metaMessage(error)}. Nothing was changed.`);
+      throw new MetaToolkitRefusal(`Could not read from Meta: ${metaMessage(error)}. Nothing was changed.`, metaFailureReason(error));
     }
   };
   const account = `act_${String(accountId).replace(/^act_/, '')}`;
 
   // get_health reads the business best-effort, after the pixel's firing state (which needs no business).
   let catalogs = new Map<string, any>();
+  let catalogsCut = false; // the business has more catalogs than were listed
   if (name !== 'meta_event_source_get_health') {
     const business = await readBusinessCatalogs(read, accountId);
     if (!business.businessId) throw new MetaToolkitRefusal('This ad account is not in a Meta Business portfolio, so it has no product catalogs.');
     catalogs = business.catalogs;
+    catalogsCut = business.truncated === true;
   }
 
   const ownedCatalog = (raw: unknown): string => {
@@ -217,7 +223,7 @@ export async function runMetaEventSourceTool(
   let pixelsCache: Map<string, any> | null = null;
   const accountPixels = async () => {
     if (!pixelsCache) {
-      pixelsCache = new Map(list(await read(`${account}/adspixels`, { fields: PIXEL_FIELDS, limit: '100' })).map((p: any) => [String(p?.id), p]));
+      pixelsCache = new Map(list(await readAllPages(read, `${account}/adspixels`, { fields: PIXEL_FIELDS, limit: '100' })).map((p: any) => [String(p?.id), p]));
     }
     return pixelsCache;
   };
@@ -237,24 +243,23 @@ export async function runMetaEventSourceTool(
   const pixelState = async (pixel: any, now: number): Promise<{ state: FiringState; events_last_24h: number | null }> => {
     const base = firingState(pixel, now);
     if (base !== 'NOT_FIRING' && base !== 'NEVER_FIRED') return { state: base, events_last_24h: null };
-    let events: number | null = null;
-    try {
-      events = countEvents(await deps.readGraph(userId, accountId, `${String(pixel?.id)}/stats`, {
-        aggregation: 'event', start_time: String(Math.floor((now - STALE_FIRE_MS) / 1000)),
-      }));
-    } catch {
-      events = null;
-    }
+    const readEvents = async () => countEvents(await deps.readGraph(userId, accountId, `${String(pixel?.id)}/stats`, {
+      aggregation: 'event', start_time: String(Math.floor((now - STALE_FIRE_MS) / 1000)),
+    }));
+    let events = await readEvents().catch(() => null);
+    // ENG-3920: Meta sometimes answers 200 with no events although there were some, so an empty answer is read once more.
+    if (events === 0) events = await readEvents().catch(() => 0);
     return { state: events !== null && events > 0 ? 'ACTIVE' : base, events_last_24h: events };
   };
-  const connected = async (catalogId: string) => list(await read(`${catalogId}/external_event_sources`, { fields: EVENT_SOURCE_FIELDS, limit: '100' }))
+  const connected = async (catalogId: string) => list(await readAllPages(read, `${catalogId}/external_event_sources`, { fields: EVENT_SOURCE_FIELDS, limit: '100' }))
     .map((s: any) => ({ id: String(s?.id ?? ''), name: s?.name ?? null }));
   const catalogsOf = async (pixelId: string) => {
-    const out: Array<{ catalog_id: string; name: unknown }> = [];
-    for (const [catalogId, c] of catalogs) {
-      if ((await connected(catalogId)).some((s) => s.id === pixelId)) out.push({ catalog_id: catalogId, name: c?.name ?? null });
-    }
-    return out;
+    const rows = [...catalogs];
+    const { results, complete } = await readForEach(rows, async ([catalogId]) => (await connected(catalogId)).some((s) => s.id === pixelId), deps.now);
+    const found: Array<{ catalog_id: string; name: unknown }> = rows
+      .filter((_, i) => results[i]).map(([catalogId, c]) => ({ catalog_id: catalogId, name: c?.name ?? null }));
+    // ENG-3712: what was not checked is unknown, not "not connected".
+    return { found, cut: complete && !catalogsCut ? null : `Only the first ${results.length} catalogs were checked.` };
   };
 
   switch (name) {
@@ -267,7 +272,8 @@ export async function runMetaEventSourceTool(
     case 'meta_event_source_get_catalogs': {
       assertOnlyKeys(args, ['account_id', 'pixel_id']);
       const { id } = await ownedPixel(args.pixel_id);
-      return { account_id: accountId, pixel_id: id, catalogs: await catalogsOf(id) };
+      const { found, cut } = await catalogsOf(id);
+      return { account_id: accountId, pixel_id: id, catalogs: found, ...(cut ? { truncated: true, note: cut } : {}) };
     }
 
     case 'meta_event_source_get_health': {
@@ -278,19 +284,25 @@ export async function runMetaEventSourceTool(
       try {
         // rawRead: the reason carries Meta's own message, not read()'s "Nothing was changed." refusal wrapper.
         const business = await readBusinessCatalogs(rawRead, accountId);
-        if (business.businessId) catalogs = business.catalogs;
-        else catalogsUnavailable = 'not in a Meta Business portfolio';
+        if (business.businessId) {
+          catalogs = business.catalogs;
+          catalogsCut = business.truncated === true;
+        } else catalogsUnavailable = 'not in a Meta Business portfolio';
       } catch (error: any) {
         const message = metaMessage(error);
         catalogsUnavailable = /business_management/i.test(message)
           ? 'missing business_management permission'
           : `could not read the business or its catalogs (${message})`;
       }
-      let connectedCatalogs: Awaited<ReturnType<typeof catalogsOf>> | null = null;
+      let connectedCatalogs: Awaited<ReturnType<typeof catalogsOf>>['found'] | null = null;
+      let truncated = false;
       if (!catalogsUnavailable) {
         // ENG-3213: a failed catalog event-source read is best-effort too; keep the firing state.
         try {
-          connectedCatalogs = await catalogsOf(id);
+          const { found, cut } = await catalogsOf(id);
+          connectedCatalogs = cut && found.length === 0 ? null : found;
+          truncated = cut !== null;
+          catalogsUnavailable = cut;
         } catch (error: any) {
           catalogsUnavailable = `could not read the catalogs' connected pixels (${metaMessage(error)})`;
         }
@@ -304,6 +316,7 @@ export async function runMetaEventSourceTool(
           : {}),
         connected_catalogs: connectedCatalogs,
         ...(catalogsUnavailable ? { connected_catalogs_reason: catalogsUnavailable } : {}),
+        ...(truncated ? { truncated } : {}),
         healthy: connectedCatalogs === null ? null : state === 'ACTIVE' && connectedCatalogs.length > 0,
       };
     }
@@ -313,7 +326,7 @@ export async function runMetaEventSourceTool(
       const catalogId = ownedCatalog(args.catalog_id);
       const [sources, pixels, diagnostics] = await Promise.all([
         connected(catalogId), accountPixels(),
-        read(`${catalogId}/diagnostics`, { fields: 'type,severity,title,diagnostics,number_of_affected_items,call_to_action', limit: '100' }),
+        read(`${catalogId}/diagnostics`, { fields: DIAGNOSTIC_FIELDS, limit: '100' }),
       ]);
       const now = deps.now();
       const recommendations: Array<{ type: string; severity: string; message: string; pixel_id?: string }> = [];
@@ -399,8 +412,8 @@ export async function runMetaEventSourceTool(
         } catch (error: any) {
           const unknown = error?.outcomeUnknown === true || (error?.outcomeUnknown === undefined && !error?.metaError);
           return unknown
-            ? { success: false, verification: 'UNCONFIRMED' as WriteVerification, id: pixelId, catalog_id: catalogId, message: `UNCONFIRMED: the ${what} failed without a definite answer from Meta (${metaMessage(error)}). Check it before retrying.` }
-            : { status: 'FAILED', success: false, id: pixelId, catalog_id: catalogId, message: `Meta refused the ${what}: ${metaMessage(error)}.` };
+            ? { success: false, verification: 'UNCONFIRMED' as WriteVerification, id: pixelId, catalog_id: catalogId, message: `UNCONFIRMED: the ${what} failed without a definite answer from Meta (${metaMessage(error)}). Check it before retrying.`, ...unansweredChangeReason(error) }
+            : { status: 'FAILED', success: false, id: pixelId, catalog_id: catalogId, message: `Meta refused the ${what}: ${metaMessage(error)}.`, ...metaFailureReason(error) };
         }
         let verification: WriteVerification;
         try {

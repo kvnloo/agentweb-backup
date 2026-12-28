@@ -162,6 +162,37 @@ describe('ENG-2913 post-launch edits', () => {
     expect(deps.dispatch).not.toHaveBeenCalled();
   });
 
+  it('ENG-3901: one new time is compared with the stored other one, before the preview', async () => {
+    const update = (prior: any, params: any) => {
+      const deps = makeDeps({ readBack: jest.fn().mockResolvedValue({ id: '5', status: 'PAUSED', ...prior }) });
+      return { deps, answer: executeMetaToolkitWrite('u1', upd('AD_SET', params, { ad_set_id: '5' }), deps) as Promise<any> };
+    };
+    const start_time = '2027-01-10T09:00:00+0000';
+    const refused: Array<[any, any]> = [
+      [{ end_time: start_time }, { start_time: '2027-01-15T09:00:00Z' }],
+      [{ end_time: start_time }, { start_time: '2027-01-10T09:00:00Z' }],
+      [{ start_time }, { end_time: '2027-01-05T09:00:00Z' }],
+      [{ start_time }, { end_time: '2027-01-10T10:00:00+0200' }],
+      [{ start_time }, { end_time: '1969-12-31T00:00:00Z' }],
+    ];
+    for (const [prior, params] of refused) {
+      const { deps, answer } = update(prior, params);
+      await expect(answer).rejects.toThrow('end_time must be after start_time.');
+      expect(deps.preview).not.toHaveBeenCalled();
+    }
+    const allowed: Array<[any, any]> = [
+      [{ end_time: start_time }, { start_time: '2027-01-09T09:00:00Z' }],
+      [{ start_time }, { end_time: '2027-01-11T09:00:00Z' }],
+      [{ start_time }, { start_time: '2027-01-15T09:00:00Z' }],
+      [{ start_time, end_time: '1970-01-01T00:00:00+0000' }, { start_time: '2027-01-15T09:00:00Z' }], // 0: no end
+      [{ start_time, end_time: '1969-12-31T15:59:59-0800' }, { start_time: '2027-01-15T09:00:00Z' }], // -1000: no end either
+      [{ start_time, end_time: 0 }, { start_time: '2027-01-15T09:00:00Z' }],
+      [{ start_time, end_time: '0' }, { start_time: '2027-01-15T09:00:00Z' }],
+      [{ start_time, end_time: '2027-01-12T09:00:00+0000' }, { start_time: '2027-01-15T09:00:00Z', end_time: '2027-01-20T09:00:00Z' }],
+    ];
+    for (const [prior, params] of allowed) expect((await update(prior, params).answer).status).toBe('PREVIEW');
+  });
+
   it('CAMPAIGN bid_strategy and spend_cap are allowed as separate UPDATEs; spend_cap verified in minor units', async () => {
     // spend_cap is coalesced by the write rate shaper like a budget, so it is its own UPDATE
     // (a bundled bid_strategy could otherwise be dropped as "no change").
@@ -274,6 +305,31 @@ describe('ENG-2913 post-launch edits', () => {
     expect(((await previewThenConfirm(deps, args)) as any).verification).toBe('MISMATCH');
     deps = makeDeps({ readBack: jest.fn().mockResolvedValueOnce(prior).mockResolvedValueOnce(prior).mockResolvedValue({ ...prior, targeting: { geo_locations: { countries: ['US'] } } }) });
     expect(((await previewThenConfirm(deps, args)) as any).verification).toBe('CONFIRMED');
+  });
+
+  it('ENG-3743: a targeting change is CONFIRMED when Meta answers with its own name for an interest id (production, 2026-12-25)', async () => {
+    const spec = (marketing: any[], ai: any[]) => ({ age_max: 55, age_min: 25, flexible_spec: [{ interests: marketing }, { interests: ai }], geo_locations: { countries: ['US'] }, publisher_platforms: ['facebook'] });
+    const sent = spec([{ id: '6003127206524', name: 'Digital marketing (marketing)' }, { id: '6003526234370', name: 'Online advertising (marketing)' }], [{ id: '6002898176962', name: 'Artificial intelligence (computing)' }]);
+    const kept = spec([{ id: '6003127206524', name: 'Digital marketing' }, { id: '6003526234370', name: 'Online advertising' }], [{ id: '6002898176962', name: 'Artificial intelligence' }]);
+    const other = spec([{ id: '6003127206524', name: 'Digital marketing' }, { id: '1', name: 'Online advertising (marketing)' }], [{ id: '6002898176962', name: 'Artificial intelligence' }]);
+    const prior = { id: '5', status: 'PAUSED', targeting: { geo_locations: { countries: ['US'] } } };
+    const verification = async (targeting: any) => {
+      const deps = makeDeps({ readBack: jest.fn().mockResolvedValueOnce(prior).mockResolvedValueOnce(prior).mockResolvedValue({ ...prior, targeting }) });
+      return ((await previewThenConfirm(deps, upd('AD_SET', { targeting: sent }, { ad_set_id: '5' }))) as any).verification;
+    };
+    expect(await verification(kept)).toBe('CONFIRMED');
+    expect(await verification(other)).toBe('MISMATCH');
+    expect(await verification({ ...kept, age_max: 65 })).toBe('MISMATCH');
+  });
+
+  it('ENG-3743: only the name of an item matched by id or key is ignored', () => {
+    const cities = (city: any) => ({ geo_locations: { cities: [city] } });
+    const sent = cities({ key: '777', name: 'New York, NY', radius: 10 });
+    expect(targetingApplied(sent, cities({ key: '777', name: 'New York', radius: 10 }))).toBe(true);
+    expect(targetingApplied(sent, cities({ key: '777', name: 'New York', radius: 25 }))).toBe(false);
+    const excluded = (...items: any[]) => ({ excluded_custom_audiences: items });
+    expect(targetingApplied(excluded({ id: '1', name: 'A' }, { id: '1', name: 'B' }), excluded({ id: '1', name: 'A' }, { id: '2', name: 'X' }))).toBe(false);
+    expect(targetingApplied({ custom_locations: [{ name: 'Office' }] }, { custom_locations: [{ name: 'Shop' }] })).toBe(false);
   });
 
   it('targetingApplied is containment, matching object lists by id', () => {
