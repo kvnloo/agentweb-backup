@@ -9,7 +9,6 @@ import { MetaToolkitRefusal } from './metaToolkitErrors';
 import {
   consumeToken, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches, rememberTokenOutcome, replayTokenOutcome,
 } from './zomaWriteGuard';
-import { formatMetaMinor } from '../utils/metaCurrency';
 
 export interface CatalogGuardDeps {
   secret: () => string;
@@ -78,9 +77,13 @@ export function shown(value: unknown): string {
   return text.length > MAX_SHOWN ? `${text.slice(0, MAX_SHOWN)}… (${text.length} characters)` : text;
 }
 
-/** A price in minor units as the user reads it ($12.99), or the raw number when the currency's format is not known. */
-export function shownPrice(minor: unknown, currency: unknown): string {
-  return formatMetaMinor(minor, currency) ?? `${minor} (minor units${currency ? ` of ${currency}` : ''})`;
+/**
+ * A product price as the user reads it ($12.99). Meta takes product prices multiplied by 100 in every currency, the yen
+ * included (ENG-3965), unlike ad budgets, so formatMetaMinor would show ¥4.90 as ¥490.
+ */
+export function shownPrice(times100: unknown, currency: unknown): string {
+  if (typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency)) return `${times100} (the price multiplied by 100)`;
+  return new Intl.NumberFormat('en-US', { style: 'currency', currency, minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number(times100) / 100);
 }
 
 /** The answer to an edit whose values are all in place already: nothing is sent, so there is nothing to approve. */

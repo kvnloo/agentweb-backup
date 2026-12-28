@@ -32,6 +32,6 @@ describe('product catalogs in the agent guide', () => {
     const named = [...section.matchAll(/`(meta_[a-z_]+)`/g)].map((m) => m[1]);
     expect(named.length).toBeGreaterThan(3);
     expect(named.filter((name) => !listed.has(name))).toEqual([]);
-    expect(read('zoma-agent-skill.md')).toContain('whole numbers in minor units (1299 means 12.99)');
+    expect(read('zoma-agent-skill.md')).toContain('multiplied by 100 in every currency (1299 means 12.99, and ¥490 is 49000)');
   });
 });

@@ -86,7 +86,7 @@ const PRODUCT_PROPS = {
   retailer_id: { type: 'string', description: 'Your SKU / content id; must be unique in the catalog.' },
   name: { type: 'string', description: 'Product title, as shown in ads.' },
   description: { type: 'string', description: 'Optional product description text.' },
-  price: { type: 'integer', minimum: 0, description: 'Price in MINOR units of currency (e.g. 1299 = $12.99).' },
+  price: { type: 'integer', minimum: 0, description: 'Price multiplied by 100 in every currency, also those without cents (1299 = $12.99, 49000 = ¥490).' },
   currency: { type: 'string', description: 'ISO 4217 code, e.g. USD.' },
   availability: { type: 'string', enum: AVAILABILITY, description: 'Stock status: in stock, out of stock, preorder, available for order or discontinued.' },
   condition: { type: 'string', enum: CONDITION, description: 'Item condition: new, refurbished or used.' },
@@ -114,7 +114,7 @@ export const META_CATALOG_WRITE_TOOL_DEFINITIONS = [
   },
   {
     name: 'meta_get_suggested_filter',
-    description: 'Read-only. Build a product set filter from simple criteria (retailer ids, brand, availability, product type, name, price range in minor units) and list sample products it matches. Nothing is written; pass the filter to meta_product_set_create.',
+    description: 'Read-only. Build a product set filter from simple criteria (retailer ids, brand, availability, product type, name, price range) and list sample products it matches. Nothing is written; pass the filter to meta_product_set_create.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -124,8 +124,8 @@ export const META_CATALOG_WRITE_TOOL_DEFINITIONS = [
         availability: { type: 'string', enum: AVAILABILITY, description: 'Match products with this stock status.' },
         product_type: { type: 'string', description: 'Product type contains (case-insensitive).' },
         name_contains: { type: 'string', description: 'Product name contains (case-insensitive).' },
-        price_min: { type: 'integer', minimum: 0, description: 'Minimum price, minor units.' },
-        price_max: { type: 'integer', minimum: 0, description: 'Maximum price, minor units.' },
+        price_min: { type: 'integer', minimum: 0, description: 'Minimum price, multiplied by 100 in every currency (1299 = $12.99, 49000 = ¥490).' },
+        price_max: { type: 'integer', minimum: 0, description: 'Maximum price, multiplied by 100 in every currency (1299 = $12.99, 49000 = ¥490).' },
       },
       required: ['catalog_id'],
       additionalProperties: false,
@@ -226,7 +226,7 @@ function productParams(args: any, creating: boolean): Record<string, string> {
     if (v === undefined) continue;
     if (f === 'retailer_id' && !creating) throw new MetaToolkitRefusal('retailer_id cannot be changed. Create a new product instead.');
     if (f === 'price') {
-      if (!Number.isSafeInteger(v) || v < 0) throw new MetaToolkitRefusal('price must be a non-negative integer in minor units (e.g. 1299 = $12.99).');
+      if (!Number.isSafeInteger(v) || v < 0) throw new MetaToolkitRefusal('price must be a non-negative integer, the price multiplied by 100 in every currency (1299 = $12.99, 49000 = ¥490).');
       out.price = String(v);
       continue;
     }
@@ -295,7 +295,7 @@ export function buildSuggestedFilter(args: any): Record<string, unknown> {
   }
   for (const [arg, op] of [['price_min', 'gte'], ['price_max', 'lte']] as const) {
     if (args[arg] === undefined) continue;
-    if (!Number.isSafeInteger(args[arg]) || args[arg] < 0) throw new MetaToolkitRefusal(`${arg} must be a non-negative integer in minor units.`);
+    if (!Number.isSafeInteger(args[arg]) || args[arg] < 0) throw new MetaToolkitRefusal(`${arg} must be a non-negative integer, the price multiplied by 100 in every currency (1299 = $12.99, 49000 = ¥490).`);
     rules.push({ price: { [op]: args[arg] } });
   }
   if (args.price_min !== undefined && args.price_max !== undefined && args.price_min > args.price_max) {

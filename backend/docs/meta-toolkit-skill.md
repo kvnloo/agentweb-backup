@@ -126,7 +126,7 @@ Works in Claude Code, Codex, Cursor and VS Code; coming soon to ChatGPT and the 
 
 - **Products missing or rejected?** Start with `meta_list_catalogs`, then `meta_get_catalog_diagnostics` (rejected products and how to fix them) and `meta_list_product_feeds` (last upload, errors, schedule).
 - **Changes** to catalogs, products, product sets, feeds and pixel connections use the same preview and approval flow as other writes.
-- **Prices** are whole numbers in minor units here: `1299` means 12.99. Campaign budgets are the other way round (`50` means 50.00).
+- **Prices** are multiplied by 100 here, in every currency: `1299` means 12.99, and ¥490 is `49000`. Campaign budgets are the other way round (`50` means 50.00).
 - **Product sets:** build the filter with `meta_get_suggested_filter` and show the user the sample products before creating the set.
 - **Feed rules can't be removed on their own.** Say so before adding one. Deleting the whole feed removes it.
 - **Deletes can't be undone.** Deleting a catalog also deletes its products, sets and feeds. If active ads use a catalog or set, the delete is refused; use `confirm_in_use: true` only when the user accepts that those ads stop.
