@@ -1,3 +1,11 @@
+## ENG-3931: every campaign of a study cell counts, not only the first 25 (2026-12-28)
+
+Meta returns 25 entries of a nested list unless the request sets a limit. The check for campaigns that are already in a study (`campaignsInStudies` in `mcp/metaToolkitExperimentWrites.ts`) and the two experiment get tools (`EXPERIMENT_FIELDS.detail` in `mcp/metaToolkitExperiments.ts`) set none, so from the 26th campaign of a cell on, a campaign counted as free for a new test. Both now ask for 500, like the check after a create.
+
+## ENG-3930: an X line item gets all of its targeting when there are more than 500 values (2026-12-28)
+
+X refuses a targeting batch of more than 500 values, and Zoma sent all of them in one request (up to 2,200), so the new line item stayed without targeting. `executeXAdsWrite` in `mcp/xAdsToolkitWrites.ts` now sends batches of 500 and stops at the first one that fails. The check afterwards reads up to 5,000 values instead of 1,000. When a later batch is refused, `targeting_error` is X's own reason and `missing_targeting` lists what is not set.
+
 ## ENG-3928: Emma's LinkedIn Ads tools fail when LinkedIn's answer can't be read (2026-12-28)
 
 When LinkedIn answered 200 without a list (an empty body, an HTML page), `call_linkedin_marketing_api` returned an empty list, so Emma could tell a customer they have no campaigns. `linkedInElements` in `emma/impl/adsApis.ts` now treats such an answer as a failed read, with the error each read already had. It covers the six lists, ESTIMATE_REACH, the insights read, and the read routes that use the same functions. A real empty list is still an empty answer.
