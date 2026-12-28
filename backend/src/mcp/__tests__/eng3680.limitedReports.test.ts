@@ -169,11 +169,11 @@ describe('a real change', () => {
     ['POST', `${graph}/9`],
     ['DELETE', `${graph}/9`],
     ['DELETE', `${graph}/9/insights`],
-  ])('%s %s that is limited keeps the warning and is not sent again', async (method, url) => {
+  ])('%s %s that is limited says nothing was changed and is not sent again', async (method, url) => {
     answers = [limit(400, 17)];
-    // `false`: the warning must not depend on the gateway knowing the tool as a write.
+    // `false`: the answer must not depend on the gateway knowing the tool as a write.
     const answer: any = await withMetaToolkitBackoff(false, sleep, async () => (await axios.request({ method, url, data: {} })).data);
-    expect(answer.message).toContain('may have executed; verify its state');
+    expect(answer).toMatchObject({ retryable: true, message: expect.stringContaining('nothing was changed') });
     expect(sent).toHaveLength(1);
     expect(sleep).not.toHaveBeenCalled();
   });

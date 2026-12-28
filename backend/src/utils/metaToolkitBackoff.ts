@@ -6,14 +6,14 @@ export const META_TOOLKIT_BUC_THRESHOLD_PCT = 90;
 /** Under 30 seconds, so a client that gives up at 30 still gets the answer instead of calling again (ENG-3680). */
 export const META_TOOLKIT_MAX_BACKOFF_MS = 20_000;
 const context = new AsyncLocalStorage<{
-  write: boolean; writeSent?: boolean; writeAccepted?: boolean; retried: boolean; waiting?: Promise<void>; limited?: ReturnType<typeof limitedResult>; limitError?: () => Error;
+  write: boolean; writeSent?: boolean; changesSent?: number; writeAccepted?: boolean; retried: boolean; waiting?: Promise<void>; limited?: ReturnType<typeof limitedResult>; limitError?: () => Error;
   sleep: (ms: number) => Promise<void>;
 }>();
 /** Meta's HTTP status for a limited call. A symbol, so it stays out of the JSON answer the agent gets (ENG-3638). */
 export const META_LIMITED_STATUS = Symbol('metaLimitedStatus');
-function limitedResult(minutes: number, status?: number) {
+function limitedResult(minutes: number, status?: number): { success: false; rate_limited: true; retryable?: true; retry_after_seconds: number; estimated_time_to_regain_access: number; retryAfterSeconds: number; message: string; [META_LIMITED_STATUS]?: number } {
   return { ...(status && status >= 400 ? { [META_LIMITED_STATUS]: status } : {}), success: false, rate_limited: true, estimated_time_to_regain_access: minutes,
-    retryAfterSeconds: Math.ceil(minutes * 60),
+    retryAfterSeconds: Math.ceil(minutes * 60), retry_after_seconds: Math.ceil(minutes * 60),
     message: `Meta rate limited this call. Estimated time to regain access: ${minutes} minute(s). Retry later.` };
 }
 function refusedForLimit(data: { error?: { code?: unknown } } | undefined, status?: number) {
@@ -45,10 +45,11 @@ async function retryAllowed(headers: any, data: any, status?: number, mutating =
   const limited = signal(headers, data, status);
   if (!limited) return false;
   const write = state.write || mutating;
-  // Warn only when a mutating request actually reached Meta; a throttled preview read changed nothing.
-  state.limited = state.writeSent || mutating
-    ? { ...limited, message: `${limited.message} This write was not retried and may have executed; verify its state before trying again.` }
-    : limited;
+  // ENG-3449: a throttled read before any change, or the only change sent and refused by Meta, changed nothing. After any
+  // other change, whose answer may be missing, the state has to be checked first.
+  state.limited = !state.writeSent && !mutating ? { ...limited, retryable: true }
+    : mutating && state.changesSent === 1 ? { ...limited, retryable: true, message: `${limited.message} Meta refused this change, so nothing was changed.` }
+      : { ...limited, message: `${limited.message} This write was not retried and may have executed; verify its state before trying again.` };
   state.limitError = () => limitError(limited.message, data?.error?.code);
   if (write || (state.retried && !state.waiting)) throw state.limitError();
   state.retried = true;
@@ -75,7 +76,7 @@ export function attachMetaToolkitBackoff<T extends typeof axios | ReturnType<typ
     const state = context.getStore();
     if (state?.waiting && graph(config.url)) await state.waiting;
     if (state?.limited && graph(config.url)) throw state.limitError!();
-    if (state && graph(config.url) && mutates(config.method, config.url)) state.writeSent = true;
+    if (state && graph(config.url) && mutates(config.method, config.url)) { state.writeSent = true; state.changesSent = (state.changesSent ?? 0) + 1; }
     return config;
   });
   client.interceptors.response.use(async response => {

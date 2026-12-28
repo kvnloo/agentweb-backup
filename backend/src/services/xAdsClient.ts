@@ -8,6 +8,7 @@
  * The transport is injectable; nothing here reads secrets or storage.
  */
 import { buildOAuth1Header, type OAuth1Credentials } from '../utils/oauth1';
+import { redactCredentials } from '../utils/redactCredentials';
 
 export const X_ADS_API_VERSION = '12';
 export const X_ADS_API_BASE = `https://ads-api.x.com/${X_ADS_API_VERSION}`;
@@ -95,7 +96,8 @@ export async function xAdsRequest<T = any>(opts: XAdsRequestOptions): Promise<T>
   }
   const text = await answerText(res, 'X Ads API');
   if (res.status < 200 || res.status >= 300) {
-    const { message, code } = errorMessage(res.status, text);
+    // Before errorMessage shortens it: half a credential would no longer be recognised (ENG-3449).
+    const { message, code } = errorMessage(res.status, redactCredentials(text, Object.values(opts.credentials)));
     throw new XAdsApiError(message, res.status, code);
   }
   try {
@@ -149,7 +151,7 @@ async function oauthStep(url: string, credentials: OAuth1Credentials, extra: Rec
     throw new XAdsApiError(`X OAuth: no response was received (${error instanceof Error ? error.message : String(error)})`, 0);
   }
   const text = await answerText(res, 'X OAuth');
-  if (res.status < 200 || res.status >= 300) throw new XAdsApiError(`X OAuth ${res.status}: ${text.slice(0, 200)}`, res.status);
+  if (res.status < 200 || res.status >= 300) throw new XAdsApiError(`X OAuth ${res.status}: ${redactCredentials(text, Object.values(credentials)).slice(0, 200)}`, res.status);
   return parseForm(text);
 }
 

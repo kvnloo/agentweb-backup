@@ -34,6 +34,7 @@ import { toZomaVoice, zomaErrorNextStep, zomaNextStep } from '../mcp/zomaNextSte
 import { measurementReportsEnabled, measurementReportsEnabledForUserId } from '../mcp/zomaMeasurementReport';
 import { ZOMA_SETUP_GUIDE, zomaWhenToUse } from '../mcp/zomaAgentKit';
 import { describeMetaError, metaErrorFields } from '../utils/metaErrorDetail';
+import { refusalRetryMarker, retryNextStep } from '../mcp/zomaRetryable';
 
 /**
  * What a caller that presented no token is told, over MCP and over the plain HTTPS routes. The setup and poll URLs come from
@@ -65,7 +66,7 @@ function isNotConnected(error: MetaToolkitAuthError, authorization: string | und
 /** Per-IP request ceiling, applied before bearer auth so unauthenticated floods are throttled too. */
 export const META_TOOLKIT_MAX_PER_MINUTE = 60;
 
-export function sendMetaToolkitError(res: Response, error: unknown) {
+export function sendMetaToolkitError(res: Response, error: unknown, args?: unknown) {
   if (error instanceof MetaToolkitAuthError) {
     if (error.retryAfterSeconds) res.setHeader('Retry-After', String(error.retryAfterSeconds));
     if (error.status === 403) return res.status(403).json({ error: toZomaVoice(error.message), next_step: zomaErrorNextStep(error.message) });
@@ -75,7 +76,8 @@ export function sendMetaToolkitError(res: Response, error: unknown) {
     return res.status(error.status).json({ error: error.message });
   }
   if (error instanceof MetaToolkitRefusal) {
-    return res.status(400).json({ error: toZomaVoice(error.message), next_step: zomaErrorNextStep(error.message) });
+    const retry = refusalRetryMarker(error);
+    return res.status(400).json({ error: toZomaVoice(error.message), ...retry, next_step: retry ? retryNextStep(retry, args) : zomaErrorNextStep(error.message) });
   }
   console.error('[meta-toolkit] call failed:', error instanceof Error ? error.message : error);
   return res.status(500).json({ error: metaToolkitFailureMessage(error) });
@@ -286,9 +288,10 @@ function argumentsBesideArgs(toolName: string, body: Record<string, unknown>): R
 }
 
 router.post('/tools/:name/call', async (req: Request, res: Response) => {
+  const body = (req.body && typeof req.body === 'object') ? req.body : {};
+  let args: Record<string, unknown> = {};
   try {
-    const body = (req.body && typeof req.body === 'object') ? req.body : {};
-    const args = { ...argumentsBesideArgs(req.params.name, body), ...(body.args && typeof body.args === 'object' ? body.args : {}) };
+    args = { ...argumentsBesideArgs(req.params.name, body), ...(body.args && typeof body.args === 'object' ? body.args : {}) };
     let databricks = false;
     const result = await handleMetaToolkitCall({
       authorization: req.headers.authorization,
@@ -302,7 +305,7 @@ router.post('/tools/:name/call', async (req: Request, res: Response) => {
     const next = zomaNextStep(req.params.name, args, result, { databricks });
     return res.json({ result, ...(next ? { next_step: next } : {}) });
   } catch (error) {
-    return sendMetaToolkitError(res, error);
+    return sendMetaToolkitError(res, error, args);
   }
 });
 
@@ -490,6 +493,11 @@ router.post('/mcp', async (req: Request, res: Response) => {
           }
           // A refusal is a tool-level failure the model should see, not a transport error.
           if (error instanceof MetaToolkitRefusal) {
+            const retry = refusalRetryMarker(error);
+            if (retry) {
+              const failure = { success: false, message: toZomaVoice(error.message), ...retry };
+              return rpcResult(res, id, { content: toolResultContent(failure, retryNextStep(retry, callArgs)), structuredContent: failure, isError: true });
+            }
             return rpcResult(res, id, { content: toolResultContent(error.message, zomaErrorNextStep(error.message)), isError: true });
           }
           throw error;

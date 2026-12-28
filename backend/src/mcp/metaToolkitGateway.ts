@@ -12,7 +12,7 @@
  * Storage: reuses agent API keys, MCP OAuth tokens, connected accounts and MCP usage events
  * only. No new table, key or persistence model (data-plane gate respected).
  */
-import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, metaGraphCode, redactMetaToken } from '../utils/metaReadErrorClass';
+import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, metaGraphCode } from '../utils/metaReadErrorClass';
 import { noteMetaLoginGone } from './metaLogin';
 import { describeMetaError, metaErrorFields, metaFailureReason, noAnswerInReadResult, noAnswerReason, readableReadFailure } from '../utils/metaErrorDetail';
 import { META_LIMITED_STATUS, metaToolkitLimit, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
@@ -27,6 +27,8 @@ import { failedCallReason, previewMismatchReason, unconfirmedReason } from './zo
 import { assertMetaToolkitV1Call, executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
 import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall, withMetaReadIds } from './zomaSplitAdsTools';
 import { isSignalsRead } from './metaToolkitSignals';
+import { refusalRetryMarker, withRetryMarker } from './zomaRetryable';
+import { redactCredentials } from '../utils/redactCredentials';
 import { RateLimiter } from '../middleware/rateLimiter';
 import { effectiveApiKeyScopes, findScopeDenial } from './server/apiKeyScopes';
 import { AUDIENCE_TOOL_NAME, isAudienceWriteRequest, isZomaTool, linkedInAdsOfferedTo, xAdsToolkitEnabled, youtubeAdsToolkitEnabled } from './zomaToolDefinitions';
@@ -530,7 +532,7 @@ export function stripCredentials<T>(value: T, depth = 0, failed = false): T {
   // names and links, and a token-shaped pattern there rewrote "EAABlackFriday2026Retargeting".
   if (typeof value === 'string') {
     const scrubbed = value.replace(TOKEN_IN_URL, '$1[redacted]');
-    return (failed ? redactMetaToken(scrubbed) : scrubbed) as unknown as T;
+    return (failed ? redactCredentials(scrubbed) : scrubbed) as unknown as T;
   }
   if (depth > 12 || value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map((v) => stripCredentials(v, depth + 1, failed)) as unknown as T;
@@ -603,7 +605,7 @@ export async function handleAuthenticatedMetaToolkitCall(
       throw await reconnectRefusal();
     }
     // The change review (sealed into approval_url above) and the cannot-raise-spend mark are Zoma's own; no agent receives them.
-    return withoutPreviewInternals(result);
+    return withRetryMarker(withoutPreviewInternals(result));
   } catch (raw) {
     // A catalog tool on a Meta connection that did not grant the catalog permissions: say how to fix it
     // (reconnect and approve) instead of passing on Meta's raw "(#100) Requires business_management permission".
@@ -619,7 +621,7 @@ export async function handleAuthenticatedMetaToolkitCall(
     // result carrying the reason. Nothing is loosened: the call was still refused or failed, and it is not
     // metered (ENG-2747).
     if (caller.databricksOrigin && isReadableFailure(error)) {
-      return { success: false, message: error.message };
+      return { success: false, message: error.message, ...(error instanceof MetaToolkitRefusal ? refusalRetryMarker(error) : {}) };
     }
     throw error;
   }
