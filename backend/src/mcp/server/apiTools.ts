@@ -17,7 +17,7 @@ import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
 import { KB_WRITE_REQUEST_REF_MAX_CHARS, runGatedKbWrite } from './kbWriteGate';
 import { API_KEY_SCOPE_KNOWLEDGE_DELETE, API_KEY_SCOPE_KNOWLEDGE_WRITE, KNOWLEDGE_API_KEY_SCOPES } from './apiKeyScopes';
-import { sendEmmaTurn } from './emmaTurnCall';
+import { requireTurnText, sendEmmaTurn } from './emmaTurnCall';
 import { sessionForExternalAgent } from './sessionForAgent';
 import { PUBLIC_NODE_BUDGET, publicNodeCount } from './publicResponseSanitizer';
 import './adminLookupTools';
@@ -245,6 +245,8 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    // An image may come with only spaces: the route needs some text to accept it.
+    if (!args.media_urls?.length) requireTurnText('emma_send_message', 'message', args.message);
     const body: any = {
       sessionId: args.session_id,
       userMessage: args.message,
@@ -422,7 +424,8 @@ mcpToolRegistry.register({
       // Terminal means the request ended, not that all detached or continuation work did.
       completion_confirmed: run !== null && run.status !== 'running' &&
         !['detached_still_building', 'timeout_partial_media', 'timeout_partial_work'].includes(run.finishReason ?? '') &&
-        data?.pendingUserQuestion?.status !== 'awaiting' && data?.pendingWorkPlanInput?.status !== 'awaiting',
+        data?.pendingUserQuestion?.status !== 'awaiting' && data?.pendingApprovalDeck?.status !== 'awaiting' &&
+        data?.pendingWorkPlanInput?.status !== 'awaiting',
     };
     return jsonResult(context?.externalMcp ? sessionForExternalAgent(answer) : answer);
   }
@@ -1943,7 +1946,10 @@ mcpToolRegistry.register({
           },
           description: 'Array of filter conditions'
         },
+        // ENG-3876: the texts are the ones Emma's own search_leads and get_leads have.
+        search: { type: 'string', description: 'Optional keyword search across all fields (name, email, company, title, notes, custom fields, etc.). Applied in addition to filters (AND logic).' },
         limit: { type: 'number', description: 'Max results (default 20, max 50)' },
+        cursor: { type: 'string', description: 'Pagination cursor returned as next_cursor from a previous call. Pass this to retrieve the next page of results.' },
         client_id: CLIENT_ID_SCHEMA_PROPERTY
       },
       required: ['list_id', 'filters']
@@ -1953,7 +1959,7 @@ mcpToolRegistry.register({
   execute: async (args: any, context: any) => {
     const data = await mcpFetch({
       method: 'POST', path: '/api/emma/search-leads', context: await resolveClientScopedContext(context, args.client_id, 'search_leads'),
-      body: { list_id: args.list_id, filters: args.filters, limit: args.limit }
+      body: { list_id: args.list_id, filters: args.filters, limit: args.limit, search: args.search, cursor: args.cursor }
     });
     return jsonResult(data);
   }

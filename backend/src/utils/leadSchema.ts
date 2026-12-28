@@ -16,6 +16,9 @@ import type { AttributionTouch } from '../types/attribution';
 /** What search_leads understands (leadMatchesSearchAndFilters). ENG-3866: any other operator matched no lead, so the answer was "Found 0". */
 export const LEAD_FILTER_OPERATORS = ['equals', 'contains', 'starts_with', 'greater_than', 'less_than', 'not_equals', 'is_empty', 'is_not_empty', 'ilike', 'in', 'not_in'];
 
+/** What delete_leads_by_filter takes. Without not_in: an empty list there matches every lead. */
+export const LEAD_DELETE_FILTER_OPERATORS = ['equals', 'not_equals', 'contains', 'starts_with', 'is_empty', 'is_not_empty', 'greater_than', 'less_than'];
+
 export type LeadPriority = 'Low' | 'Medium' | 'High';
 
 /**
