@@ -364,6 +364,34 @@ describe('ACTIVATE and PAUSE are their own previews', () => {
     await expect(executeLinkedInAdsWrite('u1', { entity_type: 'CAMPAIGN', action: 'UPDATE', campaign_id: '81123', end_time: '2027-01-01T00:00:00Z' }, session(), deps(li))).rejects.toThrow(/needs start_time too/);
   });
 
+  // ENG-3901: LinkedIn's stored end is sent along with a new start, so the two are compared.
+  it.each([
+    ['UPDATE', { action: 'UPDATE' }],
+    ['ACTIVATE', { action: 'ACTIVATE' }],
+  ])('%s with a new start at or after the stored end is refused before the preview', async (_what, op) => {
+    const li = fakeLinkedIn();
+    const end = Date.parse('2027-01-10T09:00:00Z');
+    li.campaigns['81123'].runSchedule.end = end;
+    const args = { entity_type: 'CAMPAIGN', campaign_id: '81123', ...op };
+    for (const start_time of ['2027-01-15T09:00:00Z', '2027-01-10T09:00:00Z']) {
+      await expect(executeLinkedInAdsWrite('u1', { ...args, start_time }, session(), deps(li))).rejects.toThrow('end_time must be after start_time.');
+    }
+    expect(li.mutations()).toBe(0);
+    const { result } = await twoStep({ ...args, start_time: '2027-01-09T09:00:00Z' }, deps(li));
+    expect(result.verification).toBe('CONFIRMED');
+    expect(li.campaigns['81123'].runSchedule.end).toBe(end);
+    // A campaign that can't be changed at all still says so first.
+    li.campaigns['81123'].status = 'COMPLETED';
+    await expect(executeLinkedInAdsWrite('u1', { ...args, start_time: '2027-01-15T09:00:00Z' }, session(), deps(li))).rejects.toThrow(/is COMPLETED and cannot be/);
+  });
+
+  it('UPDATE with a new start after the stored end works when it also sends a later end', async () => {
+    const li = fakeLinkedIn();
+    li.campaigns['81123'].runSchedule.end = Date.parse('2027-01-10T09:00:00Z');
+    const { result } = await twoStep({ entity_type: 'CAMPAIGN', action: 'UPDATE', campaign_id: '81123', start_time: '2027-01-15T09:00:00Z', end_time: '2027-02-15T09:00:00Z' }, deps(li));
+    expect(result.verification).toBe('CONFIRMED');
+  });
+
   it('ACTIVATE is a publish write for the paywall; a create is not', () => {
     expect(isZomaPublishWrite('linkedin_ads', { entity_type: 'CAMPAIGN', action: 'ACTIVATE' })).toBe(true);
     expect(isZomaPublishWrite('linkedin_ads', { entity_type: 'CAMPAIGN', action: 'CREATE' })).toBe(false);

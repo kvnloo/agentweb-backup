@@ -1,3 +1,52 @@
+## ENG-3931: every campaign of a study cell counts, not only the first 25 (2026-12-28)
+
+Meta returns 25 entries of a nested list unless the request sets a limit. The check for campaigns that are already in a study (`campaignsInStudies` in `mcp/metaToolkitExperimentWrites.ts`) and the two experiment get tools (`EXPERIMENT_FIELDS.detail` in `mcp/metaToolkitExperiments.ts`) set none, so from the 26th campaign of a cell on, a campaign counted as free for a new test. Both now ask for 500, like the check after a create.
+
+## ENG-3930: an X line item gets all of its targeting when there are more than 500 values (2026-12-28)
+
+X refuses a targeting batch of more than 500 values, and Zoma sent all of them in one request (up to 2,200), so the new line item stayed without targeting. `executeXAdsWrite` in `mcp/xAdsToolkitWrites.ts` now sends batches of 500 and stops at the first one that fails. The check afterwards reads up to 5,000 values instead of 1,000. When a later batch is refused, `targeting_error` is X's own reason and `missing_targeting` lists what is not set.
+
+## ENG-3928: Emma's LinkedIn Ads tools fail when LinkedIn's answer can't be read (2026-12-28)
+
+When LinkedIn answered 200 without a list (an empty body, an HTML page), `call_linkedin_marketing_api` returned an empty list, so Emma could tell a customer they have no campaigns. `linkedInElements` in `emma/impl/adsApis.ts` now treats such an answer as a failed read, with the error each read already had. It covers the six lists, ESTIMATE_REACH, the insights read, and the read routes that use the same functions. A real empty list is still an empty answer.
+
+## ENG-3927: a stuck measurement report no longer holds back the weekly Zoma email (2026-12-28)
+
+A customer with an active measurement-report schedule does not get the weekly email. When that report could not be built, for example because the Meta login was revoked, the schedule stayed active and due, so the customer got neither email. `hasActiveReportSchedule` now ignores a schedule that is more than one day overdue. The schedule itself does not change.
+
+## ENG-3926: the weekly email counts a stopped ad account in last week's total (2026-12-28)
+
+The email adds up the ad accounts of one platform, but an account that delivered last week and not this week was left out of both weeks. The change against last week was then wrong. Its totals of last week are now added when another account in the same currency delivered this week. This week's numbers do not change.
+
+## ENG-3925: the YouTube report totals cover every row (2026-12-28)
+
+`youtube_ads_read` REPORT asked Google for at most 200 rows and added up only those, so `totals` was too low for an account with more. The query has no limit now: the totals use every row, and the answer lists the 200 biggest spenders with `truncated: true` when more exist.
+
+## ENG-3924: the weekly Zoma email names LinkedIn campaigns that ended (2026-12-28)
+
+The names of the top 3 LinkedIn campaigns come from LinkedIn's campaign list, whose default statuses leave out completed and canceled campaigns. Such a campaign was listed as "Campaign 123456". The email now reads those two statuses as well, in a separate call, so a refusal costs only their names.
+
+## ENG-3923: zoma_measurement_report checks archived campaigns and ads (2026-12-28)
+
+Meta leaves archived and deleted objects out of a list filtered by id, unless the filter names their status. The measurement report therefore said the objective and start date of an archived campaign that spent "could not be checked", and missed a website link on an archived ad. Both reads now ask for those statuses. The report never advises more budget for, or pausing, an archived or deleted campaign; when such a campaign has the lowest or highest cost per conversion, no other campaign is named in its place.
+
+## ENG-3922: zoma_ads_report counts archived campaigns named in campaign_ids (2026-12-27)
+
+Meta leaves archived objects out of an insights read that has a filter, unless the filter names their status. `zoma_ads_report` filtered by `campaign.id` only, so an archived campaign that spent came back as "No delivery in this range". The filter now names every campaign status. Without `campaign_ids` there is still no filter.
+
+## ENG-3919: get_meta_ads_metrics counts archived campaigns, and its top 10 is sorted by spend (2026-12-27)
+
+Meta leaves archived objects out of its lists, and also out of an insights read that has a filter, unless the filter names their status. So their spend was missing from the totals. The insights reads now ask for every status, and an object that is only in the insights joins the list with the name its row gives. The two "Top 10 by Spend" tables took the first ten rows in Meta's order; they are now sorted.
+
+## ENG-3917: zoma_ads_report counts Schedule, Contact, Subscribe and a pixel's own events (2026-12-27)
+
+Meta lists these only under the insights field `conversions`, not `actions`, so a report with such a `conversion_event` said 0 conversions, and a pixel event with capitals or spaces was refused. The report now also reads `conversions` when a `conversion_event` is given, and counts there only if no row has the event under `actions`. Without `conversion_event` nothing changes.
+
+## ENG-3055: ads_pixel_parameter_read is marked not applicable in the Zoma parity matrix (2026-12-27)
+
+- No tool is added. Meta's docs list `GET /{pixel id}/extractors`, but Meta refused it with error 100 on two of our own pixels (v25.0, v23.0, v21.0). `event_rules` works on both.
+- Worth another try if our Meta app gets more access. The unmerged tool is in the history of PR #4101.
+
 ## ENG-3920: A pixel is called not firing only after two empty stats answers (2026-12-27)
 
 - When a pixel's `last_fired_time` is old, Zoma counts its events of the last 24 hours. Meta sometimes answers with none although there were some, and `meta_event_source_get_health` and `meta_event_source_get_recommendations` then called a firing pixel not firing. An empty answer is now read once more. The texts are the same.

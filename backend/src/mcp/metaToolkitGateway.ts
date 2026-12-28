@@ -432,7 +432,7 @@ class AccountSpendUnknown extends Error {}
 async function defaultAccountSpend(account: ConnectedAccount, accountId: string): Promise<number | AccountSpend> {
   const token = (account.config as any)?.access_token;
   if (!token) return 0;
-  const url = `https://graph.facebook.com/v21.0/act_${accountId}/insights?fields=spend,account_currency&date_preset=last_30d&access_token=${encodeURIComponent(token)}`;
+  const url = `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}/act_${accountId}/insights?fields=spend,account_currency&date_preset=last_30d&access_token=${encodeURIComponent(token)}`;
   let res: Response;
   let body: any;
   try {
