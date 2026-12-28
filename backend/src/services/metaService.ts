@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import { parseBusinessUseCaseUsage, type CapiUsage } from '../utils/metaBusinessUsage';
 export { parseBusinessUseCaseUsage, type CapiUsage } from '../utils/metaBusinessUsage';
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
@@ -15,6 +16,14 @@ import { getMetaCredentials } from '../utils/secretsManager';
 import { errorWithReadReason, markUnreadableMetaAnswer, metaErrorFields, UNREADABLE_ANSWER_TEXT } from '../utils/metaErrorDetail';
 import { classifyMetaReadFailure, metaErrorForLog, redactMetaToken } from '../utils/metaReadErrorClass';
 import { buildUtmSpec, readUtmKeys, utmQueryString, mergeUtmIntoQueryString, utmKeysInQueryString } from '../utils/adUtm';
+
+/** ENG-3961: set while `checkOnly` runs, so real calls running at the same time are not affected. */
+const checkingOnly = new AsyncLocalStorage<true>();
+
+/** Thrown under `checkOnly` once Meta has accepted the request: nothing was created, so there is no result to go on with. */
+class MetaCheckAccepted extends Error {
+  readonly isMetaCheckAccepted = true;
+}
 
 /** One conversion for agent major-unit inputs and Meta minor-unit read-backs. */
 export function normalizeMetaMoney(value: unknown, currency: unknown, unit: 'major' | 'minor' = 'major') {
@@ -365,12 +374,29 @@ export class MetaService {
     const call = api?.call?.bind(api);
     if (call) {
       api.call = async (method: string, ...rest: unknown[]) => {
+        if (checkingOnly.getStore() && method !== 'GET') {
+          const [path, params, ...others] = rest;
+          // Only these creates know validate_only. Anywhere else Meta could ignore it and carry the change out.
+          if (method !== 'POST' || !Array.isArray(path) || !/^act_\d+\/(campaigns|adsets|ads)$/.test(path.join('/'))) {
+            throw new Error('Meta cannot check this request without carrying it out, so it was not sent.');
+          }
+          await call(method, path, { ...(params as object), execution_options: ['validate_only'] }, ...others);
+          throw new MetaCheckAccepted('Meta accepted the request when checking it. Nothing was created.');
+        }
         const answer = await call(method, ...rest);
         if (method === 'GET' && (!answer || typeof answer !== 'object')) throw new Error(`${UNREADABLE_ANSWER_TEXT}: it is not valid JSON`);
         return answer;
       };
     }
     return api;
+  }
+
+  /**
+   * ENG-3961: runs the create of a campaign, ad set or ad with its request sent as `validate_only`, so Meta checks the
+   * exact request and creates nothing. Rejects with `isMetaCheckAccepted` when Meta accepts it.
+   */
+  checkOnly<T>(create: () => Promise<T>): Promise<T> {
+    return MetaService.withReadDeadline(() => checkingOnly.run(true, create), 'check of a new object');
   }
 
   private log(message: string, data?: any) {
@@ -438,6 +464,7 @@ export class MetaService {
    * Handle SDK errors
    */
   private handleError(error: any, context?: string): void {
+    if (error?.isMetaCheckAccepted) throw error;
     markUnreadableMetaAnswer(error);
     if (context) {
       console.error(`[MetaAdsError] --- START ERROR LOG ---`);

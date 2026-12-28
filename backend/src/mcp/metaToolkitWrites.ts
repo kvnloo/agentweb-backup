@@ -14,6 +14,7 @@
  *   1. Call without `confirm` → full guard run, nothing sent to Meta, returns a PREVIEW and a
  *      single-use `preview_token` (HMAC over the user, the exact arguments, and what the
  *      preview showed: target summary, money echo, budget-anomaly verdict; 15 min TTL).
+ *      Meta first checks a CREATE with validate_only (ENG-3961): nothing is created, and what it refuses gets no preview.
  *   2. Same call with `confirm: true` + that token → the guards and preview are recomputed;
  *      the token must match the fresh preview, so changed arguments or changed Meta state
  *      cannot ride an old approval. Then the write is dispatched exactly like an approved
@@ -124,6 +125,8 @@ export interface MetaToolkitWriteDeps {
    * the gate with no waiver, so a block still stops the launch.
    */
   trackingCheck?: (userId: string, dispatch: any) => Promise<{ gated: boolean; proceed: boolean; reason?: string; notes: string[] }>;
+  /** ENG-3961: Meta's own check of a CREATE (nothing is created). Returns the failed result when Meta refuses; no clear answer → undefined. */
+  createCheck?: (userId: string, dispatch: any) => Promise<any>;
   /** ENG-3267: shadow-only risk telemetry on PREVIEW. Never affects the response. */
   shadowClassify?: (change: CampaignChange, classification: CampaignChangeClassification) => void | Promise<void>;
 }
@@ -200,6 +203,7 @@ const defaultDeps: MetaToolkitWriteDeps = {
   assertCreativeOwned: async (userId, accountId, creativeId) => (await ams()).assertToolkitMetaCreativeOwned(userId, accountId, creativeId),
   conversionLookup: async (userId, accountId) => (await ams()).toolkitMetaConversionLookup(userId, accountId),
   trackingCheck: async (userId, d) => (await ams()).toolkitMetaTrackingCheck(userId, d),
+  createCheck: async (userId, d) => (await ams()).toolkitMetaCreateCheck(userId, d),
   // Zoma-token callers: the zoma state claim routes the Meta callback back to Zoma's pages.
   connectLink: async (userId) =>
     (await import('../services/metaConnectUrl')).buildMetaConnectUrl(userId, 'marketing', (await import('./zomaSetupLinks')).zomaMcpStateClaims('meta')),
@@ -695,7 +699,11 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   } catch {
     cannotRise = false;
   }
-  const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText, review, spendCannotRise: cannotRise });
+  const freshPreview = async () => {
+    const refusal = action === 'CREATE' ? await deps.createCheck?.(userId, dispatchCall) : undefined;
+    if (refusal) throw new MetaToolkitRefusal(`Meta rejected this request when checking it: ${errorText(refusal).replace(/\.$/, '')}. Nothing was created. Fix this and run the preview again.`, metaFailureReason(refusal));
+    return previewResponse({ secret, userId, now, fingerprint, preview: previewText, review, spendCannotRise: cannotRise });
+  };
 
   if (confirm !== true) {
     // Shadow mode (ENG-3267): no standing authorization is passed; classification is telemetry only.
@@ -716,7 +724,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
 
   if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
     return {
-      ...freshPreview(),
+      ...(await freshPreview()),
       status: 'PREVIEW_MISMATCH',
       note: 'The confirmation did not match a current preview (missing, expired, or the arguments or Meta state changed). Nothing was sent. Show this new preview and get approval again.',
     };

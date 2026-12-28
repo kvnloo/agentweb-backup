@@ -13154,7 +13154,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         error: 'SPEND_CAP_UNCONFIRMED',
       };
     } catch (error: any) {
-      if (error.isMetaAuthError) throw error;
+      if (error.isMetaAuthError || error.isMetaCheckAccepted) throw error;
       console.error('AgentMode: Error creating Meta ad campaign:', metaErrorForLog(error));
       return {
         success: false,
@@ -13365,7 +13365,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
 
       return { ...base, readBack, readBackVerified: true, readBackMismatches };
     } catch (error: any) {
-      if (error.isMetaAuthError) throw error;
+      if (error.isMetaAuthError || error.isMetaCheckAccepted) throw error;
       console.error('AgentMode: Error creating Meta ad set:', metaErrorForLog(error));
       return {
         success: false,
@@ -13698,7 +13698,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         ad: ad
       };
     } catch (error: any) {
-      if (error.isMetaAuthError) throw error;
+      if (error.isMetaAuthError || error.isMetaCheckAccepted) throw error;
       console.error('AgentMode: Error creating Meta ad:', metaErrorForLog(error));
       return {
         success: false,
@@ -16086,6 +16086,29 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       dispatch.campaign_id, dispatch.ad_set_id, dispatch.ad_id, dispatch.params, waiverApproved, undefined,
     );
     return { result, createdId: AgentModeService.extractDispatchedObjectId(result) };
+  }
+
+  /**
+   * ENG-3961: lets Meta check the create an approval would send (validate_only, nothing is created) and returns the
+   * failed result when Meta calls the request invalid. Undefined when Meta accepts it, or gave no clear answer.
+   * Calls the create itself, not dispatchAuthorizedMetaWrite, so a check uses none of the rate shaper's write slots.
+   */
+  public async toolkitMetaCreateCheck(
+    userId: string,
+    dispatch: { entity_type: string; account_id: string; resolvedAccountId?: string; campaign_id?: string; ad_set_id?: string; params: any },
+  ): Promise<MetaApiResult | undefined> {
+    const account_id = dispatch.resolvedAccountId || dispatch.account_id;
+    // A copy: the create fills in defaults on what it gets.
+    const params = structuredClone(dispatch.params ?? {});
+    try {
+      const result = await metaService.checkOnly<any>(() =>
+        dispatch.entity_type === 'CAMPAIGN' ? this.createMetaAdsCampaign(userId, { ...params, account_id })
+          : dispatch.entity_type === 'AD_SET' ? this.createMetaAdsAdSet(userId, { ...params, account_id, campaign_id: dispatch.campaign_id })
+            : this.createMetaAdsAd(userId, { ...params, account_id, adset_id: dispatch.ad_set_id }));
+      return result?.details?.classification === 'VALIDATION_ERROR' ? result : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
