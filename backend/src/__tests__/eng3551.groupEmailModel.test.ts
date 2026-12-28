@@ -23,7 +23,7 @@ jest.mock('aws-sdk', () => {
 });
 
 jest.mock('../services/db', () => ({
-  crmDb: { getLeadListById: jest.fn(), getLeadsByListId: jest.fn(), findAllLeadsByEmail: jest.fn().mockResolvedValue([]) },
+  crmDb: { getLeadListById: jest.fn(), getLeadById: jest.fn(), getLeadsByListId: jest.fn(), findAllLeadsByEmail: jest.fn().mockResolvedValue([]) },
   taskDb: { getTaskById: jest.fn() },
   subscriberDb: { getAllTaskSubscribers: jest.fn() },
   userDb: { getUserById: jest.fn().mockResolvedValue({ userId: 'owner', emailDomains: [{ domain: 'test.com' }] }) },
@@ -191,6 +191,13 @@ async function history(seed: number, features: Features, steps: number): Promise
     }
   };
   const peopleOf = (named: string[] | undefined) => new Set(leads.filter((l) => !named || named.includes(l.leadId)).map((l) => person(l.email)));
+  /** The answer of a send in the request, and the list page right after it, name the same people as still owed. */
+  const checkOwed = async (answer: { status: number; body: any }) => {
+    if (answer.status !== 200 || answer.body.alreadySent || !answer.body.skippedLeadIds) return;
+    const open = db.items(TABLE).filter((i) => i.configId === 'pending:current' && !i.idle && !i.backgroundRunId);
+    const owed = open.length > 0 ? open[0].skippedLeadIds : [];
+    if (answer.body.total > 0 && JSON.stringify(owed) !== JSON.stringify(answer.body.skippedLeadIds)) fail(`the answer names ${answer.body.skippedLeadIds} as still owed, the record ${owed}`);
+  };
   const checkAnswer = (body: any, answer: { status: number; body: any }) => {
     const named = body.leadIds as string[] | undefined;
     const about = peopleOf(named);
@@ -331,6 +338,7 @@ async function history(seed: number, features: Features, steps: number): Promise
         const { answer } = await send(body, user);
         checkAnswer(body, answer);
         await idle();
+        await checkOwed(answer);
       }
     }
     lookAtEmails();
