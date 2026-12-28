@@ -97,6 +97,12 @@ describe('ENG-3033 ads_boost_ig_post', () => {
     expect(deps.dispatch).not.toHaveBeenCalled();
   });
 
+  it('ENG-3950: a budget the ad set create refuses is refused before the campaign is created', async () => {
+    const { deps } = makeDeps();
+    await expect(run({ ...args, daily_budget: 0.5 }, deps)).rejects.toThrow('Not prepared, nothing was sent to Meta: Minimum budget must be at least $1.00 USD.');
+    expect(deps.dispatch).not.toHaveBeenCalled();
+  });
+
   it('AC1/AC2/AC4: confirm with the valid token creates campaign, ad set, creative and ad, all PAUSED, CONFIRMED by read-back', async () => {
     const { deps, dispatched, creatives } = makeDeps();
     const done = await confirmed(deps, { ...args, duration_days: 7 });

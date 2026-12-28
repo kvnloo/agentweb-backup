@@ -33,6 +33,7 @@
 import { getJwtSecret } from '../config/jwt';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import { isMetaAdAccount } from '../services/metaTokenRefresh';
+import { applyMetaAdSetCreateRules } from '../services/agentMode/metaAdSetCreateRules';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
@@ -469,9 +470,11 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
 
   // ENG-3733: Meta takes a budget on the campaign or on its ad sets, not both, so the create drops this one. Say so before the preview promises it.
   const ownBudget = ['daily_budget', 'lifetime_budget'].filter((f) => params[f] !== undefined && params[f] !== null);
-  if (entity === 'AD_SET' && action === 'CREATE' && ownBudget.length && args.campaign_id) {
-    const campaign = await deps.readBack(userId, accountId, 'CAMPAIGN', String(args.campaign_id)).catch(() => null);
-    if (campaign?.id === String(args.campaign_id) && (Number(campaign.daily_budget) > 0 || Number(campaign.lifetime_budget) > 0)) {
+  let campaign: Record<string, any> | null = null;
+  if (entity === 'AD_SET' && action === 'CREATE' && args.campaign_id) {
+    const read = await deps.readBack(userId, accountId, 'CAMPAIGN', String(args.campaign_id)).catch(() => null);
+    if (read?.id === String(args.campaign_id)) campaign = read;
+    if (campaign && ownBudget.length && (Number(campaign.daily_budget) > 0 || Number(campaign.lifetime_budget) > 0)) {
       throw new MetaToolkitRefusal(
         `Campaign ${args.campaign_id} has its own budget, which its ad sets share, so a new ad set there can't have ${ownBudget.join(' or ')}. ` +
           'Nothing was sent. Tell the user, then send it without that budget, or use a campaign without one.',
@@ -589,6 +592,14 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   );
   if (!preview?.awaitingUserConfirmation || !preview.metaWriteDispatch) {
     throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${errorText(preview)}`);
+  }
+  // ENG-3950: the create's own rules, on a copy because they fill in defaults. A campaign that couldn't be read is checked by the create, as before.
+  if (campaign?.objective) {
+    try {
+      applyMetaAdSetCreateRules(structuredClone(params), campaign);
+    } catch (error) {
+      throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${errorText(error)}`);
+    }
   }
   // ENG-3593: the object could be deleted. Checked after the gate, so a wrong id gets the gate's ad account message.
   // Only an activation: a user must still be able to pause a running ad while Meta's reads fail.
