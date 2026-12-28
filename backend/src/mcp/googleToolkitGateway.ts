@@ -13,6 +13,8 @@
  *      reached Google — both with platform 'google_ads'.
  */
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
+import { googleAdsFailureReason, googleAdsLimitText } from '../services/googleAdsOAuthErrors';
+import { watchChanges } from '../utils/acceptedChange';
 import type { McpAuthMethod, recordMcpWriteExecuted } from '../services/mcpUsageEventsService';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import {
@@ -95,7 +97,13 @@ export async function handleGoogleToolkitCall(
   const read = (readArgs: any) =>
     (deps.executeRead ?? executeGoogleToolkitRead)(request.toolName, readArgs, { userId: caller.userId, sessionId: request.sessionId });
   const result = write
-    ? await (deps.executeWrite ?? executeGoogleToolkitWrite)(caller.userId, args, currency)
+    ? await watchChanges((accepted) => (deps.executeWrite ?? executeGoogleToolkitWrite)(caller.userId, args, currency).catch(async (error: unknown) => {
+      // ENG-3449: a read before the change hit Google's rate limit. Nothing was sent, so it is a refusal that can be tried again.
+      const failure = googleAdsFailureReason(error);
+      if (failure.code !== 429 || accepted()) throw error;
+      await deps.meter({ success: false, ...failure });
+      throw new MetaToolkitRefusal(`Google Ads is limiting requests, so nothing was sent and nothing was changed. ${googleAdsLimitText(error)}`.trim(), failure);
+    }))
     : await noteCampaignsMissingFromDashboard(await read(args), args, read);
 
   // Same rule as Meta (ENG-2303 P4): only a write with a read-back verdict reached Google.

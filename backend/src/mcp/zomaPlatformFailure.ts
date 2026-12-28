@@ -3,6 +3,7 @@
  * text ("before Meta answered ... report it rather than retrying"), which named the wrong platform and the wrong fix.
  * Only the platform, the HTTP status and the error's class are named; the error's own text can carry internals.
  */
+import { redactCredentials } from '../utils/redactCredentials';
 import { XAdsApiError } from '../services/xAdsClient';
 import { describeMetaError, metaErrorFields } from '../utils/metaErrorDetail';
 
@@ -13,16 +14,8 @@ const PLATFORMS: ReadonlyArray<{ tool: RegExp; label: string; readTool: string }
   { tool: /^(google_ads_|call_google_ads_)/, label: 'Google Ads', readTool: 'google_ads_read' },
 ];
 
-/** Cuts anything shaped like an access token out of text a platform sent back. */
-export function redactPlatformText(text: string): string {
-  return text
-    .replace(/access_token=[^&\s"']+/gi, 'access_token=[redacted]')
-    .replace(/\bEAA[A-Za-z0-9]{20,}\b/g, '[redacted]')
-    .replace(/\bya29\.[\w-]+/g, '[redacted]')
-    .replace(/\bBearer\s+[\w.~+/=-]+/gi, 'Bearer [redacted]')
-    .trim()
-    .slice(0, 600);
-}
+/** Text a platform sent back, without credentials and shortened. */
+export const redactPlatformText = (text: string): string => redactCredentials(text).trim().slice(0, 600);
 
 function httpStatus(error: any): number | undefined {
   const status = Number(error?.response?.status ?? error?.status);
