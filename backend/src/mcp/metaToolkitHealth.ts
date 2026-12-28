@@ -66,10 +66,11 @@ export const META_HEALTH_TOOL_DEFINITIONS = [
   {
     name: 'meta_optimization_event_check',
     description:
-      'Read-only check that each ad set is optimizing for an event it actually receives. For every ad set in the account (or one campaign) it returns the ' +
-      'optimization event, the spend, and how many of those conversions Meta attributed to the ad set in the last 7 days. Warns when an ad set spent and got ' +
-      'none (wrong or broken event) or got fewer than about 50 in 7 days (too few to exit learning). Ad sets with no delivery, or optimizing for a custom ' +
-      'event, are returned as not_judged. Call before scaling spend and when results drop.',
+      'Read-only check of the event each ad set optimizes for. It reads the active ad sets of the account or of one campaign (paused and archived ones too ' +
+      'with include_inactive; the first 200 only). For each ad set it can judge, it returns the last-7-days spend and how many of those conversions Meta ' +
+      "attributed to the ad set. Warns when an ad set spent and got none, or fewer than about 50 in 7 days (Meta's guidance for leaving learning). Ad sets it " +
+      'cannot judge (no spend, no website or app conversion event such as lead-form ads, another optimization goal, a custom conversion or event, or a count it ' +
+      'cannot rely on) are returned as not_judged. Call before scaling spend and when results drop.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -257,29 +258,31 @@ export function summarizeOptimizationEvents(adSets: any[]) {
   const rows = (Array.isArray(adSets) ? adSets : []).filter((a) => a && typeof a === 'object').map((a): OptimizationEventRow => {
     const promoted = a.promoted_object && typeof a.promoted_object === 'object' ? a.promoted_object : null;
     const resolved = resolveOptimisationEvent(promoted);
+    // Meta may send the custom conversion's id with no event type, or beside a standard one (PURCHASE), whose count is of every purchase.
+    const customConversion = !!promoted?.custom_conversion_id;
     const base = {
       ad_set_id: String(a.id ?? ''),
       name: a.name,
       campaign_id: a.campaign_id,
       effective_status: a.effective_status,
       ...(a.optimization_goal ? { optimization_goal: a.optimization_goal } : {}),
-      ...(resolved.kind === 'resolved' ? { optimization_event: resolved.expectedEventName } : {}),
+      ...(resolved.kind === 'resolved' && !customConversion ? { optimization_event: resolved.expectedEventName } : {}),
       ...(promoted?.pixel_id ? { pixel_id: String(promoted.pixel_id) } : {}),
     };
     const notJudged = (note: string): OptimizationEventRow => ({ ...base, verdict: 'not_judged', note });
 
     const goal = typeof a.optimization_goal === 'string' ? a.optimization_goal.toUpperCase() : '';
-    if (goal && !CONVERSION_OPTIMIZATION_GOALS.has(goal) && resolved.kind !== 'none') {
+    if (goal && !CONVERSION_OPTIMIZATION_GOALS.has(goal) && (resolved.kind !== 'none' || customConversion)) {
       return notJudged(`Optimizes for ${goal}, not for its promoted conversion event, so that event's volume does not apply to this ad set.`);
     }
-    if (resolved.kind === 'none') return notJudged('Not optimizing for a conversion event, so there is no event volume to check.');
-    if (resolved.kind === 'ignored') {
+    if (customConversion || resolved.kind === 'ignored') {
       return notJudged('Optimizes for a custom conversion. Meta insights do not report it under a standard event, so it is not counted here; check it in Events Manager.');
     }
+    if (resolved.kind === 'none') return notJudged('This ad set has no website or app conversion event set, so this check does not count its results.');
     if (resolved.kind === 'unrecognised') return notJudged(`Optimization event type ${resolved.key} is not one this check can count.`);
     const family = resolved.custom ? undefined : INSIGHTS_FAMILY_BY_OPTIMISATION[resolved.key];
     if (!family) {
-      return notJudged(`${resolved.expectedEventName} is not reported as a standard conversion in ad-set insights, so it is not counted here; check it in Events Manager.`);
+      return notJudged(`This check does not count ${resolved.expectedEventName}; check it in Events Manager.`);
     }
     const row = Array.isArray(a.insights?.data) ? a.insights.data[0] : undefined;
     const spend = Number(row?.spend);
