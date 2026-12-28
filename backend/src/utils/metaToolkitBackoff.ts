@@ -6,8 +6,10 @@ import { parseBusinessUseCaseUsage } from './metaBusinessUsage';
 export const META_TOOLKIT_BUC_THRESHOLD_PCT = 90;
 /** Under 30 seconds, so a client that gives up at 30 still gets the answer instead of calling again (ENG-3680). */
 export const META_TOOLKIT_MAX_BACKOFF_MS = 20_000;
+/** Meta's subcode for a second edit of one campaign, ad set or ad within 30 seconds. */
+const EDITS_TOO_CLOSE_SUBCODE = 4841018;
 const context = new AsyncLocalStorage<{
-  write: boolean; writeSent?: boolean; writeAccepted?: boolean; retried: boolean; waiting?: Promise<void>; limited?: ReturnType<typeof limitedResult>; limitError?: () => Error;
+  write: boolean; resendEdit?: boolean; editResent?: boolean; writeSent?: boolean; writeAccepted?: boolean; retried: boolean; waiting?: Promise<void>; limited?: ReturnType<typeof limitedResult>; limitError?: () => Error;
   sleep: (ms: number) => Promise<void>;
 }>();
 /** Meta's HTTP status for a limited call. A symbol, so it stays out of the JSON answer the agent gets (ENG-3638). */
@@ -45,11 +47,18 @@ async function retryAllowed(headers: any, data: any, status?: number, mutating =
   }
   const limited = signal(headers, data, status);
   if (!limited) return false;
+  // ENG-3964: Zoma's own check before the preview counts as an edit, so a quick confirm can meet this limit. Meta refused the
+  // edit, so it is sent once more. No other limit on a change is: there it is not certain that nothing was changed.
+  if (mutating && state.resendEdit && !state.editResent && Number(data?.error?.code) === 613 && Number(data?.error?.error_subcode) === EDITS_TOO_CLOSE_SUBCODE) {
+    state.editResent = true;
+    await state.sleep(META_TOOLKIT_MAX_BACKOFF_MS);
+    return true;
+  }
   const write = state.write || mutating;
   // Warn only when a mutating request actually reached Meta; a throttled preview read changed nothing (ENG-3449: retryable).
   // Meta documents that limited requests fail, but a wrong "nothing was changed" would end in a second campaign.
   state.limited = state.writeSent || mutating
-    ? { ...limited, message: `${limited.message} This write was not retried and may have executed; verify its state before trying again.` }
+    ? { ...limited, message: `${limited.message} This write ${state.editResent ? '' : 'was not retried and '}may have executed; verify its state before trying again.` }
     : { ...limited, retryable: true };
   state.limitError = () => limitError(limited.message, data?.error?.code);
   if (write || (state.retried && !state.waiting)) throw state.limitError();
@@ -117,8 +126,9 @@ export function inMetaToolkitBackoffContext() { return !!context.getStore(); }
 export function metaToolkitLimit() { return context.getStore()?.limited; }
 /** ENG-3674: whether this call sent Meta a request that changes something. */
 export function metaToolkitWriteSent() { return !!context.getStore()?.writeSent; }
-export async function withMetaToolkitBackoff<T>(write: boolean, sleep: ((ms: number) => Promise<void>) | undefined, run: () => Promise<T>) {
-  const state = { write, retried: false, writeAccepted: false, sleep: sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))), limited: undefined as ReturnType<typeof limitedResult> | undefined };
+/** `resendEdit: false` for a check that nobody has to wait for (ENG-3964). */
+export async function withMetaToolkitBackoff<T>(write: boolean, sleep: ((ms: number) => Promise<void>) | undefined, run: () => Promise<T>, { resendEdit = true } = {}) {
+  const state = { write, resendEdit, retried: false, writeAccepted: false, sleep: sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))), limited: undefined as ReturnType<typeof limitedResult> | undefined };
   return context.run(state, async () => {
     // ENG-3745: when Meta accepted a change and limited what came after it, the tool's own answer names the change and its ID.
     try { const result = await run(); return state.writeAccepted ? result : state.limited ?? result; }

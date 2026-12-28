@@ -49,6 +49,12 @@ verify_setup:
     Nested values in Meta requests: the app sends some of them as JSON text, for example lookalike_spec
     when it creates an audience. Parse the text before you read a field in it. In run 3703 a check read
     the type as undefined, although the audience had been created and read back with type "similarity".
+    validate_only on Meta requests: with "execution_options": ["validate_only"] in a POST, real Meta only
+    checks the request and changes nothing (measured on a real ad account, 2026-12-28, ENG-3961 and
+    ENG-3964). In run 3886 the twin carried such requests out, so a preview seemed to edit or create an
+    object, and the confirm after it seemed to fail. Make the twin answer {"success": true} to a POST with
+    this option and leave its data alone. If you can't, report what follows from it as something you
+    couldn't test, not as a problem in the app. The option can arrive as JSON text (see above).
     There is no Postgres: check state through the API (and the logs), not SQL.
     Email addresses: the app treats test domains as unreachable (example.com/.net/.org/.edu and any
     .test, .example, .invalid or .localhost domain): such leads are skipped as "no email". Seed and

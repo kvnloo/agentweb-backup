@@ -16115,7 +16115,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     };
     try {
       // Its own backoff state: a rate limit on the check must not become the answer of the whole preview, nor the check count as a change.
-      const result = await withMetaToolkitBackoff(true, undefined, () => metaService.checkOnly<any>(write, editId));
+      const result = await withMetaToolkitBackoff(true, undefined, () => metaService.checkOnly<any>(write, editId), { resendEdit: false });
       return metaFailureReason(result).errorCode === 'meta_100' ? result : undefined;
     } catch {
       return undefined;
