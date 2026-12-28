@@ -1,3 +1,27 @@
+## ENG-3949: Delivery checks name a Google or YouTube campaign that isn't in the account (2026-12-28)
+
+`youtube_ads_read` DIAGNOSE and the Google `serving_chain` check answered "could not be verified: Campaign not returned" for a campaign that isn't in the account. Both now use the sentence of the other Google reads: "Campaign ... was not found in this Google Ads account." DIAGNOSE also reads removed campaigns, so it says that they are removed. A read that Google fails or refuses is still "could not be verified", with Google's reason.
+
+## ENG-3947: After a temporary Meta error, Zoma's next step allows one retry (2026-12-28)
+
+`zomaErrorNextStep` treated every text with a Meta code, or with "Meta refused", as a wrong value and said "Do not retry it unchanged". For Meta's codes 1 and 2, its rate limit codes, and answers that give no reason, no value is wrong. Those now get the existing general next step ("Fix what the error above names, then retry once"). The codes come from `classifyMetaReadFailure`; a message without a code is recognised by Meta's own text. Wrong values, missing permissions, expired logins and unconfirmed changes are as before.
+
+## ENG-3240: the log says how Meta reports a login without Page ids (2026-12-28)
+
+When `/me/accounts` is empty and `debug_token` has no Page id for `pages_show_list`, `getPagesFromGranularScopes` counts zero Pages. Meta's docs say `target_ids` is left out when a permission applies to all objects, so "no `target_ids`" could also mean all Pages. The backend log now says which shape Meta sent: `getPages granular fallback: no Page ids, pages_show_list has no target_ids` (or `has no usable id in target_ids`, or `is not in the grant`). It has no user, Page or token in it. How Pages are counted is unchanged.
+
+## ENG-3535: three more Zoma reads say when a campaign is not in the ad account (2026-12-22)
+
+- `call_google_ads_reporting_api` (dashboard), `meta_learning_phase` and `call_meta_ads_insights_api` now name a requested campaign of another ad account (`campaign_ids_not_in_account`, and a sentence in `message`), as ENG-3531 and ENG-3532 did for the two reports.
+- Meta insights on a campaign id returned the other account's real spend under this account's id. The numbers are still returned, with the campaign named.
+- The checks run in the Zoma gateways, because the handlers are shared with Emma. A Meta or Google check costs one extra read, and is skipped when the answer already proves the campaign is in the account.
+
+## ENG-3532: get_meta_ads_metrics says when a campaign is not in the ad account (2026-12-22)
+
+- Through Zoma, a campaign of another ad account came back as "Total Spend $0.00". The answer now names it (`campaign_ids_not_in_account`, and a sentence in `message`), using the lookup ENG-3531 added to `zoma_ads_report`.
+- The check runs in the gateway (`noteCampaignsNotInAccount`), because the handler is shared with Emma. It costs one Meta call, and only when Meta listed fewer campaigns than were asked for.
+- The check is sent once (`fetchOnce`), also for `zoma_ads_report`. When Meta's rate limit stopped only the check, the finished numbers were thrown away for a "rate limited" answer; now they come back with `campaign_ids_not_checked`.
+
 ## ENG-3941: Meta ad sets for reach and impressions without a bid cap (2026-12-28)
 
 - `META_GOAL_BID_STRATEGY_MAP` in `utils/metaConstants.ts` allowed only a bid cap or cost cap for `REACH` and `IMPRESSIONS`, and `META_GOAL_BILLING_MAP` had no `IMPRESSIONS` row. So we refused a reach ad set with Meta's default bidding, and every impressions ad set, before Meta was asked.
