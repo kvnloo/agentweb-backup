@@ -1,3 +1,0 @@
-## ENG-3932: an empty next page no longer blocks a catalog delete (2026-12-28)
-
-Meta can name a next page of a catalog list that turns out to be empty. `meta_catalog_delete` (`mcp/metaToolkitCatalogFeeds.ts`) took that as "more than 100 product sets", refused, and told the agent to repeat with `confirm_in_use=true`, which also lifts Meta's own block on live product sets. It now reads every page of product sets, so it also finds an active ad set that uses a set after the first 100. `meta_get_suggested_filter` (`mcp/metaToolkitCatalogWrites.ts`) says `more_matches` only after looking at the next page with the same filter.
