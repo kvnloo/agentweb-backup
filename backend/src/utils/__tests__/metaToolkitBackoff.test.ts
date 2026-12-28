@@ -64,11 +64,11 @@ describe('toolkit BUC bounded backoff', () => {
     const result: any = await run(true);
     expect(result).toMatchObject({ rate_limited: true }); expect(result.message).not.toContain('may have executed');
   });
-  it('says a sent write that Meta refused for its limit changed nothing', async () => {
+  it('warns that a throttled sent write may have executed', async () => {
     // ENG-3745: Meta refused it. The 200 that was here before is a change that worked.
     const adapter = async (config: any) => { throw Object.assign(new Error('Request failed with status code 400'), { config, isAxiosError: true, response: { status: 400, data: { error: { code: 17 } }, headers: { 'x-business-use-case-usage': JSON.stringify({ '1': [{ total_time: 99 }] }) } } }); };
     const result: any = await withMetaToolkitBackoff(true, sleep, async () => (await axios.post(url, {}, { adapter })).data);
-    expect(result).toMatchObject({ retryable: true, message: expect.stringContaining('nothing was changed') }); expect(sleep).not.toHaveBeenCalled();
+    expect(result.message).toContain('may have executed'); expect(sleep).not.toHaveBeenCalled();
   });
   it('applies to dedicated axios instances (lifecycle guard reads)', async () => {
     let calls = 0;

@@ -8,7 +8,7 @@
  * gets nothing appended — its whole answer is the thank-you.
  */
 import { ZOMA_NOT_INTERESTED_MESSAGE } from './zomaAdsExperience';
-import { retryNextStep, type RetryMarker } from './zomaRetryable';
+import { limitedChangeNextStep, retryNextStep, type RetryMarker } from './zomaRetryable';
 import { googleToolkitEnabled } from './zomaToolDefinitions';
 import { scheduleNoticeText, type ScheduleNotice } from './zomaReportSchedule';
 import { isFeedRuleDeleteRefusal, isZomaUnavailableRefusal } from './zomaUnavailableTools';
@@ -242,6 +242,7 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
     // have been made, so "retry once" could create a duplicate.
     if (result.verification === 'UNCONFIRMED' || result.verification === 'MISMATCH') return unconfirmedNextStep(result.verification);
     if (result.success === false && result.retryable === true) return retryNextStep(result as unknown as RetryMarker, args);
+    if (result.success === false && result.rate_limited === true) return limitedChangeNextStep(result.retry_after_seconds);
     if (result.success === false) return zomaErrorNextStep(String(result.message ?? result.error ?? ''), options);
     if (typeof result.preview_token === 'string') {
       return 'Show this preview to the user. Only after they approve it, repeat the exact same call with confirm=true and this preview_token.';

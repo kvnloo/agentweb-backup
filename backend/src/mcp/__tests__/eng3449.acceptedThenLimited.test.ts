@@ -115,26 +115,35 @@ describe('a Google budget change', () => {
   });
 });
 
-describe('a Meta creative that Meta refuses for its limit', () => {
+describe('a Meta change that is answered with the rate limit', () => {
   const graph = 'https://graph.facebook.com/v25.0/act_123';
   const creative = { entity_type: 'AD_CREATIVE', action: 'CREATE', params: { name: 'Spring' } };
-  /** The creative handler as it ends when it catches the limit itself: a plain failure without a verdict. */
-  const run = async (steps: string[]) => {
-    answer = (url) => (url.endsWith('/adimages') ? { status: 200, data: { images: {} } } : { status: 400, data: { error: { code: 17, message: 'User request limit reached' } } });
+  const limited: Answer = { status: 400, data: { error: { code: 17, message: 'User request limit reached' } } };
+  const run = async (steps: Array<[string, string]>) => {
+    answer = (url) => (url.endsWith('/adimages') ? { status: 200, data: { images: {} } } : limited);
     executeCreative.mockImplementation(async () => {
-      for (const step of steps) await axios.post(`${graph}/${step}`, {}).catch(() => undefined);
+      for (const [method, path] of steps) await axios.request({ method, url: `${graph}/${path}`, data: {} }).catch(() => undefined);
       return { success: false, status: 'FAILED', message: 'User request limit reached', errorCode: 'rate_limit', code: 400 };
     });
     return (await call('meta_ads_write', creative)).body;
   };
 
+  it('may have been made, so the next step is to look before a new preview', async () => {
+    const body = await run([['POST', 'adcreatives']]);
+    expect(body.result).toMatchObject({ success: false, rate_limited: true, retry_after_seconds: 60, message: expect.stringContaining('may have executed') });
+    expect(JSON.stringify(body)).not.toMatch(/retryable|nothing was changed/);
+    expect(body.next_step).toContain('to see whether the change was made');
+  });
+
   it('is not retryable when an image was uploaded before it', async () => {
-    const body = await run(['adimages', 'adcreatives']);
+    const body = await run([['POST', 'adimages'], ['POST', 'adcreatives']]);
     expect(body.result).toMatchObject({ success: false, status: 'FAILED' });
     expect(JSON.stringify(body)).not.toMatch(/retryable|nothing was changed/);
   });
 
-  it('is retryable when it was the only change', async () => {
-    expect((await run(['adcreatives'])).result).toMatchObject({ success: false, retryable: true });
+  it('is retryable when only a read before it was limited', async () => {
+    const body = await run([['GET', 'campaigns']]);
+    expect(body.result).toMatchObject({ rate_limited: true, retryable: true });
+    expect(body.next_step).toContain('nothing was changed');
   });
 });

@@ -115,11 +115,10 @@ describe('the backoff around a change', () => {
     expect(sleep).not.toHaveBeenCalled();
   });
 
-  it.each([[17, 400], [4, 429], [80004, 400]])('says nothing was changed, and sends once, when Meta refuses the only change with code %i (ENG-3449)', async (code, status) => {
+  it.each([[17, 400], [4, 429], [80004, 400]])('still warns, and sends once, when Meta refuses it with code %i', async (code, status) => {
     answers = [refusal(code, status)];
     const answer: any = await withMetaToolkitBackoff(true, sleep, () => change());
-    expect(answer).toMatchObject({ rate_limited: true, retryable: true, retry_after_seconds: 420, message: expect.stringContaining('nothing was changed') });
-    expect(answer.message).not.toContain('may have executed');
+    expect(answer).toMatchObject({ rate_limited: true, message: expect.stringContaining('may have executed; verify its state') });
     expect(sent).toHaveLength(1);
   });
 
@@ -127,15 +126,6 @@ describe('the backoff around a change', () => {
     answers = [{ status: 200, body: { id: '9' }, usage: 95 }, refusal(17)];
     const answer: any = await withMetaToolkitBackoff(true, sleep, async () => { await change(); return read(); });
     expect(answer.message).toContain('may have executed; verify its state');
-    expect(answer.retryable).toBeUndefined();
-    expect(sent).toHaveLength(2);
-  });
-
-  it('still warns when an earlier change got no clear answer before Meta refuses the next one (ENG-3449)', async () => {
-    answers = [{ status: 500, body: {} }, refusal(17)];
-    const answer: any = await withMetaToolkitBackoff(true, sleep, async () => { await change().catch(() => undefined); return change(); });
-    expect(answer.message).toContain('may have executed; verify its state');
-    expect(answer.retryable).toBeUndefined();
     expect(sent).toHaveLength(2);
   });
 

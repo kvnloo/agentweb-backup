@@ -42,3 +42,8 @@ export function retryNextStep(retry: RetryMarker, args: any): string {
     ? `${wait}, then call again without confirm for a new preview, and confirm it only after the user approves it. Do not retry in a loop.`
     : `${wait}, then try once more. Do not retry in a loop.`;
 }
+
+/** A change that was sent to Meta and answered with its rate limit: it may have been made, so look before trying again. */
+export function limitedChangeNextStep(seconds?: number): string {
+  return `Wait ${seconds ? `${seconds} seconds` : 'about a minute'}, then read the object, or list the campaigns, ad sets or ads for something new, to see whether the change was made. Only if it was not, call again without confirm for a new preview. Do not retry in a loop.`;
+}
