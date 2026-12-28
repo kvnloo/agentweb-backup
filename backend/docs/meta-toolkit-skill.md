@@ -64,10 +64,10 @@ Use this when the user has creatives made elsewhere (Higgsfield, Midjourney, Can
 2. **Upload to the ad account's media library** with `meta_ads_write`, `entity_type: AD_CREATIVE`:
    - Image: `action: UPLOAD_IMAGE`, `params.image_url`. This returns an `image_hash`.
    - Video: `action: UPLOAD_VIDEO`, `params.video_url`. Zoma waits for Meta to process the video and returns a `video_id` and a `thumbnail_url`. If it says `processing`, call `UPLOAD_VIDEO` again in a minute with only `params.video_id`.
-3. **Build the creative.** Call `action: CREATE` with `params`: `name`, `page_id` (from `PAGE LIST`), `body` (primary text), `title` (headline), `link_url`, an optional `call_to_action_type` (e.g. LEARN_MORE, SHOP_NOW), and the media:
+3. **Build the creative.** Call `action: CREATE` with `params`: `name`, `page_id` (from `PAGE LIST`), `body` (primary text), `title` (headline; for a carousel, only on the cards), `link_url`, `call_to_action_type` (e.g. LEARN_MORE, SHOP_NOW; required for a single video, otherwise optional), and the media:
    - Image: `image_hash`.
    - Video: `video_id`, optionally with your own thumbnail (`image_url` or `image_hash`); without one, Meta's processed thumbnail is used.
-   - Carousel: `carousel_cards` (2–10 cards, each with its own `image_hash`, `image_url` or `video_id`, plus `title` and `link_url`). No top-level image is needed.
+   - Carousel: `carousel_cards` (2–10 cards, each with its own `image_hash`, `image_url` or `video_id`, plus `title`, `link_url` and an optional `description`). Set these on each card: a top-level `title`, `description` or image beside the cards is refused.
    - Different image per placement: `placement_assets`. No top-level image is needed.
    It returns a `creative_id` once Meta reads it back (`verification: CONFIRMED`). `MISMATCH` means Meta stored something different from what was sent: do not use that creative.
 
@@ -99,7 +99,7 @@ Rules:
 
 ### Archive, delete, copy
 Pass the entity's id (`campaign_id`, `ad_set_id` or `ad_id`); same preview and approval flow as above.
-- `ARCHIVE` stops delivery and keeps the entity and its history. Prefer it over `DELETE`.
+- `ARCHIVE` stops delivery for good and keeps the entity and its history. It can't be undone. To run it again later, pause it instead.
 - `DELETE` cannot be undone. Say so to the user before asking for approval.
 - Both are refused when the entity spent in the last 24 hours (or Zoma could not check). Pause it first; only if the user explicitly accepts stopping it while it spends, repeat with `confirm_recent_spend: true` (it is part of the previewed call).
 - `COPY` duplicates the entity, always PAUSED. `params.deep_copy: true` also copies a campaign's ad sets and ads (or an ad set's ads). Put an ad set copy into another campaign with `params.campaign_id`, an ad copy into another ad set with `params.adset_id`. The result's `id` is the new copy.
