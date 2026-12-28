@@ -195,6 +195,7 @@ describe('ENG-2823 Google Ads toolkit over MCP JSON-RPC (Google faked at HTTP)',
     let biddable = true;
     mockPost.mockImplementation(async (url: string, body: any) => {
       if (url.endsWith('/campaignConversionGoals:mutate')) {
+        if (body.validateOnly === true) return { data: {} };
         expect(body.operations).toEqual([{ update: { resourceName: rn, biddable: false }, updateMask: 'biddable' }]);
         biddable = false;
         return { data: { results: [{ resourceName: rn }] } };

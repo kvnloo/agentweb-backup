@@ -1389,8 +1389,8 @@ export async function executeGoogleToolkitWrite(
     cannotRise = false;
   }
   const freshPreview = async () => {
-    const edits = validated.budgetMicros !== undefined || validated.expectedEdit || validated.expectedAdContent;
-    if (adds || validated.keywords || edits) await refuseWhatGoogleRefuses(deps, userId, validated.dispatchArgs);
+    const statusOnly = action === 'UPDATE' && validated.expectedStatus !== undefined;
+    if (action !== 'REMOVE' && !statusOnly) await refuseWhatGoogleRefuses(deps, userId, validated.dispatchArgs);
     return previewResponse({ secret, userId, now, fingerprint, preview: lines.filter(Boolean).join('\n'), spendCannotRise: cannotRise });
   };
 

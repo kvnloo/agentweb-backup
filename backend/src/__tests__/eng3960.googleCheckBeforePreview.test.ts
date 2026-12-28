@@ -17,10 +17,12 @@ const BUDGET = at('campaignBudgets/55');
 const CAMPAIGN = at('campaigns/77');
 const GROUP = at('adGroups/88');
 const AD = at('adGroupAds/88~9');
+const GOAL = at('campaignConversionGoals/77~PURCHASE~WEBSITE');
 const OBJECTS: Record<string, any> = {
   [BUDGET]: { name: 'Daily', amountMicros: 20_000_000, explicitlyShared: false, referenceCount: 0, status: 'ENABLED' },
   [CAMPAIGN]: { name: 'Search', status: 'PAUSED', budget: BUDGET, channelType: 'SEARCH' },
   [AD]: { type: 'RESPONSIVE_SEARCH_AD', status: 'PAUSED', adGroup: GROUP, finalUrls: ['https://shop.com'] },
+  [GOAL]: { campaign: CAMPAIGN, name: 'Search', category: 'PURCHASE', origin: 'WEBSITE', biddable: true },
   [GROUP]: { name: 'Group', status: 'PAUSED', campaign: CAMPAIGN },
 };
 
@@ -53,6 +55,7 @@ const CASES: Array<[string, Record<string, unknown>]> = [
   ['ad group bid', { entity_type: 'AD_GROUP', action: 'UPDATE', ad_group_resource_name: GROUP, cpc_bid: 2 }],
   ['new keyword', { entity_type: 'KEYWORD', action: 'ADD', ad_group_resource_name: GROUP, keywords: [{ text: 'zoma ads', matchType: 'BROAD' }] }],
   ['negative keyword', { entity_type: 'KEYWORD', action: 'ADD_NEGATIVE', campaign_resource_name: CAMPAIGN, keywords: [{ text: 'free', matchType: 'BROAD' }] }],
+  ['conversion goal', { entity_type: 'CAMPAIGN_CONVERSION_GOAL', action: 'UPDATE', resource_name: GOAL, biddable: false }],
   ['new search ad', { entity_type: 'AD', action: 'CREATE', ad_group_resource_name: GROUP, headlines: ['One', 'Two', 'Three'], descriptions: ['First', 'Second'], final_url: 'https://shop.com' }],
   ['search ad link', { entity_type: 'AD', action: 'UPDATE', ad_resource_name: AD, final_url: 'https://shop.com/new' }],
 ];
