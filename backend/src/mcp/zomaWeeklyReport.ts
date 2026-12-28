@@ -158,11 +158,17 @@ export interface ZomaAdsWeek extends WeekTotals {
   notIncluded?: number;
 }
 
+/** The 7 days before, of an ad account that did not deliver in the last 7. */
+export type LastWeekOnly = Pick<ZomaAdsWeek, 'currency' | 'conversionEvent'> & { totals: WeekTotals };
+
 /** What the report can say about one connected ad platform. */
 export type PlatformWeek =
   | { platform: AdPlatform; status: 'delivered'; ads: ZomaAdsWeek }
-  /** `notIncluded`: usable accounts that were not checked (beyond the per-platform limit). */
-  | { platform: AdPlatform; status: 'no_delivery'; notIncluded?: number }
+  /**
+   * `notIncluded`: usable accounts that were not checked (beyond the per-platform limit).
+   * `lastWeek`: one account that delivered only the week before, for the comparison of its platform (ENG-3926).
+   */
+  | { platform: AdPlatform; status: 'no_delivery'; notIncluded?: number; lastWeek?: LastWeekOnly }
   | { platform: AdPlatform; status: 'unreadable' }
   /** Connected, but this email cannot report the platform's numbers yet (X Ads). */
   | { platform: AdPlatform; status: 'not_reported' };
@@ -799,6 +805,13 @@ export function weekFromDaily(
   };
 }
 
+/** The answer for an account without delivery this week; it keeps last week's totals when that week had delivery. */
+function noDelivery(platform: AdPlatform, rows: DailyInputRow[], win: AdsWindows, base: Pick<ZomaAdsWeek, 'currency' | 'conversionEvent'>): PlatformWeek {
+  const totals = emptyTotals();
+  for (const r of rows) if (r.date >= win.prevSince && r.date <= win.prevUntil) addInto(totals, r);
+  return totals.spend > 0 || totals.impressions > 0 ? { platform, status: 'no_delivery', lastWeek: { ...base, totals } } : { platform, status: 'no_delivery' };
+}
+
 const sumTotals = (x: WeekTotals, y: WeekTotals): WeekTotals => ({
   spend: x.spend + y.spend, impressions: x.impressions + y.impressions, clicks: x.clicks + y.clicks, conversions: x.conversions + y.conversions,
 });
@@ -822,6 +835,16 @@ export function mergeAdsWeeks(a: ZomaAdsWeek, b: ZomaAdsWeek): ZomaAdsWeek {
 }
 
 /**
+ * ENG-3926: an account that stopped still belongs to last week's total, or the change against last week is wrong. This
+ * week's numbers stay as they are. As in mergeAdsWeeks, conversions of two different events have no common name.
+ */
+function addLastWeek(ads: ZomaAdsWeek, stopped: LastWeekOnly): ZomaAdsWeek {
+  if (!ads.previous || (stopped.currency ?? '') !== (ads.currency ?? '')) return ads;
+  const sameEvent = stopped.totals.conversions === 0 || stopped.conversionEvent === ads.conversionEvent;
+  return { ...ads, previous: sumTotals(ads.previous, stopped.totals), conversionEvent: sameEvent ? ads.conversionEvent : null };
+}
+
+/**
  * One platform's answer from all of its ad accounts that were read. "No delivery" only when every account was read and
  * none delivered; accounts in the same currency are added together (the currency with most accounts is shown); accounts
  * that are not in the numbers are counted.
@@ -840,7 +863,8 @@ export function combinePlatformWeeks(platform: AdPlatform, results: PlatformWeek
   for (const ads of delivered) groups.set(ads.currency ?? '', [...(groups.get(ads.currency ?? '') ?? []), ads]);
   // Currencies cannot be compared, so the group with the most accounts wins (a tie goes to the one listed first).
   const biggest = [...groups.values()].sort((x, y) => y.length - x.length)[0];
-  const merged = biggest.reduce((acc, w) => mergeAdsWeeks(acc, w));
+  const stopped = results.flatMap((r) => (r.status === 'no_delivery' && r.lastWeek ? [r.lastWeek] : []));
+  const merged = stopped.reduce(addLastWeek, biggest.reduce((acc, w) => mergeAdsWeeks(acc, w)));
   const notIncluded = delivered.length - biggest.length + unreadable + skipped;
   return { platform, status: 'delivered', ads: notIncluded > 0 ? { ...merged, notIncluded } : merged };
 }
@@ -859,7 +883,7 @@ async function metaWeek(account: any, accountId: string, win: AdsWindows): Promi
   const daily = await runZomaAdsDaily(account, accountId, { since: win.prevSince, until: win.until });
   const base = { currency: daily.currency, conversionEvent: daily.conversion_event };
   const week = weekFromDaily(daily.rows, win, { ...base, topCampaigns: [] });
-  if (!week) return { platform: 'meta', status: 'no_delivery' };
+  if (!week) return noDelivery('meta', daily.rows, win, base);
   // Campaign ranking is a bonus: if it cannot be read the rest of the report still goes out.
   try {
     const report = await runZomaAdsReport(account, accountId, { level: 'campaign', since: win.since, until: win.until, ...(daily.conversion_event ? { conversion_event: daily.conversion_event } : {}) });
@@ -886,8 +910,9 @@ async function googleWeek(userId: string, customerId: string, win: AdsWindows): 
     daily.push({ date, spend: num(m.costMicros ?? m.cost_micros) / 1_000_000, impressions: num(m.impressions), clicks: num(m.clicks), conversions: num(m.conversions) });
     currency = currency ?? r?.customer?.currencyCode ?? r?.customer?.currency_code;
   }
-  const week = weekFromDaily(daily, win, { currency, conversionEvent: null, topCampaigns: [] });
-  if (!week) return { platform: 'google_ads', status: 'no_delivery' };
+  const base = { currency, conversionEvent: null };
+  const week = weekFromDaily(daily, win, { ...base, topCampaigns: [] });
+  if (!week) return noDelivery('google_ads', daily, win, base);
   try {
     const camps: any[] = await googleAdsService.queryReporting(
       userId,
@@ -950,8 +975,10 @@ async function linkedInWeek(ownerUserId: string, account: any, accountId: string
   const elements = linkedInElements(r.data);
   const cfg: any = account?.config;
   const currency = typeof cfg?.currency === 'string' && cfg.currency.trim() ? cfg.currency.trim().toUpperCase() : undefined;
-  const week = weekFromDaily(linkedInDailyRows(elements), win, { currency, conversionEvent: null, topCampaigns: [] });
-  if (!week) return { platform: 'linkedin_ads', status: 'no_delivery' };
+  const daily = linkedInDailyRows(elements);
+  const base = { currency, conversionEvent: null };
+  const week = weekFromDaily(daily, win, { ...base, topCampaigns: [] });
+  if (!week) return noDelivery('linkedin_ads', daily, win, base);
   // Campaign ranking is a bonus, as for Meta and Google: if it cannot be read the rest of the report still goes out.
   try {
     const { listCampaigns } = await import('../services/linkedInAdsService');
@@ -960,8 +987,9 @@ async function linkedInWeek(ownerUserId: string, account: any, accountId: string
     const campElements = linkedInElements(camp.data);
     let names: any[] = [];
     if (campElements.length) {
-      const list = await listCampaigns(accessToken, accountId);
-      if (list.success) names = list.data?.elements ?? [];
+      // ENG-3924: the default list leaves out ended and canceled campaigns. Read on their own, so a refusal costs only their names.
+      const lists = await Promise.all([listCampaigns(accessToken, accountId), listCampaigns(accessToken, accountId, { status: 'COMPLETED,CANCELED' })]);
+      names = lists.flatMap((list) => (list.success ? list.data?.elements ?? [] : []));
     }
     week.topCampaigns = linkedInTopCampaigns(campElements, names);
   } catch (error) {

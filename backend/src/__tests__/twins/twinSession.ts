@@ -67,7 +67,85 @@ export function resolveConfigPath(): string {
  * Kept as a function so the exact copy has one source of truth (asserted in tests).
  */
 export function describeTwinSkip(): string {
-  return 'No reusable twin configured — run `npm run test:twins:setup` (needs Arga quota). Suite skipped.';
+  return 'No reusable twin configured — run `npm run test:twins:setup -- <slack|stripe>` (needs Arga quota). Suite skipped.';
+}
+
+// ---------------------------------------------------------------------------
+// Provisioning (used by the SETUP script, not the suites)
+// ---------------------------------------------------------------------------
+
+const TWIN_SERVICES: readonly TwinService[] = ['slack', 'stripe'];
+
+/** Arga's "E-commerce Checkout" scenario, which seeds both services. Arga only accepts the UUID. */
+export const DEFAULT_SCENARIO_ID = 'e4fb58e1-e5bf-5ef5-9032-35cd675e40f0';
+
+/**
+ * Read the services from the setup command, e.g. `slack` or `slack,stripe`.
+ * There is no default: the free plan allows one twin per run, so the caller picks.
+ */
+export function parseRequestedTwins(argv: string[]): TwinService[] {
+  const names = argv.flatMap((arg) => arg.split(',')).map((name) => name.trim()).filter(Boolean);
+  const unknown = names.filter((name) => !TWIN_SERVICES.includes(name as TwinService));
+  if (names.length === 0 || unknown.length > 0) {
+    throw new Error(
+      `${unknown.length > 0 ? `Unknown twin: ${unknown.join(', ')}` : 'No twin named'}. ` +
+        'Usage: npm run test:twins:setup -- slack   (or stripe; slack,stripe needs a paid Arga plan)',
+    );
+  }
+  return [...new Set(names)] as TwinService[];
+}
+
+/** Arguments for `arga previews twins provision`. */
+export function buildProvisionArgs(
+  services: TwinService[],
+  scenarioId: string,
+  ttlMinutes: string,
+): string[] {
+  return [
+    'previews', 'twins', 'provision',
+    '--twins', services.join(','),
+    '--scenario-id', scenarioId,
+    '--ttl', ttlMinutes,
+    '--wait',
+    '--timeout', '180',
+    '--json',
+  ];
+}
+
+/** Turn the provision output into the persisted config, requiring only the requested services. */
+export function parseProvisionOutput(out: string, services: TwinService[]): TwinConfig {
+  const json = JSON.parse(out);
+  if (json.status !== 'ready' || !json.run_id) {
+    throw new Error(`Twin session not ready: ${out.slice(0, 500)}`);
+  }
+
+  const twins: TwinConfig['twins'] = {};
+  for (const service of services) {
+    const twin = json.twins?.[service];
+    if (!twin?.base_url) {
+      // Names only, here and below: the output can hold the bot token or the admin token.
+      throw new Error(`Provision response missing ${service} twin base_url`);
+    }
+    twins[service] = { baseUrl: twin.base_url };
+    if (service !== 'slack') continue;
+
+    const botToken = twin.env_vars?.SLACK_BOT_TOKEN;
+    const missing = [
+      !twin.admin_url && 'admin_url',
+      !botToken && 'SLACK_BOT_TOKEN',
+      !json.proxy_token && 'proxy_token',
+    ].filter(Boolean);
+    if (missing.length > 0) {
+      throw new Error(`Provision response missing for the slack twin: ${missing.join(', ')}`);
+    }
+    twins.slack = {
+      baseUrl: twin.base_url,
+      adminUrl: twin.admin_url,
+      proxyToken: json.proxy_token,
+      botToken,
+    };
+  }
+  return { runId: json.run_id, twins };
 }
 
 // ---------------------------------------------------------------------------
@@ -194,7 +272,7 @@ export function resolveTwinSession(service: TwinService): TwinSessionResolution 
       config: null,
       skipReason:
         `Reusable twin config present but has no '${service}' twin — ` +
-        're-run `npm run test:twins:setup`. Suite skipped.',
+        `re-run \`npm run test:twins:setup -- ${service}\`. Suite skipped.`,
     };
   }
   return { config, skipReason: null };

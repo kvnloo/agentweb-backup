@@ -36,6 +36,7 @@ import { isMetaAdAccount } from '../services/metaTokenRefresh';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
+import type { LifecycleEntity } from '../services/agentMode/metaToolkitLifecycleGraph';
 import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { metaChangeReview } from './zomaChangeReview';
 import { spendCannotRise } from './zomaSpendDirection';
@@ -101,6 +102,8 @@ export interface MetaToolkitWriteDeps {
   ) => Promise<any>;
   dispatch: (userId: string, dispatch: any) => Promise<{ result: any; createdId?: string }>;
   readBack: (userId: string, accountId: string, entity: string, id: string) => Promise<Record<string, any> | null>;
+  /** ENG-3830: asked when an UPDATE target could not be read back; null = the account has no `entity` with this id. */
+  readEntity?: (userId: string, accountId: string, entity: LifecycleEntity, id: string) => Promise<unknown>;
   /** ENG-2913: throws unless the creative belongs to the selected ad account (creative ids are global). */
   assertCreativeOwned: (userId: string, accountId: string, creativeId: string) => Promise<void>;
   /** ENG-3129: one-click Meta reconnect link for the Page-access refusal. */
@@ -192,6 +195,7 @@ const defaultDeps: MetaToolkitWriteDeps = {
   preview: async (...a) => (await ams()).previewToolkitMetaWrite(...a),
   dispatch: async (userId, d) => (await ams()).dispatchToolkitConfirmedMetaWrite(userId, d),
   readBack: async (userId, accountId, entity, id) => (await ams()).readBackMetaWriteTarget(userId, accountId, entity, id),
+  readEntity: async (...a) => (await import('./metaToolkitLifecycle')).readMetaEntity(...a),
   assertCreativeOwned: async (userId, accountId, creativeId) => (await ams()).assertToolkitMetaCreativeOwned(userId, accountId, creativeId),
   conversionLookup: async (userId, accountId) => (await ams()).toolkitMetaConversionLookup(userId, accountId),
   trackingCheck: async (userId, d) => (await ams()).toolkitMetaTrackingCheck(userId, d),
@@ -488,6 +492,12 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   }
   const priorId = targetId(entity, args);
   const prior = action === 'UPDATE' && priorId ? await deps.readBack(userId, accountId, entity, priorId).catch(() => null) : null;
+  // ENG-3830: Meta would apply the change to whatever has this id, e.g. pause a whole campaign sent as an ad set. If Meta can't be read
+  // here either, the preview goes on without the current values, as before.
+  if (action === 'UPDATE' && priorId && !prior && deps.readEntity
+    && await deps.readEntity(userId, accountId, entity as LifecycleEntity, String(priorId)).catch(() => undefined) === null) {
+    throw new MetaToolkitRefusal(`${entity} ${priorId} was not found in ad account ${accountId}. Nothing was changed.`);
+  }
   const diff = action === 'UPDATE' ? fieldDiffLines(params, money.params, prior) : [];
   // ENG-2364: updateCampaign adds the no-cap bid strategy when a budget lands on a campaign
   // with no strategy; the preview names it so what is approved is what is written.

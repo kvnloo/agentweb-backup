@@ -2,6 +2,7 @@ import axios from 'axios';
 import { INTEGRATION_CONFIG } from '../config/integrations';
 import { buildUtmSpec, mergeUtmIntoUrl, readUtmKeys } from '../utils/adUtm';
 import { currentLinkedInRequestTimeout } from './linkedInRequestTimeout';
+import { canonicalTargetingFacet } from './linkedInTargetingFacets';
 
 const LI_API_BASE = 'https://api.linkedin.com';
 const LI_API_VERSION = INTEGRATION_CONFIG.linkedinAds.apiVersion;
@@ -655,7 +656,8 @@ export async function getCampaign(
 function mergeFacets(clauses: Array<Record<string, any>>): Record<string, any> {
   const merged: Record<string, any> = {};
   for (const clause of clauses) {
-    for (const [facet, values] of Object.entries(clause ?? {})) {
+    for (const [name, values] of Object.entries(clause ?? {})) {
+      const facet = canonicalTargetingFacet(name);
       merged[facet] = facet in merged ? [...new Set([].concat(merged[facet], values))] : values;
     }
   }
@@ -686,7 +688,7 @@ function buildTargetingCriteria(
   const tc: any = {
     include: {
       and: include.map(({ facet_urn, values }) => ({
-        or: { [facet_urn]: values },
+        or: { [canonicalTargetingFacet(facet_urn)]: values },
       })),
     },
   };
@@ -703,7 +705,7 @@ function normalizeOrClause(or: any): Record<string, any> {
   if (Array.isArray(or)) {
     return mergeFacets(or);
   }
-  return or;
+  return isPlainObject(or) ? mergeFacets([or]) : or;
 }
 
 function normalizeTargetingCriteria(tc: any): any {
@@ -1533,29 +1535,19 @@ export async function searchTargetingEntities(
     return { success: false, error: 'TARGETING SEARCH requires facet_urn' };
   }
 
-  // Normalize common facet URN aliases
-  const FACET_ALIASES: Record<string, string> = {
-    'urn:li:adTargetingFacet:jobTitles': 'urn:li:adTargetingFacet:titles',
-  };
-  const facetUrn = FACET_ALIASES[params.facet_urn] || params.facet_urn;
+  const facetUrn = canonicalTargetingFacet(params.facet_urn);
   const encodedFacet = encodeURIComponent(facetUrn);
   let path: string;
 
-  // These facets have predefined values and do not support q=typeahead
-  const TYPEAHEAD_UNSUPPORTED_FACETS = [
-    'urn:li:adTargetingFacet:staffCountRanges',
-    'urn:li:adTargetingFacet:seniorities',
-    'urn:li:adTargetingFacet:industries',
-    'urn:li:adTargetingFacet:functions',
-  ];
+  // Facets with a fixed list of values. LinkedIn has no text search for them, except for industries, whose list is read the same way.
+  const LISTED_FACETS = ['staffCountRanges', 'seniorities', 'industries', 'jobFunctions', 'genders', 'ageRanges', 'interfaceLocales', 'yearsOfExperienceRanges'];
+  const listed = LISTED_FACETS.includes(facetUrn.replace('urn:li:adTargetingFacet:', ''));
 
-  const supportsTypeahead = !TYPEAHEAD_UNSUPPORTED_FACETS.includes(params.facet_urn);
-
-  if (params.query && supportsTypeahead) {
+  if (params.query && !listed) {
     // Typeahead search within a facet
     path = `/rest/adTargetingEntities?q=typeahead&facet=${encodedFacet}&query=${encodeURIComponent(params.query)}&queryVersion=QUERY_USES_URNS`;
   } else {
-    // List all entities for a facet (also used for facets that don't support typeahead)
+    // List all entities for a facet
     path = `/rest/adTargetingEntities?q=adTargetingFacet&facet=${encodedFacet}&queryVersion=QUERY_USES_URNS`;
   }
 
@@ -1563,7 +1555,13 @@ export async function searchTargetingEntities(
     path += `&locale=(language:${params.locale_language},country:${params.locale_country || 'US'})`;
   }
 
-  return makeRequest('GET', path, accessToken, undefined, undefined, bounds);
+  const result = await makeRequest('GET', path, accessToken, undefined, undefined, bounds);
+  if (!params.query || !listed || !Array.isArray(result.data?.elements)) return result;
+  // ENG-3934: the search text is applied to the list here, from the start of a word, so "IT" is not found in "Quality".
+  // When no name has it, the whole list is the answer, so the caller can still pick.
+  const words = (v: unknown) => ` ${String(v ?? '').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim()}`;
+  const found = result.data.elements.filter((e: any) => words(e?.name).includes(words(params.query)));
+  return found.length ? { ...result, data: { ...result.data, elements: found } } : result;
 }
 
 export async function getAudienceCount(

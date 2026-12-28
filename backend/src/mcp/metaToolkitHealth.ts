@@ -261,6 +261,8 @@ const defaultDeps: MetaHealthDeps = {
 };
 
 const MAX_ADSETS = 200;
+/** Meta leaves archived ad sets out of a list unless they are asked for by status, so include_inactive names every status but DELETED. */
+const NOT_DELETED = ['ACTIVE', 'PAUSED', 'CAMPAIGN_PAUSED', 'ARCHIVED', 'IN_PROCESS', 'WITH_ISSUES'];
 
 export async function runMetaHealthTool(
   name: MetaHealthToolName,
@@ -300,9 +302,8 @@ export async function runMetaHealthTool(
     if (!/^\d+$/.test(campaignId)) throw new MetaToolkitRefusal('campaign_id must be a numeric Meta campaign id.');
     filtering.push({ field: 'campaign.id', operator: 'IN', value: [campaignId] });
   }
-  if (args?.include_inactive !== true) filtering.push({ field: 'effective_status', operator: 'IN', value: ['ACTIVE'] });
-  const params: Record<string, string> = { fields: ADSET_FIELDS, limit: String(MAX_ADSETS) };
-  if (filtering.length) params.filtering = JSON.stringify(filtering);
+  filtering.push({ field: 'effective_status', operator: 'IN', value: args?.include_inactive === true ? NOT_DELETED : ['ACTIVE'] });
+  const params: Record<string, string> = { fields: ADSET_FIELDS, limit: String(MAX_ADSETS), filtering: JSON.stringify(filtering) };
   const res = await read('adsets', params);
   return {
     account_id: accountId,

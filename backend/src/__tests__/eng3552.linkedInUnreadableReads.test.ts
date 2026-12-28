@@ -21,6 +21,7 @@ jest.mock('../services/linkedInAdsService', () => ({
 }));
 
 import { executeLinkedInAdsRead } from '../mcp/linkedInAdsToolkitManifest';
+import { resolveTargetingCriteria } from '../services/linkedInAdsService';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
 import { adsWindows, defaultZomaWeeklyReportDeps } from '../mcp/zomaWeeklyReport';
 
@@ -34,6 +35,8 @@ const READS: Array<[string, string, Record<string, unknown>]> = [
   ['listTargetingFacets', 'list targeting facets', { action: 'LIST_TARGETING_FACETS' }],
   ['searchTargetingEntities', 'search targeting entities', { action: 'SEARCH_TARGETING_ENTITIES', facet_urn: 'urn:li:adTargetingFacet:locations' }],
   ['getAdAnalytics', 'fetch analytics', { action: 'GET_ANALYTICS', pivot: 'CAMPAIGN', start_date: '2026-12-01', end_date: '2026-12-07' }],
+  // ENG-3905
+  ['getAudienceCount', 'estimate the audience', { action: 'ESTIMATE_AUDIENCE', targeting_include: [{ facet_urn: 'urn:li:adTargetingFacet:locations', values: ['urn:li:geo:103644278'] }] }],
 ];
 const UNREADABLE: Array<[string, unknown]> = [
   ['{}', {}],
@@ -47,7 +50,7 @@ const UNREADABLE: Array<[string, unknown]> = [
 
 const read = (method: string, args: any, data: unknown) =>
   executeLinkedInAdsRead(args, { accountId: '5001', accessToken: 'tok', currency: 'USD', freshToken: false } as any,
-    { [method]: jest.fn().mockResolvedValue({ success: true, status: 200, data }) } as any);
+    { resolveTargetingCriteria, [method]: jest.fn().mockResolvedValue({ success: true, status: 200, data }), getCampaign: jest.fn().mockResolvedValue({ success: true, status: 200, data: { id: 11 } }) } as any);
 
 describe('ENG-3552 linkedin_ads_read', () => {
   describe.each(READS)('%s', (method, what, args) => {
@@ -58,7 +61,7 @@ describe('ENG-3552 linkedin_ads_read', () => {
     });
 
     it('a real empty list is still an empty result', async () => {
-      expect(await read(method, args, { elements: [] })).toMatchObject({ success: true, data: [] });
+      expect(await read(method, args, { elements: [] })).toMatchObject(method === 'getAudienceCount' ? { success: true, audience: { elements: [] } } : { success: true, data: [] });
     });
   });
 });

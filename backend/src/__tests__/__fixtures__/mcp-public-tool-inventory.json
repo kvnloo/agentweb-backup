@@ -1423,7 +1423,7 @@
               },
               "dueDate": {
                 "type": "string",
-                "description": "Due date."
+                "description": "Due date YYYY-MM-DD"
               },
               "phase_id": {
                 "type": "string",
@@ -1448,7 +1448,7 @@
                     },
                     "dueDate": {
                       "type": "string",
-                      "description": "Due date."
+                      "description": "Due date YYYY-MM-DD"
                     }
                   },
                   "required": [
@@ -2342,7 +2342,7 @@
         "size": {
           "type": "string",
           "description": "Image size (e.g., 1024x1024, auto)",
-          "default": "auto"
+          "default": "1024x1024"
         },
         "quality": {
           "type": "string",
@@ -2364,6 +2364,10 @@
         "logo_image": {
           "type": "string",
           "description": "Logo image URL to add"
+        },
+        "confirm": {
+          "type": "boolean",
+          "description": "EDITING existing images only (when input_images is set): on the first call, omit (or false) — the tool returns the source image(s) it will edit and asks the user to confirm. Set true ONLY after the user has seen those images and approved. Ignored for text-to-image (no input_images), which never needs confirmation."
         },
         "image_model": {
           "type": "string",
@@ -5984,9 +5988,25 @@
                 "type": "string"
               },
               "operator": {
-                "type": "string"
+                "type": "string",
+                "enum": [
+                  "equals",
+                  "contains",
+                  "starts_with",
+                  "greater_than",
+                  "less_than",
+                  "not_equals",
+                  "is_empty",
+                  "is_not_empty",
+                  "ilike",
+                  "in",
+                  "not_in"
+                ],
+                "description": "Comparison operator. ilike supports SQL-style wildcards: % matches any sequence of characters, _ matches any single character (case-insensitive). Example: \"%@gmail.com\" matches any Gmail address."
               },
-              "value": {}
+              "value": {
+                "description": "The value to compare against (not required for is_empty/is_not_empty)"
+              }
             },
             "required": [
               "field",
@@ -5995,9 +6015,17 @@
           },
           "description": "Array of filter conditions"
         },
+        "search": {
+          "type": "string",
+          "description": "Optional keyword search across all fields (name, email, company, title, notes, custom fields, etc.). Applied in addition to filters (AND logic)."
+        },
         "limit": {
           "type": "number",
           "description": "Max results (default 20, max 50)"
+        },
+        "cursor": {
+          "type": "string",
+          "description": "Pagination cursor returned as next_cursor from a previous call. Pass this to retrieve the next page of results."
         },
         "client_id": {
           "type": "string",

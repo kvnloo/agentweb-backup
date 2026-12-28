@@ -141,7 +141,7 @@ beforeEach(() => {
   (linkedInAdsService.getPost as jest.Mock).mockResolvedValue({ success: true, data: { id: 'post-1', contentLandingPage: 'https://example.com/' } });
   (linkedInAdsService.listTargetingFacets as jest.Mock).mockResolvedValue({ success: true, data: { elements: [] } });
   (linkedInAdsService.searchTargetingEntities as jest.Mock).mockResolvedValue({ success: true, data: { elements: [] } });
-  (linkedInAdsService.getAudienceCount as jest.Mock).mockResolvedValue({ success: true, data: { count: 50000 } });
+  (linkedInAdsService.getAudienceCount as jest.Mock).mockResolvedValue({ success: true, data: { elements: [{ active: 40000, total: 50000 }] } });
   (linkedInAdsService.initializeImageUpload as jest.Mock).mockResolvedValue({ success: true, data: { value: { uploadUrl: 'https://upload.example.com', image: 'urn:li:image:img-1' } } });
   (linkedInAdsService.uploadImageBinary as jest.Mock).mockResolvedValue(undefined);
   (linkedInAdsService.initializeVideoUpload as jest.Mock).mockResolvedValue({ success: true, data: { uploadToken: 'tok' } });
