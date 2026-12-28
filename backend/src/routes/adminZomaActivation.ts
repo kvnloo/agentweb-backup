@@ -1,6 +1,7 @@
 import express from 'express';
 import { authenticateToken } from '../middleware/auth';
 import { isAdmin } from '../middleware/admin';
+import { isEvaluationUser } from '../services/evaluationPolicy';
 import { activationCsv, buildActivationReport, type ActivationUser } from '../services/zomaActivationEvents';
 
 export interface ProgressStore {
@@ -28,7 +29,7 @@ export function createActivationReportRouter(store?: ProgressStore) {
     } catch { return res.status(400).json({ error: 'Invalid cursor' }); }
     try {
       const db: ProgressStore = store ?? require('../services/db').userDb;
-      const page = req.query.userId ? { users: [await db.getUserById(req.query.userId as string)].filter(Boolean) as ActivationUser[], cursor: undefined } : await db.listZomaActivationUsers(cursor);
+      const page = req.query.userId ? { users: [await db.getUserById(req.query.userId as string)].filter(u => u && !isEvaluationUser(u.userId)) as ActivationUser[], cursor: undefined } : await db.listZomaActivationUsers(cursor);
       if (req.query.userId && !page.users.length) return res.status(404).json({ error: 'User not found' });
       const report = buildActivationReport(page.users, Date.now(), hours);
       const nextCursor = page.cursor ? Buffer.from(JSON.stringify(page.cursor)).toString('base64url') : null;

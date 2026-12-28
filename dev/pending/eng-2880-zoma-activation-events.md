@@ -29,7 +29,7 @@
 
 - Existing authenticateToken + isAdmin middleware, including delegated-session denial. No-store; never exposes user password/token fields.
 - Bounded 250-evaluated-user page with explicit `scope: page`, `hasMore`, `nextCursor`. `stuckByStage` is page-scoped, never mislabeled a fleet total. Follow all JSON cursors for a complete account report. CSV is also page-scoped (`X-Report-Scope: page`, `X-Next-Cursor`); concatenate data rows while retaining the header once. Specific userId uses a direct lookup instead of a scan; it cannot be combined with cursor.
-- Account lifecycle is global because signup/login are shared; Zoma engagement starts at onboarding_started. Existing accounts without events report unknown, not fake signup/activation. List scans omit deleted/sandbox principals.
+- Account lifecycle is global because signup/login are shared; Zoma engagement starts at onboarding_started. Existing accounts without events report unknown, not fake signup/activation. List scans and userId lookups omit deleted/sandbox principals (a lookup answers 404).
 - Furthest stage uses semantic ordering, not callback arrival order. Failure and return are side branches. Stuck means no forward-progress observation for the threshold (default 24h), with publication terminal. Activation means provider-confirmed ad_published **only**; signup/setup alone never count.
 - JSON includes all observed stage timestamps/error category. CSV includes all stage timestamp columns, quotes values and guards spreadsheet formulas.
 

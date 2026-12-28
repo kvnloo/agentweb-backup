@@ -70,3 +70,11 @@ it('storage failure is unavailable, not empty success', async () => {
   await call({ query: {} }, res);
   expect(res.status).toHaveBeenCalledWith(503);
 });
+it.each(['json', 'csv'])('looking up a sandbox test account answers 404 as %s, like the page scan that leaves it out', async format => {
+  const { db, call } = handler(); const res = response();
+  db.getUserById.mockResolvedValue({ ...user, userId: 'eval_sandbox-1' } as any);
+  await call({ query: { userId: 'eval_sandbox-1', format } }, res);
+  expect(res.status).toHaveBeenCalledWith(404);
+  expect(res.json).toHaveBeenCalledWith({ error: 'User not found' });
+  expect(res.send).not.toHaveBeenCalled();
+});
