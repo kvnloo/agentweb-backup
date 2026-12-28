@@ -45,10 +45,27 @@ describe('ENG-3364 audience sources: parameter validation', () => {
     expect(() => buildAudienceSpec({ type: 'website', pixel_id: '1', retention_days })).toThrow(/1 to 180/);
   });
 
-  it('website rejects empty/oversized url_contains and malformed event_name', () => {
+  it('website rejects empty/oversized url_contains', () => {
     expect(() => buildAudienceSpec({ type: 'website', pixel_id: '1', url_contains: '  ' })).toThrow(/url_contains/);
     expect(() => buildAudienceSpec({ type: 'website', pixel_id: '1', url_contains: 'a'.repeat(501) })).toThrow(/url_contains/);
-    expect(() => buildAudienceSpec({ type: 'website', pixel_id: '1', event_name: 'bad event' })).toThrow(/event_name/);
+  });
+
+  // ENG-3912: Meta allows any text as the name of a pixel's own event; "bad event" used to be refused here.
+  it.each([
+    ['Purchase', 'event Purchase'],
+    ['Schedule Demo', 'event "Schedule Demo"'],
+    ['book-demo.v2', 'event "book-demo.v2"'],
+    ['Démo réservée', 'event "Démo réservée"'],
+    ['می\u200cخواهم', 'event "می\u200cخواهم"'],
+    ['A", last 1 days', 'event "A\\", last 1 days"'],
+  ])('website sends event name %p as given', (event_name, shown) => {
+    const spec = buildAudienceSpec({ type: 'website', pixel_id: '1', event_name });
+    expect(JSON.parse(spec.createParams.rule).inclusions.rules[0].filter.filters).toEqual([{ field: 'event', operator: 'eq', value: event_name }]);
+    expect(spec.describe).toBe(`Website visitors from pixel 1: ${shown}, last 30 days.`);
+  });
+
+  it.each([[''], ['  '], ['a'.repeat(101)], ['a\nb'], ['a\u2028b'], ['a\u202eb'], [{}], [['Purchase']], [null], [7]])('website refuses event_name %j', (event_name) => {
+    expect(() => buildAudienceSpec({ type: 'website', pixel_id: '1', event_name })).toThrow(/source\.event_name must be a pixel event name/);
   });
 
   it('website normalizes into a Graph rule with defaults and no raw PII in describe', () => {

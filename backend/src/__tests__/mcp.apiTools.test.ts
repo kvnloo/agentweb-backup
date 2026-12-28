@@ -2256,6 +2256,11 @@ describe('ENG-1015 durable session polling', () => {
       .mockResolvedValueOnce({ runId: 'r1', sessionId: 's1', status: 'completed' });
     expect((await poll('r1')).completion_confirmed).toBe(false);
   });
+  it.each([['awaiting', false], ['answered', true]])('a card that is %s: confirmed %s (ENG-3898)', async (status, confirmed) => {
+    mockMcpFetch.mockResolvedValueOnce({ ...session, pendingApprovalDeck: { deckId: 'd1', status, items: [] } })
+      .mockResolvedValueOnce({ runId: 'r1', sessionId: 's1', status: 'completed' });
+    expect((await poll('r1')).completion_confirmed).toBe(confirmed);
+  });
   it('does not call a task complete while the session awaits work-plan input', async () => {
     mockMcpFetch.mockResolvedValueOnce({ ...session, pendingWorkPlanInput: { status: 'awaiting' } })
       .mockResolvedValueOnce({ runId: 'r1', sessionId: 's1', status: 'completed' });

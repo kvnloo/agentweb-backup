@@ -30,6 +30,7 @@
  * timeout or any other failure is a fixed text (502, 504, 500). Budget class: registered on the emmaApi router, after its auth and
  * token-budget middleware. A share-link visitor may run these: Emma allows them estimate-reach and get, list and search actions.
  */
+import { canonicalTargetingFacet } from '../services/linkedInTargetingFacets';
 import type { Router, Request, Response } from 'express';
 import type { AuthenticatedRequest } from '../middleware/auth';
 import type { LinkedInReadBounds } from '../emma/impl/adsApis';
@@ -209,8 +210,9 @@ function targeting(field: string, value: unknown, required: boolean): LinkedInTa
   const facets = new Set<string>();
   return value.map((clause, i) => {
     const c = onlyKeys(`${field}[${i}]`, clause, ['facet_urn', 'values']);
-    const facet = c.facet_urn;
-    if (typeof facet !== 'string' || !LINKEDIN_FACET_RE.test(facet)) bad(`${field}[${i}].facet_urn must be a facet URN such as urn:li:adTargetingFacet:locations`);
+    if (typeof c.facet_urn !== 'string' || !LINKEDIN_FACET_RE.test(c.facet_urn)) bad(`${field}[${i}].facet_urn must be a facet URN such as urn:li:adTargetingFacet:locations`);
+    // By the name that is sent, so one facet under two names is refused as given twice.
+    const facet = canonicalTargetingFacet(c.facet_urn);
     if (facets.has(facet)) bad(`${field} has the facet ${facet} twice`);
     facets.add(facet);
     const list = c.values;

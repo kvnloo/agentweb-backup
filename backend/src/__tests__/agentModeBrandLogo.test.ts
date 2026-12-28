@@ -16,6 +16,7 @@
  */
 
 jest.mock('axios');
+jest.mock('../utils/callerUrlFetch', () => require('./helpers/callerUrlFetchAxiosBridge').callerUrlFetchViaAxiosMock());
 jest.mock('../utils/s3Utils', () => ({
   uploadFileToS3WithPath: jest.fn(),
 }));
