@@ -40,6 +40,7 @@ import {
   AUDIENCES_DELETE_TOOL, AUDIENCES_READ_TOOL, AUDIENCES_WRITE_TOOL, CUSTOM_AUDIENCES_TOOL,
   META_ADS_DELETE_TOOL, META_ADS_READ_TOOL, META_ADS_WRITE_TOOL, META_MARKETING_API_TOOL, splitAdsToolDefinition,
 } from './zomaSplitAdsTools';
+import { assertCreativeListCursor, CREATIVE_LIST_AFTER_PROP } from './metaToolkitCreativeList';
 
 export const CREATIVE_UPLOAD_ACTIONS = ['UPLOAD_IMAGE', 'UPLOAD_VIDEO', 'BULK_CREATE'] as const;
 
@@ -71,7 +72,7 @@ const META_ADS_WRITE_DESCRIPTION =
   `Read ids with ${META_ADS_READ_TOOL} (PAGE LIST for page_id). To archive or delete use ${META_ADS_DELETE_TOOL}.`;
 
 const META_ADS_DELETE_DESCRIPTION =
-  'Meta (Facebook / Instagram) campaign, ad set and ad removal: ARCHIVE (stops delivery, keeps history) or DELETE (irreversible) of a CAMPAIGN, AD_SET or AD. ' +
+  'Meta (Facebook / Instagram) campaign, ad set and ad removal: ARCHIVE (keeps history) or DELETE of a CAMPAIGN, AD_SET or AD. Neither can be undone: delivery stops for good. ' +
   'Refused when the entity spent in the last 24 hours unless confirm_recent_spend=true after the user explicitly accepts it; prefer pausing first ' +
   `(${META_ADS_WRITE_TOOL} UPDATE status=PAUSED). ${PREVIEW_CONFIRM}`;
 
@@ -228,8 +229,11 @@ export function getMetaToolkitManifest(registry: McpToolRegistry = metaToolRegis
     const def = narrowDefinition(tool.definition);
     if (name !== META_MARKETING_API_TOOL) return [def];
     // ENG-3193: advertised as read / write / delete tools; the legacy name still dispatches but is not listed.
+    const read = splitAdsToolDefinition(def, META_ADS_READ_TOOL, META_ADS_READ_DESCRIPTION);
+    // ENG-3756: paging is Zoma's own, so it is not in the definition shared with Emma.
+    read.inputSchema.properties.after = { ...CREATIVE_LIST_AFTER_PROP };
     return [
-      splitAdsToolDefinition(def, META_ADS_READ_TOOL, META_ADS_READ_DESCRIPTION),
+      read,
       splitAdsToolDefinition(def, META_ADS_WRITE_TOOL, META_ADS_WRITE_DESCRIPTION, [...GUARDED_WRITE_ENTITIES, 'AD_CREATIVE']),
       splitAdsToolDefinition(def, META_ADS_DELETE_TOOL, META_ADS_DELETE_DESCRIPTION, GUARDED_WRITE_ENTITIES),
     ];
@@ -301,6 +305,7 @@ export function assertMetaToolkitV1Call(name: string, args: any): void {
     // ENG-3650: the shared handler throws a plain error for an unknown entity_type, which reads as a Zoma outage (500).
     const entities: string[] = metaToolRegistry.getTool(name)?.definition.inputSchema.properties.entity_type.enum ?? [];
     if (!entities.includes(args.entity_type)) throw new MetaToolkitRefusal(`entity_type must be one of ${entities.join(', ')}.`);
+    assertCreativeListCursor(args);
     return;
   }
   throw new MetaToolkitRefusal(`${entity} ${action} is not part of the Meta Toolkit v1 surface.`);

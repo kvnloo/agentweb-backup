@@ -231,6 +231,13 @@ const optionalIso = (v: unknown, field: string): string | undefined => {
   if (typeof v !== 'string' || !validDate(v.slice(0, 10)) || !Number.isFinite(Date.parse(v))) throw new MetaToolkitRefusal(`${field} must be an ISO 8601 date-time.`);
   return toXTime(Date.parse(v));
 };
+/** ENG-3901: the start_time and end_time of a create, as X takes them; an end that isn't after the start is refused. */
+const scheduleFields = (args: any): Record<string, string> => {
+  const start = optionalIso(args.start_time, 'start_time');
+  const end = optionalIso(args.end_time, 'end_time');
+  if (start && end && Date.parse(end) <= Date.parse(start)) throw new MetaToolkitRefusal('end_time must be after start_time.');
+  return { ...(start ? { start_time: start } : {}), ...(end ? { end_time: end } : {}) };
+};
 const stringList = (v: unknown, field: string, max: number, re: RegExp): string[] => {
   if (!Array.isArray(v) || v.length === 0 || v.length > max || !v.every((s) => typeof s === 'string' && re.test(s))) {
     throw new MetaToolkitRefusal(`${field} must be 1-${max} valid values.`);
@@ -338,10 +345,7 @@ export function validateXAdsWriteShape(args: any, currency: string, media: boole
       fields.name = requireName(args.name);
       fields.funding_instrument_id = requireId(args.funding_instrument_id, 'funding_instrument_id');
       fields.budget_optimization = 'LINE_ITEM';
-      const start = optionalIso(args.start_time, 'start_time');
-      const end = optionalIso(args.end_time, 'end_time');
-      if (start) fields.start_time = start;
-      if (end) fields.end_time = end;
+      Object.assign(fields, scheduleFields(args));
       fields.entity_status = 'PAUSED';
       return { op, parent: { kind: 'funding_instrument', id: String(fields.funding_instrument_id) }, fields, targeting: [] };
     }
@@ -374,10 +378,7 @@ export function validateXAdsWriteShape(args: any, currency: string, media: boole
       }
       // X requires start_time on line items. An explicit one is part of the previewed fields;
       // otherwise "now" is filled in at apply time (outside the preview fingerprint).
-      const liStart = optionalIso(args.start_time, 'start_time');
-      const liEnd = optionalIso(args.end_time, 'end_time');
-      if (liStart) fields.start_time = liStart;
-      if (liEnd) fields.end_time = liEnd;
+      Object.assign(fields, scheduleFields(args));
       fields.entity_status = 'PAUSED';
       const targeting: TargetingCriterion[] = [];
       const t = args.targeting;
@@ -827,7 +828,7 @@ export async function executeXAdsWrite(
     }
     if (cardUri) {
       throw new MetaToolkitRefusal(`X rejected the post, so no post was created: ${(error as Error).message}. `
-        + `An unused website card (${cardUri}) was created; it shows nowhere and spends nothing.`, xAdsFailureReason(error));
+        + `An unused website card (${cardUri}) was created; it shows nowhere and spends nothing.`, { ...xAdsFailureReason(error), partial: true });
     }
     throw new MetaToolkitRefusal(`X rejected the change, so nothing was changed: ${(error as Error).message}`, xAdsFailureReason(error));
   }
@@ -1193,7 +1194,7 @@ async function uploadXMedia(
         };
       }
       throw new MetaToolkitRefusal(`X processed the ${noun} as media_key ${mediaKey} but would not add it to the account media library: ${(error as Error).message}. `
-        + `Nothing needs uploading again; re-check later with ${recheck(mediaKey)}.`, xAdsFailureReason(error));
+        + `Nothing needs uploading again; re-check later with ${recheck(mediaKey)}.`, { ...xAdsFailureReason(error), partial: true });
     }
   }
 

@@ -1,3 +1,210 @@
+## ENG-3760: A Zoma confirm that is sent twice is billed and recorded once (2026-12-25)
+
+A client that loses an answer can send the same confirm again. The gateway (`mcp/metaToolkitGateway.ts`) now keeps the answer of each confirmed change until its preview token expires (15 minutes) and returns it to the same login repeating the same call, before any tool runs. Nothing is sent, recorded or billed a second time. This covers every ad platform. Before, a repeated pause was billed twice, a repeated archive said "already ARCHIVED" and was billed, a repeated A/B test create could say "Campaigns already in a study" although the test had just been made, and a repeated `COPY` or audience `CREATE` asked for a new preview, which made a duplicate. A refused change is not kept, and neither is the answer of a call whose tool ignores the token, such as a video check. Not covered: a repeat while the first confirm is still running, or one that reaches another server.
+
+## ENG-3674: A Meta change preview that ends in the rate limit is not billed (2026-12-24)
+
+When Meta rate limited a read that Zoma makes before a preview, the caller got the rate limit answer and no preview, but the call was billed and counted. Now it is not, and it leaves one failed-call row with `rate_limit` and Meta's HTTP status. The same goes for a boost preview and a report. A change that Meta accepted is still billed when only the check afterwards is rate limited. A confirmed archive or delete that stops at the ownership read before the change is not billed either: nothing was sent. The same goes for an archive or delete that Meta itself refuses because of the limit, as was already the case for a pause, a create and a copy.
+
+## ENG-3557: Zoma names the platform that failed, not Meta (2026-12-22)
+
+When an X, LinkedIn, Google or YouTube Ads call throws, the agent used to be told "before Meta answered ... report it
+rather than retrying". It now gets the right platform and the right next step: retry a read or a preview, check a
+confirmed change before repeating it. Meta's own text is unchanged. The text is in `backend/src/mcp/zomaPlatformFailure.ts`.
+
+## Zoma: the agent guide explains the product catalog tools (2026-12-28)
+
+`backend/docs/meta-toolkit-skill.md` (served as `/api/meta-toolkit/reference.md`) named the catalog tools but did not say how to use them. The new section sits between `zoma-catalogs` markers, so the `ZOMA_META_CATALOGS` kill switch removes it. The trap worth knowing: prices in the catalog tools are whole numbers in minor units (1299 = 12.99), while budgets are in major units (50 = 50.00).
+
+## ENG-3954: billing-summary returns an organization member's own Zoma plan (2026-12-28)
+
+`GET /api/stripe/billing-summary` answered members billed through the owner before it looked for a Zoma plan. It now returns the member's own `zomaPlan`, and still no card. A member's request can now answer 503 when Stripe can't be read.
+
+## ENG-3952: a new Meta ad set can use a radius, media market or other kind of place as its only location (2026-12-28)
+
+`createMetaAdsAdSet` refused these, although the ad set update already took most of them. Both now use `META_AD_SET_LOCATION_KINDS` in `services/agentMode/metaAdSetCreateRules.ts`. Add a kind there only after Meta has accepted it alone (`~/.agentweb-swarm/evidence/adSetLocationKinds.ts` asks with `validate_only`). On 2026-12-28 it accepted every kind on the list except `places`, for which its search returned nothing to test with.
+
+## ENG-3808: A Zoma connect link names the Zoma account before anything is connected (2026-12-28)
+
+A connect link works for whoever opens it. Someone could send theirs to another person, and that person's Meta, Google or X ad account landed on the sender's Zoma login (one Meta or Google account at once, on X all of them). Every link from an agent now ends on the page LinkedIn already had (`mcp/zomaConnectConfirm.ts`): the full email of the Zoma account, a warning, the ad accounts and Connect. Nothing is saved before that click, and nothing is exchanged when the email can't be read. X customers now choose which ad accounts to connect. The approved X login waits in memory for up to 10 minutes, so a deploy in between means asking for a new link (Google already worked like this for several accounts).
+
+The browser sign-up skips the page only in the browser that signed in. Two cookies prove it: `/activate` sets the sign-in `state`, which now carries a random part per visit, and the sign-in callback marks the browser only when it brings that same state. Skipping the page for every sign-up would have left the gap open, because a connect link can be copied out of the sign-up too.
+
+The confirm page is the answer to a callback whose code works once, so the routers keep it for 10 minutes and show it again when the person reloads (`ShownConfirmPages`). The sign-in `state` is no longer the bare device id: read it with `signInStateDevice()`, as the signup attribution (`mcp/zomaDeviceSignupAttribution.ts`) does.
+
+## ENG-3759: Excluding customers says what was changed when a later step fails (2026-12-25)
+
+`EXCLUDE_CUSTOMERS` creates a customer list, adds members and changes up to 50 ad sets in one call. When a later step threw, for example because the Meta login stopped working, the answer was only that error. It now names the list and gives one step per ad set, and the change is recorded. A `CREATE` with a customer list keeps its audience ID the same way. When Meta asks for its terms after the list was created, the answer no longer says that nothing was changed. If nothing was changed yet, the error is the same as before. When Meta refuses every ad set of an existing list, so nothing was changed, the call is a failed one: not recorded as a change and not billed. Code: `mcp/metaToolkitAudiences.ts`.
+
+## ENG-3756: Zoma lists a large account's Meta creatives in pages (2026-12-25)
+
+- `meta_ads_read` with AD_CREATIVE LIST returned every creative in one answer: 2 MB for an account with 1,590. Over 60,000 characters it now answers in pages of short rows (id, name, status, type, title), with the total and an `after` cursor for the next page. A list that fits is answered as before.
+- The paging is in `mcp/metaToolkitCreativeList.ts` and only Zoma uses it. Emma's list is unchanged.
+- Each page reads the whole library from Meta again, because Meta's own cursors can't be set to a size in characters.
+
+## ENG-3595: Zoma says that archiving a Meta campaign is final (2026-12-23)
+
+- The DELETE preview said "Archive instead if the user may want it back", but Meta never lets an archived campaign, ad set or ad run again; it can only be renamed or deleted. Both previews now say the change can't be undone and name pausing as the choice for later. The `meta_ads_delete` description says the same.
+- The pausing advice is left out when the object, or the campaign or ad set above it, is already archived or deleted. The public guide (`backend/docs/meta-toolkit-skill.md`) no longer says to prefer archiving over deleting.
+- Only the texts changed. Code: `backend/src/mcp/metaToolkitLifecycle.ts`, `backend/src/mcp/metaToolkitManifest.ts`.
+
+## ENG-3530: a boost that Meta refused is no longer counted or billed (2026-12-22)
+
+`ads_boost_ig_post` was counted as usage and billed even when Meta refused it and nothing was created. It now
+follows the same rule as every other Zoma write: a call that failed is not counted. A partly created boost and
+a preview still count.
+
+## ENG-3950: the rules for a new Meta ad set run before Zoma's preview (2026-12-28)
+
+Zoma previewed ad sets that `createMetaAdsAdSet` then refused after the approval (no budget, wrong goal, no end time and so on). The rules now live in `services/agentMode/metaAdSetCreateRules.ts`; the create and the preview both call them. Add a new rule there, not in the service. The function fills in defaults, so a caller that only checks passes a copy. `readBackMetaNode` now returns a campaign's `objective`, which the goal rule needs.
+
+## ENG-3949: Delivery checks name a Google or YouTube campaign that isn't in the account (2026-12-28)
+
+`youtube_ads_read` DIAGNOSE and the Google `serving_chain` check answered "could not be verified: Campaign not returned" for a campaign that isn't in the account. Both now use the sentence of the other Google reads: "Campaign ... was not found in this Google Ads account." DIAGNOSE also reads removed campaigns, so it says that they are removed. A read that Google fails or refuses is still "could not be verified", with Google's reason.
+
+## ENG-3947: After a temporary Meta error, Zoma's next step allows one retry (2026-12-28)
+
+`zomaErrorNextStep` treated every text with a Meta code, or with "Meta refused", as a wrong value and said "Do not retry it unchanged". For Meta's codes 1 and 2, its rate limit codes, and answers that give no reason, no value is wrong. Those now get the existing general next step ("Fix what the error above names, then retry once"). The codes come from `classifyMetaReadFailure`; a message without a code is recognised by Meta's own text. Wrong values, missing permissions, expired logins and unconfirmed changes are as before.
+
+## ENG-3240: the log says how Meta reports a login without Page ids (2026-12-28)
+
+When `/me/accounts` is empty and `debug_token` has no Page id for `pages_show_list`, `getPagesFromGranularScopes` counts zero Pages. Meta's docs say `target_ids` is left out when a permission applies to all objects, so "no `target_ids`" could also mean all Pages. The backend log now says which shape Meta sent: `getPages granular fallback: no Page ids, pages_show_list has no target_ids` (or `has no usable id in target_ids`, or `is not in the grant`). It has no user, Page or token in it. How Pages are counted is unchanged.
+
+## ENG-3535: three more Zoma reads say when a campaign is not in the ad account (2026-12-22)
+
+- `call_google_ads_reporting_api` (dashboard), `meta_learning_phase` and `call_meta_ads_insights_api` now name a requested campaign of another ad account (`campaign_ids_not_in_account`, and a sentence in `message`), as ENG-3531 and ENG-3532 did for the two reports.
+- Meta insights on a campaign id returned the other account's real spend under this account's id. The numbers are still returned, with the campaign named.
+- The checks run in the Zoma gateways, because the handlers are shared with Emma. A Meta or Google check costs one extra read, and is skipped when the answer already proves the campaign is in the account.
+
+## ENG-3532: get_meta_ads_metrics says when a campaign is not in the ad account (2026-12-22)
+
+- Through Zoma, a campaign of another ad account came back as "Total Spend $0.00". The answer now names it (`campaign_ids_not_in_account`, and a sentence in `message`), using the lookup ENG-3531 added to `zoma_ads_report`.
+- The check runs in the gateway (`noteCampaignsNotInAccount`), because the handler is shared with Emma. It costs one Meta call, and only when Meta listed fewer campaigns than were asked for.
+- The check is sent once (`fetchOnce`), also for `zoma_ads_report`. When Meta's rate limit stopped only the check, the finished numbers were thrown away for a "rate limited" answer; now they come back with `campaign_ids_not_checked`.
+
+## ENG-3941: Meta ad sets for reach and impressions without a bid cap (2026-12-28)
+
+- `META_GOAL_BID_STRATEGY_MAP` in `utils/metaConstants.ts` allowed only a bid cap or cost cap for `REACH` and `IMPRESSIONS`, and `META_GOAL_BILLING_MAP` had no `IMPRESSIONS` row. So we refused a reach ad set with Meta's default bidding, and every impressions ad set, before Meta was asked.
+- Real Meta accepted both without a cap (`validate_only`, in a traffic campaign on our own ad account; the account has no awareness campaign to try).
+- Now both goals take `LOWEST_COST_WITHOUT_CAP` as well, and `IMPRESSIONS` is billed by impressions. The sandbox's data check reads the same tables.
+
+## ENG-3937: a Meta targeting search keeps to the type that was asked for (2026-12-28)
+
+- `searchTargeting` (`services/metaService.ts`, used by Zoma's `meta_ads_read` TARGETING SEARCH and Emma's Meta tool) sent `type` and `class`. Meta's `targetingsearch` ignores both, so interests, behaviors and demographics all got the same mixed list. It reads `limit_type`.
+- Now `adinterest` sends `limit_type=interests` and `adbehavior` sends `limit_type=behaviors`. Meta has no value for demographics as a whole, so for `addemographics` the interests and behaviors are taken out of its answer.
+- For behaviors and demographics Meta still fills the list up with unrelated large groups after the matches.
+- Checked on our own ad account.
+
+## ENG-3936: Google location search gives the full name of a place (2026-12-28)
+
+`searchLocations` (`services/googleAdsService.ts`, used by Zoma's `google_ads_read` LOCATION SEARCH and Emma's Google Ads tool) dropped Google's `canonicalName`. A search for "Springfield" answered five rows that differed only in the id. Each row now has `canonicalName`, for example "Springfield,Missouri,United States". Checked on our own Google Ads account.
+
+## ENG-3935: LinkedIn analytics rows without their campaign or day (2026-12-28)
+
+- LinkedIn's adAnalytics answers only the fields in `fields`. `pivotValues` (which campaign, ad or member group a row is about) and `dateRange` are such fields, not something every row has.
+- Before: Zoma's GET_ANALYTICS with the agent's own `fields`, and Emma's insights tool by default, got rows of numbers that could not be told apart.
+- Now `getAdAnalytics` adds `pivotValues` to every request, and `dateRange` when the rows are split by day, month or year, as long as the request stays within LinkedIn's 20 fields.
+- Not tested on real LinkedIn: the AgentWeb user checked has no LinkedIn Ads login.
+
+## ENG-3934: a LinkedIn targeting search with text in a facet that is a fixed list (2026-12-28)
+
+- `searchTargetingEntities` serves Zoma (`linkedin_ads_read` SEARCH_TARGETING_ENTITIES) and Emma (TARGETING SEARCH). LinkedIn has two finders: `typeahead` searches by text, `adTargetingFacet` lists. Which facet takes which is in the "Types of Finder" table of LinkedIn's Ad Targeting page.
+- Before: for industries, job functions, seniorities and company sizes the text was dropped, and the whole list came back. Genders, age ranges, interface languages and years of experience went to `typeahead`, which LinkedIn's table does not give them.
+- Now all eight are listed, and the text is applied to the names here, from the start of a word. When no name has it, the whole list comes back, as before.
+- LinkedIn's table also gives industries `typeahead`. It is not used: we have no LinkedIn login of our own to try it with, and the list is known to work.
+- Not tested on real LinkedIn.
+
+## ENG-3933: pixel stats say has_next only when there is more (2026-12-28)
+
+Meta answers `/{pixel}/stats` with the whole window at once and still names a next page, which is empty (checked on our own pixel for 1, 3, 7 and 28 days). `ads_get_dataset_stats` passed that on as `has_next: true`, although it takes no cursor. It now looks at that page once (`hasRowsAfter`, `mcp/metaToolkitSignals.ts`), so a stats read costs one more Meta call. A complete answer always says `has_next: false`, also when Meta sends no paging section.
+
+## ENG-3932: an empty next page no longer blocks a catalog delete (2026-12-28)
+
+Meta can name a next page of a catalog list that turns out to be empty. `meta_catalog_delete` (`mcp/metaToolkitCatalogFeeds.ts`) took that as "more than 100 product sets", refused, and told the agent to repeat with `confirm_in_use=true`, which also lifts Meta's own block on live product sets. It now reads every page of product sets, so it also finds an active ad set that uses a set after the first 100. `meta_get_suggested_filter` (`mcp/metaToolkitCatalogWrites.ts`) says `more_matches` only after looking at the next page with the same filter.
+
+## ENG-3901: Zoma refuses an ad schedule that ends before it starts (2026-12-27)
+
+Zoma now refuses these before the preview, with the existing sentence "end_time must be after start_time.":
+
+- X: a new campaign or line item whose `end_time` is not after its `start_time`.
+- LinkedIn: `CAMPAIGN UPDATE` or `ACTIVATE` with a new start at or after the stored end, because the stored end is sent along.
+- Meta: `AD_SET UPDATE` with one new time that doesn't fit the stored other one. A stored end of 0 means no end.
+
+## ENG-3899: Zoma refuses LinkedIn targeting facets that don't go together (2026-12-27)
+
+LinkedIn doesn't take job titles together with seniorities or job functions in a campaign's include targeting, nor employers together with industries or company sizes. Zoma's `CAMPAIGN CREATE` now refuses these pairs before the preview and names both facets. It also refuses `ageRanges`, `genders`, `groups` and `interfaceLocales` in the exclude targeting, and `staffCountRanges` in both lists (`targetingRefusal` in `services/linkedInTargetingFacets.ts`). Audience estimates and Emma's own LinkedIn tool still send them.
+
+## ENG-3858: set_landing_page_lead_list refuses to clear the list beside an unknown input (2026-12-27)
+
+`lead_list_id: null` (or empty text) together with an input the tool doesn't have, such as `list_id: "l1"`, is refused and names that input. It used to remove the lead list from the live page. ENG-3852 had added the check only for a missing `lead_list_id` or one of the wrong type.
+
+## ENG-3857: emma_search_tools finds the organization tools, in one order for every key (2026-12-27)
+
+`organization` and `organizations` count as `org` in `searchTools`, so they find the tools that `org` finds. The weight of a word is counted over all unlisted tools before the ones the caller can't call are left out, so two API keys get the tools they share in the same order. Which tools a key can find is unchanged.
+
+## ENG-3838: emma_create_landing_page names the page when the status check fails (2026-12-26)
+
+- The tool makes and deploys a page, then reads the deployment status in a second request. When only that read was refused, the agent got the error alone and could make, and pay for, a second page.
+- The answer now has `page_id`, `status: "unconfirmed"`, no URL, and the reason. The call still counts as failed. A refused generation answers as before.
+
+## ENG-3824: the industry benchmark says when the ads could not be read (2026-12-26)
+
+- Without a named industry, `zoma_industry_benchmark` works it out from the website the ads link to. A failed read of the ads was reported as "no ad destination website found", and a failed model call as if the website had been checked. Both now say what failed.
+- `classifyIndustryWithLlm` throws when the call fails; `classifyFromAdDestinations` catches it, so the scheduled report still gets no industry instead of an error.
+- When the ads could not be read, one log line gives the reason (HTTP status and Meta error code, or the kind of failure), never the access token. Before, such a failure left no trace.
+
+## ENG-3793: the last two fixed Meta API versions follow META_API_VERSION (2026-12-26)
+
+Zoma's spend read that picks the ad account (the Marketing API's `insights` of an ad account) used v21.0. That Marketing API version already ended on 2025-09-09, and the read only works because Meta upgrades old calls where it can; Graph API v21.0 itself ends on 2027-01-21. The paid ads dashboard had v25.0 written in. Both now use `META_API_VERSION` (default v25.0), like the other Meta calls. Marketing API v25.0 itself ends on 2027-02-23.
+
+## ENG-3790: Zoma no longer asks Meta for two fields that do not exist (2026-12-26)
+
+Meta refuses a whole read (`#100`) when one requested field doesn't exist on the returned object. `ads_get_ig_accounts` asked for `profile_pic`, which `IGUser` doesn't have. The catalog diagnostics read asked for `call_to_action` on the group, but Meta has it on the single entries inside `diagnostics`; `meta_get_catalog_diagnostics`, `meta_get_dynamic_ads_health` and `meta_event_source_get_recommendations` use that read. Both fields are gone from the request. A test compares the fields with Meta's SDK.
+
+## ENG-3784: a Zoma boost no longer says that nothing was created when the campaign may exist (2026-12-26)
+
+When Meta gave no definite answer to the first request of `ads_boost_ig_post`, the message said that the campaign may or may not exist and then "Nothing was created." An agent could run the boost again and leave a second paused campaign. `mcp/metaToolkitBoost.ts` now leaves that sentence out in this case; a campaign that Meta refused still gets it.
+
+## ENG-3700: a Meta list without a list in the answer says so (2026-12-24)
+
+Campaign, ad set, ad, creative and audience lists answered "Cannot read properties of undefined" when Meta's JSON had no `data`
+list. `markUnreadableMetaAnswer` now also recognises the SDK's row reader, so they say "Meta's answer could not be read" like
+other reads (ENG-3659).
+
+## ENG-3675: The portal's Meta routes keep tokens and the app secret out of the log (2026-12-24)
+
+`routes/metaV2.ts`, `routes/meta.ts` and `routes/metaAuth.ts` printed Meta's errors and answers whole. Those can hold the access token: in the request URL of an SDK error, in a "Malformed access token" message, and in the `paging.next` URL of a page list that worked. A refused login (`/finalize`) printed our Meta app secret too, because an axios error holds its request settings. These lines now go through `metaErrorForLog`, which also cuts out `client_secret` and `fb_exchange_token`.
+
+## ENG-3594: a refusal for a deleted, archived or removed ad object no longer says to retry (2026-12-23)
+
+- When Zoma refuses a change because the Meta, Google, YouTube or LinkedIn object is gone or has ended, the next step now says not to retry. It used to say "Fix what the error above names, then retry once", so agents repeated the same refused change.
+- X is unchanged: X Ads reads a deleted object as "was not found", which can also be a wrong id, so the general step still fits.
+- The patterns match the exact refusal texts. A new refusal of this kind, or a changed text, must be added to `OBJECT_GONE` in `backend/src/mcp/zomaNextStep.ts`.
+
+## ENG-3593: meta_ads_write refuses changes to deleted and archived Meta objects before the preview (2026-12-23)
+
+- Meta still returns a deleted or archived campaign, ad set or ad when it is read by id, but refuses to change it. An archived one can only be renamed or deleted (Meta's docs). `meta_ads_write` previewed such an UPDATE as normal, so the user approved something that could only fail. It is now refused first. Same fix as ENG-3591 for Google; X and LinkedIn already had it.
+- Setting an object to ACTIVE is also refused when Meta can't read it, because its status is then unknown. Other changes still preview, so a user can pause a running ad while Meta's reads fail.
+- An ad whose campaign or ad set is archived is not caught: only the object being changed is read.
+- Code: `refuseGoneObject` in `backend/src/mcp/metaToolkitWrites.ts`.
+
+## ENG-3531: Meta reports are empty for another account's campaign (2026-12-22)
+
+Meta's `/insights` with a `campaign.id` filter returns no rows, and no error, for a campaign of another ad account. That looks exactly like a campaign without delivery. `zoma_ads_report` now asks `/act_<id>/campaigns` about requested ids that have no row. Archived and deleted campaigns are only listed there when `effective_status` asks for them. `get_meta_ads_metrics` still has the same problem.
+
+## ENG-2917: Zoma optimization-event check for existing ad sets (2026-11-15)
+
+- New read-only Zoma toolkit tool `meta_optimization_event_check` (in `backend/src/mcp/metaToolkitHealth.ts`, beside `meta_account_health` / `meta_learning_phase`). Per ad set it returns the optimization event, 7-day spend, and how many of those conversions Meta attributed to the ad set. Verdicts: `ok`, `low_volume` (fewer than 50 in 7 days), `no_events` (spend with none), `not_judged`.
+- One Graph read: `act_<id>/adsets` with `insights.date_preset(last_7d){spend,actions,conversions}` nested in `fields`, through the existing `readToolkitMetaAccountGraph` seam. No agentModeService change, no storage.
+- Evidence is ad-set insights on purpose. A pixel-wide count from `/stats` lets a busy sibling ad set vouch for a dead one.
+- Counting reuses `resolveOptimisationEvent` + `INSIGHTS_FAMILY_BY_OPTIMISATION` and `collapseActions` (family maximum, never a sum of aliases).
+- Meta lists Schedule, Submit application, Contact and Subscribe under `conversions` (`schedule_total`), not `actions`. The check reads both and takes the larger number.
+- `not_judged` rows carry no `events_7d`. No delivery, a custom event (`OTHER` / custom conversion) and events with no insights family (`SEARCH`, `CONTENT_VIEW`, ...) are not counted, so "could not count" never reads as zero.
+- Not proven live: the nested-insights field expansion against a real account, and whether 200 ad sets with nested insights trips Meta's "reduce the amount of data" error on a large account (`campaign_id` narrows the read). Authenticated prod probe waits on the ENG-2405 fixture.
+- An ad set whose insights carry `app_custom_event.*` actions and whose counted total is under 50 is `not_judged`: the shared family map (`metaActionFamilies.ts`, also used by `metaTrackingMonitor`) does not count app spellings, so the total could be short. The map itself is unchanged.
+- The `no_events` note lists possible causes (little delivery, reporting delay, event not firing, wrong event). Zero attributed conversions alone does not show a tracking fault.
+- An ad set with a `custom_conversion_id` is `not_judged` even beside a standard event: Meta may send it with `PURCHASE`, and that count is of every purchase.
+
 ## ENG-3931: every campaign of a study cell counts, not only the first 25 (2026-12-28)
 
 Meta returns 25 entries of a nested list unless the request sets a limit. The check for campaigns that are already in a study (`campaignsInStudies` in `mcp/metaToolkitExperimentWrites.ts`) and the two experiment get tools (`EXPERIMENT_FIELDS.detail` in `mcp/metaToolkitExperiments.ts`) set none, so from the 26th campaign of a cell on, a campaign counted as free for a new test. Both now ask for 500, like the check after a create.

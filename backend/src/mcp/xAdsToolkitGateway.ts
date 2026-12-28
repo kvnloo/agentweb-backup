@@ -105,7 +105,7 @@ async function xCallError(
     }
     return deps.accessError('The X Ads connection for this account was revoked or expired. Reconnect X Ads.', { error: 'authorization_expired', platform: 'x_ads' });
   }
-  return new MetaToolkitRefusal(confirming ? `X rejected the change, so nothing was changed: ${error.message}` : error.message);
+  return new MetaToolkitRefusal(confirming ? `X rejected the change, so nothing was changed: ${error.message}` : error.message, xAdsFailureReason(error));
 }
 
 const defaultWrite = async (userId: string, args: any, session: XAdsSession, currency: string, extra?: XAdsWriteExtra) => {
