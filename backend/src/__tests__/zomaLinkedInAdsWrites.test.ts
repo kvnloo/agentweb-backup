@@ -1323,3 +1323,61 @@ describe('ENG-3263: shadow risk classification on previews (log only)', () => {
     expect(res.status).toBe('PREVIEW');
   });
 });
+
+// ENG-3899: LinkedIn refused such campaigns only after the person had approved the preview.
+describe('targeting facets LinkedIn does not take together', () => {
+  const clause = (name: string) => ({ facet_urn: `urn:li:adTargetingFacet:${name}`, values: ['urn:li:thing:1'] });
+  const run = async (include: string[], exclude: string[] = []) => {
+    const li = fakeLinkedIn();
+    const args = {
+      ...CAMPAIGN_CREATE, targeting_include: ['locations', ...include].map(clause),
+      ...(exclude.length ? { targeting_exclude: exclude.map(clause) } : {}),
+    };
+    const answer = await executeLinkedInAdsWrite('u1', args, session(), deps(li)).catch((e: unknown) => e);
+    expect(li.mutations()).toBe(0);
+    return answer as any;
+  };
+
+  it.each([
+    [['titles', 'seniorities'], 'titles', 'seniorities'],
+    [['seniorities', 'industries', 'titles'], 'titles', 'seniorities'],
+    [['titlesPast', 'jobFunctions'], 'titlesPast', 'jobFunctions'],
+    [['titlesAll', 'seniorities'], 'titlesAll', 'seniorities'],
+    [['jobTitles', 'functions'], 'titles', 'jobFunctions'],
+    [['employers', 'industries'], 'employers', 'industries'],
+    [['employersAll', 'staffCountRanges'], 'employersAll', 'staffCountRanges'],
+    [['employersPast', 'staffCountRanges'], 'employersPast', 'staffCountRanges'],
+  ])('refuses %j before the preview and names both facets', async (include, a, b) => {
+    const refused = await run(include);
+    expect(refused).toBeInstanceOf(MetaToolkitRefusal);
+    expect(refused.message).toBe(
+      `LinkedIn does not take urn:li:adTargetingFacet:${a} and urn:li:adTargetingFacet:${b} together in targeting_include. Keep one of them.`,
+    );
+  });
+
+  it.each([
+    [['titles', 'industries', 'staffCountRanges'], []],
+    [['seniorities', 'jobFunctions', 'industries', 'staffCountRanges'], []],
+    [['employers', 'titles'], []],
+    [['employers', 'seniorities', 'jobFunctions'], []],
+    [['seniorities'], ['titles']],
+    [['titles'], ['seniorities']],
+    [['industries'], ['employers']],
+    [['genders', 'ageRanges', 'groups', 'interfaceLocales'], ['seniorities']],
+    [['seniorities'], ['staffCountRanges']],
+  ])('previews include %j with exclude %j as before', async (include, exclude) => {
+    expect((await run(include, exclude)).status).toBe('PREVIEW');
+  });
+
+  it.each(['ageRanges', 'genders', 'groups', 'interfaceLocales'])('refuses %s in targeting_exclude before the preview', async (name) => {
+    const refused = await run([], ['seniorities', name]);
+    expect(refused).toBeInstanceOf(MetaToolkitRefusal);
+    expect(refused.message).toBe(`LinkedIn takes urn:li:adTargetingFacet:${name} only in targeting_include, not in targeting_exclude.`);
+  });
+
+  it('refuses staffCountRanges in both lists before the preview', async () => {
+    const refused = await run(['staffCountRanges'], ['staffCountRanges']);
+    expect(refused).toBeInstanceOf(MetaToolkitRefusal);
+    expect(refused.message).toBe('LinkedIn takes urn:li:adTargetingFacet:staffCountRanges in targeting_include or in targeting_exclude, not in both.');
+  });
+});
