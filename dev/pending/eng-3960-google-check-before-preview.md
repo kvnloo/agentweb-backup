@@ -1,0 +1,3 @@
+## ENG-3960: Google checks a change before Zoma shows the preview (2026-12-28)
+
+`google_ads_write` showed a preview for many requests that Google refuses: a campaign or ad group name already in use, characters Google doesn't take in a keyword, ad texts against Google's policy, a bid that is too high. The user approved them for nothing. Zoma now sends the same request to Google with `validateOnly` before the preview of a create, an add or an edit, as `youtube_ads_write` already did. A clear refusal (HTTP 400) gives Google's reason and no preview; without a clear answer the preview goes on as before. Status changes and removals are not checked. `googleAdsService.checkOnly()` runs the normal write code and forces `validateOnly` on everything except reads.

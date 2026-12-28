@@ -71,11 +71,15 @@ const ASSET_GROUP = `customers/${CID}/assetGroups/301`;
 let keywords: Array<{ resourceName: string; text: string; matchType: string; status: string; negative: boolean }>;
 let assetGroupStatus: string;
 let assets: Record<string, { type: string; text?: string; name: string }>;
-const mutates = () => mockPost.mock.calls.filter(([url]) => String(url).includes(':mutate'));
+// ENG-3960: a preview asks Google to check the request (validateOnly). Only a mutate without it can change anything.
+const allMutates = () => mockPost.mock.calls.filter(([url]) => String(url).includes(':mutate'));
+const checks = () => allMutates().filter(([, body]) => body.validateOnly === true);
+const mutates = () => allMutates().filter(([, body]) => body.validateOnly !== true);
 const rows = (results: any[]) => ({ data: { results, totalResultsCount: String(results.length) } });
 
 function fakeGoogle(url: string, body: any) {
   if (!url.startsWith('https://googleads.googleapis.com/')) throw new Error(`unexpected URL ${url}`);
+  if (body?.validateOnly === true) return { data: {} };
   if (url.endsWith(`/customers/${CID}/googleAds:search`)) {
     const q: string = body.query;
     if (/FROM ad_group_criterion/.test(q)) {
@@ -152,11 +156,12 @@ describe('ENG-2928 Google Ads writes over MCP JSON-RPC (Google faked at HTTP)', 
     else process.env.ZOMA_GOOGLE_ENABLED = prev;
   });
 
-  it('KEYWORD ADD: preview sends no mutate; confirm sends one PAUSED create; GAQL read-back CONFIRMED; metered once', async () => {
+  it('KEYWORD ADD: preview sends only a check; confirm sends one PAUSED create; GAQL read-back CONFIRMED; metered once', async () => {
     const args = { customer_id: CID, entity_type: 'KEYWORD', action: 'ADD', ad_group_resource_name: AD_GROUP, keywords: [{ text: 'red shoes', matchType: 'EXACT' }] };
     const preview = await call('call_google_ads_api', args);
     expect(preview.result.status).toBe('PREVIEW');
     expect(mutates()).toHaveLength(0);
+    expect(checks()).toHaveLength(1);
     const confirmed = await call('call_google_ads_api', { ...args, confirm: true, preview_token: preview.result.preview_token });
     expect(confirmed.result).toMatchObject({ success: true, verification: 'CONFIRMED', id: AD_GROUP, ids: [`customers/${CID}/adGroupCriteria/66~900`] });
     expect(mutates()).toHaveLength(1);

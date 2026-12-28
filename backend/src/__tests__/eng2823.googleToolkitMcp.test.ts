@@ -67,10 +67,14 @@ const BUDGET = `customers/${CID}/campaignBudgets/55`;
 
 // ── Fake Google Ads REST API (the HTTP boundary) ──────────────────────────────
 let budgets: Record<string, { name: string; amountMicros: string; explicitlyShared: boolean; referenceCount: string; status: string }>;
-const mutates = () => mockPost.mock.calls.filter(([url]) => String(url).includes(':mutate'));
+// ENG-3960: a preview asks Google to check the request (validateOnly). Only a mutate without it can change anything.
+const allMutates = () => mockPost.mock.calls.filter(([url]) => String(url).includes(':mutate'));
+const checks = () => allMutates().filter(([, body]) => body.validateOnly === true);
+const mutates = () => allMutates().filter(([, body]) => body.validateOnly !== true);
 
 function fakeGoogle(url: string, body: any) {
   if (!url.startsWith('https://googleads.googleapis.com/')) throw new Error(`unexpected URL ${url}`);
+  if (body?.validateOnly === true) return { data: {} };
   if (url.endsWith(`/customers/${CID}/googleAds:search`)) {
     const q: string = body.query;
     if (!/FROM campaign_budget/.test(q)) return { data: { results: [] } };
@@ -155,13 +159,14 @@ describe('ENG-2823 Google Ads toolkit over MCP JSON-RPC (Google faked at HTTP)',
     expect(mockRecordUse).toHaveBeenCalledWith(expect.objectContaining({ userId: 'u1', toolName: 'call_google_ads_api', platform: 'google_ads' }));
   });
 
-  it('preview → confirm: preview sends no mutate; confirm sends exactly one; replay sends none', async () => {
+  it('preview → confirm: preview sends only a check; confirm sends exactly one; replay sends none', async () => {
     // 2x: within the built-in default ceiling (ENG-3212: unset env = $500/day, ≤2x per change).
     const args = { customer_id: CID, entity_type: 'BUDGET', action: 'UPDATE', budget_resource_name: BUDGET, amount: 40 };
     const preview = await call('call_google_ads_api', args);
     expect(preview.result.status).toBe('PREVIEW');
     expect(preview.result.preview).toContain('20.00 USD/day (= 20000000 micros) → 40.00 USD/day (= 40000000 micros)');
     expect(mutates()).toHaveLength(0);
+    expect(checks()).toHaveLength(1);
     expect(mockRecordWrite).not.toHaveBeenCalled();
 
     // Another user (even with the same org-shared account) cannot spend this approval.

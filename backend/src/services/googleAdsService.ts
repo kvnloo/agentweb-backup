@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import axios from 'axios';
 import { getGoogleAdsCredentials } from '../utils/secretsManager';
 import { pinnedPositions } from '../utils/googleAdPins';
@@ -52,6 +53,17 @@ function isConcurrentModificationError(err: any): boolean {
   return details.some((d: any) => Array.isArray(d?.errors) && d.errors.some((e: any) =>
     e?.errorCode && typeof e.errorCode === 'object' && Object.values(e.errorCode).includes('CONCURRENT_MODIFICATION')));
 }
+/** ENG-3960: set while `checkOnly` runs, so concurrent real calls are not affected. */
+const checkingOnly = new AsyncLocalStorage<true>();
+
+/** Thrown under `checkOnly` once Google has accepted the request: nothing was applied, so there is no result to go on with. */
+export class GoogleAdsCheckAccepted extends Error {
+  constructor() {
+    super('Google Ads accepted the request when checking it. Nothing was changed.');
+    this.name = 'GoogleAdsCheckAccepted';
+  }
+}
+
 const TOKEN_REFRESH_URL = 'https://oauth2.googleapis.com/token';
 
 export interface GoogleAdAccount {
@@ -364,7 +376,27 @@ export class GoogleAdsService {
 
   // ── Internal HTTP helper ─────────────────────────────────────────────────
 
+  /**
+   * ENG-3960: runs a write with everything but its reads sent as `validateOnly`, so Google checks the exact request
+   * and applies none of it. Ends with GoogleAdsCheckAccepted at the first request Google accepts.
+   */
+  checkOnly<T>(write: () => Promise<T>): Promise<T> {
+    return checkingOnly.run(true, write);
+  }
+
   private async callApi(
+    method: 'GET' | 'POST',
+    path: string,
+    accessToken: string,
+    body?: any,
+    loginCustomerIdOverride?: string,
+  ): Promise<any> {
+    if (!checkingOnly.getStore() || method === 'GET' || path.endsWith(':search')) return this.sendApi(method, path, accessToken, body, loginCustomerIdOverride);
+    await this.sendApi(method, path, accessToken, { ...body, validateOnly: true }, loginCustomerIdOverride);
+    throw new GoogleAdsCheckAccepted();
+  }
+
+  private async sendApi(
     method: 'GET' | 'POST',
     path: string,
     accessToken: string,

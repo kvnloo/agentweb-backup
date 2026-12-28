@@ -1394,6 +1394,8 @@ export async function handleCallGoogleAdsApi(userId: string, args: {
         code,
       };
     }
+    // ENG-3960: googleAdsService.checkOnly, and Google accepts the request.
+    if (error?.name === 'GoogleAdsCheckAccepted') return { success: true, checkOnly: true };
     if (error?.name === 'GoogleAdsReadBackError' && error?.code === 'unsupported_field') {
       // ENG-592: mutate said success, read-back says unchanged. Never relay as success.
       return { success: false, errorType: error.code, errorCode: error.code, fields: error.fields, error: error.message };

@@ -22,7 +22,8 @@
  *      amounts, and on enabling a campaign at its current budget. Unset/empty → built-in
  *      DEFAULT_GOOGLE_X_SPEND_CEILING ($500/day, ≤2x per change; ENG-3212), never "no ceiling".
  *   5. No confirm → PREVIEW + single-use preview_token bound to the user, the exact arguments
- *      AND the state read in step 3. Nothing is sent to Google.
+ *      AND the state read in step 3. A create, add or edit is first checked by Google with
+ *      validateOnly (ENG-3960), which applies nothing; what Google refuses gets no preview.
  *   6. confirm=true + matching token → dispatched ONCE through the same call_google_ads_api
  *      handler Emma uses (tracking pre-flight on enable, PAUSED defaults, ENG-592 read-back)
  *      → independent read-back. Only CONFIRMED is success; ENG-592's "accepted but unchanged"
@@ -80,6 +81,8 @@ export interface GoogleToolkitWriteDeps {
   read: (userId: string, customerId: string, kind: GoogleReadKind, resourceName: string) => Promise<any | null>;
   /** The call_google_ads_api handler Emma registers (emma/googleAdsTools.ts). */
   dispatch: (userId: string, args: Record<string, unknown>) => Promise<any>;
+  /** ENG-3960: the same call as `dispatch`, checked by Google (validateOnly) and never applied. */
+  check?: (userId: string, args: Record<string, unknown>) => Promise<any>;
   /** Staged file (caller's own) or public https image URL → the URL Google's uploader fetches. Defaults to the Meta creative rule. */
   resolveImageUrl?: (userId: string, raw: unknown, field: string) => Promise<string>;
   spendCeilingPolicy: () => MetaSpendCeilingPolicy | null;
@@ -243,6 +246,10 @@ export const defaultGoogleToolkitWriteDeps: GoogleToolkitWriteDeps = {
     return mapped;
   },
   dispatch: async (userId, args) => (await import('../emma/googleAdsTools')).callGoogleAdsApiTool.execute(args, { userId }),
+  check: async (userId, args) => {
+    const { googleAdsService } = await import('../services/googleAdsService');
+    return googleAdsService.checkOnly(() => defaultGoogleToolkitWriteDeps.dispatch(userId, args));
+  },
   spendCeilingPolicy: () => googleSpendCeilingPolicyFromEnv(process.env.GOOGLE_TOOLKIT_SPEND_CEILING),
   secret: () => getJwtSecret(),
   now: () => Date.now(),
@@ -964,6 +971,18 @@ async function campaignTypeOf(
   return (await deps.read(userId, cid, 'campaign', campaignRn).catch(() => null))?.channelType;
 }
 
+/**
+ * ENG-3960: Google's own check of the request before the user approves it. Only a clear refusal (HTTP 400) stops the
+ * preview; without a clear answer it goes on, and the confirm reports what Google says then.
+ */
+async function refuseWhatGoogleRefuses(deps: GoogleToolkitWriteDeps, userId: string, args: Record<string, unknown>): Promise<void> {
+  const result = await deps.check?.(userId, args).catch(() => null);
+  // Two changes at the same moment: nothing in the request to fix.
+  if (result?.success !== false || result.code !== 400 || /CONCURRENT_MODIFICATION/.test(String(result.error))) return;
+  throw new MetaToolkitRefusal(`Google Ads rejected this request when checking it: ${String(result.error).replace(/\.$/, '')}. Nothing was ${args.action === 'UPDATE' ? 'changed' : 'created'}. Fix this and run the preview again.`,
+    { errorCode: result.errorCode, code: result.code });
+}
+
 const refuseNotFound = (what: string, rn: string): never => {
   throw new MetaToolkitRefusal(`${what} ${rn} was not found in this Google Ads account. Nothing was sent.`);
 };
@@ -1369,7 +1388,11 @@ export async function executeGoogleToolkitWrite(
   } catch {
     cannotRise = false;
   }
-  const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: lines.filter(Boolean).join('\n'), spendCannotRise: cannotRise });
+  const freshPreview = async () => {
+    const edits = validated.budgetMicros !== undefined || validated.expectedEdit || validated.expectedAdContent;
+    if (adds || validated.keywords || edits) await refuseWhatGoogleRefuses(deps, userId, validated.dispatchArgs);
+    return previewResponse({ secret, userId, now, fingerprint, preview: lines.filter(Boolean).join('\n'), spendCannotRise: cannotRise });
+  };
 
   if (confirm !== true) {
     // Shadow mode (ENG-3264): no standing authorization is passed; classification is telemetry only.
@@ -1385,7 +1408,7 @@ export async function executeGoogleToolkitWrite(
 
   if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
     return {
-      ...freshPreview(),
+      ...(await freshPreview()),
       status: 'PREVIEW_MISMATCH',
       note: 'The confirmation did not match a current preview (missing, expired, or the arguments or Google Ads state changed). Nothing was sent. Show this new preview and get approval again.',
     };
