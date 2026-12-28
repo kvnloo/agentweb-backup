@@ -12,7 +12,7 @@
  * Usage storage reuses existing MCP usage events. ENG-2880 activation observations
  * additionally use a gated AW-Users attribute (dark; DATA-PLANE approval required).
  */
-import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, metaGraphCode, redactMetaToken } from '../utils/metaReadErrorClass';
+import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, metaGraphCode } from '../utils/metaReadErrorClass';
 import { noteMetaLoginGone } from './metaLogin';
 import { describeMetaError, metaErrorFields, metaFailureReason, noAnswerInReadResult, noAnswerReason, readableReadFailure } from '../utils/metaErrorDetail';
 import { META_LIMITED_STATUS, metaToolkitLimit, metaToolkitWriteSent, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
@@ -29,6 +29,9 @@ import { assertMetaToolkitV1Call, executeMetaToolkitCall, getMetaToolkitManifest
 import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall, withMetaReadIds } from './zomaSplitAdsTools';
 import { pagedCreativeList } from './metaToolkitCreativeList';
 import { isSignalsRead } from './metaToolkitSignals';
+import { refusalRetryMarker, withRetryMarker } from './zomaRetryable';
+import { redactCredentials } from '../utils/redactCredentials';
+import { watchChanges } from '../utils/acceptedChange';
 import { RateLimiter } from '../middleware/rateLimiter';
 import { effectiveApiKeyScopes, findScopeDenial } from './server/apiKeyScopes';
 import { AUDIENCE_TOOL_NAME, isAudienceWriteRequest, isZomaTool, linkedInAdsOfferedTo, xAdsToolkitEnabled, youtubeAdsToolkitEnabled } from './zomaToolDefinitions';
@@ -541,11 +544,12 @@ export function stripCredentials<T>(value: T, depth = 0, failed = false): T {
   // names and links, and a token-shaped pattern there rewrote "EAABlackFriday2026Retargeting".
   if (typeof value === 'string') {
     const scrubbed = value.replace(TOKEN_IN_URL, '$1[redacted]');
-    return (failed ? redactMetaToken(scrubbed) : scrubbed) as unknown as T;
+    return (failed ? redactCredentials(scrubbed) : scrubbed) as unknown as T;
   }
   if (depth > 12 || value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map((v) => stripCredentials(v, depth + 1, failed)) as unknown as T;
-  const inFailure = failed || (value as Record<string, unknown>).success === false;
+  // A preview also has success: false, but its text is the customer's own.
+  const inFailure = failed || ((value as Record<string, unknown>).success === false && typeof (value as Record<string, unknown>).preview_token !== 'string');
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
     if (SECRET_KEYS.has(k)) continue;
@@ -597,6 +601,15 @@ export async function handleAuthenticatedMetaToolkitCall(
   request: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>,
   deps: MetaToolkitGatewayDeps = defaultDeps,
 ) {
+  return watchChanges((accepted) => callAndExplain(caller, request, deps, accepted));
+}
+
+async function callAndExplain(
+  caller: MetaToolkitCaller,
+  request: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>,
+  deps: MetaToolkitGatewayDeps,
+  accepted: () => boolean,
+) {
   const reconnectRefusal = async () => {
     const link = await (deps.catalogReconnectLink ?? defaultCatalogReconnectLink)(caller.userId).catch(() => undefined);
     return new MetaToolkitRefusal(metaCatalogReconnectMessage(link));
@@ -634,7 +647,7 @@ export async function handleAuthenticatedMetaToolkitCall(
       rememberTokenOutcome(confirmed, token, answer);
       confirmed.get(token)!.call = call;
     }
-    return answer;
+    return accepted() ? answer : withRetryMarker(answer);
   } catch (raw) {
     // A catalog tool on a Meta connection that did not grant the catalog permissions: say how to fix it
     // (reconnect and approve) instead of passing on Meta's raw "(#100) Requires business_management permission".
@@ -650,7 +663,7 @@ export async function handleAuthenticatedMetaToolkitCall(
     // result carrying the reason. Nothing is loosened: the call was still refused or failed, and it is not
     // metered (ENG-2747).
     if (caller.databricksOrigin && isReadableFailure(error)) {
-      return { success: false, message: error.message };
+      return { success: false, message: error.message, ...(error instanceof MetaToolkitRefusal ? refusalRetryMarker(error) : {}) };
     }
     throw error;
   }

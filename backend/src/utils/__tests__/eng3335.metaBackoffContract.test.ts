@@ -83,6 +83,8 @@ describe('ENG-3335 bounded backoff', () => {
     mocked.mockResolvedValue(reply({ buc: buc(100, 7) }));
     await expect(run()).resolves.toEqual({
       success: false, rate_limited: true, estimated_time_to_regain_access: 7, retryAfterSeconds: 420,
+ retry_after_seconds: 420,
+ retryable: true, // ENG-3449: a limited read changed nothing
       message: expect.stringContaining('7 minute(s)'),
     });
     expect(sleep).toHaveBeenCalledTimes(1);
