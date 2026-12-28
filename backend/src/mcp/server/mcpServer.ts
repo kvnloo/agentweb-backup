@@ -70,7 +70,7 @@ const authenticateAndParseMcpBody: express.RequestHandler[] = [
   parseVerifiedMcpBody,
 ];
 
-/** A body over the limit is the caller's to fix: say so as JSON-RPC, instead of the app-wide 500 that invites a retry. */
+/** A body over the limit is the caller's to fix: say so as JSON-RPC and name the limit, which the app-wide answer does not. */
 const answerMcpBodyTooLarge: express.ErrorRequestHandler = (err, _req, res, next) => {
   if (err?.type !== 'entity.too.large' || res.headersSent) return next(err);
   res.status(413).json({

@@ -291,6 +291,10 @@ export interface User {
   zomaSignupReceipt?: { path: 'web' | 'mcp'; codeId: string | null };
   /** How many of this account's API keys were reported to the measurement service (capped, so a loop of mints cannot inflate the count). */
   zomaLiveKeysReported?: number;
+  /** Set once, when a new Zoma account's first OAuth or device connection is reported. */
+  zomaFirstConnectionReportedAt?: string | null;
+  /** Set once, when an account's first device setup is reported. */
+  zomaDeviceConnectionReportedAt?: string | null;
   userId: string;
   email: string;
   password: string;
@@ -894,6 +898,8 @@ export interface User {
    */
   firstTouch?: import("../types/attribution").AttributionTouch;
   lastTouch?: import("../types/attribution").AttributionTouch;
+  /** The measured zomamcp.com visit this ZOMA account came from (zomaAdEvents.ts); null removes it. */
+  zomaAdVisit?: { vid: string; utm: Record<string, string> } | null;
   utmSource?: string;
   utmMedium?: string;
   /** Denormalized from firstTouch.clickIds — see utils/leadSchema.ts (ENG-1176). */
@@ -2942,7 +2948,8 @@ export const taskDb = {
     }
   },
 
-  async getTasksByUserId(userId: string) {
+  /** Every task row of the user, without the per-task reads of addTaskDetails. */
+  async getTaskRowsByUserId(userId: string): Promise<any[]> {
     try {
       const params = {
         TableName: `${TABLE_PREFIX}AW-Tasks`,
@@ -2978,8 +2985,16 @@ export const taskDb = {
         lastEvaluatedKey = result.LastEvaluatedKey;
       } while (lastEvaluatedKey);
 
-      // Get latest execution, schedules and subscribers for each task
-      const tasksWithDetails = await Promise.all(
+      return tasks;
+    } catch (error) {
+      return handleDynamoDbError(error, "getTaskRowsByUserId");
+    }
+  },
+
+  /** Adds the latest execution and the schedule and subscriber counts: three reads per task, so page the rows first (ENG-1611). */
+  async addTaskDetails(tasks: any[]): Promise<any[]> {
+    try {
+      return await Promise.all(
         tasks.map(async (task) => {
           const [executions, schedules, subscribers] = await Promise.all([
             this.getTaskExecutions(task.taskId),
@@ -3001,11 +3016,13 @@ export const taskDb = {
           };
         })
       );
-
-      return tasksWithDetails;
     } catch (error) {
-      handleDynamoDbError(error, "getTasksByUserId");
+      return handleDynamoDbError(error, "addTaskDetails");
     }
+  },
+
+  async getTasksByUserId(userId: string) {
+    return this.addTaskDetails(await this.getTaskRowsByUserId(userId));
   },
 
   async getTaskById(taskId: string) {

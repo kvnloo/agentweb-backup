@@ -99,7 +99,7 @@ describe('googleAdsTrackingPreflight — fetchHtmlFollowingRedirects', () => {
       .mockResolvedValueOnce(ok('done'));
     const assertPublic = jest.fn().mockResolvedValue(undefined);
     await fetchHtmlFollowingRedirects('https://a.com/start', { get, assertPublic });
-    expect(get).toHaveBeenNthCalledWith(2, 'https://a.com/final');
+    expect(get.mock.calls[1][0]).toBe('https://a.com/final');
   });
 
   it('re-runs the SSRF guard on the redirect target (blocks redirect-to-internal)', async () => {

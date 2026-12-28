@@ -142,6 +142,7 @@ function harness(over: Partial<ZomaDeviceFlowDeps> = {}) {
     verifyMetaState: defaultZomaDeviceFlowDeps.verifyMetaState,
     finalizeMeta: jest.fn().mockResolvedValue({ flow: 'marketing', adAccounts: [ACCT('111')], tokenSessionId: 'tsid-secret', preconnectInstructions: '' }),
     connectAdAccounts: jest.fn().mockResolvedValue(undefined),
+    getUserEmail: async () => 'owner@shop.example',
     getCheckoutSession: jest.fn().mockResolvedValue({ status: 'complete', userId: 'user-1' }),
     saveAdsExperience: jest.fn().mockResolvedValue(undefined),
     ...over,
@@ -172,6 +173,9 @@ function liveReadiness() {
   }));
   return { live, readiness: readiness as any };
 }
+
+/** Changes one character near the end. Not the last one: part of it can be unused bits, and the link stays valid. */
+const altered = (link: string) => `${link.slice(0, -5)}${link.at(-5) === 'A' ? 'B' : 'A'}${link.slice(-4)}`;
 
 describe('ENG-2496 Zoma device flow — security invariants', () => {
   it('an unbound code never yields a token (pending, failed consent, denied)', async () => {
@@ -307,11 +311,11 @@ describe('ENG-2496 Zoma Meta connect — session-independent, bound to the setup
   it('rejects a tampered, other-user, expired, or non-Zoma state and never finalizes', async () => {
     const { h, deviceId } = await approvedSetup();
     const valid = metaState('user-1', { zoma: deviceId });
-    const [head, body, sig] = valid.split('.');
+    const [head, , sig] = valid.split('.');
     const forgedBody = Buffer.from(JSON.stringify({ ...(jwt.decode(valid) as object), userId: 'user-2' })).toString('base64url');
     const states = [
       `${head}.${forgedBody}.${sig}`, // payload swapped to another user, signature kept
-      `${head}.${body}.${sig.slice(0, -2)}xx`, // signature tampered
+      altered(valid), // signature tampered
       jwt.sign({ userId: 'user-1', flow: 'marketing', zoma: deviceId }, 'not-the-secret'), // wrong key
       metaState('user-2', { zoma: deviceId }), // validly signed, but for another user than the setup's
       metaState('user-1'), // a portal (non-Zoma) state
@@ -335,7 +339,7 @@ describe('ENG-2496 Zoma Meta connect — session-independent, bound to the setup
     const t = (picker as any).token as string;
 
     expect(await selectMetaAccounts({ t, account_id: 'attacker-999' }, h.deps)).toMatchObject({ kind: 'pick_account', message: expect.any(String) });
-    expect(await selectMetaAccounts({ t: `${t.slice(0, -2)}xx`, account_id: '111' }, h.deps)).toMatchObject({ kind: 'page', status: 400 });
+    expect(await selectMetaAccounts({ t: altered(t), account_id: '111' }, h.deps)).toMatchObject({ kind: 'page', status: 400 });
     // A portal-style JWT signed with the raw secret is not a Zoma link token.
     const raw = jwt.sign({ purpose: 'pick_meta_account', zoma: deviceId, tokenSessionId: 'x', accounts: [ACCT('999')] }, process.env.JWT_SECRET!);
     expect(await selectMetaAccounts({ t: raw, account_id: '999' }, h.deps)).toMatchObject({ kind: 'page', status: 400 });
@@ -433,7 +437,7 @@ describe('ENG-2496 Zoma Meta connect — session-independent, bound to the setup
     const res = await request(app)
       .get(forwarded.headers.location)
       .set('Authorization', `Bearer ${otherUsersSession}`)
-      .set('Cookie', `token=${otherUsersSession}`);
+      .set('Cookie', `token=${otherUsersSession}; __Host-zoma_setup_browser=${deviceId}`);
     expect(h.deps.finalizeMeta).toHaveBeenCalledWith('user-1', 'meta-code');
     expect((h.deps.connectAdAccounts as jest.Mock).mock.calls[0][0]).toBe('user-1');
     // ...and goes straight on to payment.
@@ -461,7 +465,7 @@ describe('ENG-2496 one browser journey: approval -> Meta -> payment -> done', ()
     const state = new URL((afterApproval as any).url).searchParams.get('state');
 
     // Meta's callback goes straight on to Stripe setup-mode Checkout.
-    const afterMeta = await completeMetaConnect({ code: 'meta-code', state }, h.deps);
+    const afterMeta = await completeMetaConnect({ code: 'meta-code', state, signedInSetup: deviceId }, h.deps);
     expect(afterMeta).toMatchObject({ kind: 'redirect', url: expect.stringMatching(/^https:\/\/checkout\.stripe\.com\//) });
     expect(h.deps.mintPaymentLink).toHaveBeenCalledTimes(1);
     const [payUser, urls] = (h.deps.mintPaymentLink as jest.Mock).mock.calls[0];
@@ -511,8 +515,8 @@ describe('ENG-2496 setup tracing never leaks codes or tokens', () => {
       const deviceId = sha256(start.device_code);
       const toMeta = (await continueInBrowser(deviceId, h.deps)) as any;
       const state = new URL(toMeta.url).searchParams.get('state')!;
-      await completeMetaConnect({ code: 'meta-code-123', state }, h.deps); // fails with a secret-laden error
-      const toPay = (await completeMetaConnect({ code: 'meta-code-123', state }, h.deps)) as any;
+      await completeMetaConnect({ code: 'meta-code-123', state, signedInSetup: deviceId }, h.deps); // fails with a secret-laden error
+      const toPay = (await completeMetaConnect({ code: 'meta-code-123', state, signedInSetup: deviceId }, h.deps)) as any;
       live.payment = true;
       h.advance(5_000);
       const issued = await pollSetup(start.device_code, h.deps);

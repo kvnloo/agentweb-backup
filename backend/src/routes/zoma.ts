@@ -6,6 +6,7 @@
  *                                     optional `ref` (body or query, /^[a-z0-9_-]{1,64}$/) for attribution
  *                                     optional `chose` (user_named|searched|memory|in_project|unsure): how the assistant picked Zoma
  *                                     optional TRACKING_CODE_PARAM (body or query): signup tracking code, carried unchanged into sign-up
+ *   POST /api/zoma/attribution        a measurable zomamcp.com visit (services/zomaAdEvents.ts); CORS for that site only, set in app.ts
  *   POST /api/zoma/setup/poll         {device_code[, ads_experience]} -> RFC errors, then next_step + link, then the token once
  *   POST /api/zoma/ads-experience     ENG-3128 "How familiar are you with ads?" form submit
  *   GET  /api/zoma/activate           verification page; ?user_code= -> AgentWeb sign-in + consent
@@ -33,7 +34,9 @@
 import { zomaMessageParts, zomaPageDocument, type ZomaResultIcon } from '../services/zomaBrandKit';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { rateLimiter } from '../middleware/rateLimiter';
-import { safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
+import { AI_SOURCE_PARAM, safeAiSource, safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
+import { AD_VISIT_PARAM, safeAdVisitId } from '../services/zomaAdVisitId';
+import { recordAdVisit } from '../services/zomaAdEvents';
 import {
   answerAdsExperience,
   beginVerification,
@@ -49,9 +52,12 @@ import {
   startSetup,
   type BrowserStep,
   type ZomaDeviceFlowDeps,
+  ZOMA_DEVICE_EXPIRES_SEC,
+  ZOMA_ONBOARDING_WINDOW_SEC,
 } from '../mcp/zomaDeviceFlow';
 import { completeGoogleConnect, defaultZomaGoogleDeps, selectGoogleAccounts, type ZomaGoogleDeps } from '../mcp/zomaGoogleConnect';
 import { completeLinkedInAdsConnect, defaultZomaLinkedInAdsDeps, selectLinkedInAdsAccounts, type ZomaLinkedInAdsDeps } from '../mcp/zomaLinkedInAdsConnect';
+import { readSetupCookie, setupCookie, ShownConfirmPages } from '../mcp/zomaConnectConfirm';
 import { logZomaSetup } from '../mcp/zomaSetupLog';
 import { linkedInAdsToolkitEnabled } from '../mcp/zomaToolDefinitions';
 import { openZomaCheckout, recordZomaCheckoutCanceled } from '../mcp/zomaBilling';
@@ -82,6 +88,7 @@ import { MEASUREMENT_UNSUBSCRIBE_CONTEXT, stopAllReportSchedules } from '../mcp/
 
 export const ZOMA_SETUP_MAX_PER_MINUTE = 10;
 export const ZOMA_POLL_MAX_PER_MINUTE = 60;
+export const ZOMA_ATTRIBUTION_MAX_PER_MINUTE = 30;
 export const ZOMA_ACTIVATE_MAX_PER_MINUTE = 20;
 
 function throttle(bucket: string, maxPerMinute: number) {
@@ -155,7 +162,7 @@ function codeForm(message?: string) {
   );
 }
 
-function renderStep(res: Response, step: BrowserStep, req?: Request) {
+export function renderStep(res: Response, step: BrowserStep, req?: Request) {
   if (step.kind === 'redirect') return res.redirect(req?.method === 'POST' ? 303 : 302, step.url);
   if (step.kind === 'ask_ads_experience') {
     // One click answers: each option is a submit button carrying the same `answer` field the radios used.
@@ -175,11 +182,12 @@ function renderStep(res: Response, step: BrowserStep, req?: Request) {
   if (step.kind === 'pick_account') {
     // Pre-check the first active account so a disabled or closed one is never picked by default;
     // with none active, the first account as before. Every account stays selectable.
+    const chosenBySource = step.accounts.some((a) => a.checked);
     const preChecked = Math.max(0, step.accounts.findIndex((a) => a.account_status === META_ACCOUNT_ACTIVE));
     const options = step.accounts
       .map(
         (a, i) =>
-          `<label><input type="checkbox" name="account_id" value="${escapeHtml(a.account_id)}"${i === preChecked ? ' checked' : ''}> ` +
+          `<label><input type="checkbox" name="account_id" value="${escapeHtml(a.account_id)}"${(chosenBySource ? a.checked : i === preChecked) ? ' checked' : ''}> ` +
           `<span>${escapeHtml(a.name || a.account_id)} <small>(${escapeHtml(a.account_id)}${a.currency ? `, ${escapeHtml(a.currency)}` : ''})${accountStatusHtml(a.account_status)}</small></span></label>`,
       )
       .join('');
@@ -222,6 +230,8 @@ export function createZomaRouter(
   approvalExecutionDeps: ApprovalExecutionDeps = { ...defaultApprovalExecutionDeps, now: approvalDeps.now, secret: approvalDeps.secret },
 ): Router {
   const router = Router();
+  const shownPages = new ShownConfirmPages();
+  const signedInSetup = (req: Request) => readSetupCookie(req.headers.cookie, 'zoma_setup_browser', deps.backendUrl());
 
   router.post('/setup', throttle('setup', ZOMA_SETUP_MAX_PER_MINUTE), async (req: Request, res: Response) => {
     try {
@@ -233,10 +243,21 @@ export function createZomaRouter(
         chose: req.body?.chose ?? req.query.chose,
         // ENG-3489: a blank or malformed body code must not hide the one the MCP link put on this URL.
         trackingCode: safeTrackingCode(req.body?.[TRACKING_CODE_PARAM]) ?? req.query[TRACKING_CODE_PARAM],
+        adVisitId: safeAdVisitId(req.body?.[AD_VISIT_PARAM]) ?? req.query[AD_VISIT_PARAM],
+        aiSource: safeAiSource(req.body?.[AI_SOURCE_PARAM]) ?? req.query[AI_SOURCE_PARAM],
       }));
     } catch (error) {
       logZomaSetup({ step: 'setup_started', outcome: 'error', reason: error });
       return res.status(500).json({ error: 'server_error', error_description: 'Could not start Zoma setup.' });
+    }
+  });
+
+  router.post('/attribution', throttle('attribution', ZOMA_ATTRIBUTION_MAX_PER_MINUTE), async (req: Request, res: Response) => {
+    try {
+      return res.status(await recordAdVisit(req.body, { ip: req.ip, userAgent: req.get('user-agent'), gpc: req.get('sec-gpc') === '1' })).end();
+    } catch (error) {
+      console.warn('[zoma-ad-events] visit not recorded:', error instanceof Error ? error.name : 'UnknownError');
+      return res.status(503).end();
     }
   });
 
@@ -256,6 +277,8 @@ export function createZomaRouter(
     try {
       const start = await beginVerification(req.query.user_code, deps);
       if (!start.ok) return page(res, 400, 'Set up Zoma', codeForm(start.message));
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Set-Cookie', setupCookie('zoma_setup_start', start.state, ZOMA_DEVICE_EXPIRES_SEC, deps.backendUrl()));
       return res.redirect(302, start.redirect);
     } catch (error) {
       return failPage(res, 'activate_visited', error);
@@ -266,6 +289,13 @@ export function createZomaRouter(
     try {
       const result = await completeVerification({ code: req.query.code, state: req.query.state, error: req.query.error }, deps);
       if (!result.ok) return page(res, 400, 'Zoma setup', `<p>${escapeHtml(result.message)}</p>`);
+      // ENG-3808: only the browser that began this very sign-in is marked as signed in to the setup.
+      if (readSetupCookie(req.headers.cookie, 'zoma_setup_start', deps.backendUrl()) === req.query.state) {
+        res.setHeader('Set-Cookie', [
+          setupCookie('zoma_setup_start', '', 0, deps.backendUrl()),
+          setupCookie('zoma_setup_browser', result.deviceId, ZOMA_ONBOARDING_WINDOW_SEC, deps.backendUrl()),
+        ]);
+      }
       // Approved: go straight on to the next unfinished step (Meta, then payment) in this browser.
       return renderStep(res, await continueInBrowser(result.deviceId, deps));
     } catch (error) {
@@ -276,7 +306,8 @@ export function createZomaRouter(
   router.get('/meta/callback', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
     try {
       const q = req.query;
-      return renderStep(res, await completeMetaConnect({ code: q.code, state: q.state, error: q.error, error_reason: q.error_reason }, deps));
+      const params = { code: q.code, state: q.state, error: q.error, error_reason: q.error_reason, signedInSetup: signedInSetup(req) };
+      return renderStep(res, await shownPages.open(['meta', params], () => completeMetaConnect(params, deps)));
     } catch (error) {
       return failPage(res, 'meta_callback', error);
     }
@@ -284,7 +315,7 @@ export function createZomaRouter(
 
   router.post('/meta/select', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
     try {
-      return renderStep(res, await selectMetaAccounts({ t: req.body?.t, account_id: req.body?.account_id }, deps), req);
+      return renderStep(res, await selectMetaAccounts({ t: req.body?.t, account_id: req.body?.account_id, signedInSetup: signedInSetup(req) }, deps), req);
     } catch (error) {
       return failPage(res, 'meta_connect', error);
     }
@@ -293,7 +324,8 @@ export function createZomaRouter(
   router.get('/google/callback', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
     try {
       const q = req.query;
-      return renderStep(res, await completeGoogleConnect({ code: q.code, state: q.state, error: q.error }, googleDeps));
+      const params = { code: q.code, state: q.state, error: q.error };
+      return renderStep(res, await shownPages.open(['google', params], () => completeGoogleConnect(params, googleDeps)));
     } catch (error) {
       return failPage(res, 'google_callback', error);
     }
@@ -377,9 +409,9 @@ export function createZomaRouter(
   });
 
   // Start a plan from the website (ChatGPT callers get no checkout link in the chat).
-  router.get('/plan/start', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (_req: Request, res: Response) => {
+  router.get('/plan/start', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
     try {
-      const { redirect, state } = await beginZomaPlanStart(planDeps);
+      const { redirect, state } = await beginZomaPlanStart(planDeps, { trackingCode: req.query[TRACKING_CODE_PARAM], aiSource: req.query[AI_SOURCE_PARAM] });
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Set-Cookie', zomaPlanCookie(state, ZOMA_PLAN_STATE_TTL_SEC, planDeps));
       return res.redirect(302, redirect);

@@ -89,6 +89,50 @@ describe('ENG-2927 event sources', () => {
     expect(rec.recommendations.map((r: any) => r.type)).not.toContain('PIXEL_NOT_FIRING');
   });
 
+  // ENG-3920: Meta sometimes answers 200 with no events although there were some.
+  describe('ENG-3920 an empty stats answer is read once more', () => {
+    const counted = (count: number) => ({ data: [{ aggregation: 'event', data: [{ value: 'PageView', count }] }] });
+    const EMPTY = { data: [] };
+    const answering = (answers: any[]) => {
+      const g = graph();
+      const other = g.deps.readGraph;
+      let reads = 0;
+      g.deps.readGraph = async (u, a, path, params) => {
+        if (path !== '42/stats') return other(u, a, path, params);
+        const answer = answers[reads++];
+        if (answer === undefined || answer instanceof Error) throw answer ?? new Error('one read too many');
+        return answer;
+      };
+      return { g, reads: () => reads };
+    };
+    it.each([
+      ['events in the first answer', [counted(7)], 'ACTIVE', 7, 1],
+      ['events only in the second answer', [EMPTY, counted(5)], 'ACTIVE', 5, 2],
+      ['no events in either answer', [EMPTY, EMPTY], 'NOT_FIRING', 0, 2],
+      ['the second read fails', [EMPTY, new Error('timeout')], 'NOT_FIRING', 0, 2],
+      ['the first read fails', [new Error('timeout')], 'NOT_FIRING', undefined, 1],
+    ])('health, %s', async (_label, answers: any[], state, events, reads) => {
+      const t = answering(answers);
+      const health: any = await runMetaEventSourceTool('meta_event_source_get_health', 'u', '111', { pixel_id: '42' }, t.g.deps);
+      expect(health.state).toBe(state);
+      expect(health.events_last_24h).toBe(events);
+      expect(t.reads()).toBe(reads);
+    });
+
+    it('a pixel that fired recently causes no stats read', async () => {
+      const t = answering([]);
+      const health: any = await runMetaEventSourceTool('meta_event_source_get_health', 'u', '111', { pixel_id: '41' }, t.g.deps);
+      expect(health.state).toBe('ACTIVE');
+      expect(t.reads()).toBe(0);
+    });
+
+    it('recommendations name a pixel whose events are only in the second answer', async () => {
+      const t = answering([EMPTY, counted(5)]);
+      const rec: any = await runMetaEventSourceTool('meta_event_source_get_recommendations', 'u', '111', { catalog_id: '502' }, t.g.deps);
+      expect(rec.recommendations[0].message).toContain('(41, 42)');
+    });
+  });
+
   it('a stale pixel with zero recent events, or unreadable stats, stays NOT_FIRING', async () => {
     const zero = graph({ '42/stats': { data: [{ aggregation: 'event', data: [] }] } });
     expect(await runMetaEventSourceTool('meta_event_source_get_health', 'u', '111', { pixel_id: '42' }, zero.deps)).toMatchObject({ state: 'NOT_FIRING', events_last_24h: 0 });
@@ -213,6 +257,7 @@ describe('ENG-2927 gateway: scope + metering', () => {
       rateLimiter: { check: () => ({ allowed: true, remaining: 1, resetInMs: 0 }) },
       // ENG-3226 hides these tools until Meta grants business_management; this suite covers their gating for when it does.
       unavailableToolMessage: () => null,
+      assertCatalogWriteReady: jest.fn().mockResolvedValue(undefined),
       runEventSourceTool: jest.fn().mockResolvedValue({ success: true, verification: 'CONFIRMED', id: '41' }),
     };
     return { raw, deps: raw as unknown as MetaToolkitGatewayDeps };
