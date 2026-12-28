@@ -26,7 +26,7 @@ const MAX_PAGES = 10;
 const READ_TIMEOUT_MS = 20_000;
 const MAX_CAMPAIGN_IDS = 50;
 /** Every status a campaign can have. Meta leaves archived campaigns out of a filtered insights read unless the filter names their status. */
-const EVERY_CAMPAIGN_STATUS = ['ACTIVE', 'PAUSED', 'ARCHIVED', 'DELETED', 'IN_PROCESS', 'WITH_ISSUES'];
+export const EVERY_CAMPAIGN_STATUS = ['ACTIVE', 'PAUSED', 'ARCHIVED', 'DELETED', 'IN_PROCESS', 'WITH_ISSUES'];
 
 /** Conversion actions tried in order when the caller does not name one. Each group is one concept. */
 const CONVERSION_PRIORITY: ReadonlyArray<readonly string[]> = [

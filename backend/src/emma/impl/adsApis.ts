@@ -3408,6 +3408,13 @@ function linkedInReadError(result: linkedInAdsService.LinkedInAdsApiResult, fall
   return Object.assign(new Error(result.error || fallback), { linkedInStatus: result.status });
 }
 
+/** ENG-3928: the list of a LinkedIn read. A success without a list is a failed read: as an empty list it would say there is nothing there. */
+function linkedInElements(result: linkedInAdsService.LinkedInAdsApiResult, fallback: string): any[] {
+  if (!result.success) throw linkedInReadError(result, fallback);
+  // The 200 is left out: the read routes would show it as the reason.
+  if (result.data?.unreadable || !Array.isArray(result.data?.elements)) throw linkedInReadError({ success: false }, fallback);
+  return result.data.elements;
+}
 
 /**
  * Master method for LinkedIn Ads entity management (campaigns, creatives, targeting, etc.)
@@ -3496,8 +3503,7 @@ export async function callLinkedInMarketingApi(
     case 'AD_ACCOUNT': {
       if (action === 'LIST') {
         const result = await li.listAdAccounts(accessToken);
-        if (!result.success) throw linkedInReadError(result, 'Failed to list ad accounts');
-        return { success: true, adAccounts: result.data?.elements || [], ...cut(result.data) };
+        return { success: true, adAccounts: linkedInElements(result, 'Failed to list ad accounts'), ...cut(result.data) };
       }
       return unknownLinkedInAction('AD_ACCOUNT', action, ['LIST']);
     }
@@ -3505,8 +3511,7 @@ export async function callLinkedInMarketingApi(
     case 'CAMPAIGN_GROUP': {
       if (action === 'LIST') {
         const result = await li.listCampaignGroups(accessToken, accountId, params);
-        if (!result.success) throw linkedInReadError(result, 'Failed to list campaign groups');
-        return { success: true, campaignGroups: result.data?.elements || [], ...cut(result.data) };
+        return { success: true, campaignGroups: linkedInElements(result, 'Failed to list campaign groups'), ...cut(result.data) };
       }
       if (action === 'CREATE') {
         const result = await linkedInAdsService.createCampaignGroup(accessToken, accountId, params);
@@ -3530,8 +3535,7 @@ export async function callLinkedInMarketingApi(
     case 'CAMPAIGN': {
       if (action === 'LIST') {
         const result = await li.listCampaigns(accessToken, accountId, params);
-        if (!result.success) throw linkedInReadError(result, 'Failed to list campaigns');
-        return { success: true, campaigns: result.data?.elements || [], ...cut(result.data) };
+        return { success: true, campaigns: linkedInElements(result, 'Failed to list campaigns'), ...cut(result.data) };
       }
       if (action === 'CREATE') {
         const result = await linkedInAdsService.createCampaign(accessToken, accountId, params);
@@ -3556,8 +3560,7 @@ export async function callLinkedInMarketingApi(
       if (action === 'LIST') {
         if (!params.campaign_id) throw new Error('LIST creatives requires params.campaign_id');
         const result = await li.listCreatives(accessToken, accountId, params.campaign_id);
-        if (!result.success) throw linkedInReadError(result, 'Failed to list creatives');
-        const rawCreatives: any[] = result.data?.elements || [];
+        const rawCreatives = linkedInElements(result, 'Failed to list creatives');
         // ENG-239: a content.reference creative only carries a bare post URN
         // pointer -- expand it with the referenced post's own fields
         // (contentLandingPage etc) so a caller can see the actual destination
@@ -3668,14 +3671,12 @@ export async function callLinkedInMarketingApi(
     case 'TARGETING': {
       if (action === 'LIST_FACETS') {
         const result = await li.listTargetingFacets(accessToken);
-        if (!result.success) throw linkedInReadError(result, 'Failed to list targeting facets');
-        return { success: true, facets: result.data?.elements || [] };
+        return { success: true, facets: linkedInElements(result, 'Failed to list targeting facets') };
       }
       if (action === 'SEARCH') {
         if (!params.facet) throw new Error('SEARCH requires facet');
         const result = await li.searchTargetingEntities(accessToken, { facet_urn: params.facet, query: params.query });
-        if (!result.success) throw linkedInReadError(result, 'Failed to search targeting entities');
-        return { success: true, entities: result.data?.elements || [] };
+        return { success: true, entities: linkedInElements(result, 'Failed to search targeting entities') };
       }
       if (action === 'ESTIMATE_REACH') {
         // Accept the same targeting shapes as CAMPAIGN CREATE: the flat
@@ -3685,7 +3686,7 @@ export async function callLinkedInMarketingApi(
           throw new Error('ESTIMATE_REACH requires targeting: pass targeting_include (array of { facet_urn, values }) or targeting_criteria.');
         }
         const result = await li.getAudienceCount(accessToken, targetingCriteria);
-        if (!result.success) throw linkedInReadError(result, 'Failed to estimate audience reach');
+        linkedInElements(result, 'Failed to estimate audience reach');
         return { success: true, audienceCount: result.data };
       }
       return unknownLinkedInAction('TARGETING', action, ['LIST_FACETS', 'SEARCH', 'ESTIMATE_REACH']);
@@ -3890,8 +3891,5 @@ export async function callLinkedInAdsInsightsApi(
     params.fields || ['impressions', 'clicks', 'costInLocalCurrency'],
     { campaign_group_ids: params.campaign_groups, campaign_ids: params.campaigns, creative_ids: params.creatives }
   );
-  if (!result.success) {
-    throw linkedInReadError(result, 'LinkedIn Ads API request failed');
-  }
-  return { success: true, analytics: result.data?.elements || result.data };
+  return { success: true, analytics: linkedInElements(result, 'LinkedIn Ads API request failed') };
 }

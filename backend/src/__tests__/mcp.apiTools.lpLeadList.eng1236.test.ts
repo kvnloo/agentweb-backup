@@ -48,6 +48,9 @@ describe('set_landing_page_lead_list (ENG-1236)', () => {
     ['is a number', { page_id: 'p1', lead_list_id: 12 }, 'lead_list_id is required'],
     ['is an object', { page_id: 'p1', lead_list_id: { id: 'list_1' } }, 'lead_list_id is required'],
     ['is missing with all other inputs', undefined, 'lead_list_id is required'],
+    // ENG-3858: the agent named a list, only not as lead_list_id.
+    ['is null beside a misnamed one', { page_id: 'p1', lead_list_id: null, list_id: 'list_1' }, '"list_id" is not an input'],
+    ['is empty beside a misnamed one', { page_id: 'p1', lead_list_id: ' ', leadListId: 'list_1' }, '"leadListId" is not an input'],
   ])('changes nothing when lead_list_id %s', async (_, args, message) => {
     const call = mcpToolRegistry.execute('set_landing_page_lead_list', args, context);
     await expect(call).rejects.toThrow(message);

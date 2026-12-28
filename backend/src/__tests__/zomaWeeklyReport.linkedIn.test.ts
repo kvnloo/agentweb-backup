@@ -108,6 +108,23 @@ describe('getAdsWeeks: LinkedIn Ads', () => {
       { start: { year: 2026, month: 11, day: 16 }, end: { year: 2026, month: 11, day: 22 } }, expect.arrayContaining(['pivotValues', 'costInLocalCurrency']));
   });
 
+  it.each([
+    ['names a campaign that ended this week (ENG-3924)', { success: true, data: { elements: [{ id: 43, name: 'Webinar', status: 'COMPLETED' }] } }, 'Webinar'],
+    ['keeps the other names when the ended campaigns cannot be read', { success: false, status: 400 }, 'Campaign 43'],
+  ])('%s', async (_case, ended, name) => {
+    accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([liAccount('9')]);
+    mockAnalytics.mockImplementation(async (_t: string, _id: string, pivot: string) => ({
+      success: true,
+      data: { elements: pivot === 'CAMPAIGN'
+        ? [{ pivotValues: ['urn:li:sponsoredCampaign:42'], costInLocalCurrency: '8' }, { pivotValues: ['urn:li:sponsoredCampaign:43'], costInLocalCurrency: '3' }]
+        : [liRow('2026-11-22', '11', 100, 2)] },
+    }));
+    // As LinkedIn does: without a status the list holds active, paused, draft and archived campaigns only.
+    mockListCampaigns.mockImplementation(async (_t: string, _id: string, params?: { status?: string }) =>
+      params?.status?.includes('COMPLETED') ? ended : { success: true, data: { elements: [{ id: 42, name: 'Q4 demand', status: 'ACTIVE' }] } });
+    expect((await read())[0]).toMatchObject({ ads: { spend: 11, topCampaigns: [{ name: 'Q4 demand', spend: 8 }, { name, spend: 3 }] } });
+  });
+
   it('a failed campaign breakdown still sends the LinkedIn numbers', async () => {
     accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([liAccount('9')]);
     mockAnalytics.mockImplementation(async (_t: string, _id: string, pivot: string) =>
