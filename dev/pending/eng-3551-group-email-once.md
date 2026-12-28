@@ -1,0 +1,8 @@
+## ENG-3551: a CRM group email reaches nobody twice (ENG-3551, ENG-3633, ENG-3186 prepare) (2026-12-28)
+
+- Cause: the pending record was the only memory of who was sent to, and it was deleted when a run finished, so a late resume or a second click emailed every id given. In-request sends (50 leads or fewer, or Resend) took no claim, and the record was per user, so a teammate's send was not seen.
+- `POST /api/crm/lists/:listId/group-email/send`: every send claims the list first (409 `GROUP_EMAIL_ALREADY_SENDING` while one runs). `resumeOf: <batch.createdAt>` sends only to leads still owed, or answers 200 `{ alreadySent: true, sent: 0, total: 0 }`. The same subject and HTML to anyone who got it in the last 24 hours is 409 `GROUP_EMAIL_REPEAT` `{ alreadySentCount, notYetSentCount }`; `repeat: 'skip' | 'send'` answers it. Unreadable records: 503, nothing sent.
+- Storage: additive items in AW-Configs, one partition per LIST (`__system__:groupEmail:<listId>`): `pending:current`, `pending:progress`, `pending:waiting:<createdAt>`, `sent:<finishedAt>:<hash>:<runId>` (deleted after 60 days). Per lead only the progress item is written (under 1 KB; the whole email and id list before). Records under the old key are still read, resumed and dismissed, for the caller and the list owner.
+- An unfinished email is no longer lost when a different email is sent to the same list: it waits and is shown again afterwards.
+- `/group-email/prepare` takes `leadIds`.
+- Rollback: revert the PR. Unfinished emails saved by this version are then not shown until it is back (the old code does not read the new partition).
