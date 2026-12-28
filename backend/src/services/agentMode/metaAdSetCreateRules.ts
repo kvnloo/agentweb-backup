@@ -98,6 +98,12 @@ export function applyMetaAdSetCreateRules(args: any, campaign: any): { campaignH
     }
   }
 
+  // ENG-3956: with a daily budget, on the ad set or on its campaign, Meta counts 24 hours from now or from a later start (100/1487793).
+  if (endTime && Number(campaignHasBudget ? campaign.daily_budget : dailyBudget) > 0
+    && endTime.getTime() - Math.max(startTime.getTime(), Date.now()) < 24 * 60 * 60 * 1000) {
+    throw new Error('An ad set with a daily budget must run for at least 24 hours, counted from now or from a later start_time.');
+  }
+
   // Auto-set start_time for ACTIVE status if missing
   if (args.status === 'ACTIVE' && !args.start_time) {
     args.start_time = new Date().toISOString();
@@ -107,6 +113,11 @@ export function applyMetaAdSetCreateRules(args: any, campaign: any): { campaignH
   const allowedGoals = META_OBJ_GOAL_MAP[objective];
   if (!allowedGoals || !allowedGoals.includes(args.optimization_goal)) {
     throw new Error(`Optimization goal "${args.optimization_goal}" is not compatible with campaign objective "${objective}". Allowed: ${allowedGoals?.join(', ') || 'none'}`);
+  }
+
+  // ENG-3956: 100/1815430. Which pixel and event is the caller's choice, so it is asked for, not filled in.
+  if (args.optimization_goal === 'OFFSITE_CONVERSIONS' && !Object.keys(args.promoted_object ?? {}).length) {
+    throw new Error('optimization_goal "OFFSITE_CONVERSIONS" needs a promoted_object, for example {"pixel_id": "...", "custom_event_type": "LEAD"}.');
   }
 
   const allowedBilling = META_GOAL_BILLING_MAP[args.optimization_goal];

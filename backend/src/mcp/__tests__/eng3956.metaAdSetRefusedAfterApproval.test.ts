@@ -1,6 +1,6 @@
 /**
- * ENG-3956: two kinds of new Meta ad set got a preview although Meta refuses them after the approval.
- * Meta's answers come from validate_only calls on our own ad account on 2026-12-28 (100/2446167 and 100/1885760).
+ * ENG-3956: four kinds of new Meta ad set got a preview although Meta refuses them after the approval.
+ * Meta's answers come from validate_only calls on our own ad account on 2026-12-28 (100/2446167, 100/1885760, 100/1815430, 100/1487793).
  */
 import { buildListResult } from '../../services/agentMode/metaListScope';
 import { executeMetaToolkitWrite, type MetaToolkitWriteDeps } from '../metaToolkitWrites';
@@ -82,5 +82,36 @@ describe('ENG-3956 another goal than the ad sets of a lowest cost campaign with 
     const d = deps(campaign, () => goals('LANDING_PAGE_VIEWS'));
     expect(await run(params, d)).toMatchObject({ status: 'PREVIEW' });
     expect(d.listAdSetGoals).not.toHaveBeenCalled();
+  });
+});
+
+describe('ENG-3956 website conversions without a promoted object', () => {
+  const LEADS = { ...OWN, objective: 'OUTCOME_LEADS' };
+  it.each([['none', undefined], ['an empty one', {}]])('are refused before the preview with %s', async (_what, promoted_object) => {
+    await expect(run({ daily_budget: 20, optimization_goal: 'OFFSITE_CONVERSIONS', promoted_object }, deps(LEADS))).rejects.toThrow('"OFFSITE_CONVERSIONS" needs a promoted_object');
+  });
+
+  it('are previewed with a pixel and an event', async () => {
+    expect(await run({ daily_budget: 20, optimization_goal: 'OFFSITE_CONVERSIONS', promoted_object: { pixel_id: '5', custom_event_type: 'LEAD' } }, deps(LEADS))).toMatchObject({ status: 'PREVIEW' });
+  });
+});
+
+describe('ENG-3956 a daily budget that runs less than 24 hours', () => {
+  const at = (hours: number) => new Date(Date.now() + hours * 3_600_000).toISOString();
+  it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
+    ['ends too soon', { daily_budget: 20, end_time: at(23) }, OWN],
+    ['started days ago but ends too soon', { daily_budget: 20, start_time: at(-72), end_time: at(10) }, OWN],
+    ['starts later and ends too soon', { daily_budget: 20, start_time: at(48), end_time: at(60) }, OWN],
+    ['uses the daily budget of its campaign', { end_time: at(10) }, CBO],
+  ])('is refused before the preview when it %s', async (_what, params, campaign) => {
+    await expect(run(params, deps(campaign))).rejects.toThrow('An ad set with a daily budget must run for at least 24 hours');
+  });
+
+  it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
+    ['a daily budget for more than a day', { daily_budget: 20, end_time: at(26) }, OWN],
+    ['a daily budget without an end', { daily_budget: 20 }, OWN],
+    ['the lifetime budget of the campaign', { end_time: at(10) }, { ...CBO, daily_budget: '0', lifetime_budget: '50000' }],
+  ])('still previews %s', async (_what, params, campaign) => {
+    expect(await run(params, deps(campaign))).toMatchObject({ status: 'PREVIEW' });
   });
 });

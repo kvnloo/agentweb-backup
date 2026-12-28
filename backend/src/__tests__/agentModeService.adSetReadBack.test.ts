@@ -82,6 +82,8 @@ describe('ENG-838 AC4 — the applied ad set settings are read back from Meta, n
     targeting: { geo_locations: { countries: ['US'] } }
   };
 
+  afterEach(() => jest.restoreAllMocks());
+
   beforeEach(() => {
     service = new AgentModeService();
     jest.clearAllMocks();
@@ -169,6 +171,7 @@ describe('ENG-838 AC4 — the applied ad set settings are read back from Meta, n
   });
 
   it('reports a schedule that did not land', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-09-01T00:00:00Z')); // ENG-3956: an end in the past is refused with a daily budget
     (metaService.getAdSet as jest.Mock).mockResolvedValue({
       id: 'adset_new',
       name: 'Ad Set',
@@ -192,6 +195,7 @@ describe('ENG-838 AC4 — the applied ad set settings are read back from Meta, n
   });
 
   it('treats an equivalent end_time in the account timezone as applied, not overridden (ENG-01 live run)', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-13T16:44:56Z')); // ENG-3956: an end in the past is refused with a daily budget
     // Exact shape from the ENG-01 production run: requested in UTC with microseconds,
     // Meta echoed the same instant in the account's Pacific timezone at whole seconds.
     (metaService.getAdSet as jest.Mock).mockResolvedValue({
