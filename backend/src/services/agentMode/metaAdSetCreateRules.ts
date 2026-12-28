@@ -1,5 +1,8 @@
 import { META_GOAL_BID_STRATEGY_MAP, META_GOAL_BILLING_MAP, META_OBJ_GOAL_MAP } from '../../utils/metaConstants';
 
+/** The kinds of place Meta takes as an ad set's only location. The create and the update check both use this list (ENG-3952). */
+export const META_AD_SET_LOCATION_KINDS = ['countries', 'country_groups', 'regions', 'cities', 'zips', 'geo_markets', 'custom_locations', 'places'];
+
 /**
  * ENG-3950: the rules a new Meta ad set must pass, taken as they were from createMetaAdsAdSet. The create runs them, and Zoma runs
  * them before its preview, so nobody approves an ad set that the create then refuses.
@@ -156,16 +159,16 @@ export function applyMetaAdSetCreateRules(args: any, campaign: any): { campaignH
     throw new Error('targeting.geo_locations is required and cannot be empty.');
   }
   const geo = args.targeting.geo_locations;
-  if (!geo.countries && !geo.regions && !geo.cities && !geo.zips) {
-    throw new Error('targeting.geo_locations must contain at least one of: countries, regions, cities, or zips.');
-  }
-
   // Validate geo arrays are non-empty (e.g. countries: [] is invalid)
   const geoFields = ['countries', 'regions', 'cities', 'zips'] as const;
   for (const field of geoFields) {
     if (geo[field] && Array.isArray(geo[field]) && geo[field].length === 0) {
       throw new Error(`targeting.geo_locations.${field} cannot be an empty array. Either provide values or omit the field.`);
     }
+  }
+
+  if (!META_AD_SET_LOCATION_KINDS.some((kind) => (Array.isArray(geo[kind]) ? geo[kind].length > 0 : geo[kind]))) {
+    throw new Error('targeting.geo_locations must contain at least one of: countries, regions, cities, or zips.');
   }
 
   // Age validation

@@ -33,7 +33,7 @@
 import { getJwtSecret } from '../config/jwt';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import { isMetaAdAccount } from '../services/metaTokenRefresh';
-import { applyMetaAdSetCreateRules } from '../services/agentMode/metaAdSetCreateRules';
+import { applyMetaAdSetCreateRules, META_AD_SET_LOCATION_KINDS } from '../services/agentMode/metaAdSetCreateRules';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
@@ -308,7 +308,7 @@ function validateEditFields(params: any, keys: string[]) {
   // strip the ad set's country targeting (the spec replaces the current one as a whole).
   if (params.targeting !== undefined) {
     const geo = params.targeting.geo_locations;
-    const hasLocation = geo && typeof geo === 'object' && ['countries', 'regions', 'cities', 'zips', 'geo_markets', 'custom_locations', 'places']
+    const hasLocation = geo && typeof geo === 'object' && META_AD_SET_LOCATION_KINDS
       .some((k) => Array.isArray(geo[k]) && geo[k].length > 0);
     if (!hasLocation) {
       throw new MetaToolkitRefusal('targeting.geo_locations is required and cannot be empty: the targeting spec replaces the current one, so include the locations (e.g. {"countries": ["US"]}) along with any other changes.');
