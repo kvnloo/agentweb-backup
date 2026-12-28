@@ -749,6 +749,19 @@ describe("POST /revert-publish", () => {
     expect(mockMarkReverted).toHaveBeenCalledWith("page-123", expect.any(String));
   });
 
+  it("SUCCESS: names the page's own domain, not the Vercel address (ENG-3887)", async () => {
+    const deployedUrl = "https://acme-1234.vercel.app";
+    mockGetLandingPageById.mockResolvedValue({ ...PUBLISHED_PAGE, deployedUrl, customDomainUrl: "https://pages.acme.com" });
+    mockedAxios.get.mockResolvedValueOnce(axiosRes({ object: { sha: "merge-sha-bbb" } }));
+    mockedAxios.patch.mockResolvedValueOnce(axiosRes({ ref: "refs/heads/main" }));
+
+    const res = await request(app)
+      .post("/api/landing-pages/v0/generated/page-123/revert-publish");
+
+    expect(res.body).toMatchObject({ success: true, live_url: "https://pages.acme.com", deployed_url: deployedUrl });
+    expect(res.body.message).toBe("Reverted the last publish. Your site at https://pages.acme.com will update shortly.");
+  });
+
   it("SUCCESS: still succeeds when Vercel redeploy and mark-reverted fail", async () => {
     mockGetLandingPageById.mockResolvedValue(PUBLISHED_PAGE);
     mockedAxios.get.mockResolvedValueOnce(axiosRes({ object: { sha: "merge-sha-bbb" } }));

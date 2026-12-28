@@ -11,6 +11,7 @@ jest.mock('../utils/secretsManager');
 jest.mock('../utils/s3Utils');
 jest.mock('openai');
 jest.mock('axios');
+jest.mock('../utils/callerUrlFetch', () => require('./helpers/callerUrlFetchAxiosBridge').callerUrlFetchViaAxiosMock());
 jest.mock('@google/generative-ai');
 jest.mock('@runwayml/sdk');
 jest.mock('sharp', () => {

@@ -44,6 +44,7 @@ function fakeApi(over: Record<string, jest.Mock> = {}) {
     getAudienceCount: jest.fn().mockResolvedValue({ success: true, status: 200, data: { elements: [{ total: 1000 }] } }),
     getAdAnalytics: jest.fn().mockResolvedValue(ok([{ impressions: 5, clicks: 1, costInLocalCurrency: '2.50' }])),
     resolveTargetingCriteria: jest.fn((p: any) => ({ include: { and: p.targeting_include.map((c: any) => ({ or: { [c.facet_urn]: c.values } })) } })),
+    getCampaignGroup: jest.fn().mockResolvedValue(ok([])), getCampaign: jest.fn().mockResolvedValue(ok([])), getCreative: jest.fn().mockResolvedValue(ok([])),
     ...over,
   };
 }
