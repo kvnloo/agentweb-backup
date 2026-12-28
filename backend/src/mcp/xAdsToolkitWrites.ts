@@ -204,6 +204,8 @@ const ID = /^[A-Za-z0-9]{1,32}$/;
 const NUMERIC_ID = /^\d{1,25}$/;
 /** X media keys look like 3_1234567890 (type prefix + media id). */
 const MEDIA_KEY = /^\d{1,2}_\d{1,25}$/;
+/** ENG-3930: X refuses a whole targeting batch above this size. */
+const X_TARGETING_BATCH_MAX = 500;
 const PLACEMENTS = ['ALL_ON_TWITTER', 'PUBLISHER_NETWORK', 'TWITTER_PROFILE', 'TWITTER_SEARCH', 'TWITTER_TIMELINE'];
 
 const requireId = (v: unknown, field: string): string => {
@@ -830,19 +832,25 @@ export async function executeXAdsWrite(
     throw new MetaToolkitRefusal(`X rejected the change, so nothing was changed: ${(error as Error).message}`, xAdsFailureReason(error));
   }
 
-  // Targeting for a new line item (one batch request); a failure leaves a PAUSED line item without it.
+  // Targeting for a new line item, in batches X accepts; a failure stops there and leaves a PAUSED line item without the rest.
   let targetingError: string | undefined;
   let targetingRejected = false;
+  let targetingCutShort = false;
   if (v.op === 'LINE_ITEM CREATE' && createdId && v.targeting.length) {
+    let sent = 0;
     try {
-      await call({
-        method: 'POST',
-        path: `/batch/accounts/${acct}/targeting_criteria`,
-        json: v.targeting.map((c) => ({ operation_type: 'Create', params: { line_item_id: createdId, operator_type: 'EQ', ...c } })),
-      });
+      for (; sent < v.targeting.length; sent += X_TARGETING_BATCH_MAX) {
+        await call({
+          method: 'POST',
+          path: `/batch/accounts/${acct}/targeting_criteria`,
+          json: v.targeting.slice(sent, sent + X_TARGETING_BATCH_MAX)
+            .map((c) => ({ operation_type: 'Create', params: { line_item_id: createdId, operator_type: 'EQ', ...c } })),
+        });
+      }
     } catch (error) {
       targetingError = (error as Error).message;
-      targetingRejected = !outcomeUnknown(error);
+      targetingRejected = !outcomeUnknown(error) && sent === 0;
+      targetingCutShort = !outcomeUnknown(error) && sent > 0;
     }
   }
 
@@ -850,6 +858,8 @@ export async function executeXAdsWrite(
   const result: Record<string, unknown> = { success: false, op: v.op };
   // Set before the read-back, which can fail: X already refused the targeting.
   if (targetingRejected) result.targeting_error = `The line item was created PAUSED but its targeting was not set: ${targetingError}`;
+  // An earlier batch is set, so only X's own reason is given; the read-back lists what is missing.
+  if (targetingCutShort) result.targeting_error = targetingError;
   let verification: WriteVerification = 'UNCONFIRMED';
   try {
     if (v.op === 'PROMOTED_TWEET CREATE') {
@@ -901,13 +911,13 @@ export async function executeXAdsWrite(
         if (targetingRejected) {
           verification = 'MISMATCH';
         } else {
-          const criteria = await deps.listAll({ credentials: session.credentials, fetchImpl: session.fetchImpl, path: `/accounts/${acct}/targeting_criteria`, query: { line_item_ids: id } });
+          const criteria = await deps.listAll({ credentials: session.credentials, fetchImpl: session.fetchImpl, path: `/accounts/${acct}/targeting_criteria`, query: { line_item_ids: id, count: 1000 } });
           const have = new Set(criteria.filter((c) => !c.deleted).map((c) => `${c.targeting_type}:${String(c.targeting_value).toLowerCase()}`));
           const missing = v.targeting.filter((c) => !have.has(`${c.targeting_type}:${c.targeting_value.toLowerCase()}`));
           if (missing.length) {
             verification = 'MISMATCH';
             result.missing_targeting = missing;
-            if (targetingError) result.targeting_error = `The line item was created PAUSED but X did not give a definite answer setting its targeting: ${targetingError}`;
+            if (targetingError) result.targeting_error ??= `The line item was created PAUSED but X did not give a definite answer setting its targeting: ${targetingError}`;
           }
         }
       }
