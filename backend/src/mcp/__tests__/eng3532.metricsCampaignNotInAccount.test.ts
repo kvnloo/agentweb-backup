@@ -81,6 +81,14 @@ describe('ENG-3532 get_meta_ads_metrics on a campaign that is not in the ad acco
     await expect(call(metrics(0), { campaign_ids: ['9'] })).resolves.toEqual({ ...metrics(0), campaign_ids_not_checked: ['9'], message: notChecked(metrics(0)) });
   });
 
+  it('keeps the metrics when Meta limits only the check, without waiting for the limit', async () => {
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify({ error: { code: 17, message: 'User request limit reached' } }), { status: 400 }));
+    const sleep = jest.fn().mockResolvedValue(undefined);
+    await expect(call(metrics(0), { campaign_ids: ['9'] }, { sleep })).resolves.toEqual({ ...metrics(0), campaign_ids_not_checked: ['9'], message: notChecked(metrics(0)) });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
   it('keeps the metrics when the second account read fails', async () => {
     const listAccounts = jest.fn().mockResolvedValueOnce([ACCOUNT]).mockRejectedValue(new Error('throttled'));
     await expect(call(metrics(0), { campaign_ids: ['9'] }, { listAccounts })).resolves.toEqual({ ...metrics(0), campaign_ids_not_checked: ['9'], message: notChecked(metrics(0)) });
