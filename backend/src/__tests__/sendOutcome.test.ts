@@ -37,7 +37,7 @@ jest.mock('resend', () => ({ Resend: jest.fn(() => ({ emails: { send: (...a: any
 
 import { resendService } from '../services/resendService';
 import { sendAsSender, SenderSendTimeoutError } from '../services/sendAsSender';
-import { certainlyNotSent, failureKind, markNotSent } from '../services/sendOutcome';
+import { certainlyNotSent, failureKind, markNotSent, retryAfterMs } from '../services/sendOutcome';
 import { SenderDailyLimitExceededError } from '../services/senderUsageTracker';
 
 const GMAIL = { id: 'g', email: 'me@gmail.com', fromName: 'Me', senderProvider: 'gmail', connectedAccountId: 'gm-1' } as any;
@@ -224,4 +224,24 @@ it("an Outlook error never carries the request with its access token", async () 
   const err = await sendAsSender('u1', OUTLOOK, MESSAGE).catch((e) => e);
   expect(err).toEqual(expect.objectContaining({ networkCode: 'ENOTFOUND' }));
   expect(require('util').inspect(err, { depth: 10 })).not.toContain('secret');
+});
+
+it("the provider's Retry-After, as each one gives it", async () => {
+  const quota = (value?: string) => Object.assign(http(429), { response: { status: 429, data: {}, headers: value === undefined ? {} : { 'retry-after': value } } });
+  const from = async (sender: any) => sendAsSender('u1', sender, MESSAGE).then(() => -1, retryAfterMs);
+  mockPost.mockRejectedValue(quota('17'));
+  expect(await from(OUTLOOK)).toBe(17_000);
+  mockPost.mockRejectedValue(quota());
+  expect(await from(OUTLOOK)).toBe(0);
+  mockPost.mockRejectedValue(quota(new Date(Date.now() + 40_000).toUTCString()));
+  expect(Math.abs((await from(OUTLOOK)) - 40_000)).toBeLessThan(2000);
+  mockPost.mockRejectedValue(quota('soon'));
+  expect(await from(OUTLOOK)).toBe(0);
+  mockPost.mockRejectedValue(network('ENOTFOUND'));
+  expect(await from(OUTLOOK)).toBe(0);
+  jest.useFakeTimers({ now: clock });
+  mockGmailSend.mockRejectedValue(quota('9'));
+  const failed = from(GMAIL);
+  await jest.advanceTimersByTimeAsync(20_000);
+  expect(await failed).toBe(9_000);
 });
