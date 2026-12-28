@@ -402,6 +402,20 @@ export async function assertMetaPageAccessForCreate(
   throw new MetaToolkitRefusal(metaPageAccessRefusalText(config, { pageId: blocked, link }));
 }
 
+/**
+ * ENG-3593: Meta still returns deleted and archived objects by id but refuses to change them, except renaming (or
+ * deleting) an archived one, so such an UPDATE is refused before a preview.
+ * https://developers.facebook.com/documentation/ads-commerce/marketing-api/best-practices/manage-your-ad-object-status
+ */
+function refuseGoneObject(entity: string, id: string | undefined, prior: Record<string, any> | null, params: any): void {
+  const what = `${entity} ${prior?.name ? `"${prior.name}" (${id})` : id}`;
+  if (prior?.status === 'DELETED') throw new MetaToolkitRefusal(`${what} is deleted and cannot be changed. Nothing was sent to Meta.`);
+  const renameOnly = Object.keys(params).every((k) => k === 'name' || params[k] === undefined);
+  if (prior?.status === 'ARCHIVED' && !renameOnly) {
+    throw new MetaToolkitRefusal(`${what} is archived. Meta only allows renaming or deleting it. Nothing was sent to Meta.`);
+  }
+}
+
 function errorText(result: any): string {
   return String(result?.error || result?.message || 'The change could not be prepared.');
 }
@@ -492,6 +506,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   }
   const priorId = targetId(entity, args);
   const prior = action === 'UPDATE' && priorId ? await deps.readBack(userId, accountId, entity, priorId).catch(() => null) : null;
+  if (action === 'UPDATE') refuseGoneObject(entity, priorId, prior, params);
   // ENG-3830: Meta would apply the change to whatever has this id, e.g. pause a whole campaign sent as an ad set. If Meta can't be read
   // here either, the preview goes on without the current values, as before.
   if (action === 'UPDATE' && priorId && !prior && deps.readEntity
@@ -574,6 +589,12 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   );
   if (!preview?.awaitingUserConfirmation || !preview.metaWriteDispatch) {
     throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${errorText(preview)}`);
+  }
+  // ENG-3593: the object could be deleted. Checked after the gate, so a wrong id gets the gate's ad account message.
+  // Only an activation: a user must still be able to pause a running ad while Meta's reads fail.
+  // The text speaks for this call only: an earlier confirm of the same change may already have been sent.
+  if (action === 'UPDATE' && priorId && !prior && params.status === 'ACTIVE') {
+    throw new MetaToolkitRefusal(`Could not read the current status of ${entity} ${priorId}, so this call sent nothing to Meta. Try again.`);
   }
 
   /*
