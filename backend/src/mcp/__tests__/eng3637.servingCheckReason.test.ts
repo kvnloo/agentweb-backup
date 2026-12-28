@@ -82,11 +82,11 @@ it('records a missing login as auth, like the other modes', async () => {
   expect((await check()).rows).toEqual([{ errorCode: 'auth', httpStatus: undefined }]);
 });
 
-it('a campaign Google did not return stays UNVERIFIED, without a status', async () => {
+it('names a campaign that is not in the account, and stays UNVERIFIED, without a status (ENG-3949)', async () => {
   google({ customer });
   const { outcome, rows } = await check();
   expect(rows).toEqual([{ errorCode: 'UNVERIFIED', httpStatus: undefined }]);
-  expect(outcome.error).toBe('Serving status could not be verified: Campaign not returned.');
+  expect(outcome.error).toBe('Serving status could not be verified: Campaign 1 was not found in this Google Ads account.');
 });
 
 it('a paused campaign is an answer and leaves no row', async () => {
