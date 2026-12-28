@@ -357,6 +357,8 @@ export class MetaService {
    * Initialize the Facebook Ads API with the provided access token
    */
   private initApi(accessToken: string): InstanceType<typeof FacebookAdsApi> {
+    // ENG-3797: the SDK has its own Graph version built in (v24.0, which ended on 2026-11-10). It has to follow our setting.
+    Object.defineProperty(FacebookAdsApi, 'VERSION', { get: () => process.env.META_API_VERSION || 'v25.0', configurable: true });
     const api = FacebookAdsApi.init(accessToken);
     // ENG-3663: the SDK hands a 200 that is not JSON (an HTML page) on as if it were the object or list that was asked for.
     // "is not valid JSON" is a wording zomaWriteGuard knows, so a change whose read-back ends this way counts as unclear, not refused.
@@ -3627,6 +3629,8 @@ export class MetaService {
     'adzipcode',
   ]);
 
+  private static readonly TARGETING_LIMIT_TYPES = new Map([['adinterest', 'interests'], ['adbehavior', 'behaviors']]);
+
   /**
    * Search for Detailed Targeting options
    */
@@ -3659,6 +3663,10 @@ export class MetaService {
           delete params.class;
       }
 
+      // ENG-3937: Meta ignores `type` and `class` here and answers with a mix of everything; `limit_type` is what it reads.
+      const limitType = MetaService.TARGETING_LIMIT_TYPES.get(type);
+      if (limitType) params.limit_type = limitType;
+
       this.log(`Searching targeting options in account: ${adAccountId}`, params);
 
       // 'targetingsearch' edge returns a list of targeting options
@@ -3666,7 +3674,8 @@ export class MetaService {
 
       // Handle both Cursor and plain array responses
       const data = results.map((item: any) => item._data);
-      return data;
+      // Meta has no limit_type for demographics as a whole, so the two other categories are left out here.
+      return type === 'addemographics' ? data.filter((row: any) => row?.type !== 'interests' && row?.type !== 'behaviors') : data;
     } catch (error) {
       return this.handleError(error, 'searchTargeting');
     }

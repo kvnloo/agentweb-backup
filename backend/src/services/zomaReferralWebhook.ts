@@ -69,11 +69,15 @@ export function createZomaReferralWebhookHandler(opts: {
   accrualDeps?: () => AccrualDeps;
   retrieveInvoice?: (invoiceId: string) => Promise<Stripe.Invoice | AccrualInvoice>;
   listCreditNotes?: (invoiceId: string) => Promise<CreditNoteLike[]>;
+  /** Every line of a credit note that Stripe sent with only its first lines. */
+  listCreditNoteLines?: (creditNoteId: string) => Promise<unknown[]>;
 }): ZomaReferralWebhookHandler {
   const accrualDeps = opts.accrualDeps ?? productionAccrualDeps;
   const retrieveInvoice = opts.retrieveInvoice ?? (async (id: string): Promise<Stripe.Invoice> => withAllLines(await stripe().invoices.retrieve(id)));
   const listCreditNotes =
     opts.listCreditNotes ?? (async (id: string) => (await stripe().creditNotes.list({ invoice: id, limit: 100 }).autoPagingToArray({ limit: 1000 })) as unknown as CreditNoteLike[]);
+  const listCreditNoteLines =
+    opts.listCreditNoteLines ?? (async (id: string): Promise<unknown[]> => stripe().creditNotes.listLineItems(id, { limit: 100 }).autoPagingToArray({ limit: 1000 }));
 
   const asReversalInvoice = (invoice: Stripe.Invoice | AccrualInvoice): ReversalInvoice => ({
     userId: invoice.parent?.subscription_details?.metadata?.userId ?? undefined,
@@ -93,8 +97,12 @@ export function createZomaReferralWebhookHandler(opts: {
     }
   }
 
-  async function reverse(creditNote: CreditNoteLike, invoice: Stripe.Invoice | AccrualInvoice) {
+  async function reverse(note: CreditNoteLike, invoice: Stripe.Invoice | AccrualInvoice) {
     const deps = accrualDeps();
+    // ENG-3828: like an invoice, a note comes with at most 10 lines; without the rest its reversal can't be computed.
+    const creditNote = note.lines?.has_more
+      ? { ...note, lines: { data: (await listCreditNoteLines(note.id)) as NonNullable<NonNullable<CreditNoteLike['lines']>['data']>, has_more: false } }
+      : note;
     const result = await reverseReferralCommission(creditNote, { ledger: deps.ledger, feePriceIds: deps.feePriceIds, getInvoice: async () => asReversalInvoice(invoice) });
     if (result.status === 'unsafe') console.error(`[ZOMA-REFERRAL] unsafe credit note ${creditNote.id}: ${result.reason}; reversal NOT recorded`);
     else if (result.status === 'reversed') console.log(`[ZOMA-REFERRAL] reversed ${result.entry.commissionCents}c on ${invoiceIdOf(creditNote)}${result.clamped ? ' (clamped)' : ''}`);
@@ -121,7 +129,11 @@ export function createZomaReferralWebhookHandler(opts: {
     async onCreditNoteCreated(creditNote) {
       if (!getZomaReferralConfig().enabled) return;
       const invoice = await zomaInvoiceOf(creditNote);
-      if (invoice) await reverse(creditNote, invoice);
+      if (!invoice) return;
+      // ENG-3827: a repeated event still says `issued` after the note was voided, and that void found no reversal to
+      // cancel. So the note's state is read from Stripe now, not taken from the event.
+      const current = (await listCreditNotes(invoiceIdOf(creditNote) as string)).find((note) => note.id === creditNote.id);
+      await reverse(current ?? creditNote, invoice);
     },
 
     async onCreditNoteVoided(creditNote) {

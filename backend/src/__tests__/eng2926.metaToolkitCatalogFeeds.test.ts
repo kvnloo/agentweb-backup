@@ -11,7 +11,7 @@ jest.mock('../utils/scheduledPublishConsentGuard', () => ({
 jest.mock('../services/evaluationPolicy', () => ({ enforceEvaluationTool: jest.fn().mockResolvedValue(undefined) }));
 
 import { handleMetaToolkitCall, MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
-import { runMetaCatalogFeedTool, isMetaCatalogFeedWrite, validateFeedUrl, MetaCatalogFeedDeps } from '../mcp/metaToolkitCatalogFeeds';
+import { runMetaCatalogFeedTool, isMetaCatalogFeedWrite, validateFeedUrl, META_CATALOG_FEED_TOOL_DEFINITIONS, MetaCatalogFeedDeps } from '../mcp/metaToolkitCatalogFeeds';
 import { getMetaToolkitManifest } from '../mcp/metaToolkitManifest';
 
 const NOW = Date.parse('2026-11-11T12:00:00Z');
@@ -126,6 +126,14 @@ describe('ENG-2926 catalog feeds', () => {
     const fp: any = await runMetaCatalogFeedTool('meta_product_feed_delete', 'u', '111', { catalog_id: '501', feed_id: '71' }, g.deps);
     const fd: any = await runMetaCatalogFeedTool('meta_product_feed_delete', 'u', '111', { catalog_id: '501', feed_id: '71', confirm: true, preview_token: fp.preview_token }, g.deps);
     expect(fd).toMatchObject({ success: true, verification: 'CONFIRMED' });
+  });
+
+  it('rule create warns, before approval, that the rule cannot be removed later', async () => {
+    const p: any = await runMetaCatalogFeedTool('meta_feed_rule_create', 'u', '111', { catalog_id: '501', feed_id: '71', attribute: 'brand', rule_type: 'fallback_rule', params: { value: 'Acme' } }, graph().deps);
+    expect(p.status).toBe('PREVIEW');
+    expect(p.preview).toMatch(/It cannot be removed later: Meta no longer lets apps delete a feed rule\. Only deleting the whole feed removes it\./);
+    const def = META_CATALOG_FEED_TOOL_DEFINITIONS.find((t) => t.name === 'meta_feed_rule_create')!;
+    expect(def.description).toMatch(/cannot be removed later without deleting the whole feed/);
   });
 
   it('rule create is read back; MISMATCH when Meta accepts but the rule is absent', async () => {

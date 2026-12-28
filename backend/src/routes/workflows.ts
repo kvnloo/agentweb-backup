@@ -16,6 +16,7 @@ import yaml from 'js-yaml';
 import { taskDb } from '../services/db';
 import { Task } from '../types/task';
 import { requireUsageAdmission } from '../middleware/emmaTokenBudget';
+import { CALLER_URL_MAX_TEXT_BYTES, fetchCallerUrlText } from '../utils/callerUrlFetch';
 
 // Initialize workflow service
 const workflowDb = new WorkflowService();
@@ -279,13 +280,10 @@ router.put('/:workflowId/executions/:executionId/tasks/:taskId/rerun', authentic
           if (depExecution?.result_files) {
             for (const fileInfo of depExecution.result_files) {
               try {
-                const response = await fetch(fileInfo.url);
-                if (response.ok) {
-                  const content = await response.text();
-                  resultParts.push(`Result file content:\n${content}`);
-                }
+                const content = await fetchCallerUrlText(fileInfo.url, { tool: 'workflow_task_rerun', userId, maxBytes: CALLER_URL_MAX_TEXT_BYTES });
+                resultParts.push(`Result file content:\n${content}`);
               } catch (error) {
-                console.error(`Error downloading file from ${fileInfo.url}:`, error);
+                console.error(`Error downloading file from ${fileInfo.url}:`, String((error as Error)?.message ?? error).slice(0, 200));
               }
             }
           }

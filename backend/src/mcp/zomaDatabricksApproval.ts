@@ -74,7 +74,10 @@ function upper(value: unknown): string {
 
 const hasSpendField = (value: Record<string, unknown>) => Object.keys(value).some((k) => SPEND_FIELD.test(k));
 
-/** An ads write that cannot raise spend: creates (always PAUSED or DRAFT), pauses, and UPDATEs with no spend field. */
+/** X creates that deliver nothing by themselves. PROMOTED_TWEET is not one: on an ACTIVE line item it starts delivering. */
+const X_PAUSED_CREATES: ReadonlySet<string> = new Set(['CAMPAIGN', 'LINE_ITEM', 'AD_POST']);
+
+/** An ads write that cannot raise spend: creates that start PAUSED or DRAFT, pauses, and UPDATEs with no spend field. */
 function isSpendNeutralAdsWrite(toolName: string, a: Record<string, any>): boolean {
   const action = upper(a.action);
   switch (toolName) {
@@ -92,7 +95,9 @@ function isSpendNeutralAdsWrite(toolName: string, a: Record<string, any>): boole
     case 'x_ads_write':
     case 'linkedin_ads_write':
       if (isZomaPublishWrite(toolName === 'x_ads_write' ? 'x_ads' : 'linkedin_ads', a)) return false;
-      if (action === 'CREATE' || action === 'PAUSE') return true;
+      // ENG-3814: a post promoted on a running X line item is live at once, so only the X creates known to be paused pass.
+      if (action === 'CREATE') return toolName !== 'x_ads_write' || X_PAUSED_CREATES.has(upper(a.entity_type));
+      if (action === 'PAUSE') return true;
       return action === 'UPDATE' && !hasSpendField(a);
     default:
       return false;

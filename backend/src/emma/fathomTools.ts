@@ -135,6 +135,7 @@ emmaToolRegistry.register({
       return {
         success: true,
         count: meetings.length,
+        ...(cursor ? { has_more: true, more_note: 'More exist: narrow created_after / created_before to see the rest.' } : {}),
         meetings,
       };
     } catch (error: any) {

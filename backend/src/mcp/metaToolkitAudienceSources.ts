@@ -78,8 +78,9 @@ const website: AudienceSource = {
       filters.push({ field: 'url', operator: 'i_contains', value: v });
     }
     if (source.event_name !== undefined) {
-      const v = String(source.event_name).trim();
-      if (!/^[A-Za-z0-9_]{1,100}$/.test(v)) throw new MetaToolkitRefusal('source.event_name must be a pixel event name such as Purchase or AddToCart.');
+      // ENG-3912: a pixel's own event can have any text as its name, e.g. "Schedule Demo". No line breaks or hidden characters, because the preview shows it, except the two joiners that Persian words and emoji need.
+      const v = typeof source.event_name === 'string' ? source.event_name.trim() : '';
+      if (!/^(?:[^\p{C}\p{Zl}\p{Zp}]|\u200c|\u200d){1,100}$/u.test(v)) throw new MetaToolkitRefusal('source.event_name must be a pixel event name such as Purchase or AddToCart.');
       filters.push({ field: 'event', operator: 'eq', value: v });
     }
     const rule = {
@@ -92,7 +93,7 @@ const website: AudienceSource = {
         }],
       },
     };
-    const what = filters.map((f) => (f.field === 'url' ? `URL contains "${f.value}"` : `event ${f.value}`)).join(' and ') || 'any page visit';
+    const what = filters.map((f) => (f.field === 'url' ? `URL contains "${f.value}"` : `event ${/^\w+$/.test(f.value) ? f.value : JSON.stringify(f.value)}`)).join(' and ') || 'any page visit';
     return {
       type: 'website',
       createParams: { rule: JSON.stringify(rule), prefill: true },
@@ -190,7 +191,8 @@ const sha256 = (v: string) => crypto.createHash('sha256').update(v).digest('hex'
 /** Meta normalization: trimmed, lowercased email. Null when not an email. */
 export function normalizeEmail(raw: unknown): string | null {
   const v = String(raw ?? '').trim().toLowerCase();
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) && v.length <= 254 ? v : null;
+  // ENG-3763: the length comes first, because the pattern takes seconds on a very long value.
+  return v.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v) ? v : null;
 }
 
 /** Country codes where the first 0 is part of the number abroad too: Italy, San Marino, Vatican City, Ivory Coast, Gabon, Congo. */

@@ -18,8 +18,9 @@ import { getJwtSecret } from '../config/jwt';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { explainMetaError } from './metaToolkitDiagnostics';
+import { nextCursor } from './metaToolkitPaging';
 import {
-  consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
+  consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewedAt, previewResponse, previewTokenMatches,
   rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
 } from './zomaWriteGuard';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
@@ -45,7 +46,7 @@ export function isMetaExperimentWrite(name: string): boolean {
   return isMetaExperimentWriteTool(name) && EXPERIMENT_WRITE_KIND[name] !== undefined;
 }
 
-const STUDY_FIELDS = 'id,name,type,description,start_time,end_time,cells{id,name,treatment_percentage,campaigns}';
+const STUDY_FIELDS = 'id,name,type,description,start_time,end_time,cells{id,name,treatment_percentage,campaigns.limit(500){id}}';
 const DEFAULT_START_DELAY_S = 24 * 60 * 60;
 const MIN_DURATION_S = 4 * 24 * 60 * 60;
 const MAX_DURATION_S = 90 * 24 * 60 * 60;
@@ -207,15 +208,16 @@ function parseCells(raw: unknown): CellSpec[] {
   return cells;
 }
 
-function parseWindow(args: any, nowS: number, required: boolean): { start_time?: number; end_time?: number } {
+/** `defaultStart` is given for a create, which needs a full window; an update changes only what it names. */
+function parseWindow(args: any, nowS: number, defaultStart?: number): { start_time?: number; end_time?: number } {
   const out: { start_time?: number; end_time?: number } = {};
   for (const k of ['start_time', 'end_time'] as const) {
     if (args[k] === undefined) continue;
     if (!Number.isInteger(args[k])) throw new MetaToolkitRefusal(`${k} must be Unix seconds.`);
     out[k] = args[k];
   }
-  if (required) {
-    out.start_time ??= nowS + DEFAULT_START_DELAY_S;
+  if (defaultStart !== undefined) {
+    out.start_time ??= defaultStart;
     if (out.end_time === undefined) throw new MetaToolkitRefusal('end_time is required.');
   }
   if (out.start_time !== undefined && out.start_time <= nowS) {
@@ -257,6 +259,11 @@ export async function runMetaExperimentWriteTool(
     }
     return out;
   };
+  /** Why a campaign that is on the account can't run in a study, if so. */
+  const goneReason = (campaign: any) => {
+    const status = String(campaign?.effective_status ?? '');
+    return ['DELETED', 'ARCHIVED'].includes(status) ? `Campaign is ${status.toLowerCase()}.` : undefined;
+  };
   /** The account's studies, page by page. */
   const studyPages = async function* (fields: string) {
     let after: string | undefined;
@@ -266,17 +273,19 @@ export async function runMetaExperimentWriteTool(
       // ENG-3543: no list is a failed read, not "no campaign is in a study" or "not this account's study".
       requireMetaRows(res, 'Could not read from Meta: Meta request failed. Nothing was changed.');
       yield res;
-      const next = res?.paging?.next ? res?.paging?.cursors?.after : undefined;
-      if (typeof next !== 'string' || !next || seen.has(next)) return;
+      const next = nextCursor(res?.paging);
+      if (!next || seen.has(next)) return;
       seen.add(next); after = next;
     }
   };
-  /** Campaigns already in a running or scheduled study on this account. */
+  /** Campaigns already in a running or scheduled study on this account; a cancelled one doesn't count. ENG-3931: Meta gives 25 a cell unless asked for more. */
   const campaignsInStudies = async () => {
     const nowS = Math.floor(deps.now() / 1000);
     const busy = new Map<string, string>();
-    for await (const studies of studyPages('id,end_time,cells{campaigns}')) {
+    for await (const studies of studyPages('id,end_time,canceled_time,cells{campaigns.limit(500){id}}')) {
       for (const s of list(studies)) {
+        // ENG-3807: a cancelled study may keep its planned end_time.
+        if (s?.canceled_time) continue;
         const end = Date.parse(String(s?.end_time ?? '')) / 1000;
         if (Number.isFinite(end) && end <= nowS) continue;
         for (const cell of list(s?.cells)) for (const camp of list(cell?.campaigns)) busy.set(String(camp?.id ?? camp), String(s.id));
@@ -302,7 +311,8 @@ export async function runMetaExperimentWriteTool(
     const results = ids.map((id: string) => {
       const reasons: string[] = [];
       const status = String(campaigns.get(id)?.effective_status ?? '');
-      if (['DELETED', 'ARCHIVED'].includes(status)) reasons.push(`Campaign is ${status.toLowerCase()}.`);
+      const gone = goneReason(campaigns.get(id));
+      if (gone) reasons.push(gone);
       if (busy.has(id)) reasons.push(`Campaign is already in study ${busy.get(id)}.`);
       return { campaign_id: id, name: campaigns.get(id)?.name ?? null, effective_status: status || null, eligible: reasons.length === 0, reasons };
     });
@@ -324,8 +334,12 @@ export async function runMetaExperimentWriteTool(
     if (typeof args.name !== 'string' || !args.name.trim() || args.name.length > 200) throw new MetaToolkitRefusal('name is required (1-200 characters).');
     if (args.description !== undefined && (typeof args.description !== 'string' || args.description.length > 1000)) throw new MetaToolkitRefusal('description must be a string up to 1000 characters.');
     const cells = parseCells(args.cells);
-    const window = parseWindow(args, nowS, true);
-    await campaignsOf(cells.flatMap((c) => c.campaign_ids));
+    // ENG-3764: counted from the preview, also on its confirm. Counted from the confirm it would never match the token.
+    const defaultStart = Math.floor(previewedAt(confirm === true ? previewToken : undefined, nowMs) / 1000) + DEFAULT_START_DELAY_S;
+    const window = parseWindow(args, nowS, defaultStart);
+    // ENG-3812: the create tools refuse what the eligibility check calls not eligible.
+    const gone = [...await campaignsOf(cells.flatMap((c) => c.campaign_ids))].flatMap(([id, c]) => (goneReason(c) ? [`${id}: ${goneReason(c)}`] : []));
+    if (gone.length) throw new MetaToolkitRefusal(`${gone.join(' ')} Nothing was changed.`);
     const busy = await campaignsInStudies();
     const clash = cells.flatMap((c) => c.campaign_ids).filter((id) => busy.has(id));
     if (clash.length) throw new MetaToolkitRefusal(`Campaigns already in a study: ${clash.join(', ')}. Nothing was changed.`);
@@ -341,7 +355,7 @@ export async function runMetaExperimentWriteTool(
     }
     if (args.name !== undefined && (typeof args.name !== 'string' || !args.name.trim() || args.name.length > 200)) throw new MetaToolkitRefusal('name must be 1-200 characters.');
     if (args.description !== undefined && (typeof args.description !== 'string' || args.description.length > 1000)) throw new MetaToolkitRefusal('description must be a string up to 1000 characters.');
-    const window = parseWindow(args, nowS, false);
+    const window = parseWindow(args, nowS);
     if (window.start_time !== undefined || window.end_time !== undefined) {
       // The side that is not being changed comes from the study itself.
       const start = window.start_time ?? Date.parse(String(before?.start_time ?? '')) / 1000;
@@ -355,9 +369,9 @@ export async function runMetaExperimentWriteTool(
     if (Object.values(spec).every((v) => v === undefined)) throw new MetaToolkitRefusal('Nothing to update: give name, description, start_time or end_time.');
   }
 
-  const fingerprint = previewFingerprint({ userId, tool: name, accountId, studyId, spec, before: before ? { name: before.name, description: before.description, start_time: before.start_time, end_time: before.end_time } : null });
+  const fingerprintNow = () => previewFingerprint({ userId, tool: name, accountId, studyId, spec, before: before ? { name: before.name, description: before.description, start_time: before.start_time, end_time: before.end_time } : null });
   const secret = deps.secret();
-  const previewText = [
+  const previewText = () => [
     'PREVIEW — nothing has changed yet.',
     creating ? `Create ${type === 'LIFT' ? 'conversion lift study' : 'A/B split test'} "${spec.name}" on ad account ${accountNum}.` : `Update A/B split test ${studyId} ("${before?.name ?? ''}").`,
     ...(spec.name !== undefined && !creating ? [`Name: "${before?.name ?? ''}" -> "${spec.name}"`] : []),
@@ -366,7 +380,7 @@ export async function runMetaExperimentWriteTool(
     `End: ${iso(spec.end_time)}`,
     ...(creating ? (spec.cells as CellSpec[]).map((c) => `Cell "${c.name}": ${c.treatment_percentage}% — campaigns ${c.campaign_ids.join(', ')}`) : []),
   ].join('\n');
-  const freshPreview = () => ({ ...previewResponse({ secret, userId, now: nowMs, fingerprint, preview: previewText }), study_spec: spec });
+  const freshPreview = () => ({ ...previewResponse({ secret, userId, now: nowMs, fingerprint: fingerprintNow(), preview: previewText() }), study_spec: spec });
 
   if (confirm !== true) {
     // Shadow mode (ENG-3266): no standing authorization is passed; classification is telemetry only.
@@ -385,7 +399,9 @@ export async function runMetaExperimentWriteTool(
     }
     return freshPreview();
   }
-  if (!previewTokenMatches(previewToken, secret, userId, fingerprint, nowMs)) {
+  if (!previewTokenMatches(previewToken, secret, userId, fingerprintNow(), nowMs)) {
+    // The new preview gets its own token, so its default start counts from now, not from the preview it replaces.
+    if (creating) Object.assign(spec, parseWindow(args, nowS, nowS + DEFAULT_START_DELAY_S));
     return {
       ...freshPreview(),
       status: 'PREVIEW_MISMATCH',
@@ -427,9 +443,12 @@ export async function runMetaExperimentWriteTool(
       }
       if (creating) {
         if (String(after?.type ?? '').toUpperCase() !== type) mismatches.push('type');
-        const got = list(after?.cells).map((c: any) => `${c?.name}:${c?.treatment_percentage}`).sort().join('|');
-        const want = (spec.cells as CellSpec[]).map((c) => `${c.name}:${c.treatment_percentage}`).sort().join('|');
-        if (got !== want) mismatches.push('cells');
+        // ENG-3802: the campaigns too. A cell that Meta saved without them would measure nothing.
+        const cellKey = (cell: string, percentage: unknown, campaigns: string[]) => JSON.stringify([cell, Number(percentage), [...campaigns].sort()]);
+        const got = list(after?.cells).map((c: any) => cellKey(c?.name, c?.treatment_percentage, list(c?.campaigns).map((m: any) => String(m?.id))));
+        const wrong = (spec.cells as CellSpec[]).filter((c) => !got.includes(cellKey(c.name, c.treatment_percentage, c.campaign_ids)));
+        if (wrong.length) mismatches.push(`cells (${wrong.map((c) => c.name).join(', ')})`);
+        else if (got.length !== spec.cells.length) mismatches.push('cells');
       }
       verification = mismatches.length ? 'MISMATCH' : 'CONFIRMED';
     } catch {

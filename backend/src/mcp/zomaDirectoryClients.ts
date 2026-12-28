@@ -47,7 +47,8 @@ export function directoryClientOfRedirectUri(uri: string): ZomaDirectoryClient |
   const url = parseHttps(uri);
   if (!url) return undefined;
   const host = url.hostname.toLowerCase();
-  const path = url.pathname.replace(/\/+$/, '');
+  // The lookbehind keeps this fast on a very long run of slashes (ENG-3768); the client chose this address itself.
+  const path = url.pathname.replace(/(?<!\/)\/+$/, '');
   if (CLAUDE_HOSTS.has(host) && path === CLAUDE_CALLBACK_PATH) return 'claude';
   if (host === CHATGPT_HOST && (path === CHATGPT_STABLE_PATH || CHATGPT_CALLBACK_PATH.test(path))) return 'chatgpt';
   return undefined;
