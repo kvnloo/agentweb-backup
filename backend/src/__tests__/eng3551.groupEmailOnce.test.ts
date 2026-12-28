@@ -663,6 +663,155 @@ describe('storage', () => {
   });
 });
 
+describe('one person, several leads', () => {
+  const lead = (leadId: string, email: string, more: any = {}) => ({ leadId, email, ...more });
+  const counts = async (body: any = {}) => ({
+    preview: (await call('post', 'preview', body)).body,
+    prepare: (await call('post', 'prepare', { ...MAIL, ...body })).body,
+  });
+
+  it.each([['in the request', 0], ['in the background', 60]])('the same address in other case or with spaces gets one email (%s), and every count agrees', async (_n, others) => {
+    lists['list-1'] = [lead('A', 'Ann@X.com'), lead('B', 'bob@x.com'), lead('C', 'ann@x.com '), lead('D', 'ANN@x.com'), ...people(0, others)];
+    const { preview, prepare } = await counts();
+    expect(preview).toEqual(expect.objectContaining({ totalLeads: 4 + others, eligibleLeads: 2 + others, duplicateCount: 2 }));
+    expect(prepare).toEqual(expect.objectContaining({ eligibleCount: 2 + others, readyCount: 2 + others, notReadyCount: 0, duplicateCount: 2 }));
+    const answer = await send();
+    expect(answer.status).toBe(others ? 202 : 200);
+    expect(answer.body).toEqual(expect.objectContaining({ total: 2 + others, skippedDuplicate: 2 }));
+    await settled();
+    expect(emailed).toEqual(['Ann@X.com', 'bob@x.com', ...addresses(people(0, others))]);
+    expect(JSON.stringify(db.items(TABLE))).not.toMatch(/@x\.com/i); // no plain addresses are kept
+  });
+
+  it('a duplicate that lacks a variable, or may not be emailed, never costs the person the email', async () => {
+    const withName = { subject: 'Hi {{firstName}}' };
+    lists['list-1'] = [lead('A', 'ann@x.com'), lead('B', 'Ann@x.com', { firstName: 'Ann' }), lead('C', 'bob@x.com', { firstName: 'Bob' }), lead('D', 'cy@x.com')];
+    expect((await counts(withName)).prepare).toEqual(expect.objectContaining({
+      eligibleCount: 3, readyCount: 2, notReadyCount: 1, duplicateCount: 1, variableCoverage: { firstName: { present: 2, missing: 1 } },
+    }));
+    expect((await send(withName)).body).toEqual(expect.objectContaining({ sent: 2, total: 2, skippedMissingVars: 2, skippedDuplicate: 0 }));
+    expect(emailed).toEqual(['Ann@x.com', 'bob@x.com']);
+    expect(mockSend.mock.calls[mockSend.mock.calls.length - 2][2].subject).toBe('Hi Ann');
+  });
+
+  it('ticking only the second of two leads with one address still emails the person', async () => {
+    lists['list-1'] = [lead('A', 'ann@x.com'), lead('B', 'ann@x.com')];
+    expect((await send({ leadIds: ['B'] })).body).toEqual(expect.objectContaining({ sent: 1, skippedDuplicate: 0 }));
+  });
+
+  it('the list imported again with new ids: asked about, and counted in people', async () => {
+    lists['list-1'] = people(0, 10);
+    await send();
+    lists['list-1'] = [...people(0, 12).map((l) => ({ ...l, leadId: `new-${l.leadId}`, email: l.email.toUpperCase() })), lead('twin-0', 'p0@x.com'), lead('twin-11', 'p11@x.com')];
+    expect((await send()).body).toEqual(expect.objectContaining({ code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 10, notYetSentCount: 2 }));
+    expect((await send({ repeat: 'skip' })).body).toEqual(expect.objectContaining({ sent: 2, skippedDuplicate: 1 }));
+    expect(emailed.slice(10)).toEqual(['P10@X.COM', 'P11@X.COM']);
+    expect((await send({ repeat: 'send' })).body).toEqual(expect.objectContaining({ sent: 12, skippedDuplicate: 2 }));
+  });
+
+  it('a different email to the same person is not questioned', async () => {
+    lists['list-1'] = [lead('A', 'ann@x.com')];
+    await send();
+    lists['list-1'] = [lead('B', 'ann@x.com')];
+    expect((await send({ subject: 'Else' })).body.sent).toBe(1);
+  });
+
+  it('a send stopped between two leads of one person: the second is not owed, in the record nor by a resume that names it', async () => {
+    lists['list-1'] = [lead('A', 'ann@x.com'), lead('B', 'bob@x.com'), lead('C', 'Ann@x.com'), lead('D', 'dan@x.com')];
+    stopAfter(1, capped());
+    expect((await send()).body.skippedLeadIds).toEqual(['B', 'D']);
+    normalSending();
+    const { batch } = await pendingNow();
+    expect(batch.skippedLeadIds).toEqual(['B', 'D']);
+    expect((await send({ leadIds: ['B', 'C', 'D'], resumeOf: batch.createdAt })).body.sent).toBe(2);
+    expect(emailed).toEqual(['ann@x.com', 'bob@x.com', 'dan@x.com']);
+  });
+
+  it.each([['with the same text', {}], ['with an edited subject', { subject: 'Offer, last day' }]])('an owed lead whose address became that of somebody already emailed is no longer owed (resume %s)', async (_n, edit) => {
+    lists['list-1'] = [lead('A', 'ann@x.com'), lead('B', 'bob@x.com'), lead('C', 'cy@x.com')];
+    stopAfter(1, capped());
+    await send();
+    normalSending();
+    const { batch } = await pendingNow();
+    lists['list-1'] = [lead('A', 'ann@x.com'), lead('B', 'ann@x.com'), lead('C', 'cy@x.com')];
+    jest.setSystemTime(T0 + 72 * HOUR);
+    expect((await send({ ...edit, leadIds: ['B', 'C'], resumeOf: batch.createdAt })).body).toEqual(expect.objectContaining({ sent: 1, total: 1, skippedDuplicate: 1 }));
+    expect(emailed).toEqual(['ann@x.com', 'cy@x.com']);
+    expect(await pendingNow()).toEqual({ batch: null });
+  });
+
+  it('after a crash, the person the dead run was emailing is known by address', async () => {
+    lists['list-1'] = [lead('A', 'ann@x.com'), lead('B', 'bob@x.com')];
+    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { if (m.to === 'bob@x.com') await new Promise(() => undefined); emailed.push(m.to); });
+    void send();
+    while (mockSend.mock.calls.filter((c) => c[2].to === 'bob@x.com').length === 0) await tick();
+    jest.setSystemTime(T0 + 3 * MIN);
+    lists['list-1'] = [lead('A2', 'ann@x.com'), lead('B2', 'bob@x.com'), lead('C2', 'cy@x.com')];
+    normalSending();
+    expect((await send()).body).toEqual(expect.objectContaining({ alreadySentCount: 2, notYetSentCount: 1 }));
+  });
+
+  it('emailing the person under a new lead takes their unnamed older lead off what is owed', async () => {
+    lists['list-1'] = [lead('A', 'ann@x.com'), lead('B', 'bob@x.com'), lead('C', 'cy@x.com')];
+    stopAfter(1, capped());
+    await send();
+    normalSending();
+    lists['list-1'].push(lead('B2', 'Bob@x.com'));
+    expect((await send({ leadIds: ['B2'] })).body.sent).toBe(1);
+    expect((await pendingNow()).batch).toEqual(expect.objectContaining({ skippedLeadIds: ['C'], totalOriginal: 3, sentSoFar: 2 }));
+  });
+
+  describe('of an email saved before this change', () => {
+    const old = (skippedLeadIds: string[], over: any = {}) => db.seed(TABLE, {
+      userId: 'owner', configId: 'groupEmailPendingBatch:list-1', senderId: 'gm-1', senderEmail: 'a@test.com', senderName: 'A', ...MAIL,
+      skippedLeadIds, sentSoFar: 1, totalOriginal: 4, createdAt: '2026-12-20T00:00:00.000Z', updatedAt: '2026-12-20T00:10:00.000Z', ...over,
+    });
+    const resume = (leadIds: string[], more: any = {}) => send({ leadIds, resumeOf: '2026-12-20T00:00:00.000Z', ...more });
+
+    it('stopped between the two leads: the second is not emailed', async () => {
+      lists['list-1'] = [lead('A', 'ann@x.com'), lead('B', 'bob@x.com'), lead('C', 'Ann@x.com')];
+      old(['B', 'C']);
+      expect((await resume(['B', 'C'])).body).toEqual(expect.objectContaining({ sent: 1, skippedDuplicate: 1 }));
+      expect(emailed).toEqual(['bob@x.com']);
+      expect(await pendingNow()).toEqual({ batch: null });
+    });
+
+    it('both still owed: one email', async () => {
+      lists['list-1'] = [lead('A', 'ann@x.com'), lead('B', 'bob@x.com'), lead('C', 'Bob@x.com')];
+      old(['B', 'C']);
+      expect((await resume(['B', 'C'])).body).toEqual(expect.objectContaining({ sent: 1, skippedDuplicate: 1 }));
+    });
+
+    it('the other lead cannot have been emailed (added later, or without the variable): the owed one is', async () => {
+      const named = { subject: 'Hi {{firstName}}' };
+      lists['list-1'] = [lead('A', 'ann@x.com'), lead('B', 'ann@x.com', { firstName: 'Ann' }), lead('C', 'cy@x.com', { firstName: 'Cy' }), lead('D', 'cy@x.com', { firstName: 'Cy', createdAt: '2026-12-22T00:00:00.000Z' })];
+      old(['B', 'C'], named);
+      expect((await resume(['B', 'C'], named)).body.sent).toBe(2);
+    });
+  });
+});
+
+describe('who sees an unfinished email', () => {
+  const access = jest.requireMock('../services/crmAccessControl');
+
+  it('somebody who can only view the list gets how far it got, not the email or its sender', async () => {
+    stopAfter(20, capped());
+    await send();
+    await settled();
+    const full = (await pendingNow('mate')).batch;
+    expect(full).toEqual(expect.objectContaining({ subject: 'Offer', htmlContent: '<p>Hi</p>', senderEmail: 'a@test.com' }));
+    access.canDestructiveCrmList.mockResolvedValueOnce(false);
+    expect((await pendingNow('viewer')).batch).toEqual({
+      listId: 'list-1', skippedLeadIds: full.skippedLeadIds, sentSoFar: 20, totalOriginal: 60, createdAt: full.createdAt, updatedAt: full.updatedAt, stopReason: 'daily_cap',
+    });
+  });
+
+  it('somebody without access to the list gets nothing', async () => {
+    access.canAccessCrmList.mockResolvedValueOnce(false);
+    expect(await call('get', 'pending', {}, { user: 'stranger' })).toEqual({ status: 403, body: { message: expect.any(String) } });
+  });
+});
+
 it('a Resend sender with more than 50 leads sends in the request, under the same claim', async () => {
   const answers = await Promise.all([send(FROM_RESEND), send(FROM_RESEND)]);
   expect(answers.map((a) => a.status).sort()).toEqual([200, 409]);
