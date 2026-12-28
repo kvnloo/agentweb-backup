@@ -1,5 +1,6 @@
 import { writeWithEvaluationGuard } from './evaluationPersistence';
 import { isEvaluationUser, requireActiveEvaluation } from './evaluationPolicy';
+import { isAccountFrozen } from './frozenAccount';
 import AWS from "aws-sdk";
 import crypto from "crypto";
 import { v4 as uuidv4 } from "uuid";
@@ -16,6 +17,10 @@ const dynamodb = new AWS.DynamoDB.DocumentClient({
     secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY || "",
   },
 });
+
+/** The longest that making a key waits for the index to show it (ENG-3850). */
+const NEW_KEY_WAIT_MS = 2000;
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export interface AgentApiKey {
   keyId: string;
@@ -91,21 +96,42 @@ export class AgentApiKeyService {
     } });
 
     if (isEvaluationUser(userId)) await requireActiveEvaluation(userId);
+    await Promise.race([this.waitForIndex(keyHash), pause(NEW_KEY_WAIT_MS)]);
     return { rawKey, keyRecord };
+  }
+
+  /**
+   * ENG-3850: validateKey finds a key through KeyHashIndex, which DynamoDB updates a moment after the table. A caller that uses its new key
+   * at once was told that the key is not recognized. The key is stored by now, so a failure here is only logged.
+   */
+  private async waitForIndex(keyHash: string): Promise<void> {
+    const deadline = Date.now() + NEW_KEY_WAIT_MS;
+    try {
+      while (Date.now() < deadline) {
+        if ((await this.queryByHash(keyHash)).Items?.length) return;
+        await pause(50);
+      }
+    } catch (error) {
+      console.error("Error waiting for the new API key to be indexed:", error);
+    }
+  }
+
+  private queryByHash(keyHash: string) {
+    return dynamodb
+      .query({
+        TableName: this.tableName,
+        IndexName: "KeyHashIndex",
+        KeyConditionExpression: "keyHash = :keyHash",
+        ExpressionAttributeValues: { ":keyHash": keyHash },
+      })
+      .promise();
   }
 
   async validateKey(rawKey: string): Promise<AgentApiKey | null> {
     const keyHash = crypto.createHash("sha256").update(rawKey).digest("hex");
 
     try {
-      const result = await dynamodb
-        .query({
-          TableName: this.tableName,
-          IndexName: "KeyHashIndex",
-          KeyConditionExpression: "keyHash = :keyHash",
-          ExpressionAttributeValues: { ":keyHash": keyHash },
-        })
-        .promise();
+      const result = await this.queryByHash(keyHash);
 
       if (!Array.isArray(result.Items) || result.Items.length === 0) {
         return null;
@@ -126,6 +152,8 @@ export class AgentApiKeyService {
         try { await requireActiveEvaluation(key.userId); } catch { return null; }
       }
 
+      if (await isAccountFrozen(key.userId)) return null;
+
       // Fire-and-forget lastUsedAt update
       this.updateLastUsed(key.keyId, key.userId);
 
@@ -138,7 +166,7 @@ export class AgentApiKeyService {
 
   /**
    * Whether this key, as stored right now, still belongs to this user, would still pass `validateKey` (active, unexpired, a live
-   * evaluation) and holds the scope. For a last-moment check before something that cannot be taken back. A strongly consistent read; a
+   * evaluation, an account that isn't frozen) and holds the scope. For a last-moment check before something that cannot be taken back. A strongly consistent read; a
    * read failure throws.
    */
   async keyStillHoldsScope(keyId: string, userId: string, scope: string): Promise<boolean> {
@@ -148,7 +176,7 @@ export class AgentApiKeyService {
 
   /**
    * The key as stored right now when it still belongs to this user and would still pass `validateKey` (active, unexpired, a live
-   * evaluation), else null. A strongly consistent read; a read failure throws.
+   * evaluation, an account that isn't frozen), else null. A strongly consistent read; a read failure throws.
    */
   async getUsableKey(keyId: string, userId: string): Promise<AgentApiKey | null> {
     const result = await dynamodb.get({ TableName: this.tableName, Key: { keyId }, ConsistentRead: true }).promise();
@@ -158,6 +186,7 @@ export class AgentApiKeyService {
     if (isEvaluationUser(userId)) {
       try { await requireActiveEvaluation(userId); } catch { return null; }
     }
+    if (await isAccountFrozen(userId)) return null;
     return key;
   }
 

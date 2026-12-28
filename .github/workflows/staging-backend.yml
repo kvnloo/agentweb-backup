@@ -70,7 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           npm ci
-          NODE_OPTIONS="--max-old-space-size=4096" npm run build
+          npm run build
           cp ../test-env/user-data-dev-auto.sh dist/
           for entry in .platform .ebextensions; do
             [[ -d "$entry" ]] || { echo "::error::Missing bundle directory: ${entry}"; exit 1; }

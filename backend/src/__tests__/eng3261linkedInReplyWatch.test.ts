@@ -67,6 +67,8 @@ it('a reply ends the enrollment, is on the timeline once, and the owner is told 
   expect(await runLinkedInReplyWatch()).toMatchObject({ accounts: 1, replies: 1, alerts: 1, failed: 0 });
   await runLinkedInReplyWatch();
   expect(rows.e1.status).toBe('exited:engagement');
+  // Recorded as a reply on LinkedIn (exitCause), so the reply digest never mistakes it for an open or a click.
+  expect(db.exitEnrollment).toHaveBeenCalledWith('e1', 'engagement', undefined, undefined, { cause: 'reply', at: expect.any(String), channel: 'linkedin' });
   expect(event).toHaveBeenCalledTimes(1);
   expect(event.mock.calls[0][0]).toMatchObject({ eventId: 'linkedin_msg_pm1', emailDomain: 'linkedin-list-1', leadEmail: 'https://www.linkedin.com/in/ada/', eventType: 'linkedin.message.received', text: 'Yes, call me' });
   expect(alert).toHaveBeenCalledTimes(1);

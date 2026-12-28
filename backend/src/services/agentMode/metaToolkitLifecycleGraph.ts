@@ -5,6 +5,7 @@
  *
  * Ownership: a node id addresses a Graph object globally, so every read compares the
  * node's own account_id with the selected ad account and treats a foreign node as absent.
+ * So does the kind: Meta archives or deletes whatever the id is, whether it was sent as an ad or a campaign (ENG-3830).
  */
 import { describeMetaError } from '../../utils/metaErrorDetail';
 
@@ -38,17 +39,25 @@ function isMissingNodeError(error: any): boolean {
   return Number(e?.code) === 100 && (Number(e?.error_subcode) === 33 || /does not exist/i.test(String(e?.message ?? '')));
 }
 
-/** Read one node, scoped to the selected ad account. Null = missing or not in this account. */
-export async function readOwnedMetaNode(ctx: MetaGraphContext, id: string): Promise<MetaNodeState | null> {
+/** Fields the other two kinds don't have: Meta answers a read of one of those with "nonexisting field". */
+const KIND_FIELDS: Record<LifecycleEntity, string> = { CAMPAIGN: 'objective', AD_SET: 'campaign_id,bid_strategy', AD: 'adset_id' };
+
+function isOtherKindError(error: any): boolean {
+  const e = error?.response?.data?.error;
+  return Number(e?.code) === 100 && /nonexisting field/i.test(String(e?.message ?? ''));
+}
+
+/** Read one node, scoped to the selected ad account. Null = missing, not in this account, or not an `entity`. */
+export async function readOwnedMetaNode(ctx: MetaGraphContext, entity: LifecycleEntity, id: string): Promise<MetaNodeState | null> {
   if (!/^\d+$/.test(String(id))) return null;
   try {
     const { data } = await ctx.http.get(`${base(ctx)}/${encodeURIComponent(id)}`, {
-      params: { fields: 'id,name,status,effective_status,account_id', access_token: ctx.accessToken },
+      params: { fields: `id,name,status,effective_status,account_id,${KIND_FIELDS[entity]}`, access_token: ctx.accessToken },
     });
     if (!data?.id || bare(data.account_id) !== bare(ctx.accountId)) return null;
     return { id: String(data.id), name: data.name, status: data.status, effective_status: data.effective_status };
   } catch (error) {
-    if (isMissingNodeError(error)) return null;
+    if (isMissingNodeError(error) || isOtherKindError(error)) return null;
     throw error;
   }
 }

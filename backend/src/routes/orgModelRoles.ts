@@ -1,7 +1,7 @@
 import express from 'express';
 import { orgDb, userDb } from '../services/db';
 import { can } from '../services/orgAuthz';
-import { MODEL_ROLES, ModelRole, ModelRoles, getRoleDefault, getRoleModelOptions, sanitizeModelRoles, invalidateModelRoles } from '../services/modelRoles';
+import { MODEL_ROLES, ModelRole, getRoleDefault, getRoleModelOptions, sanitizeModelRoles, invalidateModelRoles } from '../services/modelRoles';
 
 const router = express.Router();
 router.use(async (req, res, next) => {
@@ -39,14 +39,17 @@ router.put('/', async (req, res) => {
   if (!map || typeof map !== 'object' || Array.isArray(map)) return res.sendStatus(400);
   if (!Object.prototype.hasOwnProperty.call(body, 'revision')) return res.sendStatus(428);
   if (body.revision !== null && (typeof body.revision !== 'string' || !body.revision)) return res.sendStatus(400);
-  for (const [role, model] of Object.entries(map)) {
-    if (!MODEL_ROLES.includes(role as ModelRole) || typeof model !== 'string' || !getRoleModelOptions(role as ModelRole).includes(model)) return res.sendStatus(400);
+  if (Object.entries(map).some(([role, model]) => !MODEL_ROLES.includes(role as ModelRole) || typeof model !== 'string')) return res.sendStatus(400);
+  // A page opened before an image model was renamed still sends its old id; store the current one.
+  const modelRoles = sanitizeModelRoles(map);
+  for (const [role, model] of Object.entries(modelRoles)) {
+    if (!getRoleModelOptions(role as ModelRole).includes(model)) return res.sendStatus(400);
   }
   try {
     const orgId = res.locals.org.orgId;
-    const revision = await orgDb.updateModelRoles(orgId, map as ModelRoles, body.revision ?? undefined);
+    const revision = await orgDb.updateModelRoles(orgId, modelRoles, body.revision ?? undefined);
     invalidateModelRoles(orgId);
-    return res.json({ modelRoles: map, revision });
+    return res.json({ modelRoles, revision });
   } catch (error: any) {
     return res.sendStatus(error?.code === 'ConditionalCheckFailedException' ? 409 : 500);
   }

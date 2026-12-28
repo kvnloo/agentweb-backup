@@ -72,6 +72,16 @@ function writeGraphHarness() {
   return { deps, nodes, writes, writeGraph };
 }
 
+/** Previews a change, then confirms that preview, as an agent does after the user approves. */
+async function approved(run: (...a: any[]) => Promise<any>, name: string, args: Record<string, unknown>, deps: any): Promise<any> {
+  deps.consumedTokens.clear(); // the clock is fixed, so a second identical preview would get the same token
+  const writesBefore = deps.writeGraph.mock.calls.length;
+  const preview = await run(name, 'u', '111', args, deps);
+  expect(preview).toMatchObject({ status: 'PREVIEW', success: false });
+  expect(deps.writeGraph.mock.calls.length).toBe(writesBefore);
+  return run(name, 'u', '111', { ...args, confirm: true, preview_token: preview.preview_token }, deps);
+}
+
 describe('ENG-3365 catalog delete (preview → confirm, fail closed)', () => {
   it('previews without writing, rejects a missing/forged token, then deletes once and reads back', async () => {
     const g = feedGraph();
@@ -101,9 +111,9 @@ describe('ENG-3365 catalog delete (preview → confirm, fail closed)', () => {
     expect(g.writeGraph).not.toHaveBeenCalled();
   });
 
-  it('confirm/preview_token on a non-delete tool is refused', async () => {
+  it('confirm/preview_token on a read is refused; confirm_in_use only on a delete', async () => {
     const g = feedGraph();
-    await expect(runMetaCatalogFeedTool('meta_catalog_update', 'u', '111', { catalog_id: '501', name: 'X', confirm: true }, g.deps)).rejects.toThrow(/takes no confirm/);
+    await expect(runMetaCatalogFeedTool('meta_feed_rule_get', 'u', '111', { catalog_id: '501', feed_id: '71', confirm: true }, g.deps)).rejects.toThrow(/takes no confirm/);
     await expect(runMetaCatalogFeedTool('meta_product_feed_update', 'u', '111', { catalog_id: '501', feed_id: '71', confirm_in_use: true, name: 'X' }, g.deps)).rejects.toThrow(/confirm_in_use applies only/);
     expect(g.writeGraph).not.toHaveBeenCalled();
   });
@@ -130,16 +140,16 @@ describe('ENG-3365 feed update + upload sessions', () => {
 
   it('feed rename is CONFIRMED by read-back, MISMATCH when not reflected, UNCONFIRMED on unknown outcome, FAILED on refusal', async () => {
     const g = feedGraph();
-    const ok: any = await runMetaCatalogFeedTool('meta_product_feed_update', 'u', '111', { catalog_id: '501', feed_id: '71', name: 'Nightly' }, g.deps);
+    const ok: any = await approved(runMetaCatalogFeedTool, 'meta_product_feed_update', { catalog_id: '501', feed_id: '71', name: 'Nightly' }, g.deps);
     expect(ok).toMatchObject({ success: true, verification: 'CONFIRMED', id: '71' });
     g.writeGraph.mockResolvedValueOnce({ success: true });
-    const mm: any = await runMetaCatalogFeedTool('meta_product_feed_update', 'u', '111', { catalog_id: '501', feed_id: '71', name: 'Other' }, g.deps);
+    const mm: any = await approved(runMetaCatalogFeedTool, 'meta_product_feed_update', { catalog_id: '501', feed_id: '71', name: 'Other' }, g.deps);
     expect(mm).toMatchObject({ success: false, verification: 'MISMATCH' });
     g.writeGraph.mockRejectedValueOnce(Object.assign(new Error('socket hang up'), { outcomeUnknown: true }));
-    const un: any = await runMetaCatalogFeedTool('meta_product_feed_update', 'u', '111', { catalog_id: '501', feed_id: '71', name: 'Other' }, g.deps);
+    const un: any = await approved(runMetaCatalogFeedTool, 'meta_product_feed_update', { catalog_id: '501', feed_id: '71', name: 'Other' }, g.deps);
     expect(un).toMatchObject({ success: false, verification: 'UNCONFIRMED' });
     g.writeGraph.mockRejectedValueOnce(Object.assign(new Error('bad'), { outcomeUnknown: false, metaError: { code: 100, message: 'Invalid parameter' } }));
-    const failed: any = await runMetaCatalogFeedTool('meta_product_feed_update', 'u', '111', { catalog_id: '501', feed_id: '71', name: 'Other' }, g.deps);
+    const failed: any = await approved(runMetaCatalogFeedTool, 'meta_product_feed_update', { catalog_id: '501', feed_id: '71', name: 'Other' }, g.deps);
     expect(failed).toMatchObject({ status: 'FAILED', success: false });
     expect(failed.verification).toBeUndefined();
   });
@@ -147,7 +157,7 @@ describe('ENG-3365 feed update + upload sessions', () => {
   it('upload session: MISMATCH when the session is absent on read-back, UNCONFIRMED when read-back fails', async () => {
     const g = feedGraph();
     g.writeGraph.mockResolvedValueOnce({ id: '777777' });
-    const mm: any = await runMetaCatalogFeedTool('meta_feed_upload_create', 'u', '111', { catalog_id: '501', feed_id: '71', url: 'https://x.com/f.csv' }, g.deps);
+    const mm: any = await approved(runMetaCatalogFeedTool, 'meta_feed_upload_create', { catalog_id: '501', feed_id: '71', url: 'https://x.com/f.csv' }, g.deps);
     expect(mm).toMatchObject({ success: false, verification: 'MISMATCH' });
     g.writeGraph.mockResolvedValueOnce({ id: '777778' });
     const realRead = g.deps.readGraph;
@@ -155,7 +165,7 @@ describe('ENG-3365 feed update + upload sessions', () => {
       if (path === '71/uploads') throw new Error('read timeout');
       return (realRead as any)(u, a, path, ...rest);
     }) as any;
-    const un: any = await runMetaCatalogFeedTool('meta_feed_upload_create', 'u', '111', { catalog_id: '501', feed_id: '71', url: 'https://x.com/f.csv' }, g.deps);
+    const un: any = await approved(runMetaCatalogFeedTool, 'meta_feed_upload_create', { catalog_id: '501', feed_id: '71', url: 'https://x.com/f.csv' }, g.deps);
     expect(un).toMatchObject({ success: false, verification: 'UNCONFIRMED' });
     await expect(runMetaCatalogFeedTool('meta_feed_upload_create', 'u', '111', { catalog_id: '501', feed_id: '71', url: 'ftp://x.com/f.csv' }, g.deps)).rejects.toThrow(MetaToolkitRefusal);
   });
@@ -178,7 +188,7 @@ describe('ENG-3365 product + product set writes', () => {
     }
     await expect(runMetaCatalogWriteTool('meta_update_product', 'u', '111', { product_id: '999', name: 'x' }, g.deps)).rejects.toThrow(/not found/);
     expect(g.writeGraph).not.toHaveBeenCalled();
-    const ok: any = await runMetaCatalogWriteTool('meta_update_product', 'u', '111', { product_id: '601', name: 'Shoe v2' }, g.deps);
+    const ok: any = await approved(runMetaCatalogWriteTool, 'meta_update_product', { product_id: '601', name: 'Shoe v2' }, g.deps);
     expect(ok).toMatchObject({ success: true, verification: 'CONFIRMED', id: '601' });
     expect(g.writes).toEqual([{ method: 'POST', path: '601', params: expect.objectContaining({ name: 'Shoe v2' }) }]);
   });

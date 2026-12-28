@@ -36,6 +36,7 @@
 
 import { createHash } from 'crypto';
 import { META_GRAPH_TIMEOUT_MS } from '../utils/metaApiFetch';
+import { metaErrorForLog } from '../utils/metaReadErrorClass';
 import { isEvaluationUser } from './evaluationPolicy';
 
 
@@ -395,7 +396,7 @@ export async function fetchDailyAdAccountActivity(
         return {
           status: isDeadToken ? 'token_error' : 'fetch_error',
           days: [],
-          error: typeof error?.message === 'string' ? error.message : `HTTP ${response.status}`,
+          error: typeof error?.message === 'string' ? metaErrorForLog(error.message) : `HTTP ${response.status}`,
         };
       }
 
@@ -445,7 +446,7 @@ export async function fetchDailyAdAccountActivity(
     }
   } catch (error: any) {
     // A network failure must never abort the sweep — the next account still needs checking.
-    return { status: 'fetch_error', days: [], error: error?.message || 'request failed' };
+    return { status: 'fetch_error', days: [], error: metaErrorForLog(error?.message || 'request failed') };
   }
 
   return {
@@ -1117,7 +1118,7 @@ async function buildAccountAlertContext(
     const { buildAlertContextForAccount } = await import('./metaAlertContext');
     return await buildAlertContextForAccount(user, adAccountId, accessToken, days, excludedObjectives);
   } catch (error: any) {
-    console.warn(`${TAG} alert enrichment failed for ${adAccountId}: ${error?.message}`);
+    console.warn(`${TAG} alert enrichment failed for ${adAccountId}: ${metaErrorForLog(error?.message)}`);
     return { 'Ad Account': adAccountId, 'Owner User Id': user?.userId, 'Owner Email': user?.email };
   }
 }

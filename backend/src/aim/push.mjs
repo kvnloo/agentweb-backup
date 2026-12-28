@@ -149,6 +149,9 @@ export function failWords(result, { kit = false } = {}) { // kit: the kit's own 
   }
 }
 const OWN_TYPES = ['kit.installed', 'baseline.daily', 'kit.marker'];
+// An app may report these again after a restart or from a second server, and they are stored once. Neither side counts
+// them in the daily comparison (DAYS in the platform's src/store.mjs), or a repeat would read as a row that was lost.
+const REPEATED_TYPES = ['milestone.reached', 'subscription.ended'];
 export const CONNECTED_WORDS = "aim: connected. C-suite has your install. Your app's data starts arriving after its first sign-up, payment or visit.";
 /** Said after the first run that stored rows: where to see them. The company id comes from aim.config.json (the
  *  sender checked it against the key), so no call is made for it. With no usable id, only the Setup page address. */
@@ -204,7 +207,7 @@ const word = (err) => (err && err.message === 'timeout' ? 'timeout' // Node: a r
 const blank = () => ({ ok: false, skipped: null, error: null, read: 0, kept_back: 0, sent: 0, stored: 0, already: 0, refused: 0,
   held: 0, forgotten: 0, left: 0, batches: 0, days_differ: null, retry_after: null, refused_rows: [], refused_before: 0, resend: null, clock: null, again: 0, standing: 0, notice: null, cleared: 0, first: false });
 
-/** One run. A sending run first takes the log folder's lock (send.lock), so the kit's own hourly send, an hourly job
+/** One run. A sending run first takes the log folder's lock (send.lock), so the kit's own send, an hourly job
  *  and other processes on the same disk never send at the same time: a run that finds the lock held sends nothing and
  *  answers skipped "sending" (the other run sends these rows). A lock that cannot be made at all (the folder cannot be
  *  written, the disk is full) is a failure: error "lock_failed", exit code 1. --check reads only and takes no lock. */
@@ -449,7 +452,7 @@ async function pushOnce({ config = {}, env = process.env, fetch = globalThis.fet
         ...(Array.isArray(r.json.forgotten_at) ? r.json.forgotten_at : [])].filter(i => Number.isSafeInteger(i) && i >= 0 && i < batch.length));
       for (const [i, it] of batch.entries()) {
         const d = dayOf(it.row.e.ts), ref = it.row.e.account_ref || '';
-        if (omitted.has(i)) continue;
+        if (omitted.has(i) || REPEATED_TYPES.includes(it.row.e.type)) continue;
         if (it.row.e.type === 'kit.installed') {
           // Its key is company-wide. An 'already' reply in a new folder cannot tell us
           // which day holds that row. Count only a proven insert day, retained for replay.
