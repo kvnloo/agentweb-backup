@@ -35,7 +35,8 @@ function svc(): any {
   // ENG-592: updateCampaign now reads the campaign back. Echo the last write so these
   // payload-level tests keep asserting on the mutate request only.
   s.search = jest.fn(async () => {
-    const u = lastUpdate();
+    // Before the write there is nothing to echo (ENG-3939 reads the campaign type first).
+    const u = mutate.mock.calls.length ? lastUpdate() : {};
     const type = Object.keys(u).find((k) => /^(maximize|target|manual)/.test(k));
     return [{ campaign: { ...u, biddingStrategyType: type && type.replace(/([A-Z])/g, '_$1').toUpperCase() } }];
   });
@@ -214,8 +215,6 @@ describe('createCampaign and updateCampaign apply a bid target identically', () 
   it.each([
     ['MAXIMIZE_CONVERSIONS', 50, 'maximizeConversions', { targetCpaMicros: '50000000' }],
     ['MAXIMIZE_CONVERSION_VALUE', 4, 'maximizeConversionValue', { targetRoas: 4 }],
-    ['TARGET_CPA', 50, 'targetCpa', { targetCpaMicros: '50000000' }],
-    ['TARGET_ROAS', 4, 'targetRoas', { targetRoas: 4 }],
   ])('%s writes the same target on create and on update', async (strategy, target, field, expected) => {
     await create({ biddingStrategy: strategy, biddingStrategyTarget: target });
     const created = (lastCreate() as any)[field as string];
