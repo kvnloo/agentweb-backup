@@ -148,7 +148,7 @@ const claimFor = async (leads: any[]) => {
   const contentHash = groupEmailStore.groupEmailContentHash(content.subject, content.htmlContent);
   const addressKeys = new Map<string, string>(leads.map((l) => [l.leadId, groupEmailStore.groupEmailAddressKey('list-1', l.email)]));
   const recall = { thisText: new Map(), byResumed: new Map(), byOthers: new Map(), resumed: null };
-  const plan = groupEmailStore.planGroupEmail({ eligibleIds: leads.map((l) => l.leadId), namedIds: null, addressKeys, contentHash, repeat: null, open: opened.open, recall });
+  const plan = groupEmailStore.planGroupEmail({ eligibleIds: leads.map((l) => l.leadId), namedIds: null, addressKeys, onList: new Set(leads.map((l) => l.leadId)), contentHash, repeat: null, open: opened.open, recall });
   if (plan.kind !== 'send') throw new Error(plan.kind);
   return groupEmailStore.claimGroupEmail({ listId: 'list-1', sender: { id: 'ol-1', email: 'hunter@baldwin.com', fromName: 'Hunter' }, ...content, contentHash, addressKeys, plan, opened });
 };
@@ -1218,7 +1218,7 @@ describe('CRM Group Email Endpoints', () => {
       });
 
       it('ENG-2929: failed background sends stay owed in the pending record (not dropped)', async () => {
-        const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockRejectedValue(markNotSent(new Error('gmail 400')));
+        const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockRejectedValue(markNotSent(Object.assign(new Error('gmail 400'), { response: { status: 400 } })));
         const claim = await claimFor(manyLeads(3));
         const sender = { id: 'ol-1', email: 'hunter@baldwin.com', fromName: 'Hunter', senderProvider: 'outlook' } as any;
         const result = await runMailboxGroupEmailBackground({
@@ -1256,7 +1256,7 @@ describe('CRM Group Email Endpoints', () => {
           });
 
         it('a background run that leaves only failed sends owed saves no stopReason (an earlier one is dropped)', async () => {
-          const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockRejectedValue(markNotSent(new Error('gmail 400')));
+          const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockRejectedValue(markNotSent(Object.assign(new Error('gmail 400'), { response: { status: 400 } })));
           stoppedBefore({ stopReason: 'daily_cap' });
           await run(3);
           const left = await pendingBatch();
@@ -1377,7 +1377,7 @@ describe('CRM Group Email Endpoints', () => {
         expect(sendAsSenderModule.MAILBOX_SEND_TIMEOUT_MS).toBeLessThan(groupEmailStore.BACKGROUND_RUN_STALE_MS);
       });
 
-      it('ENG-2929: a new send to a half-sent list only emails leads still owed', async () => {
+      it('ENG-2929, ENG-3551: a new send to a list that an old email half reached asks first, then only emails leads still owed', async () => {
         mailboxSenderConfig();
         const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockResolvedValue(undefined as any);
         (crmDb.getLeadListById as jest.Mock).mockResolvedValue({ listId: 'list-1', userId: 'test-user-id' });
@@ -1387,8 +1387,13 @@ describe('CRM Group Email Endpoints', () => {
         mockReq.body = { senderId: 'ol-1', senderEmail: 'hunter@baldwin.com', senderName: 'Hunter', subject: 'Hi', htmlContent: '<p>Hello</p>' };
         const handler = findHandler('/lists/:listId/group-email/send', 'post');
         await handler!(mockReq, mockRes);
+        expect(mockRes.status).toHaveBeenCalledWith(409);
+        expect((mockRes.json as jest.Mock).mock.calls[0][0]).toEqual(expect.objectContaining({ code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 0, uncertainCount: 20, notYetSentCount: 40 }));
+        expect(providerSend).not.toHaveBeenCalled();
+        mockReq.body = { ...mockReq.body, repeat: 'skip' };
+        await handler!(mockReq, mockRes);
         expect(mockRes.status).toHaveBeenCalledWith(202);
-        expect((mockRes.json as jest.Mock).mock.calls[0][0].total).toBe(40);
+        expect((mockRes.json as jest.Mock).mock.calls[1][0].total).toBe(40);
         await backgroundDone();
         const recipients = providerSend.mock.calls.map((c: any[]) => c[2].to);
         expect(recipients).toHaveLength(40);
@@ -1690,7 +1695,7 @@ describe('CRM Group Email Endpoints', () => {
           .mockResolvedValueOnce(undefined)
           .mockRejectedValueOnce(new SenderDailyLimitExceededError('r-1', 2));
 
-        mockReq.body = { senderId: 'r-1', senderEmail: 'me@test.com', senderName: 'Me', subject: 'Hi', htmlContent: '<p>Hello</p>', leadIds: ['3', '4', '5'] };
+        mockReq.body = { senderId: 'r-1', senderEmail: 'me@test.com', senderName: 'Me', subject: 'Hi', htmlContent: '<p>Hello</p>', leadIds: ['3', '4', '5'], resumeOf: record.createdAt };
         await findHandler('/lists/:listId/group-email/send', 'post')!(mockReq, mockRes);
 
         expect((resendService.sendEmail as jest.Mock).mock.calls.map((c) => c[0].to)).toEqual(['d@test.com']);

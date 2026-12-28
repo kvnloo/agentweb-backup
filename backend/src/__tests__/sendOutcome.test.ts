@@ -37,7 +37,7 @@ jest.mock('resend', () => ({ Resend: jest.fn(() => ({ emails: { send: (...a: any
 
 import { resendService } from '../services/resendService';
 import { sendAsSender, SenderSendTimeoutError } from '../services/sendAsSender';
-import { certainlyNotSent } from '../services/sendOutcome';
+import { certainlyNotSent, failureKind, markNotSent } from '../services/sendOutcome';
 import { SenderDailyLimitExceededError } from '../services/senderUsageTracker';
 
 const GMAIL = { id: 'g', email: 'me@gmail.com', fromName: 'Me', senderProvider: 'gmail', connectedAccountId: 'gm-1' } as any;
@@ -77,7 +77,8 @@ afterEach(() => { jest.useRealTimers(); delete process.env.NONPROD_EMAIL_ALLOW_A
 
 const REFUSALS = [400, 401, 403, 404, 413, 422];
 const OPEN = [408, 409, 500, 502, 503, 504];
-const BROKEN = ['ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'ENOTFOUND', 'EPIPE', 'ERR_CANCELED'];
+const BROKEN = ['ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ERR_CANCELED', 'EPROTO', 'ECONNABORTED'];
+const NEVER_CONNECTED = ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'ERR_TLS_CERT_ALTNAME_INVALID'];
 
 it('Outlook over its quota (429): not sent', async () => {
   mockPost.mockRejectedValue(http(429));
@@ -95,6 +96,18 @@ describe.each([['Gmail', GMAIL, mockGmailSend], ['Outlook', OUTLOOK, mockPost]])
   });
   it.each(BROKEN)('%s during the send: may have been sent', async (code) => {
     request.mockRejectedValue(network(code));
+    expect(await outcome(sender)).toBe('may have been sent');
+  });
+  it.each(NEVER_CONNECTED)('%s: no connection was made, so not sent', async (code) => {
+    request.mockRejectedValue(network(code));
+    expect(await outcome(sender)).toBe('not sent');
+  });
+  it('a timeout or reset of the connecting itself, as axios and node-fetch report it: not sent', async () => {
+    request.mockRejectedValue(Object.assign(network('ETIMEDOUT'), { cause: Object.assign(network('ETIMEDOUT'), { syscall: 'connect' }) }));
+    expect(await outcome(sender)).toBe('not sent');
+    request.mockRejectedValue(Object.assign(new Error('request to https://x failed, reason: connect ETIMEDOUT 1.2.3.4:443'), { code: 'ETIMEDOUT' }));
+    expect(await outcome(sender)).toBe('not sent');
+    request.mockRejectedValue(Object.assign(new Error('request to https://x failed, reason: read ETIMEDOUT'), { code: 'ETIMEDOUT' }));
     expect(await outcome(sender)).toBe('may have been sent');
   });
   it('an error that says nothing: may have been sent', async () => {
@@ -189,4 +202,26 @@ it('everything sendAsSender itself refuses: not sent', async () => {
   expect(await outcome({ ...RESEND, dailyLimit: 1 })).toBe('not sent');
   expect(mockResendSend).not.toHaveBeenCalled();
   expect(await outcome(GMAIL, { ...MESSAGE, to: 'a@x.com\r\nBcc: b@x.com' })).toBe('not sent');
+});
+
+it('what a failure says about the next send', async () => {
+  const kindOf = async (sender: any) => sendAsSender('u1', sender, MESSAGE).then(() => 'sent', failureKind);
+  for (const status of [400, 413, 422]) { mockPost.mockRejectedValue(http(status)); expect(await kindOf(OUTLOOK)).toBe('address'); }
+  for (const status of [401, 403]) { mockPost.mockRejectedValue(http(status)); expect(await kindOf(OUTLOOK)).toBe('sender'); }
+  for (const status of [408, 429, 500, 503]) { mockPost.mockRejectedValue(http(status)); expect(await kindOf(OUTLOOK)).toBe('provider'); }
+  for (const code of ['ENOTFOUND', 'ECONNRESET']) { mockPost.mockRejectedValue(network(code)); expect(await kindOf(OUTLOOK)).toBe('provider'); }
+  mockAccount.mockResolvedValue(null);
+  expect(await kindOf(GMAIL)).toBe('sender');
+  expect(await kindOf({ ...GMAIL, connectedAccountId: undefined })).toBe('sender');
+  mockAccount.mockRejectedValue(new Error('throttled'));
+  expect(await kindOf(GMAIL)).toBe('provider');
+  expect(failureKind(markNotSent(new Error('x')))).toBe('provider');
+  expect(failureKind('a string')).toBe('provider');
+});
+
+it("an Outlook error never carries the request with its access token", async () => {
+  mockPost.mockRejectedValue(Object.assign(network('ENOTFOUND'), { config: { headers: { Authorization: 'Bearer secret' } } }));
+  const err = await sendAsSender('u1', OUTLOOK, MESSAGE).catch((e) => e);
+  expect(err).toEqual(expect.objectContaining({ networkCode: 'ENOTFOUND' }));
+  expect(require('util').inspect(err, { depth: 10 })).not.toContain('secret');
 });
