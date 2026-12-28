@@ -45,6 +45,11 @@ describe('ENG-2919 experiment reads', () => {
     }));
   });
 
+  it('asks Meta when a study was cancelled (ENG-3807)', () => {
+    expect(EXPERIMENT_FIELDS.list.split(',')).toContain('canceled_time');
+    expect(EXPERIMENT_FIELDS.detail.split(',')).toContain('canceled_time');
+  });
+
   it.each([
     ['ads_experiment_abtest_get_test', 'SPLIT_TEST'],
     ['ads_experiment_lift_get_test', 'LIFT'],

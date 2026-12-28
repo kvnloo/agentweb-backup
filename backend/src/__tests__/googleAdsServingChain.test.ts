@@ -126,6 +126,32 @@ test.each(['PERFORMANCE_MAX', 'DISPLAY'])('unsupported %s is unverified', async 
   rows.campaign[0].campaign.advertisingChannelType = channel;
   expect((await state()).state).toBe('UNVERIFIED');
 });
+describe.each(['PERFORMANCE_MAX', 'DISPLAY', 'SEARCH without ad groups'])('ENG-3749: a %s campaign that cannot serve', type => {
+  beforeEach(() => {
+    if (type.startsWith('SEARCH')) rows.ad_group = [];
+    else rows.campaign[0].campaign.advertisingChannelType = type;
+  });
+  test.each([
+    ['paused', { status: 'PAUSED' }], ['removed', { status: 'REMOVED' }],
+    ['ended', { endDateTime: '2026-09-01 23:59:59' }], ['not started', { startDateTime: '2026-10-01 00:00:00' }],
+  ])('is blocked by the campaign when %s', async (_what, change) => {
+    Object.assign(rows.campaign[0].campaign, change);
+    const report = await verify();
+    expect(report.state).toBe('BLOCKED_BY_CAMPAIGN');
+    expect(report.blockers).toEqual([expect.objectContaining({ state: 'BLOCKED_BY_CAMPAIGN', entityId: '1' })]);
+  });
+  test('is blocked by a budget of 0', async () => {
+    rows.campaign[0].campaignBudget.amountMicros = '0';
+    expect((await verify()).state).toBe('BLOCKED_BY_BUDGET');
+  });
+  test('stays unverified when its status or budget cannot be read', async () => {
+    rows.campaign[0].campaign.status = 'UNKNOWN';
+    expect((await verify()).state).toBe('UNVERIFIED');
+    rows.campaign[0].campaign.status = 'PAUSED';
+    delete rows.campaign[0].campaignBudget;
+    expect((await verify()).state).toBe('UNVERIFIED');
+  });
+});
 test.each(['budget', 'groups', 'ads', 'policy', 'campaign'])('missing %s hierarchy fails closed', async level => {
   if (level === 'budget') delete rows.campaign[0].campaignBudget;
   if (level === 'groups') rows.ad_group = [];

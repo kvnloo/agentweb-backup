@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { getGoogleAdsCredentials } from '../utils/secretsManager';
+import { pinnedPositions } from '../utils/googleAdPins';
 import { resolvePinnedPublicAddress } from '../utils/ssrfGuard';
 import { updateAccountTokens, type ConnectedAccountWithUser } from './connectedAccountsDb'; // sibling in services/
 import { buildUtmSpec, mergeUtmIntoQueryString, mergeUtmIntoUrl, readUtmKeys, utmKeysInQueryString, utmQueryString } from '../utils/adUtm';
@@ -234,7 +235,6 @@ export class GoogleAdsService {
         const result: GoogleAdsServingCampaign = { campaignId: campaign.id, campaign, budget: row.campaignBudget, state: 'UNVERIFIED', adGroups: [], blockers: [] };
         report.campaigns.push(result);
         try {
-          assert(campaign.advertisingChannelType === 'SEARCH', 'Unsupported campaign type: Search only');
           assert(campaign.resourceName === `customers/${customerId}/campaigns/${campaign.id}`, 'Missing campaign hierarchy');
           const budget = row.campaignBudget;
           assert(id(budget?.id) && budget.resourceName === `customers/${customerId}/campaignBudgets/${budget.id}` && campaign.campaignBudget === budget.resourceName && typeof budget.explicitlyShared === 'boolean', 'Missing attached budget');
@@ -259,7 +259,15 @@ export class GoogleAdsService {
             parentBlockers.push(blocker('BLOCKED_BY_CAMPAIGN', campaign.id, `${campaign.status}; dates=${startDay}..${endDay ?? 'indefinite'}`));
           }
           if (budget.status !== 'ENABLED' || amount === 0) parentBlockers.push(blocker('BLOCKED_BY_BUDGET', budget.id, `${budget.status}; ${amountField}=${budget[amountField]}`));
-          const groups = await read(`SELECT campaign.id, ad_group.id, ad_group.resource_name, ad_group.status FROM ad_group WHERE campaign.id = ${campaign.id} AND ad_group.status != 'REMOVED'`);
+          // ENG-3749: a campaign that can't serve is known from the checks above, for every type. Below them only Search is checked.
+          const isSearch = campaign.advertisingChannelType === 'SEARCH';
+          assert(isSearch || parentBlockers.length > 0, 'Unsupported campaign type: Search only');
+          const groups = !isSearch ? [] : await read(`SELECT campaign.id, ad_group.id, ad_group.resource_name, ad_group.status FROM ad_group WHERE campaign.id = ${campaign.id} AND ad_group.status != 'REMOVED'`);
+          if (!groups.length && parentBlockers.length) {
+            result.state = parentBlockers[0].state;
+            result.blockers = parentBlockers;
+            continue;
+          }
           assert(groups.length > 0, 'Missing ad groups');
           const groupIds = new Set<string>();
           for (const g of groups) {
@@ -1793,7 +1801,7 @@ export class GoogleAdsService {
 
   // ── Location search ───────────────────────────────────────────────────────
 
-  async searchLocations(userId: string, customerId: string, query: string, locale: string = 'en'): Promise<{ id: string; name: string; countryCode: string; targetType: string }[]> {
+  async searchLocations(userId: string, customerId: string, query: string, locale: string = 'en'): Promise<{ id: string; name: string; canonicalName?: string; countryCode: string; targetType: string }[]> {
     const { accessToken, loginCustomerId } = await this.getAccountCredentials(userId, customerId);
     const secrets = await getGoogleAdsCredentials();
     let response;
@@ -1815,6 +1823,8 @@ export class GoogleAdsService {
     return (responseData.geoTargetConstantSuggestions || []).map((s: any) => ({
       id: String(s.geoTargetConstant.id),
       name: s.geoTargetConstant.name,
+      // ENG-3936: with state and country ("Springfield,Missouri,United States"). Without it, cities of the same name look the same.
+      canonicalName: s.geoTargetConstant.canonicalName,
       countryCode: s.geoTargetConstant.countryCode,
       targetType: s.geoTargetConstant.targetType,
     }));
@@ -2405,25 +2415,35 @@ export class GoogleAdsService {
     const match = /^customers\/(\d+)\/adGroupAds\/\d+~(\d+)$/.exec(adGroupAdResourceName);
     if (!match || match[1] !== String(customerId)) throw new GoogleAdsReadBackError(adGroupAdResourceName, ['<invalid resource name>']);
     const adResourceName = `customers/${match[1]}/ads/${match[2]}`;
+    const readAd = async () => (await this.search(customerId, accessToken,
+      'SELECT ad_group_ad.resource_name, ad_group_ad.ad.final_urls, ad_group_ad.ad.responsive_search_ad.headlines, '
+      + `ad_group_ad.ad.responsive_search_ad.descriptions FROM ad_group_ad WHERE ad_group_ad.resource_name = '${adGroupAdResourceName}'`,
+      loginCustomerId))[0]?.adGroupAd?.ad;
     const update: any = { resourceName: adResourceName };
     const mask: string[] = [];
-    if (params.headlines !== undefined || params.descriptions !== undefined) update.responsiveSearchAd = {};
+    if (params.headlines !== undefined || params.descriptions !== undefined) {
+      // ENG-3817: Google replaces the whole list, so a text that stays has to be sent with its pinned position or it loses it.
+      const before = await readAd();
+      if (!before) throw new Error(`Ad ${adGroupAdResourceName} could not be read before the change. Nothing was sent.`);
+      const withPins = (texts: string[], current: unknown) => {
+        const pins = pinnedPositions(current);
+        return texts.map((text) => (pins[text] ? { text, pinnedField: pins[text] } : { text }));
+      };
+      update.responsiveSearchAd = {
+        ...(params.headlines !== undefined ? { headlines: withPins(params.headlines, before.responsiveSearchAd?.headlines) } : {}),
+        ...(params.descriptions !== undefined ? { descriptions: withPins(params.descriptions, before.responsiveSearchAd?.descriptions) } : {}),
+      };
+    }
     if (params.headlines !== undefined) {
-      update.responsiveSearchAd.headlines = params.headlines.map((text) => ({ text }));
       mask.push('responsive_search_ad.headlines');
     }
     if (params.descriptions !== undefined) {
-      update.responsiveSearchAd.descriptions = params.descriptions.map((text) => ({ text }));
       mask.push('responsive_search_ad.descriptions');
     }
     if (params.finalUrl !== undefined) { update.finalUrls = [params.finalUrl]; mask.push('final_urls'); }
     await this.mutate(customerId, accessToken, 'ads', [{ update, updateMask: mask.join(',') }], loginCustomerId);
 
-    const rows = await this.search(customerId, accessToken,
-      'SELECT ad_group_ad.resource_name, ad_group_ad.ad.final_urls, ad_group_ad.ad.responsive_search_ad.headlines, '
-      + `ad_group_ad.ad.responsive_search_ad.descriptions FROM ad_group_ad WHERE ad_group_ad.resource_name = '${adGroupAdResourceName}'`,
-      loginCustomerId);
-    const ad = rows[0]?.adGroupAd?.ad;
+    const ad = await readAd();
     if (!ad) throw new GoogleAdsReadBackError(adGroupAdResourceName, ['<ad_group_ad not found on read-back>']);
     const same = (a: unknown[] | undefined, b: string[]) => JSON.stringify(a ?? []) === JSON.stringify(b);
     const unchanged: string[] = [];

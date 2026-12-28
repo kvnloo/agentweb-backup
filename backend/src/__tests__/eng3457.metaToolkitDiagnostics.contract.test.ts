@@ -282,7 +282,7 @@ describe('executeActivityLogRead: what is asked of Graph', () => {
     expect(paramsOf(graph).limit).toBe(limit);
   });
 
-  it.each(['0', '1', '1794336000', '9999999999', '2026-11-01', '2026-11-01T10:00', '2026-11-01T10:00:00Z', '2026-11-01T10:00:00.000Z', '2026-11-01T10:00:00+05:30', '2026-11-01T10:00:00-0800'])(
+  it.each(['0', '1', '1794336000', '9999999999', '2026-11-01', '2026-11-01T10:00', '2026-11-01T10:00:00Z', '2026-11-01T10:00:00.000Z', '2026-11-01T10:00:00+05:30', '2026-11-01T10:00:00-0800', '2028-02-29'])(
     'a time of %p is accepted',
     async (time) => {
       const graph = graphOf({ data: [] });
@@ -297,11 +297,21 @@ describe('executeActivityLogRead: what is asked of Graph', () => {
     expect(graph.get).toHaveBeenCalledTimes(1);
   });
 
-  it('a date that matches the pattern but is not a real date is passed to Graph, not judged here', async () => {
+  // ENG-3916: Meta reads a day as its first second, and ignores until when there is no since.
+  it('a window that ends on a day includes that day', async () => {
     const graph = graphOf({ data: [] });
-    await read({ since: '2026-13-45', until: '2026-01-01' }, graph);
-    expect(paramsOf(graph)).toMatchObject({ since: '2026-13-45', until: '2026-01-01' });
+    await read({ since: '2026-12-31', until: '2026-12-31' }, graph);
+    expect(paramsOf(graph)).toMatchObject({ since: '2026-12-31', until: '2027-01-01' });
   });
+
+  it.each([['2026-12-14', '2026-12-15', '2026-12-08T00:00:00Z'], ['2026-12-14T10:00:00Z', '2026-12-14T10:00:00Z', '2026-12-07T10:00:00Z'], ['1797292800', '1797292800', '2026-12-08T00:00:00Z']])(
+    'only until %p reads the week before it',
+    async (until, sent, from) => {
+      const graph = graphOf({ data: [] });
+      await read({ until }, graph);
+      expect(paramsOf(graph)).toMatchObject({ until: sent, since: String(Date.parse(from) / 1000) });
+    },
+  );
 });
 
 describe('executeActivityLogRead: the page that comes back', () => {
@@ -373,6 +383,7 @@ describe('executeActivityLogRead: refusals before any Graph call', () => {
   it.each([
     'yesterday', 'now', '2026/11/01', '11-01-2026', '2026-11-1', '2026-11-01 10:00', '12345678901', '-1794336000', '1794336000.5',
     '2026-11-01T', '2026-11-01T10:00:00 UTC', '2026-11-01; DROP', '2026-11-01&access_token=x',
+    '2026-13-45', '2026-11-31', '2026-02-29', '2026-11-31T10:00:00Z', // ENG-3714: Meta moves these to another day
   ])('a time of %p', async (time) => {
     await refused({ since: time }, 'since must be an ISO date or unix seconds.');
     await refused({ until: time }, 'until must be an ISO date or unix seconds.');

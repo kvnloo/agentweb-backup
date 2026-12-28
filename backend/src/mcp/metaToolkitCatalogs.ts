@@ -20,8 +20,9 @@
  * sources are later slices.
  */
 
+import { MetaToolkitRefusal, UNUSABLE_ANSWER, requireMetaRows } from './metaToolkitErrors';
+import { hasRowsAfter, readAllPages, readForEach } from './metaToolkitPaging';
 import { metaFailureReason } from '../utils/metaErrorDetail';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
 
 export const META_CATALOG_TOOL_NAMES = [
   'meta_list_catalogs', 'meta_list_products', 'meta_list_product_sets', 'meta_list_product_feeds',
@@ -99,6 +100,7 @@ export const CATALOG_PATH_RE = /^(act_\d+|\d+\/(owned_product_catalogs|client_pr
 export interface MetaCatalogDeps {
   /** Read-only Graph GET of an allow-listed path (CATALOG_PATH_RE) with the account's own token. */
   readGraph: (userId: string, accountId: string, path: string, params: Record<string, string>) => Promise<any>;
+  now?: () => number;
 }
 
 const defaultDeps: MetaCatalogDeps = {
@@ -115,9 +117,9 @@ function parseLimit(raw: unknown): string {
   return String(n);
 }
 
-/** ENG-3367: a response with no row list is a failed read, not a catalog with nothing wrong. Rows that are not objects are dropped. */
+/** ENG-3367, ENG-3558: a response with no row list is a failed read, not an empty catalog or one with nothing wrong. Rows that are not objects are dropped. */
 function catalogRows(res: any): any[] {
-  if (!Array.isArray(res?.data)) throw new MetaToolkitRefusal('Could not read catalogs from Meta: Meta request failed.');
+  if (!Array.isArray(res?.data)) throw new MetaToolkitRefusal('Could not read catalogs from Meta: Meta request failed.', UNUSABLE_ANSWER);
   return res.data.filter((row: any) => row && typeof row === 'object');
 }
 
@@ -128,23 +130,23 @@ function catalogRows(res: any): any[] {
  */
 export async function readBusinessCatalogs(
   read: (path: string, params: Record<string, string>) => Promise<any>, accountId: string,
-): Promise<{ businessId: string; catalogs: Map<string, any> }> {
+): Promise<{ businessId: string; catalogs: Map<string, any>; truncated?: boolean }> {
   const account = await read(`act_${String(accountId).replace(/^act_/, '')}`, { fields: 'business{id,name}' });
   const businessId = account?.business?.id ? String(account.business.id) : '';
   const catalogs = new Map<string, any>();
   if (!/^\d+$/.test(businessId)) return { businessId: '', catalogs };
   const catalogParams = { fields: CATALOG_FIELDS, limit: '100' };
   const [owned, shared] = await Promise.all([
-    read(`${businessId}/owned_product_catalogs`, catalogParams),
-    read(`${businessId}/client_product_catalogs`, catalogParams),
+    readAllPages(read, `${businessId}/owned_product_catalogs`, catalogParams),
+    readAllPages(read, `${businessId}/client_product_catalogs`, catalogParams),
   ]);
   for (const [list, access] of [[owned, 'owned'], [shared, 'shared']] as const) {
-    for (const c of Array.isArray(list?.data) ? list.data : []) {
+    for (const c of requireMetaRows(list, 'Could not read catalogs from Meta: Meta request failed.')) {
       const id = String(c?.id ?? '');
       if (id && !catalogs.has(id)) catalogs.set(id, { catalog_id: id, name: c?.name, product_count: c?.product_count, vertical: c?.vertical, access });
     }
   }
-  return { businessId, catalogs };
+  return { businessId, catalogs, truncated: Boolean(owned?.paging?.next || shared?.paging?.next) };
 }
 
 export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: string, accountId: string, args: any, deps: MetaCatalogDeps = defaultDeps) {
@@ -156,7 +158,7 @@ export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: stri
       throw new MetaToolkitRefusal(`Could not read catalogs from Meta: ${error?.metaError?.message || error?.message || 'Meta request failed'}.`, metaFailureReason(error));
     }
   };
-  const { businessId, catalogs } = await readBusinessCatalogs(read, accountId);
+  const { businessId, catalogs, truncated } = await readBusinessCatalogs(read, accountId);
   if (!businessId) {
     if (name === 'meta_list_catalogs') {
       return { account_id: accountId, catalogs: [], note: 'This ad account is not in a Meta Business portfolio, so it has no product catalogs. Catalogs require Meta Business Manager.' };
@@ -165,72 +167,87 @@ export async function runMetaCatalogTool(name: MetaCatalogToolName, userId: stri
   }
 
   if (name === 'meta_list_catalogs') {
-    return { account_id: accountId, business_id: businessId, catalogs: [...catalogs.values()] };
+    return {
+      account_id: accountId, business_id: businessId, catalogs: [...catalogs.values()],
+      ...(truncated ? { truncated: true, note: `Only the first ${catalogs.size} rows were read.` } : {}),
+    };
   }
 
   if (name === 'meta_list_dpa_eligible_catalogs') {
     const eligible: any[] = [];
     const ineligible: any[] = [];
-    for (const c of catalogs.values()) {
-      if (!(Number(c.product_count) > 0)) { ineligible.push({ ...c, reason: 'Catalog has no products.' }); continue; }
+    const rows = [...catalogs.values()];
+    const { results, complete } = await readForEach(rows, async (c) => {
+      if (!(Number(c.product_count) > 0)) return 'Catalog has no products.';
       const sets = await read(`${c.catalog_id}/product_sets`, { fields: 'id', limit: '1' });
-      if (Array.isArray(sets?.data) && sets.data.length > 0) eligible.push(c);
-      else ineligible.push({ ...c, reason: 'Catalog has no product set; Advantage+ catalog ads target a product set.' });
-    }
-    return { account_id: accountId, business_id: businessId, eligible, ineligible };
+      return catalogRows(sets).length > 0 ? null : 'Catalog has no product set; Advantage+ catalog ads target a product set.';
+    }, deps.now);
+    results.forEach((reason, i) => (reason === null ? eligible.push(rows[i]) : ineligible.push({ ...rows[i], reason })));
+    return {
+      account_id: accountId, business_id: businessId, eligible, ineligible,
+      ...(complete && !truncated ? {} : { truncated: true, note: `Only the first ${results.length} catalogs were checked.` }),
+    };
   }
 
   const catalogId = String(args?.catalog_id ?? '');
   if (!/^\d+$/.test(catalogId)) throw new MetaToolkitRefusal('catalog_id must be a numeric Meta catalog id (see meta_list_catalogs).');
   if (!catalogs.has(catalogId)) throw new MetaToolkitRefusal(`Catalog ${catalogId} is not available to this ad account's business.`);
-  if (name === 'meta_get_catalog_diagnostics') {
+  /** Up to `limit` rows of one edge, and whether Meta has more. */
+  const readUpToLimit = async (edge: string, fields: string) => {
     const limit = parseLimit(args?.limit);
-    const res = await read(`${catalogId}/diagnostics`, { fields: DIAGNOSTIC_FIELDS, limit });
-    return { account_id: accountId, catalog_id: catalogId, diagnostics: catalogRows(res) };
+    const res = await read(`${catalogId}/${edge}`, { fields, limit });
+    const data = catalogRows(res);
+    // Meta sends a next page for a catalog that has none (one product, limit 25), so a page that is not full is checked.
+    const more = Boolean(res?.paging?.next) && (data.length >= Number(limit) || await hasRowsAfter(read, `${catalogId}/${edge}`, res.paging));
+    return { data, cut: more ? { truncated: true, note: `Only the first ${limit} rows were read.` } : {} };
+  };
+  /** ENG-3765: every page of these edges, so a count is the total and a late error is not left out; `cut` says so when it isn't. */
+  const readWhole = async (edges: Record<string, string>) => {
+    const lists = await Promise.all(Object.entries(edges).map(async ([edge, fields]) => {
+      const res = await readAllPages(read, `${catalogId}/${edge}`, { fields, limit: '100' });
+      return { edge, data: catalogRows(res), more: Boolean(res?.paging?.next) };
+    }));
+    const partial = lists.filter((l) => l.more).map((l) => `${l.edge} (first ${l.data.length})`);
+    return {
+      rows: lists.map((l) => l.data),
+      cut: partial.length ? { truncated: true, note: `Not everything was read, so counts can be too low: ${partial.join(', ')}.` } : {},
+    };
+  };
+
+  if (name === 'meta_get_catalog_diagnostics') {
+    const { data, cut } = await readUpToLimit('diagnostics', DIAGNOSTIC_FIELDS);
+    return { account_id: accountId, catalog_id: catalogId, diagnostics: data, ...cut };
   }
 
   if (name === 'meta_get_catalog_data_sources') {
-    const [feeds, events] = await Promise.all([
-      read(`${catalogId}/product_feeds`, { fields: FEED_FIELDS, limit: '100' }),
-      read(`${catalogId}/external_event_sources`, { fields: EVENT_SOURCE_FIELDS, limit: '100' }),
-    ]);
-    return {
-      account_id: accountId, catalog_id: catalogId,
-      product_feeds: Array.isArray(feeds?.data) ? feeds.data : [],
-      event_sources: Array.isArray(events?.data) ? events.data : [],
-    };
+    const { rows: [feeds, events], cut } = await readWhole({ product_feeds: FEED_FIELDS, external_event_sources: EVENT_SOURCE_FIELDS });
+    return { account_id: accountId, catalog_id: catalogId, product_feeds: feeds, event_sources: events, ...cut };
   }
 
   if (name === 'meta_get_dynamic_ads_health') {
-    const [sets, feeds, events, diags] = await Promise.all([
-      read(`${catalogId}/product_sets`, { fields: PRODUCT_SET_FIELDS, limit: '100' }),
-      read(`${catalogId}/product_feeds`, { fields: FEED_FIELDS, limit: '100' }),
-      read(`${catalogId}/external_event_sources`, { fields: EVENT_SOURCE_FIELDS, limit: '100' }),
-      read(`${catalogId}/diagnostics`, { fields: DIAGNOSTIC_FIELDS, limit: '100' }),
-    ]);
-    const list = catalogRows;
+    const { rows: [sets, feeds, events, diags], cut } = await readWhole({
+      product_sets: PRODUCT_SET_FIELDS, product_feeds: FEED_FIELDS, external_event_sources: EVENT_SOURCE_FIELDS, diagnostics: DIAGNOSTIC_FIELDS,
+    });
     const productCount = Number(catalogs.get(catalogId)?.product_count) || 0;
-    const feedErrors = list(feeds).filter((f: any) => Number(f?.latest_upload?.error_count) > 0).map((f: any) => ({ feed_id: f.id, name: f.name, error_count: Number(f.latest_upload.error_count) }));
-    const errorDiagnostics = list(diags).filter((d: any) => String(d?.severity ?? '').toUpperCase() === 'MUST_FIX');
+    const feedErrors = feeds.filter((f: any) => Number(f?.latest_upload?.error_count) > 0).map((f: any) => ({ feed_id: f.id, name: f.name, error_count: Number(f.latest_upload.error_count) }));
+    const errorDiagnostics = diags.filter((d: any) => String(d?.severity ?? '').toUpperCase() === 'MUST_FIX');
     const blocking: string[] = [];
     if (productCount === 0) blocking.push('Catalog has no products.');
-    if (list(sets).length === 0) blocking.push('Catalog has no product set.');
+    if (sets.length === 0) blocking.push('Catalog has no product set.');
     const warnings: string[] = [];
-    if (list(events).length === 0) warnings.push('No pixel or app event source is connected; retargeting audiences cannot be built from this catalog.');
+    if (events.length === 0) warnings.push('No pixel or app event source is connected; retargeting audiences cannot be built from this catalog.');
     if (feedErrors.length) warnings.push(`${feedErrors.length} feed(s) had errors on their latest upload.`);
     if (errorDiagnostics.length) warnings.push(`${errorDiagnostics.length} must-fix diagnostic(s) reported by Meta.`);
     return {
       account_id: accountId, catalog_id: catalogId, ready: blocking.length === 0,
-      product_count: productCount, product_set_count: list(sets).length, feed_count: list(feeds).length,
-      event_source_count: list(events).length, feed_errors: feedErrors, must_fix_diagnostics: errorDiagnostics,
-      blocking_issues: blocking, warnings,
+      product_count: productCount, product_set_count: sets.length, feed_count: feeds.length,
+      event_source_count: events.length, feed_errors: feedErrors, must_fix_diagnostics: errorDiagnostics,
+      blocking_issues: blocking, warnings, ...cut,
     };
   }
 
-  const limit = parseLimit(args?.limit);
   const edge = name === 'meta_list_products' ? 'products' : name === 'meta_list_product_sets' ? 'product_sets' : 'product_feeds';
   const fields = edge === 'products' ? PRODUCT_FIELDS : edge === 'product_sets' ? PRODUCT_SET_FIELDS : FEED_FIELDS;
-  const res = await read(`${catalogId}/${edge}`, { fields, limit });
-  const data = Array.isArray(res?.data) ? res.data : [];
-  return { account_id: accountId, catalog_id: catalogId, [edge]: data, ...(res?.paging?.next ? { truncated: true, note: `Only the first ${limit} rows were read.` } : {}) };
+  const { data, cut } = await readUpToLimit(edge, fields);
+  return { account_id: accountId, catalog_id: catalogId, [edge]: data, ...cut };
 }

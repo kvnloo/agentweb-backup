@@ -263,3 +263,61 @@ export function resolveLanderParams(
 
   return { params, origins };
 }
+
+/** `encodeURIComponent` throws on half an emoji (a string cut in the middle of one); send the replacement character. */
+function encodeText(text: string): string {
+  return encodeURIComponent(text.replace(/\p{Cs}/gu, "\uFFFD"));
+}
+
+/** Percent-encodes a configured value but keeps every `{{macro}}` in it as written, so Meta still replaces it. */
+function encodeAroundMacros(value: string): string {
+  return value
+    .split(/(\{\{[^{}]+\}\})/)
+    .map((part, i) => (i % 2 === 1 ? part : encodeText(part)))
+    .join("");
+}
+
+/** Percent-encodes only what would break the URL (space, `#`, a stray `%`, ...). Macros and existing escapes stay. */
+function escapeUnsafe(pair: string): string {
+  return pair.replace(
+    /(\{\{[^{}]+\}\}|%[0-9a-f]{2})|[^\w\-.~!$'()*+,;=:@/?]/giu,
+    (char, keep?: string) => keep ?? encodeText(char),
+  );
+}
+
+/**
+ * The `url_tags` for a Meta creative when a customer default or a per-lander override exists (ENG-3739).
+ *
+ * `requested` is written by the advertiser for their own ad, so unlike a visitor's query it is not limited to the
+ * declared keys: every parameter goes out as written, apart from characters that would break the URL. Configuration
+ * only adds the UTM keys it lacks, in the order `resolveLanderParams` decides. A blank UTM key counts as absent, the
+ * last of a repeated UTM key wins, and `aw_lander` is always ours.
+ */
+export function landerUrlTags(
+  requested: string | undefined,
+  override: UtmConfig | undefined,
+  customerDefault: UtmConfig | undefined,
+): string {
+  const visitor: Record<string, string> = {};
+  const kept = (requested ?? "")
+    .replace(/^[?&]+/, "")
+    .split("&")
+    .map(escapeUnsafe)
+    .reverse() // so the last of a repeated UTM key is the one that stays
+    .filter((pair) => {
+      const [entry] = [...new URLSearchParams(pair)];
+      if (!entry) return false;
+      const [key, value] = [entry[0].toLowerCase(), entry[1]];
+      if (key === LANDER_PROVENANCE_KEY) return false;
+      if (!CONFIGURABLE_KEYS.has(key)) return true;
+      if (value.trim() === "" || key in visitor) return false;
+      visitor[key] = value;
+      return true;
+    })
+    .reverse();
+  const { params, origins } = resolveLanderParams({ visitor, override, customerDefault });
+  const configured = Object.keys(params)
+    .filter((key) => origins[key] === "override" || origins[key] === "default")
+    .map((key) => `${key}=${encodeAroundMacros(params[key])}`);
+  return [...configured, ...kept, `${LANDER_PROVENANCE_KEY}=${LANDER_PROVENANCE_VALUE}`].join("&");
+}

@@ -23,10 +23,12 @@ import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
 import { ctx, jsonResult } from './toolHelpers';
 import { exactArgs } from './memoryTools';
+import { CallGuard } from './callGuard';
 import { extractS3KeyFromUrl } from '../../utils/s3Utils';
 
+export { CallGuard };
+
 const MAX_MESSAGE_CHARS = 300;
-const HOUR_MS = 60 * 60_000;
 // Control characters other than tab, line feed and carriage return: refused in every text field.
 const CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
 // Zero-width and bidirectional formatting characters: refused only in single-line fields (titles, ids, URLs), where they can disguise a
@@ -35,41 +37,6 @@ const INVISIBLE_RE = /[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/;
 
 function refuse(tool: string, message: string): never {
   throw new Error(`${tool}: ${message}`);
-}
-
-/** One call at a time per caller, `processMax` at a time for the process, `perHour` calls an hour per caller. */
-export class CallGuard {
-  readonly callers = new Set<string>();
-  inFlight = 0;
-  readonly recent = new Map<string, number[]>();
-  constructor(readonly tool: string, readonly processMax: number, readonly perHour: number) {}
-
-  reset(): void {
-    this.callers.clear();
-    this.inFlight = 0;
-    this.recent.clear();
-  }
-
-  /** Takes a slot, or refuses (nothing is called). */
-  enter(caller: string, now = Date.now()): void {
-    if (this.callers.has(caller)) refuse(this.tool, 'another call of yours to this tool is still running. Wait for it to finish, then try again. Nothing was changed.');
-    if (this.inFlight >= this.processMax) refuse(this.tool, 'this tool is busy. Try again in a minute. Nothing was changed.');
-    const recent = (this.recent.get(caller) ?? []).filter((t) => t > now - HOUR_MS);
-    if (recent.length >= this.perHour) {
-      const wait = Math.max(1, Math.ceil((recent[0] + HOUR_MS - now) / 1000));
-      this.recent.set(caller, recent);
-      refuse(this.tool, `you have made ${this.perHour} calls to this tool in the last hour, the most allowed. Try again in ${wait} seconds. Nothing was changed.`);
-    }
-    recent.push(now);
-    this.recent.set(caller, recent);
-    this.callers.add(caller);
-    this.inFlight++;
-  }
-
-  leave(caller: string): void {
-    this.callers.delete(caller);
-    this.inFlight = Math.max(0, this.inFlight - 1);
-  }
 }
 
 // Per process: each caller holds at most one slot, so a slot count is how many different callers can run the tool at once.

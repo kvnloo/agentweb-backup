@@ -113,7 +113,7 @@ describe('Agent API Routes', () => {
           keyName: 'Custom Key',
           scopes: ['tools:read'],
           rateLimitPerMin: 120,
-          expiresAt: '2027-01-01T00:00:00.000Z',
+          expiresAt: '2099-01-01T00:00:00.000Z',
         });
 
       expect(res.status).toBe(201);
@@ -122,8 +122,25 @@ describe('Agent API Routes', () => {
         'Custom Key',
         ['tools:read'],
         120,
-        '2027-01-01T00:00:00.000Z'
+        '2099-01-01T00:00:00.000Z'
       );
+    });
+  });
+
+  describe('POST /api/v1/agent/api-keys expiry (ENG-3780)', () => {
+    const mint = (expiresAt?: unknown) => request(app).post('/api/v1/agent/api-keys').send({ keyName: 'K', expiresAt });
+
+    it.each(['30d', '', '2020-01-01T00:00:00Z', 0, 1900000000000, true, ['2099-01-01'], {}])('refuses %j and stores no key', async (value) => {
+      const res = await mint(value);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('expiresAt must be a future ISO date');
+      expect(mockGenerateKey).not.toHaveBeenCalled();
+    });
+
+    it.each([[undefined, undefined], [null, undefined], ['2099-01-01', '2099-01-01']])('accepts %j', async (value, stored) => {
+      mockGenerateKey.mockResolvedValue({ rawKey: 'aw_key', keyRecord: { keyId: 'k', keyName: 'K', status: 'active' } });
+      expect((await mint(value)).status).toBe(201);
+      expect(mockGenerateKey.mock.calls[0][4]).toBe(stored);
     });
   });
 

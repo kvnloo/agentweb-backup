@@ -1,9 +1,11 @@
 import axios from 'axios';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { validDate } from './zomaAdsReport';
 import { META_RECONNECT_MESSAGE, META_PERMISSION_MESSAGE, redactMetaToken } from '../utils/metaReadErrorClass';
 import { classifyThrownMetaRead, graphReadData } from '../utils/metaErrorDetail';
 import { META_ADS_NO_PAGES_MESSAGE } from '../utils/metaAdsScope';
 import { metaPageAccessFixSteps } from './metaPageAccessRefusal';
+import { endOfWindow } from './metaToolkitSignals';
 
 /**
  * ENG-2921 slice 1: read-only account diagnostics. `ads_account_get_activity_logs` reads the
@@ -121,7 +123,8 @@ export async function executeActivityLogRead(
     if (args[k] !== undefined && typeof args[k] !== 'string') throw new MetaToolkitRefusal(`${k} must be a string.`);
   }
   for (const k of ['since', 'until']) {
-    if (args[k] !== undefined && !TIME.test(args[k])) throw new MetaToolkitRefusal(`${k} must be an ISO date or unix seconds.`);
+    // ENG-3714: Meta reads a day that doesn't exist (2026-11-31) as another one.
+    if (args[k] !== undefined && !(TIME.test(args[k]) && (/^\d+$/.test(args[k]) || validDate(args[k].slice(0, 10))))) throw new MetaToolkitRefusal(`${k} must be an ISO date or unix seconds.`);
   }
   // ENG-3336: an inverted window is refused rather than sent to Graph (an unparseable pair compares false and passes through).
   const timeMs = (v: string) => (/^\d+$/.test(v) ? Number(v) * 1000 : Date.parse(v));
@@ -132,6 +135,13 @@ export async function executeActivityLogRead(
   const account = `act_${accountId}`;
   const params: Record<string, unknown> = { fields: ACTIVITY_FIELDS, limit: args.limit ?? 50 };
   for (const k of ['since', 'until', 'after']) if (args[k] !== undefined) params[k] = args[k];
+  if (args.until !== undefined) {
+    const until = endOfWindow(args.until);
+    params.until = until;
+    // Meta ignores `until` without `since` and answers with the last week; this is the week before `until`.
+    const end = timeMs(until);
+    if (args.since === undefined && Number.isFinite(end)) params.since = String(Math.floor(end / 1000) - 7 * 86_400);
+  }
   try {
     const data = graphReadData(await graph.get(`${base}/${account}/activities`, { params: { ...params, access_token: credentials.accessToken }, timeout: 15_000 }));
     // Graph paging.next/previous URLs embed access_token; return cursors and has-more flags only.
