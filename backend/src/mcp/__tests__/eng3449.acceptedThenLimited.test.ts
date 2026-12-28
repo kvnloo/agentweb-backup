@@ -19,6 +19,7 @@ import { agentModeService } from '../../services/agentModeService';
 import { getAccountsByUserIdIncludingOrgShared } from '../../services/connectedAccountsDb';
 import { googleAdsService } from '../../services/googleAdsService';
 import * as gateway from '../metaToolkitGateway';
+import { executeMetaToolkitCall } from '../metaToolkitManifest';
 import type { MetaToolkitGatewayDeps } from '../metaToolkitGateway';
 
 const ACCOUNTS = [
@@ -51,7 +52,7 @@ beforeEach(() => {
     return response;
   };
   const deps = {
-    validateApiKey: jest.fn().mockResolvedValue({ userId: 'u1', keyId: 'k1' }), validateOAuthToken: jest.fn(), listAccounts: jest.fn().mockResolvedValue(ACCOUNTS), execute: jest.fn(), executeCreative,
+    validateApiKey: jest.fn().mockResolvedValue({ userId: 'u1', keyId: 'k1' }), validateOAuthToken: jest.fn(), listAccounts: jest.fn().mockResolvedValue(ACCOUNTS), execute: executeMetaToolkitCall, executeCreative,
     recordUsage: jest.fn().mockResolvedValue(true), recordFailure: recordFailure.mockResolvedValue(true), recordRefusal: jest.fn().mockResolvedValue(true), recordWrite: recordWrite.mockResolvedValue(true),
     reportBillableCall: jest.fn(), now: () => Date.now(), sleep: async () => undefined, rateLimiter: { check: () => ({ allowed: true, remaining: 1, resetInMs: 0 }) },
   } as unknown as MetaToolkitGatewayDeps;
@@ -145,5 +146,49 @@ describe('a Meta change that is answered with the rate limit', () => {
     const body = await run([['GET', 'campaigns']]);
     expect(body.result).toMatchObject({ rate_limited: true, retryable: true });
     expect(body.next_step).toContain('nothing was changed');
+  });
+});
+
+/** Opslane's case on 8a42ad958: Meta makes the campaign, then answers with the limit. Real campaign handler. */
+describe('a Meta campaign that Meta creates and then answers with the rate limit', () => {
+  const create = { account_id: '123', entity_type: 'CAMPAIGN', action: 'CREATE', params: { name: 'Spring', objective: 'OUTCOME_TRAFFIC', special_ad_categories: ['NONE'] } };
+  const realFetch = global.fetch;
+  let campaigns: Array<Record<string, unknown>> = [];
+  let limitAfterCreate = true;
+  const meta = (url: string, method: string): Answer => {
+    const path = new URL(url).pathname;
+    if (method === 'POST' && /\/act_123\/campaigns$/.test(path)) {
+      campaigns.push({ id: `90${campaigns.length + 1}`, name: 'Spring', status: 'PAUSED', effective_status: 'PAUSED', objective: 'OUTCOME_TRAFFIC' });
+      return limitAfterCreate ? { status: 400, data: { error: { code: 17, message: 'User request limit reached' } } } : { status: 200, data: { id: campaigns[campaigns.length - 1].id } };
+    }
+    if (/\/campaigns$/.test(path)) return { status: 200, data: { data: campaigns } };
+    const one = campaigns.find((c) => path.endsWith(`/${c.id}`));
+    return { status: 200, data: one ?? { id: 'act_123', currency: 'USD', account_status: 1, name: 'Test' } };
+  };
+  beforeEach(() => {
+    campaigns = [];
+    limitAfterCreate = true;
+    answer = meta;
+    global.fetch = (async (url: any, init?: any) => {
+      const method = String(init?.method ?? 'GET').toUpperCase();
+      sent.push(`${method} ${url}`);
+      const a = meta(String(url), method);
+      return new Response(JSON.stringify(a.data), { status: a.status });
+    }) as typeof fetch;
+  });
+  afterEach(() => { global.fetch = realFetch; });
+
+  it('is never called safe to retry, and the answer says to look first', async () => {
+    const preview = await call('meta_ads_write', create);
+    expect(preview.body.result?.preview_token).toEqual(expect.any(String));
+    expect(campaigns).toHaveLength(0);
+    const { body } = await call('meta_ads_write', { ...create, confirm: true, preview_token: preview.body.result.preview_token });
+    expect(campaigns).toHaveLength(1);
+    expect(body.result).toMatchObject({ success: false, rate_limited: true, message: expect.stringContaining('may have executed') });
+    expect(JSON.stringify(body)).not.toMatch(/retryable|nothing was changed/);
+    expect(body.next_step).toContain('to see whether the change was made');
+    // The same confirm again sends nothing, so it can't make a second campaign.
+    await call('meta_ads_write', { ...create, confirm: true, preview_token: preview.body.result.preview_token });
+    expect(campaigns).toHaveLength(1);
   });
 });
