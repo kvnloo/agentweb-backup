@@ -49,6 +49,11 @@ export function jsonResult(data: unknown) {
   };
 }
 
+/** The answer of a tool whose first step made something (a page, an article, a session) before a later step failed: names it, and is a failed call. */
+export function unconfirmedResult(made: object, error: unknown) {
+  return { ...jsonResult({ status: 'unconfirmed', ...made, error: (error as Error).message }), isError: true };
+}
+
 // ENG-1801: moved from apiTools.ts so emma/tools.ts's Meta Ads tools can share
 // the identical admin-scoping param name/contract instead of keeping a second
 // copy that drifts (same reasoning as ctx/jsonResult above).

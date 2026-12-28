@@ -13,9 +13,9 @@ baseline between tests** — do NOT provision a fresh twin per test (that burns 
 free monthly quota fast). The flow is three steps:
 
 ```bash
-# 1. Once per working session — provisions ONE session (slack + stripe) and
-#    writes backend/.env.twins.json (gitignored). Needs Arga quota.
-npm run test:twins:setup
+# 1. Once per working session — provisions the twin you name (slack or stripe)
+#    and writes backend/.env.twins.json (gitignored). Needs Arga quota.
+npm run test:twins:setup -- slack
 
 # 2. Repeatedly — reads .env.twins.json, points our seams at the twin, and
 #    resets the twin to its baseline seed state before EACH test for isolation.
@@ -25,6 +25,10 @@ npm run test:twins
 # 3. When done — tears the session down and removes .env.twins.json.
 npm run test:twins:teardown
 ```
+
+The twin run has its own config, `backend/jest.twins.config.js`. It is the default
+config without the `@slack/web-api` stand-in, which throws on every call and would
+keep the Slack suite from ever reaching the twin.
 
 If `.env.twins.json` is absent, `npm run test:twins` **skips cleanly** with a
 message pointing you at `test:twins:setup` — a dev without a twin is never
@@ -58,9 +62,9 @@ scenario preset is overridable with `ARGA_TWIN_SCENARIO_ID`, TTL with
   reuse **within one working session** — re-run `test:twins:setup` at the start of
   each session. The teardown/setup pair spends **one** run from the monthly quota
   per session, not one per test.
-- **Quota is shared across all twins and metered per provision.** Provisioning a
-  `slack,stripe` session in one call is one run, which is exactly why we bundle
-  both services into a single session instead of two.
+- **One twin per run on the free plan** (`arga whoami`, 2026-12-25), so setup takes
+  the service as an argument. A new setup replaces `.env.twins.json`, and the other
+  suite then skips. On a paid plan, `-- slack,stripe` puts both in one session.
 - A **true long-lived permanent twin** ("long-running scenario agents" that stay
   up across sessions) is an Arga **Team** feature — not available on free. If we
   need a persistent shared twin for CI, that is the upgrade path.
@@ -76,12 +80,13 @@ scenario preset is overridable with `ARGA_TWIN_SCENARIO_ID`, TTL with
 | `stripe.twin.test.ts` | Stripe seam suite — consumes `twinSession`, resets between tests. |
 | `slack.twin.test.ts` | Slack seam suite — consumes `twinSession`, resets between tests. |
 | `../twinSession.test.ts` | Unit tests for `twinSession` (mocked fs + CLI). Runs in the DEFAULT `npm test` — no twin needed. |
+| `../twinsJestConfig.test.ts` | Fails if the twin run is pointed back at the Slack stand-in. Runs in the DEFAULT `npm test`. |
 | `../../../scripts/twinsSetup.ts` | `test:twins:setup` — provision + write config. |
 | `../../../scripts/twinsTeardown.ts` | `test:twins:teardown` — teardown + remove config. |
 
 > **Setup/teardown scripts are LIVE-BEHAVIOR-UNVERIFIED** until an Arga quota is
 > available: the CLI flags and provision-JSON field names mirror what the suites
 > already parse, but the end-to-end provision → reset → teardown cycle has not
-> been run (the account was at 0/10 quota as of 2026-07-20). Validate the first
-> real run and confirm the "E-commerce Checkout" scenario id from
-> `arga previews twins list --json`.
+> been run. The default scenario is "E-commerce Checkout",
+> `e4fb58e1-e5bf-5ef5-9032-35cd675e40f0`; `arga previews twins list --json` lists
+> the current ones.

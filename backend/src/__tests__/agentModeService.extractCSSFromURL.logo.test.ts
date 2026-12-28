@@ -16,6 +16,7 @@
  */
 
 jest.mock('axios');
+jest.mock('../utils/callerUrlFetch', () => require('./helpers/callerUrlFetchAxiosBridge').callerUrlFetchViaAxiosMock());
 jest.mock('../services/cssExtractor', () => ({
   extractCSSFromURL: jest.fn(),
   analyzeDesignTokens: jest.fn(),

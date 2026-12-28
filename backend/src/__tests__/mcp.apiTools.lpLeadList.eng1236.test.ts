@@ -40,6 +40,21 @@ describe('set_landing_page_lead_list (ENG-1236)', () => {
     for (const call of mockMcpFetch.mock.calls) expect((call[0] as any).body).toEqual({ leadListId: null });
   });
 
+  // ENG-3852: each of these used to remove the list from the live page.
+  it.each([
+    ['is missing', { page_id: 'p1' }, 'lead_list_id is required'],
+    ['is undefined', { page_id: 'p1', lead_list_id: undefined }, 'lead_list_id is required'],
+    ['has another name', { page_id: 'p1', list_id: 'list_1' }, '"list_id" is not an input'],
+    ['is a number', { page_id: 'p1', lead_list_id: 12 }, 'lead_list_id is required'],
+    ['is an object', { page_id: 'p1', lead_list_id: { id: 'list_1' } }, 'lead_list_id is required'],
+    ['is missing with all other inputs', undefined, 'lead_list_id is required'],
+  ])('changes nothing when lead_list_id %s', async (_, args, message) => {
+    const call = mcpToolRegistry.execute('set_landing_page_lead_list', args, context);
+    await expect(call).rejects.toThrow(message);
+    await expect(call).rejects.toThrow('Nothing was changed.');
+    expect(mockMcpFetch).not.toHaveBeenCalled();
+  });
+
   it('url-encodes the page id', async () => {
     mockMcpFetch.mockResolvedValue({} as any);
     await mcpToolRegistry.execute('set_landing_page_lead_list', { page_id: 'a/b', lead_list_id: 'l' }, context);
