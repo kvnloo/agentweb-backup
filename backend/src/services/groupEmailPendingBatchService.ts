@@ -9,7 +9,9 @@
  * - What: each run of an email leaves a SENT RECORD: the text (a hash) and the people it reached, each either `sent` (the provider took it) or `maybe`
  *   (it may have: a timeout, a dropped connection, a crash in the middle of a send). Neither is ever emailed again by itself, and only `sent` is
  *   ever called "already sent". Somebody the provider certainly refused is not in it. So after any failure, everybody who certainly did
- *   not get the email can still get it: as still owed, or as "the others" when it is sent again.
+ *   not get the email can still get it: as still owed, or as "the others" when it is sent again. An outage makes 3 people `maybe` at most (the send
+ *   pauses, then stops: see sendClaimedGroupEmail). Scattered failures do not stop a send: when every third one is a server error, a third of the
+ *   people end up `maybe`.
  * - Until when: a record counts exactly as long as the email that owns it: while that is unfinished, however long, and for 24 hours after it ENDS. All
  *   of its records count until then, the oldest too, and the same text to the same people is asked about first. For an UNFINISHED email, what other
  *   emails did since it was created counts for as long as it is unfinished, so an ended email is kept while an older unfinished one is on the list.
@@ -84,6 +86,8 @@ export interface GroupEmailPendingBatch {
   backgroundRunId?: string;
   /** ISO time of that send's latest progress write. */
   backgroundHeartbeatAt?: string;
+  /** The send waits until then for a provider that cannot be reached, and then goes on. It can be dismissed meanwhile. */
+  pausedUntil?: string;
   /** ENG-3401: why the send stopped early, when it did: 'outreach_paused', 'outreach_pause_unverified', 'daily_cap',
    * 'daily_cap_unverified' (the mailbox's daily limit could not be read), 'progress_not_saved', or the stopping error's own code. Records whose
    * leads are owed only because their sends failed have none. */
@@ -134,6 +138,8 @@ interface Progress {
   failedBits: string;
   uncertainBits: string;
   heartbeatAt: string;
+  /** Not empty while the run waits between two sends: nothing is going out. */
+  pausedUntil?: string;
 }
 
 interface SentRecord {
@@ -328,7 +334,7 @@ function readPending(kind: PendingGroupEmail['kind'], listId: string, item: any,
       // No progress item (a stopped send, or a record from before ENG-3551): skippedLeadIds is what is left.
       skippedLeadIds: [...failed, ...order.slice(progress?.nextIndex ?? 0), ...heldLeadIds],
       ...(uncertain.length > 0 ? { uncertainSoFar: uncertain.length, uncertainLeadIds: uncertain } : {}),
-      ...(progress ? { sentSoFar: (stored.sentSoFar ?? 0) + progress.sentCount, backgroundHeartbeatAt: progress.heartbeatAt } : {}),
+      ...(progress ? { sentSoFar: (stored.sentSoFar ?? 0) + progress.sentCount, backgroundHeartbeatAt: progress.heartbeatAt, ...(live && progress.pausedUntil ? { pausedUntil: progress.pausedUntil } : {}) } : {}),
     },
     live,
     contentHash,
@@ -582,6 +588,8 @@ export interface GroupEmailClaim {
   leadIds: string[];
   heldLeadIds: string[];
   item: { userId: string; configId: string } & StoredBatch;
+  /** It goes on with an email that an outage stopped. */
+  afterOutage: boolean;
 }
 
 const strictlyAfter = (previous?: string | null): string => {
@@ -698,7 +706,7 @@ export async function claimGroupEmail(o: {
     ...ends.map((p) => put(endMarker(listId, p.batch, memoryOf([p]), updatedAt))),
     ...(setAside ? [put(waitingItem(setAside, partition, updatedAt))] : []),
   ], 5);
-  return { listId, runId, contentHash: o.contentHash, leadIds: plan.leadIds, heldLeadIds: plan.heldLeadIds, item };
+  return { listId, runId, contentHash: o.contentHash, leadIds: plan.leadIds, heldLeadIds: plan.heldLeadIds, item, afterOutage: continues.some((p) => p.batch.stopReason === 'provider_unreachable') };
 }
 
 function waitingItem(p: PendingGroupEmail, partition: string, updatedAt: string) {
@@ -717,14 +725,14 @@ export interface GroupEmailRunState {
 }
 
 /** Counts the leads before `nextIndex` as attempted. Called BEFORE the send, so a crash never leads to a second email. False: this run lost the list. */
-export async function markGroupEmailAttempted(claim: GroupEmailClaim, p: GroupEmailRunState): Promise<boolean> {
+export async function markGroupEmailAttempted(claim: GroupEmailClaim, p: GroupEmailRunState & { pausedUntil?: string }): Promise<boolean> {
   try {
     await withRetry(() => client().update({
       TableName: CONFIGS_TABLE,
       Key: { userId: claim.item.userId, configId: PROGRESS_ID },
-      UpdateExpression: 'SET nextIndex = :n, sentCount = :s, failedBits = :f, uncertainBits = :m, heartbeatAt = :h',
+      UpdateExpression: 'SET nextIndex = :n, sentCount = :s, failedBits = :f, uncertainBits = :m, heartbeatAt = :h, pausedUntil = :p',
       ConditionExpression: 'runId = :r AND nextIndex <= :n', // a delayed copy of an earlier write must not move it back
-      ExpressionAttributeValues: { ':n': p.nextIndex, ':s': p.sentCount, ':f': encodeBits(p.failed), ':m': encodeBits(p.uncertain), ':h': new Date().toISOString(), ':r': claim.runId },
+      ExpressionAttributeValues: { ':n': p.nextIndex, ':s': p.sentCount, ':f': encodeBits(p.failed), ':m': encodeBits(p.uncertain), ':h': new Date().toISOString(), ':p': p.pausedUntil ?? '', ':r': claim.runId },
     }).promise());
     return true;
   } catch (err) {

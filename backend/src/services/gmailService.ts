@@ -220,7 +220,7 @@ export class GmailService implements IEmailService {
         try {
           return await fn();
         } catch (retryErr: any) {
-          if (retryErr?.response?.status === 429) throw new GmailQuotaError();
+          if (retryErr?.response?.status === 429) throw Object.assign(new GmailQuotaError(), { retryAfter: retryErr.response.headers?.['retry-after'] });
           throw retryErr;
         }
       }

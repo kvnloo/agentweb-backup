@@ -48,6 +48,15 @@ export function provesNotSent(err: any): boolean {
 
 const statusOf = (err: any): number => Number(err?.httpStatus ?? err?.response?.status ?? err?.statusCode ?? err?.status);
 
+/** How long the provider asked to wait (its Retry-After: seconds or a date), in milliseconds; 0 when it did not. Resend's library does not pass it on. */
+export function retryAfterMs(err: any): number {
+  const headers = err?.response?.headers;
+  const value = err?.retryAfter ?? headers?.['retry-after'] ?? (typeof headers?.get === 'function' ? headers.get('retry-after') : undefined);
+  if (value === undefined || value === null || value === '') return 0;
+  const ms = Number.isFinite(Number(value)) ? Number(value) * 1000 : new Date(String(value)).getTime() - Date.now();
+  return ms > 0 ? ms : 0;
+}
+
 /**
  * What a failed send says about the NEXT one, for a caller that emails many people.
  *   'address': the provider refused this one email. The next can well go out.
