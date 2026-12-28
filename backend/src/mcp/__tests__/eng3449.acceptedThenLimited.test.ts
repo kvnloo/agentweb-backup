@@ -7,7 +7,6 @@ jest.mock('../../services/agentApiKeyService', () => ({ agentApiKeyService: { va
 jest.mock('../oauth/oauthService', () => ({ mcpOAuthService: { validateAccessToken: jest.fn() } }));
 jest.mock('../../services/connectedAccountsDb', () => ({ getAccountsByUserIdIncludingOrgShared: jest.fn(), updateAccountConfig: jest.fn() }));
 jest.mock('../../services/journeyMilestones', () => ({ noteProductUse: jest.fn(), zomaMilestone: jest.fn() }));
-jest.mock('../zomaWriteGuard', () => ({ ...jest.requireActual('../zomaWriteGuard'), consumeToken: jest.fn().mockResolvedValue(true) }));
 jest.mock('../zomaOnboarding', () => ({ ...jest.requireActual('../zomaOnboarding'), assertZomaWriteReady: jest.fn().mockResolvedValue(undefined) }));
 
 jest.mock('../../utils/secretsManager', () => ({ ...jest.requireActual('../../utils/secretsManager'), getGoogleAdsCredentials: jest.fn().mockResolvedValue({ developerToken: 'd', clientId: 'c', clientSecret: 's' }) }));
