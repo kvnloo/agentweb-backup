@@ -312,6 +312,41 @@ describe('resume', () => {
     expect((await send()).body).toEqual(expect.objectContaining({ code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 60 }));
   });
 
+  it('a run taken for dead that wakes up while the resume is sending stops, and one that wakes up first keeps the list', async () => {
+    const wake: Record<string, (v?: unknown) => void> = {};
+    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => {
+      if (['p20@x.com', 'p40@x.com'].includes(m.to)) await new Promise((r) => { wake[m.to] = r; });
+      emailed.push(m.to);
+    });
+    await send();
+    while (!wake['p20@x.com']) await tick();
+    jest.setSystemTime(T0 + 3 * MIN);
+    const { batch } = await pendingNow();
+
+    // It writes progress again just before the resume's claim: the claim is refused and the resume finds it alive.
+    const transactWrite = mockStore.client.transactWrite.bind(mockStore.client);
+    mockStore.client.transactWrite = (p: any) => {
+      mockStore.client.transactWrite = transactWrite;
+      return { promise: async () => { const n = emailed.length; wake['p20@x.com'](); while (emailed.length < n + 3) await tick(); return transactWrite(p).promise(); } };
+    };
+    expect((await send({ leadIds: batch.skippedLeadIds, resumeOf: batch.createdAt })).body.code).toBe('GROUP_EMAIL_ALREADY_SENDING');
+
+    // It hangs again, at p40, and this time the resume gets the list.
+    while (!wake['p40@x.com']) await tick();
+    jest.setSystemTime(T0 + 6 * MIN);
+    let hold: (v?: unknown) => void = () => undefined;
+    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { if (m.to === 'p45@x.com') await new Promise((r) => { hold = r; }); emailed.push(m.to); });
+    const resumed = send({ leadIds: batch.skippedLeadIds, resumeOf: batch.createdAt });
+    while (!emailed.includes('p44@x.com')) await tick();
+    wake['p40@x.com']();
+    for (let i = 0; i < 20; i++) await tick();
+    expect(emailed).not.toContain('p46@x.com');
+    hold();
+    expect((await resumed).body.sent).toBe(19);
+    nobodyTwice();
+    expect(emailed).toHaveLength(60);
+  });
+
   it('a crashed send that is dismissed still counts for the repeat question', async () => {
     mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { if (m.to === 'p5@x.com') await new Promise(() => undefined); emailed.push(m.to); });
     await send();
