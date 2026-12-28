@@ -1539,21 +1539,15 @@ export async function searchTargetingEntities(
   const encodedFacet = encodeURIComponent(facetUrn);
   let path: string;
 
-  // These facets have predefined values and do not support q=typeahead
-  const TYPEAHEAD_UNSUPPORTED_FACETS = [
-    'urn:li:adTargetingFacet:staffCountRanges',
-    'urn:li:adTargetingFacet:seniorities',
-    'urn:li:adTargetingFacet:industries',
-    'urn:li:adTargetingFacet:jobFunctions',
-  ];
+  // Facets with a fixed list of values. LinkedIn has no text search for them, except for industries, whose list is read the same way.
+  const LISTED_FACETS = ['staffCountRanges', 'seniorities', 'industries', 'jobFunctions', 'genders', 'ageRanges', 'interfaceLocales', 'yearsOfExperienceRanges'];
+  const listed = LISTED_FACETS.includes(facetUrn.replace('urn:li:adTargetingFacet:', ''));
 
-  const supportsTypeahead = !TYPEAHEAD_UNSUPPORTED_FACETS.includes(facetUrn);
-
-  if (params.query && supportsTypeahead) {
+  if (params.query && !listed) {
     // Typeahead search within a facet
     path = `/rest/adTargetingEntities?q=typeahead&facet=${encodedFacet}&query=${encodeURIComponent(params.query)}&queryVersion=QUERY_USES_URNS`;
   } else {
-    // List all entities for a facet (also used for facets that don't support typeahead)
+    // List all entities for a facet
     path = `/rest/adTargetingEntities?q=adTargetingFacet&facet=${encodedFacet}&queryVersion=QUERY_USES_URNS`;
   }
 
@@ -1561,7 +1555,13 @@ export async function searchTargetingEntities(
     path += `&locale=(language:${params.locale_language},country:${params.locale_country || 'US'})`;
   }
 
-  return makeRequest('GET', path, accessToken, undefined, undefined, bounds);
+  const result = await makeRequest('GET', path, accessToken, undefined, undefined, bounds);
+  if (!params.query || !listed || !Array.isArray(result.data?.elements)) return result;
+  // ENG-3934: the search text is applied to the list here, from the start of a word, so "IT" is not found in "Quality".
+  // When no name has it, the whole list is the answer, so the caller can still pick.
+  const words = (v: unknown) => ` ${String(v ?? '').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ').trim()}`;
+  const found = result.data.elements.filter((e: any) => words(e?.name).includes(words(params.query)));
+  return found.length ? { ...result, data: { ...result.data, elements: found } } : result;
 }
 
 export async function getAudienceCount(
@@ -1590,6 +1590,9 @@ export async function getAudienceCount(
 
 // ─── Analytics ────────────────────────────────────────────────────────────────
 
+/** LinkedIn takes at most this many fields in one analytics request. */
+const MAX_ANALYTICS_FIELDS = 20;
+
 /**
  * Fetch ad analytics. LinkedIn analytics is synchronous (no polling needed).
  *
@@ -1614,7 +1617,10 @@ export async function getAdAnalytics(
   // fields must not be URL-encoded (commas must stay literal).
   const { start, end } = dateRange;
   const dateRangeParam = `dateRange=(start:(year:${start.year},month:${start.month},day:${start.day}),end:(year:${end.year},month:${end.month},day:${end.day}))`;
-  const fieldsParam = `fields=${fields.join(',')}`;
+  // ENG-3935: LinkedIn answers only the fields it is asked for, so without these two a row does not say which campaign or which day it is about.
+  const rowNames = ['pivotValues', ...(timeGranularity === 'ALL' ? [] : ['dateRange'])].filter((f) => !fields.includes(f));
+  const asked = [...fields, ...rowNames.slice(0, Math.max(0, MAX_ANALYTICS_FIELDS - fields.length))];
+  const fieldsParam = `fields=${asked.join(',')}`;
 
   // LinkedIn requires at least one facet filter. accounts= is always included.
   const accountUrn = sponsorAccountId.startsWith('urn:li:') ? sponsorAccountId : `urn:li:sponsoredAccount:${sponsorAccountId}`;

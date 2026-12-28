@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { hasRowsAfter } from './metaToolkitPaging';
 import { validDate } from './zomaAdsReport';
 import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, redactMetaToken } from '../utils/metaReadErrorClass';
 import { classifyThrownMetaRead, graphReadData } from '../utils/metaErrorDetail';
@@ -152,11 +153,13 @@ async function runSignalsRead(
   }
   const base = `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}`;
   const account = `act_${credentials.accountId.replace(/^act_/, '')}`;
+  const getOnce = async (path: string, params: Record<string, unknown>) =>
+    graphReadData(await graph.get(`${base}/${path}`, { params: { ...params, access_token: credentials.accessToken }, timeout: 15_000 }));
   // A single transient Meta failure (5xx, throttle, timeout) is retried briefly, like the campaign list.
   const get = async (path: string, params: Record<string, unknown> = {}) => {
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return graphReadData(await graph.get(`${base}/${path}`, { params: { ...params, access_token: credentials.accessToken }, timeout: 15_000 }));
+        return await getOnce(path, params);
       } catch (error: any) {
         if (!isUpstreamFailure(error) || attempt >= 2 || classifyMetaReadFailure(error).kind !== 'transient') throw error;
         await new Promise((resolve) => setTimeout(resolve, process.env.NODE_ENV === 'test' ? 0 : 500 * (attempt + 1)));
@@ -184,5 +187,12 @@ async function runSignalsRead(
   if (name === 'ads_get_dataset_details') return get(args.pixel_id, { fields: SIGNAL_FIELDS.details });
   if (name === 'ads_pixel_event_read') return get(`${args.pixel_id}/event_rules`, page);
   if (args.end_time !== undefined) args.end_time = endOfWindow(args.end_time);
-  return get(`${args.pixel_id}/stats`, Object.fromEntries(['aggregation', 'start_time', 'end_time'].filter((k) => args[k] !== undefined).map((k) => [k, args[k]])));
+  const path = `${args.pixel_id}/stats`;
+  const window = Object.fromEntries(['aggregation', 'start_time', 'end_time'].filter((k) => args[k] !== undefined).map((k) => [k, args[k]]));
+  const stats = await get(path, window);
+  // ENG-3933: Meta gives the whole window at once and still names a next page, which is empty. This tool takes no cursor, so "more" has to be true.
+  const more = Boolean(stats?.paging?.next) && await hasRowsAfter((p, { after: cursor }) => getOnce(p, { ...window, after: cursor }), path, stats.paging);
+  if (more || !Array.isArray(stats?.data)) return stats;
+  // Also without a paging section (a window without events), a complete answer says has_next: false.
+  return { ...stats, paging: { ...stats.paging, next: undefined } };
 }

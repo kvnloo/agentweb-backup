@@ -60,6 +60,22 @@ function normalizeUrl(raw: string, base?: string): URL {
   return url;
 }
 
+/**
+ * What a browser resolves the page's links against: its `<base href>` when that is a valid http(s) address, else the page itself (ENG-3849).
+ * A base over the length limit is ignored: it is parsed again for every link, so a 500 KB one could block the server for 50 seconds.
+ */
+function linkBase(baseHref: string | undefined, pageUrl: string): string {
+  try {
+    const base = new URL(baseHref ?? '', pageUrl);
+    return /^https?:$/.test(base.protocol) && base.href.length <= MAX_URL_LENGTH ? base.href : pageUrl;
+  } catch {
+    return pageUrl;
+  }
+}
+
+/** A host in a message. DNS allows 253 characters; a longer one can never resolve and would push the reason out of a length-limited answer (ENG-3849). */
+function brief(host: string): string { return host.length > 270 ? `${host.slice(0, 100)}...` : host; }
+
 function siteHost(hostname: string): string { return hostname.startsWith('www.') ? hostname.slice(4) : hostname; }
 function isSameSite(url: URL, host: string): boolean { return siteHost(url.hostname) === host; }
 
@@ -193,7 +209,7 @@ export async function crawlWebsiteLinks(
       });
       if (reply.status === 429 || reply.status >= 500) {
         robotsUnavailable = true;
-        robotsError ??= `robots.txt for ${url.origin} returned HTTP ${reply.status}`;
+        robotsError ??= `robots.txt for ${brief(url.origin)} returned HTTP ${reply.status}`;
         robotsByOrigin.set(url.origin, null);
         return false;
       }
@@ -208,8 +224,8 @@ export async function crawlWebsiteLinks(
       if (error instanceof ScanDeadlineError) throw error;
       robotsUnavailable = true;
       robotsError ??= dnsFailure
-        ? `robots.txt for ${url.origin} was unavailable because the host ${url.hostname} could not be resolved (DNS lookup failed)`
-        : `robots.txt for ${url.origin} could not be fetched (${(error instanceof Error ? error.message : String(error)).slice(0, 160)})`;
+        ? `robots.txt for ${brief(url.origin)} was unavailable because the host ${brief(url.hostname)} could not be resolved (DNS lookup failed)`
+        : `robots.txt for ${brief(url.origin)} could not be fetched (${(error instanceof Error ? error.message : String(error)).slice(0, 160)})`;
       robotsByOrigin.set(url.origin, null);
       return false;
     }
@@ -276,7 +292,7 @@ export async function crawlWebsiteLinks(
           // (ENOTFOUND) or a bare SSRF throw (EAI_AGAIN) — either way the model never learned why.
           const seed = new URL(start);
           robotsUnavailable = true;
-          robotsError ??= `robots.txt for ${seed.origin} was unavailable because the host ${seed.hostname} could not be resolved (DNS lookup failed)`;
+          robotsError ??= `robots.txt for ${brief(seed.origin)} was unavailable because the host ${brief(seed.hostname)} could not be resolved (DNS lookup failed)`;
         }
         if (requestedUrl !== start) checked.add(requestedUrl);
         const message = error instanceof Error ? error.message : 'Request failed';
@@ -299,11 +315,12 @@ export async function crawlWebsiteLinks(
       const body = String(reply.data ?? '');
       if (contentType ? !/text\/html|application\/xhtml/i.test(contentType) : !/<(?:html|a)\b/i.test(body)) return;
       const $ = cheerio.load(body);
+      const base = linkBase($('base[href]').first().attr('href'), finalUrl);
       for (const element of $('a[href]').toArray()) {
         const href = $(element).attr('href');
         if (!href || href.startsWith('#')) continue;
         let target: URL;
-        try { target = normalizeUrl(href, finalUrl); } catch (error) {
+        try { target = normalizeUrl(href, base); } catch (error) {
           if (/credentials|port|maximum length/i.test(error instanceof Error ? error.message : '')) {
             // Each distinct unsafe link is listed once and counts toward max_links, so a page full of them cannot grow the report without bound.
             const unsafe = String(href).slice(0, MAX_URL_LENGTH);
