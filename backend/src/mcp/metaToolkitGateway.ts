@@ -1230,8 +1230,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   if (isMetaBoostTool(request.toolName)) {
     const result: any = await (deps.runBoostTool ?? runMetaBoostTool)(request.toolName, caller.userId, accountId, args);
     await recordExecutedWrite('AD', 'CREATE', result);
-    // Its result counts only when the call ended in the rate limit; a refused boost is otherwise still metered (ENG-3530).
-    if ((await meter('meta', metaToolkitLimit() ? result : undefined)) === false) markWriteNotRecorded(result);
+    await meter('meta', result);
     return stripCredentials(result);
   }
 
