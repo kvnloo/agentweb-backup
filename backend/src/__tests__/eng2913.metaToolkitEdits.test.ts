@@ -185,6 +185,7 @@ describe('ENG-2913 post-launch edits', () => {
       [{ start_time }, { end_time: '2027-01-11T09:00:00Z' }],
       [{ start_time }, { start_time: '2027-01-15T09:00:00Z' }],
       [{ start_time, end_time: '1970-01-01T00:00:00+0000' }, { start_time: '2027-01-15T09:00:00Z' }], // 0: no end
+      [{ start_time, end_time: '1969-12-31T15:59:59-0800' }, { start_time: '2027-01-15T09:00:00Z' }], // -1000: no end either
       [{ start_time, end_time: 0 }, { start_time: '2027-01-15T09:00:00Z' }],
       [{ start_time, end_time: '0' }, { start_time: '2027-01-15T09:00:00Z' }],
       [{ start_time, end_time: '2027-01-12T09:00:00+0000' }, { start_time: '2027-01-15T09:00:00Z', end_time: '2027-01-20T09:00:00Z' }],
