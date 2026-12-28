@@ -73,6 +73,7 @@ import { isEvaluationUser, requireActiveEvaluation } from '../services/evaluatio
 import { isAccountFrozen } from '../services/frozenAccount';
 import { getJwtSecret } from '../config/jwt';
 import type { MetaFinalizeResult, MetaAdAccountSelection } from '../services/metaOAuthFinalize';
+import { confirmConnectStep, newSignInState, signInStateDevice, zomaAccountEmail, zomaUserEmail } from './zomaConnectConfirm';
 import { MCP_CONSENT_SIGNUP_SOURCE, validateRef, validateChoice, ZOMA_DEVICE_OAUTH_CLIENT_ID } from '../services/journeyAttribution';
 import { aliasJourney, anonymousSetupId, trackJourney } from '../services/journeyTracking';
 import { AI_SOURCE_PARAM, safeAiSource, safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
@@ -136,6 +137,8 @@ export interface ZomaDeviceFlowDeps {
   verifyMetaState: (state: unknown) => ZomaStateClaims | null;
   finalizeMeta: (userId: string, code: string) => Promise<MetaFinalizeResult>;
   connectAdAccounts: (userId: string, accounts: MetaAdAccountSelection[], tokenSessionId: string) => Promise<void>;
+  /** The Zoma login's email, to show whose account is being connected; undefined when unknown. */
+  getUserEmail?: (userId: string) => Promise<string | undefined>;
   getCheckoutSession: (sessionId: string) => Promise<{ status?: string | null; userId?: string } | null>;
   /** ENG-3128: persist the "How familiar are you with ads?" answer on the user row. */
   saveAdsExperience: (userId: string, answer: ZomaAdsExperience) => Promise<void>;
@@ -188,6 +191,7 @@ export const defaultZomaDeviceFlowDeps: ZomaDeviceFlowDeps = {
     const { connectMetaAdAccounts } = await import('../services/metaOAuthFinalize');
     await connectMetaAdAccounts({ userId, adAccounts, tokenSessionId });
   },
+  getUserEmail: zomaUserEmail,
   getCheckoutSession: async (sessionId) => {
     const { stripeService } = await import('../services/stripeService');
     const session: any = await stripeService.getCheckoutSession(sessionId);
@@ -285,7 +289,8 @@ export async function startSetup(deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlo
 
 // ─── 2. Verification (browser) ───────────────────────────────────────────────
 
-export type VerificationStart = { ok: true; redirect: string } | { ok: false; message: string };
+/** `state` goes into the browser's start cookie (zomaConnectConfirm.ts). */
+export type VerificationStart = { ok: true; redirect: string; state: string } | { ok: false; message: string };
 
 export async function beginVerification(rawUserCode: unknown, deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlowDeps): Promise<VerificationStart> {
   const userCode = normalizeUserCode(rawUserCode);
@@ -316,7 +321,8 @@ export async function beginVerification(rawUserCode: unknown, deps: ZomaDeviceFl
   authorize.searchParams.set('client_id', ZOMA_DEVICE_CLIENT_ID);
   authorize.searchParams.set('redirect_uri', redirectUri);
   authorize.searchParams.set('scope', 'mcp:tools');
-  authorize.searchParams.set('state', device.deviceId);
+  const state = newSignInState(device.deviceId);
+  authorize.searchParams.set('state', state);
   authorize.searchParams.set('code_challenge', crypto.createHash('sha256').update(device.pkceVerifier).digest('base64url'));
   authorize.searchParams.set('code_challenge_method', 'S256');
   // ENG-2906: RFC 8707 resource names the product; ref rides to the auth code / signup.
@@ -329,15 +335,15 @@ export async function beginVerification(rawUserCode: unknown, deps: ZomaDeviceFl
   if (adVisitId) authorize.searchParams.set(AD_VISIT_PARAM, adVisitId);
   const aiSource = safeAiSource(device.aiSource);
   if (aiSource) authorize.searchParams.set(AI_SOURCE_PARAM, aiSource);
-  return { ok: true, redirect: authorize.toString() };
+  return { ok: true, redirect: authorize.toString(), state };
 }
 
 export async function completeVerification(
   params: { code?: unknown; state?: unknown; error?: unknown },
   deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlowDeps,
 ): Promise<{ ok: true; deviceId: string } | { ok: false; message: string }> {
-  const state = typeof params.state === 'string' ? params.state : '';
-  const device = /^[0-9a-f]{64}$/.test(state) ? await deps.store.getDevice(state) : null;
+  const deviceId = signInStateDevice(params.state);
+  const device = deviceId ? await deps.store.getDevice(deviceId) : null;
   const now = deps.now();
   if (!device || device.expiresAt <= now || device.status !== 'pending') {
     if (device) await track(deps, device.deviceId, device.userId, 'approval', 'rejected', device.status !== 'pending' ? `already_${device.status}` : 'expired');
@@ -611,9 +617,12 @@ const toPickerAccounts = (accounts: MetaAdAccountSelection[]): ZomaPickerAccount
  * Zoma's Meta callback. The signed OAuth state names the user AND the setup (`zoma` = deviceId);
  * both must match the device item, which is then finalized server-side for that user. The
  * browser's own AgentWeb session (if any) is never consulted.
+ *
+ * ENG-3808: whoever opens a Meta link connects THEIR ad account, so a page names the Zoma account and waits for Connect
+ * before anything is saved. Only the browser that just signed in to this setup (`signedInSetup`, its cookie) skips it.
  */
 export async function completeMetaConnect(
-  params: { code?: unknown; state?: unknown; error?: unknown; error_reason?: unknown },
+  params: { code?: unknown; state?: unknown; error?: unknown; error_reason?: unknown; signedInSetup?: unknown },
   deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlowDeps,
 ): Promise<BrowserStep> {
   const claims = deps.verifyMetaState(params.state);
@@ -645,6 +654,13 @@ export async function completeMetaConnect(
     return { kind: 'page', status: 400, title: 'Meta not connected', message: 'Meta was not connected. Zoma needs access to your ad account to continue.', retryUrl };
   }
 
+  // null: this browser signed in to the setup's Zoma account itself, so the account needs no naming.
+  const confirmFor = params.signedInSetup === device.deviceId ? null : await zomaAccountEmail(device.userId, deps.getUserEmail) ?? undefined;
+  if (confirmFor === undefined) {
+    await track(deps, device.deviceId, device.userId, 'meta_callback', 'rejected', 'no_account_email');
+    return EXPIRED_PAGE;
+  }
+
   let result: MetaFinalizeResult;
   try {
     result = await deps.finalizeMeta(device.userId, params.code);
@@ -659,14 +675,21 @@ export async function completeMetaConnect(
     return noAdAccountPage(reason, retryUrl);
   }
   await track(deps, device.deviceId, device.userId, 'meta_callback', 'ok', `${accounts.length}_ad_accounts`);
-  if (accounts.length === 1) return connectAndContinue(deps, device, accounts, result.tokenSessionId);
+  if (accounts.length === 1 && confirmFor === null) return connectAndContinue(deps, device, accounts, result.tokenSessionId);
 
   const selection = accounts.map((a) => ({ account_id: a.account_id, name: a.name, currency: a.currency, account_status: a.account_status }));
   const token = deps.links.sign(
     { purpose: 'pick_meta_account', zoma: device.deviceId, tokenSessionId: result.tokenSessionId, accounts: selection },
     600, // the parked Meta token session lives 10 minutes
   );
-  return { kind: 'pick_account', action: ZOMA_META_SELECT_PATH, token, accounts: toPickerAccounts(selection) };
+  return metaPicker(token, selection, confirmFor);
+}
+
+/** The Meta account list. With `zomaAccount` it is the confirm page (zomaConnectConfirm.ts); null in the browser that signed in. */
+function metaPicker(token: string, accounts: MetaAdAccountSelection[], zomaAccount: string | null, problem?: string): BrowserStep {
+  const offered = toPickerAccounts(accounts);
+  if (zomaAccount !== null) return confirmConnectStep({ platform: 'Meta', action: ZOMA_META_SELECT_PATH, token, accounts: offered, zomaAccount, problem });
+  return { kind: 'pick_account', action: ZOMA_META_SELECT_PATH, token, accounts: offered, ...(problem ? { message: problem, alert: true } : {}) };
 }
 
 /**
@@ -750,6 +773,9 @@ async function completeMcpMetaConnect(
     logZomaSetup({ userId, step: 'meta_callback', outcome: 'denied', reason });
     return failed(400, 'Meta not connected', 'Meta was not connected. Zoma needs access to your ad account to continue.');
   }
+  // Whose account this connects must be nameable on the confirm page. Without an email it cannot be, so do not proceed.
+  const email = await zomaAccountEmail(userId, deps.getUserEmail);
+  if (!email) return refusedMetaState('no_account_email', userId);
   let result: MetaFinalizeResult;
   try {
     result = await deps.finalizeMeta(userId, params.code);
@@ -770,13 +796,13 @@ async function completeMcpMetaConnect(
     return retryUrl ? page : { ...page, retryUrl: undefined, message: `${page.message}\n\n${ZOMA_BACK_TO_AGENT}` };
   }
   logZomaSetup({ userId, step: 'meta_callback', outcome: 'ok', reason: `${accounts.length}_ad_accounts` });
-  if (accounts.length === 1) return connectMcpAccounts(userId, accounts, result.tokenSessionId, chainIat, deps);
+  // Never connect on arrival, not even a single account: see zomaConnectConfirm.ts.
   const selection = accounts.map((a) => ({ account_id: a.account_id, name: a.name, currency: a.currency, account_status: a.account_status }));
   const token = deps.links.sign(
     { purpose: 'pick_meta_account', zoma: ZOMA_MCP_SETUP, uid: userId, chainIat, tokenSessionId: result.tokenSessionId, accounts: selection },
     600,
   );
-  return { kind: 'pick_account', action: ZOMA_META_SELECT_PATH, token, accounts: toPickerAccounts(selection) };
+  return metaPicker(token, selection, email);
 }
 
 async function connectMcpAccounts(
@@ -790,6 +816,10 @@ async function connectMcpAccounts(
     await deps.connectAdAccounts(userId, accounts, tokenSessionId);
   } catch (error) {
     logZomaSetup({ userId, step: 'meta_connect', outcome: 'failed', reason: error });
+    // The parked login is used once. A second click on Connect can follow one that succeeded: not reported as a failure.
+    if (error instanceof Error && error.name === 'MetaTokenSessionError') {
+      return { kind: 'page', status: 400, title: 'Meta not connected', message: `This connection expired before it finished. (If it already said "Meta connected", you are already done.)\n\n${ZOMA_BACK_TO_AGENT}` };
+    }
     await noteZomaConnectFailure(deps.connectFailures, userId, 'meta', { title: 'Meta not connected', message: 'We could not save your ad account.' }, deps.now());
     return { kind: 'page', status: 502, title: 'Meta not connected', message: `We could not save your ad account.\n\n${ZOMA_BACK_TO_AGENT}` };
   }
@@ -827,7 +857,7 @@ function pickedAccounts(claims: ZomaLinkClaims, raw: unknown) {
 
 /** POST /api/zoma/meta/select — the server-rendered picker. Only accounts Meta offered can be chosen. */
 export async function selectMetaAccounts(
-  params: { t?: unknown; account_id?: unknown },
+  params: { t?: unknown; account_id?: unknown; signedInSetup?: unknown },
   deps: ZomaDeviceFlowDeps = defaultZomaDeviceFlowDeps,
 ): Promise<BrowserStep> {
   const claims: ZomaLinkClaims | null = deps.links.verify(params.t, 'pick_meta_account');
@@ -837,7 +867,9 @@ export async function selectMetaAccounts(
       return { ...EXPIRED_PAGE, message: `This page has expired.\n\n${ZOMA_BACK_TO_AGENT}` };
     }
     if (chosenMcp.length === 0) {
-      return { kind: 'pick_account', action: ZOMA_META_SELECT_PATH, token: params.t as string, accounts: toPickerAccounts(claims.accounts), message: 'Choose at least one ad account.', alert: true };
+      const email = await zomaAccountEmail(claims.uid, deps.getUserEmail);
+      if (!email) return { ...EXPIRED_PAGE, message: `This page has expired.\n\n${ZOMA_BACK_TO_AGENT}` };
+      return metaPicker(params.t as string, claims.accounts, email, 'Choose at least one ad account.');
     }
     return connectMcpAccounts(claims.uid, chosenMcp, claims.tokenSessionId, zomaChainIat(claims), deps);
   }
@@ -848,14 +880,9 @@ export async function selectMetaAccounts(
   }
   const chosen = pickedAccounts(claims, params.account_id);
   if (chosen.length === 0) {
-    return {
-      kind: 'pick_account',
-      action: ZOMA_META_SELECT_PATH,
-      token: params.t as string,
-      accounts: toPickerAccounts(claims.accounts),
-      message: 'Choose at least one ad account.',
-      alert: true,
-    };
+    const email = params.signedInSetup === device.deviceId ? null : await zomaAccountEmail(device.userId, deps.getUserEmail) ?? undefined;
+    if (email === undefined) return EXPIRED_PAGE;
+    return metaPicker(params.t as string, claims.accounts, email, 'Choose at least one ad account.');
   }
   return connectAndContinue(deps, device, chosen, claims.tokenSessionId);
 }
