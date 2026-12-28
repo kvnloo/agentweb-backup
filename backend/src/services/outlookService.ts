@@ -90,7 +90,7 @@ const toRecipients = (addresses?: string | string[]) => {
 const graphError = (error: any): Error => {
   const status = error?.response?.status;
   if (status === 401) return Object.assign(new OutlookTokenRevokedError(), { httpStatus: status });
-  if (status === 429 || status === 503) return Object.assign(new OutlookQuotaError(), { httpStatus: status });
+  if (status === 429 || status === 503) return Object.assign(new OutlookQuotaError(), { httpStatus: status, retryAfter: error?.response?.headers?.['retry-after'] });
   const detail = error?.response?.data?.error?.message || error?.message || 'Unknown Graph error';
   // The axios error itself is not kept: it holds the access token.
   const failure = Object.assign(new Error(`Microsoft Graph request failed${status ? ` (HTTP ${status})` : ''}: ${detail}`), { httpStatus: status, networkCode: error?.code });

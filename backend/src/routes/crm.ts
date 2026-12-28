@@ -310,7 +310,7 @@ import {
   shownPendingGroupEmail,
   stillOwed,
 } from '../services/groupEmailPendingBatchService';
-import { certainlyNotSent, failureKind, markNotSent } from '../services/sendOutcome';
+import { certainlyNotSent, failureKind, markNotSent, retryAfterMs } from '../services/sendOutcome';
 import { effectiveDailyLimit } from '../services/senderUsageTracker';
 import { senderUsageTracker } from '../services/senderUsageTrackerFactory';
 import { brandMessagingContextFromGuidelines } from '../services/brandMessagingContext';
@@ -7584,8 +7584,12 @@ const GROUP_EMAIL_ALREADY_SENDING = {
   message: 'A group email to this list is already sending. Wait for it to finish.',
   code: 'GROUP_EMAIL_ALREADY_SENDING',
 };
-/** A group email stops after this many sends in a row that failed for a reason the next one most likely shares (see failureKind). */
+/** After this many sends in a row that failed for a reason the next one most likely shares (see failureKind), a group email pauses or stops. */
 const MAX_FAILURES_IN_A_ROW = 3;
+/** In the background: how long it pauses before it tries the next lead, and the one after, and the one after that. Well under BACKGROUND_RUN_STALE_MS. */
+const OUTAGE_PAUSES_MS = [5_000, 30_000, 60_000];
+/** In a request: one pause of the first length, if the whole request is then still expected to be answered within this (the gateway gives up at 60 s). */
+const REQUEST_BUDGET_MS = 50_000;
 /** GET .../group-email/pending gives at most this many addresses of people who may or may not have got an email. */
 const MAX_UNCERTAIN_EMAILS = 50;
 const REPEAT_UNVERIFIED = { code: 'repeat_unverified', message: 'Nothing was sent: could not check who already got this email. Try again in a minute.' };
@@ -7595,6 +7599,8 @@ interface GroupEmailRunInput {
   listId: string;
   sender: CrmSender;
   socketId?: string;
+  /** When the request began that waits for this send. Absent in the background. */
+  requestStartedAt?: number;
   /** The leads of the claim, in its order. */
   leads: any[];
   buildMessage: (lead: any) => { to: string; subject: string; html: string; text?: string; headers: Record<string, string> };
@@ -7638,12 +7644,18 @@ export function groupEmailStopReason(err: unknown): string {
  * Sends one claimed group email, in the request or in the background. At most once per lead: each lead is saved as attempted BEFORE its send, so a
  * crash leaves at most that one lead unsent and never emails anybody twice.
  *
- * After any failure, everyone who certainly did not get the email can still get it: they stay owed, for a resume. One exception, `reportsRefusals` (a send
- * in the request): an address the provider refused is in the answer instead, as it always was; sending the email again offers it.
- * The send stops when the provider or the sender stops working, so that an outage does not use up the list.
+ * After any failure, everyone who certainly did not get the email can still get it: they stay owed, for a resume. One exception, in a request: an address
+ * the provider refused is in the answer instead, as it always was; sending the email again offers it.
+ *
+ * An outage must neither use up the list nor stop a long send for a moment's trouble. After 3 failures in a row that are not about the address:
+ *   - certainly not sent (no connection, too many requests): it pauses, tries the next lead, and stops when the leads after all pauses fail too. Trying
+ *     costs nobody the email.
+ *   - may have been sent (no answer, a server error): it stops at once. Each try would leave one more person of whom nobody knows.
+ *   - the sender may not send: it stops at once. Waiting does not change that.
+ * An email that such an outage stopped stops again at its first failure, until one send has worked: resuming it again and again costs nobody either.
  */
-async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmailClaim, reportsRefusals: boolean): Promise<GroupEmailRunResult> {
-  const { userId, listId, leads, socketId } = input;
+async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmailClaim): Promise<GroupEmailRunResult> {
+  const { userId, listId, leads, socketId, requestStartedAt } = input;
   const total = leads.length;
   const failedAt = new Set<number>();
   const uncertainAt = new Set<number>();
@@ -7652,28 +7664,50 @@ async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmai
   let stopReason: string | undefined;
   let attempted = total;
   let failuresInARow = 0;
+  let providerWorks = !claim.afterOutage;
+  let pausedInRequest = false;
+  const loopStartedAt = Date.now();
   const refusedAt = new Set<number>();
 
-  for (let i = 0; i < total; i++) {
-    const lead = leads[i];
+  /** Saves that the leads before `nextIndex` were attempted. False: the send is over, and it got to `reached`. */
+  const saveProgress = async (nextIndex: number, reached: number, pausedUntil?: string): Promise<boolean> => {
     let owned: boolean;
     try {
-      owned = await markGroupEmailAttempted(claim, progressNow(i + 1));
+      owned = await markGroupEmailAttempted(claim, { ...progressNow(nextIndex), pausedUntil });
     } catch (err) {
       console.error('[group-email] could not save progress, stopping the send:', { listId, runId: claim.runId, error: (err as Error)?.message });
       result.storageError = err;
       result.stoppedEarlyReason = 'Sending stopped because its progress could not be saved. Nobody after that point was emailed.';
       stopReason = 'progress_not_saved';
-      attempted = i;
-      break;
+      attempted = reached;
+      return false;
     }
     if (!owned) {
       console.error(`[ENG-2929] group email ${listId} run ${claim.runId} stopped: pending record no longer owned`);
       result.aborted = true;
       result.stoppedEarlyReason = 'Send stopped: its saved progress was replaced or dismissed.';
-      attempted = i;
-      break;
+      attempted = reached;
     }
+    return owned;
+  };
+  /** How long to pause after the provider did not take lead `i`; null when it is time to stop. */
+  const pauseAfter = (i: number, err: unknown): number | null => {
+    const step = failuresInARow - MAX_FAILURES_IN_A_ROW;
+    if (step >= OUTAGE_PAUSES_MS.length) return null;
+    const longest = OUTAGE_PAUSES_MS[OUTAGE_PAUSES_MS.length - 1];
+    if (requestStartedAt === undefined) return Math.min(Math.max(OUTAGE_PAUSES_MS[step], retryAfterMs(err)), longest);
+    const ms = Math.max(OUTAGE_PAUSES_MS[0], retryAfterMs(err));
+    const now = Date.now();
+    const restMs = ((now - loopStartedAt) / (i + 1)) * (total - i - 1);
+    if (pausedInRequest || now - requestStartedAt + ms + restMs > REQUEST_BUDGET_MS) return null;
+    pausedInRequest = true;
+    return ms;
+  };
+
+  for (let i = 0; i < total; i++) {
+    const lead = leads[i];
+    let pauseMs: number | null = null;
+    if (!(await saveProgress(i + 1, i))) break;
     let message: ReturnType<typeof input.buildMessage> | undefined;
     try {
       try {
@@ -7684,6 +7718,7 @@ async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmai
       await sendAsSender(userId, input.sender, message);
       result.sent++;
       failuresInARow = 0;
+      providerWorks = true;
     } catch (err: any) {
       // ENG-265: once the sender hits its daily cap (or outreach is paused), every remaining send would fail the same way. This lead was not sent.
       if (err instanceof SenderDailyLimitExceededError) {
@@ -7707,7 +7742,10 @@ async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmai
       const kind = message ? failureKind(err) : 'address';
       if (kind === 'address') refusedAt.add(i);
       failuresInARow = kind === 'address' ? 0 : failuresInARow + 1;
-      if (failuresInARow === MAX_FAILURES_IN_A_ROW && i + 1 < total) {
+      const stillDown = kind === 'provider' && !providerWorks;
+      const inARow = failuresInARow >= MAX_FAILURES_IN_A_ROW && i + 1 < total;
+      if (inARow && !stillDown && kind === 'provider' && certainlyNotSent(err)) pauseMs = pauseAfter(i, err);
+      if (stillDown || (inARow && pauseMs === null)) {
         stopReason = kind === 'sender' ? 'sender_refused' : 'provider_unreachable';
         result.stoppedEarlyReason = kind === 'sender'
           ? `Sending stopped: this sender is not allowed to send at the moment (${withoutAddresses(reason)}). Nobody after that point was emailed.`
@@ -7717,6 +7755,11 @@ async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmai
     }
     if (socketId) io.to(socketId).emit('group-email-progress', { sent: result.sent, failed: result.failed, uncertain: uncertainAt.size, total });
     if (stopReason) break;
+    if (pauseMs !== null) {
+      // Saved first: it keeps the claim alive, and lets the email be dismissed meanwhile. The next write finds out.
+      if (!(await saveProgress(i + 1, i + 1, new Date(Date.now() + pauseMs).toISOString()))) break;
+      await new Promise((resolve) => setTimeout(resolve, pauseMs!));
+    }
   }
 
   result.stopReason = stopReason;
@@ -7727,7 +7770,7 @@ async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmai
     result.notReached = result.skippedLeadIds.length || notAttempted.length;
     return result;
   }
-  const failedIds = [...failedAt].filter((i) => !reportsRefusals || !refusedAt.has(i)).map((i) => leads[i].leadId);
+  const failedIds = [...failedAt].filter((i) => requestStartedAt === undefined || !refusedAt.has(i)).map((i) => leads[i].leadId);
   result.skippedLeadIds = [...failedIds, ...notAttempted, ...claim.heldLeadIds];
   result.notReached = result.skippedLeadIds.length;
   await finishGroupEmail(claim, { ...progressNow(attempted), owedLeadIds: result.skippedLeadIds, stopReason });
@@ -7737,7 +7780,7 @@ async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmai
 /** A claimed mailbox send that outlives its request (ENG-2929). Exported for tests. */
 export async function runMailboxGroupEmailBackground(input: GroupEmailRunInput, claim: GroupEmailClaim): Promise<GroupEmailRunResult> {
   const total = input.leads.length;
-  const result = await sendClaimedGroupEmail(input, claim, false);
+  const result = await sendClaimedGroupEmail(input, claim);
   const { sent, failed, timedOut, failedEmails, uncertainEmails, stoppedEarlyReason, stopReason, aborted, storageError } = result;
   const uncertain = uncertainEmails.length;
   // ENG-3236: every exit of a background run is logged with its reason, so a run can never end without a trace.
@@ -7757,6 +7800,7 @@ export async function runMailboxGroupEmailBackground(input: GroupEmailRunInput, 
  * @desc Send a group email to leads in a list
  */
 router.post('/lists/:listId/group-email/send', async (req: Request, res: Response) => {
+  const requestStartedAt = Date.now();
   try {
     const authReq = req as AuthenticatedRequest;
     const userId = authReq.user?.userId;
@@ -8034,7 +8078,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
       });
     }
 
-    const result = claim ? await sendClaimedGroupEmail(run, claim, true) : null;
+    const result = claim ? await sendClaimedGroupEmail({ ...run, requestStartedAt }, claim) : null;
     return res.json({
       total: run.leads.length,
       sent: result?.sent ?? 0,
@@ -8089,9 +8133,10 @@ router.get('/lists/:listId/group-email/pending', async (req: Request, res: Respo
     // Everybody who can see the list sees how far it got. The email itself and its sender are for people who may send to the list: it can be a teammate's.
     const maySend = !(batch || lastFinished) || (await canDestructiveCrmList(userId, list));
     if (maySend) {
-      // The addresses as they are on the list now, so the page need not read every lead. Left out when they cannot be read: the ids are still there.
+      // The addresses as they are on the list now, so the page need not read every lead. Left out when they cannot be read, and while a send is running (the
+      // page then asks every 10 seconds): the ids are still there.
       const addressesOf = async (leadIds: string[] = []): Promise<{ uncertainEmails?: string[] }> => {
-        if (leadIds.length === 0) return {};
+        if (leadIds.length === 0 || shown?.live) return {};
         const found = await Promise.all(leadIds.slice(0, MAX_UNCERTAIN_EMAILS).map((leadId) => crmDb.getLeadById(listId, leadId))).catch(() => null);
         return found ? { uncertainEmails: found.map((l: any) => l?.email).filter(Boolean) } : {};
       };
@@ -8099,8 +8144,8 @@ router.get('/lists/:listId/group-email/pending', async (req: Request, res: Respo
       if (lastFinished) lastFinished = { ...lastFinished, ...(await addressesOf(lastFinished.uncertainLeadIds)) };
     } else {
       if (batch) {
-        const { listId: id, skippedLeadIds, sentSoFar, totalOriginal, uncertainSoFar, createdAt, updatedAt, stopReason, backgroundRunId, backgroundHeartbeatAt } = batch;
-        batch = { listId: id, skippedLeadIds, sentSoFar, totalOriginal, uncertainSoFar, createdAt, updatedAt, stopReason, backgroundRunId, backgroundHeartbeatAt };
+        const { listId: id, skippedLeadIds, sentSoFar, totalOriginal, uncertainSoFar, createdAt, updatedAt, stopReason, backgroundRunId, backgroundHeartbeatAt, pausedUntil } = batch;
+        batch = { listId: id, skippedLeadIds, sentSoFar, totalOriginal, uncertainSoFar, createdAt, updatedAt, stopReason, backgroundRunId, backgroundHeartbeatAt, pausedUntil };
       }
       if (lastFinished) lastFinished = { ...lastFinished, subject: undefined, uncertainLeadIds: undefined };
     }
@@ -8145,7 +8190,7 @@ router.delete('/lists/:listId/group-email/pending', async (req: Request, res: Re
       code: 'GROUP_EMAIL_ALREADY_SENDING',
     };
     const shown = shownPendingGroupEmail((await loadOpenGroupEmails(listId, [userId, list.userId])).open);
-    if (shown?.live) return res.status(409).json(stillSending);
+    if (shown?.live && !shown.batch.pausedUntil) return res.status(409).json(stillSending); // a paused one sends nothing, and finds out when it goes on
     if (shown?.kind === 'legacy') addOldRecipients([shown], listId, await fetchAllLeadsForGroupEmail(listId), groupEmailContentHash(shown.batch.subject, shown.batch.htmlContent));
     try {
       if (shown) await dismissPendingGroupEmail(listId, shown);
