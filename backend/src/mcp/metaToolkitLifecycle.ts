@@ -22,7 +22,7 @@
 import { getJwtSecret } from '../config/jwt';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import type { LifecycleEntity, MetaCopyOptions, MetaGraphContext, MetaNodeState } from '../services/agentMode/metaToolkitLifecycleGraph';
-import { isMetaOutcomeUnknown, unansweredChangeReason } from '../utils/metaErrorDetail';
+import { isMetaOutcomeUnknown, unansweredChangeReason, UNREADABLE_ANSWER_TEXT } from '../utils/metaErrorDetail';
 import { redactMetaToken } from '../utils/metaReadErrorClass';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { assertAdsManagementGranted } from './metaToolkitWrites';
@@ -279,6 +279,8 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
   } catch (error) {
     // ENG-3944: Meta's SDK error has no message when the answer has none; an empty applyError would read as success below.
     applyError = redactMetaToken(String((error instanceof Error ? error.message : error) || 'Meta request failed'));
+    // An answer that is not JSON: our own text, without the parser's ("Unexpected token ...").
+    if (applyError.startsWith(UNREADABLE_ANSWER_TEXT)) applyError = UNREADABLE_ANSWER_TEXT;
     // A 5xx or 408 is not a refusal: the copy may exist, and a retry would make a second one (ENG-3515).
     metaRefused = !isMetaOutcomeUnknown(error);
     reason = unansweredChangeReason(error);

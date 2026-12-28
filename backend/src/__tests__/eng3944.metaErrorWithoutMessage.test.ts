@@ -60,3 +60,19 @@ it.each(['ARCHIVE', 'DELETE', 'COPY'] as const)("%s: Meta's own message is still
   expect(await confirm(action, metaError('Invalid parameter', 400), UNCHANGED))
     .toMatchObject({ status: 'FAILED', message: `Meta refused the ${action}: Invalid parameter. Nothing was changed.` });
 });
+
+describe("an answer that is not JSON: the parser's text is not shown", () => {
+  // What metaService throws when Meta's SDK cannot parse the answer (markUnreadableMetaAnswer); it has no HTTP status.
+  const unreadable = () => new SyntaxError(`Meta's answer could not be read: Unexpected token 'w', "whatever" is not valid JSON`);
+
+  it.each(['ARCHIVE', 'DELETE'] as const)('%s: nothing changed', async (action) => {
+    expect(await confirm(action, unreadable(), UNCHANGED))
+      .toMatchObject({ status: 'FAILED', message: `Meta refused the ${action}: Meta's answer could not be read. Nothing was changed.` });
+  });
+
+  it.each(['ARCHIVE', 'DELETE', 'COPY'] as const)('%s: the read-back cannot settle it', async (action) => {
+    const r = await confirm(action, unreadable(), null);
+    expect(r).toMatchObject({ success: false, verification: 'UNCONFIRMED', meta_message: "Meta's answer could not be read" });
+    expect(r.message).not.toContain('Unexpected token');
+  });
+});
