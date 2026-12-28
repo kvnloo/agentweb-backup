@@ -2,6 +2,7 @@ import { getSelectedMetaAdsCredentials } from './emmaMetaAdsCredentials';
 import { addCompanionTools } from './agentMode/companionTools';
 import { personOnlyApprovalsIn } from './personOnlyApprovals';
 import { applyMetaAdSetCreateRules } from './agentMode/metaAdSetCreateRules';
+import { withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { metaWriteRateShaper, META_BUDGET_THROTTLE_SUBCODE } from './agentMode/metaWriteRateShaper';
 import { normalizeSkillIdArg } from './agentMode/skillIdArg';
 import { applyProviderPolicy, CompareProviderPolicy } from './agentMode/compareProviderPolicy';
@@ -16101,10 +16102,11 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     // A copy: the create fills in defaults on what it gets.
     const params = structuredClone(dispatch.params ?? {});
     try {
-      const result = await metaService.checkOnly<any>(() =>
+      // Its own backoff state: a rate limit on the check must not become the answer of the whole preview, nor the check count as a change.
+      const result = await withMetaToolkitBackoff(true, undefined, () => metaService.checkOnly<any>(() =>
         dispatch.entity_type === 'CAMPAIGN' ? this.createMetaAdsCampaign(userId, { ...params, account_id })
           : dispatch.entity_type === 'AD_SET' ? this.createMetaAdsAdSet(userId, { ...params, account_id, campaign_id: dispatch.campaign_id })
-            : this.createMetaAdsAd(userId, { ...params, account_id, adset_id: dispatch.ad_set_id }));
+            : this.createMetaAdsAd(userId, { ...params, account_id, adset_id: dispatch.ad_set_id })));
       return result?.details?.classification === 'VALIDATION_ERROR' ? result : undefined;
     } catch {
       return undefined;

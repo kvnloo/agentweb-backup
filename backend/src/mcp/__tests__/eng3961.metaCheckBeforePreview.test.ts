@@ -4,10 +4,12 @@
  */
 jest.mock('../client/mcpClientService', () => ({ McpClientService: jest.fn().mockImplementation(() => ({ isReady: () => true })) }));
 
+import axios from 'axios';
 import { FacebookAdsApi } from 'facebook-nodejs-business-sdk';
 import { executeMetaToolkitWrite, type MetaToolkitWriteDeps } from '../metaToolkitWrites';
 import { AgentModeService } from '../../services/agentModeService';
 import { metaService } from '../../services/metaService';
+import { metaToolkitWriteSent, withMetaToolkitBackoff } from '../../utils/metaToolkitBackoff';
 
 type Sent = { method: string; path: string; params: any };
 let sent: Sent[];
@@ -121,5 +123,29 @@ describe('ENG-3961 Meta checks a create before the preview', () => {
     expect(check.status).toBe('rejected');
     expect(real).toMatchObject({ status: 'fulfilled', value: { id: '999' } });
     expect(posts().map((s) => [s.params.name, checked(s.params)]).sort()).toEqual([['checked', true], ['real', false]]);
+  });
+
+  it.each([
+    ['accepts it', 200, { success: true }],
+    ['limits it', 400, { error: { message: 'User request limit reached', code: 17 } }],
+  ])('inside the gateway, a check does not count as a change and the preview stays when Meta %s', async (_what, status, answer) => {
+    jest.mocked((FacebookAdsApi.prototype as any).call).mockRestore();
+    const adapter = axios.defaults.adapter;
+    const asked: string[] = [];
+    axios.defaults.adapter = (async (config: any) => {
+      const post = config.method.toUpperCase() === 'POST';
+      asked.push(config.method.toUpperCase());
+      const response = { status: post ? status : 200, statusText: '', headers: {}, config, data: post ? answer : { id: '10', name: 'C', account_id: '111', objective: 'OUTCOME_TRAFFIC', currency: 'USD' } };
+      if (response.status >= 400) throw Object.assign(new Error('refused'), { config, response, isAxiosError: true });
+      return response;
+    }) as any;
+    try {
+      const [result, changed] = await withMetaToolkitBackoff(false, undefined, async () => [await executeMetaToolkitWrite('u1', call(CREATES[1][2]), deps()), metaToolkitWriteSent()]) as any;
+      expect(asked).toContain('POST');
+      expect(result).toMatchObject({ status: 'PREVIEW' });
+      expect(changed).toBe(false);
+    } finally {
+      axios.defaults.adapter = adapter;
+    }
   });
 });
