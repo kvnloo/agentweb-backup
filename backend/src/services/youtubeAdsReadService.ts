@@ -128,7 +128,7 @@ export const youtubeQueries = {
   diagnoseCampaign: (campaignId: string) =>
     'SELECT campaign.id, campaign.name, campaign.status, campaign.primary_status, campaign.primary_status_reasons, campaign.serving_status, ' +
     'campaign.advertising_channel_type, campaign.start_date_time, campaign.end_date_time, campaign_budget.status, campaign_budget.amount_micros, campaign_budget.period, campaign_budget.total_amount_micros FROM campaign ' +
-    `WHERE campaign.id = ${requireNumericId(campaignId, 'campaign_id')} AND campaign.status != 'REMOVED'`,
+    `WHERE campaign.id = ${requireNumericId(campaignId, 'campaign_id')}`,
 
   campaignType: (campaignId: string) =>
     `SELECT campaign.id, campaign.advertising_channel_type FROM campaign WHERE campaign.id = ${requireNumericId(campaignId, 'campaign_id')}`,
@@ -159,13 +159,14 @@ export async function openYouTubeAdsSource(userId: string, customerId: string): 
   };
 }
 
+const notInAccount = (campaignId: string) => `Campaign ${campaignId} was not found in this Google Ads account.`;
 const notYouTube = (campaignId: string, type: string) => `Campaign ${campaignId} is a ${type} campaign, not a YouTube one.`;
 const isYouTubeType = (type: string) => (YOUTUBE_CAMPAIGN_TYPES as readonly string[]).includes(type);
 
 /** ENG-3821: Google gives the same empty answer for a campaign that isn't in the account, or isn't a YouTube one, as for an empty one. */
 async function refuseUnlessYouTubeCampaign(src: YouTubeAdsSource, campaignId: string): Promise<void> {
   const [row] = await src.query(youtubeQueries.campaignType(campaignId));
-  if (!row) throw new MetaToolkitRefusal(`Campaign ${campaignId} was not found in this Google Ads account.`);
+  if (!row) throw new MetaToolkitRefusal(notInAccount(campaignId));
   const type = String(row.campaign?.advertisingChannelType);
   if (!isYouTubeType(type)) throw new MetaToolkitRefusal(notYouTube(campaignId, type));
 }
@@ -515,7 +516,7 @@ export async function diagnoseYouTubeCampaign(src: YouTubeAdsSource, campaignId:
     if (typeof timeZone !== 'string') throw new Error('Missing account time zone');
     const today = dayInTimeZone(timeZone, now);
     const campaignRows = await src.query(youtubeQueries.diagnoseCampaign(campaignId));
-    if (campaignRows.length !== 1) throw new Error('Campaign not returned');
+    if (!campaignRows.length) throw new MetaToolkitRefusal(notInAccount(campaignId));
     const type = String(campaignRows[0].campaign?.advertisingChannelType);
     if (!isYouTubeType(type)) {
       throw new MetaToolkitRefusal(`${notYouTube(campaignId, type)} For Search campaigns use call_google_ads_reporting_api with mode serving_chain.`);
