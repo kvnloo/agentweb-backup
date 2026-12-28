@@ -278,11 +278,11 @@ export async function runMetaExperimentWriteTool(
       seen.add(next); after = next;
     }
   };
-  /** Campaigns already in a running or scheduled study on this account; a cancelled one doesn't count. */
+  /** Campaigns already in a running or scheduled study on this account; a cancelled one doesn't count. ENG-3931: Meta gives 25 a cell unless asked for more. */
   const campaignsInStudies = async () => {
     const nowS = Math.floor(deps.now() / 1000);
     const busy = new Map<string, string>();
-    for await (const studies of studyPages('id,end_time,canceled_time,cells{campaigns}')) {
+    for await (const studies of studyPages('id,end_time,canceled_time,cells{campaigns.limit(500){id}}')) {
       for (const s of list(studies)) {
         // ENG-3807: a cancelled study may keep its planned end_time.
         if (s?.canceled_time) continue;

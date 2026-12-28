@@ -16641,8 +16641,11 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         }
         return all;
       },
+      // ENG-3913: without a start time Meta answers for the last 24 hours only, so an event from two days ago looked like one that never fired.
       listPixelEventNames: async (pixelId: string) =>
-        eventNamesFromStats(await read('ads_get_dataset_stats', { pixel_id: pixelId, aggregation: 'event' })),
+        eventNamesFromStats(await read('ads_get_dataset_stats', {
+          pixel_id: pixelId, aggregation: 'event', start_time: String(Math.floor(Date.now() / 1000) - 28 * 24 * 60 * 60),
+        })),
     };
   }
 

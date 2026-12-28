@@ -177,10 +177,53 @@ describe('gates', () => {
 
   it('weekly-email skip: only for an enabled user with an active schedule', async () => {
     const store = storeWith([row('u1')]);
-    expect(await hasActiveReportSchedule('u1', store, env(undefined, '@slashy.com'), slashyUser)).toBe(true);
-    expect(await hasActiveReportSchedule('u1', store, env(undefined, '@acme.com'), slashyUser)).toBe(false);
+    expect(await hasActiveReportSchedule('u1', store, env(undefined, '@slashy.com'), slashyUser, () => NOW)).toBe(true);
+    expect(await hasActiveReportSchedule('u1', store, env(undefined, '@acme.com'), slashyUser, () => NOW)).toBe(false);
     expect(await hasActiveReportSchedule('u1', store, env())).toBe(false);
     expect(store.listForUser).toHaveBeenCalledTimes(1);
+  });
+
+  describe('weekly-email skip: a report that does not go out (ENG-3927)', () => {
+    const HOUR = 60 * 60 * 1000;
+    const due = (hoursFromNow: number, over: Partial<ZomaReportSchedule> = {}): ZomaReportSchedule => ({
+      ...row('u1'), nextReportAt: new Date(NOW + hoursFromNow * HOUR).toISOString(), ...over,
+    });
+    const skipsWeekly = (...rows: ZomaReportSchedule[]) => hasActiveReportSchedule('u1', storeWith(rows), env('true'), undefined, () => NOW);
+
+    it('more than a day overdue: the weekly email goes out', async () => {
+      expect(await skipsWeekly(due(-25))).toBe(false);
+      expect(await skipsWeekly(due(-24 * 30, { cadence: 'monthly' }))).toBe(false);
+    });
+
+    it('not due yet, or due for less than a day: still skipped', async () => {
+      expect(await skipsWeekly(due(72))).toBe(true);
+      expect(await skipsWeekly(due(-23))).toBe(true);
+    });
+
+    it('several schedules: skipped while one active schedule is on time', async () => {
+      expect(await skipsWeekly(due(-25), due(72, { adAccountId: '222' }))).toBe(true);
+      expect(await skipsWeekly(due(-25), due(72, { adAccountId: '222', status: 'paused' }))).toBe(false);
+    });
+
+    it('a run that cannot read Meta leaves the schedule as it is', async () => {
+      process.env[ZOMA_MEASUREMENT_REPORTS_FLAG] = 'true';
+      const store = storeWith([due(-25)]);
+      const sendEmail = jest.fn(async () => 'sent' as const);
+      const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      await runZomaMeasurementReports({
+        ...defaultMeasurementRunnerDeps,
+        store: () => store,
+        getUser: async (userId) => ({ userId, email: 'ops@slashy.com' }) as any,
+        recentSpend: async () => { throw new Error('no usable Meta connection for this ad account'); },
+        sendEmail,
+        now: () => NOW,
+      });
+      error.mockRestore();
+      expect(sendEmail).not.toHaveBeenCalled();
+      expect(store.claimSlot).not.toHaveBeenCalled();
+      expect(store.update).not.toHaveBeenCalled();
+      expect(await hasActiveReportSchedule('u1', store, env('true'), undefined, () => NOW)).toBe(false);
+    });
   });
 
   it('runner: sends only for allowlisted users; flag off + empty allowlist runs nothing', async () => {

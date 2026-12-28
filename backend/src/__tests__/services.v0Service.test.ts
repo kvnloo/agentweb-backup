@@ -259,6 +259,25 @@ async function createV0ZipWithLayout(): Promise<Buffer> {
   return zip.toBuffer();
 }
 
+/**
+ * ENG-3888: one page record that the plain SET and REMOVE clauses of each update really change, so a case can
+ * read what is left in it. `forgetPageRecord` restores the default.
+ */
+function keepPageRecord(page: Record<string, any>, afterUpdate?: (status: string) => void) {
+  mockUpdate.mockImplementation((params: any) => {
+    const [set, remove] = String(params.UpdateExpression).split(/\s*\bREMOVE\s+/);
+    const field = (name: string) => params.ExpressionAttributeNames?.[name] ?? name;
+    if (page.id === undefined || page.id === params.Key.id) {
+      for (const [, name, value] of set.matchAll(/([#\w]+) = (:\w+)/g)) page[field(name)] = params.ExpressionAttributeValues[value];
+      for (const name of remove?.split(/\s*,\s*/) ?? []) delete page[field(name)];
+      afterUpdate?.(params.ExpressionAttributeValues?.[":status"]);
+    }
+    return { promise: () => Promise.resolve() };
+  });
+  return page;
+}
+const forgetPageRecord = () => mockUpdate.mockReset().mockReturnValue({ promise: () => Promise.resolve() });
+
 beforeEach(() => {
   jest.clearAllMocks();
   _resetV0UsageGuardForTest();
@@ -2295,6 +2314,64 @@ describe("v0Service - deployLandingPage", () => {
       .some((c) => Buffer.from(c[1].content, "base64").toString("utf8").includes("googletagmanager.com"));
     expect(anyTagPushed).toBe(false);
     expect(pushedTrackingSignal()).toBe(false);
+  });
+
+  describe("ENG-3888: a page that failed and is deployed again", () => {
+    const OLD = "Vercel build failed: the reason of the first attempt";
+    const failedPage = () => ({
+      id: "page-1", userId: "user-1", name: "Retried", prompt: "p", status: "failed", errorMessage: OLD, v0ChatId: "chat_1", iterations: 0,
+    });
+    const vercelAnswers = (readyState: string) => {
+      const happyGet = mockAxiosGet.getMockImplementation()!;
+      mockAxiosGet.mockImplementation((url: string, ...rest: any[]) =>
+        url.includes("/v6/deployments")
+          ? Promise.resolve({ data: { deployments: [{ uid: "dpl_1", readyState, meta: { githubCommitSha: "commit-sha" } }] } })
+          : happyGet(url, ...rest));
+    };
+    /** The record, and its errorMessage right after each status was written. */
+    const deployAgain = async (readyState: string, afterUpdate?: (page: any, status: string) => void) => {
+      const seen: Array<[string, string | undefined]> = [];
+      const page: any = keepPageRecord(failedPage(), (status) => {
+        if (status) seen.push([status, page.errorMessage]);
+        afterUpdate?.(page, status);
+      });
+      mockGet.mockReturnValueOnce({ promise: () => Promise.resolve({ Item: { ...page } }) });
+      mockChatsGetById.mockResolvedValueOnce({ id: "chat_1", latestVersion: { id: "ver_1" } });
+      mockChatsDownloadVersion.mockResolvedValueOnce(await createV0ZipWithLayout());
+      wireHappyPathDeploy();
+      vercelAnswers(readyState);
+      return { page, seen, result: await deployLandingPage("page-1", "user-1") };
+    };
+    afterEach(forgetPageRecord);
+
+    it("has no error message from the moment it is deploying, nor once it is deployed", async () => {
+      const { page, seen, result } = await deployAgain("READY");
+
+      expect(seen).toEqual([["deploying", undefined], ["deployed", undefined]]);
+      expect(page.status).toBe("deployed");
+      expect(page).not.toHaveProperty("errorMessage");
+      expect(result.status).toBe("deployed");
+      expect(result).not.toHaveProperty("errorMessage");
+    });
+
+    it("stores and returns the reason of the new attempt when that fails too", async () => {
+      const { page, result } = await deployAgain("ERROR");
+
+      expect(page.status).toBe("failed");
+      expect(page.errorMessage).toEqual(expect.any(String));
+      expect(page.errorMessage).not.toBe("");
+      expect(page.errorMessage).not.toBe(OLD);
+      expect(result).toMatchObject({ status: "failed", errorMessage: page.errorMessage });
+    });
+
+    it("loses the message of the stuck-build janitor when the build finishes after all", async () => {
+      const { page } = await deployAgain("READY", (p, status) => {
+        if (status === "deploying") Object.assign(p, { status: "failed", errorMessage: "marked failed by the poller" });
+      });
+
+      expect(page.status).toBe("deployed");
+      expect(page).not.toHaveProperty("errorMessage");
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -5279,6 +5356,48 @@ describe("v0Service - addPageToExistingRepo (Vercel deployment polling)", () => 
     );
 
     expect(result.status).toBe("deployed");
+  });
+
+  describe("ENG-3888: the error message of a page added to a site", () => {
+    afterEach(forgetPageRecord);
+    const add = async (name: string, afterUpdate?: (page: any, status: string) => void) => {
+      const page: any = keepPageRecord({}, (status) => afterUpdate?.(page, status));
+      setupSiteRecordMock();
+      await setupV0Mocks();
+      setupGitHubMocks();
+      return { page, build: () => generateLandingPage("user-1", "Create a page", name, {}) };
+    };
+
+    it("is gone once the page is deployed, also when the janitor had marked it failed", async () => {
+      const { page, build } = await add("Late Page", (p, status) => {
+        if (status === "deploying") Object.assign(p, { status: "failed", errorMessage: "marked failed by the poller" });
+      });
+      setupVercelDeploySuccessMock();
+      const result = await build();
+
+      expect(result.status).toBe("deployed");
+      expect(result).not.toHaveProperty("errorMessage");
+      expect(page.status).toBe("deployed");
+      expect(page).not.toHaveProperty("errorMessage");
+    });
+
+    it("is gone when the page starts deploying, and a failed build stores its own", async () => {
+      const seen: Array<string | undefined> = [];
+      const { page, build } = await add("Broken Page", (p, status) => {
+        if (status === "deploying") seen.push(p.errorMessage);
+      });
+      page.errorMessage = "the reason of the first attempt";
+      mockAxiosGet.mockResolvedValueOnce({
+        data: { deployments: [{ uid: "dpl_fail", readyState: "ERROR", meta: { githubCommitSha: "commit_sha" } }] },
+      });
+      mockAxiosGet.mockResolvedValueOnce({ data: [{ type: "stderr", payload: { text: "Module not found: @/components/missing" } }] });
+      const result = await build();
+
+      expect(seen).toEqual([undefined]);
+      expect(page.status).toBe("failed");
+      expect(page.errorMessage).toContain("Vercel build failed for /broken-page");
+      expect(result).toMatchObject({ status: "failed", errorMessage: page.errorMessage });
+    });
   });
 
   it("FAIL: Vercel build fails → record status set to failed with build error", async () => {

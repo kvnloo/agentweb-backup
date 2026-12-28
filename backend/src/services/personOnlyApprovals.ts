@@ -40,6 +40,11 @@ function personOnlyActionOf(item: DeckItem): { action: PersonOnlyAction; approvi
   return null;
 }
 
+/** True for a card that an outside agent cannot approve: send its user to the chat instead (ENG-3891). */
+export function isPersonOnlyItem(item: DeckItem): boolean {
+  return personOnlyActionOf(item) !== null;
+}
+
 /**
  * The person-only cards that this submission would approve. Declines, comments and delegations are not counted (the gates refuse a
  * delegated approval anyway), and answers to other cards are never counted.

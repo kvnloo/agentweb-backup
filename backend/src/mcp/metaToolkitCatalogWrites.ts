@@ -29,6 +29,7 @@ import { getJwtSecret } from '../config/jwt';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
+import { hasRowsAfter } from './metaToolkitPaging';
 import { targetingApplied } from './metaToolkitWrites';
 import { CONFIRM_PROPS, guardedCatalogChange, noCatalogChange, PREVIEW_HEADER, shown, shownPrice, TWO_CALLS } from './metaCatalogGuard';
 import { defaultConsumedTokenStore, type ConsumedTokens, stableStringify, type WriteVerification } from './zomaWriteGuard';
@@ -439,16 +440,19 @@ export async function runMetaCatalogWriteTool(
       assertOnlyKeys(args, ['account_id', 'catalog_id', 'retailer_ids', 'brand', 'availability', 'product_type', 'name_contains', 'price_min', 'price_max']);
       const catalogId = ownedCatalog(args.catalog_id);
       const filter = buildSuggestedFilter(args);
+      const readMatches = (path: string, params: Record<string, string>) => read(path, { ...params, filter: JSON.stringify(filter) });
       let res: any;
       try {
-        res = await read(`${catalogId}/products`, { fields: 'id,retailer_id,name,availability,price', filter: JSON.stringify(filter), limit: '10' });
+        res = await readMatches(`${catalogId}/products`, { fields: 'id,retailer_id,name,availability,price', limit: '10' });
       } catch (error: any) {
         throw new MetaToolkitRefusal(`Meta could not evaluate this filter: ${metaMessage(error)}.`, metaFailureReason(error));
       }
       const matches = requireMetaRows(res, 'Meta could not evaluate this filter: Meta request failed.');
+      // ENG-3932: Meta can name a next page that is empty.
+      const more = Boolean(res?.paging?.next) && await hasRowsAfter(readMatches, `${catalogId}/products`, res.paging);
       return {
         account_id: accountId, catalog_id: catalogId, filter, sample_matches: matches,
-        ...(res?.paging?.next ? { more_matches: true } : {}),
+        ...(more ? { more_matches: true } : {}),
         note: matches.length
           ? 'Pass this filter to meta_product_set_create (or meta_product_set_update). Nothing was written.'
           : 'No products currently match this filter. A set created with it would be empty.',

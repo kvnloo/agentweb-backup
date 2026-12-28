@@ -216,13 +216,18 @@ function shapeCalendar(c: any): Record<string, unknown> {
 
 const withAttendees = (event: Shaped, k: number): Shaped => (event.attendees.length > k ? { ...event, attendees: event.attendees.slice(0, k) } : event);
 
+/** How many were read, or `has_more` (and Emma's note on how to see the rest) when the provider has more: the full number is not known then. */
+export const totalOrMore = (result: Record<string, unknown>, read: number) => (result.has_more === true
+  ? { has_more: true, ...(typeof result.more_note === 'string' ? { more_note: result.more_note } : {}) }
+  : { total: read });
+
 /**
  * list_events: every event with its attendee lists when that fits; else every event with each attendee list cut to the most that fits
  * (`attendees_cut_to`); else attendee lists empty and as many events (from the start) as fit. `truncated: true` whenever anything was left
  * out. A single list event without attendees is at most about 20 KB even when every character of it is escaped (links are printable
  * ASCII), so an answer always has one.
  */
-function fitEvents(head: Record<string, unknown>, events: Shaped[]): Record<string, unknown> {
+function fitEvents(result: Record<string, unknown>, head: Record<string, unknown>, events: Shaped[]): Record<string, unknown> {
   const build = (items: Shaped[], cutTo: number | null) => {
     const attendeesCut = items.some((e) => e.attendees.length < (e.attendee_count as number));
     const eventsCut = items.length < events.length;
@@ -231,7 +236,7 @@ function fitEvents(head: Record<string, unknown>, events: Shaped[]): Record<stri
     if (eventsCut) notes.push(`Only ${items.length} of ${events.length} events fit in one answer: narrow time_min / time_max or lower max_results to see the rest.`);
     return {
       ...head,
-      total: events.length,
+      ...totalOrMore(result, events.length),
       count: items.length,
       ...(attendeesCut || eventsCut ? { truncated: true, truncated_note: notes.join(' ') } : {}),
       ...(attendeesCut && cutTo !== null ? { attendees_cut_to: cutTo } : {}),
@@ -274,9 +279,9 @@ function fitEvent(event: Shaped): Record<string, unknown> {
 }
 
 /** list_calendars: as many calendars (from the start) as fit. */
-function fitCalendars(calendars: Record<string, unknown>[]): Record<string, unknown> {
+function fitCalendars(result: Record<string, unknown>, calendars: Record<string, unknown>[]): Record<string, unknown> {
   const build = (items: Record<string, unknown>[]) => ({
-    total: calendars.length,
+    ...totalOrMore(result, calendars.length),
     count: items.length,
     ...(items.length < calendars.length ? { truncated: true, truncated_note: `Only ${items.length} of ${calendars.length} calendars fit in one answer.` } : {}),
     calendars: items,
@@ -325,7 +330,7 @@ mcpToolRegistry.register({
     const result = await call(tool, context, body);
     const events = list(result.events).map(shapeListEvent);
     const head = { calendar_id: (body.calendar_id as string | undefined) ?? 'primary', time_min: body.time_min, time_max: body.time_max };
-    return jsonResult(fitEvents(head, events));
+    return jsonResult(fitEvents(result, head, events));
   },
 });
 
@@ -371,6 +376,6 @@ mcpToolRegistry.register({
     const tool = 'google_calendar_list_calendars';
     const body = checkedArgs(tool, args);
     const result = await call(tool, context, body);
-    return jsonResult(fitCalendars(list(result.calendars).map(shapeCalendar)));
+    return jsonResult(fitCalendars(result, list(result.calendars).map(shapeCalendar)));
   },
 });

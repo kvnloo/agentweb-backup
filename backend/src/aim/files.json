@@ -1,6 +1,6 @@
 {
   "kit": "aim-thin",
-  "version": "0.1.37",
+  "version": "0.1.38",
   "files": [
     {
       "path": "aim/aim-carry.mjs",
@@ -16,7 +16,7 @@
     },
     {
       "path": "aim/index.mjs",
-      "sha256": "b72b2b5a0e42d759ec123255dd114b3cbcfe7f2def003d1c95204286e44676b4"
+      "sha256": "75a6ca154859eb515bd02281e4575b82a4f1e003eb100b95af451756e159c996"
     },
     {
       "path": "aim/log.mjs",
