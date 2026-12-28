@@ -18,6 +18,7 @@ import { renderPlacidImage, describePlacidError } from '../services/placidRender
 import { uploadFileToS3 } from '../utils/s3Utils';
 import { getInteractiveShareExpiresAt } from '../utils/interactiveShare';
 import { v4 as uuidv4 } from 'uuid';
+import { parseListPage, pageOf, newestFirst } from '../utils/listPage';
 
 const s3 = new S3();
 
@@ -207,11 +208,19 @@ export const getTasks = async (req: AuthRequest, res: Response) => {
       return res.status(401).json({ message: 'User not found' });
     }
 
+    // ENG-1611: with `limit` or `cursor` the answer is one page, and only that page's tasks get the per-task reads.
+    const page = parseListPage(req.query);
+    if (page && 'error' in page) {
+      return res.status(400).json({ message: page.error });
+    }
+    const readTasks = async (uid: string): Promise<any[]> =>
+      (await (page ? taskDb.getTaskRowsByUserId(uid) : taskDb.getTasksByUserId(uid))) || [];
+
     const orgId = user.orgId;
     const org = orgId ? await orgDb.getOrgById(orgId) : null;
     const enabled = org?.shareSettings?.knowledgeBase?.enabled === true;
 
-    const ownTasks: any[] = (await taskDb.getTasksByUserId(userId)) || [];
+    const ownTasks = await readTasks(userId);
     let orgTasks: any[] = [];
 
     if (orgId && enabled) {
@@ -219,9 +228,7 @@ export const getTasks = async (req: AuthRequest, res: Response) => {
       const others = members
         .map((m: any) => m.userId as string)
         .filter((uid: string) => uid !== userId);
-      const perMember = await Promise.all(
-        others.map((uid: string) => taskDb.getTasksByUserId(uid).then((t: any) => t || []))
-      );
+      const perMember = await Promise.all(others.map(readTasks));
       orgTasks = perMember.flat();
     }
 
@@ -231,6 +238,11 @@ export const getTasks = async (req: AuthRequest, res: Response) => {
       seen.add(t.taskId);
       return true;
     });
+
+    if (page) {
+      const { items, nextCursor } = pageOf(all.sort(newestFirst('taskId')), page);
+      return res.json({ items: await taskDb.addTaskDetails(items), nextCursor });
+    }
 
     // Preserve existing array response shape for backward compatibility with callers
     res.json(all);

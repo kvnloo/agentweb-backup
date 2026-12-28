@@ -16,7 +16,7 @@
 
 import { metaFailureReason } from '../utils/metaErrorDetail';
 import { redactMetaToken } from '../utils/metaReadErrorClass';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { readAllPages } from './metaToolkitPaging';
 
 export const META_PAGES_TOOL_NAMES = [
@@ -88,7 +88,7 @@ export const META_PAGES_TOOL_DEFINITIONS = [
 
 export const PAGE_FIELDS = 'id,name,category,link,verification_status';
 export const USER_PAGE_FIELDS = 'id,name,category,tasks';
-export const IG_ACCOUNT_FIELDS = 'id,username,profile_pic';
+export const IG_ACCOUNT_FIELDS = 'id,username';
 export const IG_MEDIA_FIELDS = 'id,caption,media_type,permalink,timestamp,like_count,comments_count';
 export const AD_LIBRARY_FIELDS = 'id,page_id,page_name,ad_creative_bodies,ad_creative_link_titles,ad_delivery_start_time,ad_delivery_stop_time,ad_snapshot_url,publisher_platforms';
 
@@ -129,7 +129,8 @@ function parseLimit(raw: unknown): string {
   return String(n);
 }
 
-const rows = (res: any) => (Array.isArray(res?.data) ? res.data : []);
+/** ENG-3553: an answer without a list is a failed read, not an account without Pages. */
+const rows = (res: any) => requireMetaRows(res, 'Could not read from Meta: Meta request failed.');
 const truncation = (res: any, limit: string) => (res?.paging?.next ? { truncated: true, note: `Only the first ${limit} rows were read.` } : {});
 
 function idList(raw: unknown, field: string, re: RegExp): string[] | undefined {

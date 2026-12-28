@@ -3,23 +3,23 @@
  *
  *   meta_product_create         create one product in a catalog
  *   meta_update_product         change fields of one product (retailer_id is immutable)
- *   meta_delete_product         delete one product            (preview → confirm)
+ *   meta_delete_product         delete one product
  *   meta_get_suggested_filter   READ: build a product-set filter from simple criteria and
  *                               show which products it matches (nothing is written)
  *   meta_product_set_create     create a product set (name + filter) in a catalog
  *   meta_product_set_update     change a product set's name and/or filter
- *   meta_product_set_delete     delete a product set          (preview → confirm)
+ *   meta_product_set_delete     delete a product set
  *
  * Ownership: catalog ids are global, so every catalog id must be in the account business's
  * catalog set (readBusinessCatalogs, the same set the ENG-2918 reads enforce). A product or
  * product-set id is resolved to its parent catalog by reading the node, and that catalog must
  * be in the set too; a caller cannot touch a foreign product by guessing its id.
  *
- * Deletes use the shared Zoma guard (zomaWriteGuard): the first call returns a PREVIEW and a
- * single-use preview_token bound to the user, the target and its current state; the confirm
+ * Every change is previewed first (metaCatalogGuard.ts): the first call returns a PREVIEW and a
+ * single-use preview_token bound to the user, the change and the current state it showed; the confirm
  * must repeat the call with that token. A product set used by an ACTIVE ad set of the account
  * (promoted_object.product_set_id) is refused unless confirm_in_use=true, which is itself bound
- * into the token. Creates and updates cannot spend and are applied directly.
+ * into the token.
  *
  * Every write is read back independently; result.verification (CONFIRMED / MISMATCH /
  * UNCONFIRMED) is what the gateway's write metering keys on. Only CONFIRMED is success.
@@ -29,11 +29,10 @@ import { getJwtSecret } from '../config/jwt';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
+import { hasRowsAfter } from './metaToolkitPaging';
 import { targetingApplied } from './metaToolkitWrites';
-import {
-  consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
-  rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
-} from './zomaWriteGuard';
+import { CONFIRM_PROPS, guardedCatalogChange, noCatalogChange, PREVIEW_HEADER, shown, shownPrice, TWO_CALLS } from './metaCatalogGuard';
+import { defaultConsumedTokenStore, type ConsumedTokens, stableStringify, type WriteVerification } from './zomaWriteGuard';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 
 export const META_CATALOG_WRITE_TOOL_NAMES = [
@@ -66,7 +65,7 @@ const AVAILABILITY = ['in stock', 'out of stock', 'preorder', 'available for ord
 const CONDITION = ['new', 'refurbished', 'used'];
 const PRODUCT_FIELDS = ['retailer_id', 'name', 'description', 'price', 'currency', 'availability', 'condition', 'url', 'image_url', 'brand'] as const;
 const PRODUCT_REQUIRED = ['retailer_id', 'name', 'price', 'currency', 'url', 'image_url'];
-/** Fields compared on read-back. price is reformatted by Meta and image_url is re-hosted, so they are not. */
+/** Fields compared on read-back. image_url is re-hosted by Meta, so it is not; price is reformatted, see priceStillOld. */
 const PRODUCT_VERIFIED = ['retailer_id', 'name', 'description', 'availability', 'condition', 'url', 'brand', 'currency'];
 const PRODUCT_READ_FIELDS = 'id,retailer_id,name,description,price,currency,availability,condition,url,image_url,brand,product_catalog{id}';
 const SET_READ_FIELDS = 'id,name,filter,product_count,product_catalog{id}';
@@ -82,10 +81,6 @@ const FILTER_PROP = {
     description: 'Meta product set filter, e.g. {"retailer_id":{"is_any":["sku1","sku2"]}} or {"and":[{"brand":{"i_contains":"acme"}},{"availability":{"eq":"in stock"}}]}. ' +
       'Use meta_get_suggested_filter to build one and see what it matches.',
   },
-};
-const CONFIRM_PROPS = {
-  confirm: { type: 'boolean', description: 'Omit to get a PREVIEW (nothing changes). Set true only after the user explicitly approved that preview, together with its preview_token.' },
-  preview_token: { type: 'string', description: 'The preview_token of the preview the user approved. Single use, 15 minutes; repeat the previewed arguments exactly.' },
 };
 const PRODUCT_PROPS = {
   retailer_id: { type: 'string', description: 'Your SKU / content id; must be unique in the catalog.' },
@@ -104,13 +99,13 @@ const { retailer_id: _immutableRetailerId, ...PRODUCT_UPDATE_PROPS } = PRODUCT_P
 export const META_CATALOG_WRITE_TOOL_DEFINITIONS = [
   {
     name: 'meta_product_create',
-    description: 'Create one product in a catalog the ad account\'s business can use. Applied directly (a product cannot spend) and verified by read-back; done only when verification is CONFIRMED.',
-    inputSchema: { type: 'object', properties: { ...ACCOUNT_PROP, ...CATALOG_PROP, ...PRODUCT_PROPS }, required: ['catalog_id', ...PRODUCT_REQUIRED], additionalProperties: false },
+    description: 'Create one product in a catalog the ad account\'s business can use. ' + TWO_CALLS,
+    inputSchema: { type: 'object', properties: { ...ACCOUNT_PROP, ...CATALOG_PROP, ...PRODUCT_PROPS, ...CONFIRM_PROPS }, required: ['catalog_id', ...PRODUCT_REQUIRED], additionalProperties: false },
   },
   {
     name: 'meta_update_product',
-    description: 'Change fields of one product (name, description, price, currency, availability, condition, url, image_url, brand). retailer_id cannot be changed. Verified by read-back.',
-    inputSchema: { type: 'object', properties: { ...ACCOUNT_PROP, ...PRODUCT_ID_PROP, ...PRODUCT_UPDATE_PROPS }, required: ['product_id'], additionalProperties: false },
+    description: 'Change fields of one product (name, description, price, currency, availability, condition, url, image_url, brand). retailer_id cannot be changed. ' + TWO_CALLS,
+    inputSchema: { type: 'object', properties: { ...ACCOUNT_PROP, ...PRODUCT_ID_PROP, ...PRODUCT_UPDATE_PROPS, ...CONFIRM_PROPS }, required: ['product_id'], additionalProperties: false },
   },
   {
     name: 'meta_delete_product',
@@ -138,13 +133,13 @@ export const META_CATALOG_WRITE_TOOL_DEFINITIONS = [
   },
   {
     name: 'meta_product_set_create',
-    description: 'Create a product set (name + filter) in a catalog the ad account\'s business can use. Advantage+ catalog ads target a product set. Verified by read-back.',
-    inputSchema: { type: 'object', properties: { ...ACCOUNT_PROP, ...CATALOG_PROP, name: { type: 'string', description: 'Product set name.' }, ...FILTER_PROP }, required: ['catalog_id', 'name', 'filter'], additionalProperties: false },
+    description: 'Create a product set (name + filter) in a catalog the ad account\'s business can use. Advantage+ catalog ads target a product set. ' + TWO_CALLS,
+    inputSchema: { type: 'object', properties: { ...ACCOUNT_PROP, ...CATALOG_PROP, name: { type: 'string', description: 'Product set name.' }, ...FILTER_PROP, ...CONFIRM_PROPS }, required: ['catalog_id', 'name', 'filter'], additionalProperties: false },
   },
   {
     name: 'meta_product_set_update',
-    description: 'Change a product set\'s name and/or filter. A new filter replaces the old one and changes which products running ads can show. Verified by read-back.',
-    inputSchema: { type: 'object', properties: { ...ACCOUNT_PROP, ...SET_ID_PROP, name: { type: 'string', description: 'New product set name. Omit to keep the current one.' }, ...FILTER_PROP }, required: ['product_set_id'], additionalProperties: false },
+    description: 'Change a product set\'s name and/or filter. A new filter replaces the old one and changes which products running ads can show. ' + TWO_CALLS,
+    inputSchema: { type: 'object', properties: { ...ACCOUNT_PROP, ...SET_ID_PROP, name: { type: 'string', description: 'New product set name. Omit to keep the current one.' }, ...FILTER_PROP, ...CONFIRM_PROPS }, required: ['product_set_id'], additionalProperties: false },
   },
   {
     name: 'meta_product_set_delete',
@@ -310,15 +305,35 @@ export function buildSuggestedFilter(args: any): Record<string, unknown> {
   return rules.length === 1 ? rules[0] : { and: rules };
 }
 
+/** Meta stores https://shop.com as https://shop.com/: the same link, not a mismatch. */
+function sameLink(a: string, b: string): boolean {
+  try {
+    return new URL(a).href === new URL(b).href;
+  } catch {
+    return a === b;
+  }
+}
+
 function verifyProduct(sent: Record<string, string>, got: any, catalogId: string): WriteVerification {
   if (!got) return 'UNCONFIRMED';
   if (got.product_catalog?.id !== undefined && String(got.product_catalog.id) !== catalogId) return 'MISMATCH';
   for (const f of PRODUCT_VERIFIED) {
     if (sent[f] === undefined) continue;
     if (got[f] === undefined || got[f] === null) return 'UNCONFIRMED';
-    if (String(got[f]) !== sent[f]) return 'MISMATCH';
+    if (f === 'url' ? !sameLink(String(got[f]), sent[f]) : String(got[f]) !== sent[f]) return 'MISMATCH';
   }
   return 'CONFIRMED';
+}
+
+/**
+ * Whether Meta still shows the old price after a change to another one. Meta returns the price as text in a format we don't
+ * rely on ($12.99), so only an unchanged text counts, and not when its digits are the price that was sent.
+ */
+function priceStillOld(sent: Record<string, string>, before: any, got: any): boolean {
+  if (sent.price === undefined || typeof got?.price !== 'string' || got.price !== before?.price) return false;
+  if (sent.currency !== undefined && sent.currency !== before?.currency) return false;
+  const digits = Number(got.price.replace(/\D/g, ''));
+  return digits !== Number(sent.price) && digits * 100 !== Number(sent.price);
 }
 
 function verifySet(sent: Record<string, string>, got: any, catalogId: string): WriteVerification {
@@ -412,21 +427,32 @@ export async function runMetaCatalogWriteTool(
       }
     : { status: 'FAILED', success: false, id, message: `Meta refused the ${what}: ${metaMessage(error)}.`, ...metaFailureReason(error) });
 
+  const catalogLabel = (id: string) => {
+    const c = catalogs.get(id);
+    return `catalog ${id} ("${c?.name ?? ''}"${c?.access === 'shared' ? ', shared with this business by its owner' : ''})`;
+  };
+  const guarded = (fingerprint: Record<string, unknown>, lines: string[], run: () => Promise<any>, onPreview?: () => void) => guardedCatalogChange(
+    { deps, userId, accountId, tool: name, confirm, previewToken, fingerprint, preview: [PREVIEW_HEADER, ...lines].join('\n'), onPreview }, run,
+  );
+
   switch (name) {
     case 'meta_get_suggested_filter': {
       assertOnlyKeys(args, ['account_id', 'catalog_id', 'retailer_ids', 'brand', 'availability', 'product_type', 'name_contains', 'price_min', 'price_max']);
       const catalogId = ownedCatalog(args.catalog_id);
       const filter = buildSuggestedFilter(args);
+      const readMatches = (path: string, params: Record<string, string>) => read(path, { ...params, filter: JSON.stringify(filter) });
       let res: any;
       try {
-        res = await read(`${catalogId}/products`, { fields: 'id,retailer_id,name,availability,price', filter: JSON.stringify(filter), limit: '10' });
+        res = await readMatches(`${catalogId}/products`, { fields: 'id,retailer_id,name,availability,price', limit: '10' });
       } catch (error: any) {
         throw new MetaToolkitRefusal(`Meta could not evaluate this filter: ${metaMessage(error)}.`, metaFailureReason(error));
       }
-      const matches = Array.isArray(res?.data) ? res.data : [];
+      const matches = requireMetaRows(res, 'Meta could not evaluate this filter: Meta request failed.');
+      // ENG-3932: Meta can name a next page that is empty.
+      const more = Boolean(res?.paging?.next) && await hasRowsAfter(readMatches, `${catalogId}/products`, res.paging);
       return {
         account_id: accountId, catalog_id: catalogId, filter, sample_matches: matches,
-        ...(res?.paging?.next ? { more_matches: true } : {}),
+        ...(more ? { more_matches: true } : {}),
         note: matches.length
           ? 'Pass this filter to meta_product_set_create (or meta_product_set_update). Nothing was written.'
           : 'No products currently match this filter. A set created with it would be empty.',
@@ -437,64 +463,99 @@ export async function runMetaCatalogWriteTool(
       assertOnlyKeys(args, ['account_id', 'catalog_id', ...PRODUCT_FIELDS]);
       const catalogId = ownedCatalog(args.catalog_id);
       const params = productParams(args, true);
-      let res: any;
-      try {
-        res = await write('POST', `${catalogId}/products`, params);
-      } catch (error) {
-        return writeFailure(error, 'product create', null);
-      }
-      const id = res?.id ? String(res.id) : null;
-      const verification = verifyProduct(params, id ? await readBack(id, PRODUCT_READ_FIELDS) : null, catalogId);
-      return { success: verification === 'CONFIRMED', verification, id, catalog_id: catalogId, message: writeMessage(verification, 'product create', id) };
+      const lines = [
+        `Add product "${shown(params.name)}" (retailer_id ${params.retailer_id}) to ${catalogLabel(catalogId)}.`,
+        ...PRODUCT_FIELDS.filter((f) => params[f] !== undefined && !['name', 'retailer_id', 'currency'].includes(f))
+          .map((f) => `${f}: ${f === 'price' ? shownPrice(params.price, params.currency) : shown(params[f])}`),
+      ];
+      return guarded({ catalogId, params }, lines, async () => {
+        let res: any;
+        try {
+          res = await write('POST', `${catalogId}/products`, params);
+        } catch (error) {
+          return writeFailure(error, 'product create', null);
+        }
+        const id = res?.id ? String(res.id) : null;
+        const verification = verifyProduct(params, id ? await readBack(id, PRODUCT_READ_FIELDS) : null, catalogId);
+        return { success: verification === 'CONFIRMED', verification, id, catalog_id: catalogId, message: writeMessage(verification, 'product create', id) };
+      });
     }
 
     case 'meta_update_product': {
       assertOnlyKeys(args, ['account_id', 'product_id', ...PRODUCT_FIELDS]);
       const params = productParams(args, false);
-      const { id, catalogId } = await ownedNode(args.product_id, 'product', 'id,product_catalog{id}');
-      try {
-        await write('POST', id, params);
-      } catch (error) {
-        return writeFailure(error, 'product update', id);
-      }
-      const verification = verifyProduct(params, await readBack(id, PRODUCT_READ_FIELDS), catalogId);
-      return { success: verification === 'CONFIRMED', verification, id, catalog_id: catalogId, message: writeMessage(verification, 'product update', id) };
+      const { id, catalogId, node } = await ownedNode(args.product_id, 'product', PRODUCT_READ_FIELDS);
+      const after = (f: string) => (f === 'price' ? shownPrice(params.price, params.currency ?? node?.currency) : params[f]);
+      // Meta re-hosts images under a link that changes, so the current image can be neither compared nor bound to the token.
+      const changed = Object.keys(params).filter((f) => f === 'image_url' || String(node?.[f] ?? '') !== after(f));
+      if (!changed.length) return noCatalogChange('product', { id, catalog_id: catalogId });
+      const lines = [
+        `Change product ${id} (retailer_id ${node?.retailer_id ?? '?'}, "${shown(node?.name)}") in ${catalogLabel(catalogId)}.`,
+        ...changed.map((f) => (f === 'image_url' ? `image_url: new image ${shown(params.image_url)}` : `${f}: ${shown(node?.[f])} → ${shown(after(f))}`)),
+        'Ads that show this product use the new details.',
+      ];
+      const before = Object.fromEntries(changed.filter((f) => f !== 'image_url').map((f) => [f, node?.[f] ?? null]));
+      return guarded({ id, catalogId, params, before }, lines, async () => {
+        try {
+          await write('POST', id, params);
+        } catch (error) {
+          return writeFailure(error, 'product update', id);
+        }
+        const got = await readBack(id, PRODUCT_READ_FIELDS);
+        const checked = verifyProduct(params, got, catalogId);
+        const verification = checked === 'CONFIRMED' && priceStillOld(params, node, got) ? 'MISMATCH' : checked;
+        return { success: verification === 'CONFIRMED', verification, id, catalog_id: catalogId, message: writeMessage(verification, 'product update', id) };
+      });
     }
 
     case 'meta_product_set_create': {
       assertOnlyKeys(args, ['account_id', 'catalog_id', 'name', 'filter']);
       const catalogId = ownedCatalog(args.catalog_id);
       const params = setParams(args, true);
-      let res: any;
-      try {
-        res = await write('POST', `${catalogId}/product_sets`, params);
-      } catch (error) {
-        return writeFailure(error, 'product set create', null);
-      }
-      const id = res?.id ? String(res.id) : null;
-      const got = id ? await readBack(id, SET_READ_FIELDS) : null;
-      const verification = verifySet(params, got, catalogId);
-      return {
-        success: verification === 'CONFIRMED', verification, id, catalog_id: catalogId,
-        product_count: got?.product_count ?? null, message: writeMessage(verification, 'product set create', id),
-      };
+      const lines = [`Create product set "${shown(params.name)}" in ${catalogLabel(catalogId)}.`, `Products in it: ${shown(params.filter)}`];
+      return guarded({ catalogId, params }, lines, async () => {
+        let res: any;
+        try {
+          res = await write('POST', `${catalogId}/product_sets`, params);
+        } catch (error) {
+          return writeFailure(error, 'product set create', null);
+        }
+        const id = res?.id ? String(res.id) : null;
+        const got = id ? await readBack(id, SET_READ_FIELDS) : null;
+        const verification = verifySet(params, got, catalogId);
+        return {
+          success: verification === 'CONFIRMED', verification, id, catalog_id: catalogId,
+          product_count: got?.product_count ?? null, message: writeMessage(verification, 'product set create', id),
+        };
+      });
     }
 
     case 'meta_product_set_update': {
       assertOnlyKeys(args, ['account_id', 'product_set_id', 'name', 'filter']);
       const params = setParams(args, false);
-      const { id, catalogId } = await ownedNode(args.product_set_id, 'product set', 'id,product_catalog{id}');
-      try {
-        await write('POST', id, params);
-      } catch (error) {
-        return writeFailure(error, 'product set update', id);
-      }
-      const got = await readBack(id, SET_READ_FIELDS);
-      const verification = verifySet(params, got, catalogId);
-      return {
-        success: verification === 'CONFIRMED', verification, id, catalog_id: catalogId,
-        product_count: got?.product_count ?? null, message: writeMessage(verification, 'product set update', id),
-      };
+      const { id, catalogId, node } = await ownedNode(args.product_set_id, 'product set', SET_READ_FIELDS);
+      const before = { name: node?.name ?? null, filter: parseFilter(node?.filter) ?? node?.filter ?? null };
+      const renamed = params.name !== undefined && params.name !== before.name;
+      const refiltered = params.filter !== undefined && stableStringify(JSON.parse(params.filter)) !== stableStringify(before.filter);
+      if (!renamed && !refiltered) return noCatalogChange('product set', { id, catalog_id: catalogId });
+      const lines = [
+        `Change product set ${id} ("${shown(before.name)}") in ${catalogLabel(catalogId)}.`,
+        ...(renamed ? [`name: ${shown(before.name)} → ${shown(params.name)}`] : []),
+        ...(refiltered ? [`Products in it now: ${shown(before.filter)}`, `Products in it after: ${shown(params.filter)}`, 'Running ads that use this set can show different products.'] : []),
+      ];
+      return guarded({ id, catalogId, params, before }, lines, async () => {
+        try {
+          await write('POST', id, params);
+        } catch (error) {
+          return writeFailure(error, 'product set update', id);
+        }
+        const got = await readBack(id, SET_READ_FIELDS);
+        const verification = verifySet(params, got, catalogId);
+        return {
+          success: verification === 'CONFIRMED', verification, id, catalog_id: catalogId,
+          product_count: got?.product_count ?? null, message: writeMessage(verification, 'product set update', id),
+        };
+      });
     }
 
     case 'meta_delete_product':
@@ -522,7 +583,7 @@ export async function runMetaCatalogWriteTool(
         inUseUnknown = Boolean(adsets?.paging?.next);
         if ((inUse.length || inUseUnknown) && confirmInUse !== true) {
           throw new MetaToolkitRefusal(inUse.length
-            ? `Product set ${id} is used by ${inUse.length} ACTIVE ad set(s) of this account (${inUse.map((a) => `${a.name || a.id} [${a.id}]`).join(', ')}); deleting it stops their delivery. Nothing was changed. Pause or retarget them first, or repeat with confirm_in_use=true after the user explicitly accepts that.`
+            ? `Product set ${id} is used by ${inUse.length} ACTIVE ad set(s) of this account (${inUse.map((a) => `${a.name || a.id} [${a.id}]`).join(', ')}); deleting it stops their delivery.${inUseUnknown ? ' Not every ad set was checked, so more can use it.' : ''} Nothing was changed. Pause or retarget them first, or repeat with confirm_in_use=true after the user explicitly accepts that.`
             : `This account has more than ${IN_USE_SCAN_LIMIT} ad sets, so Zoma could not prove product set ${id} is unused. Nothing was changed. Repeat with confirm_in_use=true only after the user explicitly accepts that ACTIVE ad sets may stop delivering.`);
         }
       }
@@ -530,14 +591,11 @@ export async function runMetaCatalogWriteTool(
       const state = isSet
         ? { name: node?.name ?? null, filter: node?.filter ?? null }
         : { retailer_id: node?.retailer_id ?? null, name: node?.name ?? null };
-      const fingerprint = previewFingerprint({
-        userId, tool: name, accountId, id, catalogId, state,
+      const fingerprint = {
+        id, catalogId, state,
         ...(isSet ? { inUse: inUse.map((a) => a.id), inUseUnknown, confirmInUse: confirmInUse === true } : {}),
-      });
-      const now = deps.now();
-      const secret = deps.secret();
-      const previewText = [
-        'PREVIEW — nothing has changed yet.',
+      };
+      const lines = [
         isSet
           ? `Delete product set ${id} "${state.name ?? ''}" from catalog ${catalogId}.`
           : `Delete product ${id} (retailer_id ${state.retailer_id ?? '?'}, "${state.name ?? ''}") from catalog ${catalogId}.`,
@@ -545,34 +603,14 @@ export async function runMetaCatalogWriteTool(
         inUseUnknown ? 'Could not check every ad set of this account; ACTIVE ad sets may use this set.' : '',
         isSet ? 'Ad sets in other ad accounts of the business were not checked.' : 'Ads showing this product will no longer show it.',
         'This cannot be undone.',
-      ].filter(Boolean).join('\n');
-      const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText });
-
-      if (confirm !== true) {
-        // Shadow mode (ENG-3268): no standing authorization is passed; classification is telemetry only.
-        try {
-          const change = metaCatalogDeleteToCampaignChange(userId, accountId, isSet, id, catalogId, inUse.map((a) => a.id), inUseUnknown);
-          const pending = (deps.shadowClassify ?? defaultMetaCatalogShadowClassify)(change, classifyCampaignChange(change, null));
-          if (pending) pending.catch(() => undefined);
-        } catch {
-          /* telemetry must never break a preview */
-        }
-        return freshPreview();
-      }
-      if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
-        return {
-          ...freshPreview(),
-          status: 'PREVIEW_MISMATCH',
-          note: 'The confirmation did not match a current preview (missing, expired, or the arguments or Meta state changed). Nothing was sent. Show this new preview and get approval again.',
-        };
-      }
-      if (!(await consumeToken(deps.consumedTokens, previewToken, now))) {
-        const replay = replayTokenOutcome(deps.tokenOutcomes, previewToken, now);
-        if (replay) return replay;
-        throw new MetaToolkitRefusal('This preview_token was already used. Run a new preview for another change.');
-      }
-
-      const outcome = await (async () => {
+      ].filter(Boolean);
+      // Shadow mode (ENG-3268): no standing authorization is passed; classification is telemetry only.
+      const classifyShadow = () => {
+        const change = metaCatalogDeleteToCampaignChange(userId, accountId, isSet, id, catalogId, inUse.map((a) => a.id), inUseUnknown);
+        const pending = (deps.shadowClassify ?? defaultMetaCatalogShadowClassify)(change, classifyCampaignChange(change, null));
+        if (pending) pending.catch(() => undefined);
+      };
+      return guarded(fingerprint, lines, async () => {
         try {
           await write('DELETE', id, {});
         } catch (error) {
@@ -594,8 +632,7 @@ export async function runMetaCatalogWriteTool(
               ? `Meta accepted the ${kind} delete, but ${id} can still be read. Check it before doing anything else.`
               : `UNCONFIRMED: Meta accepted the ${kind} delete, but the read-back could not confirm ${id} is gone. Check it before retrying.`,
         };
-      })();
-      return rememberTokenOutcome(deps.tokenOutcomes, previewToken, outcome);
+      }, classifyShadow);
     }
   }
 }

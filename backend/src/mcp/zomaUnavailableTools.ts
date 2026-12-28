@@ -1,17 +1,20 @@
 /**
- * ENG-3226: Zoma tools that cannot work for a customer today, on any client (Claude, ChatGPT, Codex,
- * Cursor, Databricks). They are left off tools/list and refused before any Meta call or metering.
+ * ENG-3226: Zoma tools a caller cannot use today. They are left off tools/list and refused before any Meta call or
+ * metering.
  *
  *   - Product catalogs, feeds, product sets, catalog event sources and business Pages: every one of
  *     these first reads the ad account's Business portfolio (readBusinessCatalogs, or the business's
  *     owned_pages), which Meta allows only with the business_management permission; product and catalog
- *     writes also need catalog_management. Both are at Standard access on the AgentWeb Meta app (only people
- *     with a role on the app can grant them) until Meta App Review grants Advanced access. So these tools are
- *     on only where zomaCatalogAccess.ts says so: AgentWeb admins (who record the App Review screencast), or
- *     everyone once ZOMA_META_CATALOGS=on. For everyone else they stay hidden and refused.
+ *     writes also need catalog_management. Meta App Review granted both on 2026-12-25. zomaCatalogAccess.ts
+ *     decides who gets them: everyone, except callers from an app directory still reviewing Zoma, and only
+ *     admins and flagged users while ZOMA_META_CATALOGS=off.
  *   - ads_library_search: Meta refuses it unless the person calling has a role on the Meta app
  *     ("App role required", code 10, subcode 2332004), and the Ad Library API only covers political/issue ads
  *     and ads delivered to the UK/EU. No customer can use it, so it is always unavailable.
+ *   - meta_feed_rule_delete: Meta refuses DELETE /{rule id} for every caller ("Accesssing Deprecated Platform API
+ *     Endpoint - GraphProductFeedRuleDelete", code 100), although its docs and API spec still list it. Seen in
+ *     production on two feeds on 2026-12-25. Never listed; where catalogs are on, its refusal says how a rule can
+ *     still be removed.
  *
  * meta_event_source_get_health stays: it reports whether the pixel fires and says when catalogs could not
  * be read.
@@ -55,8 +58,10 @@ const CATALOG_TOOLS = [
 ] as const;
 
 const AD_LIBRARY_TOOLS = ['ads_library_search'] as const;
+/** A catalog tool Meta has retired: refused even where catalogs are on. */
+const FEED_RULE_DELETE = 'meta_feed_rule_delete';
 
-/** Every tool that is unavailable unless catalogs are on for the caller (ad library: always). */
+/** Every tool that is unavailable unless catalogs are on for the caller (ad library and feed rule delete: even then). */
 export const ZOMA_UNAVAILABLE_TOOLS: ReadonlySet<string> = new Set<string>([...CATALOG_TOOLS, ...AD_LIBRARY_TOOLS]);
 
 const CATALOG_SET: ReadonlySet<string> = new Set<string>(CATALOG_TOOLS);
@@ -67,16 +72,20 @@ export function isCatalogGatedTool(toolName: string): boolean {
 }
 
 const CATALOG_UNAVAILABLE =
-  'Product catalogs, product feeds and business Pages are not available in Zoma yet: Meta has not given Zoma ' +
-  'the permission they need. Nothing was read or changed. Campaigns, ad sets, ads, audiences, pixels and reports work as usual.';
+  'Product catalogs, product feeds and business Pages are not available in this app yet. ' +
+  'Nothing was read or changed. Campaigns, ad sets, ads, audiences, pixels and reports work as usual.';
 const AD_LIBRARY_UNAVAILABLE = 'Meta Ad Library search (competitor ads) is not available in Zoma yet. Nothing was searched.';
+const FEED_RULE_DELETE_UNAVAILABLE =
+  'Meta no longer lets apps delete a feed rule, so Zoma cannot remove one. Nothing was changed. ' +
+  'Deleting the whole feed (meta_product_feed_delete) removes its rules too; the feed can then be created again without them.';
 
 /**
  * The refusal for a call to an unavailable tool (null when the tool is available). `catalogsEnabled` is
- * metaCatalogsEnabledForUserId for the caller; without it the catalog tools are unavailable.
+ * metaCatalogsOfferedTo for the caller; without it the catalog tools are unavailable.
  */
 export function zomaUnavailableToolMessage(toolName: string, catalogsEnabled = false): string | null {
-  if (CATALOG_SET.has(toolName)) return catalogsEnabled ? null : CATALOG_UNAVAILABLE;
+  if (CATALOG_SET.has(toolName) && !catalogsEnabled) return CATALOG_UNAVAILABLE;
+  if (toolName === FEED_RULE_DELETE) return FEED_RULE_DELETE_UNAVAILABLE;
   if ((AD_LIBRARY_TOOLS as readonly string[]).includes(toolName)) return AD_LIBRARY_UNAVAILABLE;
   return null;
 }
@@ -87,6 +96,11 @@ export function zomaUnavailableToolMessage(toolName: string, catalogsEnabled = f
  */
 export function isZomaUnavailableRefusal(message: string): boolean {
   return message === CATALOG_UNAVAILABLE || message === AD_LIBRARY_UNAVAILABLE;
+}
+
+/** True only for the exact refusal of meta_feed_rule_delete (zomaNextStep.ts). */
+export function isFeedRuleDeleteRefusal(message: string): boolean {
+  return message === FEED_RULE_DELETE_UNAVAILABLE;
 }
 
 /** A tools/list without the unavailable tools (the catalog tools stay when catalogs are on for the caller). */

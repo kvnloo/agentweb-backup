@@ -2719,6 +2719,32 @@ describe('AgentModeController - Scheduled Chat with 6 Iterations', () => {
       }));
     });
 
+    it.each([
+      ['nobody when the owner turned emails off', { emailOptOut: true, emailNotifications: [] }, null],
+      ['the owner when no address is set', { emailNotifications: [] }, ['owner@example.com']],
+    ])('ENG-3896: the variable request goes to %s, and counts as asked', async (_label, fields, recipients) => {
+      (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: baseSchedule.userId, email: 'owner@example.com' });
+      mockScheduleDb.getSchedulesReadyToRun.mockResolvedValue([{
+        ...baseSchedule,
+        frequency: 'daily',
+        variables: [{ name: 'company_name', description: 'Company name' }],
+        variableValues: {},
+        ...fields,
+      }] as any);
+      const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+      const mockRes = { json: jest.fn(), status: jest.fn().mockReturnThis() } as unknown as Response;
+
+      await agentModeController.runScheduledChats({} as Request, mockRes);
+
+      expect((mockEmailService.sendScheduledChatVariableRequestEmail as jest.Mock).mock.calls.map((call) => call[0])).toEqual(recipients ? [recipients] : []);
+      expect((mockRes.json as jest.Mock).mock.calls[0][0].results[0].status).toBe('waiting_for_variables');
+      // The request stays outstanding, so the next due runs don't ask again.
+      const updates = (mockScheduleDb.updateSchedule as jest.Mock).mock.calls.map((call) => call[1]);
+      expect(updates[updates.length - 1]).toEqual(expect.objectContaining({ variableRequestStatus: 'pending', variableRequestAccessTokenHash: expect.stringMatching(/./) }));
+      expect(errorSpy).not.toHaveBeenCalled();
+      errorSpy.mockRestore();
+    });
+
     // ENG-1379 (CodeRabbit): a failed delivery must not suppress the next reminder.
     it('ENG-1379: drops the token when the request email fails so the next run re-sends', async () => {
       mockScheduleDb.getSchedulesReadyToRun.mockResolvedValue([{
@@ -4320,12 +4346,12 @@ describe('AgentModeController - Scheduled Chat with 6 Iterations', () => {
         do {
           const res = await run({ limit: '1000', ...(cursor ? { cursor } : {}) });
           const body = res.json.mock.calls[0][0];
-          expect(body.items.length).toBeLessThanOrEqual(100);
+          expect(body.items.length).toBeLessThanOrEqual(200);
           seen.push(...body.items.map((s: any) => s.scheduleId));
           cursor = body.nextCursor ?? undefined;
           pages++;
         } while (cursor && pages < 10);
-        expect(pages).toBe(3);
+        expect(pages).toBe(2);
         expect(seen).toHaveLength(250);
         expect(seen[0]).toBe('s-249');
         expect(seen[249]).toBe('s-0');

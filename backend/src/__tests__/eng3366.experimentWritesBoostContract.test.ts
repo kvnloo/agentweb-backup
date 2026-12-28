@@ -31,7 +31,7 @@ function expDeps(opts: ExpOpts = {}) {
       return { id: '888', name: 'Old', type: 'SPLIT_TEST', start_time: isoS(NOW_S + DAY), end_time: isoS(NOW_S + 20 * DAY) };
     }
     if (opts.readBack) return opts.readBack(lastPost);
-    const cells = lastPost.cells ? JSON.parse(lastPost.cells) : [];
+    const cells = lastPost.cells ? JSON.parse(lastPost.cells).map((c: any) => ({ ...c, campaigns: { data: c.campaigns.map((id: string) => ({ id })) } })) : [];
     return {
       id: path, name: lastPost.name, type: lastPost.type ?? 'SPLIT_TEST', description: lastPost.description,
       start_time: lastPost.start_time ? isoS(Number(lastPost.start_time)) : undefined,

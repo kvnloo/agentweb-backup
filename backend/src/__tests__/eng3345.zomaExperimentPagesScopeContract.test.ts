@@ -32,6 +32,8 @@ function gateway(scopes: string[], result: any = { status: 'PREVIEW' }) {
     execute: jest.fn(),
     recordUsage: jest.fn().mockResolvedValue(undefined),
     recordWrite: jest.fn().mockResolvedValue(undefined),
+    // A customer catalogs are not on for (a directory still reviewing Zoma, or ZOMA_META_CATALOGS=off).
+    metaCatalogsEnabledFor: jest.fn().mockResolvedValue(false),
     now: () => Date.parse('2026-12-10T00:00:00Z'),
     rateLimiter: { check: () => ({ allowed: true, remaining: 1, resetInMs: 0 }) },
     runExperimentWriteTool: jest.fn().mockResolvedValue(result),

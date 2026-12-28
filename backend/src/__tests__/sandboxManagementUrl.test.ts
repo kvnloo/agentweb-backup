@@ -55,6 +55,7 @@ describe('routes/metaV2.ts create-ad routes — sandbox management link', () => 
     global.fetch = jest.fn(() => Promise.resolve({
       ok: true, status: 200, arrayBuffer: () => Promise.resolve(Buffer.from('mock-image-data')),
     })) as unknown as typeof fetch;
+    jest.doMock('../utils/callerUrlFetch', () => require('./helpers/callerUrlFetchAxiosBridge').callerImageViaFetchMock());
     jest.doMock('../middleware/auth', () => ({
       authenticateToken: (req: any, _res: any, next: any) => { req.user = { userId: currentUserId }; next(); },
     }));

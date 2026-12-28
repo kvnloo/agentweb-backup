@@ -363,6 +363,8 @@ describe('Databricks stage 2: which changes need the user\'s approval', () => {
     ['google_ads_write', { action: 'ADD', entity_type: 'KEYWORD' }],
     ['google_ads_write', { action: 'UPDATE', entity_type: 'CAMPAIGN', status: 'PAUSED' }],
     ['x_ads_write', { action: 'CREATE', entity_type: 'CAMPAIGN', daily_budget: 10 }],
+    ['x_ads_write', { action: 'CREATE', entity_type: 'LINE_ITEM', daily_budget: 10 }],
+    ['x_ads_write', { action: 'CREATE', entity_type: 'AD_POST' }],
     ['x_ads_write', { action: 'PAUSE', entity_type: 'LINE_ITEM' }],
     ['linkedin_ads_write', { action: 'CREATE', entity_type: 'CAMPAIGN' }],
     ['linkedin_ads_write', { action: 'PAUSE', entity_type: 'CAMPAIGN' }],
@@ -385,6 +387,10 @@ describe('Databricks stage 2: which changes need the user\'s approval', () => {
     ['meta_ads_write', { action: 'CREATE', entity_type: 'AD', params: { status: 'ACTIVE' } }],
     ['google_ads_write', { action: 'UPDATE', entity_type: 'CAMPAIGN', status: 'ENABLED' }],
     ['x_ads_write', { action: 'ACTIVATE', entity_type: 'CAMPAIGN' }],
+    // ENG-3814: live at once on a running line item, which the arguments don't show
+    ['x_ads_write', { action: 'CREATE', entity_type: 'PROMOTED_TWEET', line_item_id: 'l1' }],
+    ['x_ads_write', { action: 'CREATE', entity_type: ['PROMOTED_TWEET'] }],
+    ['x_ads_write', { action: 'CREATE' }],
     ['linkedin_ads_write', { action: 'ACTIVATE', entity_type: 'CAMPAIGN' }],
     // budget, bid, cost, spend cap or schedule on an update (a raise cannot be told from a cut without a read)
     ['meta_ads_write', { action: 'UPDATE', entity_type: 'CAMPAIGN', params: { daily_budget: 100 } }],

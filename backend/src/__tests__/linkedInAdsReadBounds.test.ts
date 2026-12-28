@@ -31,7 +31,7 @@ jest.mock('../services/metaLaunchGate', () => ({
 
 import { callLinkedInAdsInsightsApi, callLinkedInMarketingApi } from '../emma/impl/adsApis';
 import { getAccountsWithOwnerIncludingOrgShared, updateAccountTokens } from '../services/connectedAccountsDb';
-import { LINKEDIN_INSIGHTS_ROUTE_BOUNDS, LINKEDIN_READ_ROUTE_BOUNDS } from '../routes/emmaLinkedInAdsReadRoutes';
+import { LINKEDIN_INSIGHTS_ROUTE_BOUNDS, LINKEDIN_READ_ROUTE_BOUNDS, linkedInFailure } from '../routes/emmaLinkedInAdsReadRoutes';
 
 const mockAccounts = getAccountsWithOwnerIncludingOrgShared as jest.Mock;
 const account = (expiresAt: number) => ({
@@ -166,5 +166,48 @@ describe('insights, token refresh and failures', () => {
     expect(timeout.message).toBe('timeout of 30000ms exceeded');
     expect(timeout.linkedInStatus).toBeUndefined();
     expect('linkedInStatus' in timeout).toBe(true);
+  });
+});
+
+// ENG-3928: a 200 without a list is a failed read, with the error each read already had; as an empty list Emma would say there are no campaigns.
+describe('an answer that cannot be read', () => {
+  const INCLUDE = { targeting_include: [{ facet_urn: 'urn:li:adTargetingFacet:locations', values: ['urn:li:geo:103644278'] }] };
+  const marketing = (entity: any, action: string, params: any = {}) => (bounds?: any) => callLinkedInMarketingApi('user-1', entity, action, '111', params, bounds);
+  const READS: Array<[string, string, (bounds?: any) => Promise<any>, any]> = [
+    ['AD_ACCOUNT LIST', 'Failed to list ad accounts', marketing('AD_ACCOUNT', 'LIST'), { adAccounts: [] }],
+    ['CAMPAIGN_GROUP LIST', 'Failed to list campaign groups', marketing('CAMPAIGN_GROUP', 'LIST'), { campaignGroups: [] }],
+    ['CAMPAIGN LIST', 'Failed to list campaigns', marketing('CAMPAIGN', 'LIST'), { campaigns: [] }],
+    ['CREATIVE LIST', 'Failed to list creatives', marketing('CREATIVE', 'LIST', { campaign_id: '9' }), { creatives: [] }],
+    ['TARGETING LIST_FACETS', 'Failed to list targeting facets', marketing('TARGETING', 'LIST_FACETS'), { facets: [] }],
+    ['TARGETING SEARCH', 'Failed to search targeting entities', marketing('TARGETING', 'SEARCH', { facet: 'urn:li:adTargetingFacet:locations' }), { entities: [] }],
+    ['TARGETING ESTIMATE_REACH', 'Failed to estimate audience reach', marketing('TARGETING', 'ESTIMATE_REACH', INCLUDE), { audienceCount: { elements: [] } }],
+    ['insights', 'LinkedIn Ads API request failed', (bounds) => callLinkedInAdsInsightsApi('user-1', '111', { pivot: 'CAMPAIGN', dateRange: RANGE }, bounds), { analytics: [] }],
+  ];
+
+  describe.each(READS)('%s', (_name, message, read, empty) => {
+    it.each([['an empty body', ''], ['an HTML page', '<html></html>'], ['{}', {}], ['a null list', { elements: null }]])('%s fails, for Emma and for the read routes', async (_label, data) => {
+      mockAxiosFn.mockResolvedValue({ status: 200, data });
+      for (const bounds of [undefined, LINKEDIN_READ_ROUTE_BOUNDS]) {
+        const err: any = await read(bounds).catch((e) => e);
+        expect(err).toBeInstanceOf(Error);
+        expect(err.message).toBe(message);
+        expect(linkedInFailure(err)).toEqual({ status: 502, message: 'LinkedIn could not be reached. Try again later' });
+      }
+    });
+
+    it('an empty list is still an empty answer', async () => {
+      mockAxiosFn.mockResolvedValue({ status: 200, data: { elements: [] } });
+      expect(await read()).toEqual({ success: true, ...empty });
+    });
+
+    it('an error of LinkedIn keeps its words and status', async () => {
+      mockAxiosFn.mockRejectedValue({ response: { status: 403, data: { message: 'Not enough permissions' } } });
+      expect(await read().catch((e) => e)).toMatchObject({ message: 'Not enough permissions', linkedInStatus: 403 });
+    });
+  });
+
+  it('one unreadable page fails the whole list', async () => {
+    mockAxiosFn.mockResolvedValueOnce({ status: 200, data: { elements: [{ id: 1 }], metadata: { nextPageToken: 't1' } } }).mockResolvedValueOnce({ status: 200, data: '' });
+    await expect(callLinkedInMarketingApi('user-1', 'CAMPAIGN', 'LIST', '111', {})).rejects.toThrow('Failed to list campaigns');
   });
 });

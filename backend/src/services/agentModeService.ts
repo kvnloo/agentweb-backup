@@ -515,7 +515,7 @@ export function getRetryAfterMs(error: unknown): number | undefined {
 }
 import { metaService, MetaService, normalizeMetaMoney, MetaAdsCampaignParams, MetaAdsAdSetParams, MetaAdsAdCreativeParams, MetaAdsAdParams, computeRetagUrlTags, isMetaAccountScopeRefusal } from './metaService';
 import { getCustomerUtmDefault, getLanderUtmOverride } from './landerUtmStore';
-import { resolveLanderParams } from '../utils/landerUtm';
+import { landerUrlTags } from '../utils/landerUtm';
 import { linkedInOutreachService } from './linkedInOutreachService';
 import {
   isAnonymizedIdentifier,
@@ -13761,15 +13761,8 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         getCustomerUtmDefault(userId),
         params.lander_id ? getLanderUtmOverride(params.lander_id, userId) : Promise.resolve(null),
       ]);
-      const visitor = params.url_tags
-        ? Object.fromEntries(new URLSearchParams(params.url_tags.replace(/^[?&]/, '')).entries())
-        : undefined;
       const resolvedUrlTags = customerDefault || landerOverride
-        ? Object.entries(
-            resolveLanderParams({ visitor, override: landerOverride ?? undefined, customerDefault: customerDefault ?? undefined }).params,
-          )
-            .map(([key, value]) => `${key}=${/^\{\{[^{}]+\}\}$/.test(value) ? value : encodeURIComponent(value)}`)
-            .join('&')
+        ? landerUrlTags(params.url_tags, landerOverride ?? undefined, customerDefault ?? undefined)
         : params.url_tags;
       const { lander_id: _landerId, ...creativeParams } = params;
       let resolvedParams: MetaAdsAdCreativeParams = {
@@ -16648,8 +16641,11 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         }
         return all;
       },
+      // ENG-3913: without a start time Meta answers for the last 24 hours only, so an event from two days ago looked like one that never fired.
       listPixelEventNames: async (pixelId: string) =>
-        eventNamesFromStats(await read('ads_get_dataset_stats', { pixel_id: pixelId, aggregation: 'event' })),
+        eventNamesFromStats(await read('ads_get_dataset_stats', {
+          pixel_id: pixelId, aggregation: 'event', start_time: String(Math.floor(Date.now() / 1000) - 28 * 24 * 60 * 60),
+        })),
     };
   }
 

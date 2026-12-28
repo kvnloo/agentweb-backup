@@ -534,7 +534,11 @@ describe('AgentModeService - Breakdown Data Filtering', () => {
       expect(result.success).toBe(true);
       const insightsUrl = capturedUrls.find(url => url.includes('insights?fields='));
       const filtering = JSON.parse(new URL(insightsUrl!).searchParams.get('filtering')!);
-      expect(filtering).toEqual([{ field: 'campaign.id', operator: 'IN', value: ['camp1'] }]);
+      expect(filtering).toEqual([
+        { field: 'campaign.id', operator: 'IN', value: ['camp1'] },
+        // ENG-3919: without it Meta leaves out archived objects.
+        { field: 'ad.effective_status', operator: 'IN', value: expect.arrayContaining(['ACTIVE', 'ARCHIVED']) },
+      ]);
     });
 
     it('JSON-encodes and URL-encodes quote/control characters in nonnumeric campaign IDs', async () => {
@@ -561,6 +565,7 @@ describe('AgentModeService - Breakdown Data Filtering', () => {
       const url = new URL(insightsUrl);
       expect(JSON.parse(url.searchParams.get('filtering')!)).toEqual([
         { field: 'campaign.id', operator: 'IN', value: [hostileId] },
+        { field: 'ad.effective_status', operator: 'IN', value: expect.arrayContaining(['ACTIVE', 'ARCHIVED']) },
       ]);
       expect(url.searchParams.getAll('access_token')).toEqual(['mock-access-token']);
       expect(insightsUrl).not.toContain('\n');
@@ -610,6 +615,7 @@ describe('AgentModeService - Breakdown Data Filtering', () => {
       expect(insightsUrl).toBeDefined();
       expect(JSON.parse(new URL(insightsUrl!).searchParams.get('filtering')!)).toEqual([
         { field: 'campaign.id', operator: 'IN', value: ['camp1'] },
+        { field: 'ad.effective_status', operator: 'IN', value: expect.arrayContaining(['ACTIVE', 'ARCHIVED']) },
       ]);
     });
 

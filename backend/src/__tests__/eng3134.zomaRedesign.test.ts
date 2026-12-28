@@ -244,11 +244,11 @@ describe('ENG-3134 every tool response has an actionable next step', () => {
     accounts = [metaAccount];
     fetchMock.mockResolvedValue(graphJson({ data: [] }));
     const read = await call('zoma_ads_report').expect(200);
-    expect(texts(read)[1]).toMatch(/^Next step: \S/);
+    expect(texts(read)[1]).toMatch(/^\nNext step: \S/);
 
     const refused = await call('zoma_ads_report', { since: '2026-11-10' }).expect(200);
     expect(refused.body.result.isError).toBe(true);
-    expect(texts(refused)[1]).toMatch(/^Next step: \S/);
+    expect(texts(refused)[1]).toMatch(/^\nNext step: \S/);
 
     accounts = [];
     // A missing connection is a tool result the agent can act on, not an auth challenge.
@@ -312,7 +312,7 @@ describe('ENG-3134 zoma_ads_report', () => {
     expect(report.totals).toEqual({ spend: 150.5, impressions: 12000, clicks: 250, ctr: 2.08, cpc: 0.6, conversions: 6, conversion_value: 480, roas: 3.19 });
     expect(report.summary).toContain('Spring Sale');
     expect(json).not.toContain('EAAG-secret-token');
-    expect(next).toMatch(/^Next step: /);
+    expect(next).toMatch(/^\nNext step: /);
   });
 
   it('narrows to campaign_ids and a preset, and refuses bad input before calling Meta', async () => {
@@ -321,7 +321,7 @@ describe('ENG-3134 zoma_ads_report', () => {
     await call('zoma_ads_report', { date_preset: 'last_30d', campaign_ids: ['9001'] }).expect(200);
     const url = new URL(fetchMock.mock.calls[0][0]);
     expect(url.searchParams.get('date_preset')).toBe('last_30d');
-    expect(JSON.parse(url.searchParams.get('filtering')!)).toEqual([{ field: 'campaign.id', operator: 'IN', value: ['9001'] }]);
+    expect(JSON.parse(url.searchParams.get('filtering')!)).toContainEqual({ field: 'campaign.id', operator: 'IN', value: ['9001'] });
 
     fetchMock.mockClear();
     for (const bad of [{ date_preset: 'forever' }, { since: '2026-11-15', until: '2026-11-01' }, { campaign_ids: ['abc'] }, { level: 'ad' }]) {

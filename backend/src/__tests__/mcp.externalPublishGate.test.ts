@@ -204,6 +204,36 @@ describe('the publishing tools outside agents can reach', () => {
   });
 });
 
+describe('a blog post whose publish request fails after the article was made (ENG-3839)', () => {
+  const { args } = PUBLISHES[1];
+  const failWrite = (error: Error) => mockFetch.mockImplementation(async (o: any) => {
+    if (o.path === '/api/emma/publish-blog-article') throw error;
+    return answerFor(o.path);
+  });
+
+  it('names the article and keeps the warning and the one-hour hold when we stopped waiting', async () => {
+    failWrite(new SelfCallTimeoutError('MCP self-call timed out'));
+    const context = outside(nextUser());
+    const result: any = await mcpToolRegistry.execute('emma_publish_blog_post', args, context);
+    expect(result.isError).toBe(true);
+    expect(parse(result)).toEqual({ status: 'unconfirmed', url: null, preview_url: 'https://img.test/a.html', title: 'Title', error: expect.stringContaining('It may still be going out. Do not send it again') });
+    expect(auditLines(log).map((l) => l.outcome)).toContain('unconfirmed');
+    const now = Date.now();
+    jest.spyOn(Date, 'now').mockReturnValue(now + OUTSIDE_PUBLISH_COOLDOWN_MS + 60_000);
+    await expect(mcpToolRegistry.execute('emma_publish_blog_post', args, context)).rejects.toThrow('identical publish');
+  });
+
+  it('names the article and still allows the same call again when the route refused it before writing', async () => {
+    failWrite(new Error('API error (400): no'));
+    const context = outside(nextUser());
+    for (let i = 0; i < 2; i += 1) {
+      const result: any = await mcpToolRegistry.execute('emma_publish_blog_post', args, context);
+      expect(parse(result)).toMatchObject({ status: 'unconfirmed', preview_url: 'https://img.test/a.html', error: 'API error (400): no' });
+    }
+    expect(auditLines(log).map((l) => l.outcome)).toContain('not_published');
+  });
+});
+
 describe('limits', () => {
   let now = 1_000_000;
   const clock = () => now;
