@@ -45,6 +45,8 @@ beforeEach(() => {
   sent = [];
   for (const level of ['log', 'info', 'warn', 'error'] as const) jest.spyOn(console, level).mockImplementation(() => undefined);
   axios.defaults.adapter = async (config: any) => {
+    // Like real Google: a request with validateOnly is checked and changes nothing (ENG-3960).
+    if (`${JSON.stringify(config.data)}`.includes('validateOnly')) return { status: 200, data: {}, headers: {}, config, statusText: '' } as any;
     sent.push(`${String(config.method).toUpperCase()} ${config.url}`);
     const a = answer(String(config.url), String(config.method).toUpperCase());
     const response = { ...a, headers: {}, config, statusText: '' } as any;
