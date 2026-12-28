@@ -23,7 +23,7 @@ import { formatZomaStatus, getZomaReadiness } from '../mcp/zomaOnboarding';
 import { resolveProviderAccount, X_ADS_PROVIDER } from '../mcp/zomaProviders';
 import { toolkitManifest } from '../routes/metaToolkit';
 import {
-  buildXAdsConnectLink, completeXAdsConnect, PendingXConnects, startXAdsConnect, verifyXAdsConnectLink, type ZomaXAdsConnectDeps,
+  buildXAdsConnectLink, completeXAdsConnect, ApprovedXConnects, PendingXConnects, selectXAdsAccounts, startXAdsConnect, verifyXAdsConnectLink, type ZomaXAdsConnectDeps,
 } from '../mcp/zomaXAdsConnect';
 import { encryptPassword } from '../utils/crypto';
 import { redactAccountSecrets } from '../utils/accountSecretRedaction';
@@ -190,12 +190,14 @@ describe('ENG-3142 OAuth 1.0a connect', () => {
     encrypt: (p, u) => `enc(${p},${u})`,
     saveAccount: jest.fn().mockResolvedValue(undefined),
     pending: new PendingXConnects(),
+    approved: new ApprovedXConnects(),
+    getUserEmail: async () => 'owner@shop.example',
     now: () => NOW,
     fetchImpl: mockFetch,
     ...over,
   });
 
-  it('start → X authorize; callback stores one encrypted x_ads row per ad account', async () => {
+  it('start → X authorize; callback names the Zoma account; Connect stores one encrypted x_ads row per chosen ad account', async () => {
     const d = connectDeps();
     mockFetch
       .mockResolvedValueOnce(ok('oauth_token=rt&oauth_token_secret=rts&oauth_callback_confirmed=true'))
@@ -206,7 +208,10 @@ describe('ENG-3142 OAuth 1.0a connect', () => {
     expect(start).toEqual({ kind: 'redirect', url: 'https://api.x.com/oauth/authorize?oauth_token=rt' });
     expect(mockFetch.mock.calls[0][1].headers.Authorization).toContain(encodeURIComponent('https://api.example/api/oauth/x-ads/callback'));
 
-    const done = await completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d);
+    const confirm: any = await completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d);
+    expect(confirm).toMatchObject({ kind: 'pick_account', title: 'Connect X Ads', confirm: { zomaAccount: 'owner@shop.example' }, accounts: [{ account_id: 'acc1' }] });
+    expect(d.saveAccount).not.toHaveBeenCalled();
+    const done = await selectXAdsAccounts({ t: confirm.token, account_id: 'acc1' }, d);
     expect(done).toMatchObject({ kind: 'page', status: 200, title: 'X Ads connected' });
     expect(d.saveAccount).toHaveBeenCalledTimes(1);
     expect(d.saveAccount).toHaveBeenCalledWith('u1', 'x_ads', expect.objectContaining({

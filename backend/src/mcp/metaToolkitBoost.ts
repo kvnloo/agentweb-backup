@@ -20,6 +20,7 @@
  */
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import { getJwtSecret } from '../config/jwt';
+import { applyMetaAdSetCreateRules } from '../services/agentMode/metaAdSetCreateRules';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { metaFailureReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
@@ -257,6 +258,12 @@ export async function runMetaBoostTool(
   // The campaign is run through the shared gate now, so a refusal surfaces at preview.
   const campaignGate = await prepare('CAMPAIGN', campaignParams);
   if (!campaignGate.dispatch) throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${campaignGate.error}`);
+  // ENG-3950: the ad set's rules too. It is prepared only after the campaign exists, so a refusal there would leave an empty campaign behind.
+  try {
+    applyMetaAdSetCreateRules(adSetParams(), campaignParams);
+  } catch (error) {
+    throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${errorText(error)}`);
+  }
 
   const fingerprint = previewFingerprint({
     userId, tool: name, accountId, spec, money: money.confirmation,

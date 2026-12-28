@@ -201,6 +201,8 @@ describe('flag OFF: the product is exactly what Meta, Google and X alone produce
     const withoutBlock = [...lines.slice(0, start), ...lines.slice(end + 1)].join('\n')
       .replace(/<!-- zoma-x-media:start -->[\s\S]*?<!-- zoma-x-media:end -->\n?/g, '')
       .replace(/<!-- zoma-x:(start|end) -->\n?/g, '')
+      // The product catalogs section is on by default: only its markers are not served.
+      .replace(/<!-- zoma-catalogs:(start|end) -->\n?/g, '')
       // YouTube Ads section is flag-gated too (off unless ZOMA_YOUTUBE_ADS_ENABLED is read or true).
       .replace(/<!-- zoma-youtube:start -->[\s\S]*?<!-- zoma-youtube:end -->\n?/g, '');
     const stripGoogle = (text: string) => text.replace(/<!-- zoma-google:start -->[\s\S]*?<!-- zoma-google:end -->\n?/g, '');

@@ -97,6 +97,12 @@ describe('ENG-3033 ads_boost_ig_post', () => {
     expect(deps.dispatch).not.toHaveBeenCalled();
   });
 
+  it('ENG-3950: a budget the ad set create refuses is refused before the campaign is created', async () => {
+    const { deps } = makeDeps();
+    await expect(run({ ...args, daily_budget: 0.5 }, deps)).rejects.toThrow('Not prepared, nothing was sent to Meta: Minimum budget must be at least $1.00 USD.');
+    expect(deps.dispatch).not.toHaveBeenCalled();
+  });
+
   it('AC1/AC2/AC4: confirm with the valid token creates campaign, ad set, creative and ad, all PAUSED, CONFIRMED by read-back', async () => {
     const { deps, dispatched, creatives } = makeDeps();
     const done = await confirmed(deps, { ...args, duration_days: 7 });
@@ -326,6 +332,19 @@ describe('ENG-3033 gateway, manifest and matrix', () => {
     expect(w.raw.recordUsage).toHaveBeenCalledTimes(1);
     expect(w.raw.recordWrite).toHaveBeenCalledTimes(1);
     expect(w.raw.recordWrite).toHaveBeenCalledWith(expect.objectContaining({ entityType: 'AD', action: 'CREATE', verification: 'CONFIRMED', objectId: '4001' }));
+  });
+
+  it.each([
+    ['a confirm that matches no preview', { success: false, status: 'PREVIEW_MISMATCH' }, 0],
+    ['a preview', { success: false, status: 'PREVIEW', preview_token: 'v1.x' }, 1],
+    ['a boost that left a campaign behind', { success: false, status: 'PARTIAL', verification: 'UNCONFIRMED', id: '4001' }, 1],
+  ])('ENG-3530: %s is counted and billed only if something was previewed or created', async (_label, result, billed) => {
+    const { raw } = gateway(['tools:read', 'tools:execute'], result);
+    const deps = { ...raw, recordFailure: jest.fn().mockResolvedValue(true), reportBillableCall: jest.fn().mockResolvedValue(true) };
+    await handleMetaToolkitCall(call(), deps as unknown as MetaToolkitGatewayDeps);
+    expect(deps.recordUsage).toHaveBeenCalledTimes(billed);
+    expect(deps.reportBillableCall).toHaveBeenCalledTimes(billed);
+    expect(deps.recordFailure).toHaveBeenCalledTimes(1 - billed);
   });
 
   it('is advertised in the manifest and AC8: the matrix row is covered', () => {

@@ -346,7 +346,7 @@ export class GoogleAdsService {
         }
       }
       for (const missing of campaignIds || []) {
-        if (!seen.has(missing)) report.campaigns.push({ campaignId: missing, state: 'UNVERIFIED', adGroups: [], blockers: [blocker('UNVERIFIED', missing, 'Campaign not returned')] });
+        if (!seen.has(missing)) report.campaigns.push({ campaignId: missing, state: 'UNVERIFIED', adGroups: [], blockers: [blocker('UNVERIFIED', missing, `Campaign ${missing} was not found in this Google Ads account`)] });
       }
       report.state = rollup(report.campaigns.map((c) => c.state));
       report.blockers = report.campaigns.flatMap((c) => c.blockers);
