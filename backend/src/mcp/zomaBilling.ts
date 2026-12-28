@@ -183,6 +183,9 @@ export const planPaymentPending = (state: ZomaPlanState) => state.status === 'tr
 /** A plan that exists but whose payment failed: fix the card on that plan, never buy a second one. */
 export const planPaymentFailed = (state: ZomaPlanState) => state.status === 'past_due' || state.status === 'unpaid';
 
+/** Stripe could not be read: never word this as "no plan". */
+const PLAN_CHECK_FAILED_MESSAGE = 'Could not check the Zoma plan right now. Try zoma_status again shortly.';
+
 export const PAYMENT_PENDING_MESSAGE =
   'Your Zoma payment is still being confirmed, so nothing went live. Wait a minute and ask again. If it keeps failing, check your card with Stripe.';
 
@@ -263,9 +266,9 @@ export function calendarMonth(now: number): { start: string; end: string } {
   };
 }
 
-/** Billing period for usage: the subscription's current period when there is one, else the UTC month. */
+/** Billing period for usage: the current period of a plan that still runs, else the UTC month (Stripe keeps an ended plan's last period, ENG-3803). */
 export function usagePeriod(state: ZomaPlanState, now: number): { start: string; end: string } {
-  return state.periodStart && state.periodEnd ? { start: state.periodStart, end: state.periodEnd } : calendarMonth(now);
+  return isHeldStatus(state.status) && state.periodStart && state.periodEnd ? { start: state.periodStart, end: state.periodEnd } : calendarMonth(now);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -620,7 +623,7 @@ export async function getZomaPlanSummary(
     return summary;
   } catch (error) {
     console.error('[zoma-billing] plan summary failed:', error instanceof Error ? error.message : error);
-    return { status: 'none', publish_enabled: false, error: 'Could not check the Zoma plan right now. Try zoma_status again shortly.', check_failed: true };
+    return { status: 'none', publish_enabled: false, error: PLAN_CHECK_FAILED_MESSAGE, check_failed: true };
   }
 }
 
@@ -635,6 +638,9 @@ export interface ZomaHeldPlan {
 
 const isHeldStatus = (status: ZomaPlanStatus): status is ZomaHeldPlan['status'] =>
   status === 'active' || status === 'trialing' || status === 'past_due' || status === 'unpaid';
+
+/** Calls over the included ones cost money. Stripe doesn't bill usage recorded during a trial (docs.stripe.com/billing/subscriptions/trials/free-trials). */
+const chargesOverage = (status: ZomaPlanStatus) => isHeldStatus(status) && status !== 'trialing';
 
 /** Null without a plan. A Stripe error throws: the page must never read it as "no plan". */
 export async function getZomaHeldPlan(
@@ -710,15 +716,19 @@ export interface ZomaBillingUsage {
   overage_cents: number;
   overage_cents_per_call: number;
   plan_price_cents: number;
+  /** The plan could not be read: `plan` is a placeholder, not the user's real state. */
+  check_failed?: true;
 }
 
 /** zoma_usage billing block: calls in the plan's current period (or the UTC month without one). */
 export async function getZomaBillingUsage(userId: string, deps: ZomaBillingDeps = defaultZomaBillingDeps): Promise<ZomaBillingUsage | undefined> {
   const cfg = deps.config();
   if (!cfg.enabled) return undefined;
-  const state = await getZomaPlanState(userId, deps).catch((error) => {
+  let checkFailed = false;
+  const state = await getZomaPlanState(userId, deps).catch((error): ZomaPlanState => {
     console.error('[zoma-billing] plan read failed:', error instanceof Error ? error.message : error);
-    return { status: 'none' } as ZomaPlanState;
+    checkFailed = true;
+    return { status: 'none' };
   });
   const period = usagePeriod(state, deps.now());
   const usage = await deps.getUsage(userId, period);
@@ -729,9 +739,10 @@ export async function getZomaBillingUsage(userId: string, deps: ZomaBillingDeps 
     included: bill.included,
     used: bill.used,
     overage: bill.overage,
-    overage_cents: bill.overageCents,
+    overage_cents: chargesOverage(state.status) ? bill.overageCents : 0,
     overage_cents_per_call: cfg.overageCentsPerCall,
     plan_price_cents: cfg.planCents,
+    ...(checkFailed ? { check_failed: true as const } : {}),
   };
 }
 
@@ -741,23 +752,23 @@ export type ZomaDirectoryBillingUsage = Omit<ZomaBillingUsage, 'overage_cents' |
 /** zoma_usage billing block for this audience: price fields dropped for a directory caller. */
 export function zomaBillingUsageFor(b: ZomaBillingUsage, audience: ZomaBillingAudience = {}): ZomaBillingUsage | ZomaDirectoryBillingUsage {
   if (!restrictsInChatSelling(audience)) return b;
-  return { plan: b.plan, period: b.period, included: b.included, used: b.used, overage: b.overage };
+  return { plan: b.plan, period: b.period, included: b.included, used: b.used, overage: b.overage, ...(b.check_failed ? { check_failed: true as const } : {}) };
 }
 
 export function formatZomaBillingUsage(b: ZomaBillingUsage, audience: ZomaBillingAudience = {}): string[] {
   if (restrictsInChatSelling(audience)) {
     return [
-      `Zoma plan: ${b.plan === 'none' ? 'not active' : b.plan}`,
+      `Zoma plan: ${b.check_failed ? PLAN_CHECK_FAILED_MESSAGE : b.plan === 'none' ? 'not active' : b.plan}`,
       `  Billing period: ${b.period.start.slice(0, 10)} → ${b.period.end.slice(0, 10)}`,
       `  Successful calls: ${b.used.toLocaleString('en-US')} of ${b.included.toLocaleString('en-US')} included`,
       `  Calls over the included amount: ${b.overage.toLocaleString('en-US')}`,
     ];
   }
   return [
-    `Zoma plan: ${b.plan === 'none' ? 'not started (reads and drafts are free)' : b.plan}`,
+    `Zoma plan: ${b.check_failed ? PLAN_CHECK_FAILED_MESSAGE : b.plan === 'none' ? 'not started (reads and drafts are free)' : b.plan}`,
     `  Billing period: ${b.period.start.slice(0, 10)} → ${b.period.end.slice(0, 10)}`,
     `  Successful calls: ${b.used.toLocaleString('en-US')} of ${b.included.toLocaleString('en-US')} included`,
-    `  Overage: ${b.overage.toLocaleString('en-US')} calls × ${b.overage_cents_per_call}¢ = ${dollars(b.overage_cents)}`,
+    ...(chargesOverage(b.plan) ? [`  Overage: ${b.overage.toLocaleString('en-US')} calls × ${b.overage_cents_per_call}¢ = ${dollars(b.overage_cents)}`] : []),
   ];
 }
 

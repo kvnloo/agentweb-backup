@@ -14,7 +14,7 @@ jest.mock("../services/v0Service", () => ({
   getLandingPageById: jest.fn(),
 }));
 jest.mock("../services/db", () => ({ userDb: { getUserById: jest.fn() } }));
-jest.mock("../services/evaluationPolicy", () => ({ isEvaluationUser: () => false }));
+jest.mock("../services/evaluationPolicy", () => ({ ...jest.requireActual("../services/evaluationPolicy"), isEvaluationUser: () => false }));
 
 import router from "../routes/landerUtm";
 import * as store from "../services/landerUtmStore";

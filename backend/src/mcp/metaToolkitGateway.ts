@@ -65,7 +65,7 @@ import { isCatalogGatedTool, zomaUnavailableToolMessage } from './zomaUnavailabl
 import { isMissingCatalogPermission, META_CATALOG_STATE, metaCatalogReconnectMessage, metaCatalogsOfferedTo } from './zomaCatalogAccess';
 import { noteProductUse, zomaMilestone } from '../services/journeyMilestones';
 import { zomaWriteKindFor } from '../services/zomaWriteKind';
-import { isZomaAdsReportTool, runZomaAdsReport } from './zomaAdsReport';
+import { isZomaAdsReportTool, noteCampaignsNotInAccount, runZomaAdsReport } from './zomaAdsReport';
 import { isZomaIndustryBenchmarkTool, runZomaIndustryBenchmark } from './zomaIndustryBenchmark';
 import { isZomaMeasurementReportTool, measurementReportsEnabledForUserId, runZomaMeasurementReport } from './zomaMeasurementReport';
 import {
@@ -432,7 +432,7 @@ class AccountSpendUnknown extends Error {}
 async function defaultAccountSpend(account: ConnectedAccount, accountId: string): Promise<number | AccountSpend> {
   const token = (account.config as any)?.access_token;
   if (!token) return 0;
-  const url = `https://graph.facebook.com/v21.0/act_${accountId}/insights?fields=spend,account_currency&date_preset=last_30d&access_token=${encodeURIComponent(token)}`;
+  const url = `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}/act_${accountId}/insights?fields=spend,account_currency&date_preset=last_30d&access_token=${encodeURIComponent(token)}`;
   let res: Response;
   let body: any;
   try {
@@ -1091,6 +1091,10 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   chosenAccount = chosen;
   usedAccountId = accountId;
   if (audienceTool || toolAcceptsAccountId(toolName)) args.account_id = accountId;
+  // ENG-3532, ENG-3535: a read on a campaign of another ad account says so.
+  const noteMissing = (read: any) => noteCampaignsNotInAccount(request.toolName, read, args, async () => (await deps.listAccounts(caller.userId)).find(
+    (a) => META_PROVIDER.isAdAccount(a) && META_PROVIDER.isUsable(a, deps.now()) && META_PROVIDER.accountIds(a).includes(accountId),
+  ), accountId);
 
   // ENG-3134: reporting on the resolved (owned, usable) account with that connection's own token.
   // ENG-3156: the industry benchmark reads the same report on the same account.
@@ -1132,7 +1136,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
 
   // ENG-2916: read-only account health / learning phase on the resolved (owned) account.
   if (isMetaHealthTool(request.toolName)) {
-    const health = await (deps.runHealthTool ?? runMetaHealthTool)(request.toolName, caller.userId, accountId, args);
+    const health = await noteMissing(await (deps.runHealthTool ?? runMetaHealthTool)(request.toolName, caller.userId, accountId, args));
     await meter('meta', health);
     return stripCredentials(health);
   }
@@ -1193,7 +1197,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   if (isMetaBoostTool(request.toolName)) {
     const result: any = await (deps.runBoostTool ?? runMetaBoostTool)(request.toolName, caller.userId, accountId, args);
     await recordExecutedWrite('AD', 'CREATE', result);
-    if ((await meter('meta')) === false) markWriteNotRecorded(result);
+    await meter('meta', result);
     return stripCredentials(result);
   }
 
@@ -1236,6 +1240,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   else if (lifecycle) result = await (deps.executeLifecycle ?? executeMetaToolkitLifecycle)(caller.userId, args);
   else if (guardedWrite) result = await (deps.executeWrite ?? executeMetaToolkitWrite)(caller.userId, args);
   else result = refusedListResult(readableReadFailure(await deps.execute(request.toolName, args, { userId: caller.userId, sessionId: request.sessionId })));
+  result = await noteMissing(result);
 
   // ENG-2915: a BULK_CREATE result carries one verdict per creative; each is its own write event.
   if (guardedWrite) {

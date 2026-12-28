@@ -107,7 +107,7 @@ export interface ScoreboardRow {
   writes7d: Record<ZomaWriteKind, number> & { total: number };
   active7d: boolean;
   firstAdLive?: FirstAdLive;
-  /** CONFIRMED go-live approvals in the window not yet proven by the provider check. */
+  /** CONFIRMED Meta and Google go-live approvals in the window not yet proven by the provider check. */
   goLiveApprovalsAwaitingProof: number;
 }
 
@@ -149,7 +149,8 @@ export async function buildZomaScoreboard(deps: ScoreboardDeps = defaultScoreboa
     for (const e of ok) { writes7d[classifyZomaWrite(e)] += 1; writes7d.total += 1; }
     const excluded: ScoreboardExclusion | undefined =
       accountFlag(user.email, user.isAdmin) ?? (zomaLeadClassification(user.zomaAdsExperience) === ZOMA_PAL ? ZOMA_PAL : undefined);
-    const approvals = ok.filter((e) => classifyZomaWrite(e) === 'approve').length;
+    // Only platforms the first-ad check can read: an X or LinkedIn approval would wait for its proof forever.
+    const approvals = ok.filter((e) => classifyZomaWrite(e) === 'approve' && platformOf(e)).length;
     return {
       userId: user.userId,
       email: user.email,
@@ -357,7 +358,9 @@ export async function verifyZomaFirstAds(
 }
 
 function platformOf(e: ZomaWriteEvent): FirstAdPlatform | undefined {
-  if (!e.platform || e.platform === 'meta') return 'meta';
+  // Meta has no ACTIVATE action (X and LinkedIn do), so such a row without a platform is not Meta's.
+  if (!e.platform) return String(e.action ?? '').toUpperCase() === 'ACTIVATE' ? undefined : 'meta';
+  if (e.platform === 'meta') return 'meta';
   return e.platform === 'google_ads' ? 'google_ads' : undefined;
 }
 

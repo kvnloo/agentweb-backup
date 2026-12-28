@@ -36,9 +36,19 @@ verify_setup:
     so is Meta when the run has a Meta twin.
     Counting Meta requests: don't use GET /__twin/requests?contains=... on the Meta twin. In runs 2207,
     3204 and 3402 it returned count 0 for Graph reads the app had made. Fetch GET /__twin/requests with
-    no filter and match the method and path yourself (paths look like /v25.0/act_<id>/campaigns). If
+    no filter and match the method and path yourself (paths look like /act_<id>/campaigns, see below). If
     that list is empty too, but the app's answer needs Meta's reply, report the count as something you
     couldn't test, not as a problem in the app.
+    Instagram on the Meta twin: run 3399 found no Instagram account, Page or Instagram post there.
+    ads_boost_ig_post checks all three before it previews, so without them a boost can't be previewed,
+    confirmed or refused. If you can't add them to the twin, report the boost checks as something you
+    couldn't test, not as a problem in the app.
+    Meta API version: the twin records paths without it. The app asks for /v25.0/act_<id>/insights, and in
+    run 3704 the twin listed "path": "/act_<id>/insights". So its list can't show which version the app
+    asked for. Report a check on the version as something you couldn't test, not as a problem in the app.
+    Nested values in Meta requests: the app sends some of them as JSON text, for example lookalike_spec
+    when it creates an audience. Parse the text before you read a field in it. In run 3703 a check read
+    the type as undefined, although the audience had been created and read back with type "similarity".
     There is no Postgres: check state through the API (and the logs), not SQL.
     Email addresses: the app treats test domains as unreachable (example.com/.net/.org/.edu and any
     .test, .example, .invalid or .localhost domain): such leads are skipped as "no email". Seed and
@@ -55,9 +65,13 @@ verify_setup:
     GET /v25.0/act_<id>/campaigns?fields=id&..., so when the app's answer has it, that read was made.
     When that read fails, the answer has `campaign_ids_not_checked` instead. In run 3402 the answer had
     `campaign_ids_not_in_account` while the twin's filtered request list was empty.
-    MCP (POST /mcp, Streamable HTTP): send initialize first, then put the mcp-session-id response
+    MCP (POST /mcp, Streamable HTTP): send initialize alone first (never in one batch
+    with a call: that answers 404 "Session not found", run 3748), then put the mcp-session-id response
     header on every later request of that session (without it the app answers 404). Authenticate with
     an aw_ API key, or Bearer MCP_ACCESS_TOKEN for internal loopback calls.
+    Tools named emma_... (emma_create_landing_page, emma_find_leads and so on) exist only on this MCP server.
+    Emma's own chat agent doesn't have them, so in an agent-mode session the model correctly gets "Unknown
+    tool" (run 3742). Test them with tools/call on /mcp and an aw_ API key with the scope tools:execute.
     Zoma tool calls (POST /api/meta-toolkit/tools/<name>/call): the body is {"args": {...}} and every
     tool argument goes inside "args", `confirm` and `preview_token` included. An argument the tool lists
     also works next to "args"; when both have it, the one in "args" is used.

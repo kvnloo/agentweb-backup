@@ -162,6 +162,9 @@ const LINKEDIN_WRITES_DOC_SECTION = /<!-- zoma-linkedin-writes:start -->[\s\S]*?
 const LINKEDIN_WRITES_DOC_MARKERS = /<!-- zoma-linkedin-writes:(start|end) -->\n?/g;
 const LINKEDIN_DOC_SECTION = /<!-- zoma-linkedin:start -->[\s\S]*?<!-- zoma-linkedin:end -->\n?/g;
 const LINKEDIN_DOC_MARKERS = /<!-- zoma-linkedin:(start|end) -->\n?/g;
+/** The product catalogs section (between zoma-catalogs markers) is served unless the ZOMA_META_CATALOGS kill switch is off. */
+const CATALOGS_DOC_SECTION = /<!-- zoma-catalogs:start -->[\s\S]*?<!-- zoma-catalogs:end -->\n?/g;
+const CATALOGS_DOC_MARKERS = /<!-- zoma-catalogs:(start|end) -->\n?/g;
 const X_DOC_SECTION = /<!-- zoma-x:start -->[\s\S]*?<!-- zoma-x:end -->\n?/g;
 const X_DOC_MARKERS = /<!-- zoma-x:(start|end) -->\n?/g;
 const X_MEDIA_DOC_SECTION = /<!-- zoma-x-media:start -->[\s\S]*?<!-- zoma-x-media:end -->\n?/g;
@@ -181,8 +184,10 @@ export function zomaSkillDoc(
   youtube: boolean = youtubeAdsToolkitEnabled(),
   youtubeWrites: boolean = youtubeAdsWritesEnabled(),
   xMedia: boolean = xAdsMediaEnabled(),
+  catalogs: boolean = metaCatalogsOnForEveryone(),
 ): string {
-  const withXMedia = x && xMedia ? doc.replace(X_MEDIA_DOC_MARKERS, '') : doc.replace(X_MEDIA_DOC_SECTION, '');
+  const withCatalogs = doc.replace(catalogs ? CATALOGS_DOC_MARKERS : CATALOGS_DOC_SECTION, '');
+  const withXMedia = withCatalogs.replace(x && xMedia ? X_MEDIA_DOC_MARKERS : X_MEDIA_DOC_SECTION, '');
   const withX = (x ? withXMedia.replace(X_DOC_MARKERS, '') : withXMedia.replace(X_DOC_SECTION, ''))
     .replace(...(youtubeWrites ? [YOUTUBE_WRITES_DOC_MARKERS, ''] as const : [YOUTUBE_WRITES_DOC_SECTION, ''] as const))
     .replace(...(youtube && google ? [YOUTUBE_DOC_MARKERS, ''] as const : [YOUTUBE_DOC_SECTION, ''] as const));
@@ -325,12 +330,14 @@ function rpcError(res: Response, id: unknown, code: number, message: string, htt
 /**
  * ENG-3134: the result as text (Emma-app references rewritten for Zoma), then — on every response
  * except the friend path and zoma_status, which carry their own — one "Next step:" line.
+ * ENG-3805: that block starts with a line break, because some clients (Hermes, on a failed call) join the blocks with
+ * nothing between them, and a link at the end of the first one then ran into the words after it.
  */
 function toolResultContent(result: unknown, nextStep: string | null) {
   // The friend path is exactly its one sentence (zoma_status for a "just a friend" answer).
   const friend = (result as any)?.ads_experience === 'not_interested' && typeof (result as any)?.summary === 'string';
   const text = friend ? (result as any).summary : toZomaVoice(typeof result === 'string' ? result : JSON.stringify(result ?? null));
-  return [{ type: 'text', text }, ...(nextStep ? [{ type: 'text', text: `Next step: ${nextStep}` }] : [])];
+  return [{ type: 'text', text }, ...(nextStep ? [{ type: 'text', text: `\nNext step: ${nextStep}` }] : [])];
 }
 
 /**

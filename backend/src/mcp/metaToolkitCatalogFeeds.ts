@@ -368,7 +368,8 @@ export async function runMetaCatalogFeedTool(
       // blocks deleting a catalog with live product sets unless allow_delete_catalog_with_live_product_set.
       const [feeds, sets, campaigns, adsets] = await Promise.all([
         feedsOf(catalogId),
-        read(`${catalogId}/product_sets`, { fields: 'id,name', limit: '100' }),
+        // ENG-3932: every page, because Meta can name a next page that is empty; that is not "more than 100 product sets".
+        readAllPages(read, `${catalogId}/product_sets`, { fields: 'id,name', limit: '100' }),
         read(`${act}/campaigns`, { fields: 'id,name,status,effective_status,promoted_object', limit: IN_USE_SCAN_LIMIT }),
         read(`${act}/adsets`, { fields: 'id,name,status,effective_status,promoted_object', limit: IN_USE_SCAN_LIMIT }),
       ]);
@@ -378,18 +379,20 @@ export async function runMetaCatalogFeedTool(
         ...list(adsets).filter((a) => isActive(a) && setIds.has(String(a?.promoted_object?.product_set_id ?? ''))),
       ];
       const scanIncomplete = Boolean(campaigns?.paging?.next || adsets?.paging?.next || sets?.paging?.next);
+      // ENG-3816: the users found are not all of them, and the delete can't be undone.
+      const mayBeMore = scanIncomplete ? ' Not every campaign, ad set and product set was checked, so more can use it.' : '';
       if ((users.length || scanIncomplete) && confirmInUse !== true) {
         throw new MetaToolkitRefusal(users.length
-          ? `Catalog ${catalogId} is used by ${users.length} ACTIVE campaign(s) / ad set(s) of this account (${users.map((u) => `${u.name || u.id} [${u.id}]`).join(', ')}); deleting it stops their delivery. Nothing was changed. Pause them first, or repeat with confirm_in_use=true after the user explicitly accepts that.`
+          ? `Catalog ${catalogId} is used by ${users.length} ACTIVE campaign(s) / ad set(s) of this account (${users.map((u) => `${u.name || u.id} [${u.id}]`).join(', ')}); deleting it stops their delivery.${mayBeMore} Nothing was changed. Pause them first, or repeat with confirm_in_use=true after the user explicitly accepts that.`
           : `This account has more than ${IN_USE_SCAN_LIMIT} campaigns or ad sets, or the catalog has more than 100 product sets, so Zoma could not prove catalog ${catalogId} is unused. Nothing was changed. Repeat with confirm_in_use=true only after the user explicitly accepts that ACTIVE ads may stop delivering.`);
       }
       const preview = [
         PREVIEW_HEADER,
-        `Delete catalog ${catalogId} ("${catalog?.name ?? ''}", ${catalog?.product_count ?? 'unknown'} products, ${setIds.size} product set(s), ${feeds.length} feed(s)) from this business. This cannot be undone.`,
-        ...(confirmInUse === true ? [`confirm_in_use: ${users.length ? `${users.length} ACTIVE campaign(s) / ad set(s) of this account advertise from it and will stop delivering.` : 'Zoma could not prove the catalog is unused.'} Meta's own block on deleting a catalog with live product sets is lifted too, so ads in OTHER ad accounts of this business that use this catalog (Zoma did not check those) will also stop delivering.`] : []),
+        `Delete catalog ${catalogId} ("${catalog?.name ?? ''}", ${catalog?.product_count ?? 'unknown'} products, ${sets?.paging?.next ? 'at least ' : ''}${setIds.size} product set(s), ${feeds.length} feed(s)) from this business. This cannot be undone.`,
+        ...(confirmInUse === true ? [`confirm_in_use: ${users.length ? `${users.length} ACTIVE campaign(s) / ad set(s) of this account advertise from it and will stop delivering.${mayBeMore}` : 'Zoma could not prove the catalog is unused.'} Meta's own block on deleting a catalog with live product sets is lifted too, so ads in OTHER ad accounts of this business that use this catalog (Zoma did not check those) will also stop delivering.`] : []),
       ].join('\n');
       const params: Record<string, string> = confirmInUse === true ? { allow_delete_catalog_with_live_product_set: 'true' } : {};
-      return guarded({ catalogId, confirmInUse: confirmInUse === true, users: users.map((u) => String(u.id)).sort() }, preview, () => write('catalog delete', 'DELETE', catalogId, params, async () => {
+      return guarded({ catalogId, confirmInUse: confirmInUse === true, users: users.map((u) => String(u.id)).sort(), scanIncomplete: scanIncomplete || undefined }, preview, () => write('catalog delete', 'DELETE', catalogId, params, async () => {
         const after = await readBusinessCatalogs(read, accountId);
         return { ok: !after.catalogs.has(catalogId) };
       }, { id: catalogId }));

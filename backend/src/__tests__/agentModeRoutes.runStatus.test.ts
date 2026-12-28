@@ -5,7 +5,7 @@ jest.mock('../controllers/agentModeController', () => ({
 jest.mock('../services/chatbotService', () => ({ chatbotDb: {} }));
 jest.mock('../services/voiceService', () => ({ synthesizeSpeech: jest.fn() }));
 jest.mock('../services/db', () => ({ userDb: { getUserById: jest.fn() } }));
-jest.mock('../services/evaluationPolicy', () => ({ isEvaluationUser: () => false }));
+jest.mock('../services/evaluationPolicy', () => ({ ...jest.requireActual('../services/evaluationPolicy'), isEvaluationUser: () => false }));
 
 import express from 'express';
 import request from 'supertest';

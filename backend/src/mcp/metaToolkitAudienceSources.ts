@@ -78,8 +78,9 @@ const website: AudienceSource = {
       filters.push({ field: 'url', operator: 'i_contains', value: v });
     }
     if (source.event_name !== undefined) {
-      const v = String(source.event_name).trim();
-      if (!/^[A-Za-z0-9_]{1,100}$/.test(v)) throw new MetaToolkitRefusal('source.event_name must be a pixel event name such as Purchase or AddToCart.');
+      // ENG-3912: a pixel's own event can have any text as its name, e.g. "Schedule Demo". No line breaks or hidden characters, because the preview shows it, except the two joiners that Persian words and emoji need.
+      const v = typeof source.event_name === 'string' ? source.event_name.trim() : '';
+      if (!/^(?:[^\p{C}\p{Zl}\p{Zp}]|\u200c|\u200d){1,100}$/u.test(v)) throw new MetaToolkitRefusal('source.event_name must be a pixel event name such as Purchase or AddToCart.');
       filters.push({ field: 'event', operator: 'eq', value: v });
     }
     const rule = {
@@ -92,7 +93,7 @@ const website: AudienceSource = {
         }],
       },
     };
-    const what = filters.map((f) => (f.field === 'url' ? `URL contains "${f.value}"` : `event ${f.value}`)).join(' and ') || 'any page visit';
+    const what = filters.map((f) => (f.field === 'url' ? `URL contains "${f.value}"` : `event ${/^\w+$/.test(f.value) ? f.value : JSON.stringify(f.value)}`)).join(' and ') || 'any page visit';
     return {
       type: 'website',
       createParams: { rule: JSON.stringify(rule), prefill: true },
