@@ -1,0 +1,62 @@
+/**
+ * ENG-3942: what the ids in an ad set's targeting stand for, for the preview a person approves. Meta targets by the id; a name the agent
+ * sent beside it may belong to something else. Display only: never part of the preview token, and a failed read leaves the names out.
+ */
+type MetaGet = (path: string, params: Record<string, string>) => Promise<any>;
+
+/** More places than this (zip code lists can hold thousands) are counted, not named. */
+const MAX_PLACES = 200;
+const DETAIL_LISTS_WITHOUT_NAMES = ['custom_audiences', 'excluded_custom_audiences', 'connections', 'excluded_connections', 'friends_of_connections'];
+
+/** Geo lists by name, only entries with a key: {cities: ["2478130"]}. */
+function placeKeys(geo: any): Record<string, string[]> {
+  const lists = geo && typeof geo === 'object' ? Object.entries(geo).filter((e): e is [string, any[]] => Array.isArray(e[1])) : [];
+  return Object.fromEntries(lists.map(([list, items]) => [list, items.flatMap((x) => (x?.key !== undefined ? [String(x.key)] : []))] as const).filter(([, keys]) => keys.length));
+}
+
+/** Ids of interests, behaviors and the like in one or more {interests: [{id}], behaviors: [{id}]} specs. */
+const detailIds = (specs: any[]): string[] => [...new Set(specs.flatMap((spec) => (spec && typeof spec === 'object' ? Object.entries(spec) : []))
+  .flatMap(([list, items]) => (Array.isArray(items) && !DETAIL_LISTS_WITHOUT_NAMES.includes(list) ? items : []))
+  .map((x) => String(x?.id ?? x)).filter((id) => /^\d{6,}$/.test(id)))];
+
+const oneLine = (parts: unknown[]) => [...new Set(parts.filter(Boolean).map((p) => String(p).replace(/\s+/g, ' ').trim()))].join(', ');
+
+export async function metaTargetingNameLines(targeting: any, accountId: string, get: MetaGet): Promise<string[]> {
+  const places = async (label: string, geo: any): Promise<string[]> => {
+    const lists = placeKeys(geo);
+    const count = Object.values(lists).flat().length;
+    if (!count) return [];
+    if (count > MAX_PLACES) return [`${label}: ${count}, too many to name here`];
+    const found = (await get('search', { type: 'adgeolocationmeta', ...Object.fromEntries(Object.entries(lists).map(([list, keys]) => [list, JSON.stringify(keys)])) }))?.data;
+    if (!found || typeof found !== 'object') return [];
+    const name = (list: string, key: string) => {
+      const p = found[list]?.[key];
+      return `${oneLine([p?.name, p?.primary_city, p?.region, p?.country_name]) || 'no name at Meta'} (${key})`;
+    };
+    return [`${label}: ${Object.entries(lists).flatMap(([list, keys]) => keys.map((key) => name(list, key))).join('; ')}`];
+  };
+  const details = async (label: string, specs: any[]): Promise<string[]> => {
+    const ids = detailIds(specs);
+    if (!ids.length) return [];
+    const rows = (await get(`act_${accountId.replace(/^act_/, '')}/targetingvalidation`, { id_list: JSON.stringify(ids) }))?.data;
+    if (!Array.isArray(rows)) return [];
+    const names = new Map(rows.map((r: any) => [String(r?.id), oneLine([r?.name])]));
+    return [`${label}: ${ids.map((id) => `${names.get(id) || 'no name at Meta'} (${id})`).join('; ')}`];
+  };
+  const { flexible_spec: flexible, exclusions, geo_locations: geo, excluded_geo_locations: geoOut, ...top } = targeting && typeof targeting === 'object' ? targeting : {} as any;
+  const groups = await Promise.all([
+    places('Places', geo), places('Places left out', geoOut),
+    details('Interests and other details', [top, ...(Array.isArray(flexible) ? flexible : [])]), details('Interests and other details left out', [exclusions]),
+  ].map((group) => group.catch(() => [] as string[])));
+  const lines = groups.flat();
+  return lines.length ? [`What the ids in this targeting stand for, as Meta names them:\n${lines.map((l) => `- ${l}`).join('\n')}`] : [];
+}
+
+/** Its own short-lived client: with the toolkit's shared one, a rate limit on these optional reads would fail the whole preview. */
+export async function readMetaTargetingNames(userId: string, accountId: string, targeting: any): Promise<string[]> {
+  const { agentModeService } = await import('../services/agentModeService');
+  const axios = (await import('axios')).default;
+  const { accessToken } = await agentModeService.getToolkitMetaGraphCredentials(userId, accountId);
+  const http = axios.create({ timeout: 8_000, baseURL: `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}/` });
+  return metaTargetingNameLines(targeting, accountId, async (path, params) => (await http.get(path, { params: { ...params, access_token: accessToken } })).data);
+}
