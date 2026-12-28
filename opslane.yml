@@ -88,16 +88,19 @@ verify_setup:
     400, and /__twin/requests?contains=ad_studies still showed count 0. The app's answer is the proof.
     Revoked ad logins (needs_reconnect): the app marks a connection only on the platform's exact answer.
     Google Ads and LinkedIn Ads: to renew a login the app first reads its own client id from AWS Secrets
-    Manager (dev/AgentWeb/Google/Ads, dev/AgentWeb/LinkedIn/Ads). Here that read fails, so the platform is
-    never asked and the connection correctly stays connected (probably run 3522). The check needs that secret and a
+    Manager (dev/AgentWeb/Google/Ads, dev/AgentWeb/LinkedIn/Ads). For LinkedIn that read fails here, so the
+    platform is never asked and the connection correctly stays connected (probably run 3522). For Google it
+    returns placeholder values. The check needs the secret and a
     token endpoint that answers HTTP 400 {"error":"invalid_grant"}. Meta: the app asks GET /me again and
     marks only when that answer is code 190 with error_subcode 458, 460, 463 or 467. A twin rule
     {"error":"190"} sent no error_subcode (run 3519), so read the twin's body first. If you can't produce
     these answers, report the check as something you couldn't test, not as a problem in the app.
     Google Ads requests: the app reads its developer token from AWS Secrets Manager (dev/AgentWeb/Google/Ads)
-    before it sends or logs any Google Ads request. Here that read fails, so neither the request nor its
-    "[GoogleAds] callApi request" log line ever appears (probably run 3851). Report a check on what the app
-    sends to Google Ads as something you couldn't test, not as a problem in the app.
+    before it sends or logs any Google Ads request. .opslane/aws-local.cjs answers that read with placeholder
+    values, so each request now shows in the app log as "[GoogleAds] callApi request" with its URL and full
+    body, even when Google can't be reached. A step that needs Google's answer to an earlier request (an update
+    that first reads the campaign) is only sent when a stand-in answers that request. Without one, report the
+    later request as something you couldn't test, not as a problem in the app.
     Budget cuts from a Databricks client: a budget change gets an approval_code, not an approval link, only when the
     app can read a current budget of the same field and the new one is not above it. Without a current budget
     the change counts as one that can raise spend, so it gets the link. In run 3501 the twin's campaign "Spring
