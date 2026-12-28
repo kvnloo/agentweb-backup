@@ -88,6 +88,13 @@ describe('a Google budget change', () => {
     expect(JSON.stringify(body)).not.toMatch(/retryable|nothing was changed/);
     expect(body.next_step).toContain('Re-read the object');
     expect(recordWrite).toHaveBeenCalledWith(expect.objectContaining({ verification: 'UNCONFIRMED' }));
+    // ENG-3760: the same confirm again gets this answer; nothing is sent or recorded a second time.
+    const changes = () => sent.filter((s) => s.includes(':mutate')).length;
+    const again = await call('google_ads_write', confirm);
+    expect(again.body.result).toMatchObject({ verification: 'UNCONFIRMED', replayed: true });
+    expect(JSON.stringify(again.body)).not.toContain('retryable');
+    expect(changes()).toBe(1);
+    expect(recordWrite).toHaveBeenCalledTimes(1);
   });
 
   it('that Google refused for its limit is retryable, with the wait', async () => {
