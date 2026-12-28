@@ -26,3 +26,10 @@ export const googleAdsFailureReason = (error: unknown) => ({
   errorCode: googleAdsFailureCode(error),
   code: (error as { response?: { status?: number } } | null)?.response?.status,
 });
+
+/** Google's own sentence about its rate limit ("Too many requests. Retry in 30 seconds."), or ''. */
+export function googleAdsLimitText(error: unknown): string {
+  const details = (error as { response?: { data?: { error?: { details?: unknown } } } } | null)?.response?.data?.error?.details;
+  const message = Array.isArray(details) ? details.flatMap((d: { errors?: unknown } | null) => (Array.isArray(d?.errors) ? d.errors : []))[0]?.message : undefined;
+  return typeof message === 'string' ? message.slice(0, 300) : '';
+}

@@ -828,7 +828,7 @@ export async function executeXAdsWrite(
     }
     if (cardUri) {
       throw new MetaToolkitRefusal(`X rejected the post, so no post was created: ${(error as Error).message}. `
-        + `An unused website card (${cardUri}) was created; it shows nowhere and spends nothing.`, xAdsFailureReason(error));
+        + `An unused website card (${cardUri}) was created; it shows nowhere and spends nothing.`, { ...xAdsFailureReason(error), partial: true });
     }
     throw new MetaToolkitRefusal(`X rejected the change, so nothing was changed: ${(error as Error).message}`, xAdsFailureReason(error));
   }
@@ -1194,7 +1194,7 @@ async function uploadXMedia(
         };
       }
       throw new MetaToolkitRefusal(`X processed the ${noun} as media_key ${mediaKey} but would not add it to the account media library: ${(error as Error).message}. `
-        + `Nothing needs uploading again; re-check later with ${recheck(mediaKey)}.`, xAdsFailureReason(error));
+        + `Nothing needs uploading again; re-check later with ${recheck(mediaKey)}.`, { ...xAdsFailureReason(error), partial: true });
     }
   }
 
