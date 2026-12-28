@@ -34,6 +34,7 @@
  * refused, not rounded) and echoed as both.
  */
 import { trackingMessageForZoma, ZOMA_NO_TRACKING_OVERRIDE } from '../services/googleAdsTrackingPreflight';
+import { watchChanges } from '../utils/acceptedChange';
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, SPEND_CEILING_RAISE_PATH, type MetaSpendCeilingPolicy, type MetaSpendCeilingVerdict } from '../services/agentMode/metaSpendCeiling';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
@@ -1415,7 +1416,7 @@ export async function executeGoogleToolkitWrite(
   }
 
   // A throw after the token was consumed is treated like a transport failure: outcome unknown.
-  const result = await dispatchOnce(deps, userId, validated.dispatchArgs);
+  const { result, accepted } = await watchChanges(async (isAccepted) => ({ result: await dispatchOnce(deps, userId, validated.dispatchArgs), accepted: isAccepted() }));
   const objectId = validated.target?.resourceName ?? validated.keywordList?.resourceName ?? null;
   if (result?.success === false && result?.errorType === 'unsupported_field') {
     // ENG-592: Google accepted the mutate but read-back shows it unchanged. Never success.
@@ -1424,7 +1425,8 @@ export async function executeGoogleToolkitWrite(
       message: String(result.error ?? 'Google accepted the change but read-back shows it did not apply.'),
     };
   }
-  if (result?.success !== true && outcomeUnknown(result)) {
+  // ENG-3449: Google accepted the change and a step after it failed (its read-back hit the rate limit), so it is not a refusal.
+  if (result?.success !== true && (accepted || outcomeUnknown(result))) {
     // The request may have reached Google and been applied (e.g. a timeout after Google
     // committed). "Did not apply" here invites a retry that double-applies a CREATE, so this
     // is UNCONFIRMED, metered as a write, with the current state read back when we can.
@@ -1436,7 +1438,9 @@ export async function executeGoogleToolkitWrite(
       id: objectId,
       status: readBack?.status ?? null,
       ...(Number.isFinite(readBack?.amountMicros) ? { amount_micros: readBack.amountMicros, amount: formatMicros(readBack.amountMicros, currency) } : {}),
-      message: `UNCONFIRMED: the ${action} ${entity} request failed without a definite answer from Google Ads (${String(result?.error ?? 'unknown error')}), so it may or may not have been applied. `
+      message: (accepted
+        ? `UNCONFIRMED: Google Ads accepted the ${action} ${entity}, but checking the result failed (${String(result?.error ?? 'unknown error')}). It was probably applied. `
+        : `UNCONFIRMED: the ${action} ${entity} request failed without a definite answer from Google Ads (${String(result?.error ?? 'unknown error')}), so it may or may not have been applied. `)
         + (validated.target
           ? `Do not retry blindly — check the current ${entity} state first${readBack ? ' (read back above)' : ''}.`
           : `Do not retry blindly — list the ${PLURAL[entity] ?? `${entity.toLowerCase()}s`} first to check whether ${what}.`),

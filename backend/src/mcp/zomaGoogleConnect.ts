@@ -7,7 +7,8 @@
  * page, and every end state points back to the agent.
  *
  * The signed state is a bearer link (15 minutes, not bound to a browser), like the Meta connect link: whoever
- * completes consent with it connects THEIR Google account to that user. It is minted for the user's own agent;
+ * completes consent with it connects THEIR Google account to that user. So nothing is connected before a page has
+ * named that Zoma account and the person clicked Connect (ENG-3808). It is minted for the user's own agent;
  * these pages re-issue it only within an hour of that first link (ENG-2840, zomaSetupLinks.ts).
  *
  * Connecting is read-only toward Google: it lists accounts and stores a connected_accounts row. It
@@ -29,6 +30,7 @@ import {
 } from './zomaSetupLinks';
 import { ZOMA_GOOGLE_NEW_ACCOUNT_STEPS } from './zomaAdsExperience';
 import { ZOMA_AGENT_CONTINUES, ZOMA_BACK_TO_AGENT, type BrowserStep } from './zomaDeviceFlow';
+import { confirmConnectStep, NO_ACCOUNT_EMAIL, zomaAccountEmail, zomaUserEmail } from './zomaConnectConfirm';
 import { clearZomaConnectFailure, defaultZomaConnectFailureStore, isSpentAuthorizationCode, noteZomaConnectFailure, type ZomaConnectFailureStore } from './zomaConnectFailure';
 import { logZomaSetup } from './zomaSetupLog';
 import { googleToolkitEnabled } from './zomaToolDefinitions';
@@ -45,6 +47,8 @@ export interface ZomaGoogleDeps {
   connect: (userId: string, tokenSessionId: string, customerIds: string[]) => Promise<GoogleAdsConnectResult>;
   /** A connect link; `chainIat` is passed when one of these pages re-issues it. */
   mintLink: (userId: string, chainIat?: number) => Promise<string>;
+  /** The Zoma login's email, to show whose account is being connected; undefined when unknown. */
+  getUserEmail?: (userId: string) => Promise<string | undefined>;
   /** ZOMA_GOOGLE_ENABLED; defaults to googleToolkitEnabled(). Off: these pages are not offered. */
   enabled?: () => boolean;
   /** Where a failed connect is recorded for the waiting agent (zoma_status). Absent: not recorded. */
@@ -67,6 +71,7 @@ export const defaultZomaGoogleDeps: ZomaGoogleDeps = {
     (await import('../services/googleAdsOAuthFinalize')).connectGoogleAdsAccounts({ userId, tokenSessionId, customerIds }),
   mintLink: async (userId, chainIat) =>
     (await import('../services/googleAdsConnectUrl')).buildGoogleAdsConnectUrl(userId, zomaMcpStateClaims('google_ads', chainIat)),
+  getUserEmail: zomaUserEmail,
   connectFailures: defaultZomaConnectFailureStore,
 };
 
@@ -211,6 +216,14 @@ export async function completeGoogleConnect(
     });
   }
 
+  // Whose account this connects must be nameable on the confirm page. Without an email it cannot be, so do not proceed
+  // (and do not exchange the OAuth code).
+  const email = await zomaAccountEmail(userId, deps.getUserEmail);
+  if (!email) {
+    logZomaSetup({ userId, step: 'google_callback', outcome: 'rejected', reason: 'no_account_email' });
+    return failedPage(userId, chainIat, deps, { status: 502, title: 'Google Ads not connected', message: NO_ACCOUNT_EMAIL });
+  }
+
   let result: GoogleAdsFinalizeResult;
   try {
     result = await deps.finalize(userId, params.code);
@@ -241,29 +254,24 @@ export async function completeGoogleConnect(
   const leaves = result.connectableLeaves;
   if (leaves.length === 0) return noConnectableAccountPage(userId, chainIat, result, deps);
   logZomaSetup({ userId, step: 'google_callback', outcome: 'ok', reason: `${leaves.length}_ad_accounts` });
-  if (leaves.length === 1) return connectAccounts(userId, chainIat, result.tokenSessionId, [leaves[0].customerId], deps);
-
+  // Never connect on arrival, not even a single account: see zomaConnectConfirm.ts.
   const googleAccounts = leaves.map((l) => ({ customer_id: l.customerId, name: l.name, currency: l.currency }));
   const token = deps.links.sign(
     { purpose: 'pick_google_account', zoma: ZOMA_MCP_SETUP, uid: userId, chainIat, tokenSessionId: result.tokenSessionId, googleAccounts },
     600, // the parked token session lives 10 minutes
   );
-  return picker(token, googleAccounts);
+  return picker(token, googleAccounts, email);
 }
 
-const PICK_MESSAGE = 'Pick the Google Ads account(s) Zoma should manage.';
-const PICK_NOTE = 'Choosing one only connects it — nothing is created or changed in it.';
-
-function picker(token: string, accounts: Array<{ customer_id: string; name: string; currency: string }>, problem?: string): BrowserStep {
-  return {
-    kind: 'pick_account',
+function picker(token: string, accounts: Array<{ customer_id: string; name: string; currency: string }>, zomaAccount: string, problem?: string): BrowserStep {
+  return confirmConnectStep({
+    platform: 'Google',
     action: ZOMA_GOOGLE_SELECT_PATH,
     token,
     accounts: accounts.map((a) => ({ account_id: a.customer_id, name: a.name, currency: a.currency })),
-    message: problem ?? PICK_MESSAGE,
-    ...(problem ? { alert: true } : {}),
-    note: PICK_NOTE,
-  };
+    zomaAccount,
+    problem,
+  });
 }
 
 async function connectAccounts(userId: string, chainIat: number | undefined, tokenSessionId: string, customerIds: string[], deps: ZomaGoogleDeps): Promise<BrowserStep> {
@@ -299,6 +307,10 @@ export async function selectGoogleAccounts(
   }
   const wanted = new Set((Array.isArray(params.account_id) ? params.account_id : [params.account_id]).filter((v): v is string => typeof v === 'string'));
   const chosen = claims.googleAccounts.filter((a) => wanted.has(a.customer_id));
-  if (chosen.length === 0) return picker(params.t as string, claims.googleAccounts, 'Choose at least one Google Ads account.');
+  if (chosen.length === 0) {
+    const email = await zomaAccountEmail(claims.uid, deps.getUserEmail);
+    if (!email) return { ...EXPIRED, message: `This page has expired.\n\n${ZOMA_BACK_TO_AGENT}` };
+    return picker(params.t as string, claims.googleAccounts, email, 'Choose at least one Google Ads account.');
+  }
   return connectAccounts(claims.uid, zomaChainIat(claims), claims.tokenSessionId, chosen.map((a) => a.customer_id), deps);
 }
