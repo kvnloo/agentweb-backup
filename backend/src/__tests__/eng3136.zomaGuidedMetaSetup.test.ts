@@ -103,6 +103,17 @@ beforeEach(() => {
 });
 
 
+/** What the person does on the page that names the Zoma account: Connect, with every offered ad account ticked. */
+const connectOn = (page: request.Response) => {
+  expect(page.text).toContain('<h1>Connect Meta Ads</h1>');
+  expect(page.text).toContain('<p class="account">nikhil@gmail.com</p>');
+  expect(connectMetaAdAccounts).not.toHaveBeenCalled();
+  return request(app).post('/api/zoma/meta/select').type('form').send({
+    t: /name="t" value="([^"]+)"/.exec(page.text)![1],
+    account_id: [...page.text.matchAll(/name="account_id" value="([^"]+)"/g)].map((m) => m[1]),
+  });
+};
+
 const metaState = async (adsExperience: string) => {
   const res = await call('zoma_status', { ads_experience: adsExperience }).expect(200);
   const status = JSON.parse(texts(res)[0]);
@@ -173,7 +184,7 @@ describe('ENG-3136 guided Meta ad-account setup', () => {
       adAccounts: [{ account_id: '111', name: 'Phoenix Shop', currency: 'USD', account_status: 1 }],
     });
     const retryState = new URL(again.meta.link).searchParams.get('state')!;
-    const ok = await request(app).get('/api/zoma/meta/callback').query({ code: 'c2', state: retryState }).expect(200);
+    const ok = await connectOn(await request(app).get('/api/zoma/meta/callback').query({ code: 'c2', state: retryState }).expect(200)).expect(200);
     expect(ok.text).toContain('Meta connected');
     const done = JSON.parse(texts(await call('zoma_status').expect(200))[0]);
     expect(done.meta.ready).toBe(true);
@@ -220,7 +231,7 @@ describe('ENG-3136 clickable provider links on Zoma pages', () => {
     connectMetaAdAccounts.mockImplementation(async () => {
       accounts = [{ ...metaAccount, config: { ...metaAccount.config, has_meta_pages: false, meta_page_count: 0 } }];
     });
-    const res = await request(app).get('/api/zoma/meta/callback').query({ code: 'c', state }).expect(200);
+    const res = await connectOn(await request(app).get('/api/zoma/meta/callback').query({ code: 'c', state }).expect(200)).expect(200);
     expect(res.text).toContain('One more step: your Facebook Page');
     expect(res.text).toContain('<a href="https://www.facebook.com/pages/create" target="_blank" rel="noopener noreferrer">');
     expect(res.text).toContain('Reconnect Meta');
