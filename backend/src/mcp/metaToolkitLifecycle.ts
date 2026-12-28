@@ -24,13 +24,14 @@ import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '..
 import type { LifecycleEntity, MetaCopyOptions, MetaGraphContext, MetaNodeState } from '../services/agentMode/metaToolkitLifecycleGraph';
 import { isMetaOutcomeUnknown, unansweredChangeReason } from '../utils/metaErrorDetail';
 import { redactMetaToken } from '../utils/metaReadErrorClass';
+import { metaToolkitLimit } from '../utils/metaToolkitBackoff';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { assertAdsManagementGranted } from './metaToolkitWrites';
 import { LIFECYCLE_WRITE_ACTIONS } from './metaToolkitWriteSurface';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
-  consumePreviewToken, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
+  consumeToken, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
 } from './zomaWriteGuard';
 
 type LifecycleAction = (typeof LIFECYCLE_WRITE_ACTIONS)[number];
@@ -229,10 +230,15 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
   const now = deps.now();
   const secret = deps.secret();
   const spendLine = spend === null ? '' : `Spend in the last 24 hours: ${spend.toFixed(2)} (account currency).`;
+  // ENG-3595: an archived object can only be renamed or deleted, so archiving is as final as deleting.
+  // https://developers.facebook.com/docs/marketing-api/best-practices/storing_adobjects
+  // effective_status covers an ad set or ad whose parent is archived or deleted: pausing can't keep it usable either.
+  const final = [node.status, node.effective_status].some((s) => s === 'ARCHIVED' || s === 'DELETED');
+  const pauseInstead = final ? '' : ` If the user may want to run it again, ${node.status === 'PAUSED' ? 'leave it paused' : 'pause it'} instead.`;
   const previewText = [
     'PREVIEW — nothing has changed yet.',
-    action === 'ARCHIVE' ? `Archive ${describe(entity, node)}. Delivery stops; Meta keeps it and its history (it can no longer be edited, only viewed).` : '',
-    action === 'DELETE' ? `DELETE ${describe(entity, node)}. This cannot be undone: it stops delivery and can never run again. Archive instead if the user may want it back.` : '',
+    action === 'ARCHIVE' ? `Archive ${describe(entity, node)}. This cannot be undone: it stops delivery and can never run again. Meta keeps it and its history.${pauseInstead}` : '',
+    action === 'DELETE' ? `DELETE ${describe(entity, node)}. This cannot be undone: it stops delivery and can never run again.${pauseInstead}` : '',
     action === 'COPY'
       ? `Copy ${describe(entity, node)}${destination ? ` into ${opts.campaign_id ? 'campaign' : 'ad set'} ${destination.name ? `"${destination.name}" ` : ''}(id ${destination.id})` : ''}${opts.deep_copy ? ', including its ad sets and ads' : ''}.`
       : '',
@@ -263,7 +269,7 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
       note: 'The confirmation did not match a current preview (missing, expired, or the arguments or Meta state changed). Nothing was sent. Show this new preview and get approval again.',
     };
   }
-  if (!consumePreviewToken(deps.consumedTokens, previewToken, now)) {
+  if (!(await consumeToken(deps.consumedTokens, previewToken, now))) {
     throw new MetaToolkitRefusal('This preview_token was already used. Run a new preview for another change.');
   }
 
@@ -293,8 +299,10 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
       readFailed = true;
     }
   }
-  // Meta refused it, or the read-back shows nothing changed: a definite failure.
-  const unchanged = action === 'COPY' ? !readId && metaRefused : !!readBack && readBack.status === node.status;
+  // Meta refused it, or the read-back shows nothing changed: a definite failure. The rate limit that refuses an ARCHIVE or
+  // DELETE also stops the read-back, so there the refusal is the evidence (ENG-3674).
+  const unchanged = action === 'COPY' ? !readId && metaRefused
+    : readBack ? readBack.status === node.status : metaRefused && !!metaToolkitLimit();
   if (applyError && unchanged) {
     return { status: 'FAILED', success: false, message: `Meta refused the ${action}: ${applyError}. Nothing was changed.`, ...reason };
   }

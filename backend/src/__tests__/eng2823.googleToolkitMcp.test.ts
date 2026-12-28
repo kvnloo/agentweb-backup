@@ -180,7 +180,8 @@ describe('ENG-2823 Google Ads toolkit over MCP JSON-RPC (Google faked at HTTP)',
     expect(mockRecordWrite).toHaveBeenCalledWith(expect.objectContaining({ platform: 'google_ads', verification: 'CONFIRMED', entityType: 'BUDGET', action: 'UPDATE' }));
 
     const replay = await call('call_google_ads_api', { ...args, confirm: true, preview_token: preview.result.preview_token });
-    expect(replay.result.status).toBe('PREVIEW_MISMATCH');
+    // ENG-3760: a repeated confirm gets the first answer; still only one mutate.
+    expect(replay.result).toMatchObject({ replayed: true, verification: 'CONFIRMED' });
     expect(mutates()).toHaveLength(1);
   });
 

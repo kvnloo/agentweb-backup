@@ -24,22 +24,47 @@ const MAX_TITLE = 120;
 const MAX_LABEL = 40;
 // Capped so a full review still fits in the approval link (zomaDatabricksApproval.ts).
 const MAX_VALUE = 160;
-const MAX_ROWS = 10;
-const MAX_NOTES = 3;
-const MAX_NOTE = 220;
+const MAX_NOTE = 350;
+const MAX_ROWS_BYTES = 2800;
+const MAX_NOTES_BYTES = 1000;
 
 const cut = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1).trimEnd()}…` : s);
 const clean = (s: unknown) => (typeof s === 'string' ? s.replace(/\s+/g, ' ').trim() : '');
+
+/**
+ * The items that fit in `max` bytes of the approval link, in their own order. When some don't fit, they are kept in the order
+ * `rank` gives (lowest first) and `more` says how many are missing, so nothing is left out without a word.
+ */
+function fit<T>(items: T[], max: number, rank: (item: T, i: number) => number, more: (missing: number) => T): T[] {
+  const size = (item: T) => Buffer.byteLength(JSON.stringify(item)) + 1;
+  if (items.reduce((sum, item) => sum + size(item), 0) <= max) return items;
+  let left = max - size(more(items.length));
+  const kept = items
+    .map((item, i) => ({ item, i, rank: rank(item, i) }))
+    .sort((a, b) => a.rank - b.rank || a.i - b.i)
+    .filter(({ item }) => size(item) <= left && ((left -= size(item)), true))
+    .sort((a, b) => a.i - b.i);
+  return [...kept.map(({ item }) => item), more(items.length - kept.length)];
+}
+
+/** What a person must see before approving: the item, the money, who it reaches and whether it runs. */
+const KEY_ROW = /budget|spend|limit|bid|cost|target|location|status/i;
 
 /** A review with every part trimmed and capped (it travels inside the approval link). */
 export function changeReview(title: string, rows: ChangeReviewRow[], notes: string[] = []): ChangeReview {
   return {
     title: cut(clean(title) || 'Change your ads', MAX_TITLE),
-    rows: rows
-      .map((r) => ({ label: cut(clean(r.label), MAX_LABEL), value: cut(clean(r.value), MAX_VALUE) }))
-      .filter((r) => r.label && r.value)
-      .slice(0, MAX_ROWS),
-    notes: notes.map((n) => cut(clean(n), MAX_NOTE)).filter(Boolean).slice(0, MAX_NOTES),
+    rows: fit(
+      rows.map((r) => ({ label: cut(clean(r.label), MAX_LABEL), value: cut(clean(r.value), MAX_VALUE) })).filter((r) => r.label && r.value),
+      MAX_ROWS_BYTES, (r, i) => (i < 2 || KEY_ROW.test(r.label) ? 0 : 1),
+      (n) => ({ label: 'More', value: `${n} more setting${n === 1 ? ' is' : 's are'} not shown here` }),
+    ),
+    // The first note, then from the last one up: a list of campaigns ends with what they can spend together.
+    notes: fit(
+      notes.map((n) => cut(clean(n), MAX_NOTE)).filter(Boolean),
+      MAX_NOTES_BYTES, (_n, i) => (i === 0 ? -Infinity : -i),
+      (n) => `${n} more line${n === 1 ? ' is' : 's are'} not shown here. Ask your assistant for the full preview.`,
+    ),
   };
 }
 
@@ -153,6 +178,88 @@ function plain(v: unknown): string {
   return typeof v === 'object' ? 'set' : String(v);
 }
 
+/** How each kind of place is named when Meta was given only its key. */
+const PLACE_NOUN: Record<string, string> = {
+  countries: 'country', country_groups: 'country group', regions: 'region', cities: 'city', zips: 'zip', geo_markets: 'market', places: 'place', custom_locations: 'pin',
+};
+const PLACE_KEYS = Object.keys(PLACE_NOUN);
+const MAX_LISTED = 6;
+/** Room for "; also set, not shown here: 12 settings" in a targeting row. */
+const HIDDEN_ROOM = 42;
+/** Leaving out where the ads run is worse than leaving out any number of other settings. */
+const PLACES_HIDDEN = 100;
+
+/** "Austin within 50 miles", "city 777934 within 50 miles" or "pin 30.2, -97.7": one place, always with its radius. */
+function placeText(v: any, noun: string): string {
+  if (typeof v !== 'object' || v === null) return clean(String(v ?? '')) || `unnamed ${noun}`;
+  const id = v.address_string ?? v.key ?? (v.latitude !== undefined && v.longitude !== undefined ? `${v.latitude}, ${v.longitude}` : undefined);
+  const name = clean(v.name) || (id === undefined ? `unnamed ${noun}` : `${noun} ${clean(String(id))}`);
+  if (v.radius === undefined) return name;
+  return `${name} within ${clean(`${v.radius} ${v.distance_unit ? `${v.distance_unit}${Number(v.radius) === 1 ? '' : 's'}` : ''}`)}`;
+}
+
+/** "US, CA and 3 more" from a Meta geo object, naming at most `listed` places of each kind. */
+function placesText(geo: any, listed: number): string {
+  return PLACE_KEYS.filter((k) => Array.isArray(geo?.[k]) && geo[k].length).map((k) => {
+    const names = geo[k].map((v: any) => placeText(v, PLACE_NOUN[k]));
+    return names.length > listed ? `${names.slice(0, listed).join(', ')} and ${names.length - listed} more` : names.join(', ');
+  }).join(', ');
+}
+
+/**
+ * ENG-3720: who a Meta targeting reaches, in one row of at most `max` characters. Every setting that is not
+ * described, or doesn't fit, is named or counted as not shown, so the row never looks complete when it isn't.
+ * When everything doesn't fit, fewer places are named ("and 3 more") before a whole setting is left out.
+ */
+export function targetingText(targeting: any, max = MAX_VALUE): string {
+  // Text, a number or a filled list is not a targeting we can describe; '', null, [] and {} are really empty.
+  if (targeting && (typeof targeting !== 'object' || (Array.isArray(targeting) && targeting.length))) return 'not shown here: targeting';
+  let best = targetingRow(targeting, max, MAX_LISTED);
+  for (let listed = MAX_LISTED - 1; listed > 0 && best.hidden; listed -= 1) {
+    const row = targetingRow(targeting, max, listed);
+    if (row.hidden < best.hidden) best = row;
+  }
+  return best.text;
+}
+
+/** The row with at most `listed` places of each kind, and how much it leaves out: one per setting, PLACES_HIDDEN more for the places. */
+function targetingRow(targeting: any, max: number, listed: number): { text: string; hidden: number } {
+  const t = targeting && typeof targeting === 'object' && !Array.isArray(targeting) ? targeting : {};
+  const count = (v: unknown, what: string) => (Array.isArray(v) && v.length ? `${v.length} ${what} audience${v.length > 1 ? 's' : ''}` : '');
+  const geoRest = (geo: any) => Object.keys(geo ?? {}).filter((k) => !PLACE_KEYS.includes(k));
+  const ages = t.age_min !== undefined && t.age_max !== undefined ? `ages ${t.age_min} to ${t.age_max}`
+    : t.age_min !== undefined ? `ages ${t.age_min} and up` : t.age_max !== undefined ? `ages up to ${t.age_max}` : '';
+  const genders = Array.isArray(t.genders) ? [t.genders.includes(1) && 'men', t.genders.includes(2) && 'women'].filter(Boolean).join(' and ') : '';
+  const described: Array<[string, string, string[]]> = [
+    ['places', placesText(t.geo_locations, listed), ['geo_locations']],
+    ['left-out places', placesText(t.excluded_geo_locations, listed) && `not in ${placesText(t.excluded_geo_locations, listed)}`, ['excluded_geo_locations']],
+    ['ages', ages, ['age_min', 'age_max']],
+    ['genders', genders, ['genders']],
+    ['included audiences', count(t.custom_audiences, 'included'), ['custom_audiences']],
+    ['excluded audiences', count(t.excluded_custom_audiences, 'excluded'), ['excluded_custom_audiences']],
+    ['placements', Array.isArray(t.publisher_platforms) && t.publisher_platforms.length ? `on ${t.publisher_platforms.join(', ')}` : '', ['publisher_platforms']],
+  ];
+  let text = '';
+  const hidden: string[] = [];
+  const known = new Set<string>();
+  for (const [name, value, keys] of described) {
+    if (!value) continue;
+    keys.forEach((k) => known.add(k));
+    const next = text ? `${text}; ${value}` : value;
+    if (next.length <= max - HIDDEN_ROOM) text = next;
+    else hidden.push(name);
+  }
+  hidden.push(
+    ...[...geoRest(t.geo_locations), ...geoRest(t.excluded_geo_locations), ...Object.keys(t).filter((k) => !known.has(k) && t[k] !== undefined)]
+      .map((k) => clean(k.replace(/_/g, ' '))),
+  );
+  const names = [...new Set(hidden)];
+  if (!names.length) return { text: text || 'nothing set', hidden: 0 };
+  const lead = text ? `${text}; also set, not shown here: ` : 'not shown here: ';
+  const named = `${lead}${names.join(', ')}`;
+  return { text: named.length <= max ? named : `${lead}${names.length} setting${names.length > 1 ? 's' : ''}`, hidden: names.length + (names.includes('places') ? PLACES_HIDDEN : 0) };
+}
+
 export interface MetaChangeReviewInput {
   entity: string;
   action: string;
@@ -179,7 +286,8 @@ export function metaChangeReview(input: MetaChangeReviewInput): ChangeReview {
   const money = (minor: unknown) => (minor === undefined || minor === null || minor === '' ? 'not set' : formatMetaMinor(minor, currency) ?? `${minor} (minor units)`);
 
   const changed = Object.keys(input.params)
-    .filter((k) => input.params[k] !== undefined && k !== 'status')
+    // A new item's name is already the first row.
+    .filter((k) => input.params[k] !== undefined && k !== 'status' && !(k === 'name' && action === 'CREATE'))
     .map((k) => (k === 'budget_amount' ? 'daily_budget' : k));
 
   const rows: ChangeReviewRow[] = [];
@@ -201,8 +309,9 @@ export function metaChangeReview(input: MetaChangeReviewInput): ChangeReview {
         if (changed.length === 1) direction = delta > 0 ? 'raise' : 'lower';
       }
       rows.push({ label, value });
-    } else if (field === 'targeting' && action === 'UPDATE') {
-      rows.push({ label, value: 'Replaced with the new targeting' });
+    } else if (field === 'targeting') {
+      const lead = action === 'UPDATE' ? 'Replaced with: ' : '';
+      rows.push({ label, value: lead + targetingText(input.params.targeting, MAX_VALUE - lead.length) });
     } else if (action === 'UPDATE') {
       rows.push({ label, value: `${prior ? plain(prior[field]) : 'current value unknown'} → ${plain(input.params[field])}` });
     } else {
@@ -239,7 +348,7 @@ export function metaChangeReview(input: MetaChangeReviewInput): ChangeReview {
           ? `Change the ${(META_LABEL[moneyField] ?? humanField(moneyField)).toLowerCase()}`
           : `Change this ${noun}`
     : action === 'CREATE'
-      ? `Create a ${noun}`
+      ? `Create ${/^[aeiou]/.test(noun) ? 'an' : 'a'} ${noun}`
       : `${action.charAt(0)}${action.slice(1).toLowerCase().replace(/_/g, ' ')} ${noun}`;
 
   return changeReview(title, rows, input.notes ?? []);
