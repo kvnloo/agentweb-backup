@@ -39,9 +39,10 @@ const RANGE = { start: '2026-11-16T16:00:00.000Z', end: '2026-11-23T16:00:00.000
 const usage: McpUserUsage = { start: RANGE.start, end: RANGE.end, toolCalls: 9, writes: { total: 0, confirmed: 0, mismatch: 0, unconfirmed: 0 }, recentWrites: [] } as any;
 const NO_ACCOUNT = 'No ad account is connected to Zoma yet';
 
+/** No currency: X's account list names none, so none is stored. X gives it per campaign. */
 const xAccount = (id: string, extra: any = {}) => ({
   platform: 'x_ads', account_id: id, account_name: `X ${id}`, userId: 'u1',
-  config: { ad_account_id: id, access_token: `enc-token-${id}`, access_token_secret: `enc-secret-${id}`, currency: 'usd', ...extra },
+  config: { ad_account_id: id, access_token: `enc-token-${id}`, access_token_secret: `enc-secret-${id}`, ...extra },
 });
 /** One entity's stats row, as X returns it. */
 const entity = (id: string, metrics: any) => ({ id, id_data: [{ segment: null, metrics }] });
@@ -61,8 +62,8 @@ const PLACEMENTS = ['ALL_ON_TWITTER', 'SPOTLIGHT', 'TREND'];
  * X answering for an account with these campaigns (id -> spend micros per day). Every stats call returns the ids
  * it was asked for; a campaign has numbers only in the placement it served in (ALL_ON_TWITTER unless said).
  */
-const xAnswers = (campaigns: Array<{ id: string; name?: string; micro: number; placement?: string }>) => async (o: any) => {
-  if (isCampaignList(o)) return { data: campaigns.map(({ id, name }) => ({ id, name })), next_cursor: null };
+const xAnswers = (campaigns: Array<{ id: string; name?: string; micro: number; placement?: string; currency?: string | null }>) => async (o: any) => {
+  if (isCampaignList(o)) return { data: campaigns.map(({ id, name, currency = 'USD' }) => ({ id, name, currency })), next_cursor: null };
   return {
     data: (o.query.entity_ids as string[]).map((id) => {
       const c = campaigns.find((x) => x.id === id)!;
@@ -247,6 +248,44 @@ describe('getAdsWeeks: X Ads', () => {
     const weeks = await read();
     expect(weeks).toHaveLength(1);
     expect(weeks[0]).toMatchObject({ platform: 'x_ads', status: 'delivered', ads: { currency: 'USD', spend: 7, impressions: 700, conversions: 7, previous: { spend: 14, impressions: 1400, clicks: 28, conversions: 7 } } });
+  });
+
+  describe('the currency comes from the campaigns', () => {
+    /** Each account's campaigns: [currency, spend micros a day]. A stopped account ran only last week. */
+    const readAccounts = async (byAccount: Record<string, Array<[string | null, number]>>, stopped: string[] = []) => {
+      accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue(Object.keys(byAccount).map((id) => xAccount(id, { currency: 'USD' })));
+      mockRequest.mockImplementation(async (o: any) => {
+        const id = String(o.path).split('/').find((p) => p in byAccount)!;
+        const answer = await xAnswers(byAccount[id].map(([currency, micro], i) => ({ id: `${id}${i}`, name: `${id}${i}`, micro, currency })))(o);
+        if (isCampaignList(o) || !stopped.includes(id) || o.query.start_time < '2026-11-15') return answer;
+        return { data: (o.query.entity_ids as string[]).map(nothing) };
+      });
+      return (await read())[0] as any;
+    };
+
+    it.each<[string, Record<string, Array<[string | null, number]>>, any]>([
+      ['same currency: added together', { a: [['USD', 1e6]], b: [['usd', 1e6]] }, { currency: 'USD', spend: 14 }],
+      ['different currencies: not added, whatever is stored', { a: [['EUR', 1e6]], b: [['USD', 2e6]] }, { currency: 'EUR', spend: 7, notIncluded: 1 }],
+      ['unknown and known: not added', { a: [['USD', 1e6]], b: [[null, 1e6]] }, { currency: 'USD', spend: 7, notIncluded: 1 }],
+      ['two unknown: not added', { a: [[null, 1e6]], b: [[null, 1e6]] }, { spend: 7, notIncluded: 1 }],
+      ['a campaign without spend does not decide it', { a: [['EUR', 1e6], ['USD', 0]] }, { currency: 'EUR', spend: 7 }],
+      ['known and unknown in one account: unknown', { a: [['USD', 1e6], [null, 1e6]] }, { currency: undefined, spend: 14 }],
+    ])('%s', async (_what, byAccount, ads) => {
+      const week = await readAccounts(byAccount);
+      expect(week.status).toBe('delivered');
+      for (const [key, value] of Object.entries(ads)) expect(week.ads[key]).toEqual(value);
+    });
+
+    it('one account that spent in two currencies has no total, so it is not read', async () => {
+      expect(await readAccounts({ a: [['USD', 1e6], ['EUR', 1e6]] })).toEqual({ platform: 'x_ads', status: 'unreadable' });
+    });
+
+    it("a stopped account's last week is added only in a known, equal currency", async () => {
+      const previous = async (running: string | null, stopped: string | null) => (await readAccounts({ a: [[running, 1e6]], b: [[stopped, 1e6]] }, ['b'])).ads.previous.spend;
+      expect(await previous('USD', 'USD')).toBeGreaterThan(7);
+      expect(await previous('USD', 'EUR')).toBe(7);
+      expect(await previous(null, null)).toBe(7);
+    });
   });
 
   it('a failed stats read after the campaign list never sends partial numbers', async () => {
