@@ -46,7 +46,9 @@ beforeEach(() => {
   for (const level of ['log', 'info', 'warn', 'error'] as const) jest.spyOn(console, level).mockImplementation(() => undefined);
   axios.defaults.adapter = async (config: any) => {
     sent.push(`${String(config.method).toUpperCase()} ${config.url}`);
-    const a = answer(String(config.url), String(config.method).toUpperCase());
+    // Like real Meta: a request with validate_only is checked and changes nothing (ENG-3961).
+    const check = `${JSON.stringify(config.data)}${JSON.stringify(config.params)}`.includes('validate_only');
+    const a = check ? { status: 200, data: { success: true } } : answer(String(config.url), String(config.method).toUpperCase());
     const response = { ...a, headers: {}, config, statusText: '' } as any;
     if (a.status >= 400) throw Object.assign(new Error(`Request failed with status code ${a.status}`), { config, response, isAxiosError: true });
     return response;

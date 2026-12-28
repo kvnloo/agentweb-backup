@@ -7,6 +7,7 @@ jest.mock('../client/mcpClientService', () => ({ McpClientService: jest.fn().moc
 import axios from 'axios';
 import { executeMetaToolkitWrite } from '../metaToolkitWrites';
 import { withMetaToolkitBackoff } from '../../utils/metaToolkitBackoff';
+import { watchChanges } from '../../utils/acceptedChange';
 import { AgentModeService } from '../../services/agentModeService';
 
 const service = new AgentModeService() as any;
@@ -104,5 +105,14 @@ describe('ENG-3964 a confirm soon after the check', () => {
     expect(await previewThenConfirm()).toMatchObject({ success: true });
     expect(posts.map((p) => p.check)).toEqual([true, false]);
     expect(waits).not.toContain(20_000);
+  });
+
+  it('does not count a check that Meta accepts as a change that was made', async () => {
+    const changed = await watchChanges(async (accepted) => {
+      await service.toolkitMetaCheck('u1', { entity_type: 'AD_SET', action: 'UPDATE', account_id: '111', ad_set_id: '20', params: { name: 'New' } });
+      return accepted();
+    });
+    expect(posts.map((p) => p.check)).toEqual([true]);
+    expect(changed).toBe(false);
   });
 });

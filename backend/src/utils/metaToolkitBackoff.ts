@@ -9,7 +9,7 @@ export const META_TOOLKIT_MAX_BACKOFF_MS = 20_000;
 /** Meta's subcode for a second edit of one campaign, ad set or ad within 30 seconds. */
 const EDITS_TOO_CLOSE_SUBCODE = 4841018;
 const context = new AsyncLocalStorage<{
-  write: boolean; resendEdit?: boolean; editResent?: boolean; writeSent?: boolean; writeAccepted?: boolean; retried: boolean; waiting?: Promise<void>; limited?: ReturnType<typeof limitedResult>; limitError?: () => Error;
+  write: boolean; checkOnly?: boolean; editResent?: boolean; writeSent?: boolean; writeAccepted?: boolean; retried: boolean; waiting?: Promise<void>; limited?: ReturnType<typeof limitedResult>; limitError?: () => Error;
   sleep: (ms: number) => Promise<void>;
 }>();
 /** Meta's HTTP status for a limited call. A symbol, so it stays out of the JSON answer the agent gets (ENG-3638). */
@@ -42,14 +42,14 @@ async function retryAllowed(headers: any, data: any, status?: number, mutating =
   if (!state) return false;
   // ENG-3745: once a change was sent, high usage alone is no refusal. Meta's answer, with the new ID or the real error, is kept.
   if ((state.writeSent || mutating) && !refusedForLimit(data, status)) {
-    if (mutating && status !== undefined && status < 400) { state.writeAccepted = true; noteChangeAccepted(); }
+    if (mutating && status !== undefined && status < 400) { state.writeAccepted = true; if (!state.checkOnly) noteChangeAccepted(); }
     return false;
   }
   const limited = signal(headers, data, status);
   if (!limited) return false;
   // ENG-3964: Zoma's own check before the preview counts as an edit, so a quick confirm can meet this limit. Meta refused the
   // edit, so it is sent once more. No other limit on a change is: there it is not certain that nothing was changed.
-  if (mutating && state.resendEdit && !state.editResent && Number(data?.error?.code) === 613 && Number(data?.error?.error_subcode) === EDITS_TOO_CLOSE_SUBCODE) {
+  if (mutating && !state.checkOnly && !state.editResent && Number(data?.error?.code) === 613 && Number(data?.error?.error_subcode) === EDITS_TOO_CLOSE_SUBCODE) {
     state.editResent = true;
     await state.sleep(META_TOOLKIT_MAX_BACKOFF_MS);
     return true;
@@ -126,9 +126,9 @@ export function inMetaToolkitBackoffContext() { return !!context.getStore(); }
 export function metaToolkitLimit() { return context.getStore()?.limited; }
 /** ENG-3674: whether this call sent Meta a request that changes something. */
 export function metaToolkitWriteSent() { return !!context.getStore()?.writeSent; }
-/** `resendEdit: false` for a check that nobody has to wait for (ENG-3964). */
-export async function withMetaToolkitBackoff<T>(write: boolean, sleep: ((ms: number) => Promise<void>) | undefined, run: () => Promise<T>, { resendEdit = true } = {}) {
-  const state = { write, resendEdit, retried: false, writeAccepted: false, sleep: sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))), limited: undefined as ReturnType<typeof limitedResult> | undefined };
+/** `checkOnly` (ENG-3964): what `run` sends to Meta changes nothing, so it is never a change that was made, and never worth a wait. */
+export async function withMetaToolkitBackoff<T>(write: boolean, sleep: ((ms: number) => Promise<void>) | undefined, run: () => Promise<T>, { checkOnly = false } = {}) {
+  const state = { write, checkOnly, retried: false, writeAccepted: false, sleep: sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))), limited: undefined as ReturnType<typeof limitedResult> | undefined };
   return context.run(state, async () => {
     // ENG-3745: when Meta accepted a change and limited what came after it, the tool's own answer names the change and its ID.
     try { const result = await run(); return state.writeAccepted ? result : state.limited ?? result; }
