@@ -17,7 +17,7 @@ import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
 import { KB_WRITE_REQUEST_REF_MAX_CHARS, runGatedKbWrite } from './kbWriteGate';
 import { API_KEY_SCOPE_KNOWLEDGE_DELETE, API_KEY_SCOPE_KNOWLEDGE_WRITE, KNOWLEDGE_API_KEY_SCOPES } from './apiKeyScopes';
-import { sendEmmaTurn } from './emmaTurnCall';
+import { requireTurnText, sendEmmaTurn } from './emmaTurnCall';
 import { sessionForExternalAgent } from './sessionForAgent';
 import { PUBLIC_NODE_BUDGET, publicNodeCount } from './publicResponseSanitizer';
 import './adminLookupTools';
@@ -245,6 +245,8 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    // An image may come with only spaces: the route needs some text to accept it.
+    if (!args.media_urls?.length) requireTurnText('emma_send_message', 'message', args.message);
     const body: any = {
       sessionId: args.session_id,
       userMessage: args.message,
@@ -422,7 +424,8 @@ mcpToolRegistry.register({
       // Terminal means the request ended, not that all detached or continuation work did.
       completion_confirmed: run !== null && run.status !== 'running' &&
         !['detached_still_building', 'timeout_partial_media', 'timeout_partial_work'].includes(run.finishReason ?? '') &&
-        data?.pendingUserQuestion?.status !== 'awaiting' && data?.pendingWorkPlanInput?.status !== 'awaiting',
+        data?.pendingUserQuestion?.status !== 'awaiting' && data?.pendingApprovalDeck?.status !== 'awaiting' &&
+        data?.pendingWorkPlanInput?.status !== 'awaiting',
     };
     return jsonResult(context?.externalMcp ? sessionForExternalAgent(answer) : answer);
   }
