@@ -103,12 +103,15 @@ export interface ZomaAdsReport {
 
 export interface ZomaAdsReportDeps {
   fetch: (url: string, init?: { signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<any> }>;
+  /** For a check that may fail: no wait and no second try, so Meta's rate limit on it never replaces the finished answer. */
+  fetchOnce?: ZomaAdsReportDeps['fetch'];
   graphBaseUrl: string;
 }
 
 const defaultDeps = (): ZomaAdsReportDeps => ({
   // ENG-3680: inside a tool call a rate limited read is tried once more, then says when to retry. Elsewhere it is a plain fetch.
   fetch: (url) => toolkitMetaFetch(url, { timeoutMs: READ_TIMEOUT_MS, onlyRefusals: true }),
+  fetchOnce: (url, init) => fetch(url, init),
   graphBaseUrl: `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}`,
 });
 
@@ -266,7 +269,7 @@ async function campaignsMissingFromAccount(
     access_token: token,
   });
   try {
-    const res = await deps.fetch(`${deps.graphBaseUrl.replace(/\/+$/, '')}/act_${accountId}/campaigns?${params.toString()}`, { signal: AbortSignal.timeout(20000) });
+    const res = await (deps.fetchOnce ?? deps.fetch)(`${deps.graphBaseUrl.replace(/\/+$/, '')}/act_${accountId}/campaigns?${params.toString()}`, { signal: AbortSignal.timeout(20000) });
     const body = await res.json();
     if (!res.ok || body?.error || !Array.isArray(body?.data)) return { campaign_ids_not_checked: ids };
     const found = new Set(body.data.map((c: any) => String(c?.id ?? '')));
