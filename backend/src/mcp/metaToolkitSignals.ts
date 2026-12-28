@@ -191,6 +191,8 @@ async function runSignalsRead(
   const window = Object.fromEntries(['aggregation', 'start_time', 'end_time'].filter((k) => args[k] !== undefined).map((k) => [k, args[k]]));
   const stats = await get(path, window);
   // ENG-3933: Meta gives the whole window at once and still names a next page, which is empty. This tool takes no cursor, so "more" has to be true.
-  if (!stats?.paging?.next || await hasRowsAfter((p, { after: cursor }) => getOnce(p, { ...window, after: cursor }), path, stats.paging)) return stats;
+  const more = Boolean(stats?.paging?.next) && await hasRowsAfter((p, { after: cursor }) => getOnce(p, { ...window, after: cursor }), path, stats.paging);
+  if (more || !Array.isArray(stats?.data)) return stats;
+  // Also without a paging section (a window without events), a complete answer says has_next: false.
   return { ...stats, paging: { ...stats.paging, next: undefined } };
 }

@@ -40,9 +40,15 @@ describe('ENG-3933 ads_get_dataset_stats has_next', () => {
     expect(stats).toHaveLength(2);
   });
 
-  it('does not look when Meta names no next page', async () => {
-    const { answer, stats } = await run({ data: DATA });
-    expect(answer).toEqual({ data: DATA });
+  it.each([['with events', DATA], ['without events', []]])('is false without a look when Meta names no next page, %s', async (_name, data) => {
+    const { answer, stats } = await run({ data });
+    expect(answer.data).toEqual(data);
+    expect(answer.paging.has_next).toBe(false);
     expect(stats).toHaveLength(1);
+  });
+
+  it('is not claimed for an answer that is not a list', async () => {
+    const { answer } = await run({ odd: true });
+    expect(answer).toEqual({ odd: true });
   });
 });
