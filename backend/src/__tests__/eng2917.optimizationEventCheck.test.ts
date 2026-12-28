@@ -90,6 +90,29 @@ describe('ENG-2917 summarizeOptimizationEvents', () => {
     expect(r.warnings).toEqual([]);
   });
 
+  it.each([
+    ['its id alone', { custom_conversion_id: '77' }],
+    ['its id beside PURCHASE, which would count every purchase', pixel('PURCHASE', { custom_conversion_id: '77' })],
+  ])('does not judge a custom conversion sent as %s', (_label, promoted_object) => {
+    const purchases = [{ action_type: 'purchase', value: '60' }];
+    const r = summarizeOptimizationEvents([{ id: '1', optimization_goal: 'OFFSITE_CONVERSIONS', promoted_object, insights: insights('25', purchases) }]);
+    expect(r.ad_sets[0]).toMatchObject({ verdict: 'not_judged', note: expect.stringMatching(/^Optimizes for a custom conversion\./) });
+    expect(r.ad_sets[0]).not.toHaveProperty('events_7d');
+    expect(r.ad_sets[0]).not.toHaveProperty('optimization_event');
+    expect(r.warnings).toEqual([]);
+  });
+
+  it('says a lead-form ad set has no website or app event, not that it has no conversions', () => {
+    const [row] = summarizeOptimizationEvents([{ id: '1', optimization_goal: 'LEAD_GENERATION', promoted_object: { page_id: '9' }, insights: insights('25', [{ action_type: 'lead', value: '12' }]) }]).ad_sets;
+    expect(row).toMatchObject({ verdict: 'not_judged', note: 'This ad set has no website or app conversion event set, so this check does not count its results.' });
+    expect(row).not.toHaveProperty('events_7d');
+  });
+
+  it('names an event it does not count', () => {
+    const [row] = summarizeOptimizationEvents([{ id: '1', promoted_object: pixel('SEARCH'), insights: insights('10') }]).ad_sets;
+    expect(row.note).toBe('This check does not count Search; check it in Events Manager.');
+  });
+
   it('does not judge a promoted event the ad set is not optimizing for', () => {
     const r = summarizeOptimizationEvents([
       { id: 'clicks', optimization_goal: 'LINK_CLICKS', promoted_object: pixel('PURCHASE'), insights: insights('25') },
