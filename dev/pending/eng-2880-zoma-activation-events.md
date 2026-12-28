@@ -12,8 +12,8 @@
 | approved_from_waitlist | Admin create-user completion, manual invitation/resend, and both admin/public-admin status endpoints after successful invited/completed updates. If approval precedes account creation, signup resolves the durable waitlist status and invitedAt (when present). Invitations without a userId are not assigned a fictitious identity. |
 | logged_in | Password login, Google callback, and authenticated external toolkit calls (including device/API-key credentials). Invalid authentication emits nothing. |
 | onboarding_started | Successful Zoma readiness observation (status/device setup), including setup that is not ready. |
-| ad_account_connected | Successful Meta ad-account persistence, plus usable Meta/Google account observation during Zoma readiness. |
-| onboarding_completed | Live payment method + usable Meta or enabled Google account; not signup or a stale has_payment_method flag. |
+| ad_account_connected | Successful Meta ad-account persistence, plus usable Meta, Google, X or LinkedIn account observation during Zoma readiness. |
+| onboarding_completed | The ads question answered + a Meta, Google, X or LinkedIn account Zoma can change ads on; not signup. |
 | ad_creation_started | Authenticated/resolved Meta AD CREATE attempt, including preview. |
 | ad_creation_completed | Meta AD CREATE only with success + CONFIRMED read-back. PAUSED is creation, not publication. |
 | ad_submitted | Meta AD UPDATE status=ACTIVE that returns a provider read-back verdict; previews, token mismatch and no-op do not count. |
@@ -21,7 +21,7 @@
 | ad_launch_failed | Meta AD activation rejection, thrown failure, mismatch or unavailable read-back; categorical error only. |
 | returned_later_day | Successful password/Google/toolkit authentication on a later UTC calendar day than recorded signup or authoritative account createdAt. |
 
-**Unwired stages: none on the Meta toolkit path. Coverage limitations:** Google guarded-write creation/submission/publication is not wired (different resource/status model; do not translate ENABLED into proven delivery). Onboarding/connection and authentication cover Google. No asynchronous Meta review/delivery polling/webhook observer is added: an ad that is PENDING_REVIEW at activation and becomes ACTIVE later is conservatively not counted as published until a later confirmed ACTIVE write is observed. Internal Emma/other ad-creation paths are not treated as Zoma. These are observation events, not an exactly-once delivery system: fail-open sink outages/process termination can leave gaps; there is no outbox or historical inference/backfill.
+**Unwired stages: none on the Meta toolkit path. Coverage limitations:** Creating and publishing ads on Google (YouTube included), X and LinkedIn is not wired (different resource/status models; do not translate ENABLED into proven delivery), so a customer who publishes only there never counts as activated. Onboarding/connection and authentication cover all four platforms. No asynchronous Meta review/delivery polling/webhook observer is added: an ad that is PENDING_REVIEW at activation and becomes ACTIVE later is conservatively not counted as published until a later confirmed ACTIVE write is observed. Internal Emma/other ad-creation paths are not treated as Zoma. These are observation events, not an exactly-once delivery system: fail-open sink outages/process termination can leave gaps; there is no outbox or historical inference/backfill.
 
 ### Admin report
 

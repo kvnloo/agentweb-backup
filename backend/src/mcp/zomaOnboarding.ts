@@ -627,11 +627,11 @@ export async function getZomaReadiness(
   if (databricks) readiness.databricks = true;
   readiness.docs_url = zomaDocsUrl(deps);
   await emitActivation(userId, ActivationStage.OnboardingStarted);
-  if (meta.ready || readiness.google_ads?.ready || readiness.x_ads?.ready) await emitActivation(userId, ActivationStage.AdAccountConnected);
+  if (meta.ready || readiness.google_ads?.ready || readiness.x_ads?.ready || readiness.linkedin_ads?.ready) await emitActivation(userId, ActivationStage.AdAccountConnected);
   // Completion is first-write-wins, so require the full setup: the ads question answered and a
   // write-ready provider (Meta only counts once its Page blocker is clear).
   const answered = adsExperience !== null && adsExperience !== 'not_interested';
-  if (answered && ((writes_enabled && !blocker) || readiness.google_ads?.writes_enabled || readiness.x_ads?.writes_enabled)) {
+  if (answered && ((writes_enabled && !blocker) || readiness.google_ads?.writes_enabled || readiness.x_ads?.writes_enabled || readiness.linkedin_ads?.writes_enabled)) {
     await emitActivation(userId, ActivationStage.OnboardingCompleted);
   }
   return readiness;

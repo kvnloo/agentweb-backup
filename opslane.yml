@@ -39,6 +39,10 @@ verify_setup:
     no filter and match the method and path yourself (paths look like /act_<id>/campaigns, see below). If
     that list is empty too, but the app's answer needs Meta's reply, report the count as something you
     couldn't test, not as a problem in the app.
+    Instagram on the Meta twin: run 3399 found no Instagram account, Page or Instagram post there.
+    ads_boost_ig_post checks all three before it previews, so without them a boost can't be previewed,
+    confirmed or refused. If you can't add them to the twin, report the boost checks as something you
+    couldn't test, not as a problem in the app.
     Meta API version: the twin records paths without it. The app asks for /v25.0/act_<id>/insights, and in
     run 3704 the twin listed "path": "/act_<id>/insights". So its list can't show which version the app
     asked for. Report a check on the version as something you couldn't test, not as a problem in the app.
