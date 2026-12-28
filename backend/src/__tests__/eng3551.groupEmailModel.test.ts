@@ -186,9 +186,10 @@ async function history(seed: number, features: Features, steps: number): Promise
   };
   const idle = async () => {
     for (let i = 0; i < 3000; i++) {
-      if (!db.items(TABLE).some((x) => x.configId === 'pending:progress')) return;
+      if (!db.items(TABLE).some((x) => x.configId === 'pending:progress')) break;
       await new Promise((r) => setImmediate(r));
     }
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)); // what a send tidies up after its end
   };
   const peopleOf = (named: string[] | undefined) => new Set(leads.filter((l) => !named || named.includes(l.leadId)).map((l) => person(l.email)));
   /** The answer of a send in the request, and the list page right after it, name the same people as still owed. */
@@ -341,13 +342,12 @@ async function history(seed: number, features: Features, steps: number): Promise
         await checkOwed(answer);
       }
     }
+    await idle(); // or the judge would only see the end of a background send after the clock has moved on
     lookAtEmails();
     outage = null;
     if (features.outages && !wrong && rnd.chance(0.4)) await checkReachable(rnd.pick(texts));
     if (wrong) throw wrong;
   }
-  await idle(); // nothing of this history may still be sending when the next one starts
-  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
   return seen;
 }
 
