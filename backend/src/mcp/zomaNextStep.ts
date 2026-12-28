@@ -12,6 +12,7 @@ import { googleToolkitEnabled } from './zomaToolDefinitions';
 import { scheduleNoticeText, type ScheduleNotice } from './zomaReportSchedule';
 import { isFeedRuleDeleteRefusal, isZomaUnavailableRefusal } from './zomaUnavailableTools';
 import { isMetaCatalogReconnectRefusal } from './zomaCatalogAccess';
+import { classifyMetaReadFailure } from '../utils/metaReadErrorClass';
 
 /** Shared Meta refusals (also used by the Emma app) name the Emma settings screen; Zoma users never see it. */
 const EMMA_RECONNECT = /under Settings -> ?Connected accounts/g;
@@ -50,6 +51,14 @@ const ADS_MANAGEMENT = /\bads_management\b/i;
 const META_UNKNOWN_OBJECT = /\bObject with ID '?(act_)?[^\s']*'? does not exist, cannot be loaded due to missing permissions/i;
 /** Meta (or our own pre-validation) refused the request's content. */
 const META_VALIDATION = /Invalid parameter|Meta refused|PARAM_VALIDATION_ERROR|subcode \d+|\(code \d+|\bcode 100\b|error_user_msg|fbtrace_id/i;
+/** Meta's texts for a temporary problem, and ours for an answer that gave no reason. */
+const META_TEMPORARY_TEXT =
+  /unexpected error has occurred|unknown error (has )?occurred|temporarily unavailable|no response was received|Meta's answer could not be read|Meta request failed/i;
+/** No value in the request is wrong: Meta's code says so (1, 2, rate limits); without a code, the text does. */
+function isTemporaryMetaError(message: string): boolean {
+  const code = /\((?:#|code )(\d+)/i.exec(message)?.[1];
+  return code ? classifyMetaReadFailure({ code }).kind === 'transient' : META_TEMPORARY_TEXT.test(message);
+}
 /** Connection / auth / onboarding: the only failures zoma_status can actually fix. */
 const SETUP_FAILURE =
   /no usable|not connected|\breconnect|re-connect|connect (meta|google|x|linkedin)|expired|revoked|access token|invalid token|oauth|permission|ads_management|granted scope|not ready|finish setup|sign in|log in|zoma_status/i;
@@ -192,6 +201,7 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
   if (META_TOKEN_ERROR.test(message)) return SETUP_NEXT;
   const unknownObject = META_UNKNOWN_OBJECT.exec(message);
   if (unknownObject) return unknownObject[1] ? META_PERMISSION_NEXT : META_FIX_NEXT;
+  if (isTemporaryMetaError(message)) return OTHER_NEXT;
   if (META_GRAPH_ERROR.test(message) || META_VALIDATION.test(message)) {
     if (!META_PERMISSION_ERROR.test(message)) return META_FIX_NEXT;
     return ADS_MANAGEMENT.test(message) ? SETUP_NEXT : META_PERMISSION_NEXT;
