@@ -402,6 +402,20 @@ export async function assertMetaPageAccessForCreate(
   throw new MetaToolkitRefusal(metaPageAccessRefusalText(config, { pageId: blocked, link }));
 }
 
+/**
+ * ENG-3593: Meta still returns deleted and archived objects by id but refuses to change them, except renaming (or
+ * deleting) an archived one, so such an UPDATE is refused before a preview.
+ * https://developers.facebook.com/documentation/ads-commerce/marketing-api/best-practices/manage-your-ad-object-status
+ */
+function refuseGoneObject(entity: string, id: string | undefined, prior: Record<string, any> | null, params: any): void {
+  const what = `${entity} ${prior?.name ? `"${prior.name}" (${id})` : id}`;
+  if (prior?.status === 'DELETED') throw new MetaToolkitRefusal(`${what} is deleted and cannot be changed. Nothing was sent to Meta.`);
+  const renameOnly = Object.keys(params).every((k) => k === 'name' || params[k] === undefined);
+  if (prior?.status === 'ARCHIVED' && !renameOnly) {
+    throw new MetaToolkitRefusal(`${what} is archived. Meta only allows renaming or deleting it. Nothing was sent to Meta.`);
+  }
+}
+
 function errorText(result: any): string {
   return String(result?.error || result?.message || 'The change could not be prepared.');
 }
@@ -492,6 +506,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   }
   const priorId = targetId(entity, args);
   const prior = action === 'UPDATE' && priorId ? await deps.readBack(userId, accountId, entity, priorId).catch(() => null) : null;
+  if (action === 'UPDATE') refuseGoneObject(entity, priorId, prior, params);
   // ENG-3830: Meta would apply the change to whatever has this id, e.g. pause a whole campaign sent as an ad set. If Meta can't be read
   // here either, the preview goes on without the current values, as before.
   if (action === 'UPDATE' && priorId && !prior && deps.readEntity
@@ -537,6 +552,11 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   let scheduleBudgetState: Record<string, any> | undefined;
   if (scheduleChange) {
     if (!prior?.status) throw new MetaToolkitRefusal('Could not read the current status of this ad set, so its schedule was not changed. Try again.');
+    // ENG-3901: with one new time, the other is the one Meta has stored. A stored end of 0 or before 1970 means no end
+    // (an epoch date can come back a second early); Date.parse reads "0" as the year 2000.
+    const [startMs, endMs] = TIME_FIELDS.map((f) => Date.parse(String(params[f] ?? prior[f]).replace(/^0$/, '')));
+    const noEnd = params.end_time !== undefined ? endMs === 0 : endMs <= 0;
+    if (!noEnd && endMs <= startMs) throw new MetaToolkitRefusal('end_time must be after start_time.');
     if (prior.status === 'ACTIVE') {
       const extra = Object.keys(params).filter((k) => params[k] !== undefined && !TIME_FIELDS.includes(k as any));
       if (extra.length) {
@@ -569,6 +589,12 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   );
   if (!preview?.awaitingUserConfirmation || !preview.metaWriteDispatch) {
     throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${errorText(preview)}`);
+  }
+  // ENG-3593: the object could be deleted. Checked after the gate, so a wrong id gets the gate's ad account message.
+  // Only an activation: a user must still be able to pause a running ad while Meta's reads fail.
+  // The text speaks for this call only: an earlier confirm of the same change may already have been sent.
+  if (action === 'UPDATE' && priorId && !prior && params.status === 'ACTIVE') {
+    throw new MetaToolkitRefusal(`Could not read the current status of ${entity} ${priorId}, so this call sent nothing to Meta. Try again.`);
   }
 
   /*
@@ -621,13 +647,20 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   });
   const now = deps.now();
   const secret = deps.secret();
+  // ENG-3719: the summary cuts a long value (targeting, usually). An UPDATE shows it in full in its diff; a CREATE has no diff.
+  const summary = String(preview.summary ?? '');
+  const cutInSummary = action !== 'CREATE' ? [] : Object.keys(params)
+    .filter((k) => summary.includes(`${k} → `) && params[k] && ['string', 'object'].includes(typeof params[k]) && !summary.includes(show(params[k])))
+    .map((k) => `${k} in full: ${show(params[k])}`);
+  const replacesTargeting = action === 'UPDATE' && params.targeting !== undefined;
   const previewText = [
     'PREVIEW — nothing has changed yet.',
     String(preview.summary ?? `${action} ${entity}`),
     entity === 'CAMPAIGN' && action === 'CREATE' ? `Objective: ${params.objective} (cannot be changed after creation)` : '',
     money.confirmation ? `Money${money.confirmation}` : '',
     diff.length ? `Changes (current → proposed):\n${diff.join('\n')}` : '',
-    params.targeting !== undefined ? 'Targeting is replaced as a whole by the proposed spec; anything not in it is removed.' : '',
+    ...cutInSummary,
+    replacesTargeting ? 'Targeting is replaced as a whole by the proposed spec; anything not in it is removed.' : '',
     scheduleChange && prior?.status === 'ACTIVE' ? 'This ad set is ACTIVE: the new schedule can start or extend delivery (and spend) as soon as it is applied.' : '',
     ...trackingLines,
     statusLine(action, params),
@@ -638,7 +671,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     params, minorParams: money.params, currency: money.currency, prior,
     addedBidStrategy: action === 'UPDATE' && entity === 'CAMPAIGN' ? campaignBidStrategyDefault(params, prior) || undefined : undefined,
     notes: [
-      params.targeting !== undefined ? 'The new targeting replaces the current targeting completely; anything not in it is removed.' : '',
+      replacesTargeting ? 'The new targeting replaces the current targeting completely; anything not in it is removed.' : '',
       scheduleChange && prior?.status === 'ACTIVE' ? 'This ad set is running: the new schedule can start or extend delivery, and spending, as soon as it is applied.' : '',
       tracking && 'waived' in tracking ? 'Meta\'s tracking check blocks this launch. Approving launches it anyway, so Meta may not be able to measure conversions from it.' : '',
     ],

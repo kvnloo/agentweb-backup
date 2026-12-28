@@ -3006,12 +3006,14 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
-    // ENG-3852: nothing checks the inputs of an outside agent's call before this. Clearing the list loses the page's leads, so only a stated null (or empty text) does it.
-    if (args?.lead_list_id !== null && typeof args?.lead_list_id !== 'string') {
-      exactArgs('set_landing_page_lead_list', args, ['page_id', 'lead_list_id']);
+    // ENG-3852: nothing checks the inputs of an outside agent's call before this. Clearing the list loses the page's leads, so only a stated null
+    // (or empty text) does it, and not beside an input the tool doesn't have, which may be the list the agent meant (ENG-3858).
+    // userId, sessionId and llmModel never get here: mcpServerCore takes them out of every tool's call, and none of them can be a list.
+    const leadListId = typeof args?.lead_list_id === 'string' ? args.lead_list_id.trim() || null : args?.lead_list_id;
+    if (typeof leadListId !== 'string') exactArgs('set_landing_page_lead_list', args, ['page_id', 'lead_list_id']);
+    if (leadListId !== null && typeof leadListId !== 'string') {
       throw new Error('set_landing_page_lead_list: lead_list_id is required: the id of a lead list as text, or null to remove the list from the page. Nothing was changed.');
     }
-    const leadListId = args.lead_list_id?.trim() || null;
     const data = await mcpFetch({
       method: 'PATCH', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/lead-list`, context: ctx(context),
       body: { leadListId }
