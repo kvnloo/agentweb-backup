@@ -384,6 +384,11 @@ export function shownPendingGroupEmail(open: PendingGroupEmail[]): PendingGroupE
   return open.find((p) => p.live) ?? open.find((p) => p.batch.skippedLeadIds.length > 0) ?? null;
 }
 
+/** The leads an email still owes, as GET .../pending names them; none when it has ended. */
+export async function stillOwed(listId: string, createdAt: string): Promise<string[]> {
+  return (await loadOpenGroupEmails(listId, [])).open.find((p) => p.batch.createdAt === createdAt)?.batch.skippedLeadIds ?? [];
+}
+
 /** The email that ended last, when that was in the last 24 hours. */
 export async function lastEndedGroupEmail(listId: string): Promise<EndedGroupEmail | null> {
   const markers = await readEndMarkers(listId, new Date(Date.now() - REPEAT_WINDOW_MS).toISOString(), false);
@@ -417,6 +422,8 @@ export interface GroupEmailRecall {
   byOthers: Reached;
   /** The unfinished email this request resumes; null: it is a new send; undefined: what it names is not unfinished any more. */
   resumed: PendingGroupEmail | null | undefined;
+  /** The email it names, when that ended in the last 24 hours. */
+  ended?: EndedGroupEmail;
 }
 
 /**
@@ -449,7 +456,7 @@ export async function recallGroupEmails(listId: string, contentHash: string, ope
     for (const key of splitKeys(r.maybe)) if (!to.has(key)) to.set(key, 'maybe');
   };
 
-  const recall: GroupEmailRecall = { thisText: new Map(), byResumed: new Map(), byOthers: new Map(), resumed };
+  const recall: GroupEmailRecall = { thisText: new Map(), byResumed: new Map(), byOthers: new Map(), resumed, ended: markers.find((m) => m.createdAt === resumeOf) };
   const sameTextSince = open.filter((p) => isSameEmail(p, contentHash)).map((p) => p.batch.createdAt).reduce((a, b) => (b < a ? b : a), '~');
   const owners = [
     ...open.map((p) => ({ p, recent: true, ids: p.memory.records, unrecorded: p.unrecorded })),
@@ -468,7 +475,15 @@ export async function recallGroupEmails(listId: string, contentHash: string, ope
 }
 
 export type GroupEmailPlan =
-  | { kind: 'already_sent'; uncertainCount: number }
+  | {
+      kind: 'already_sent';
+      /** 'ended': the email to resume has finished or was dismissed. 'not_waiting': it is unfinished, but owes nobody in this request. 'everyone': all of
+       * them got it, or may have. */
+      why: 'ended' | 'not_waiting' | 'everyone';
+      alreadySentCount: number;
+      /** How many may have got it: of the email that is named, else of the people in this request. Undefined: it ended too long ago to know. */
+      uncertainCount: number | undefined;
+    }
   | { kind: 'repeat'; alreadySentCount: number; uncertainCount: number; notYetSentCount: number }
   | {
       kind: 'send';
@@ -505,7 +520,7 @@ export function planGroupEmail(o: {
 }): GroupEmailPlan {
   const { recall, contentHash, open } = o;
   const { resumed } = recall;
-  if (resumed === undefined) return { kind: 'already_sent', uncertainCount: 0 };
+  if (resumed === undefined) return { kind: 'already_sent', why: 'ended', alreadySentCount: recall.ended?.sentSoFar ?? 0, uncertainCount: recall.ended?.uncertainLeadIds.length };
   const isNamed = (id: string) => !o.namedIds || o.namedIds.has(id);
   const keyOf = (id: string) => o.addressKeys.get(id) ?? id;
   const owedBy = (batches: PendingGroupEmail[]) => new Set(batches.flatMap((p) => p.batch.skippedLeadIds));
@@ -516,7 +531,7 @@ export function planGroupEmail(o: {
   const onlyThisText = (p: PendingGroupEmail) => [...p.memory.records, ...p.unrecorded.map((r) => r.id)].every((id) => isRecordOf(id, contentHash));
   const continues = resumed ? [resumed] : again ? [] : sameText.filter(onlyThisText);
   const owed = owedBy(continues);
-  if (resumed && ![...owed].some(isNamed)) return { kind: 'already_sent', uncertainCount: 0 };
+  if (resumed && ![...owed].some(isNamed)) return { kind: 'already_sent', why: 'not_waiting', alreadySentCount: resumed.batch.sentSoFar, uncertainCount: resumed.batch.uncertainSoFar ?? 0 };
 
   // The people this request is about, each with the leads that stand for them. The first one that may be emailed is the one used.
   const people = new Map<string, string[]>();
@@ -536,7 +551,7 @@ export function planGroupEmail(o: {
 
   if (!resumed && !again) {
     const nobodyNew = leadIds.length === 0 && people.size > 0;
-    if (o.repeat === 'skip' && nobodyNew) return { kind: 'already_sent', uncertainCount: skipped.maybeSent };
+    if (o.repeat === 'skip' && nobodyNew) return { kind: 'already_sent', why: 'everyone', alreadySentCount: skipped.alreadySent, uncertainCount: skipped.maybeSent };
     if (o.repeat !== 'skip' && (skipped.alreadySent > 0 || skipped.maybeSent > 0)) {
       return { kind: 'repeat', alreadySentCount: skipped.alreadySent, uncertainCount: skipped.maybeSent, notYetSentCount: leadIds.length };
     }
