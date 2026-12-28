@@ -855,10 +855,12 @@ export function combinePlatformWeeks(platform: AdPlatform, results: PlatformWeek
     return skipped > 0 ? { platform, status: 'no_delivery', notIncluded: skipped } : { platform, status: 'no_delivery' };
   }
   const groups = new Map<string, ZomaAdsWeek[]>();
-  for (const ads of delivered) groups.set(ads.currency ?? '', [...(groups.get(ads.currency ?? '') ?? []), ads]);
+  // X can leave the currency unknown, and two unknown ones may differ: such an account is never added to another.
+  const groupOf = (ads: ZomaAdsWeek, i: number) => ads.currency ?? (platform === 'x_ads' ? `unknown ${i}` : '');
+  delivered.forEach((ads, i) => groups.set(groupOf(ads, i), [...(groups.get(groupOf(ads, i)) ?? []), ads]));
   // Currencies cannot be compared, so the group with the most accounts wins (a tie goes to the one listed first).
   const biggest = [...groups.values()].sort((x, y) => y.length - x.length)[0];
-  const stopped = results.flatMap((r) => (r.status === 'no_delivery' && r.lastWeek ? [r.lastWeek] : []));
+  const stopped = results.flatMap((r) => (r.status === 'no_delivery' && r.lastWeek && (platform !== 'x_ads' || r.lastWeek.currency) ? [r.lastWeek] : []));
   const merged = stopped.reduce(addLastWeek, biggest.reduce((acc, w) => mergeAdsWeeks(acc, w)));
   const notIncluded = delivered.length - biggest.length + unreadable + skipped;
   return { platform, status: 'delivered', ads: notIncluded > 0 ? { ...merged, notIncluded } : merged };
@@ -1123,6 +1125,10 @@ export function xAdsTopCampaigns(windows: XStatsWindow[], campaigns: any[], sinc
   return topThree([...byId.values()]);
 }
 
+/** The different currencies of these campaigns, undefined for one that names none. X gives a currency per campaign, not per account. */
+const xCampaignCurrencies = (campaigns: any[]): Array<string | undefined> =>
+  [...new Set(campaigns.map((c) => (typeof c?.currency === 'string' && c.currency.trim() ? c.currency.trim().toUpperCase() : undefined)))];
+
 async function xAdsWeek(account: any, accountId: string, win: AdsWindows, statsCallsLeft: Map<string, number>): Promise<PlatformWeek> {
   const [{ xAdsRequest, xAdsRows, XAdsApiError }, { chunkDateRange }, { getXAdsCredentials }, { decryptPassword }] = await Promise.all([
     import('../services/xAdsClient'), import('./xAdsToolkitManifest'), import('../utils/secretsManager'), import('../utils/crypto'),
@@ -1199,7 +1205,13 @@ async function xAdsWeek(account: any, accountId: string, win: AdsWindows, statsC
       }
     }
   }
-  const currency = typeof cfg?.currency === 'string' && cfg.currency.trim() ? cfg.currency.trim().toUpperCase() : undefined;
+  const spent = new Set(xAdsCampaignDays(windows).filter((r) => r.spend > 0).map((r) => r.campaignId));
+  const currencies = xCampaignCurrencies(spent.size ? campaigns.filter((c) => spent.has(c?.id)) : campaigns);
+  if (spent.size && new Set(currencies.filter(Boolean)).size > 1) {
+    console.error('[zoma-weekly-report] x_ads account not read: its campaigns spent in more than one currency');
+    return { platform: 'x_ads', status: 'unreadable' };
+  }
+  const currency = currencies.length === 1 ? currencies[0] : undefined;
   const daily = xAdsDailyRows(windows);
   const base = { currency, conversionEvent: null };
   const week = weekFromDaily(daily, win, { ...base, topCampaigns: xAdsTopCampaigns(windows, campaigns, win.since, win.until) });
