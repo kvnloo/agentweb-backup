@@ -425,7 +425,7 @@ export async function executeLinkedInAdsRead(args: any, session: LinkedInAdsSess
       const include = validateTargetingClauses(args.targeting_include, 'targeting_include', { required: true });
       const exclude = validateTargetingClauses(args.targeting_exclude, 'targeting_exclude', { required: false });
       const criteria = api.resolveTargetingCriteria({ targeting_include: include, targeting_exclude: exclude });
-      const r = await step('estimate the audience', 'audience count', (t) => api.getAudienceCount(t, criteria));
+      const r = await listStep('estimate the audience', 'audience count', (t) => api.getAudienceCount(t, criteria));
       if (!r.ok) return r.body;
       return { success: true, audience: r.result.data };
     }
