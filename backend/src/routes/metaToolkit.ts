@@ -285,9 +285,11 @@ function argumentsBesideArgs(toolName: string, body: Record<string, unknown>): R
 }
 
 router.post('/tools/:name/call', async (req: Request, res: Response) => {
+  // Outside the try: a failure message must see the same `confirm` the gateway got, wherever the caller put it (ENG-3600).
+  const body = (req.body && typeof req.body === 'object') ? req.body : {};
+  let args: Record<string, unknown> = {};
   try {
-    const body = (req.body && typeof req.body === 'object') ? req.body : {};
-    const args = { ...argumentsBesideArgs(req.params.name, body), ...(body.args && typeof body.args === 'object' ? body.args : {}) };
+    args = { ...argumentsBesideArgs(req.params.name, body), ...(body.args && typeof body.args === 'object' ? body.args : {}) };
     let databricks = false;
     const result = await handleMetaToolkitCall({
       authorization: req.headers.authorization,
@@ -301,7 +303,7 @@ router.post('/tools/:name/call', async (req: Request, res: Response) => {
     const next = zomaNextStep(req.params.name, args, result, { databricks });
     return res.json({ result, ...(next ? { next_step: next } : {}) });
   } catch (error) {
-    return sendMetaToolkitError(res, error, { toolName: req.params.name, args: req.body?.args });
+    return sendMetaToolkitError(res, error, { toolName: req.params.name, args });
   }
 });
 

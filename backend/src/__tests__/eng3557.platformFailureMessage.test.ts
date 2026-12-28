@@ -13,6 +13,7 @@ jest.mock('../mcp/metaToolkitGateway', () => ({
 }));
 
 import router from '../routes/metaToolkit';
+import { XAdsApiError } from '../services/xAdsClient';
 import { executeXAdsRead } from '../mcp/xAdsToolkitManifest';
 
 const app = express();
@@ -67,6 +68,18 @@ describe('ENG-3557 the other platforms', () => {
     for (const m of await bothMessages(error, `${prefix}_write`, { action: 'CREATE', confirm: true })) {
       expect(m).toBe(`${happened} The change may have been made. Check with ${readTool} before you try again, so nothing is done twice.`);
     }
+  });
+
+  // ENG-3600: over plain HTTPS the arguments may also stand beside `args`, or without it.
+  it.each([
+    ['inside args', { args: { action: 'CREATE', confirm: true } }],
+    ['without args', { action: 'CREATE', confirm: true }],
+    ['beside args', { args: { action: 'CREATE' }, confirm: true }],
+  ])('a confirmed write with confirm %s may have been made', async (_where, body) => {
+    mockHandle.mockRejectedValue(new XAdsApiError('timeout', 0));
+    const res = await request(app).post('/api/meta-toolkit/tools/x_ads_write/call').send(body).expect(500);
+    expect(mockHandle.mock.calls[0][0].args.confirm).toBe(true);
+    expect(res.body.error).toBe('X Ads did not answer. The change may have been made. Check with x_ads_read before you try again, so nothing is done twice.');
   });
 
   it.each(['google_ads_remove', 'call_google_ads_api', 'call_google_ads_reporting_api'])('%s is a Google tool', async (name) => {
