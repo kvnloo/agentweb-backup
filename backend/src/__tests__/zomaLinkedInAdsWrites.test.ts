@@ -244,6 +244,34 @@ describe('a create is never live and never relies on the shared service defaults
     expect(li.mutations()).toBe(0);
   });
 
+  it.each([
+    ['a day that does not exist', '2027-02-30T09:00:00Z'],
+    ['29 February in a normal year', '2027-02-29T09:00:00+02:00'],
+    ['a date without a time on a day that does not exist', '2027-04-31'],
+  ])('ENG-3713: refuses a start_time or end_time on %s, with nothing read or sent', async (_what, time) => {
+    const li = fakeLinkedIn();
+    const d = deps(li);
+    const refused = async (args: object, field: string) => expect(executeLinkedInAdsWrite('u1', args, session(), d)).rejects.toThrow(`${field} must be an ISO 8601 date-time`);
+    const update = { entity_type: 'CAMPAIGN', action: 'UPDATE', campaign_id: '81123', start_time: '2026-12-15T09:00:00Z' };
+    for (const base of [GROUP_CREATE, CAMPAIGN_CREATE, update]) {
+      await refused({ ...base, start_time: time }, 'start_time');
+      await refused({ ...base, end_time: time }, 'end_time');
+    }
+    await refused({ entity_type: 'CAMPAIGN', action: 'ACTIVATE', campaign_id: '81123', start_time: time }, 'start_time');
+    expect(li.api.getCampaignGroup).not.toHaveBeenCalled();
+    expect(li.api.getCampaign).not.toHaveBeenCalled();
+    expect(li.mutations()).toBe(0);
+  });
+
+  it.each([
+    ['2027-03-05T09:00:00Z', '2027-03-05T09:00:00.000Z'],
+    ['2027-02-28T23:30:00-08:00', '2027-03-01T07:30:00.000Z'],
+    ['2028-02-29T09:00:00Z', '2028-02-29T09:00:00.000Z'],
+  ])('ENG-3713: the real time %s is sent as %s', (time, sent) => {
+    const { params } = validateLinkedInAdsWriteShape({ ...GROUP_CREATE, end_time: time }, 'USD') as any;
+    expect(new Date(params.run_schedule_end).toISOString()).toBe(sent);
+  });
+
   it('every value LinkedIn needs must be given: each missing campaign field is refused with nothing read or sent', async () => {
     const li = fakeLinkedIn();
     const d = deps(li);
@@ -334,6 +362,34 @@ describe('ACTIVATE and PAUSE are their own previews', () => {
     expect(li.api.updateCampaign.mock.calls[0][3]).toMatchObject({ run_schedule_start: Date.parse('2026-12-15T09:00:00Z'), run_schedule_end: end });
     expect(result.verification).toBe('CONFIRMED');
     await expect(executeLinkedInAdsWrite('u1', { entity_type: 'CAMPAIGN', action: 'UPDATE', campaign_id: '81123', end_time: '2027-01-01T00:00:00Z' }, session(), deps(li))).rejects.toThrow(/needs start_time too/);
+  });
+
+  // ENG-3901: LinkedIn's stored end is sent along with a new start, so the two are compared.
+  it.each([
+    ['UPDATE', { action: 'UPDATE' }],
+    ['ACTIVATE', { action: 'ACTIVATE' }],
+  ])('%s with a new start at or after the stored end is refused before the preview', async (_what, op) => {
+    const li = fakeLinkedIn();
+    const end = Date.parse('2027-01-10T09:00:00Z');
+    li.campaigns['81123'].runSchedule.end = end;
+    const args = { entity_type: 'CAMPAIGN', campaign_id: '81123', ...op };
+    for (const start_time of ['2027-01-15T09:00:00Z', '2027-01-10T09:00:00Z']) {
+      await expect(executeLinkedInAdsWrite('u1', { ...args, start_time }, session(), deps(li))).rejects.toThrow('end_time must be after start_time.');
+    }
+    expect(li.mutations()).toBe(0);
+    const { result } = await twoStep({ ...args, start_time: '2027-01-09T09:00:00Z' }, deps(li));
+    expect(result.verification).toBe('CONFIRMED');
+    expect(li.campaigns['81123'].runSchedule.end).toBe(end);
+    // A campaign that can't be changed at all still says so first.
+    li.campaigns['81123'].status = 'COMPLETED';
+    await expect(executeLinkedInAdsWrite('u1', { ...args, start_time: '2027-01-15T09:00:00Z' }, session(), deps(li))).rejects.toThrow(/is COMPLETED and cannot be/);
+  });
+
+  it('UPDATE with a new start after the stored end works when it also sends a later end', async () => {
+    const li = fakeLinkedIn();
+    li.campaigns['81123'].runSchedule.end = Date.parse('2027-01-10T09:00:00Z');
+    const { result } = await twoStep({ entity_type: 'CAMPAIGN', action: 'UPDATE', campaign_id: '81123', start_time: '2027-01-15T09:00:00Z', end_time: '2027-02-15T09:00:00Z' }, deps(li));
+    expect(result.verification).toBe('CONFIRMED');
   });
 
   it('ACTIVATE is a publish write for the paywall; a create is not', () => {
@@ -1048,7 +1104,8 @@ describe('no credential in any output', () => {
 describe('gateway', () => {
   const account = (over: Record<string, unknown> = {}) => ({
     platform: 'linkedin_ads', account_id: '5001', account_name: 'Acme',
-    config: { account_type: 'ad_account', currency: 'USD', access_token: TOKEN, refresh_token: 'RT-SECRET', token_expires_at: NOW + 40 * 86400000, scopes: ['rw_ads'] },
+    // The gateway's token check reads the real clock, not `now` (ENG-3701).
+    config: { account_type: 'ad_account', currency: 'USD', access_token: TOKEN, refresh_token: 'RT-SECRET', token_expires_at: Date.now() + 40 * 86400000, scopes: ['rw_ads'] },
     ...over,
   });
   const gw = (accounts: any[], over: Record<string, any> = {}) => {
@@ -1264,5 +1321,63 @@ describe('ENG-3263: shadow risk classification on previews (log only)', () => {
   it('a throwing hook never breaks the preview', async () => {
     const res: any = await executeLinkedInAdsWrite('u1', { entity_type: 'CAMPAIGN', action: 'PAUSE', campaign_id: '81124' }, session(), deps(fakeLinkedIn(), { shadowClassify: () => { throw new Error('boom'); } }));
     expect(res.status).toBe('PREVIEW');
+  });
+});
+
+// ENG-3899: LinkedIn refused such campaigns only after the person had approved the preview.
+describe('targeting facets LinkedIn does not take together', () => {
+  const clause = (name: string) => ({ facet_urn: `urn:li:adTargetingFacet:${name}`, values: ['urn:li:thing:1'] });
+  const run = async (include: string[], exclude: string[] = []) => {
+    const li = fakeLinkedIn();
+    const args = {
+      ...CAMPAIGN_CREATE, targeting_include: ['locations', ...include].map(clause),
+      ...(exclude.length ? { targeting_exclude: exclude.map(clause) } : {}),
+    };
+    const answer = await executeLinkedInAdsWrite('u1', args, session(), deps(li)).catch((e: unknown) => e);
+    expect(li.mutations()).toBe(0);
+    return answer as any;
+  };
+
+  it.each([
+    [['titles', 'seniorities'], 'titles', 'seniorities'],
+    [['seniorities', 'industries', 'titles'], 'titles', 'seniorities'],
+    [['titlesPast', 'jobFunctions'], 'titlesPast', 'jobFunctions'],
+    [['titlesAll', 'seniorities'], 'titlesAll', 'seniorities'],
+    [['jobTitles', 'functions'], 'titles', 'jobFunctions'],
+    [['employers', 'industries'], 'employers', 'industries'],
+    [['employersAll', 'staffCountRanges'], 'employersAll', 'staffCountRanges'],
+    [['employersPast', 'staffCountRanges'], 'employersPast', 'staffCountRanges'],
+  ])('refuses %j before the preview and names both facets', async (include, a, b) => {
+    const refused = await run(include);
+    expect(refused).toBeInstanceOf(MetaToolkitRefusal);
+    expect(refused.message).toBe(
+      `LinkedIn does not take urn:li:adTargetingFacet:${a} and urn:li:adTargetingFacet:${b} together in targeting_include. Keep one of them.`,
+    );
+  });
+
+  it.each([
+    [['titles', 'industries', 'staffCountRanges'], []],
+    [['seniorities', 'jobFunctions', 'industries', 'staffCountRanges'], []],
+    [['employers', 'titles'], []],
+    [['employers', 'seniorities', 'jobFunctions'], []],
+    [['seniorities'], ['titles']],
+    [['titles'], ['seniorities']],
+    [['industries'], ['employers']],
+    [['genders', 'ageRanges', 'groups', 'interfaceLocales'], ['seniorities']],
+    [['seniorities'], ['staffCountRanges']],
+  ])('previews include %j with exclude %j as before', async (include, exclude) => {
+    expect((await run(include, exclude)).status).toBe('PREVIEW');
+  });
+
+  it.each(['ageRanges', 'genders', 'groups', 'interfaceLocales'])('refuses %s in targeting_exclude before the preview', async (name) => {
+    const refused = await run([], ['seniorities', name]);
+    expect(refused).toBeInstanceOf(MetaToolkitRefusal);
+    expect(refused.message).toBe(`LinkedIn takes urn:li:adTargetingFacet:${name} only in targeting_include, not in targeting_exclude.`);
+  });
+
+  it('refuses staffCountRanges in both lists before the preview', async () => {
+    const refused = await run(['staffCountRanges'], ['staffCountRanges']);
+    expect(refused).toBeInstanceOf(MetaToolkitRefusal);
+    expect(refused.message).toBe('LinkedIn takes urn:li:adTargetingFacet:staffCountRanges in targeting_include or in targeting_exclude, not in both.');
   });
 });

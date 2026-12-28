@@ -296,11 +296,11 @@ describe('ENG-2922 Graph seam', () => {
   const ctx = (get: jest.Mock, post: jest.Mock = jest.fn()): MetaGraphContext => ({ http: { get, post }, accountId: '111', accessToken: 'tok', apiVersion: 'v25.0' });
 
   it('readOwnedMetaNode treats a node from another ad account, or a missing node, as absent', async () => {
-    expect(await readOwnedMetaNode(ctx(jest.fn().mockResolvedValue({ data: { id: '9', status: 'PAUSED', account_id: '222' } })), '9')).toBeNull();
-    expect(await readOwnedMetaNode(ctx(jest.fn().mockResolvedValue({ data: { id: '9', status: 'PAUSED', account_id: '111' } })), '9')).toMatchObject({ id: '9', status: 'PAUSED' });
+    expect(await readOwnedMetaNode(ctx(jest.fn().mockResolvedValue({ data: { id: '9', status: 'PAUSED', account_id: '222' } })), 'AD', '9')).toBeNull();
+    expect(await readOwnedMetaNode(ctx(jest.fn().mockResolvedValue({ data: { id: '9', status: 'PAUSED', account_id: '111' } })), 'AD', '9')).toMatchObject({ id: '9', status: 'PAUSED' });
     const missing = jest.fn().mockRejectedValue({ response: { data: { error: { code: 100, error_subcode: 33, message: 'does not exist' } } } });
-    expect(await readOwnedMetaNode(ctx(missing), '9')).toBeNull();
-    await expect(readOwnedMetaNode(ctx(jest.fn().mockRejectedValue(new Error('500'))), '9')).rejects.toThrow('500');
+    expect(await readOwnedMetaNode(ctx(missing), 'AD', '9')).toBeNull();
+    await expect(readOwnedMetaNode(ctx(jest.fn().mockRejectedValue(new Error('500'))), 'AD', '9')).rejects.toThrow('500');
   });
 
   it('readMetaRecentSpend sums spend over a window covering the account\'s local today and yesterday in any timezone', async () => {

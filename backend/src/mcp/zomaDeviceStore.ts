@@ -42,6 +42,10 @@ export interface ZomaDeviceRecord {
   chose?: string;
   /** Shape-checked signup tracking code (TRACKING_CODE_PARAM) from POST /api/zoma/setup; carried unchanged to the OAuth authorize URL. */
   trackingCode?: string;
+  /** Ad visitor ID (zomaAdVisitId.ts) from POST /api/zoma/setup; carried like the tracking code. */
+  adVisitId?: string;
+  /** The AI product that sent the visitor (AI_SOURCE_PARAM), such as "chatgpt"; carried like the tracking code. */
+  aiSource?: string;
 }
 
 export interface ZomaTokenRecord {

@@ -1,6 +1,7 @@
 import { ZOMA_EMAIL_STYLE as Z, zomaEmail, zomaEmailButton } from './zomaBrandKit';
 import dotenv from 'dotenv';
 import { isSuppressedSendResult } from '../utils/nonProdEmailGuard';
+import { CALLER_URL_MAX_TEXT_BYTES, fetchCallerUrlText } from '../utils/callerUrlFetch';
 
 import { resendService } from './resendService';
 import { deriveBlockedByCost } from './tokenUsageService';
@@ -10,6 +11,13 @@ import { userDb } from './db';
 import { taskCustomFromLine } from './senderAddressPolicy';
 import { reportContainsCrossAccountData, messagesReferenceCrossAccountTool, resolveAuthorizedReportRecipients, recordReportDeliveryState, deliveryEnforcementEnabled, logShadowDecision, recipientScopingEnabled } from './scheduledReportAccess';
 import { evaluateRunForRecipient, extractRunScope } from './scheduledReportScope';
+
+/**
+ * The HTML report of a task run, for its email. The address can come from text the user chose (ENG-3870), so only a public address is
+ * opened, within a size and a time limit. Throws on any failure, a 404 included.
+ */
+const fetchTaskReportHtml = (url: string, userId: string): Promise<string> =>
+  fetchCallerUrlText(url, { tool: 'task_execution_email', userId, maxBytes: CALLER_URL_MAX_TEXT_BYTES });
 
 /** Resolve `fallback` when `p` takes longer than `ms` or rejects; never rejects, never leaves a timer running. */
 function withTimeout<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
@@ -877,34 +885,25 @@ If it wasn't you, ignore this email: you won't be subscribed and you won't recei
         for (const file of execution.result_files) {
           if ((file.is_html || file.view_type === 'html') && file.url) {
             try {
-              // Import fetch
-              const fetch = require('node-fetch');
-              const response = await fetch(file.url);
+              const fetchedHtmlContent = await fetchTaskReportHtml(file.url, task.userId);
 
-              if (response.ok) {
-                const fetchedHtmlContent = await response.text();
-
-                if (task.sendHtmlReportOnly) {
-                  // For sendHTMLReportOnly, use raw HTML content without enhancement
-                  htmlContentFromFile = fetchedHtmlContent;
-                } else {
-                  // For regular emails, wrap with html-result div
-                  htmlContentFromFile = `
-                  <div class="html-result">
-                    ${fetchedHtmlContent}
-                  </div>
-                `;
-                }
-
-                htmlContentUrl = file.url; // Capture the URL for email history
-                console.log(`Successfully fetched HTML content from ${file.url}`);
-                break; // Use the first HTML file found
+              if (task.sendHtmlReportOnly) {
+                // For sendHTMLReportOnly, use raw HTML content without enhancement
+                htmlContentFromFile = fetchedHtmlContent;
               } else {
-                console.error(`Failed to fetch HTML content from ${file.url}: ${response.statusText}`);
-                // Don't set htmlContentFromFile for errors
+                // For regular emails, wrap with html-result div
+                htmlContentFromFile = `
+                <div class="html-result">
+                  ${fetchedHtmlContent}
+                </div>
+              `;
               }
+
+              htmlContentUrl = file.url; // Capture the URL for email history
+              console.log(`Successfully fetched HTML content from ${file.url}`);
+              break; // Use the first HTML file found
             } catch (error) {
-              console.error(`Error fetching HTML content from ${file.url}:`, error);
+              console.error(`Error fetching HTML content from ${file.url}:`, String((error as Error)?.message ?? error).slice(0, 200));
               // Don't set htmlContentFromFile for errors
             }
             break; // Process only the first HTML file found
@@ -1006,32 +1005,18 @@ If it wasn't you, ignore this email: you won't be subscribed and you won't recei
         for (const file of execution.result_files) {
           if ((file.is_html || file.view_type === 'html') && file.url) {
             try {
-              // Import fetch
-              const fetch = require('node-fetch');
-              const response = await fetch(file.url);
-
-              if (response.ok) {
-                const fetchedHtmlContent = await response.text();
-                htmlContentFromFile = `
-                <div class="html-result">
-                  <h3>HTML Result File:</h3>
-                  ${fetchedHtmlContent}
-                </div>
-              `;
-                htmlContentUrl = file.url; // Capture the URL for email history
-                console.log(`Successfully fetched HTML content from ${file.url}`);
-                break; // Use the first HTML file found
-              } else {
-                console.error(`Failed to fetch HTML content from ${file.url}: ${response.statusText}`);
-                htmlContentFromFile = `
-                <div class="html-result">
-                  <h3>HTML Result File:</h3>
-                  <p><i>Error fetching HTML content: ${response.statusText}</i></p>
-                </div>
-              `;
-              }
+              const fetchedHtmlContent = await fetchTaskReportHtml(file.url, task.userId);
+              htmlContentFromFile = `
+              <div class="html-result">
+                <h3>HTML Result File:</h3>
+                ${fetchedHtmlContent}
+              </div>
+            `;
+              htmlContentUrl = file.url; // Capture the URL for email history
+              console.log(`Successfully fetched HTML content from ${file.url}`);
+              break; // Use the first HTML file found
             } catch (error) {
-              console.error(`Error fetching HTML content from ${file.url}:`, error);
+              console.error(`Error fetching HTML content from ${file.url}:`, String((error as Error)?.message ?? error).slice(0, 200));
               htmlContentFromFile = `
               <div class="html-result">
                 <h3>HTML Result File:</h3>

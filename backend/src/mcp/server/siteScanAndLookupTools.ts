@@ -178,6 +178,8 @@ function scanAnswer(
     lists_cut: broken.length > keep || unverifiable.length > keep || robots.length > keep,
     truncated: result.truncated === true,
     deadline_exceeded: result.deadlineExceeded === true,
+    // Why pages were not crawled, when robots.txt could not be read: without it the answer looks as if the site forbade the scan (ENG-3849).
+    ...(result.robotsError ? { robots_error: cut(result.robotsError, 800) } : {}),
   };
 }
 

@@ -12,6 +12,7 @@ import { resolveBillingUserId } from '../services/tokenUsageService';
 import { getSubscriptionTypeConfig, getUserSubscriptionType } from '../services/subscriptionService';
 import { getActiveLlmUsageTopUpPackages, resolveLlmUsageTopUpPackage } from '../services/llmUsageTopUpService';
 import { emitAccountSignal } from '../services/serverSignalEmitter';
+import { getZomaHeldPlan, getZomaPlanCustomerId } from '../mcp/zomaBilling';
 
 dotenv.config();
 
@@ -631,8 +632,9 @@ const SUBSCRIBED_STATUSES = new Set(["active", "trialing", "past_due", "cancelin
  * @route GET /api/stripe/billing-summary
  * @desc ENG-2571: whether the user has a card on file (on any of their Stripe customers),
  *       its brand/last4, and whether it was saved through Zoma's setup Checkout. Read-only;
- *       never returns a Stripe customer id. Org members billed through the owner get the
- *       empty summary without a Stripe call. A Stripe error is a 503, never "no card".
+ *       never returns a Stripe customer id. Org members billed through the owner get no
+ *       card, only their own Zoma plan (ENG-3954). A Stripe error is a 503, never "no card".
+ *       ENG-3686: `zomaPlan` is there only for a user who holds a Zoma plan.
  * @access Private (requires authentication)
  */
 router.get("/billing-summary", authenticateToken, async (req: Request, res: Response) => {
@@ -652,13 +654,13 @@ router.get("/billing-summary", authenticateToken, async (req: Request, res: Resp
     console.error("[billing-summary] user lookup failed:", error?.message);
     return res.status(500).json({ error: "Failed to load billing summary." });
   }
-  if (orgManaged) {
-    return res.json({ hasPaymentMethod: false, isZoma: false, card: null });
-  }
 
   try {
-    const pm = await stripeService.resolveUserPaymentMethod(user, userId);
-    res.json({ hasPaymentMethod: pm.hasPaymentMethod, isZoma: pm.isZoma, card: pm.card });
+    const [pm, zomaPlan] = await Promise.all([
+      orgManaged ? { hasPaymentMethod: false, isZoma: false, card: null } : stripeService.resolveUserPaymentMethod(user, userId),
+      getZomaHeldPlan(userId),
+    ]);
+    res.json({ hasPaymentMethod: pm.hasPaymentMethod, isZoma: pm.isZoma, card: pm.card, ...(zomaPlan ? { zomaPlan } : {}) });
   } catch (error: any) {
     console.error("[billing-summary] Stripe lookup failed:", error?.message);
     res.status(503).json({ error: "Could not load your payment method from Stripe. Try again shortly." });
@@ -668,6 +670,7 @@ router.get("/billing-summary", authenticateToken, async (req: Request, res: Resp
 /**
  * @route POST /api/stripe/create-customer-portal-session
  * @desc Create a Stripe Customer Portal session for the authenticated user
+ *       ENG-3692: `{ plan: "zoma" }` opens the customer that holds the user's Zoma plan, and no other.
  * @access Private (requires authentication)
  */
 router.post(
@@ -690,12 +693,13 @@ router.post(
     }
 
     try {
-      const user = await userDb.getUserById(userId);
+      const forZomaPlan = req.body?.plan === "zoma";
+      const user = forZomaPlan ? undefined : await userDb.getUserById(userId);
       // ENG-2571: a non-subscriber's card (e.g. saved through Zoma's setup Checkout) lives
       // on whichever customer holds it, which need not be user.stripe_customer_id. With no
       // card anywhere, the row's customer still opens (e.g. a churned user's invoice history),
       // and a failed lookup falls back to it rather than blocking a portal that opened before.
-      let customerId: string | undefined | null = user?.stripe_customer_id;
+      let customerId: string | undefined | null = forZomaPlan ? await getZomaPlanCustomerId(userId) : user?.stripe_customer_id;
       if (user && !SUBSCRIBED_STATUSES.has(user.subscription_status)) {
         try {
           customerId =

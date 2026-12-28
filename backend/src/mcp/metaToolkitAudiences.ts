@@ -28,7 +28,9 @@
  */
 import { getJwtSecret } from '../config/jwt';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
+import { nextCursor } from './metaToolkitPaging';
 import { assertAdsManagementGranted } from './metaToolkitWrites';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import {
@@ -132,6 +134,20 @@ const MAX_EXCLUDE_AD_SETS = 50;
 const DEFAULT_EXCLUSION_NAME = 'Existing customers (Zoma)';
 const FORBIDDEN_PARAMS = ['confirm', 'override_tracking_check', 'tracking_override_token', 'budget_confirmation_token'];
 
+/** ENG-3734: what each action uses besides the account. Anything else used to be ignored without a word. */
+const ACTION_ARGS: Record<string, readonly string[]> = {
+  LIST: [],
+  GET: ['audience_id'],
+  LIST_AD_SETS: ['audience_id'],
+  CREATE: ['source', 'params'],
+  UPDATE: ['audience_id', 'params'],
+  ADD_USERS: ['audience_id', 'params'],
+  REMOVE_USERS: ['audience_id', 'params'],
+  DELETE: ['audience_id'],
+  EXCLUDE_CUSTOMERS: ['audience_id', 'ad_set_ids', 'ad_set_id', 'params'],
+};
+const CREATE_PARAMS = ['name', 'description', 'emails', 'phones'];
+
 const normAccount = (v: unknown) => String(v ?? '').trim().replace(/^act_/, '');
 
 interface Ctx {
@@ -166,7 +182,8 @@ export function isTermsNotAccepted(errorOrMessage: unknown): boolean {
   return /terms/i.test(text) && /(custom audience|customer list|audience)/i.test(text);
 }
 
-function termsResult(accountId: string) {
+/** `created`: a customer list this call created before Meta asked for the terms, and what to do with it next (ENG-3759). */
+function termsResult(accountId: string, created?: { id: string; next: string }) {
   const url = termsAcceptanceUrl(accountId);
   return {
     success: false,
@@ -174,7 +191,8 @@ function termsResult(accountId: string) {
     terms_url: url,
     message:
       `Meta requires the ad account's Custom Audience Terms to be accepted before custom audiences can be created or changed. ` +
-      `Ask the user to open ${url} while logged into the Business that owns ad account act_${normAccount(accountId)}, accept the terms, then retry this exact request (it is a one-time step per ad account). Nothing was changed.`,
+      `Ask the user to open ${url} while logged into the Business that owns ad account act_${normAccount(accountId)}, accept the terms, then ${created?.next ?? 'retry this exact request'} (it is a one-time step per ad account). ` +
+      (created ? `Audience ${created.id} was created without members; nothing else was changed.` : 'Nothing was changed.'),
   };
 }
 
@@ -208,7 +226,7 @@ async function getOwnedAudience(ctx: Ctx, rawId: unknown, field = 'audience_id')
   try {
     node = await ctx.deps.graph(ctx.userId, ctx.accountId, 'GET', id, { fields: AUDIENCE_FIELDS });
   } catch (error) {
-    throw new MetaToolkitRefusal(`Could not read audience ${id}: ${metaMessage(error)}`);
+    throw new MetaToolkitRefusal(`Could not read audience ${id}: ${metaMessage(error)}`, metaFailureReason(error));
   }
   if (!node?.id || normAccount(node.account_id) !== normAccount(ctx.accountId)) {
     throw new MetaToolkitRefusal(`Audience ${id} is not in the selected ad account act_${normAccount(ctx.accountId)}.`);
@@ -221,7 +239,7 @@ async function getOwnedAdSet(ctx: Ctx, id: string) {
   try {
     node = await ctx.deps.graph(ctx.userId, ctx.accountId, 'GET', id, { fields: AD_SET_FIELDS });
   } catch (error) {
-    throw new MetaToolkitRefusal(`Could not read ad set ${id}: ${metaMessage(error)}`);
+    throw new MetaToolkitRefusal(`Could not read ad set ${id}: ${metaMessage(error)}`, metaFailureReason(error));
   }
   if (!node?.id || normAccount(node.account_id) !== normAccount(ctx.accountId)) {
     throw new MetaToolkitRefusal(`Ad set ${id} is not in the selected ad account act_${normAccount(ctx.accountId)}.`);
@@ -234,14 +252,27 @@ async function listPaged(ctx: Ctx, path: string, fields: string) {
   let after: string | undefined;
   for (let page = 0; page < MAX_LIST_PAGES; page++) {
     const res = await ctx.deps.graph(ctx.userId, ctx.accountId, 'GET', path, { fields, limit: 200, ...(after ? { after } : {}) });
-    items.push(...(Array.isArray(res?.data) ? res.data : []));
-    after = res?.paging?.next ? res?.paging?.cursors?.after : undefined;
-    if (!after) return { items, truncated: false };
+    // ENG-3543: no list is a failed read, not "no ad set uses this audience". Each caller words the refusal and takes its
+    // reason from this error; a 200 without a Meta error is `invalid_output` (ENG-3708).
+    if (!Array.isArray(res?.data)) throw Object.assign(new Error('Meta request failed'), { status: 200 });
+    items.push(...res.data);
+    if (!res.paging?.next) return { items, truncated: false };
+    const next = nextCursor(res.paging);
+    if (!next || next === after) break; // another page that cannot be asked for: the list is not complete
+    after = next;
   }
   return { items, truncated: true };
 }
 
 const audienceIds = (list: unknown): string[] => (Array.isArray(list) ? list.map((a: any) => String(a?.id ?? '')).filter(Boolean) : []);
+/** ENG-3602: Meta also keeps audiences in flexible_spec entries (targeted) and in exclusions (excluded). */
+const targetedAudienceIds = (targeting: any): string[] => [
+  ...audienceIds(targeting?.custom_audiences),
+  ...(Array.isArray(targeting?.flexible_spec) ? targeting.flexible_spec.flatMap((s: any) => audienceIds(s?.custom_audiences)) : []),
+];
+const excludedAudienceIds = (targeting: any): string[] => [
+  ...audienceIds(targeting?.excluded_custom_audiences), ...audienceIds(targeting?.exclusions?.custom_audiences),
+];
 const isActive = (adSet: any) => adSet?.effective_status === 'ACTIVE' || adSet?.status === 'ACTIVE';
 
 /** Ad sets in the account whose targeting includes or excludes the audience. */
@@ -250,11 +281,11 @@ async function adSetsUsing(ctx: Ctx, audienceId: string) {
   try {
     listed = await listPaged(ctx, '{account}/adsets', AD_SET_FIELDS);
   } catch (error) {
-    throw new MetaToolkitRefusal(`Could not list ad sets: ${metaMessage(error)}`);
+    throw new MetaToolkitRefusal(`Could not list ad sets: ${metaMessage(error)}`, metaFailureReason(error));
   }
   const adSets = listed.items.flatMap((a: any) => {
-    const included = audienceIds(a?.targeting?.custom_audiences).includes(audienceId);
-    const excluded = audienceIds(a?.targeting?.excluded_custom_audiences).includes(audienceId);
+    const included = targetedAudienceIds(a?.targeting).includes(audienceId);
+    const excluded = excludedAudienceIds(a?.targeting).includes(audienceId);
     if (!included && !excluded) return [];
     return [{ id: String(a.id), name: a.name ?? null, status: a.status ?? null, effective_status: a.effective_status ?? null, usage: included ? 'included' : 'excluded' }];
   });
@@ -287,10 +318,12 @@ async function guarded(ctx: Ctx, action: string, fingerprintData: Record<string,
   return apply();
 }
 
+const PHONE_FORMAT_HINT = 'Phones need the country code (e.g. 14155550123).';
+
 function countLine(ids: HashedIdentifiers, verb: string): string {
   const total = ids.EMAIL.length + ids.PHONE.length;
   const skipped = [ids.invalid ? `${ids.invalid} invalid` : '', ids.duplicates ? `${ids.duplicates} duplicate` : ''].filter(Boolean).join(', ');
-  return `${verb} ${total} hashed identifier(s) (${ids.EMAIL.length} email, ${ids.PHONE.length} phone)${skipped ? `; ${skipped} entr${ids.invalid + ids.duplicates === 1 ? 'y' : 'ies'} skipped` : ''}. Emails and phones are normalized and SHA-256 hashed by Zoma before anything is sent; raw values are never stored or logged.`;
+  return `${verb} ${total} hashed identifier(s) (${ids.EMAIL.length} email, ${ids.PHONE.length} phone)${skipped ? `; ${skipped} entr${ids.invalid + ids.duplicates === 1 ? 'y' : 'ies'} skipped` : ''}.${ids.invalidPhones ? ` ${PHONE_FORMAT_HINT}` : ''} Emails and phones are normalized and SHA-256 hashed by Zoma before anything is sent; raw values are never stored or logged.`;
 }
 
 function identifiersFrom(params: any, required: boolean): HashedIdentifiers | null {
@@ -301,23 +334,36 @@ function identifiersFrom(params: any, required: boolean): HashedIdentifiers | nu
   }
   const ids = hashIdentifiers(params.emails, params.phones);
   if (ids.EMAIL.length + ids.PHONE.length === 0) {
-    throw new MetaToolkitRefusal('None of the supplied emails or phones were valid. Phones need the country code (e.g. 14155550123).');
+    throw new MetaToolkitRefusal('None of the supplied emails or phones were valid. ' + PHONE_FORMAT_HINT);
   }
   return ids;
 }
 
-/** Send hashed identifiers in Meta-sized batches; verification from Meta's per-batch receipt counts. */
-async function sendUsers(ctx: Ctx, audienceId: string, ids: HashedIdentifiers, remove: boolean) {
+/** A thrown change may have been applied, except when the Meta login was refused before anything was sent (ENG-3759). */
+const thrownMayHaveApplied = (error: any): boolean => !error?.isMetaAuthError;
+
+/**
+ * Send hashed identifiers in Meta-sized batches; verification from Meta's per-batch receipt counts.
+ * `created`: this call made the audience, so a thrown error must not hide its id.
+ */
+async function sendUsers(ctx: Ctx, audienceId: string, ids: HashedIdentifiers, remove: boolean, created = false) {
   const sent = ids.EMAIL.length + ids.PHONE.length;
   let received = 0;
   let invalid = 0;
   let countsKnown = true;
   for (const schema of ['EMAIL', 'PHONE'] as const) {
     for (const chunk of batches(ids[schema])) {
-      const r = await ctx.deps.users(ctx.userId, ctx.accountId, audienceId, schema, chunk, remove);
+      let r: Awaited<ReturnType<typeof ctx.deps.users>>;
+      try {
+        r = await ctx.deps.users(ctx.userId, ctx.accountId, audienceId, schema, chunk, remove);
+      } catch (error) {
+        if (!created && received === 0) throw error;
+        const unknown = thrownMayHaveApplied(error);
+        return { failed: metaMessage(error), reason: unknown ? unansweredChangeReason(error) : metaFailureReason(error), unknown, sent, received, invalid };
+      }
       if (!r?.success) {
         if (isTermsNotAccepted(String(r?.message ?? ''))) return { terms: true as const, sent, received };
-        return { failed: String(r?.message || 'Meta did not accept the identifiers.'), unknown: isOutcomeUnknownFailure(r), sent, received, invalid };
+        return { failed: String(r?.message || 'Meta did not accept the identifiers.'), reason: isOutcomeUnknownFailure(r) ? unansweredChangeReason(r) : metaFailureReason(r), unknown: isOutcomeUnknownFailure(r), sent, received, invalid };
       }
       if (r.received === undefined || !Number.isFinite(r.received)) countsKnown = false;
       else received += r.received;
@@ -360,13 +406,26 @@ function audienceSummary(a: any) {
   };
 }
 
+/** `source` / `params` as an object, also when a client sends it as JSON text. Anything else is refused, never dropped. */
+function objectArg(raw: unknown, field: string): Record<string, any> {
+  if (raw === undefined || raw === null || raw === '') return {};
+  let value: unknown = raw;
+  if (typeof raw === 'string') {
+    try { value = JSON.parse(raw); } catch { value = undefined; }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new MetaToolkitRefusal(`${field} must be an object.`);
+  return { ...value };
+}
+
 // ── actions ─────────────────────────────────────────────────────────────────────────
 
 async function createAudience(ctx: Ctx, args: any, params: any) {
+  const unused = unusedArgs(params, CREATE_PARAMS);
+  if (unused.length) throw new MetaToolkitRefusal(`CREATE takes only params: ${CREATE_PARAMS.join(', ')}. Not allowed: ${unused.join(', ')}. Who is in the audience goes in source.`);
   const name = String(params.name ?? '').trim();
   if (!name || name.length > 200) throw new MetaToolkitRefusal('params.name is required (1-200 characters).');
   const description = params.description === undefined ? undefined : String(params.description).slice(0, 500);
-  const spec = buildAudienceSpec(args.source);
+  const spec = buildAudienceSpec(objectArg(args.source, 'source'));
   if (spec.type !== 'customer_list' && (params.emails !== undefined || params.phones !== undefined)) {
     throw new MetaToolkitRefusal('params.emails / params.phones are only for source.type customer_list.');
   }
@@ -391,8 +450,8 @@ async function createAudience(ctx: Ctx, args: any, params: any) {
       });
     } catch (error) {
       if (isTermsNotAccepted(error)) return termsResult(ctx.accountId);
-      if ((error as any)?.outcomeUnknown) return unconfirmedResult('audience create', metaMessage(error), check);
-      return { success: false, status: 'FAILED', message: `Meta did not create the audience: ${metaMessage(error)}` };
+      if ((error as any)?.outcomeUnknown) return { ...unconfirmedResult('audience create', metaMessage(error), check), ...unansweredChangeReason(error) };
+      return { success: false, status: 'FAILED', message: `Meta did not create the audience: ${metaMessage(error)}`, ...metaFailureReason(error) };
     }
     const id = created?.id ? String(created.id) : '';
     if (!id) return unconfirmedResult('audience create', 'no audience id came back', check);
@@ -400,13 +459,13 @@ async function createAudience(ctx: Ctx, args: any, params: any) {
     const verdicts: WriteVerification[] = [];
     let usersNote = '';
     if (ids) {
-      const sent = await sendUsers(ctx, id, ids, false);
-      if ('terms' in sent) return { ...termsResult(ctx.accountId), id, verification: 'MISMATCH' as const, message: `Audience ${id} was created but its members were not added: ${termsResult(ctx.accountId).message}` };
+      const sent = await sendUsers(ctx, id, ids, false, true);
+      if ('terms' in sent) return { ...termsResult(ctx.accountId, { id, next: `add the members to audience ${id} with ADD_USERS` }), id, verification: 'MISMATCH' as const };
       if ('failed' in sent) {
         verdicts.push(sent.unknown ? 'UNCONFIRMED' : 'MISMATCH');
         usersNote = sent.unknown
           ? ` Meta gave no definite answer when the members were added (${sent.failed}), so some or all of them may be in the audience.`
-          : ` Members were NOT added: ${sent.failed}`;
+          : sent.received > 0 ? ` Meta received ${sent.received} of ${sent.sent} identifier(s), then failed: ${sent.failed}` : ` Members were NOT added: ${sent.failed}`;
       } else {
         verdicts.push(sent.verification);
         usersNote = ` ${usersMessage(false, sent, id)}`;
@@ -475,8 +534,8 @@ async function updateAudience(ctx: Ctx, args: any, params: any) {
       await ctx.deps.graph(ctx.userId, ctx.accountId, 'POST', String(current.id), change);
     } catch (error) {
       if (isTermsNotAccepted(error)) return termsResult(ctx.accountId);
-      if ((error as any)?.outcomeUnknown) return unconfirmedResult('audience update', metaMessage(error), `read audience ${current.id} with GET first.`, String(current.id));
-      return { success: false, status: 'FAILED', message: `Meta did not update the audience: ${metaMessage(error)}` };
+      if ((error as any)?.outcomeUnknown) return { ...unconfirmedResult('audience update', metaMessage(error), `read audience ${current.id} with GET first.`, String(current.id)), ...unansweredChangeReason(error) };
+      return { success: false, status: 'FAILED', message: `Meta did not update the audience: ${metaMessage(error)}`, ...metaFailureReason(error) };
     }
     const read = await readAudienceState(ctx, String(current.id));
     let verification: WriteVerification = 'CONFIRMED';
@@ -536,12 +595,12 @@ async function changeUsers(ctx: Ctx, args: any, params: any, remove: boolean) {
     if ('terms' in sent) return termsResult(ctx.accountId);
     if ('failed' in sent) {
       if (sent.unknown) {
-        return unconfirmedResult(remove ? 'member removal' : 'member upload', String(sent.failed),
-          `Meta received ${sent.received} of ${sent.sent} identifier(s) before that${sent.invalid ? ` and rejected ${sent.invalid} of them as invalid` : ''}. Read audience ${audience.id} with GET first.`, String(audience.id));
+        return { ...sent.reason, ...unconfirmedResult(remove ? 'member removal' : 'member upload', String(sent.failed),
+          `Meta received ${sent.received} of ${sent.sent} identifier(s) before that${sent.invalid ? ` and rejected ${sent.invalid} of them as invalid` : ''}. Read audience ${audience.id} with GET first.`, String(audience.id)) };
       }
       return sent.received > 0
-        ? { success: false, verification: 'MISMATCH' as const, id: String(audience.id), message: `Meta received ${sent.received} of ${sent.sent} identifier(s), then failed: ${sent.failed}` }
-        : { success: false, status: 'FAILED', message: sent.failed };
+        ? { success: false, verification: 'MISMATCH' as const, id: String(audience.id), message: `Meta received ${sent.received} of ${sent.sent} identifier(s), then failed: ${sent.failed}`, ...sent.reason }
+        : { success: false, status: 'FAILED', message: sent.failed, ...sent.reason };
     }
     return {
       success: sent.verification === 'CONFIRMED',
@@ -566,20 +625,22 @@ async function deleteAudience(ctx: Ctx, args: any) {
       'Deleting it changes who those ad sets reach. Pause them or remove the audience from their targeting first, or, if the user explicitly wants this, repeat with confirm_in_use=true.',
     );
   }
+  const notAllChecked = 'This ad account has too many ad sets to check them all for this audience.';
   if (usage.truncated && args.confirm_in_use !== true) {
-    throw new MetaToolkitRefusal('This ad account has too many ad sets to check them all for this audience. Repeat with confirm_in_use=true only if the user accepts deleting it without that check.');
+    throw new MetaToolkitRefusal(`${notAllChecked} Repeat with confirm_in_use=true only if the user accepts deleting it without that check.`);
   }
-  return guarded(ctx, 'DELETE', { audienceId: audience.id, usage: usage.adSets.map((a) => `${a.id}:${a.usage}:${a.effective_status}`) }, [
+  return guarded(ctx, 'DELETE', { audienceId: audience.id, usage: usage.adSets.map((a) => `${a.id}:${a.usage}:${a.effective_status}`), truncated: usage.truncated || undefined }, [
     `DELETE audience "${audience.name}" (${audience.id}). This cannot be undone.`,
     usage.adSets.length
       ? `Used by ${usage.adSets.length} ad set(s): ${usage.adSets.map((a) => `${a.name ?? a.id} (${a.id}, ${a.usage}, ${a.effective_status ?? a.status})`).join('; ')}.`
-      : 'No ad sets in this account use it.',
+      : usage.truncated ? '' : 'No ad sets in this account use it.',
+    usage.truncated ? notAllChecked : '',
   ], async () => {
     try {
       await ctx.deps.graph(ctx.userId, ctx.accountId, 'DELETE', String(audience.id));
     } catch (error) {
-      if ((error as any)?.outcomeUnknown) return unconfirmedResult('audience delete', metaMessage(error), `read audience ${audience.id} with GET first.`, String(audience.id));
-      return { success: false, status: 'FAILED', message: `Meta did not delete the audience: ${metaMessage(error)}` };
+      if ((error as any)?.outcomeUnknown) return { ...unconfirmedResult('audience delete', metaMessage(error), `read audience ${audience.id} with GET first.`, String(audience.id)), ...unansweredChangeReason(error) };
+      return { success: false, status: 'FAILED', message: `Meta did not delete the audience: ${metaMessage(error)}`, ...metaFailureReason(error) };
     }
     let verification: WriteVerification;
     try {
@@ -629,7 +690,7 @@ async function excludeCustomers(ctx: Ctx, args: any, params: any) {
       listed = await listPaged(ctx, '{account}/customaudiences', 'id,name,subtype');
     } catch (error) {
       if (isTermsNotAccepted(error)) return termsResult(ctx.accountId);
-      throw new MetaToolkitRefusal(`Could not list custom audiences: ${metaMessage(error)}`);
+      throw new MetaToolkitRefusal(`Could not list custom audiences: ${metaMessage(error)}`, metaFailureReason(error));
     }
     const match = listed.items.find((a: any) => String(a?.name) === name && String(a?.subtype ?? '').toUpperCase() === 'CUSTOM');
     audience = match ? { id: String(match.id), name, reuse: 'by_name' } : { id: '', name, reuse: 'create' };
@@ -640,7 +701,7 @@ async function excludeCustomers(ctx: Ctx, args: any, params: any) {
   const plans = adSets.map((s: any) => {
     const targeting = s.targeting && typeof s.targeting === 'object' ? s.targeting : {};
     const excluded = audienceIds(targeting.excluded_custom_audiences);
-    if (audience.id && audienceIds(targeting.custom_audiences).includes(audience.id)) {
+    if (audience.id && targetedAudienceIds(targeting).includes(audience.id)) {
       throw new MetaToolkitRefusal(`Ad set "${s.name}" (${s.id}) targets audience ${audience.id}; it cannot also exclude it. Remove it from that ad set's targeting first.`);
     }
     return { adSet: s, targeting, excluded, already: !!audience.id && excluded.includes(audience.id) };
@@ -662,6 +723,7 @@ async function excludeCustomers(ctx: Ctx, args: any, params: any) {
   ], async () => {
     const steps: Array<Record<string, unknown>> = [];
     const verdicts: WriteVerification[] = [];
+    let refusal: unknown;
     let audienceId = audience.id;
     if (!audienceId) {
       const check = `no ad set was changed. List the audiences and look for "${audience.name}"; a new EXCLUDE_CUSTOMERS preview reuses it if it exists.`;
@@ -673,23 +735,28 @@ async function excludeCustomers(ctx: Ctx, args: any, params: any) {
         audienceId = created?.id ? String(created.id) : '';
       } catch (error) {
         if (isTermsNotAccepted(error)) return termsResult(ctx.accountId);
-        if ((error as any)?.outcomeUnknown) return unconfirmedResult('audience create', metaMessage(error), check);
-        return { success: false, status: 'FAILED', message: `Meta did not create the audience; no ad set was changed: ${metaMessage(error)}` };
+        if ((error as any)?.outcomeUnknown) return { ...unconfirmedResult('audience create', metaMessage(error), check), ...unansweredChangeReason(error) };
+        return { success: false, status: 'FAILED', message: `Meta did not create the audience; no ad set was changed: ${metaMessage(error)}`, ...metaFailureReason(error) };
       }
       if (!audienceId) return unconfirmedResult('audience create', 'no audience id came back', check);
       steps.push({ step: 'create_audience', audience_id: audienceId, result: 'created' });
     }
     if (ids) {
-      const sent = await sendUsers(ctx, audienceId, ids, false);
-      if ('terms' in sent) return { ...termsResult(ctx.accountId), audience_id: audienceId };
+      const sent = await sendUsers(ctx, audienceId, ids, false, steps.length > 0);
+      if ('terms' in sent) {
+        return steps.length
+          ? { ...termsResult(ctx.accountId, { id: audienceId, next: 'run EXCLUDE_CUSTOMERS again, which reuses this list' }), id: audienceId, audience_id: audienceId, verification: 'MISMATCH' as const, steps }
+          : { ...termsResult(ctx.accountId), audience_id: audienceId };
+      }
       if ('failed' in sent) {
         if (sent.unknown) {
           return {
+            ...sent.reason,
             ...unconfirmedResult('member upload', String(sent.failed), `no ad set was changed. Read customer list ${audienceId} with GET first.`, audienceId),
             audience_id: audienceId, steps,
           };
         }
-        return { success: false, verification: 'MISMATCH' as const, id: audienceId, audience_id: audienceId, steps, message: `Customer list ${audienceId} is ready but its members were not added (${sent.failed}); no ad set was changed.` };
+        return { success: false, verification: 'MISMATCH' as const, id: audienceId, audience_id: audienceId, steps, message: `Customer list ${audienceId} is ready but ${sent.received > 0 ? `Meta received only ${sent.received} of ${sent.sent} identifier(s)` : 'its members were not added'} (${sent.failed}); no ad set was changed.` };
       }
       verdicts.push(sent.verification);
       steps.push({ step: 'add_users', audience_id: audienceId, sent: sent.sent, received: sent.received, verification: sent.verification });
@@ -702,16 +769,34 @@ async function excludeCustomers(ctx: Ctx, args: any, params: any) {
         continue;
       }
       const targeting = { ...plan.targeting, excluded_custom_audiences: [...plan.excluded, audienceId].map((id) => ({ id })) };
-      const preview = await ctx.deps.previewAdSetUpdate(ctx.userId, ctx.accountId, adSetId, { targeting });
+      // ENG-3759: once something was changed, a thrown error ends this ad set only, so the answer still lists what was done.
+      const changed = steps.some((s) => ['created', 'applied', 'no_definite_answer'].includes(String(s.result)) || s.step === 'add_users');
+      let preview: any;
+      try {
+        preview = await ctx.deps.previewAdSetUpdate(ctx.userId, ctx.accountId, adSetId, { targeting });
+      } catch (error) {
+        if (!changed) throw error;
+        preview = { error: metaMessage(error) };
+      }
       if (!preview?.awaitingUserConfirmation || !preview.metaWriteDispatch) {
+        refusal ??= preview;
         steps.push({ step: 'exclude', ad_set_id: adSetId, result: 'not_sent', error: String(preview?.error || preview?.message || 'could not be prepared') });
         verdicts.push('MISMATCH');
         continue;
       }
-      const { result } = await ctx.deps.dispatch(ctx.userId, preview.metaWriteDispatch);
+      let result: any;
+      let thrown = false;
+      try {
+        ({ result } = await ctx.deps.dispatch(ctx.userId, preview.metaWriteDispatch));
+      } catch (error) {
+        thrown = thrownMayHaveApplied(error);
+        if (!thrown && !changed) throw error;
+        result = { success: false, error: metaMessage(error) };
+      }
       // No definite answer: the ad set may have changed, so the read-back below decides.
-      const unknown = !result?.blocked && !result?.throttled && isOutcomeUnknownFailure(result);
+      const unknown = thrown || (!result?.blocked && !result?.throttled && isOutcomeUnknownFailure(result));
       if (!unknown && (!result?.success || result?.blocked || result?.throttled)) {
+        refusal ??= result;
         steps.push({ step: 'exclude', ad_set_id: adSetId, result: 'failed', error: String(result?.error || result?.message || 'Meta did not apply it') });
         verdicts.push('MISMATCH');
         continue;
@@ -720,8 +805,12 @@ async function excludeCustomers(ctx: Ctx, args: any, params: any) {
       const v: WriteVerification = !read
         ? 'UNCONFIRMED'
         : audienceIds(read?.targeting?.excluded_custom_audiences).includes(audienceId) ? 'CONFIRMED' : 'MISMATCH';
-      steps.push({ step: 'exclude', ad_set_id: adSetId, result: unknown ? 'no_definite_answer' : 'applied', verification: v });
+      steps.push({ step: 'exclude', ad_set_id: adSetId, result: unknown ? 'no_definite_answer' : 'applied', ...(thrown ? { error: result.error } : {}), verification: v });
       verdicts.push(v);
+    }
+    // Every change was refused, so nothing was changed: a failed call, not a recorded and billed change.
+    if (refusal && steps.every((s) => ['failed', 'not_sent', 'already_excluded'].includes(String(s.result)))) {
+      return { success: false, status: 'FAILED', id: audienceId, audience_id: audienceId, steps, message: 'No ad set was changed; see steps for the reason.', ...metaFailureReason(refusal) };
     }
     const verification = combine(verdicts);
     return {
@@ -750,7 +839,9 @@ export async function executeMetaToolkitAudience(userId: string, rawArgs: any, d
   if (![...AUDIENCE_READ_ACTIONS, ...AUDIENCE_WRITE_ACTIONS].includes(action as any)) {
     throw new MetaToolkitRefusal(`action must be one of: ${[...AUDIENCE_READ_ACTIONS, ...AUDIENCE_WRITE_ACTIONS].join(', ')}.`);
   }
-  const params = args.params && typeof args.params === 'object' && !Array.isArray(args.params) ? { ...args.params } : {};
+  const unused = unusedArgs(args, ['action', 'account_id', 'confirm_in_use', ...ACTION_ARGS[action]]);
+  if (unused.length) throw new MetaToolkitRefusal(`${action} does not accept: ${unused.join(', ')}.`);
+  const params = objectArg(args.params, 'params');
   for (const key of FORBIDDEN_PARAMS) {
     if (params[key] !== undefined) throw new MetaToolkitRefusal(`params.${key} is not available to external Meta Toolkit callers. Use the top-level confirm + preview_token flow.`);
   }
@@ -768,7 +859,7 @@ export async function executeMetaToolkitAudience(userId: string, rawArgs: any, d
         };
       } catch (error) {
         if (isTermsNotAccepted(error)) return termsResult(ctx.accountId);
-        throw new MetaToolkitRefusal(`Could not list custom audiences: ${metaMessage(error)}`);
+        throw new MetaToolkitRefusal(`Could not list custom audiences: ${metaMessage(error)}`, metaFailureReason(error));
       }
     }
     case 'GET':
