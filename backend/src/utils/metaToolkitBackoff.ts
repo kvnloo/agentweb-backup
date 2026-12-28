@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'async_hooks';
+import { noteChangeAccepted } from './acceptedChange';
 import axios from 'axios';
 import { parseBusinessUseCaseUsage } from './metaBusinessUsage';
 
@@ -39,7 +40,7 @@ async function retryAllowed(headers: any, data: any, status?: number, mutating =
   if (!state) return false;
   // ENG-3745: once a change was sent, high usage alone is no refusal. Meta's answer, with the new ID or the real error, is kept.
   if ((state.writeSent || mutating) && !refusedForLimit(data, status)) {
-    if (mutating && status !== undefined && status < 400) state.writeAccepted = true;
+    if (mutating && status !== undefined && status < 400) { state.writeAccepted = true; noteChangeAccepted(); }
     return false;
   }
   const limited = signal(headers, data, status);

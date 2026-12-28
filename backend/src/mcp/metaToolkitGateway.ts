@@ -29,6 +29,7 @@ import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall, w
 import { isSignalsRead } from './metaToolkitSignals';
 import { refusalRetryMarker, withRetryMarker } from './zomaRetryable';
 import { redactCredentials } from '../utils/redactCredentials';
+import { watchChanges } from '../utils/acceptedChange';
 import { RateLimiter } from '../middleware/rateLimiter';
 import { effectiveApiKeyScopes, findScopeDenial } from './server/apiKeyScopes';
 import { AUDIENCE_TOOL_NAME, isAudienceWriteRequest, isZomaTool, linkedInAdsOfferedTo, xAdsToolkitEnabled, youtubeAdsToolkitEnabled } from './zomaToolDefinitions';
@@ -536,7 +537,8 @@ export function stripCredentials<T>(value: T, depth = 0, failed = false): T {
   }
   if (depth > 12 || value === null || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map((v) => stripCredentials(v, depth + 1, failed)) as unknown as T;
-  const inFailure = failed || (value as Record<string, unknown>).success === false;
+  // A preview also has success: false, but its text is the customer's own.
+  const inFailure = failed || ((value as Record<string, unknown>).success === false && typeof (value as Record<string, unknown>).preview_token !== 'string');
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
     if (SECRET_KEYS.has(k)) continue;
@@ -587,6 +589,15 @@ export async function handleAuthenticatedMetaToolkitCall(
   request: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>,
   deps: MetaToolkitGatewayDeps = defaultDeps,
 ) {
+  return watchChanges((accepted) => callAndExplain(caller, request, deps, accepted));
+}
+
+async function callAndExplain(
+  caller: MetaToolkitCaller,
+  request: Omit<MetaToolkitCallRequest, 'authorization' | 'onCaller'>,
+  deps: MetaToolkitGatewayDeps,
+  accepted: () => boolean,
+) {
   const reconnectRefusal = async () => {
     const link = await (deps.catalogReconnectLink ?? defaultCatalogReconnectLink)(caller.userId).catch(() => undefined);
     return new MetaToolkitRefusal(metaCatalogReconnectMessage(link));
@@ -605,7 +616,7 @@ export async function handleAuthenticatedMetaToolkitCall(
       throw await reconnectRefusal();
     }
     // The change review (sealed into approval_url above) and the cannot-raise-spend mark are Zoma's own; no agent receives them.
-    return withRetryMarker(withoutPreviewInternals(result));
+    return accepted() ? withoutPreviewInternals(result) : withRetryMarker(withoutPreviewInternals(result));
   } catch (raw) {
     // A catalog tool on a Meta connection that did not grant the catalog permissions: say how to fix it
     // (reconnect and approve) instead of passing on Meta's raw "(#100) Requires business_management permission".

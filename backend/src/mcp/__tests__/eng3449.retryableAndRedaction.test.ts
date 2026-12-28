@@ -19,7 +19,7 @@ jest.mock('../../utils/secretsManager', () => ({
 
 import express from 'express';
 import request from 'supertest';
-import router from '../../routes/metaToolkit';
+import router, { metaToolkitFailureMessage } from '../../routes/metaToolkit';
 import { xUploadMedia } from '../../services/xMediaUpload';
 import { redactCredentials } from '../../utils/redactCredentials';
 import * as gateway from '../metaToolkitGateway';
@@ -117,6 +117,23 @@ it('never passes on the X credentials from a failed upload', async () => {
   for (const secret of X_SECRETS) expect(error.message).not.toContain(secret);
 });
 
+it('keeps the reason and code of an X error that quotes a malformed token', async () => {
+  xAnswers(400, { errors: [{ code: 'BAD_TOKEN', message: 'Malformed access token abc' }] });
+  expect((await http({ args: await confirmArgs() })).body.error).toContain('X Ads API 400: BAD_TOKEN Malformed access token [redacted]');
+});
+
+it('cuts credentials out of an error that is not a refusal', () => {
+  const text = metaToolkitFailureMessage(Object.assign(new Error('x'), { response: { status: 400, data: { error: { code: 1, message: 'bad ya29.a0AfH6SMBxyz and developer-token: AbCdEfGhIj' } } } }));
+  expect(text).toContain('[redacted]');
+  expect(text).not.toMatch(/ya29|AbCdEfGhIj/);
+});
+
+it('leaves the text of a preview alone, and cleans a failure', () => {
+  const link = 'EAABlackFriday2026RetargetingCampaign';
+  expect(gateway.stripCredentials({ success: false, status: 'PREVIEW', preview_token: 'v1', preview: link })).toMatchObject({ preview: link });
+  expect(gateway.stripCredentials({ success: false, message: link })).toMatchObject({ message: '[redacted]' });
+});
+
 describe('withRetryMarker', () => {
   it.each([
     ['Google 429', { success: false, status: 'FAILED', code: 429, message: 'RESOURCE_EXHAUSTED: Too many requests. Retry in 30 seconds.' }, { retryable: true, retry_after_seconds: 30 }],
@@ -142,6 +159,7 @@ it('does not call a refusal retryable when something was already made', () => {
 
 it('tells a read to try once more, and names the wait', () => {
   expect(retryNextStep({ retryable: true, retry_after_seconds: 30 }, {})).toContain('Wait 30 seconds, then try once more');
+  expect(refusalRetryMarker(new MetaToolkitRefusal('LinkedIn is limiting. Wait about 60 seconds, then try once more.', { code: 429 }))).toEqual({ retryable: true, retry_after_seconds: 60 });
 });
 
 describe('redactCredentials', () => {
@@ -156,7 +174,8 @@ describe('redactCredentials', () => {
     ['developer token', 'developer-token: AbCdEfGhIj', 'AbCdEfGhIj'],
   ])('cuts out %s', (_name, text, secret) => { expect(redactCredentials(text)).not.toContain(secret); });
 
-  it.each(['The bearer token is invalid', 'access_token: expired', 'Campaign "EAABlack" was refused', 'preview_token v1.1766.abcdefghijkl was already used', 'Retry in 30 seconds'])('keeps "%s"', (text) => {
+  it.each(['The bearer token is invalid', 'access_token: expired', 'Campaign "EAABlack" was refused', 'preview_token v1.1766.abcdefghijkl was already used', 'Retry in 30 seconds',
+    'access_token: required_parameter', 'client_secret: must-be-set', 'Bearer responsibilities-guide', 'https://shop.com/?id_token=landing-page-one'])('keeps "%s"', (text) => {
     expect(redactCredentials(text)).toBe(text);
   });
 });

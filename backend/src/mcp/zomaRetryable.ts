@@ -9,9 +9,9 @@ export interface RetryMarker { retryable: true; retry_after_seconds?: number }
 
 const RATE_LIMIT_CODES = new Set(['rate_limit', 'rate_limited', 'RESOURCE_EXHAUSTED', 'RESOURCE_TEMPORARILY_EXHAUSTED']);
 
-/** The wait Google names in its text ("Retry in 30 seconds"). */
+/** The wait named in the text: "Retry in 30 seconds" (Google), "Wait about 60 seconds" (LinkedIn). */
 function secondsIn(text: unknown): number | undefined {
-  const seconds = Number(/\bretry in (\d{1,6}) seconds?\b/i.exec(String(text ?? ''))?.[1]);
+  const seconds = Number(/\b(?:retry in|wait about) (\d{1,6}) seconds?\b/i.exec(String(text ?? ''))?.[1]);
   return seconds > 0 ? seconds : undefined;
 }
 
@@ -37,7 +37,7 @@ export function refusalRetryMarker(refusal: MetaToolkitRefusal): RetryMarker | u
 
 /** What to do next. A confirm used up its preview_token, so it starts again from a preview. */
 export function retryNextStep(retry: RetryMarker, args: any): string {
-  const wait = `The ad platform is limiting requests, and nothing was changed. Wait ${retry.retry_after_seconds ? `${retry.retry_after_seconds} seconds` : 'about a minute'}`;
+  const wait = `This was refused because of a rate limit, and nothing was changed. Wait ${retry.retry_after_seconds ? `${retry.retry_after_seconds} seconds` : 'about a minute'}`;
   return args?.confirm === true
     ? `${wait}, then call again without confirm for a new preview, and confirm it only after the user approves it. Do not retry in a loop.`
     : `${wait}, then try once more. Do not retry in a loop.`;

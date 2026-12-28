@@ -8,6 +8,7 @@
  * maps HTTP <-> gateway and errors -> status codes. No new storage.
  */
 import { Router, type Request, type Response } from 'express';
+import { redactCredentials } from '../utils/redactCredentials';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -91,11 +92,7 @@ export function sendMetaToolkitError(res: Response, error: unknown, args?: unkno
  * text can carry internals, so only its class is named (with any token redacted defensively).
  */
 export function metaToolkitFailureMessage(error: unknown): string {
-  const redact = (text: string) => text
-    .replace(/access_token=[^&\s"']+/gi, 'access_token=[redacted]')
-    .replace(/\bEAA[A-Za-z0-9]{20,}\b/g, '[redacted]')
-    .trim()
-    .slice(0, 600);
+  const redact = (text: string) => redactCredentials(text).trim().slice(0, 600);
   if (metaErrorFields(error)) return `Meta Toolkit call failed: Meta refused the request: ${redact(describeMetaError(error))}`;
   const kind = error instanceof Error && error.name ? error.name : typeof error;
   return `Meta Toolkit call failed: internal error (${kind}) before Meta answered. This is not a problem with the request; report it rather than retrying.`;
