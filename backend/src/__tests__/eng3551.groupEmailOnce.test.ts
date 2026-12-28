@@ -98,8 +98,8 @@ function stopAfter(n: number, err: Error) {
   });
 }
 const normalSending = () => mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { emailed.push(m.to); });
-/** A send the provider refused: certainly not sent. */
-const refused = (why = 'mailbox unavailable') => markNotSent(new Error(why));
+/** A send the provider refused for this one address: certainly not sent. */
+const refused = (why = 'mailbox unavailable') => markNotSent(Object.assign(new Error(why), { statusCode: 422 }));
 const capped = () => new SenderDailyLimitExceededError('gm-1', 20);
 
 beforeEach(() => {
@@ -442,7 +442,8 @@ describe('records saved before this change', () => {
 
   it('a whole-list send of the same email reaches only its owed leads, though who got it is not known', async () => {
     db.seed(TABLE, old());
-    expect((await send()).body).toEqual(expect.objectContaining({ background: true, total: 40 }));
+    expect((await send()).body).toEqual(expect.objectContaining({ code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 0, uncertainCount: 20, notYetSentCount: 40 }));
+    expect((await send({ repeat: 'skip' })).body).toEqual(expect.objectContaining({ background: true, total: 40, skippedMaybeSent: 20 }));
     await settled();
     expect(emailed).toEqual(addresses(people(20, 60)));
   });
@@ -466,7 +467,7 @@ describe('records saved before this change', () => {
     db.seed(TABLE, old());
     expect((await call('delete', 'pending')).status).toBe(200);
     expect(await pendingNow()).toEqual({ batch: null });
-    expect((await send()).body).toEqual(expect.objectContaining({ total: 40, skippedMaybeSent: 20 })); // those it may have reached are left alone, and counted
+    expect((await send()).body).toEqual(expect.objectContaining({ uncertainCount: 20, notYetSentCount: 40 })); // those it may have reached are asked about
   });
 });
 
@@ -961,20 +962,6 @@ describe('what is remembered, and until when (the model in the store)', () => {
     expect(await pendingNow()).toEqual({ batch: null }); // everyone it still owed has it now
   });
 
-  it('the same confirmed repeat arriving twice sends once, and goes on where it stopped', async () => {
-    lists['list-1'] = people(0, 6);
-    await send();
-    emailed = [];
-    expect((await send({ repeat: 'send', requestId: 'r-1' })).body.sent).toBe(6);
-    expect((await send({ repeat: 'send', requestId: 'r-1' })).body).toEqual(expect.objectContaining({ alreadySent: true, sent: 0, total: 0 }));
-    stopAfter(2, capped());
-    await send({ repeat: 'send', requestId: 'r-2' });
-    normalSending();
-    expect((await send({ repeat: 'send', requestId: 'r-2' })).body.sent).toBe(4);
-    expect(emailed).toHaveLength(12);
-    expect((await send({ repeat: 'send' })).body.sent).toBe(6); // unnamed: a new choice, as before
-  });
-
   it('unfinished emails do not pile up, and one that is dropped is still remembered', async () => {
     lists['list-1'] = people(0, 3);
     for (let n = 0; n < 9; n++) {
@@ -1011,9 +998,146 @@ describe('what is remembered, and until when (the model in the store)', () => {
   it('deleting the list deletes everything about its group emails, of every version', async () => {
     db.seed(TABLE, { userId: 'mate', configId: 'groupEmailPendingBatch:list-1', skippedLeadIds: ['L1'], updatedAt: 'x', createdAt: 'c', subject: 'Old', htmlContent: 'x' });
     await parts([0], 20);
-    await send({ subject: 'Second' }, { list: 'list-2' });
+    await send({ subject: 'Second', leadIds: ['L1'] }, { list: 'list-2' });
+    lists['list-2'] = people(0, 3);
+    await send({ subject: 'Third' }, { list: 'list-2' });
     await store.deleteGroupEmailRecords('list-1');
     expect(new Set(db.items(TABLE).map((i) => i.userId))).toEqual(new Set(['__system__:groupEmail:list-2']));
+  });
+});
+
+describe('an outage does not use up the list', () => {
+  const down = (code: string) => markNotSent(Object.assign(new Error(`getaddrinfo ${code}`), { code }));
+  const failFrom = (from: number, err: () => Error, until = Infinity) => {
+    let n = 0;
+    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { n++; if (n > from && n <= until) throw err(); emailed.push(m.to); });
+  };
+
+  it.each([
+    ['no connection', () => down('ENOTFOUND'), { failed: 3, uncertain: 0, stopReason: 'provider_unreachable' }],
+    ['no answer', () => new Error('socket hang up'), { failed: 0, uncertain: 3, stopReason: 'provider_unreachable' }],
+    ['the login revoked', () => markNotSent(Object.assign(new Error('Gmail access was revoked'), { statusCode: 401 })), { failed: 3, uncertain: 0, stopReason: 'sender_refused' }],
+  ])('in the background, %s after 50 of 300: stops after three, everyone else is still owed, and a resume reaches them', async (_n, err, want) => {
+    lists['list-1'] = people(0, 300);
+    failFrom(50, err);
+    mockSend.mockClear();
+    await send();
+    await settled();
+    const { batch } = await pendingNow();
+    expect(mockSend).toHaveBeenCalledTimes(53);
+    expect(batch).toEqual(expect.objectContaining({ sentSoFar: 50, stopReason: want.stopReason, skippedLeadIds: ids(people(want.failed ? 50 : 53, 300)) }));
+    expect(batch.uncertainSoFar ?? 0).toBe(want.uncertain);
+    normalSending();
+    await send({ leadIds: batch.skippedLeadIds, resumeOf: batch.createdAt });
+    await settled();
+    expect(emailed).toHaveLength(300 - want.uncertain);
+    nobodyTwice();
+  });
+
+  it('in the request: the same, and the answer says so', async () => {
+    lists['list-1'] = people(0, 20);
+    failFrom(5, () => down('ECONNREFUSED'));
+    const { body } = await send(FROM_RESEND);
+    expect(body).toEqual(expect.objectContaining({ sent: 5, failed: 3, uncertain: 0, skippedLeadIds: ids(people(8, 20)), stoppedEarlyReason: expect.stringContaining('could not be reached') }));
+    const { batch } = await pendingNow();
+    expect(batch).toEqual(expect.objectContaining({ stopReason: 'provider_unreachable', skippedLeadIds: ids(people(5, 20)) }));
+    normalSending();
+    expect((await send({ ...FROM_RESEND, leadIds: batch.skippedLeadIds, resumeOf: batch.createdAt })).body.sent).toBe(15);
+    expect(emailed).toEqual(addresses(people(0, 20)));
+  });
+
+  it('a short one in the request does not stop it, and whoever it hit is still owed', async () => {
+    lists['list-1'] = people(0, 10);
+    failFrom(4, () => down('EAI_AGAIN'), 6);
+    expect((await send()).body).toEqual(expect.objectContaining({ sent: 8, failed: 2, stoppedEarlyReason: null }));
+    expect((await pendingNow()).batch.skippedLeadIds).toEqual(['L4', 'L5']);
+  });
+
+  it('refused addresses in a row are not an outage', async () => {
+    failFrom(4, refused, 14);
+    await send();
+    await settled();
+    expect(emailed).toHaveLength(50);
+    expect((await pendingNow()).batch).toEqual(expect.objectContaining({ skippedLeadIds: ids(people(4, 14)) }));
+    expect((await pendingNow()).batch).not.toHaveProperty('stopReason');
+  });
+
+  it('an outage right from the start: nobody is asked about, the whole list is owed', async () => {
+    lists['list-1'] = people(0, 10);
+    failFrom(0, () => down('ENOTFOUND'));
+    await send();
+    normalSending();
+    expect((await send()).body.sent).toBe(10);
+    expect(emailed).toEqual(addresses(people(0, 10)));
+  });
+});
+
+describe('an email too large to keep', () => {
+  const HUGE = { subject: 'Offer', htmlContent: `<p><img src="data:${'x'.repeat(600_000)}"></p>` };
+
+  it('is sent, remembered and gone on with by sending it again', async () => {
+    lists['list-1'] = people(0, 5);
+    stopAfter(2, capped());
+    expect((await send(HUGE)).body.sent).toBe(2);
+    normalSending();
+    const { batch } = await pendingNow();
+    expect(batch).toEqual(expect.objectContaining({ contentNotKept: true, subject: 'Offer', senderEmail: 'a@test.com', skippedLeadIds: ['L2', 'L3', 'L4'], sentSoFar: 2, stopReason: 'daily_cap' }));
+    expect(batch).not.toHaveProperty('htmlContent');
+    expect(batch).not.toHaveProperty('textHash');
+    expect((await send({ subject: 'Offer', htmlContent: '<p>small</p>', leadIds: ['L0'] })).body.sent).toBe(1); // another email: this one is set aside
+    expect((await pendingNow()).batch).toEqual(expect.objectContaining({ contentNotKept: true, createdAt: batch.createdAt }));
+    expect((await send(HUGE)).body).toEqual(expect.objectContaining({ code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 2, notYetSentCount: 3 }));
+    expect((await send({ ...HUGE, repeat: 'skip' })).body.sent).toBe(3);
+    expect(await pendingNow()).toEqual({ batch: null });
+    expect((await send(HUGE)).body).toEqual(expect.objectContaining({ alreadySentCount: 5, notYetSentCount: 0 }));
+    expect(emailed).toEqual([...addresses(people(0, 2)), 'p0@x.com', ...addresses(people(2, 5))]);
+    for (const item of db.items(TABLE)) expect(Buffer.byteLength(JSON.stringify(item))).toBeLessThan(400 * 1024);
+  });
+
+  it('one that fits alone but not beside its people is not kept either', async () => {
+    lists['list-1'] = Array.from({ length: 8000 }, (_, i) => ({ leadId: `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`, email: `p${i}@x.com` }));
+    stopAfter(1, capped());
+    expect((await send({ htmlContent: 'x'.repeat(100_000) })).status).toBe(202);
+    await settled();
+    expect((await pendingNow()).batch).toEqual(expect.objectContaining({ contentNotKept: true, sentSoFar: 1 }));
+  }, 30000);
+});
+
+describe('small things about a resume', () => {
+  it('says how many people it owed are not on the list any more', async () => {
+    lists['list-1'] = people(0, 10);
+    stopAfter(4, capped());
+    await send();
+    normalSending();
+    const { batch } = await pendingNow();
+    lists['list-1'] = people(0, 4);
+    expect((await send({ leadIds: batch.skippedLeadIds, resumeOf: batch.createdAt })).body).toEqual(expect.objectContaining({ sent: 0, total: 0, skippedNoLongerOnList: 6 }));
+  });
+
+  it('an old email to three ticked leads: a later send to forty asks before it leaves anybody out', async () => {
+    lists['list-1'] = people(0, 40);
+    db.seed(TABLE, {
+      userId: 'owner', configId: 'groupEmailPendingBatch:list-1', senderId: 'gm-1', senderEmail: 'a@test.com', senderName: 'A', ...MAIL,
+      skippedLeadIds: ['L1', 'L2'], sentSoFar: 1, totalOriginal: 3, createdAt: '2026-12-27T00:00:00.000Z', updatedAt: '2026-12-27T00:10:00.000Z',
+    });
+    expect((await send()).body).toEqual(expect.objectContaining({ code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 0, uncertainCount: 38, notYetSentCount: 2 }));
+    expect(emailed).toEqual([]);
+  });
+
+  it('one failed read does not refuse a send', async () => {
+    lists['list-1'] = people(0, 3);
+    const failed = new Set<string>();
+    for (const op of ['query', 'get'] as const) {
+      const real = mockStore.client[op].bind(mockStore.client);
+      mockStore.client[op] = (p: any) => {
+        const what = JSON.stringify([op, p.IndexName, p.Key, p.KeyConditionExpression]);
+        if (failed.has(what)) return real(p);
+        failed.add(what);
+        return { promise: async () => { throw Object.assign(new Error('slow down'), { code: 'ThrottlingException' }); } };
+      };
+    }
+    expect((await send()).body.sent).toBe(3);
+    expect(failed.size).toBeGreaterThan(3);
   });
 });
 

@@ -6,7 +6,9 @@
  *   1. nobody gets the same text twice, while the email that brought it is unfinished or ended less than 24 hours ago, unless somebody chose "send to
  *      everyone again"; no email reaches a person twice at all; and a resume repeats nothing that another send did since it was created;
  *   2. nobody is called "already sent" who was not;
- *   3. every person a request is about is accounted for: emailed, or left out for a reason that is given.
+ *   3. every person a request is about is accounted for: emailed, or left out for a reason that is given;
+ *   4. nobody who certainly did not get the email is ever unreachable: "send only to the others" gets it to every one of them, and to nobody else;
+ *   5. an outage costs a send at most three people in a row.
  */
 jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../server', () => ({ io: { to: jest.fn().mockReturnValue({ emit: jest.fn() }), emit: jest.fn() }, app: {} }));
@@ -59,8 +61,21 @@ const TABLE = 'Dev-AW-Configs';
 const HOUR = 60 * 60 * 1000;
 const T0 = new Date('2026-12-28T10:00:00.000Z').getTime();
 // Absent in versions before it: then every failure is unmarked, as it was.
-let markNotSent: <T>(e: T) => T = (e) => e;
-try { ({ markNotSent } = jest.requireActual('../services/sendOutcome')); } catch { /* older version */ }
+let outcomes: any = { markNotSent: (e: any) => e, provesNotSent: () => false };
+try { outcomes = jest.requireActual('../services/sendOutcome'); } catch { /* older version */ }
+/** What sendAsSender does with a provider's error. */
+const fromProvider = (err: Error) => (outcomes.provesNotSent(err) ? outcomes.markNotSent(err) : err);
+
+/** The ways a provider can be down: the error, and whether the email went out all the same (null: nobody can know). */
+const OUTAGES: Array<{ name: string; error: () => Error; sent: false | null }> = [
+  { name: 'ENOTFOUND', error: () => Object.assign(new Error('getaddrinfo ENOTFOUND gmail'), { code: 'ENOTFOUND' }), sent: false },
+  { name: 'ECONNREFUSED', error: () => Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED', syscall: 'connect' }), sent: false },
+  { name: 'timeout', error: () => new Error('did not finish within 60s'), sent: null },
+  { name: 'ECONNRESET', error: () => Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }), sent: null },
+  { name: 'HTTP 503', error: () => Object.assign(new Error('unavailable'), { response: { status: 503 } }), sent: null },
+  { name: 'HTTP 429', error: () => Object.assign(new Error('slow down'), { response: { status: 429 } }), sent: false },
+  { name: 'HTTP 401', error: () => Object.assign(new Error('revoked'), { response: { status: 401 } }), sent: false },
+];
 
 function random(seed: number) {
   let a = seed;
@@ -69,16 +84,16 @@ function random(seed: number) {
 }
 
 interface Delivery { address: string; text: string; at: number; email: string; sure: boolean }
-type Features = { edits?: boolean; failures?: boolean; listChanges?: boolean; oldRecords?: boolean; crashes?: boolean; parallel?: boolean; ticks?: boolean; large?: boolean };
+type Features = { edits?: boolean; failures?: boolean; listChanges?: boolean; oldRecords?: boolean; crashes?: boolean; parallel?: boolean; ticks?: boolean; large?: boolean; outages?: boolean };
 
-async function history(seed: number, features: Features, steps: number): Promise<{ sends: number; asked: number }> {
+async function history(seed: number, features: Features, steps: number): Promise<{ sends: number; asked: number; outages: number; checked: number }> {
   const rnd = random(seed);
   const trace: string[] = [];
   const db = new InMemoryDynamo({ [TABLE]: { hash: 'userId', range: 'configId', indexes: { ConfigIdIndex: { hash: 'configId' } } } });
   mockStore.client = new db.documentClient();
   jest.setSystemTime(T0);
   let now = T0;
-  const seen = { sends: 0, asked: 0 };
+  const seen = { sends: 0, asked: 0, outages: 0, checked: 0 };
   // Kept, not only thrown: thrown inside a send, it would be taken for a failed send.
   let wrong: Error | null = null;
   const fail = (what: string): never => { wrong ??= new Error(`seed ${seed}: ${what}\n  ${trace.join('\n  ')}`); throw wrong; };
@@ -126,7 +141,9 @@ async function history(seed: number, features: Features, steps: number): Promise
   let left = Infinity; // sends before the daily cap
   let again = false;
   let hangAt = -1;
+  let outage: { kind: (typeof OUTAGES)[number]; after: number; length: number } | null = null;
   let wake: Array<() => void> = [];
+  let down = { run: '', inARow: 0 };
   mockSend.mockImplementation(async (_u: string, _s: any, m: any) => {
     const email = String(db.items(TABLE).find((i) => i.configId === 'pending:current')?.createdAt);
     const address = person(m.to);
@@ -134,7 +151,19 @@ async function history(seed: number, features: Features, steps: number): Promise
     wasOpen.add(email);
     if (left <= 0) throw new SenderDailyLimitExceededError('gm-1', 1);
     left--;
-    if (features.failures && rnd.chance(0.08)) throw markNotSent(new Error('refused'));
+    if (outage && outage.after-- <= 0 && outage.length-- > 0) {
+      const { kind } = outage;
+      const run = String(db.items(TABLE).find((i) => i.configId === 'pending:progress')?.runId);
+      down = { run, inARow: down.run === run ? down.inARow + 1 : 1 };
+      if (down.inARow > 3) fail(`sent into the outage ${down.inARow} times in a row`);
+      if (kind.sent === null) {
+        judge(address, m.subject, email);
+        deliveries.push({ address, text: m.subject, at: now, email, sure: false });
+      }
+      throw fromProvider(kind.error());
+    }
+    down.inARow = 0;
+    if (features.failures && rnd.chance(0.08)) throw fromProvider(Object.assign(new Error('no such mailbox'), { response: { status: 422 } }));
     judge(address, m.subject, email);
     const uncertain = features.failures && rnd.chance(0.06);
     const hang = hangAt >= 0 && hangAt-- === 0;
@@ -204,6 +233,33 @@ async function history(seed: number, features: Features, steps: number): Promise
     }
   }
 
+  /** Tries it on a copy: the store and the judge are put back afterwards. */
+  const checkReachable = async (text: string) => {
+    if (db.items(TABLE).some((i) => i.configId === 'pending:progress')) return;
+    if (!deliveries.some((d) => d.text === text)) return;
+    const table = db.tables.get(TABLE)!;
+    const saved = { items: new Map(table), deliveries: deliveries.length, wasOpen: [...wasOpen], endedAt: [...endedAt], chosenAgain: [...chosenAgain], left, outage };
+    const without = [...peopleOf(undefined)].filter((a) => !deliveries.some((d) => d.address === a && d.text === text));
+    left = Infinity;
+    outage = null;
+    const quiet = features.failures;
+    features.failures = false;
+    const answer = await call('post', 'send', { senderId: 'gm-1', senderEmail: 'a@test.com', senderName: 'A', htmlContent: '<p>Hi</p>', subject: text, repeat: 'skip' }, 'owner');
+    await idle();
+    features.failures = quiet;
+    const now2 = deliveries.slice(saved.deliveries).map((d) => d.address);
+    const missed = without.filter((a) => !now2.includes(a));
+    seen.checked++;
+    if (missed.length > 0) fail(`${missed.length} people certainly did not get "${text}" (${missed.slice(0, 4)}), and "send only to the others" does not reach them: ${answer.status} ${JSON.stringify(answer.body).slice(0, 300)}`);
+    table.clear();
+    for (const [k, v] of saved.items) table.set(k, v);
+    deliveries.length = saved.deliveries;
+    wasOpen.clear(); saved.wasOpen.forEach((e) => wasOpen.add(e));
+    endedAt.clear(); saved.endedAt.forEach(([k, v]) => endedAt.set(k, v));
+    chosenAgain.clear(); saved.chosenAgain.forEach(([k, v]) => chosenAgain.set(k, v));
+    ({ left, outage } = saved);
+  };
+
   for (let step = 0; step < steps; step++) {
     now += rnd.pick([1000, 60_000, 60_000, HOUR, HOUR, 5 * HOUR, 11 * HOUR, 23 * HOUR, 25 * HOUR, 60 * HOUR]);
     jest.setSystemTime(now);
@@ -212,6 +268,12 @@ async function history(seed: number, features: Features, steps: number): Promise
     if (batch) known.push(batch);
     left = rnd.chance(0.4) ? Infinity : rnd.int(leads.length);
     again = false;
+    outage = null;
+    if (features.outages && rnd.chance(0.3)) {
+      outage = { kind: rnd.pick(OUTAGES), after: rnd.int(leads.length), length: 1 + rnd.int(leads.length) };
+      seen.outages++;
+      trace.push(`the provider is down (${outage.kind.name}) after ${outage.after} sends, for ${outage.length}`);
+    }
     const what = rnd.int(100);
 
     if (what < 12 && features.listChanges) {
@@ -272,6 +334,8 @@ async function history(seed: number, features: Features, steps: number): Promise
       }
     }
     lookAtEmails();
+    outage = null;
+    if (features.outages && !wrong && rnd.chance(0.4)) await checkReachable(rnd.pick(texts));
     if (wrong) throw wrong;
   }
   await idle(); // nothing of this history may still be sending when the next one starts
@@ -282,13 +346,21 @@ async function history(seed: number, features: Features, steps: number): Promise
 async function histories(from: number, count: number, features: Features, steps = 25) {
   let sends = 0;
   let asked = 0;
+  let outages = 0;
+  let checked = 0;
   for (let seed = from; seed < from + count; seed++) {
-    const seen = await history(seed, features, steps);
+    const seen = await history(seed, { ...features }, steps);
     sends += seen.sends;
     asked += seen.asked;
+    outages += seen.outages;
+    checked += seen.checked;
   }
   expect(sends).toBeGreaterThan(count * 5); // the histories do something
   expect(asked).toBeGreaterThan(count);
+  if (features.outages) {
+    expect(outages).toBeGreaterThan(count * 3);
+    expect(checked).toBeGreaterThan(count * 3);
+  }
 }
 
 beforeEach(() => {
@@ -311,4 +383,5 @@ it('one text, stops over many days, resumes, dismissals and repeats', () => hist
 it('the same with edits, ticked leads and refused or uncertain sends', () => histories(10_000, RUNS, { edits: true, ticks: true, failures: true }), LONG);
 it('the same with corrected, duplicated, deleted and imported leads', () => histories(20_000, RUNS, { edits: true, ticks: true, listChanges: true }), LONG);
 it('the same after emails of the old version', () => histories(30_000, RUNS, { ticks: true, edits: true, oldRecords: true }), LONG);
-it('everything together, with crashes and two people at once', () => histories(40_000, RUNS, { edits: true, ticks: true, failures: true, listChanges: true, crashes: true, parallel: true, large: true }), LONG);
+it('outages of every kind and length: everyone they hit can still be reached', () => histories(50_000, RUNS, { ticks: true, outages: true, large: true }), LONG);
+it('everything together, with crashes, outages and two people at once', () => histories(40_000, RUNS, { outages: true, edits: true, ticks: true, failures: true, listChanges: true, crashes: true, parallel: true, large: true }), LONG);
