@@ -28,6 +28,7 @@ import { settingsService } from '../services/settingsService';
 import { io } from '../server';
 import { senderUsageTracker } from '../services/senderUsageTrackerFactory';
 import { SenderDailyLimitExceededError } from '../services/senderUsageTracker';
+import { markNotSent } from '../services/sendOutcome';
 import * as groupEmailStore from '../services/groupEmailPendingBatchService';
 import { InMemoryDynamo } from './helpers/inMemoryDynamo';
 import router, { groupEmailStopReason, runMailboxGroupEmailBackground } from '../routes/crm';
@@ -131,25 +132,25 @@ jest.mock('../services/leadListAlertService', () => ({
 const CONFIGS = 'Dev-AW-Configs';
 let configs: InMemoryDynamo;
 const newStore = () => {
-  configs = new InMemoryDynamo({ [CONFIGS]: { hash: 'userId', range: 'configId' } });
+  configs = new InMemoryDynamo({ [CONFIGS]: { hash: 'userId', range: 'configId', indexes: { ConfigIdIndex: { hash: 'configId' } } } });
   groupEmailStore.__setGroupEmailStoreClientForTests(new configs.documentClient() as any);
 };
 /** An unfinished record as it was saved before ENG-3551: in the sending user's partition, skippedLeadIds being what is left. */
 const seedPending = (record: any) => configs.seed(CONFIGS, { userId: 'test-user-id', configId: 'groupEmailPendingBatch:list-1', ...record });
-const loadPending = () => groupEmailStore.loadPendingGroupEmails('list-1', ['test-user-id']);
+const loadPending = () => groupEmailStore.loadOpenGroupEmails('list-1', ['test-user-id']);
 /** What GET .../pending shows. */
-const pendingBatch = async () => groupEmailStore.shownPendingGroupEmail(await loadPending())?.batch ?? null;
+const pendingBatch = async () => groupEmailStore.shownPendingGroupEmail((await loadPending()).open)?.batch ?? null;
 const progressItem = () => configs.items(CONFIGS).find((i) => i.configId === 'pending:progress');
 /** The claim a background run starts from, for `leads`. */
 const claimFor = async (leads: any[]) => {
-  const pending = await loadPending();
+  const opened = await loadPending();
   const content = { subject: 'Hi', htmlContent: '<p/>' };
   const contentHash = groupEmailStore.groupEmailContentHash(content.subject, content.htmlContent);
   const addressKeys = new Map<string, string>(leads.map((l) => [l.leadId, groupEmailStore.groupEmailAddressKey('list-1', l.email)]));
-  const alreadySent = { leadIds: new Set<string>(), addressKeys: new Set<string>(), inBatch: new Map() };
-  const plan = groupEmailStore.planGroupEmail({ eligibleIds: leads.map((l) => l.leadId), namedIds: null, addressKeys, contentHash, resumeOf: null, repeat: null, pending, alreadySent });
+  const recall = { thisText: new Map(), byResumed: new Map(), byOthers: new Map(), resumed: null };
+  const plan = groupEmailStore.planGroupEmail({ eligibleIds: leads.map((l) => l.leadId), namedIds: null, addressKeys, contentHash, repeat: null, open: opened.open, recall });
   if (plan.kind !== 'send') throw new Error(plan.kind);
-  return groupEmailStore.claimGroupEmail({ listId: 'list-1', sender: { id: 'ol-1', email: 'hunter@baldwin.com', fromName: 'Hunter' }, ...content, contentHash, addressKeys, plan, pending });
+  return groupEmailStore.claimGroupEmail({ listId: 'list-1', sender: { id: 'ol-1', email: 'hunter@baldwin.com', fromName: 'Hunter' }, ...content, contentHash, addressKeys, plan, opened });
 };
 const backgroundDone = async () => {
   for (let i = 0; i < 5000 && progressItem(); i++) await new Promise((r) => setImmediate(r));
@@ -1217,7 +1218,7 @@ describe('CRM Group Email Endpoints', () => {
       });
 
       it('ENG-2929: failed background sends stay owed in the pending record (not dropped)', async () => {
-        const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockRejectedValue(new Error('gmail 500'));
+        const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockRejectedValue(markNotSent(new Error('gmail 400')));
         const claim = await claimFor(manyLeads(3));
         const sender = { id: 'ol-1', email: 'hunter@baldwin.com', fromName: 'Hunter', senderProvider: 'outlook' } as any;
         const result = await runMailboxGroupEmailBackground({
@@ -1255,7 +1256,7 @@ describe('CRM Group Email Endpoints', () => {
           });
 
         it('a background run that leaves only failed sends owed saves no stopReason (an earlier one is dropped)', async () => {
-          const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockRejectedValue(new Error('gmail 500'));
+          const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender').mockRejectedValue(markNotSent(new Error('gmail 400')));
           stoppedBefore({ stopReason: 'daily_cap' });
           await run(3);
           const left = await pendingBatch();
@@ -1287,7 +1288,7 @@ describe('CRM Group Email Endpoints', () => {
       const stopLogs = (spy: jest.SpyInstance) =>
         spy.mock.calls.filter((c: any[]) => typeof c[0] === 'string' && c[0].includes('[ENG-3236] background group email stopped')).map((c: any[]) => c[1]);
 
-      it('ENG-3236: a timed-out send is recorded as failed and the loop continues to the next lead', async () => {
+      it('ENG-3236, ENG-3551: a timed-out send is recorded as uncertain (it may have gone out), is not owed, and the loop continues', async () => {
         const providerSend = jest.spyOn(sendAsSenderModule, 'sendAsSender')
           .mockRejectedValueOnce(new sendAsSenderModule.SenderSendTimeoutError(sender3236, 60000))
           .mockResolvedValue(undefined as any);
@@ -1296,13 +1297,12 @@ describe('CRM Group Email Endpoints', () => {
         const claim = await claimFor(manyLeads(3));
         const result = await runMailboxGroupEmailBackground(runInput3236(3), claim);
         expect(providerSend).toHaveBeenCalledTimes(3);
-        expect(result).toMatchObject({ sent: 2, failed: 1, aborted: false });
-        // The timed-out lead stays owed for resume, and the run releases ownership.
-        const left = await pendingBatch();
-        expect(left?.skippedLeadIds).toEqual(['0']);
-        expect(left?.backgroundRunId).toBeUndefined();
+        expect(result).toMatchObject({ sent: 2, failed: 0, uncertainEmails: ['lead0@test.com'], aborted: false });
+        // Nobody is owed: a resume would have emailed the timed-out lead a second time. The run releases the list.
+        expect(await pendingBatch()).toBeNull();
+        expect(await groupEmailStore.lastEndedGroupEmail('list-1')).toEqual(expect.objectContaining({ sentSoFar: 2, uncertainLeadIds: ['0'] }));
         const [stop] = stopLogs(logSpy);
-        expect(stop).toMatchObject({ reason: 'completed_with_failures', sent: 2, failed: 1, timedOut: 1, total: 3, runId: claim.runId });
+        expect(stop).toMatchObject({ reason: 'completed_with_failures', sent: 2, failed: 0, uncertain: 1, timedOut: 1, total: 3, runId: claim.runId });
         providerSend.mockRestore(); logSpy.mockRestore(); errSpy.mockRestore();
       });
 
@@ -1414,7 +1414,7 @@ describe('CRM Group Email Endpoints', () => {
         });
         (resendService.sendEmail as jest.Mock)
           .mockResolvedValueOnce({ id: 'msg-1' })
-          .mockRejectedValueOnce(new Error('resend down'));
+          .mockRejectedValueOnce(Object.assign(new Error('Resend API error: invalid address'), { statusCode: 422 }));
 
         mockReq.body = {
           senderEmail: 'me@test.com',
@@ -1438,7 +1438,7 @@ describe('CRM Group Email Endpoints', () => {
           lastEvaluatedKey: undefined,
         });
         (resendService.sendEmail as jest.Mock).mockRejectedValueOnce(
-          new Error('Gmail access was revoked. Please reconnect your Gmail account in Settings → Connected Accounts.'),
+          Object.assign(new Error('Gmail access was revoked. Please reconnect your Gmail account in Settings → Connected Accounts.'), { statusCode: 403 }),
         );
 
         mockReq.body = {
@@ -1879,7 +1879,7 @@ describe('CRM Group Email Endpoints', () => {
       const handler = findHandler('/lists/:listId/group-email/pending', 'delete');
       await handler!(mockReq, mockRes);
 
-      expect(configs.items(CONFIGS)).toEqual([]);
+      expect(await pendingBatch()).toBeNull();
       expect(mockRes.json).toHaveBeenCalledWith({ message: 'Pending group email dismissed.' });
     });
   });

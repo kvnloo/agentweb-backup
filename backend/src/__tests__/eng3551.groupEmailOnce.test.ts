@@ -48,6 +48,7 @@ import router from '../routes/crm';
 import { crmDb } from '../services/db';
 import { OutreachPausedError } from '../services/outreachPause';
 import * as store from '../services/groupEmailPendingBatchService';
+import { markNotSent } from '../services/sendOutcome';
 import { SenderDailyLimitExceededError } from '../services/senderUsageTracker';
 import { InMemoryDynamo } from './helpers/inMemoryDynamo';
 
@@ -97,12 +98,14 @@ function stopAfter(n: number, err: Error) {
   });
 }
 const normalSending = () => mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { emailed.push(m.to); });
+/** A send the provider refused: certainly not sent. */
+const refused = (why = 'mailbox unavailable') => markNotSent(new Error(why));
 const capped = () => new SenderDailyLimitExceededError('gm-1', 20);
 
 beforeEach(() => {
   jest.useFakeTimers({ now: T0, doNotFake: ['setTimeout', 'clearTimeout', 'setImmediate', 'clearImmediate', 'setInterval', 'clearInterval', 'nextTick', 'queueMicrotask', 'performance', 'hrtime'] });
   Object.assign((store as any).GROUP_EMAIL_STORE_RETRY ?? {}, { attempts: 8, baseDelayMs: 0, maxDelayMs: 0 });
-  db = new InMemoryDynamo({ [TABLE]: { hash: 'userId', range: 'configId' } });
+  db = new InMemoryDynamo({ [TABLE]: { hash: 'userId', range: 'configId', indexes: { ConfigIdIndex: { hash: 'configId' } } } });
   mockStore.client = new db.documentClient();
   emailed = [];
   normalSending();
@@ -176,7 +179,7 @@ describe('one send per list at a time', () => {
     expect((await pendingNow('mate')).backgroundStatus).toBe('running');
     finish();
     await settled();
-    expect(await send({}, { user: 'mate' })).toEqual({ status: 409, body: { code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 60, notYetSentCount: 0, message: expect.any(String) } });
+    expect(await send({}, { user: 'mate' })).toEqual({ status: 409, body: { code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 60, uncertainCount: 0, notYetSentCount: 0, message: expect.any(String) } });
     expect(emailed).toHaveLength(60);
   });
 
@@ -208,7 +211,7 @@ describe('one send per list at a time', () => {
     mockStore.client.query = (p: any) => ({
       promise: async () => {
         const answer = await query(p).promise();
-        if (once && String(p.ExpressionAttributeValues[':from'] ?? '').startsWith('sent:2')) {
+        if (once && String(p.ExpressionAttributeValues[':from'] ?? '').startsWith('ended:2')) {
           once = false;
           expect((await send({}, { user: 'mate' })).body.sent).toBe(5);
         }
@@ -309,7 +312,7 @@ describe('resume', () => {
     for (let i = 0; i < 20; i++) await tick();
     nobodyTwice();
     expect(emailed).toHaveLength(60); // p20 went out once, late, from the old run
-    expect((await send()).body).toEqual(expect.objectContaining({ code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 60 }));
+    expect((await send()).body).toEqual(expect.objectContaining({ code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 59, uncertainCount: 1, notYetSentCount: 0 }));
   });
 
   it('a run taken for dead that wakes up while the resume is sending stops, and one that wakes up first keeps the list', async () => {
@@ -354,12 +357,12 @@ describe('resume', () => {
     for (let i = 0; i < 5; i++) await tick();
     jest.setSystemTime(T0 + 3 * MIN);
     expect((await call('delete', 'pending')).status).toBe(200);
-    expect(await pendingNow()).toEqual({ batch: null });
-    expect((await send()).body).toEqual(expect.objectContaining({ alreadySentCount: 6, notYetSentCount: 54 }));
+    expect(await pendingNow()).toEqual({ batch: null, lastFinished: expect.objectContaining({ sentSoFar: 5, totalOriginal: 60, uncertainSoFar: 1, uncertainLeadIds: ['L5'], subject: 'Offer' }) });
+    expect((await send()).body).toEqual(expect.objectContaining({ alreadySentCount: 5, uncertainCount: 1, notYetSentCount: 54 }));
   });
 
   it('of failed leads: only those, and only once', async () => {
-    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { if (['p3@x.com', 'p59@x.com'].includes(m.to)) throw new Error('gmail 500'); emailed.push(m.to); });
+    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { if (['p3@x.com', 'p59@x.com'].includes(m.to)) throw refused(); emailed.push(m.to); });
     await send();
     await settled();
     normalSending();
@@ -446,7 +449,7 @@ describe('records saved before this change', () => {
 
   it('an old tab whose ids were all sent: refused as a repeat', async () => {
     db.seed(TABLE, old());
-    expect((await send({ leadIds: ids(people(0, 20)) })).body).toEqual(expect.objectContaining({ code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 20, notYetSentCount: 0 }));
+    expect((await send({ leadIds: ids(people(0, 20)) })).body).toEqual(expect.objectContaining({ code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 0, uncertainCount: 20, notYetSentCount: 0 }));
     expect(emailed).toEqual([]);
   });
 
@@ -462,7 +465,8 @@ describe('records saved before this change', () => {
   it('can be dismissed', async () => {
     db.seed(TABLE, old());
     expect((await call('delete', 'pending')).status).toBe(200);
-    expect(db.items(TABLE)).toEqual([]);
+    expect(await pendingNow()).toEqual({ batch: null });
+    expect((await send()).body).toEqual(expect.objectContaining({ total: 40, skippedMaybeSent: 20 })); // those it may have reached are left alone, and counted
   });
 });
 
@@ -472,7 +476,7 @@ describe('a repeat of the same email asks first', () => {
   it("new leads added later: 409 with the counts, 'skip' emails only them, 'send' emails everyone", async () => {
     await send();
     lists['list-1'] = people(0, 13);
-    expect((await send()).body).toEqual({ code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 10, notYetSentCount: 3, message: expect.any(String) });
+    expect((await send()).body).toEqual({ code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 10, uncertainCount: 0, notYetSentCount: 3, message: expect.any(String) });
     expect((await send({ repeat: 'maybe' })).status).toBe(409); // not a choice: asked again
     expect(emailed).toHaveLength(10);
     expect((await send({ repeat: 'skip' })).body).toEqual(expect.objectContaining({ sent: 3, total: 3 }));
@@ -518,7 +522,7 @@ describe('a repeat of the same email asks first', () => {
   });
 
   it('sync leads that failed count as not sent', async () => {
-    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { if (m.to === 'p4@x.com') throw new Error('550'); emailed.push(m.to); });
+    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { if (m.to === 'p4@x.com') throw refused(); emailed.push(m.to); });
     expect((await send()).body).toEqual(expect.objectContaining({ sent: 9, failed: 1, failedEmails: ['p4@x.com'] }));
     expect(await pendingNow()).toEqual({ batch: null }); // as before: a request's failures are reported, not kept
     normalSending();
@@ -527,7 +531,11 @@ describe('a repeat of the same email asks first', () => {
     nobodyTwice();
   });
 
-  it.each([['the sent records', 'sent:2'], ['the pending records', 'pending:']])('when %s cannot be read: 503, nothing sent', async (_n, what) => {
+  it.each([['the sent records', 'sent:'], ['the end markers', 'ended:2'], ['the pending records', 'pending:'], ['old records', 'groupEmailPendingBatch:']])('when %s cannot be read: 503, nothing sent', async (_n, what) => {
+    await send();
+    emailed = [];
+    const get = mockStore.client.get.bind(mockStore.client);
+    mockStore.client.get = (p: any) => (String(p.Key.configId).startsWith(what) ? { promise: async () => { throw new Error('dynamo down'); } } : get(p));
     const query = mockStore.client.query.bind(mockStore.client);
     mockStore.client.query = (p: any) => (Object.values(p.ExpressionAttributeValues).some((v) => String(v).startsWith(what)) ? { promise: async () => { throw new Error('dynamo down'); } } : query(p));
     expect(await send()).toEqual({ status: 503, body: { code: 'repeat_unverified', message: expect.stringContaining('Nothing was sent') } });
@@ -608,7 +616,7 @@ describe('storage', () => {
     expect((await send()).body.code).toBe('GROUP_EMAIL_ALREADY_SENDING');
     jest.setSystemTime(T0 + 3 * MIN);
     expect(await pendingNow()).toEqual({ batch: null }); // nobody is owed
-    expect((await send()).body).toEqual(expect.objectContaining({ code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 10 }));
+    expect((await send()).body).toEqual(expect.objectContaining({ code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 9, uncertainCount: 1 })); // of the last one only its start is known
     expect(emailed).toHaveLength(10);
   });
 
@@ -634,7 +642,7 @@ describe('storage', () => {
         return real(p);
       };
     }
-    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { if (m.to === 'p5000@x.com') throw new Error('x'); emailed.push(m.to); });
+    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { if (m.to === 'p5000@x.com') throw refused(); emailed.push(m.to); });
     expect((await send({ htmlContent: `<p>${'x'.repeat(100_000)}</p>` })).status).toBe(202);
     while (emailed.length < 5999) await tick();
     await settled();
@@ -654,12 +662,19 @@ describe('storage', () => {
     expect(await pendingNow()).toEqual({ batch: null });
   });
 
-  it('sent records are deleted after 60 days', async () => {
+  it('what ended over a day ago is deleted, unless an older email is unfinished', async () => {
     lists['list-1'] = people(0, 3);
     await send();
-    jest.setSystemTime(T0 + 61 * 24 * HOUR);
+    jest.setSystemTime(T0 + 26 * HOUR);
+    stopAfter(1, capped());
     await send({ subject: 'Later' });
-    expect(db.items(TABLE)).toHaveLength(1);
+    normalSending();
+    const kinds = () => db.items(TABLE).map((i) => i.configId.split(':')[0]).sort();
+    expect(kinds()).toEqual(['pending', 'sent']);
+    await send({ subject: 'Third' });
+    jest.setSystemTime(T0 + 80 * HOUR);
+    await send({ subject: 'Fourth' });
+    expect(kinds()).toEqual(['ended', 'ended', 'pending', 'pending', 'sent', 'sent', 'sent']); // 'Third' is kept for a resume of 'Later'
   });
 });
 
@@ -704,7 +719,7 @@ describe('one person, several leads', () => {
     await send();
     lists['list-1'] = [...people(0, 12).map((l) => ({ ...l, leadId: `new-${l.leadId}`, email: l.email.toUpperCase() })), lead('twin-0', 'p0@x.com'), lead('twin-11', 'p11@x.com')];
     expect((await send()).body).toEqual(expect.objectContaining({ code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 10, notYetSentCount: 2 }));
-    expect((await send({ repeat: 'skip' })).body).toEqual(expect.objectContaining({ sent: 2, skippedDuplicate: 1 }));
+    expect((await send({ repeat: 'skip' })).body).toEqual(expect.objectContaining({ sent: 2, skippedDuplicate: 2, skippedAlreadySent: 10 }));
     expect(emailed.slice(10)).toEqual(['P10@X.COM', 'P11@X.COM']);
     expect((await send({ repeat: 'send' })).body).toEqual(expect.objectContaining({ sent: 12, skippedDuplicate: 2 }));
   });
@@ -748,7 +763,7 @@ describe('one person, several leads', () => {
     jest.setSystemTime(T0 + 3 * MIN);
     lists['list-1'] = [lead('A2', 'ann@x.com'), lead('B2', 'bob@x.com'), lead('C2', 'cy@x.com')];
     normalSending();
-    expect((await send()).body).toEqual(expect.objectContaining({ alreadySentCount: 2, notYetSentCount: 1 }));
+    expect((await send()).body).toEqual(expect.objectContaining({ alreadySentCount: 1, uncertainCount: 1, notYetSentCount: 1 }));
   });
 
   it('emailing the person under a new lead takes their unnamed older lead off what is owed', async () => {
@@ -771,7 +786,7 @@ describe('one person, several leads', () => {
     it('stopped between the two leads: the second is not emailed', async () => {
       lists['list-1'] = [lead('A', 'ann@x.com'), lead('B', 'bob@x.com'), lead('C', 'Ann@x.com')];
       old(['B', 'C']);
-      expect((await resume(['B', 'C'])).body).toEqual(expect.objectContaining({ sent: 1, skippedDuplicate: 1 }));
+      expect((await resume(['B', 'C'])).body).toEqual(expect.objectContaining({ sent: 1, skippedDuplicate: 0, skippedMaybeSent: 1 })); // not proven, so not called a duplicate
       expect(emailed).toEqual(['bob@x.com']);
       expect(await pendingNow()).toEqual({ batch: null });
     });
@@ -788,6 +803,217 @@ describe('one person, several leads', () => {
       old(['B', 'C'], named);
       expect((await resume(['B', 'C'], named)).body.sent).toBe(2);
     });
+  });
+});
+
+describe('what is remembered, and until when (the model in the store)', () => {
+  const parts = async (hours: number[], cap: number) => {
+    let batch: any = null;
+    for (const h of hours) {
+      jest.setSystemTime(T0 + h * HOUR);
+      stopAfter(cap, capped());
+      await send(batch ? { leadIds: batch.skippedLeadIds, resumeOf: batch.createdAt } : {});
+      await settled();
+      batch = (await pendingNow()).batch;
+    }
+    normalSending();
+  };
+
+  it('an email that took days is remembered whole for 24 hours after its end', async () => {
+    await parts([0, 25, 50], 20);
+    expect(await pendingNow()).toEqual({ batch: null });
+    expect((await send()).body).toEqual(expect.objectContaining({ alreadySentCount: 60, notYetSentCount: 0 }));
+    expect((await send({ repeat: 'skip' })).body.alreadySent).toBe(true);
+    jest.setSystemTime(T0 + 73 * HOUR);
+    expect((await send()).status).toBe(409);
+    expect(emailed).toHaveLength(60);
+    jest.setSystemTime(T0 + 75 * HOUR);
+    expect((await send()).status).toBe(202);
+  });
+
+  it('stopped, dismissed 25 hours later: the 24 hours run from the dismissal', async () => {
+    await parts([0], 20);
+    jest.setSystemTime(T0 + 25 * HOUR);
+    await call('delete', 'pending');
+    expect((await send()).body).toEqual(expect.objectContaining({ alreadySentCount: 20, notYetSentCount: 40 }));
+    jest.setSystemTime(T0 + 50 * HOUR);
+    expect((await send()).body.total).toBe(60);
+  });
+
+  it('a send that may have gone out is not owed, not sent again, and told', async () => {
+    lists['list-1'] = people(0, 4);
+    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => {
+      if (m.to === 'p1@x.com') throw new Error('socket hang up');
+      if (m.to === 'p2@x.com') throw refused();
+      emailed.push(m.to);
+    });
+    expect((await send()).body).toEqual(expect.objectContaining({ total: 4, sent: 2, failed: 1, failedEmails: ['p2@x.com'], uncertain: 1, uncertainEmails: ['p1@x.com'], skippedLeadIds: [] }));
+    normalSending();
+    expect((await pendingNow()).lastFinished).toEqual(expect.objectContaining({ uncertainSoFar: 1, uncertainLeadIds: ['L1'] }));
+    expect((await send()).body).toEqual(expect.objectContaining({ alreadySentCount: 2, uncertainCount: 1, notYetSentCount: 1 }));
+    expect((await send({ repeat: 'skip' })).body).toEqual(expect.objectContaining({ sent: 1, skippedMaybeSent: 1, skippedAlreadySent: 2 }));
+    expect((await send({ leadIds: ['L1'] })).body).toEqual(expect.objectContaining({ code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 0, uncertainCount: 1, notYetSentCount: 0 }));
+    expect(emailed).not.toContain('p1@x.com');
+  });
+
+  it('in the background: refused leads are owed, uncertain ones are shown and are not', async () => {
+    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => {
+      if (m.to === 'p1@x.com') throw new Error('timeout');
+      if (m.to === 'p2@x.com') throw refused();
+      emailed.push(m.to);
+    });
+    await send();
+    await settled();
+    const { batch } = await pendingNow();
+    expect(batch).toEqual(expect.objectContaining({ skippedLeadIds: ['L2'], sentSoFar: 58, uncertainSoFar: 1, uncertainLeadIds: ['L1'] }));
+    normalSending();
+    await send({ leadIds: batch.skippedLeadIds, resumeOf: batch.createdAt });
+    expect((await pendingNow()).lastFinished).toEqual(expect.objectContaining({ uncertainLeadIds: ['L1'], sentSoFar: 59 }));
+  });
+
+  it("a resume leaves out people who got the text from a teammate's old email or through an edit", async () => {
+    // V1 stops at 20. V2 goes to everyone. V1 is resumed with its text changed to V2.
+    await parts([0], 20);
+    const v1 = (await pendingNow()).batch;
+    jest.setSystemTime(T0 + HOUR);
+    await send({ subject: 'V2', leadIds: ids(people(0, 58)) });
+    await settled();
+    jest.setSystemTime(T0 + 100 * HOUR); // however long ago
+    emailed = [];
+    expect((await send({ subject: 'V2', leadIds: v1.skippedLeadIds, resumeOf: v1.createdAt })).body).toEqual(expect.objectContaining({ sent: 2, total: 2, skippedAlreadySent: 38 }));
+    expect(emailed).toEqual(['p58@x.com', 'p59@x.com']);
+    expect(await pendingNow()).toEqual({ batch: null });
+  });
+
+  it('an email changed to a text that people got before it was created does not repeat that either', async () => {
+    lists['list-1'] = people(0, 10);
+    await send({ subject: 'V2', leadIds: ids(people(0, 8)) });
+    jest.setSystemTime(T0 + HOUR);
+    stopAfter(3, capped());
+    await send();
+    normalSending();
+    const v1 = (await pendingNow()).batch;
+    emailed = [];
+    expect((await send({ subject: 'V2', leadIds: v1.skippedLeadIds, resumeOf: v1.createdAt })).body).toEqual(expect.objectContaining({ sent: 2, skippedAlreadySent: 5 }));
+    expect(emailed).toEqual(['p8@x.com', 'p9@x.com']);
+  });
+
+  it("a teammate's old email is seen by everybody, and one resumed after the same text went out reaches nobody twice", async () => {
+    const seed = (userId: string, skippedLeadIds: string[], createdAt: string) => db.seed(TABLE, {
+      userId, configId: 'groupEmailPendingBatch:list-1', senderId: 'gm-1', senderEmail: 'a@test.com', senderName: 'A', ...MAIL,
+      skippedLeadIds, sentSoFar: 60 - skippedLeadIds.length, totalOriginal: 60, createdAt, updatedAt: createdAt,
+    });
+    seed('other-mate', ids(people(20, 60)), '2026-12-27T00:00:00.000Z');
+    expect((await pendingNow('owner')).batch.createdAt).toBe('2026-12-27T00:00:00.000Z');
+    expect((await send({ repeat: 'send' })).body.total).toBe(60);
+    await settled();
+    expect((await send({ leadIds: ids(people(20, 60)), resumeOf: '2026-12-27T00:00:00.000Z' }, { user: 'other-mate' })).body.alreadySent).toBe(true);
+    expect(emailed).toHaveLength(60);
+  });
+
+  it('an old email that finishes: those it reached before are said to be unknown, and are never offered as "the others"', async () => {
+    db.seed(TABLE, {
+      userId: 'owner', configId: 'groupEmailPendingBatch:list-1', senderId: 'gm-1', senderEmail: 'a@test.com', senderName: 'A', ...MAIL,
+      skippedLeadIds: ids(people(20, 60)), sentSoFar: 20, totalOriginal: 60, createdAt: '2026-12-20T00:00:00.000Z', updatedAt: '2026-12-20T00:10:00.000Z',
+    });
+    await send({ leadIds: ids(people(20, 60)), resumeOf: '2026-12-20T00:00:00.000Z' });
+    expect((await send()).body).toEqual(expect.objectContaining({ code: 'GROUP_EMAIL_REPEAT', alreadySentCount: 40, uncertainCount: 20, notYetSentCount: 0, message: expect.stringContaining('cannot tell') }));
+    expect((await send({ repeat: 'skip' })).body).toEqual(expect.objectContaining({ alreadySent: true, total: 0, uncertainCount: 20 }));
+    lists['list-1'].push({ leadId: 'new', email: 'new@x.com', createdAt: '2026-12-28T09:00:00.000Z' });
+    expect((await send({ repeat: 'skip' })).body).toEqual(expect.objectContaining({ total: 1, skippedMaybeSent: 20 }));
+    await settled();
+    expect(emailed).toHaveLength(41);
+  });
+
+  it('a corrected address gets the email', async () => {
+    lists['list-1'] = people(0, 3);
+    await send();
+    lists['list-1'][1] = { ...lists['list-1'][1], email: 'right@x.com' };
+    expect((await send()).body).toEqual(expect.objectContaining({ alreadySentCount: 2, notYetSentCount: 1 }));
+    expect((await send({ repeat: 'skip' })).body.sent).toBe(1);
+    expect(emailed[3]).toBe('right@x.com');
+  });
+
+  it('new leads after an edited resume stopped: they get it, and nothing is claimed about them', async () => {
+    await parts([0], 20);
+    const v1 = (await pendingNow()).batch;
+    stopAfter(5, capped());
+    await send({ subject: 'V2', leadIds: v1.skippedLeadIds, resumeOf: v1.createdAt });
+    normalSending();
+    lists['list-1'] = people(0, 62);
+    expect((await send({ subject: 'V2', leadIds: ['L60', 'L61'] })).body).toEqual(expect.objectContaining({ sent: 2, total: 2 }));
+    const left = (await pendingNow()).batch;
+    expect(left).toEqual(expect.objectContaining({ createdAt: v1.createdAt, skippedLeadIds: ids(people(25, 60)) }));
+    expect((await send({ subject: 'V2', leadIds: left.skippedLeadIds, resumeOf: left.createdAt })).body.sent).toBe(35);
+    nobodyTwice();
+  });
+
+  it('a new send to everyone of the text an email was changed to also reaches those who got the first text', async () => {
+    await parts([0], 20);
+    const v1 = (await pendingNow()).batch;
+    stopAfter(5, capped());
+    await send({ subject: 'V2', leadIds: v1.skippedLeadIds, resumeOf: v1.createdAt });
+    normalSending();
+    emailed = [];
+    expect((await send({ subject: 'V2', repeat: 'skip' })).body).toEqual(expect.objectContaining({ total: 55, skippedAlreadySent: 5 }));
+    await settled();
+    expect(emailed).toEqual([...addresses(people(0, 20)), ...addresses(people(25, 60))]);
+    expect(await pendingNow()).toEqual({ batch: null }); // everyone it still owed has it now
+  });
+
+  it('the same confirmed repeat arriving twice sends once, and goes on where it stopped', async () => {
+    lists['list-1'] = people(0, 6);
+    await send();
+    emailed = [];
+    expect((await send({ repeat: 'send', requestId: 'r-1' })).body.sent).toBe(6);
+    expect((await send({ repeat: 'send', requestId: 'r-1' })).body).toEqual(expect.objectContaining({ alreadySent: true, sent: 0, total: 0 }));
+    stopAfter(2, capped());
+    await send({ repeat: 'send', requestId: 'r-2' });
+    normalSending();
+    expect((await send({ repeat: 'send', requestId: 'r-2' })).body.sent).toBe(4);
+    expect(emailed).toHaveLength(12);
+    expect((await send({ repeat: 'send' })).body.sent).toBe(6); // unnamed: a new choice, as before
+  });
+
+  it('unfinished emails do not pile up, and one that is dropped is still remembered', async () => {
+    lists['list-1'] = people(0, 3);
+    for (let n = 0; n < 9; n++) {
+      jest.setSystemTime(T0 + n * MIN);
+      stopAfter(1, capped());
+      await send({ subject: `Email ${n}` });
+    }
+    normalSending();
+    const waiting = () => db.items(TABLE).filter((i) => i.configId.startsWith('pending:waiting:')).map((i) => i.subject).sort();
+    expect(waiting()).toEqual(['Email 3', 'Email 4', 'Email 5', 'Email 6', 'Email 7']);
+    expect((await send({ subject: 'Email 0' })).body).toEqual(expect.objectContaining({ alreadySentCount: 1, notYetSentCount: 2 }));
+    jest.setSystemTime(T0 + 31 * 24 * HOUR);
+    await send({ subject: 'Much later' });
+    expect(waiting()).toEqual(['Email 8']); // the slot's own is set aside now; the others are over 30 days old
+    expect((await send({ subject: 'Email 7' })).body).toEqual(expect.objectContaining({ alreadySentCount: 1, notYetSentCount: 2 }));
+  });
+
+  it('a delayed copy of an earlier progress write does not move it back', async () => {
+    const late: any[] = [];
+    const update = mockStore.client.update.bind(mockStore.client);
+    mockStore.client.update = (p: any) => { late.push(p); return update(p); };
+    let hang = true;
+    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { if (hang && m.to === 'p10@x.com') await new Promise(() => undefined); emailed.push(m.to); });
+    await send();
+    while (late.length < 11) await tick();
+    await expect(update(late[4]).promise()).rejects.toMatchObject({ code: 'ConditionalCheckFailedException' });
+    hang = false;
+    jest.setSystemTime(T0 + 3 * MIN);
+    const { batch } = await pendingNow();
+    await send({ leadIds: batch.skippedLeadIds, resumeOf: batch.createdAt });
+    nobodyTwice();
+  });
+
+  it('deleting the list deletes everything about its group emails, of every version', async () => {
+    db.seed(TABLE, { userId: 'mate', configId: 'groupEmailPendingBatch:list-1', skippedLeadIds: ['L1'], updatedAt: 'x', createdAt: 'c', subject: 'Old', htmlContent: 'x' });
+    await parts([0], 20);
+    await send({ subject: 'Second' }, { list: 'list-2' });
+    await store.deleteGroupEmailRecords('list-1');
+    expect(new Set(db.items(TABLE).map((i) => i.userId))).toEqual(new Set(['__system__:groupEmail:list-2']));
   });
 });
 
