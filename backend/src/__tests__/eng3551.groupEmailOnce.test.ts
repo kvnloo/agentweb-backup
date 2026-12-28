@@ -16,7 +16,7 @@ jest.mock('aws-sdk', () => {
 });
 
 jest.mock('../services/db', () => ({
-  crmDb: { getLeadListById: jest.fn(), getLeadsByListId: jest.fn(), findAllLeadsByEmail: jest.fn().mockResolvedValue([]) },
+  crmDb: { getLeadListById: jest.fn(), getLeadById: jest.fn(), getLeadsByListId: jest.fn(), findAllLeadsByEmail: jest.fn().mockResolvedValue([]) },
   taskDb: { getTaskById: jest.fn() },
   subscriberDb: { getAllTaskSubscribers: jest.fn() },
   userDb: { getUserById: jest.fn().mockResolvedValue({ userId: 'owner', emailDomains: [{ domain: 'test.com' }] }) },
@@ -113,6 +113,7 @@ beforeEach(() => {
   lists = { 'list-1': people(0, 60), 'list-2': people(0, 60) };
   (crmDb.getLeadListById as jest.Mock).mockImplementation(async (listId: string) => ({ listId, userId: 'owner' }));
   (crmDb.getLeadsByListId as jest.Mock).mockImplementation(async (listId: string) => ({ items: lists[listId], lastEvaluatedKey: undefined }));
+  (crmDb.getLeadById as jest.Mock).mockImplementation(async (listId: string, leadId: string) => lists[listId].find((l) => l.leadId === leadId) ?? null);
   (crmDb.findAllLeadsByEmail as jest.Mock).mockResolvedValue([]);
   for (const level of ['log', 'warn', 'error'] as const) jest.spyOn(console, level).mockImplementation(() => undefined);
 });
@@ -155,7 +156,7 @@ describe('ENG-3551 replay: the background send finishes, then a resume with the 
     const batch = await stoppedThenFinished();
     const before = emailed.length;
     const late = await send({ leadIds: batch.skippedLeadIds, resumeOf: batch.createdAt });
-    expect(late).toEqual({ status: 200, body: { alreadySent: true, sent: 0, total: 0, message: expect.any(String) } });
+    expect(late).toEqual({ status: 200, body: { alreadySent: true, sent: 0, total: 0, uncertainCount: 0, message: expect.stringContaining('already finished or was dismissed') } });
     expect(emailed).toHaveLength(before);
     nobodyTwice();
   });
@@ -1038,7 +1039,7 @@ describe('an outage does not use up the list', () => {
     lists['list-1'] = people(0, 20);
     failFrom(5, () => down('ECONNREFUSED'));
     const { body } = await send(FROM_RESEND);
-    expect(body).toEqual(expect.objectContaining({ sent: 5, failed: 3, uncertain: 0, skippedLeadIds: ids(people(8, 20)), stoppedEarlyReason: expect.stringContaining('could not be reached') }));
+    expect(body).toEqual(expect.objectContaining({ sent: 5, failed: 3, uncertain: 0, skippedDueToLimit: 15, skippedLeadIds: ids(people(5, 20)), stoppedEarlyReason: expect.stringContaining('could not be reached') }));
     const { batch } = await pendingNow();
     expect(batch).toEqual(expect.objectContaining({ stopReason: 'provider_unreachable', skippedLeadIds: ids(people(5, 20)) }));
     normalSending();
@@ -1049,7 +1050,7 @@ describe('an outage does not use up the list', () => {
   it('a short one in the request does not stop it, and whoever it hit is still owed', async () => {
     lists['list-1'] = people(0, 10);
     failFrom(4, () => down('EAI_AGAIN'), 6);
-    expect((await send()).body).toEqual(expect.objectContaining({ sent: 8, failed: 2, stoppedEarlyReason: null }));
+    expect((await send()).body).toEqual(expect.objectContaining({ sent: 8, failed: 2, stoppedEarlyReason: null, skippedLeadIds: ['L4', 'L5'], skippedDueToLimit: 2 }));
     expect((await pendingNow()).batch.skippedLeadIds).toEqual(['L4', 'L5']);
   });
 
@@ -1101,6 +1102,94 @@ describe('an email too large to keep', () => {
     await settled();
     expect((await pendingNow()).batch).toEqual(expect.objectContaining({ contentNotKept: true, sentSoFar: 1 }));
   }, 30000);
+});
+
+describe('what the answers say', () => {
+  it('who is still owed is the same in the answer and on the list page, whatever stopped the send', async () => {
+    for (const [n, err] of [capped(), new Error('timeout'), markNotSent(Object.assign(new Error('x'), { code: 'ENOTFOUND' }))].entries()) {
+      lists['list-1'] = people(0, 12);
+      let k = 0;
+      mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { if (++k === 2) throw refused(); if (k > 5) throw err; emailed.push(m.to); });
+      const { body } = await send({ subject: `Email ${n}`, leadIds: ids(people(0, 10)) });
+      const { batch } = await pendingNow();
+      expect(body.skippedLeadIds).toEqual(batch.skippedLeadIds);
+      expect(body.skippedDueToLimit).toBe(batch.skippedLeadIds.length);
+      // A resume of some of them: the others are still owed, and are still named.
+      normalSending();
+      const some = batch.skippedLeadIds.slice(0, 1);
+      const resumed = await send({ subject: `Email ${n}`, leadIds: some, resumeOf: batch.createdAt });
+      expect(resumed.body.skippedLeadIds).toEqual((await pendingNow()).batch.skippedLeadIds);
+      expect(resumed.body.skippedLeadIds).toHaveLength(batch.skippedLeadIds.length - 1);
+    }
+  });
+
+  it.each([['taken over', true], ['dismissed', false]])('a send %s midway says how many it did not get to', async (_n, takenOver) => {
+    lists['list-1'] = people(0, 10);
+    let wake: (v?: unknown) => void = () => undefined;
+    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { if (m.to === 'p3@x.com') await new Promise((r) => { wake = r; }); emailed.push(m.to); });
+    const first = send();
+    while (emailed.length < 3) await tick();
+    for (let i = 0; i < 5; i++) await tick();
+    jest.setSystemTime(T0 + 3 * MIN);
+    if (takenOver) {
+      const { batch } = await pendingNow();
+      stopAfter(1, capped());
+      await send({ leadIds: batch.skippedLeadIds, resumeOf: batch.createdAt });
+    } else await call('delete', 'pending');
+    wake();
+    const { body } = await first;
+    expect(body.stoppedEarlyReason).toContain('replaced or dismissed');
+    expect(body).toEqual(expect.objectContaining(takenOver ? { skippedLeadIds: ids(people(5, 10)), skippedDueToLimit: 5 } : { skippedLeadIds: [], skippedDueToLimit: 6 }));
+    if (takenOver) expect((await pendingNow()).batch.skippedLeadIds).toEqual(body.skippedLeadIds);
+  });
+
+  it('nothing sent: why, and how many may have got it', async () => {
+    lists['list-1'] = people(0, 4);
+    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { if (m.to !== 'p0@x.com') throw new Error('timeout'); emailed.push(m.to); });
+    stopAfter(1, capped());
+    await send();
+    const { batch } = await pendingNow();
+    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { if (m.to !== 'p3@x.com') throw new Error('timeout'); emailed.push(m.to); });
+    expect((await send({ leadIds: ['L1', 'L2'], resumeOf: batch.createdAt })).body).toEqual(expect.objectContaining({ uncertain: 2 }));
+    // Unfinished (L3), but it owes nobody who is named.
+    expect((await send({ leadIds: ['L0', 'L1'], resumeOf: batch.createdAt })).body).toEqual({ alreadySent: true, sent: 0, total: 0, uncertainCount: 2, message: 'Nothing was sent. Nobody in this request is still waiting for this group email. 2 people may or may not have got it: we cannot tell.' });
+    await send({ leadIds: ['L3'], resumeOf: batch.createdAt });
+    // Finished.
+    expect((await send({ leadIds: ['L3'], resumeOf: batch.createdAt })).body).toEqual({ alreadySent: true, sent: 0, total: 0, uncertainCount: 2, message: 'Nothing was sent. This group email has already finished or was dismissed, so nobody is waiting for it any more. 2 people may or may not have got it: we cannot tell.' });
+    // "Only the others", when there are none.
+    expect((await send({ repeat: 'skip' })).body).toEqual({ alreadySent: true, sent: 0, total: 0, uncertainCount: 2, message: 'Nothing was sent. 2 people in this send already got this exact email. 2 people may or may not have got it: we cannot tell.' });
+    expect((await send({ repeat: 'skip', leadIds: ['L1'] })).body.message).toBe('Nothing was sent. 1 person may or may not have got it: we cannot tell.');
+    // Too long ago to know.
+    jest.setSystemTime(T0 + 30 * HOUR);
+    expect((await send({ leadIds: ['L3'], resumeOf: batch.createdAt })).body).toEqual({ alreadySent: true, sent: 0, total: 0, message: expect.stringContaining('already finished or was dismissed') });
+  });
+
+  it('the page gets the addresses of uncertain people, 50 at most, as they are now', async () => {
+    lists['list-1'] = people(0, 130);
+    let k = 0;
+    // Every other send is uncertain, so it is not an outage; the last one is refused, so the email stays unfinished.
+    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { if (m.to === 'p129@x.com') throw refused(); if (k++ % 2) throw new Error('timeout'); emailed.push(m.to); });
+    await send();
+    await settled();
+    lists['list-1'][1] = { ...lists['list-1'][1], email: 'corrected@x.com' };
+    lists['list-1'].splice(3, 1);
+    const { batch } = await pendingNow();
+    expect(batch.uncertainLeadIds).toHaveLength(64);
+    expect(batch.uncertainSoFar).toBe(64);
+    expect(batch.uncertainEmails).toHaveLength(49); // one of the first 50 is not on the list any more
+    expect(batch.uncertainEmails.slice(0, 2)).toEqual(['corrected@x.com', 'p5@x.com']);
+    await call('delete', 'pending');
+    expect((await pendingNow()).lastFinished.uncertainEmails).toHaveLength(49);
+    (crmDb.getLeadById as jest.Mock).mockRejectedValue(new Error('slow down'));
+    const unread = (await pendingNow()).lastFinished;
+    expect(unread).not.toHaveProperty('uncertainEmails');
+    expect(unread.uncertainLeadIds).toHaveLength(64);
+    (crmDb.getLeadById as jest.Mock).mockClear();
+    jest.requireMock('../services/crmAccessControl').canDestructiveCrmList.mockResolvedValueOnce(false);
+    const seen = (await pendingNow('viewer')).lastFinished;
+    expect(seen).toEqual({ createdAt: expect.any(String), endedAt: expect.any(String), sentSoFar: 65, totalOriginal: 130, uncertainSoFar: 64 });
+    expect(crmDb.getLeadById).not.toHaveBeenCalled();
+  });
 });
 
 describe('small things about a resume', () => {
