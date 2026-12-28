@@ -119,7 +119,8 @@ export function getListedToolDefinitions(grantedScopes?: string[], connectedTool
 }
 
 function tokens(s: string): string[] {
-  return (s.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter(t => t.length > 1);
+  // Tool names say "org" (ENG-3857).
+  return (s.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter(t => t.length > 1).map(t => (/^organi[sz]ations?$/.test(t) ? 'org' : t));
 }
 
 /** Words of a question that say nothing about the tool. They are rare in descriptions, so their weight would be high. */
@@ -136,7 +137,8 @@ function sameWord(a: string, b: string): boolean {
 /**
  * Rank externally visible, unlisted tools against a free-text query.
  * A word in the name weighs more than one in the description, and a word that many tools have ("list") weighs less than a rare one
- * (ENG-3855). A tool's exact name comes first; ties keep registry order.
+ * (ENG-3855). That weight counts the tools the caller can't call too, so the order is the same for every API key (ENG-3857).
+ * A tool's exact name comes first; ties keep registry order.
  */
 export function searchTools(query: string, limit = 8, caller?: { externalMcp?: boolean; authMethod?: string; apiKeyScopes?: string[]; connectedTools?: ReadonlySet<string> }): any[] {
   const q = Array.from(new Set(tokens(query))).filter(t => !FILLER.has(t));
@@ -152,7 +154,7 @@ export function searchTools(query: string, limit = 8, caller?: { externalMcp?: b
   };
   const tools = mcpToolRegistry
     .getToolDefinitions()
-    .filter((d: any) => !listed.has(d.name) && callable(d.name))
+    .filter((d: any) => !listed.has(d.name))
     .map((d: any, i: number) => {
       const name = tokens(String(d.name).replace(/_/g, ' '));
       const desc = new Set(tokens(String(d.description ?? '')));
@@ -163,7 +165,7 @@ export function searchTools(query: string, limit = 8, caller?: { externalMcp?: b
     const weight = Math.log((tools.length + 1) / tools.filter((x) => x.hits[w] > 0).length);
     for (const x of tools) if (x.hits[w] > 0) x.score += x.hits[w] * weight;
   });
-  const scored = tools.filter(x => x.score > 0).sort((a, b) => b.score - a.score || a.i - b.i);
+  const scored = tools.filter(x => x.score > 0 && callable(x.d.name)).sort((a, b) => b.score - a.score || a.i - b.i);
   return scored.slice(0, Math.max(1, Math.min(limit, 20))).map(x => x.d);
 }
 
