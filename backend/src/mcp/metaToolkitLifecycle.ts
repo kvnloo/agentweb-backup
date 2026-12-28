@@ -24,13 +24,14 @@ import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '..
 import type { LifecycleEntity, MetaCopyOptions, MetaGraphContext, MetaNodeState } from '../services/agentMode/metaToolkitLifecycleGraph';
 import { isMetaOutcomeUnknown, unansweredChangeReason } from '../utils/metaErrorDetail';
 import { redactMetaToken } from '../utils/metaReadErrorClass';
+import { metaToolkitLimit } from '../utils/metaToolkitBackoff';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { assertAdsManagementGranted } from './metaToolkitWrites';
 import { LIFECYCLE_WRITE_ACTIONS } from './metaToolkitWriteSurface';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
-  consumePreviewToken, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
+  consumeToken, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
 } from './zomaWriteGuard';
 
 type LifecycleAction = (typeof LIFECYCLE_WRITE_ACTIONS)[number];
@@ -268,7 +269,7 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
       note: 'The confirmation did not match a current preview (missing, expired, or the arguments or Meta state changed). Nothing was sent. Show this new preview and get approval again.',
     };
   }
-  if (!consumePreviewToken(deps.consumedTokens, previewToken, now)) {
+  if (!(await consumeToken(deps.consumedTokens, previewToken, now))) {
     throw new MetaToolkitRefusal('This preview_token was already used. Run a new preview for another change.');
   }
 
@@ -298,8 +299,10 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
       readFailed = true;
     }
   }
-  // Meta refused it, or the read-back shows nothing changed: a definite failure.
-  const unchanged = action === 'COPY' ? !readId && metaRefused : !!readBack && readBack.status === node.status;
+  // Meta refused it, or the read-back shows nothing changed: a definite failure. The rate limit that refuses an ARCHIVE or
+  // DELETE also stops the read-back, so there the refusal is the evidence (ENG-3674).
+  const unchanged = action === 'COPY' ? !readId && metaRefused
+    : readBack ? readBack.status === node.status : metaRefused && !!metaToolkitLimit();
   if (applyError && unchanged) {
     return { status: 'FAILED', success: false, message: `Meta refused the ${action}: ${applyError}. Nothing was changed.`, ...reason };
   }
