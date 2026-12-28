@@ -91,7 +91,7 @@ export const CATALOG_FIELDS = 'id,name,product_count,vertical';
 export const PRODUCT_FIELDS = 'id,retailer_id,name,price,currency,availability,review_status,url';
 export const PRODUCT_SET_FIELDS = 'id,name,filter,product_count';
 export const FEED_FIELDS = 'id,name,schedule,product_count,latest_upload{id,start_time,end_time,error_count,warning_count}';
-export const DIAGNOSTIC_FIELDS = 'type,severity,title,diagnostics,number_of_affected_items,call_to_action';
+export const DIAGNOSTIC_FIELDS = 'type,severity,title,diagnostics,number_of_affected_items';
 export const EVENT_SOURCE_FIELDS = 'id,name';
 
 /** The only Graph paths this module reads: the account node or a numeric node's catalog edge. */
