@@ -70,7 +70,7 @@ mcpToolRegistry.register({
     });
     const pageId = generated?.id;
     if (!pageId) {
-      return jsonResult({ status: 'failed', url: null, error: 'Generation did not return a page id.' });
+      return { ...jsonResult({ status: 'failed', url: null, error: 'Generation did not return a page id.' }), isError: true };
     }
     // The job is generate → confirm deployment succeeded → return a URL the
     // caller can actually open. The status check happens inside this call so
@@ -83,11 +83,12 @@ mcpToolRegistry.register({
     if (status?.status === 'deployed' && status?.deployedUrl) {
       return jsonResult({ status: 'deployed', url: status.deployedUrl, page_id: pageId, launch_readiness: status?.launchReadiness ?? null });
     }
+    // ENG-3884: launch readiness says what is missing before launch (tracking, for example), not why a page failed.
+    // ENG-3886: a page that is being deployed again still carries the errorMessage of its earlier attempt.
     const reason =
-      status?.buildError ??
-      (Array.isArray(status?.launchReadiness?.reasons) ? status.launchReadiness.reasons.join('; ') : null) ??
-      `deployment status: ${status?.status ?? 'unknown'}`;
-    return jsonResult({ status: 'failed', url: null, page_id: pageId, error: reason });
+      [generated.status === 'failed' ? generated.errorMessage : null, status?.buildError].find(text => typeof text === 'string' && text.trim() !== '') ??
+      `deployment status: ${status?.status || 'unknown'}`;
+    return { ...jsonResult({ status: 'failed', url: null, page_id: pageId, error: reason }), isError: true };
   },
 });
 
@@ -146,16 +147,16 @@ mcpToolRegistry.register({
     // draft branch, so a publish afterwards would put live whatever else the draft held, without the change.
     // Checked before the revert too: a call carrying both says two things, and one of them changes the live page.
     if (String(args?.instructions ?? '').trim() !== '') {
-      return jsonResult({
+      return { ...jsonResult({
         status: 'failed',
         published: false,
         page_id: pageId ?? null,
         error: `This tool cannot write edits, so nothing was changed or published. To undo a publish, send revert_last_publish without instructions. ${HOW_TO_EDIT}`,
-      });
+      }), isError: true };
     }
     if (args?.revert_last_publish === true) {
       const withdrawn = await publishWithdrawnMidFlight(context);
-      if (withdrawn) return jsonResult({ reverted: false, page_id: pageId, error: withdrawn.error });
+      if (withdrawn) return { ...jsonResult({ reverted: false, page_id: pageId, error: withdrawn.error }), isError: true };
       const reverted: any = await mcpFetch({
         method: 'POST',
         path: `/api/landing-pages/v0/generated/${encodedPageId}/revert-publish`,
@@ -173,7 +174,7 @@ mcpToolRegistry.register({
     const previewUrl = preview?.previewUrl ?? preview?.preview_url ?? null;
     if (args?.publish === true) {
       const withdrawn = await publishWithdrawnMidFlight(context);
-      if (withdrawn) return jsonResult({ published: false, page_id: pageId, preview_url: previewUrl, error: withdrawn.error });
+      if (withdrawn) return { ...jsonResult({ published: false, page_id: pageId, preview_url: previewUrl, error: withdrawn.error }), isError: true };
       const published: any = await mcpFetch({
         method: 'POST',
         path: `/api/landing-pages/v0/generated/${encodedPageId}/publish`,
@@ -185,7 +186,8 @@ mcpToolRegistry.register({
         page_id: pageId,
         preview_url: previewUrl,
         build_status: preview?.buildStatus ?? null,
-        url: published?.deployed_url ?? published?.deployedUrl ?? null,
+        // live_url is the page's own domain; deployed_url is the raw Vercel address (ENG-3887).
+        url: published?.live_url || published?.deployed_url || published?.deployedUrl || null,
       });
     }
     return jsonResult({

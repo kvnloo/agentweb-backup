@@ -407,3 +407,68 @@ describe('AgentModeService.getLeads — truncated-page messaging (ENG-1207 AC2)'
     expect(result.leads).toHaveLength(20);
   });
 });
+
+/** ENG-3883: the page with the last matching lead said "more remain", and the next page was empty. */
+describe('AgentModeService.searchLeads: the page with the last matching lead (ENG-3883)', () => {
+  const lead = (leadId: string, email = 'a@example.com') => ({ leadId, email, customFields: {} });
+  const filters = [{ field: 'email', operator: 'is_not_empty' }];
+  let lists: Record<string, any[]>;
+  let pageEnd: any;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    pageEnd = null;
+    lists = { A: [lead('a3'), lead('a2'), lead('a1')], B: [lead('b1')], empty: [] };
+    (mockCrmDb.canOrgMemberAccessList as jest.Mock).mockResolvedValue(true);
+    mockCrmDb.getLeadListById.mockImplementation(async (id: string) => (lists[id] ? { listId: id, userId: 'user-1', name: id } : null) as any);
+    mockCrmDb.getLeadsByListId.mockImplementation(async (id: string, _limit?: number, key?: any) => {
+      const from = key?.leadId ? lists[id].findIndex((l: any) => l.leadId === key.leadId) + 1 : 0;
+      return { items: lists[id].slice(from), lastEvaluatedKey: pageEnd } as any;
+    });
+  });
+
+  const search = (limit: number, options?: any, listId: string | undefined = 'A') =>
+    new AgentModeService().searchLeads(listId, filters, 'user-1', limit, options);
+  const isLast = (result: any, count: number) => {
+    expect(result).toMatchObject({ success: true, has_more: false, message: `Found ${count} matching lead(s)` });
+    expect(result.next_cursor).toBeUndefined();
+  };
+
+  it('is the last page when the list has as many leads as the limit', async () => {
+    isLast(await search(3), 3);
+    expect(mockCrmDb.getLeadsByListId).toHaveBeenCalledTimes(1);
+  });
+
+  it('is the last page when no later lead matches', async () => {
+    lists.A = [lead('a3'), lead('a2'), lead('a1', '')];
+    isLast(await search(2), 2);
+  });
+
+  it('has more when a later lead matches, also behind one that does not', async () => {
+    lists.A = [lead('a3'), lead('a2', ''), lead('a1')];
+    const first: any = await search(1);
+    expect(first).toMatchObject({ has_more: true, message: expect.stringContaining('more remain') });
+    const second: any = await search(1, { cursor: first.next_cursor });
+    expect(second.leads.map((l: any) => l.leadId)).toEqual(['a1']);
+    isLast(second, 1);
+  });
+
+  it('has more when the list has a further page, without reading it', async () => {
+    pageEnd = { listId: 'A', leadId: 'a1' };
+    expect(await search(3)).toMatchObject({ has_more: true, next_cursor: expect.any(String) });
+    expect(mockCrmDb.getLeadsByListId).toHaveBeenCalledTimes(1);
+  });
+
+  it('goes on to the next list, and the last lead of the last list ends it', async () => {
+    const first: any = await search(3, { listIds: ['A', 'B'] }, undefined);
+    expect(first).toMatchObject({ has_more: true, matchCount: 3 });
+    const second: any = await search(3, { listIds: ['A', 'B'], cursor: first.next_cursor }, undefined);
+    expect(second.leads.map((l: any) => l.leadId)).toEqual(['b1']);
+    isLast(second, 1);
+    isLast(await search(1, { listIds: ['A', 'B'], cursor: first.next_cursor }, undefined), 1);
+  });
+
+  it('is the last page when the only list after it cannot be read', async () => {
+    isLast(await search(3, { listIds: ['A', 'gone'] }, undefined), 3);
+  });
+});

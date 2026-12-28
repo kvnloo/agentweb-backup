@@ -219,6 +219,22 @@ describe('runScheduledChat — headless park + notify on the deck-of-one slot (E
     (userDb.getUserById as jest.Mock).mockResolvedValue({ userId: 'test-user-123', email: 'owner@example.com', isAdmin: false });
   });
 
+  it.each([
+    ['nobody when the owner turned emails off', { emailOptOut: true }, null],
+    ['the set addresses, also with the opt-out', { emailOptOut: true, emailNotifications: ['team@example.com'] }, ['team@example.com']],
+    ['the set addresses', { emailNotifications: ['team@example.com'] }, ['team@example.com']],
+  ])('ENG-3896: the question email goes to %s', async (_label, fields, recipients) => {
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const result = await runScheduledChat({ ...schedule, ...fields }, 'test-user-123', false);
+
+    expect(result.status).toBe('pending_user_input');
+    expect(mockEmail.sendScheduledChatPausedForInputEmail.mock.calls.map((call) => call[0])).toEqual(recipients ? [recipients] : []);
+    expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining('NO notification recipient'));
+    expect(mockScheduleDb.addRunResult).toHaveBeenCalledWith('sched-1', expect.objectContaining({ status: 'pending_user_input', pendingApprovalDeckId: 'deck-objective-1' }));
+    warnSpy.mockRestore();
+  });
+
   it('does NOT park (normal success) when the session has no awaiting deck', async () => {
     mockChatbotDb.getChatSession.mockResolvedValue({ ...parkedDeckSession, pendingApprovalDeck: undefined } as any);
     mockWorker.runInWorker.mockResolvedValue({

@@ -267,12 +267,12 @@ router.post('/attach-knowledge-base-files', async (req: Request, res: Response) 
 router.post('/generate-image', async (req: Request, res: Response) => {
   try {
     const svc = await getAgentModeService();
-    const { prompt, filename, size, quality, input_images, session_id, image_model, logo_image, category } = req.body;
+    const { prompt, filename, size, quality, input_images, session_id, image_model, logo_image, confirm, category } = req.body;
     if (!(await sessionAccessAllowed(req, res, session_id, false))) return;
     const result = await svc.generateImage(
       prompt, filename, size || '1024x1024', quality || 'medium',
       input_images || [], userId(req), session_id || '',
-      image_model, logo_image, undefined, category
+      image_model, logo_image, confirm, category
     );
     res.json(result);
   } catch (err: any) {
@@ -1116,10 +1116,29 @@ router.get('/task-subscriber-engagement', async (req: Request, res: Response) =>
 
 // ─── CRM (structured search) ────────────────────────────────────────────────
 
+/** ENG-3876: whether this is a next_cursor that searchLeads gave for this list. searchLeads itself starts again from the first lead when it can't read one. */
+function isSearchLeadsCursor(cursor: unknown, listId: unknown): cursor is string {
+  if (typeof cursor !== 'string') return false;
+  try {
+    const at = JSON.parse(Buffer.from(cursor, 'base64').toString('utf8'));
+    // `listIds` belongs to a search of several lists, which this route doesn't offer
+    return typeof at?.leadId === 'string' && at.leadId !== '' && at.listId === listId && at.listIds === undefined;
+  } catch {
+    return false;
+  }
+}
+
 router.post('/search-leads', async (req: Request, res: Response) => {
   try {
+    const { list_id, filters, limit } = req.body;
+    const search = req.body.search ?? undefined;
+    const cursor = req.body.cursor === '' ? undefined : req.body.cursor ?? undefined;
+    if (search !== undefined && typeof search !== 'string') return res.status(400).json({ message: 'search must be text' });
+    if (cursor !== undefined && !isSearchLeadsCursor(cursor, list_id)) {
+      return res.status(400).json({ message: 'cursor must be the next_cursor of an earlier answer for the same list_id. Leave it out to start from the first page.' });
+    }
     const svc = await getAgentModeService();
-    const result = await svc.searchLeads(req.body.list_id, req.body.filters, userId(req), req.body.limit);
+    const result = await svc.searchLeads(list_id, filters, userId(req), limit, { search, cursor });
     res.json(result);
   } catch (err: any) {
     res.status(500).json({ message: err.message });
