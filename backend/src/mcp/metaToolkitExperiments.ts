@@ -9,7 +9,8 @@ import { graphReadData, metaFailureReason, noAnswerReason } from '../utils/metaE
  */
 export const EXPERIMENT_FIELDS = {
   list: 'id,name,type,start_time,end_time,canceled_time,created_time,updated_time',
-  detail: 'id,name,type,description,start_time,end_time,canceled_time,created_time,updated_time,cells{id,name,treatment_percentage,adsets,campaigns},objectives{id,name,type,is_primary}',
+  // ENG-3931: Meta gives 25 entries of a nested list unless asked for more.
+  detail: 'id,name,type,description,start_time,end_time,canceled_time,created_time,updated_time,cells{id,name,treatment_percentage,adsets.limit(500),campaigns.limit(500)},objectives{id,name,type,is_primary}',
 };
 
 const names = ['ads_experiment_list_tests', 'ads_experiment_abtest_get_test', 'ads_experiment_lift_get_test'] as const;
