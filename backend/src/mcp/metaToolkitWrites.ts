@@ -537,10 +537,11 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   let scheduleBudgetState: Record<string, any> | undefined;
   if (scheduleChange) {
     if (!prior?.status) throw new MetaToolkitRefusal('Could not read the current status of this ad set, so its schedule was not changed. Try again.');
-    // ENG-3901: with one new time, the other is the one Meta has stored. A stored end of 0 (as a number or a date) means
-    // no end; Date.parse reads "0" as the year 2000.
+    // ENG-3901: with one new time, the other is the one Meta has stored. A stored end of 0 or before 1970 means no end
+    // (an epoch date can come back a second early); Date.parse reads "0" as the year 2000.
     const [startMs, endMs] = TIME_FIELDS.map((f) => Date.parse(String(params[f] ?? prior[f]).replace(/^0$/, '')));
-    if (endMs !== 0 && endMs <= startMs) throw new MetaToolkitRefusal('end_time must be after start_time.');
+    const noEnd = params.end_time !== undefined ? endMs === 0 : endMs <= 0;
+    if (!noEnd && endMs <= startMs) throw new MetaToolkitRefusal('end_time must be after start_time.');
     if (prior.status === 'ACTIVE') {
       const extra = Object.keys(params).filter((k) => params[k] !== undefined && !TIME_FIELDS.includes(k as any));
       if (extra.length) {
