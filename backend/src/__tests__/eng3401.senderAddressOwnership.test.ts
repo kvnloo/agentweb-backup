@@ -105,7 +105,7 @@ function senderConfig(senders: any[]) {
 
 beforeEach(() => {
   jest.clearAllMocks();
-  __setGroupEmailStoreClientForTests(new (new InMemoryDynamo({ 'Dev-AW-Configs': { hash: 'userId', range: 'configId' } }).documentClient)() as any);
+  __setGroupEmailStoreClientForTests(new (new InMemoryDynamo({ 'Dev-AW-Configs': { hash: 'userId', range: 'configId', indexes: { ConfigIdIndex: { hash: 'configId' } } } }).documentClient)() as any);
   for (const d of Object.keys(mockHolders)) delete mockHolders[d];
   for (const id of Object.keys(mockOthers)) delete mockOthers[id];
   mockHolder.mockImplementation(async (domain) => mockHolders[domain] ?? null);
