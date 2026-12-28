@@ -40,7 +40,39 @@ export async function zomaAccountEmail(userId: string, getUserEmail: ((userId: s
   }
 }
 
+/** What the person and the waiting agent read when `zomaAccountEmail` is null at a callback. */
+export const NO_ACCOUNT_EMAIL = 'Zoma could not read the email of the Zoma account this link belongs to, so nothing was connected. Please try again in a moment.';
+
 type PickStep = Extract<BrowserStep, { kind: 'pick_account' }>;
+
+const SHOWN_TTL_MS = 10 * 60 * 1000; // as long as the parked login behind the page lives
+
+/**
+ * The confirm page is the answer to a callback whose code works once. Reloading the page repeats that callback, so the
+ * page is kept for the same request instead of spending the code again and losing an approved login. A request that is
+ * still running is shared too. Only the confirm page is kept: any other answer is worked out again.
+ */
+export class ShownConfirmPages {
+  private readonly shown = new Map<string, { at: number; step: Promise<{ kind: string }> }>();
+
+  async open<T extends { kind: string }>(request: unknown, run: () => Promise<T>): Promise<T> {
+    const now = Date.now();
+    for (const [k, v] of this.shown) if (v.at + SHOWN_TTL_MS <= now) this.shown.delete(k);
+    const key = crypto.createHash('sha256').update(JSON.stringify(request)).digest('hex');
+    const hit = this.shown.get(key);
+    if (hit) return hit.step as Promise<T>;
+    const step = run();
+    this.shown.set(key, { at: now, step });
+    try {
+      const answer = await step;
+      if (answer.kind !== 'pick_account') this.shown.delete(key);
+      return answer;
+    } catch (error) {
+      this.shown.delete(key);
+      throw error;
+    }
+  }
+}
 
 /** "Connect <platform> Ads": the Zoma account, the warning, the ad accounts and the Connect button. */
 export function confirmConnectStep(params: {

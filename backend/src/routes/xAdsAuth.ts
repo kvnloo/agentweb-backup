@@ -9,6 +9,7 @@
  */
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import { rateLimiter } from '../middleware/rateLimiter';
+import { ShownConfirmPages } from '../mcp/zomaConnectConfirm';
 import { renderStep } from './zoma';
 import { zomaMessageParts, zomaPageDocument } from '../services/zomaBrandKit';
 import { completeXAdsConnect, defaultZomaXAdsConnectDeps, selectXAdsAccounts, startXAdsConnect, type XConnectStep, type ZomaXAdsConnectDeps } from '../mcp/zomaXAdsConnect';
@@ -27,6 +28,7 @@ function send(res: Response, step: XConnectStep) {
 
 export function createXAdsAuthRouter(deps: () => ZomaXAdsConnectDeps = defaultZomaXAdsConnectDeps) {
   const router = Router();
+  const shownPages = new ShownConfirmPages();
   router.use((req: Request, res: Response, next: NextFunction) => {
     const result = rateLimiter.check(`x-ads-auth:${req.ip ?? 'unknown'}`, X_ADS_AUTH_MAX_PER_MINUTE);
     if (!result.allowed) {
@@ -46,7 +48,7 @@ export function createXAdsAuthRouter(deps: () => ZomaXAdsConnectDeps = defaultZo
   };
 
   router.get('/start', handle((req) => startXAdsConnect(req.query.t, deps())));
-  router.get('/callback', handle((req) => completeXAdsConnect(req.query as any, deps())));
+  router.get('/callback', handle((req) => shownPages.open(req.query, () => completeXAdsConnect(req.query as any, deps()))));
   router.post('/select', handle((req) => selectXAdsAccounts({ t: req.body?.t, account_id: req.body?.account_id }, deps())));
   return router;
 }

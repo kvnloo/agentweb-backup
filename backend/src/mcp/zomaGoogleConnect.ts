@@ -30,7 +30,7 @@ import {
 } from './zomaSetupLinks';
 import { ZOMA_GOOGLE_NEW_ACCOUNT_STEPS } from './zomaAdsExperience';
 import { ZOMA_AGENT_CONTINUES, ZOMA_BACK_TO_AGENT, type BrowserStep } from './zomaDeviceFlow';
-import { confirmConnectStep, zomaAccountEmail, zomaUserEmail } from './zomaConnectConfirm';
+import { confirmConnectStep, NO_ACCOUNT_EMAIL, zomaAccountEmail, zomaUserEmail } from './zomaConnectConfirm';
 import { clearZomaConnectFailure, defaultZomaConnectFailureStore, isSpentAuthorizationCode, noteZomaConnectFailure, type ZomaConnectFailureStore } from './zomaConnectFailure';
 import { logZomaSetup } from './zomaSetupLog';
 import { googleToolkitEnabled } from './zomaToolDefinitions';
@@ -221,7 +221,7 @@ export async function completeGoogleConnect(
   const email = await zomaAccountEmail(userId, deps.getUserEmail);
   if (!email) {
     logZomaSetup({ userId, step: 'google_callback', outcome: 'rejected', reason: 'no_account_email' });
-    return EXPIRED;
+    return failedPage(userId, chainIat, deps, { status: 502, title: 'Google Ads not connected', message: NO_ACCOUNT_EMAIL });
   }
 
   let result: GoogleAdsFinalizeResult;

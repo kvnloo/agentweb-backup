@@ -57,7 +57,7 @@ import {
 } from '../mcp/zomaDeviceFlow';
 import { completeGoogleConnect, defaultZomaGoogleDeps, selectGoogleAccounts, type ZomaGoogleDeps } from '../mcp/zomaGoogleConnect';
 import { completeLinkedInAdsConnect, defaultZomaLinkedInAdsDeps, selectLinkedInAdsAccounts, type ZomaLinkedInAdsDeps } from '../mcp/zomaLinkedInAdsConnect';
-import { readSetupCookie, setupCookie } from '../mcp/zomaConnectConfirm';
+import { readSetupCookie, setupCookie, ShownConfirmPages } from '../mcp/zomaConnectConfirm';
 import { logZomaSetup } from '../mcp/zomaSetupLog';
 import { linkedInAdsToolkitEnabled } from '../mcp/zomaToolDefinitions';
 import { openZomaCheckout, recordZomaCheckoutCanceled } from '../mcp/zomaBilling';
@@ -182,11 +182,12 @@ export function renderStep(res: Response, step: BrowserStep, req?: Request) {
   if (step.kind === 'pick_account') {
     // Pre-check the first active account so a disabled or closed one is never picked by default;
     // with none active, the first account as before. Every account stays selectable.
+    const chosenBySource = step.accounts.some((a) => a.checked);
     const preChecked = Math.max(0, step.accounts.findIndex((a) => a.account_status === META_ACCOUNT_ACTIVE));
     const options = step.accounts
       .map(
         (a, i) =>
-          `<label><input type="checkbox" name="account_id" value="${escapeHtml(a.account_id)}"${i === preChecked ? ' checked' : ''}> ` +
+          `<label><input type="checkbox" name="account_id" value="${escapeHtml(a.account_id)}"${(chosenBySource ? a.checked : i === preChecked) ? ' checked' : ''}> ` +
           `<span>${escapeHtml(a.name || a.account_id)} <small>(${escapeHtml(a.account_id)}${a.currency ? `, ${escapeHtml(a.currency)}` : ''})${accountStatusHtml(a.account_status)}</small></span></label>`,
       )
       .join('');
@@ -229,6 +230,7 @@ export function createZomaRouter(
   approvalExecutionDeps: ApprovalExecutionDeps = { ...defaultApprovalExecutionDeps, now: approvalDeps.now, secret: approvalDeps.secret },
 ): Router {
   const router = Router();
+  const shownPages = new ShownConfirmPages();
   const signedInSetup = (req: Request) => readSetupCookie(req.headers.cookie, 'zoma_setup_browser', deps.backendUrl());
 
   router.post('/setup', throttle('setup', ZOMA_SETUP_MAX_PER_MINUTE), async (req: Request, res: Response) => {
@@ -304,7 +306,8 @@ export function createZomaRouter(
   router.get('/meta/callback', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
     try {
       const q = req.query;
-      return renderStep(res, await completeMetaConnect({ code: q.code, state: q.state, error: q.error, error_reason: q.error_reason, signedInSetup: signedInSetup(req) }, deps));
+      const params = { code: q.code, state: q.state, error: q.error, error_reason: q.error_reason, signedInSetup: signedInSetup(req) };
+      return renderStep(res, await shownPages.open(['meta', params], () => completeMetaConnect(params, deps)));
     } catch (error) {
       return failPage(res, 'meta_callback', error);
     }
@@ -321,7 +324,8 @@ export function createZomaRouter(
   router.get('/google/callback', throttle('activate', ZOMA_ACTIVATE_MAX_PER_MINUTE), async (req: Request, res: Response) => {
     try {
       const q = req.query;
-      return renderStep(res, await completeGoogleConnect({ code: q.code, state: q.state, error: q.error }, googleDeps));
+      const params = { code: q.code, state: q.state, error: q.error };
+      return renderStep(res, await shownPages.open(['google', params], () => completeGoogleConnect(params, googleDeps)));
     } catch (error) {
       return failPage(res, 'google_callback', error);
     }

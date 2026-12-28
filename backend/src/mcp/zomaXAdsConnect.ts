@@ -24,7 +24,7 @@ import { xAccessToken, xAdsListAll, xAuthorizeUrl, xRequestToken, type XFetch } 
 import type { XAdsCredentials } from '../utils/secretsManager';
 import { xAdsToolkitEnabled } from './zomaToolDefinitions';
 import { ZOMA_AGENT_CONTINUES } from './zomaPageText';
-import { confirmConnectStep, zomaAccountEmail, zomaUserEmail } from './zomaConnectConfirm';
+import { confirmConnectStep, NO_ACCOUNT_EMAIL, zomaAccountEmail, zomaUserEmail } from './zomaConnectConfirm';
 import type { BrowserStep } from './zomaDeviceFlow';
 import { clearZomaConnectFailure, defaultZomaConnectFailureStore, noteZomaConnectFailure, type ZomaConnectFailureStore } from './zomaConnectFailure';
 import { logZomaSetup } from './zomaSetupLog';
@@ -152,12 +152,6 @@ export async function completeXAdsConnect(query: { oauth_token?: unknown; oauth_
   if (!pending) return page(400, 'Link expired', `This X Ads connect attempt expired or was already used.\n\n${BACK}`);
 
   const userId = pending.userId;
-  // Whose account this connects must be nameable on the confirm page. Without an email it cannot be, so do not proceed.
-  const email = await zomaAccountEmail(userId, deps.getUserEmail);
-  if (!email) {
-    logZomaSetup({ userId, step: 'x_ads_callback', outcome: 'rejected', reason: 'no_account_email' });
-    return page(400, 'Link expired', `This X Ads connect link is invalid or expired.\n\n${BACK}`);
-  }
   // Each step that can throw ends on its own page, recorded for the waiting agent exactly as shown. The provider's
   // error text (X's response body, our table names) goes only to the scrubbed setup log, never onto the page.
   const failed = async (step: string, error: unknown, message: string): Promise<XConnectStep> => {
@@ -166,6 +160,10 @@ export async function completeXAdsConnect(query: { oauth_token?: unknown; oauth_
     await noteZomaConnectFailure(deps.connectFailures, userId, 'x_ads', { title, message }, deps.now());
     return page(502, title, `${message}\n\n${BACK}`);
   };
+
+  // Whose account this connects must be nameable on the confirm page. Without an email it cannot be, so do not proceed.
+  const email = await zomaAccountEmail(userId, deps.getUserEmail);
+  if (!email) return failed('x_ads_callback', 'no_account_email', `${NO_ACCOUNT_EMAIL} Ask your agent for a fresh X Ads connect link.`);
 
   let app: XAdsCredentials;
   let access: XAccess;
@@ -195,12 +193,13 @@ export async function completeXAdsConnect(query: { oauth_token?: unknown; oauth_
   return picker(deps.approved.add({ userId, access, accounts: usable }, deps.now()), usable, email);
 }
 
+/** Every account is ticked: one X login covers them all, and a reconnect must renew each account saved from it. */
 function picker(id: string, accounts: any[], zomaAccount: string, problem?: string): XConnectStep {
   return confirmConnectStep({
     platform: 'X',
     action: X_ADS_SELECT_PATH,
     token: id,
-    accounts: accounts.map((a) => ({ account_id: String(a.id), name: String(a.name ?? a.id), currency: String(a.currency ?? '') })),
+    accounts: accounts.map((a) => ({ account_id: String(a.id), name: String(a.name ?? a.id), currency: String(a.currency ?? ''), checked: true })),
     zomaAccount,
     problem,
   });

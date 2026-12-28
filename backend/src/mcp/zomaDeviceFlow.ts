@@ -73,7 +73,7 @@ import { isEvaluationUser, requireActiveEvaluation } from '../services/evaluatio
 import { isAccountFrozen } from '../services/frozenAccount';
 import { getJwtSecret } from '../config/jwt';
 import type { MetaFinalizeResult, MetaAdAccountSelection } from '../services/metaOAuthFinalize';
-import { confirmConnectStep, newSignInState, signInStateDevice, zomaAccountEmail, zomaUserEmail } from './zomaConnectConfirm';
+import { confirmConnectStep, newSignInState, NO_ACCOUNT_EMAIL, signInStateDevice, zomaAccountEmail, zomaUserEmail } from './zomaConnectConfirm';
 import { MCP_CONSENT_SIGNUP_SOURCE, validateRef, validateChoice, ZOMA_DEVICE_OAUTH_CLIENT_ID } from '../services/journeyAttribution';
 import { aliasJourney, anonymousSetupId, trackJourney } from '../services/journeyTracking';
 import { AI_SOURCE_PARAM, safeAiSource, safeTrackingCode, TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
@@ -398,6 +398,8 @@ export interface ZomaPickerAccount {
   currency: string;
   /** Meta's numeric ad account status (1 = active). Only the Meta picker carries it; absent = not shown. */
   account_status?: number;
+  /** Ticked when the page opens. When no account sets it, the page ticks the first active one. */
+  checked?: boolean;
 }
 
 export type BrowserStep =
@@ -658,7 +660,7 @@ export async function completeMetaConnect(
   const confirmFor = params.signedInSetup === device.deviceId ? null : await zomaAccountEmail(device.userId, deps.getUserEmail) ?? undefined;
   if (confirmFor === undefined) {
     await track(deps, device.deviceId, device.userId, 'meta_callback', 'rejected', 'no_account_email');
-    return EXPIRED_PAGE;
+    return { kind: 'page', status: 502, title: 'Meta not connected', message: NO_ACCOUNT_EMAIL, retryUrl };
   }
 
   let result: MetaFinalizeResult;
@@ -775,7 +777,10 @@ async function completeMcpMetaConnect(
   }
   // Whose account this connects must be nameable on the confirm page. Without an email it cannot be, so do not proceed.
   const email = await zomaAccountEmail(userId, deps.getUserEmail);
-  if (!email) return refusedMetaState('no_account_email', userId);
+  if (!email) {
+    logZomaSetup({ userId, step: 'meta_callback', outcome: 'rejected', reason: 'no_account_email' });
+    return failed(502, 'Meta not connected', NO_ACCOUNT_EMAIL);
+  }
   let result: MetaFinalizeResult;
   try {
     result = await deps.finalizeMeta(userId, params.code);

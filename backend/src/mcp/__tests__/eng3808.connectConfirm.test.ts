@@ -13,8 +13,10 @@ import request from 'supertest';
 import { getJwtSecret } from '../../config/jwt';
 import { createXAdsAuthRouter } from '../../routes/xAdsAuth';
 import { createZomaRouter } from '../../routes/zoma';
+import { ShownConfirmPages } from '../zomaConnectConfirm';
 import { completeGoogleConnect, selectGoogleAccounts, type ZomaGoogleDeps } from '../zomaGoogleConnect';
 import { completeMetaConnect, selectMetaAccounts, type ZomaDeviceFlowDeps } from '../zomaDeviceFlow';
+import { zomaDeviceSignupAnswers } from '../zomaDeviceSignupAttribution';
 import { defaultZomaLinkCodec, ZOMA_MCP_SETUP } from '../zomaSetupLinks';
 import { ApprovedXConnects, completeXAdsConnect, PendingXConnects, selectXAdsAccounts, type ZomaXAdsConnectDeps } from '../zomaXAdsConnect';
 
@@ -93,19 +95,23 @@ function xDeps(over: Partial<ZomaXAdsConnectDeps> = {}, accounts = 1) {
 
 const agentState = () => jwt.sign({ userId: 'sender', zoma: ZOMA_MCP_SETUP, zomaPlatform: 'meta' }, getJwtSecret(), { expiresIn: '10m' });
 
-interface Run { open: () => Promise<any>; submit: (t: string, ids: unknown) => Promise<any>; saved: jest.Mock; exchanged: jest.Mock }
+const store = () => ({ record: jest.fn(async () => undefined), clear: jest.fn(async () => undefined) }) as unknown as { record: jest.Mock; clear: jest.Mock };
+interface Run { open: () => Promise<any>; submit: (t: string, ids: unknown) => Promise<any>; saved: jest.Mock; exchanged: jest.Mock; failures: { record: jest.Mock; clear: jest.Mock } }
 const flows: Array<[string, (o: { accounts?: number; email?: unknown }) => Run]> = [
   ['Meta', ({ accounts, email }) => {
-    const d = metaDeps(email === undefined ? {} : { getUserEmail: email }, accounts);
-    return { open: () => completeMetaConnect({ state: agentState(), code: 'c' }, d), submit: (t, account_id) => selectMetaAccounts({ t, account_id }, d), saved: d.connectAdAccounts, exchanged: d.finalizeMeta };
+    const failures = store();
+    const d = metaDeps({ connectFailures: failures, ...(email === undefined ? {} : { getUserEmail: email }) }, accounts);
+    return { open: () => completeMetaConnect({ state: agentState(), code: 'c' }, d), submit: (t, account_id) => selectMetaAccounts({ t, account_id }, d), saved: d.connectAdAccounts, exchanged: d.finalizeMeta, failures };
   }],
   ['Google', ({ accounts, email }) => {
-    const d = googleDeps(email === undefined ? {} : { getUserEmail: email as any }, accounts);
-    return { open: () => completeGoogleConnect({ state: 's', code: 'c' }, d), submit: (t, account_id) => selectGoogleAccounts({ t, account_id }, d), saved: d.connect, exchanged: d.finalize };
+    const failures = store();
+    const d = googleDeps({ connectFailures: failures, ...(email === undefined ? {} : { getUserEmail: email as any }) }, accounts);
+    return { open: () => completeGoogleConnect({ state: 's', code: 'c' }, d), submit: (t, account_id) => selectGoogleAccounts({ t, account_id }, d), saved: d.connect, exchanged: d.finalize, failures };
   }],
   ['X', ({ accounts, email }) => {
-    const d = xDeps(email === undefined ? {} : { getUserEmail: email as any }, accounts);
-    return { open: () => completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d), submit: (t, account_id) => selectXAdsAccounts({ t, account_id }, d), saved: d.saveAccount, exchanged: d.fetchImpl };
+    const failures = store();
+    const d = xDeps({ connectFailures: failures, ...(email === undefined ? {} : { getUserEmail: email as any }) }, accounts);
+    return { open: () => completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d), submit: (t, account_id) => selectXAdsAccounts({ t, account_id }, d), saved: d.saveAccount, exchanged: d.fetchImpl, failures };
   }],
 ];
 
@@ -141,9 +147,14 @@ describe.each(flows)('a %s link from an agent', (platform, make) => {
     ['no email', async () => undefined],
     ['not an email', async () => 'sender'],
     ['a failed read', async () => { throw new Error('dynamo down'); }],
-  ])('%s on the Zoma account: refused before the login is exchanged', async (_label, email) => {
+  ])('%s on the Zoma account: nothing is exchanged, the page says why, and the waiting agent is told', async (_label, email) => {
     const run = make({ email });
-    expect(await run.open()).toMatchObject({ kind: 'page', status: 400 });
+    const step = await run.open();
+    expect(step).toMatchObject({ kind: 'page', status: 502, title: expect.stringMatching(/not connected$/) });
+    expect(step.message ?? step.body).toContain('could not read the email of the Zoma account');
+    expect(step.message ?? step.body).not.toContain('expired');
+    expect(run.failures.record).toHaveBeenCalledTimes(1);
+    expect((step.message ?? step.body).startsWith(run.failures.record.mock.calls[0][1].message)).toBe(true);
     expect(run.exchanged).not.toHaveBeenCalled();
     expect(run.saved).not.toHaveBeenCalled();
   });
@@ -168,6 +179,65 @@ describe('X: the approved login waits on our side', () => {
     expect((await request(app).post('/api/oauth/x-ads/select').type('form').send({ t, account_id: '111' }).expect(200)).text).toContain('X Ads connected');
     expect((await request(app).post('/api/oauth/x-ads/select').type('form').send({ t, account_id: '111' }).expect(400)).text).toContain('you are already done');
     expect(d.saveAccount).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('reloading the confirm page before Connect', () => {
+  const body = express.urlencoded({ extended: true });
+  const tokenOf = (res: request.Response) => /name="t" value="([^"]+)"/.exec(res.text)![1];
+
+  it.each<[string, () => { app: express.Express; url: string; select: string; exchanged: () => number; saved: jest.Mock }]>([
+    ['Meta', () => {
+      const d = metaDeps();
+      const app = express().use(body).use('/api/zoma', createZomaRouter(d));
+      return { app, url: `/api/zoma/meta/callback?code=c&state=${agentState()}`, select: '/api/zoma/meta/select', exchanged: () => d.finalizeMeta.mock.calls.length, saved: d.connectAdAccounts };
+    }],
+    ['Google', () => {
+      const d = googleDeps();
+      const app = express().use(body).use('/api/zoma', createZomaRouter(metaDeps(), d));
+      return { app, url: '/api/zoma/google/callback?code=c&state=s', select: '/api/zoma/google/select', exchanged: () => d.finalize.mock.calls.length, saved: d.connect };
+    }],
+    ['X', () => {
+      const d = xDeps();
+      const app = express().use(body).use('/api/oauth/x-ads', createXAdsAuthRouter(() => d));
+      return { app, url: '/api/oauth/x-ads/callback?oauth_token=rt&oauth_verifier=v', select: '/api/oauth/x-ads/select', exchanged: () => d.fetchImpl.mock.calls.length / 2, saved: d.saveAccount };
+    }],
+  ])('%s: the same page again, the one-time code is spent once, and Connect still works', async (_platform, make) => {
+    const { app, url, select, exchanged, saved } = make();
+    const [first, meanwhile] = await Promise.all([request(app).get(url), request(app).get(url)]);
+    const again = await request(app).get(url).expect(200);
+    for (const page of [first, meanwhile, again]) expect(page.text).toContain(SENDER);
+    expect(tokenOf(again)).toBe(tokenOf(first));
+    expect(exchanged()).toBe(1);
+    expect(saved).not.toHaveBeenCalled();
+    expect((await request(app).post(select).type('form').send({ t: tokenOf(again), account_id: '111' })).text).toMatch(/Ads connected|Meta connected/);
+    expect(saved).toHaveBeenCalledTimes(1);
+  });
+
+  it('an answer that is not the confirm page is worked out again, and a kept page goes after 10 minutes', async () => {
+    const pages = new ShownConfirmPages();
+    const run = jest.fn().mockResolvedValueOnce({ kind: 'page' }).mockRejectedValueOnce(new Error('x')).mockResolvedValue({ kind: 'pick_account' });
+    await pages.open('r', run);
+    await expect(pages.open('r', run)).rejects.toThrow('x');
+    await pages.open('r', run);
+    await pages.open('r', run);
+    expect(run).toHaveBeenCalledTimes(3);
+    await pages.open('other', run);
+    expect(run).toHaveBeenCalledTimes(4);
+    const now = Date.now();
+    jest.spyOn(Date, 'now').mockReturnValue(now + 10 * 60_000 + 1);
+    await pages.open('r', run);
+    expect(run).toHaveBeenCalledTimes(5);
+  });
+});
+
+describe('X: which accounts are ticked', () => {
+  it('all of them, so a reconnect renews every account saved from that login; other pages tick one as before', async () => {
+    const x = xDeps({}, 3);
+    const xPage = await request(express().use('/x', createXAdsAuthRouter(() => x))).get('/x/callback').query({ oauth_token: 'rt', oauth_verifier: 'v' });
+    expect(xPage.text.match(/ checked>/g)).toHaveLength(3);
+    const google = await request(express().use(createZomaRouter(metaDeps(), googleDeps({}, 3)))).get('/google/callback').query({ code: 'c', state: 's' });
+    expect(google.text.match(/ checked>/g)).toHaveLength(1);
   });
 });
 
@@ -207,6 +277,13 @@ describe('the browser sign-up', () => {
     ]);
     await metaBack(app, stateOf(signedIn), jar(signedIn)).expect(200);
     expect(d.connectAdAccounts).toHaveBeenCalledTimes(1);
+  });
+
+  it('the sign-up still finds what the setup recorded about how Zoma was chosen', async () => {
+    const { app } = setUp();
+    const sent = new URL((await visit(app)).headers.location).searchParams;
+    const device = { deviceId: DEVICE, pkceVerifier: 'v'.repeat(43), chose: 'searched' };
+    await expect(zomaDeviceSignupAnswers(sent.get('state'), sent.get('code_challenge'), { getDevice: async (id: string) => (id === DEVICE ? device : null) } as any)).resolves.toEqual({ choice: 'searched' });
   });
 
   it('several ad accounts in that browser: the plain list, as before', async () => {
