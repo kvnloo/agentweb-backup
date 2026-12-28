@@ -18,10 +18,10 @@ function placeKeys(geo: any): Record<string, string[]> {
   return Object.fromEntries(lists.map(([list, items]) => [list, items.flatMap((x) => (x?.key !== undefined ? [String(x.key)] : []))] as const).filter(([, keys]) => keys.length));
 }
 
-/** Ids of interests, behaviors and the like in one or more {interests: [{id}], behaviors: [{id}]} specs. */
-const detailIds = (specs: any[]): string[] => [...new Set(specs.flatMap((spec) => (spec && typeof spec === 'object' ? Object.entries(spec) : []))
-  .flatMap(([list, items]) => (Array.isArray(items) && DETAIL_LISTS.includes(list) ? items : []))
-  .map((x) => String(x?.id ?? x)).filter((id) => /^\d{6,}$/.test(id)))];
+/** Interests, behaviors and the like in one or more {interests: [{id}], behaviors: [{id}]} specs, as "interests:6003306084421". */
+const detailKeys = (specs: any[]): string[] => [...new Set(specs.flatMap((spec) => (spec && typeof spec === 'object' ? Object.entries(spec) : []))
+  .flatMap(([list, items]) => (Array.isArray(items) && DETAIL_LISTS.includes(list) ? items : []).map((x) => `${list}:${x?.id ?? x}`))
+  .filter((key) => /:\d{6,}$/.test(key)))];
 
 const oneLine = (parts: unknown[]) => [...new Set(parts.filter(Boolean).map((p) => String(p).replace(/\s+/g, ' ').trim()))].join(', ');
 
@@ -40,12 +40,14 @@ export async function metaTargetingNameLines(targeting: any, accountId: string, 
     return [`${label}: ${Object.entries(lists).flatMap(([list, keys]) => keys.map((key) => name(list, key))).join('; ')}`];
   };
   const details = async (label: string, specs: any[]): Promise<string[]> => {
-    const ids = detailIds(specs);
-    if (!ids.length) return [];
-    const rows = (await get(`act_${accountId.replace(/^act_/, '')}/targetingvalidation`, { id_list: JSON.stringify(ids) }))?.data;
+    const keys = detailKeys(specs);
+    if (!keys.length) return [];
+    // With the list each id is in: asked by id alone (id_list), Meta knows no employer, job title, school or field of study.
+    const typed = keys.map((key) => ({ type: key.split(':')[0], id: key.split(':')[1] }));
+    const rows = (await get(`act_${accountId.replace(/^act_/, '')}/targetingvalidation`, { targeting_list: JSON.stringify(typed) }))?.data;
     if (!Array.isArray(rows)) return [];
-    const names = new Map(rows.map((r: any) => [String(r?.id), oneLine([r?.name])]));
-    return [`${label}: ${ids.map((id) => `${names.get(id) || 'no name at Meta'} (${id})`).join('; ')}`];
+    const names = new Map(rows.map((r: any) => [`${r?.type}:${r?.id}`, oneLine([r?.name])]));
+    return [`${label}: ${typed.map(({ type, id }) => `${names.get(`${type}:${id}`) || 'no name at Meta'} (${id})`).join('; ')}`];
   };
   const { flexible_spec: flexible, exclusions, geo_locations: geo, excluded_geo_locations: geoOut, ...top } = targeting && typeof targeting === 'object' ? targeting : {} as any;
   const groups = await Promise.all([

@@ -8,10 +8,16 @@ const PLACES: any = {
   zips: { 'US:94103': { ...place('94103', 'California'), primary_city: 'San Francisco' } },
   regions: { 3868: place('Missouri') },
 };
-const DETAILS = [{ id: '6003306084421', name: 'Yoga (fitness)', valid: true }, { id: '6071631541183', name: 'Engaged Shoppers', valid: true }, { id: '6000000000001', valid: false }];
+const DETAILS: Record<string, string> = {
+  'interests:6003306084421': 'Yoga (fitness)', 'behaviors:6071631541183': 'Engaged Shoppers', 'work_employers:112578295420107': 'Microsoft Certified Professional',
+  'work_positions:112741458739715': 'Engineering technician', 'education_schools:107799365910274': 'Harvard-Westlake School', 'education_majors:109314462420288': 'Biology',
+};
 
 const meta = () => jest.fn(async (path: string, params: Record<string, string>) => {
-  if (path !== 'search') return { data: DETAILS.filter((d) => JSON.parse(params.id_list).includes(d.id)) };
+  if (path !== 'search') {
+    // Like Meta: one row for each id, under the list it was asked for; an id that isn't in that list has no name.
+    return { data: JSON.parse(params.targeting_list).map(({ type, id }: any) => (DETAILS[`${type}:${id}`] ? { id, type, name: DETAILS[`${type}:${id}`], valid: true } : { id, type, valid: false })) };
+  }
   const data: any = { cities: {}, zips: {}, regions: {} };
   for (const list of Object.keys(data)) {
     for (const key of JSON.parse(params[list] ?? '[]')) if (PLACES[list][key]) data[list][key] = PLACES[list][key];
@@ -42,14 +48,23 @@ describe('metaTargetingNameLines', () => {
       '- Interests and other details: Yoga (fitness) (6003306084421); Engaged Shoppers (6071631541183)',
       '- Interests and other details left out: no name at Meta (6000000000001)',
     ]);
-    expect(get).toHaveBeenCalledWith('act_111/targetingvalidation', { id_list: '["6003306084421","6071631541183"]' });
+    expect(get).toHaveBeenCalledWith('act_111/targetingvalidation', { targeting_list: '[{"type":"interests","id":"6003306084421"},{"type":"behaviors","id":"6071631541183"}]' });
+  });
+
+  it.each([
+    ['work_employers', '112578295420107', 'Microsoft Certified Professional'], ['work_positions', '112741458739715', 'Engineering technician'],
+    ['education_schools', '107799365910274', 'Harvard-Westlake School'], ['education_majors', '109314462420288', 'Biology'],
+  ])('names an id in %s, which Meta only knows together with its list', async (list, id, name) => {
+    expect(await names({ flexible_spec: [{ [list]: [{ id }] }], exclusions: { [list]: [{ id }] } })).toEqual([
+      `- Interests and other details: ${name} (${id})`, `- Interests and other details left out: ${name} (${id})`,
+    ]);
   });
 
   it.each(['excluded_dynamic_audience_ids', 'dynamic_audience_ids', 'excluded_publisher_list_ids', 'custom_audiences', 'a_list_meta_adds_later'])(
     'does not show the ids in %s as interests', async (list) => {
       const get = meta();
       expect(await names({ [list]: ['1234567890123'], interests: [{ id: '6003306084421' }] }, get)).toEqual(['- Interests and other details: Yoga (fitness) (6003306084421)']);
-      expect(get).toHaveBeenCalledWith('act_111/targetingvalidation', { id_list: '["6003306084421"]' });
+      expect(get).toHaveBeenCalledWith('act_111/targetingvalidation', { targeting_list: '[{"type":"interests","id":"6003306084421"}]' });
     });
 
   it('asks nothing when no id needs a name, and only counts a very long list', async () => {
