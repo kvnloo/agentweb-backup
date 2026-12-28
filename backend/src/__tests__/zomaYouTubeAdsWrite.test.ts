@@ -738,6 +738,26 @@ describe('enabling, pausing and budgets', () => {
     expect(w.campaigns.get(s.crn).status).toBe('PAUSED');
   });
 
+  it('ENG-3779: a tracking block never names the override Zoma refuses, or anything only Emma has', async () => {
+    const page = 'https://shop.example.com/';
+    const { preflightTrackingGate } = jest.requireActual('../services/googleAdsTrackingPreflight');
+    const gate = await preflightTrackingGate([page], { fetchHtml: async () => '<html></html>' });
+    expect(gate.message).toMatch(/override_tracking_check=true/); // Emma's own message keeps it
+    const w = freshWorld();
+    const s = seedCampaign(w);
+    const blocked = makeDeps(w, { trackingPreview: jest.fn().mockResolvedValue(gate) } as any);
+    const preview: any = await executeYouTubeAdsWrite('u1', createArgs(), 'USD', blocked);
+    const refusal: any = await executeYouTubeAdsWrite('u1', enable(s.crn, 'CAMPAIGN'), 'USD', blocked).catch((e) => e);
+    const applied = makeDeps(w, { trackingEnforce: jest.fn().mockResolvedValue({ proceed: false, blockResult: { error: gate.message, reason: 'tracking_preflight' } }) } as any);
+    const { r } = await run(applied, enable(s.crn, 'CAMPAIGN'));
+    for (const text of [preview.preview, refusal.message, (r as any).message]) {
+      expect(text).toContain(page);
+      expect(text).toContain('Fix: install GA4, a GTM container, or a Google Ads conversion snippet on these pages.');
+      expect(text).not.toMatch(/override_tracking_check|Emma|ENG-\d/);
+    }
+    for (const text of [refusal.message, (r as any).message]) expect(text).toContain('This check cannot be overridden through Zoma.');
+  });
+
   it('pausing needs no tracking check and no channel check', async () => {
     const w = freshWorld();
     const s = seedCampaign(w, { status: 'ENABLED', groupStatus: 'ENABLED', adStatus: 'ENABLED' });

@@ -1,5 +1,9 @@
-import { runMetaPagesTool, PAGES_PATH_RE, META_PAGES_TOOL_DEFINITIONS, META_PAGES_TOOL_NAMES, type MetaPagesDeps } from '../mcp/metaToolkitPages';
+import { IG_ACCOUNT_FIELDS, IG_MEDIA_FIELDS, PAGE_FIELDS, runMetaPagesTool, PAGES_PATH_RE, META_PAGES_TOOL_DEFINITIONS, META_PAGES_TOOL_NAMES, type MetaPagesDeps } from '../mcp/metaToolkitPages';
+import { DIAGNOSTIC_FIELDS } from '../mcp/metaToolkitCatalogs';
 import { MetaToolkitRefusal } from '../mcp/metaToolkitErrors';
+
+// Our type declarations for the SDK leave these objects out.
+const { IGMedia, IGUser, Page, ProductCatalogDiagnosticGroup } = jest.requireActual('facebook-nodejs-business-sdk') as any;
 
 function deps(responses: Record<string, any>) {
   const calls: Array<{ path: string; params: Record<string, string> }> = [];
@@ -57,6 +61,16 @@ describe('ENG-2920 Zoma Pages / Instagram / Ad Library reads', () => {
     const d = deps({ 'me/accounts': { data: [{ id: '5', name: 'X', access_token: 'SECRET' }] } });
     const out: any = await runMetaPagesTool('ads_get_user_pages', 'u', '42', {}, d);
     expect(JSON.stringify(out)).not.toContain('SECRET');
+  });
+
+  // Meta refuses the whole read with (#100) when one requested field doesn't exist on the node type.
+  it.each([
+    ['instagram_accounts', IG_ACCOUNT_FIELDS, IGUser],
+    ['media', IG_MEDIA_FIELDS, IGMedia],
+    ['promote_pages', PAGE_FIELDS, Page],
+    ['diagnostics', DIAGNOSTIC_FIELDS, ProductCatalogDiagnosticGroup],
+  ])('%s is read with fields that Meta has on that object', (_edge, fields, node) => {
+    expect(fields.split(',').filter((f) => !(f in node.Fields))).toEqual([]);
   });
 
   it('ads_get_ig_media refuses an Instagram account not usable by the ad account', async () => {

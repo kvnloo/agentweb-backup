@@ -107,6 +107,39 @@ test('duplicate refresh delivery within the grace window mints a sibling pair wi
   expect(await service.validateAccessToken(first.body.access_token)).not.toBeNull();
   expect((await refresh(dupe.body.refresh_token)).status).toBe(200);
 });
+// ENG-3831: a write of ours that fails is not a stolen token.
+const throttled = () => ({ promise: async () => { throw Object.assign(new Error('Rate exceeded for arn:aws:dynamodb:table'), { code: 'ThrottlingException' }); } });
+test('a failed write inside the grace window is a server error, and the same token works on the next try', async () => {
+  const p = await pair();
+  const first = await refresh(p.refreshToken); expect(first.status).toBe(200);
+  mockDb.put.mockImplementationOnce(throttled as any);
+  expect((await refresh(p.refreshToken)).status).toBe(500);
+  expect(row(p.accessToken).familyRevoked).toBe(false);
+  expect(await service.validateAccessToken(first.body.access_token)).not.toBeNull();
+  expect((await refresh(p.refreshToken)).status).toBe(200);
+});
+test('the same holds when the other delivery uses the token while we are writing', async () => {
+  const p = await pair();
+  mockDb.beforeWrite = params => {
+    if (params.TransactItems) Object.assign(row(p.accessToken), { revoked: true, revokedAtSec: Math.floor(Date.now() / 1000) });
+  };
+  mockDb.put.mockImplementationOnce(throttled as any);
+  expect((await refresh(p.refreshToken)).status).toBe(500);
+  expect(row(p.accessToken).familyRevoked).toBe(false);
+  expect((await refresh(p.refreshToken)).status).toBe(200);
+});
+test('a database error during registration is a server error', async () => {
+  mockDb.put.mockImplementationOnce(throttled as any);
+  const res = await request(app).post('/oauth/register').send({ client_name: 'native', redirect_uris: [redirect] });
+  expect(res.status).toBe(500);
+  expect(res.body.error).toBeUndefined();
+});
+test.each([['not an address', 'Invalid URL'], ['http://example.com/cb', 'Redirect URIs must use HTTPS (HTTP only allowed for loopback redirect URIs)']])(
+  'registration still answers 400 for the redirect address %p', async (address, message) => {
+    const res = await request(app).post('/oauth/register').send({ client_name: 'native', redirect_uris: [address] });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe(message);
+  });
 test('replay after the grace window revokes the family', async () => {
   const p = await pair();
   const first = await refresh(p.refreshToken); expect(first.status).toBe(200);

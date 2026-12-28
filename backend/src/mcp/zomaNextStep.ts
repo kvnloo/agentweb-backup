@@ -10,8 +10,9 @@
 import { ZOMA_NOT_INTERESTED_MESSAGE } from './zomaAdsExperience';
 import { googleToolkitEnabled } from './zomaToolDefinitions';
 import { scheduleNoticeText, type ScheduleNotice } from './zomaReportSchedule';
-import { isZomaUnavailableRefusal } from './zomaUnavailableTools';
+import { isFeedRuleDeleteRefusal, isZomaUnavailableRefusal } from './zomaUnavailableTools';
 import { isMetaCatalogReconnectRefusal } from './zomaCatalogAccess';
+import { classifyMetaReadFailure } from '../utils/metaReadErrorClass';
 
 /** Shared Meta refusals (also used by the Emma app) name the Emma settings screen; Zoma users never see it. */
 const EMMA_RECONNECT = /under Settings -> ?Connected accounts/g;
@@ -50,6 +51,14 @@ const ADS_MANAGEMENT = /\bads_management\b/i;
 const META_UNKNOWN_OBJECT = /\bObject with ID '?(act_)?[^\s']*'? does not exist, cannot be loaded due to missing permissions/i;
 /** Meta (or our own pre-validation) refused the request's content. */
 const META_VALIDATION = /Invalid parameter|Meta refused|PARAM_VALIDATION_ERROR|subcode \d+|\(code \d+|\bcode 100\b|error_user_msg|fbtrace_id/i;
+/** Meta's texts for a temporary problem, and ours for an answer that gave no reason. */
+const META_TEMPORARY_TEXT =
+  /unexpected error has occurred|unknown error (has )?occurred|temporarily unavailable|no response was received|Meta's answer could not be read|Meta request failed/i;
+/** No value in the request is wrong: Meta's code says so (1, 2, rate limits); without a code, the text does. */
+function isTemporaryMetaError(message: string): boolean {
+  const code = /\((?:#|code )(\d+)/i.exec(message)?.[1];
+  return code ? classifyMetaReadFailure({ code }).kind === 'transient' : META_TEMPORARY_TEXT.test(message);
+}
 /** Connection / auth / onboarding: the only failures zoma_status can actually fix. */
 const SETUP_FAILURE =
   /no usable|not connected|\breconnect|re-connect|connect (meta|google|x|linkedin)|expired|revoked|access token|invalid token|oauth|permission|ads_management|granted scope|not ready|finish setup|sign in|log in|zoma_status/i;
@@ -69,6 +78,11 @@ const META_ASSET_ACCESS_NEXT =
 const UNAVAILABLE_NEXT =
   'Tell the user this is not available in Zoma yet. Do not retry it, do not call zoma_status and do not suggest reconnecting: ' +
   'nothing on their side can fix it. Offer what Zoma can do instead, such as campaign, ad set and ad reports, audiences or pixel health.';
+
+/** meta_feed_rule_delete: Meta retired it. Deleting the feed works but is a bigger change, so only the user may choose it. */
+const FEED_RULE_DELETE_NEXT =
+  'Tell the user this rule cannot be removed on its own, and do not retry. Only if they ask for it, preview meta_product_feed_delete ' +
+  'for the whole feed: its products stop updating until the feed is created again.';
 
 /**
  * After a write refused for want of a Zoma plan, worded for a ChatGPT caller
@@ -117,6 +131,22 @@ const WRONG_CALL = new RegExp(
   'i',
 );
 
+/**
+ * ENG-3594: the object (or the parent to create in) is deleted, archived, removed or has ended, so no retry can work.
+ * Matched up to the end of the message: object names come earlier in it and are the user's own text.
+ */
+const OBJECT_GONE = new RegExp(
+  [
+    'is deleted and cannot be (changed|copied|archived)\\.( Nothing was sent to Meta\\.)?', // metaToolkitWrites, metaToolkitLifecycle
+    'is archived\\. Meta only allows renaming or deleting it\\. Nothing was sent to Meta\\.',
+    'is removed in Google Ads and cannot be changed\\. Nothing was sent\\.', // googleToolkitWrites, youtubeAdsToolkitWrites
+    // linkedInAdsToolkitWrites TERMINAL
+    'is (ARCHIVED|CANCELED|COMPLETED|REMOVED|PENDING_DELETION)(, so no (campaign|creative) can be added to it| and cannot be (activated|paused|edited))\\. Nothing was sent\\.',
+  ].map((text) => `\\b${text}$`).join('|'),
+);
+const OBJECT_GONE_NEXT =
+  'Do not retry this change. Tell the user what the message above says, and offer to use a different one or create a new one.';
+
 /** Next step after a refused / failed call, from its message. */
 export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions = {}): string {
   const step = baseErrorNextStep(message, options);
@@ -124,9 +154,12 @@ export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions 
 }
 
 function baseErrorNextStep(message: string, options: ZomaNextStepOptions): string {
+  // First, because a name in the message ("PREVIEW", "Sign in") could match a pattern below.
+  if (OBJECT_GONE.test(message)) return OBJECT_GONE_NEXT;
   // ENG-3226: a tool no customer can use yet (zomaUnavailableTools.ts). Its message says "permission", which
   // would otherwise route to zoma_status + retry: a dead end, since nothing on the user's side can fix it.
   if (isZomaUnavailableRefusal(message)) return UNAVAILABLE_NEXT;
+  if (isFeedRuleDeleteRefusal(message)) return FEED_RULE_DELETE_NEXT;
   // ENG-3246: the ad account was never shared with this person. Reconnecting cannot fix it, and zoma_status
   // would only offer a reconnect link, so name the human who can.
   if (META_ASSET_ACCESS_REFUSAL.test(message)) return META_ASSET_ACCESS_NEXT;
@@ -168,6 +201,7 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
   if (META_TOKEN_ERROR.test(message)) return SETUP_NEXT;
   const unknownObject = META_UNKNOWN_OBJECT.exec(message);
   if (unknownObject) return unknownObject[1] ? META_PERMISSION_NEXT : META_FIX_NEXT;
+  if (isTemporaryMetaError(message)) return OTHER_NEXT;
   if (META_GRAPH_ERROR.test(message) || META_VALIDATION.test(message)) {
     if (!META_PERMISSION_ERROR.test(message)) return META_FIX_NEXT;
     return ADS_MANAGEMENT.test(message) ? SETUP_NEXT : META_PERMISSION_NEXT;

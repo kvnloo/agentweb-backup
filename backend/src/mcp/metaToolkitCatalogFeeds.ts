@@ -12,7 +12,7 @@
  *   meta_feed_upload_get            READ: one upload session (or the feed's recent sessions)
  *   meta_feed_rule_create           add a feed rule
  *   meta_feed_rule_get              READ: a feed's rules
- *   meta_feed_rule_delete           delete a feed rule
+ *   meta_feed_rule_delete           delete a feed rule (hidden and refused: Meta retired it, zomaUnavailableTools.ts)
  *
  * Listing feeds is the existing read-only meta_list_product_feeds (ENG-2918); it is not
  * duplicated here.
@@ -99,7 +99,7 @@ export const META_CATALOG_FEED_TOOL_DEFINITIONS = [
   { name: 'meta_product_feed_delete', description: 'Delete a product feed (its products stop updating from it). Two calls: PREVIEW + preview_token, then confirm=true with the token. Verified by read-back.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, ...CONFIRM_PROPS }, ['catalog_id', 'feed_id']) },
   { name: 'meta_feed_upload_create', description: 'Start a one-off upload session: Meta fetches the given https URL into the feed now. Check progress with meta_feed_upload_get. ' + TWO_CALLS, inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, url: SCHEDULE_PROPS.url, update_only: { type: 'boolean', description: 'Only update existing items; do not create or delete.' }, ...CONFIRM_PROPS }, ['catalog_id', 'feed_id', 'url']) },
   { name: 'meta_feed_upload_get', description: 'Read-only. One upload session of a feed (upload_id), or the feed\'s recent sessions with item/error counts.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, upload_id: { type: 'string', description: 'One upload session to read. Omit to list the feed\'s recent sessions and their IDs.' } }, ['catalog_id', 'feed_id']) },
-  { name: 'meta_feed_rule_create', description: 'Add a rule that transforms a feed attribute on ingest (e.g. map a column, set a fallback). ' + TWO_CALLS, inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, attribute: { type: 'string', description: 'Feed column / attribute the rule applies to, e.g. brand (letters, digits, _ . -).' }, rule_type: { type: 'string', enum: [...RULE_TYPES], description: 'mapping_rule, value_mapping_rule, letter_case_rule, fallback_rule or regex_replace_rule.' }, params: { type: 'object', additionalProperties: { type: 'string' }, description: 'Rule settings as string key/value pairs, sent to Meta as the rule\'s params; the keys depend on rule_type.' }, ...CONFIRM_PROPS }, ['catalog_id', 'feed_id', 'attribute', 'rule_type', 'params']) },
+  { name: 'meta_feed_rule_create', description: 'Add a rule that transforms a feed attribute on ingest (e.g. map a column, set a fallback). A rule cannot be removed later without deleting the whole feed. ' + TWO_CALLS, inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, attribute: { type: 'string', description: 'Feed column / attribute the rule applies to, e.g. brand (letters, digits, _ . -).' }, rule_type: { type: 'string', enum: [...RULE_TYPES], description: 'mapping_rule, value_mapping_rule, letter_case_rule, fallback_rule or regex_replace_rule.' }, params: { type: 'object', additionalProperties: { type: 'string' }, description: 'Rule settings as string key/value pairs, sent to Meta as the rule\'s params; the keys depend on rule_type.' }, ...CONFIRM_PROPS }, ['catalog_id', 'feed_id', 'attribute', 'rule_type', 'params']) },
   { name: 'meta_feed_rule_get', description: 'Read-only. List a feed\'s rules.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP }, ['catalog_id', 'feed_id']) },
   { name: 'meta_feed_rule_delete', description: 'Delete a feed rule. Two calls: PREVIEW + preview_token, then confirm=true with the token. Verified by read-back.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, rule_id: { type: 'string', description: 'Feed rule ID, from meta_feed_rule_get.' }, ...CONFIRM_PROPS }, ['catalog_id', 'feed_id', 'rule_id']) },
 ];
@@ -368,7 +368,8 @@ export async function runMetaCatalogFeedTool(
       // blocks deleting a catalog with live product sets unless allow_delete_catalog_with_live_product_set.
       const [feeds, sets, campaigns, adsets] = await Promise.all([
         feedsOf(catalogId),
-        read(`${catalogId}/product_sets`, { fields: 'id,name', limit: '100' }),
+        // ENG-3932: every page, because Meta can name a next page that is empty; that is not "more than 100 product sets".
+        readAllPages(read, `${catalogId}/product_sets`, { fields: 'id,name', limit: '100' }),
         read(`${act}/campaigns`, { fields: 'id,name,status,effective_status,promoted_object', limit: IN_USE_SCAN_LIMIT }),
         read(`${act}/adsets`, { fields: 'id,name,status,effective_status,promoted_object', limit: IN_USE_SCAN_LIMIT }),
       ]);
@@ -378,18 +379,20 @@ export async function runMetaCatalogFeedTool(
         ...list(adsets).filter((a) => isActive(a) && setIds.has(String(a?.promoted_object?.product_set_id ?? ''))),
       ];
       const scanIncomplete = Boolean(campaigns?.paging?.next || adsets?.paging?.next || sets?.paging?.next);
+      // ENG-3816: the users found are not all of them, and the delete can't be undone.
+      const mayBeMore = scanIncomplete ? ' Not every campaign, ad set and product set was checked, so more can use it.' : '';
       if ((users.length || scanIncomplete) && confirmInUse !== true) {
         throw new MetaToolkitRefusal(users.length
-          ? `Catalog ${catalogId} is used by ${users.length} ACTIVE campaign(s) / ad set(s) of this account (${users.map((u) => `${u.name || u.id} [${u.id}]`).join(', ')}); deleting it stops their delivery. Nothing was changed. Pause them first, or repeat with confirm_in_use=true after the user explicitly accepts that.`
+          ? `Catalog ${catalogId} is used by ${users.length} ACTIVE campaign(s) / ad set(s) of this account (${users.map((u) => `${u.name || u.id} [${u.id}]`).join(', ')}); deleting it stops their delivery.${mayBeMore} Nothing was changed. Pause them first, or repeat with confirm_in_use=true after the user explicitly accepts that.`
           : `This account has more than ${IN_USE_SCAN_LIMIT} campaigns or ad sets, or the catalog has more than 100 product sets, so Zoma could not prove catalog ${catalogId} is unused. Nothing was changed. Repeat with confirm_in_use=true only after the user explicitly accepts that ACTIVE ads may stop delivering.`);
       }
       const preview = [
         PREVIEW_HEADER,
-        `Delete catalog ${catalogId} ("${catalog?.name ?? ''}", ${catalog?.product_count ?? 'unknown'} products, ${setIds.size} product set(s), ${feeds.length} feed(s)) from this business. This cannot be undone.`,
-        ...(confirmInUse === true ? [`confirm_in_use: ${users.length ? `${users.length} ACTIVE campaign(s) / ad set(s) of this account advertise from it and will stop delivering.` : 'Zoma could not prove the catalog is unused.'} Meta's own block on deleting a catalog with live product sets is lifted too, so ads in OTHER ad accounts of this business that use this catalog (Zoma did not check those) will also stop delivering.`] : []),
+        `Delete catalog ${catalogId} ("${catalog?.name ?? ''}", ${catalog?.product_count ?? 'unknown'} products, ${sets?.paging?.next ? 'at least ' : ''}${setIds.size} product set(s), ${feeds.length} feed(s)) from this business. This cannot be undone.`,
+        ...(confirmInUse === true ? [`confirm_in_use: ${users.length ? `${users.length} ACTIVE campaign(s) / ad set(s) of this account advertise from it and will stop delivering.${mayBeMore}` : 'Zoma could not prove the catalog is unused.'} Meta's own block on deleting a catalog with live product sets is lifted too, so ads in OTHER ad accounts of this business that use this catalog (Zoma did not check those) will also stop delivering.`] : []),
       ].join('\n');
       const params: Record<string, string> = confirmInUse === true ? { allow_delete_catalog_with_live_product_set: 'true' } : {};
-      return guarded({ catalogId, confirmInUse: confirmInUse === true, users: users.map((u) => String(u.id)).sort() }, preview, () => write('catalog delete', 'DELETE', catalogId, params, async () => {
+      return guarded({ catalogId, confirmInUse: confirmInUse === true, users: users.map((u) => String(u.id)).sort(), scanIncomplete: scanIncomplete || undefined }, preview, () => write('catalog delete', 'DELETE', catalogId, params, async () => {
         const after = await readBusinessCatalogs(read, accountId);
         return { ok: !after.catalogs.has(catalogId) };
       }, { id: catalogId }));
@@ -499,6 +502,7 @@ export async function runMetaCatalogFeedTool(
         `Add a ${params.rule_type} on attribute "${attribute}" to feed ${feedId} on ${catalogLabel(catalogId)}.`,
         `Settings: ${shown(params.params)}`,
         'It changes product data on the feed\'s next uploads.',
+        'It cannot be removed later: Meta no longer lets apps delete a feed rule. Only deleting the whole feed removes it.',
       ].join('\n');
       return guarded({ catalogId, feedId, params }, preview, () => write('feed rule create', 'POST', `${feedId}/rules`, params, async (res) => {
         const id = String(res?.id ?? '');

@@ -240,7 +240,7 @@ describe('ENG-3156 industry classification', () => {
     expect(await classifyIndustryWithLlm({ host: 'homes.example', url: null, copy: [] }, 'u1', llm(' Real_Estate.'))).toBe('real_estate');
     expect(await classifyIndustryWithLlm({ host: 'x.example', url: null, copy: [] }, 'u1', llm('saas'))).toBeNull();
     const failing = jest.fn(async () => { throw new Error('down'); });
-    expect(await classifyIndustryWithLlm({ host: 'x.example', url: null, copy: [] }, 'u1', failing)).toBeNull();
+    expect(await classifyIndustryWithLlm({ host: 'x.example', url: null, copy: [] }, 'u1', failing).catch((e) => e.message)).toBe('down');
   });
 });
 

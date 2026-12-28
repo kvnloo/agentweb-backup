@@ -97,6 +97,20 @@ describe('ENG-1004: emma_create_landing_page generates, waits, and returns a liv
     expect(JSON.stringify(body)).toMatch(/out of memory|build failed/i);
   });
 
+  it('names the page when only the status check is refused, and is a failed call (ENG-3838)', async () => {
+    mockMcpFetch.mockResolvedValueOnce({ id: 'page-4', status: 'deploying' }).mockRejectedValueOnce(new Error('API error (500): boom'));
+    const res: any = await tool('emma_create_landing_page').execute({ description: 'a launch page', name: 'Launch' }, CALLER);
+    expect(res.isError).toBe(true);
+    expect(JSON.parse(res.content[0].text)).toEqual({ status: 'unconfirmed', url: null, page_id: 'page-4', error: 'API error (500): boom' });
+    expect(mockMcpFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('still throws when the generation is refused, because no page was made (ENG-3838)', async () => {
+    mockMcpFetch.mockRejectedValueOnce(new Error('API error (500): boom'));
+    await expect(tool('emma_create_landing_page').execute({ description: 'a launch page', name: 'Launch' }, CALLER)).rejects.toThrow('API error (500): boom');
+    expect(mockMcpFetch).toHaveBeenCalledTimes(1);
+  });
+
   it('sends prompt + name, the fields /generate requires', async () => {
     mockMcpFetch
       .mockResolvedValueOnce({ id: 'page-3', status: 'deploying' })
@@ -157,6 +171,18 @@ describe('ENG-1004: emma_edit_landing_page previews, publishes only when asked, 
     expect(JSON.parse(res.content[0].text)).toMatchObject({ published: true, url: 'https://live.vercel.app' });
   });
 
+  it.each([
+    ['the page\'s own domain', { live_url: 'https://pages.acme.com/launch', deployed_url: 'https://live.vercel.app' }, 'https://pages.acme.com/launch'],
+    ['the Vercel address when there is no live one', { live_url: '', deployed_url: 'https://live.vercel.app' }, 'https://live.vercel.app'],
+    ['no address when neither is known', { live_url: '' }, null],
+  ])('a publish answers with %s (ENG-3887)', async (_label, answer, url) => {
+    mockMcpFetch.mockResolvedValueOnce({ previewUrl: 'https://preview-abc.vercel.app' }).mockResolvedValueOnce({ success: true, ...answer });
+
+    const res: any = await tool('emma_edit_landing_page').execute({ page_id: 'page-9', publish: true }, CALLER);
+
+    expect(JSON.parse(res.content[0].text)).toMatchObject({ published: true, url });
+  });
+
   // It used to send the text to the generator's revise route under a name the route does not read. Sending it
   // correctly would still not reach the draft, so publishing after it would ship the draft without the change.
   it.each([
@@ -209,5 +235,24 @@ describe('ENG-1004: emma_edit_landing_page previews, publishes only when asked, 
     for (const p of paths()) {
       expect(p).toContain('/generated/page%209%2Fx/');
     }
+  });
+});
+
+describe('ENG-3879: a landing page answer with status failed is a failed call', () => {
+  beforeEach(() => mockMcpFetch.mockReset());
+  it.each([
+    ['no page came back', 'emma_create_landing_page', { name: 'N', description: 'D' }, [{}]],
+    ['the page did not deploy', 'emma_create_landing_page', { name: 'N', description: 'D' }, [{ id: 'page-1' }, { status: 'failed', buildError: 'out of memory' }]],
+    ['instructions the tool cannot write', 'emma_edit_landing_page', { page_id: 'page-1', instructions: 'Make it blue' }, []],
+  ])('%s', async (_label, name, args, answers) => {
+    for (const answer of answers) mockMcpFetch.mockResolvedValueOnce(answer);
+    const result: any = await tool(name).execute(args, CALLER);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({ status: 'failed', error: expect.any(String) });
+    expect(result.isError).toBe(true);
+  });
+
+  it('a deployed page is not', async () => {
+    mockMcpFetch.mockResolvedValueOnce({ id: 'page-1' }).mockResolvedValueOnce({ status: 'deployed', deployedUrl: 'https://x.example.com' });
+    expect(await tool('emma_create_landing_page').execute({ name: 'N', description: 'D' }, CALLER)).not.toHaveProperty('isError');
   });
 });

@@ -39,7 +39,7 @@ type LifecycleAction = (typeof LIFECYCLE_WRITE_ACTIONS)[number];
 export interface MetaToolkitLifecycleDeps {
   assertReady: (userId: string) => Promise<void>;
   listAccounts: (userId: string) => Promise<ConnectedAccount[]>;
-  /** Ownership-scoped read; null = missing or not in this ad account. */
+  /** Ownership-scoped read; null = missing, not in this ad account, or another kind of object. */
   readNode: (userId: string, accountId: string, entity: LifecycleEntity, id: string) => Promise<MetaNodeState | null>;
   /** Spend over at least the last 24 hours, major units of the account currency. */
   recentSpend: (userId: string, accountId: string, entity: LifecycleEntity, id: string) => Promise<number>;
@@ -95,10 +95,15 @@ async function metaWriter(userId: string, accountId: string) {
   return { metaService, ctx };
 }
 
+/** The campaign, ad set or ad with this id in this ad account; null = there is none of that kind. */
+export async function readMetaEntity(userId: string, accountId: string, entity: LifecycleEntity, id: string): Promise<MetaNodeState | null> {
+  return (await graph()).readOwnedMetaNode(await graphContext(userId, accountId), entity, id);
+}
+
 const defaultDeps: MetaToolkitLifecycleDeps = {
   assertReady: (userId) => assertZomaWriteReady(userId),
   listAccounts: getAccountsByUserIdIncludingOrgShared,
-  readNode: async (userId, accountId, _entity, id) => (await graph()).readOwnedMetaNode(await graphContext(userId, accountId), id),
+  readNode: readMetaEntity,
   recentSpend: async (userId, accountId, _entity, id) => (await graph()).readMetaRecentSpend(await graphContext(userId, accountId), id, Date.now()),
   // metaService's writers re-verify ownership inside the write itself (ENG-1724).
   archive: async (userId, accountId, entity, id) => {
@@ -143,6 +148,10 @@ function validateShape(entity: LifecycleEntity, action: LifecycleAction, args: a
   // its own campaign instead of the one the user named.
   if (action === 'COPY' && entity === 'AD_SET' && params.campaign_id === undefined && args.campaign_id !== undefined) {
     params.campaign_id = typeof args.campaign_id === 'number' ? String(args.campaign_id) : args.campaign_id;
+  }
+  // ENG-3830: the same for an AD, whose destination is an ad set.
+  if (action === 'COPY' && entity === 'AD' && params.adset_id === undefined && args.ad_set_id !== undefined) {
+    params.adset_id = typeof args.ad_set_id === 'number' ? String(args.ad_set_id) : args.ad_set_id;
   }
   const keys = Object.keys(params).filter((k) => params[k] !== undefined);
   const allowed = action === 'COPY' ? COPY_PARAMS[entity] : [];

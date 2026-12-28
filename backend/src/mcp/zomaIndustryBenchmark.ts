@@ -61,7 +61,15 @@ export interface IndustryClassification {
   industry: BenchmarkIndustry | null;
   /** The destination host (or URL) the classification was based on, when one was found. */
   basis: string | null;
+  /** ENG-3824: what kept the industry unknown when it was a failure: the ads could not be read, or the model call failed. */
+  failed?: 'ads_read' | 'model';
 }
+
+const unknownIndustryReason = ({ basis, failed }: IndustryClassification): string => {
+  if (failed === 'ads_read') return ': your ads could not be read from Meta';
+  if (failed === 'model') return `: the check of ${basis}, the website your ads link to, failed`;
+  return basis ? ` from ${basis}` : ' (no ad destination website found)';
+};
 
 export interface ZomaIndustryBenchmarkDeps {
   runReport: (account: ConnectedAccount, accountId: string, args: unknown, kpi?: ConversionKpi) => Promise<ZomaAdsReport>;
@@ -162,7 +170,7 @@ export async function runZomaIndustryBenchmark(
     industry = classified.industry;
     industryNote = industry
       ? `Industry "${industry}" was classified from your ads' destination (${classified.basis ?? 'unknown'}). If that is wrong, tell me your industry and I will rerun the comparison.`
-      : `Your industry could not be determined${classified.basis ? ` from ${classified.basis}` : ' (no ad destination website found)'}. Tell me your industry (one of: ${BENCHMARK_INDUSTRIES.join(', ')}) to compare against a benchmark.`;
+      : `Your industry could not be determined${unknownIndustryReason(classified)}. Tell me your industry (one of: ${BENCHMARK_INDUSTRIES.join(', ')}) to compare against a benchmark.`;
   }
 
   const spend = report.totals.spend;
@@ -236,16 +244,28 @@ const CLASSIFY_MODEL = 'gemini-3.1-flash-lite';
 const CLASSIFY_TIMEOUT_MS = 10000;
 const MAX_CREATIVES = 25;
 
+/** Every place Meta keeps the link of an ad creative (`template_data` is a catalog ad). Not filtered: a value may not be a URL. */
+export function creativeLinks(creative: any): unknown[] {
+  const spec = creative?.object_story_spec;
+  return [
+    ...[spec?.link_data, spec?.template_data].flatMap((d) => [d?.link, d?.call_to_action?.value?.link]),
+    spec?.video_data?.call_to_action?.value?.link,
+    creative?.link_url,
+    creative?.object_url,
+    ...(Array.isArray(creative?.asset_feed_spec?.link_urls) ? creative.asset_feed_spec.link_urls.map((l: any) => l?.website_url) : []),
+  ];
+}
+
 /** Destination links and copy of an account's ad creatives (from a Graph adcreatives read). */
 export function destinationsFromCreatives(creatives: any[]): { host: string | null; url: string | null; copy: string[] } {
   const urls: string[] = [];
   const copy: string[] = [];
   for (const c of creatives) {
     const spec = c?.object_story_spec ?? {};
-    for (const u of [c?.link_url, spec?.link_data?.link, spec?.video_data?.call_to_action?.value?.link, ...(Array.isArray(c?.asset_feed_spec?.link_urls) ? c.asset_feed_spec.link_urls.map((l: any) => l?.website_url) : [])]) {
+    for (const u of creativeLinks(c)) {
       if (typeof u === 'string' && /^https?:\/\//i.test(u)) urls.push(u);
     }
-    for (const t of [c?.title, c?.body, spec?.link_data?.name, spec?.link_data?.message]) {
+    for (const t of [c?.title, c?.body, spec?.link_data?.name, spec?.link_data?.message, spec?.template_data?.message]) {
       if (typeof t === 'string' && t.trim()) copy.push(t.trim().slice(0, 200));
     }
   }
@@ -261,7 +281,7 @@ export function destinationsFromCreatives(creatives: any[]): { host: string | nu
   return { host: top?.[0] ?? null, url: top?.[1].url ?? null, copy: [...new Set(copy)].slice(0, 5) };
 }
 
-/** One bounded LLM call: map destination + ad copy to exactly one benchmark industry, or null. */
+/** One bounded LLM call: map destination + ad copy to exactly one benchmark industry, or null when none fits. Throws when the call fails. */
 export async function classifyIndustryWithLlm(
   input: { host: string; url: string | null; copy: string[] },
   userId: string,
@@ -283,9 +303,6 @@ export async function classifyIndustryWithLlm(
     ]);
     const raw = String(res?.choices?.[0]?.message?.content ?? '').trim().toLowerCase().replace(/^["'`]|["'`.]$/g, '');
     return isBenchmarkIndustry(raw) ? raw : null;
-  } catch (error) {
-    console.warn('[zoma_industry_benchmark] industry classification failed:', error instanceof Error ? error.message : String(error));
-    return null;
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -293,24 +310,36 @@ export async function classifyIndustryWithLlm(
 
 export async function classifyFromAdDestinations(account: ConnectedAccount, accountId: string, userId: string): Promise<IndustryClassification> {
   const token = (account.config as any)?.access_token;
-  if (typeof token !== 'string' || !token) return { industry: null, basis: null };
+  if (typeof token !== 'string' || !token) return { industry: null, basis: null, failed: 'ads_read' };
   const params = new URLSearchParams({
     fields: 'link_url,title,body,object_story_spec,asset_feed_spec{link_urls}',
     limit: String(MAX_CREATIVES),
     access_token: token,
   });
   const base = `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}`;
-  let creatives: any[] = [];
+  let creatives: any[] | undefined;
+  let why = 'no list in the answer';
   try {
     const res = await fetch(`${base}/act_${accountId}/adcreatives?${params.toString()}`, { signal: AbortSignal.timeout(20000) });
     const body: any = await res.json();
     if (res.ok && Array.isArray(body?.data)) creatives = body.data;
-  } catch {
-    // A failed creatives read only means no classification; the user is asked for the industry.
+    else if (!res.ok) why = `HTTP ${res.status}, Meta code ${Number(body?.error?.code) || 'none'}`;
+  } catch (error) {
+    why = error instanceof Error ? error.name : 'unknown error'; // never the message: it can hold the URL with the token
+  }
+  if (!creatives) {
+    // The user is asked for the industry; the reason is only in this line.
+    console.warn(`[zoma_industry_benchmark] ads of act_${accountId} could not be read: ${why}`);
+    return { industry: null, basis: null, failed: 'ads_read' };
   }
   const dest = destinationsFromCreatives(creatives);
   if (!dest.host) return { industry: null, basis: null };
-  return { industry: await classifyIndustryWithLlm({ host: dest.host, url: dest.url, copy: dest.copy }, userId), basis: dest.host };
+  try {
+    return { industry: await classifyIndustryWithLlm({ host: dest.host, url: dest.url, copy: dest.copy }, userId), basis: dest.host };
+  } catch (error) {
+    console.warn('[zoma_industry_benchmark] industry classification failed:', error instanceof Error ? error.message : String(error));
+    return { industry: null, basis: dest.host, failed: 'model' };
+  }
 }
 
 const defaultDeps = (): ZomaIndustryBenchmarkDeps => ({
