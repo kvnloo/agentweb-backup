@@ -8,7 +8,8 @@
  *   2. nobody is called "already sent" who was not;
  *   3. every person a request is about is accounted for: emailed, or left out for a reason that is given;
  *   4. nobody who certainly did not get the email is ever unreachable: "send only to the others" gets it to every one of them, and to nobody else;
- *   5. in an outage a send tries six people in a row at most, and leaves at most three uncertain; an email that an outage stopped tries one.
+ *   5. in an outage a send tries six people in a row at most, and leaves at most three uncertain; an email that an
+ *      outage stopped tries one. A sender that may not send is tried three times.
  */
 jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../server', () => ({ io: { to: jest.fn().mockReturnValue({ emit: jest.fn() }), emit: jest.fn() }, app: {} }));
@@ -163,7 +164,8 @@ async function history(seed: number, features: Features, steps: number): Promise
       seeRun();
       down.inARow++;
       if (kind.sent === null) down.uncertain++;
-      if (down.inARow > (down.patient ? 6 : 1) || down.uncertain > 3) fail(`sent into the outage ${down.inARow} times in a row, ${down.uncertain} of them uncertain (${down.patient ? 'a new send' : 'after an outage'})`);
+      const most = kind.name === 'HTTP 401' ? 3 : down.patient ? 6 : 1; // 401 is the sender, not the provider: never waited for
+      if (down.inARow > most || down.uncertain > 3) fail(`sent into the outage ${down.inARow} times in a row, ${down.uncertain} of them uncertain (${down.patient ? 'a new send' : 'after an outage'})`);
       if (kind.sent === null) {
         judge(address, m.subject, email);
         deliveries.push({ address, text: m.subject, at: now, email, sure: false });
