@@ -32,8 +32,8 @@ export const BACKGROUND_RUN_STALE_MS = 2 * 60 * 1000;
 const REPEAT_WINDOW_MS = 24 * 60 * 60 * 1000;
 /** Sent records are deleted after this. Longer than the 24 h because a capped mailbox can need weeks for one email. */
 const SENT_RECORD_RETENTION_MS = 60 * 24 * 60 * 60 * 1000;
-/** DynamoDB refuses an item over 400 KB (409,600 bytes). */
-const MAX_ITEM_BYTES = 390_000;
+/** DynamoDB refuses an item over 400 KB (409,600 bytes). A lead takes 48 of them: about 8,300 leads with a small email, 6,200 with a 100 KB one. */
+const MAX_ITEM_BYTES = 400_000;
 
 /** Waiting between tries of a write that must not be lost, e.g. when AW-Configs is throttled (ENG-3633). Mutable for tests. */
 export const GROUP_EMAIL_STORE_RETRY = { attempts: 8, baseDelayMs: 200, maxDelayMs: 8000 };
@@ -68,6 +68,8 @@ export interface GroupEmailPendingBatch {
 
 /** As stored. While a run owns it, `skippedLeadIds` is that run's whole ordered list (written once) and the progress item says how far it got. */
 interface StoredBatch extends Omit<GroupEmailPendingBatch, 'listId'> {
+  /** The address keys of the running send's leads, in the order of `skippedLeadIds`. */
+  addressKeys?: string;
   /** Unfinished leads the running request did not name; still owed after it. */
   heldLeadIds?: string[];
   /** Set only when every lead ever emailed this email is in a sent record with this hash. */
@@ -92,6 +94,8 @@ interface SentRecord {
   batchCreatedAt: string;
   finishedAt: string;
   leadIds: string[];
+  /** Their address keys, in the same order. */
+  addressKeys: string;
 }
 
 /** One unfinished group email, as it stands now. */
@@ -151,6 +155,16 @@ export function groupEmailContentHash(subject: unknown, htmlContent: unknown): s
   return createHash('sha256').update(JSON.stringify([String(subject ?? '').trim(), String(htmlContent ?? '')])).digest('hex');
 }
 
+const ADDRESS_KEY_LENGTH = 11;
+/**
+ * Stands for one person's address in the stored records, which hold no plain addresses: 66 bits of a hash that differs per list. The address is compared
+ * trimmed and in lower case, as every do-not-contact check does.
+ */
+export function groupEmailAddressKey(listId: string, email: unknown): string {
+  return createHash('sha256').update(`${listId}\n${String(email ?? '').trim().toLowerCase()}`).digest('base64url').slice(0, ADDRESS_KEY_LENGTH);
+}
+const addressKeyAt = (keys: string, i: number) => keys.slice(i * ADDRESS_KEY_LENGTH, (i + 1) * ADDRESS_KEY_LENGTH);
+
 function isConditionFailure(err: any): boolean {
   if (err?.code === 'ConditionalCheckFailedException') return true;
   if (err?.code !== 'TransactionCanceledException') return false;
@@ -196,16 +210,21 @@ function encodeFailed(failed: ReadonlySet<number>): string {
 }
 
 function readPending(kind: PendingGroupEmail['kind'], listId: string, item: any, progressItem: any): PendingGroupEmail {
-  const { userId, configId, heldLeadIds, contentHash: recordedHash, progressItem: _p, ...stored } = item as StoredBatch & { userId: string; configId: string };
+  const { userId, configId, heldLeadIds, addressKeys = '', contentHash: recordedHash, progressItem: _p, ...stored } = item as StoredBatch & { userId: string; configId: string };
   const order = stored.skippedLeadIds ?? [];
   const progress: Progress | null = stored.backgroundRunId && progressItem?.runId === stored.backgroundRunId ? progressItem : null;
   const contentHash = stored.subject || stored.htmlContent ? groupEmailContentHash(stored.subject, stored.htmlContent) : null;
 
   const failed: string[] = [];
   const attempted: string[] = [];
+  let attemptedKeys = '';
   if (progress) {
     const bits = Buffer.from(progress.failedBits ?? '', 'base64');
-    order.slice(0, progress.nextIndex).forEach((id, i) => ((bits[i >> 3] ?? 0) & (1 << (i & 7)) ? failed : attempted).push(id));
+    order.slice(0, progress.nextIndex).forEach((id, i) => {
+      if ((bits[i >> 3] ?? 0) & (1 << (i & 7))) return failed.push(id);
+      attemptedKeys += addressKeyAt(addressKeys, i);
+      return attempted.push(id);
+    });
   }
   const heartbeat = progress?.heartbeatAt ?? stored.backgroundHeartbeatAt;
   const live = !!stored.backgroundRunId && !!heartbeat && Date.now() - new Date(heartbeat).getTime() < BACKGROUND_RUN_STALE_MS;
@@ -222,7 +241,7 @@ function readPending(kind: PendingGroupEmail['kind'], listId: string, item: any,
     contentHash,
     attemptsRecorded: !!recordedHash && recordedHash === contentHash && Date.now() - new Date(stored.createdAt).getTime() < SENT_RECORD_RETENTION_MS,
     unrecorded: progress && contentHash && attempted.length > 0
-      ? { contentHash, runId: progress.runId, batchCreatedAt: stored.createdAt, finishedAt: progress.heartbeatAt, leadIds: attempted }
+      ? { contentHash, runId: progress.runId, batchCreatedAt: stored.createdAt, finishedAt: progress.heartbeatAt, leadIds: attempted, addressKeys: attemptedKeys }
       : null,
     key: { userId, configId },
     progress,
@@ -266,22 +285,43 @@ export function shownPendingGroupEmail(pending: PendingGroupEmail[]): PendingGro
 /** An unfinished record of this same email. One without any content cannot be told apart, so it counts as the same. */
 const isSameEmail = (p: PendingGroupEmail, contentHash: string) => p.contentHash === contentHash || p.contentHash === null;
 
-/** Everyone on the list who got this exact email in the last 24 hours, or at any time while it is still unfinished. Throws when it cannot be read. */
-export async function readAlreadySent(listId: string, contentHash: string, pending: PendingGroupEmail[]): Promise<Set<string>> {
-  const unfinished = pending.filter((p) => p.contentHash === contentHash && p.attemptsRecorded);
+/** Who already got an email: the leads, and their address keys, so the same person under another lead is recognised. */
+export interface AlreadySent {
+  leadIds: Set<string>;
+  addressKeys: Set<string>;
+  /** Address key -> the leads it was emailed as, by the unfinished email this request continues (whatever its text was then). */
+  inBatch: Map<string, Set<string>>;
+}
+
+export const alreadyGotIt = (sent: AlreadySent, leadId: string, addressKey: string | undefined): boolean =>
+  sent.leadIds.has(leadId) || (addressKey !== undefined && sent.addressKeys.has(addressKey));
+
+/**
+ * Everyone on the list who got this exact email in the last 24 hours, or at any time while it is still unfinished. Throws when it cannot be read.
+ * `resumeOf`: the unfinished email being resumed, whose own recipients are read too.
+ */
+export async function readAlreadySent(listId: string, contentHash: string, pending: PendingGroupEmail[], resumeOf: string | null = null): Promise<AlreadySent> {
+  const continued = pending.filter((p) => p.batch.createdAt === resumeOf || p.contentHash === contentHash);
+  const batches = new Set(continued.map((p) => p.batch.createdAt));
+  const unfinished = new Set(continued.filter((p) => p.contentHash === contentHash && p.attemptsRecorded).map((p) => p.batch.createdAt));
   const since = new Date(Date.now() - REPEAT_WINDOW_MS).toISOString();
-  const from = unfinished.map((p) => p.batch.createdAt).reduce((a, b) => (b < a ? b : a), since);
+  const from = [...batches].reduce((a, b) => (b < a ? b : a), since);
   const records = await queryAll({
     KeyConditionExpression: 'userId = :partition AND configId BETWEEN :from AND :to',
     ExpressionAttributeValues: { ':partition': partitionOf(listId), ':from': `${SENT}${from}`, ':to': `${SENT}~` },
   }) as SentRecord[];
-  const ids = new Set<string>();
-  for (const r of records) {
-    if (r.contentHash !== contentHash) continue;
-    if (r.finishedAt >= since || unfinished.some((p) => p.batch.createdAt === r.batchCreatedAt)) r.leadIds.forEach((id) => ids.add(id));
-  }
-  for (const p of pending) if (p.contentHash === contentHash) p.unrecorded?.leadIds.forEach((id) => ids.add(id));
-  return ids;
+  const sent: AlreadySent = { leadIds: new Set(), addressKeys: new Set(), inBatch: new Map() };
+  const add = (r: SentRecord, asked: boolean) => r.leadIds.forEach((id, i) => {
+    const key = addressKeyAt(r.addressKeys, i);
+    if (asked) {
+      sent.leadIds.add(id);
+      sent.addressKeys.add(key);
+    }
+    if (batches.has(r.batchCreatedAt)) sent.inBatch.set(key, (sent.inBatch.get(key) ?? new Set()).add(id));
+  });
+  for (const r of records) add(r, r.contentHash === contentHash && (r.finishedAt >= since || unfinished.has(r.batchCreatedAt)));
+  for (const p of continued) if (p.unrecorded) add(p.unrecorded, p.contentHash === contentHash);
+  return sent;
 }
 
 export type GroupEmailPlan =
@@ -289,7 +329,10 @@ export type GroupEmailPlan =
   | { kind: 'repeat'; alreadySentCount: number; notYetSentCount: number }
   | {
       kind: 'send';
+      /** One lead per address. */
       leadIds: string[];
+      /** Leads left out because the person gets it, or got it, under another lead. */
+      duplicates: number;
       /** Still owed this email, but not named by this request. */
       heldLeadIds: string[];
       /** Unfinished records of this same email, continued as one. */
@@ -300,55 +343,80 @@ export type GroupEmailPlan =
       attemptsRecorded: boolean;
     };
 
-/** Decides who a request emails. Pure. `eligibleIds`: who may be emailed at all; `namedIds`: the request's leadIds, null for the whole list. */
+/**
+ * Decides who a request emails. Pure. A person is an address: of several leads with one address, the first that may be emailed stands for all.
+ * `eligibleIds`: who may be emailed at all, in list order; `namedIds`: the request's leadIds, null for the whole list; `addressKeys`: of every lead of
+ * the list. `sentBeforeRecords`: for an email saved before ENG-3551, which kept no list of who got it, the leads that must have been emailed.
+ */
 export function planGroupEmail(o: {
   eligibleIds: string[];
   namedIds: ReadonlySet<string> | null;
+  addressKeys: ReadonlyMap<string, string>;
   contentHash: string;
   /** createdAt of the unfinished email this request resumes. */
   resumeOf: string | null;
   repeat: 'skip' | 'send' | null;
   pending: PendingGroupEmail[];
-  alreadySent: ReadonlySet<string>;
+  alreadySent: AlreadySent;
+  sentBeforeRecords?: (p: PendingGroupEmail) => string[];
 }): GroupEmailPlan {
   const { eligibleIds, contentHash, pending } = o;
   const isNamed = (id: string) => !o.namedIds || o.namedIds.has(id);
   const resumed = o.resumeOf === null ? null : pending.find((p) => p.batch.createdAt === o.resumeOf);
   if (resumed === undefined) return { kind: 'already_sent' };
 
+  const keyOf = (id: string) => o.addressKeys.get(id) ?? id;
+  const onePerAddress = (ids: string[]) => {
+    const seen = new Set<string>();
+    return ids.filter((id) => !seen.has(keyOf(id)) && !!seen.add(keyOf(id)));
+  };
+  const gotIt = (id: string) => alreadyGotIt(o.alreadySent, id, keyOf(id));
+
   const continues = pending.filter((p) => p === resumed || isSameEmail(p, contentHash));
   const owed = new Set(continues.flatMap((p) => p.batch.skippedLeadIds));
-  let leadIds: string[];
+  const before = new Map<string, string>();
+  for (const p of continues) if (p.kind === 'legacy') for (const id of o.sentBeforeRecords?.(p) ?? []) before.set(keyOf(id), id);
+  /** This unfinished email already went to the person, as another lead. */
+  const gotItAsAnother = (id: string) => {
+    const as = o.alreadySent.inBatch.get(keyOf(id));
+    return (!!as && !as.has(id)) || (before.has(keyOf(id)) && before.get(keyOf(id)) !== id);
+  };
+
+  let pool: string[];
   let covers = isNamed; // the owed leads this request answers for: emailed now, or no longer allowed to be
   if (resumed) {
     const mine = new Set(resumed.batch.skippedLeadIds);
     covers = (id) => mine.has(id) && isNamed(id);
     if (![...mine].some(isNamed)) return { kind: 'already_sent' };
-    leadIds = eligibleIds.filter((id) => mine.has(id));
+    pool = eligibleIds.filter((id) => mine.has(id));
   } else if (o.repeat === 'send') {
-    leadIds = eligibleIds;
+    pool = eligibleIds;
   } else {
     // Without a full record of who got it (saved before ENG-3551), only the leads still owed are certainly not repeats.
     const known = continues.every((p) => p.attemptsRecorded);
-    const unsent = eligibleIds.filter((id) => (known || owed.has(id)) && !o.alreadySent.has(id));
-    const asked = eligibleIds.filter((id) => o.alreadySent.has(id)).length;
-    if (o.repeat !== 'skip' && asked > 0) return { kind: 'repeat', alreadySentCount: asked, notYetSentCount: unsent.length };
-    if (unsent.length === 0 && eligibleIds.length > 0) {
-      return o.repeat === 'skip' ? { kind: 'already_sent' } : { kind: 'repeat', alreadySentCount: eligibleIds.length, notYetSentCount: 0 };
+    pool = eligibleIds.filter((id) => (known || owed.has(id)) && !gotIt(id));
+    const alreadySentCount = onePerAddress(eligibleIds.filter(gotIt)).length;
+    const notYetSentCount = onePerAddress(pool.filter((id) => !gotItAsAnother(id))).length;
+    if (o.repeat !== 'skip' && alreadySentCount > 0) return { kind: 'repeat', alreadySentCount, notYetSentCount };
+    if (notYetSentCount === 0 && eligibleIds.length > 0) {
+      return o.repeat === 'skip' ? { kind: 'already_sent' } : { kind: 'repeat', alreadySentCount: onePerAddress(eligibleIds).length, notYetSentCount: 0 };
     }
-    leadIds = unsent;
   }
+  const leadIds = onePerAddress(!resumed && o.repeat === 'send' ? pool : pool.filter((id) => !gotItAsAnother(id)));
 
   const sending = new Set(leadIds);
+  const sendingTo = new Set(leadIds.map(keyOf));
+  const owedTo = new Set([...owed].map(keyOf));
   const first = resumed ?? continues[0];
   return {
     kind: 'send',
     leadIds,
-    heldLeadIds: [...owed].filter((id) => !sending.has(id) && !covers(id)),
+    duplicates: pool.length - leadIds.length,
+    heldLeadIds: onePerAddress([...owed].filter((id) => !sending.has(id) && !covers(id) && !sendingTo.has(keyOf(id)) && !gotItAsAnother(id))),
     continues,
     createdAt: first?.batch.createdAt ?? new Date().toISOString(),
     sentSoFar: continues.reduce((n, p) => n + (p.batch.sentSoFar ?? 0), 0),
-    totalOriginal: continues.reduce((n, p) => n + (p.batch.totalOriginal ?? 0), 0) + leadIds.filter((id) => !owed.has(id)).length,
+    totalOriginal: continues.reduce((n, p) => n + (p.batch.totalOriginal ?? 0), 0) + leadIds.filter((id) => !owedTo.has(keyOf(id))).length,
     attemptsRecorded: continues.every((p) => p.attemptsRecorded && p.contentHash === contentHash),
   };
 }
@@ -372,7 +440,7 @@ const strictlyAfter = (previous?: string): string => {
 };
 
 const itemBytes = (item: Record<string, any>): number =>
-  Object.entries(item).reduce((n, [k, v]) => n + k.length + (Array.isArray(v) ? v.reduce((m, id) => m + Buffer.byteLength(String(id)) + 2, 0) : Buffer.byteLength(String(v ?? ''))) + 4, 0);
+  Object.entries(item).reduce((n, [k, v]) => n + k.length + (Array.isArray(v) ? v.reduce((m, id) => m + Buffer.byteLength(String(id)) + 1, 0) : Buffer.byteLength(String(v ?? ''))) + 4, 0);
 
 async function putSentRecord(listId: string, r: SentRecord, attempts?: number): Promise<void> {
   const Item = { userId: partitionOf(listId), configId: `${SENT}${r.finishedAt}:${r.contentHash}:${r.runId}`, ...r };
@@ -395,6 +463,7 @@ export async function claimGroupEmail(o: {
   textContent?: string;
   unsubscribeFooterHtml?: string;
   contentHash: string;
+  addressKeys: ReadonlyMap<string, string>;
   plan: Extract<GroupEmailPlan, { kind: 'send' }>;
   pending: PendingGroupEmail[];
 }): Promise<GroupEmailClaim> {
@@ -414,6 +483,7 @@ export async function claimGroupEmail(o: {
     textContent: o.textContent,
     unsubscribeFooterHtml: o.unsubscribeFooterHtml,
     skippedLeadIds: plan.leadIds,
+    addressKeys: plan.leadIds.map((id) => o.addressKeys.get(id)!).join(''),
     ...(plan.heldLeadIds.length > 0 ? { heldLeadIds: plan.heldLeadIds } : {}),
     sentSoFar: plan.sentSoFar,
     totalOriginal: plan.totalOriginal,
@@ -479,9 +549,15 @@ export async function finishGroupEmail(claim: GroupEmailClaim, r: { attempted: n
   const { listId, item } = claim;
   const now = new Date().toISOString();
   try {
-    const leadIds = claim.leadIds.slice(0, r.attempted).filter((_, i) => !r.failed.has(i));
-    if (leadIds.length > 0) await putSentRecord(listId, { contentHash: claim.contentHash, runId: claim.runId, batchCreatedAt: item.createdAt, finishedAt: now, leadIds });
-    const { heldLeadIds: _held, backgroundRunId: _r, backgroundHeartbeatAt: _h, progressItem: _p, ...rest } = item;
+    const sentAt = claim.leadIds.slice(0, r.attempted).map((_, i) => i).filter((i) => !r.failed.has(i));
+    if (sentAt.length > 0) {
+      await putSentRecord(listId, {
+        contentHash: claim.contentHash, runId: claim.runId, batchCreatedAt: item.createdAt, finishedAt: now,
+        leadIds: sentAt.map((i) => claim.leadIds[i]),
+        addressKeys: sentAt.map((i) => addressKeyAt(item.addressKeys!, i)).join(''),
+      });
+    }
+    const { heldLeadIds: _held, addressKeys: _keys, backgroundRunId: _r, backgroundHeartbeatAt: _h, progressItem: _p, ...rest } = item;
     const Key = { userId: item.userId, configId: CURRENT_ID };
     await transact([
       r.owedLeadIds.length > 0
