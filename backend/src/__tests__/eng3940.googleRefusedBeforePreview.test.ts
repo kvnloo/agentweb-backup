@@ -60,7 +60,7 @@ describe('ENG-3940: refused before the preview', () => {
       .toThrow(`This budget is shared, and Google does not allow ${strategy} without a target on a shared budget. Set bidding_strategy_target or use a budget of its own. Nothing was sent.`);
   });
 
-  it.each([['square_image_assets', SQUARE], ['landscape_image_assets', LANDSCAPE], ['logo_assets', LOGO]])('an asset group with the same asset twice in %s', async (field, asset) => {
+  it.each([['square_image_assets', SQUARE], ['landscape_image_assets', LANDSCAPE]])('an asset group with the same asset twice in %s', async (field, asset) => {
     const message = `${field} contains the same asset twice. Nothing was sent.`;
     await expect(assetGroup({ [field]: [asset, asset] })).rejects.toThrow(message);
     expect(zomaErrorNextStep(message)).toContain('Fix what the error above names');
@@ -77,7 +77,7 @@ describe('ENG-3940: what Google accepts still gets its preview', () => {
     expect((await campaign(type, budget, strategy, target)).status).toBe('PREVIEW');
   });
 
-  it('an asset group that uses one image in two different lists', async () => {
-    expect((await assetGroup({ landscape_image_assets: [SQUARE] })).status).toBe('PREVIEW');
+  it('an asset group with a repeated logo', async () => {
+    expect((await assetGroup({ logo_assets: [LOGO, LOGO] })).status).toBe('PREVIEW');
   });
 });

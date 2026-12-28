@@ -523,7 +523,6 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
     const v = args[field] ?? [];
     need(Array.isArray(v) && v.length >= min && v.length <= max && v.every((a: unknown) => isCustomerResource(cid, 'asset', a)),
       `${field} must be ${min}-${max} asset resource names in customer ${cid} (customers/${cid}/assets/<id>, from ASSET UPLOAD).`);
-    need(new Set(v).size === v.length, `${field} contains the same asset twice. Nothing was sent.`);
     return v as string[];
   };
   const httpsUrl = (field: string): string => {
@@ -770,6 +769,10 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
       const campaign = resource('campaign', 'campaign_resource_name');
       const descriptions = texts('descriptions', GOOGLE_TEXT_LIMITS.pmaxDescriptions);
       need(descriptions.some((d) => chars(d) <= 60), 'Performance Max needs at least one description of 60 characters or fewer.');
+      // ENG-3940: Google refuses the same image twice in one of these lists. With a repeated logo the asset group is still accepted.
+      for (const field of ['square_image_assets', 'landscape_image_assets']) {
+        need(!Array.isArray(args[field]) || new Set(args[field]).size === args[field].length, `${field} contains the same asset twice. Nothing was sent.`);
+      }
       return {
         dispatchArgs: {
           ...base, name: args.name, campaign_resource_name: campaign, final_url: httpsUrl('final_url'),
