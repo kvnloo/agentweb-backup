@@ -145,9 +145,11 @@ const claimFor = async (leads: any[]) => {
   const pending = await loadPending();
   const content = { subject: 'Hi', htmlContent: '<p/>' };
   const contentHash = groupEmailStore.groupEmailContentHash(content.subject, content.htmlContent);
-  const plan = groupEmailStore.planGroupEmail({ eligibleIds: leads.map((l) => l.leadId), namedIds: null, contentHash, resumeOf: null, repeat: null, pending, alreadySent: new Set() });
+  const addressKeys = new Map<string, string>(leads.map((l) => [l.leadId, groupEmailStore.groupEmailAddressKey('list-1', l.email)]));
+  const alreadySent = { leadIds: new Set<string>(), addressKeys: new Set<string>(), inBatch: new Map() };
+  const plan = groupEmailStore.planGroupEmail({ eligibleIds: leads.map((l) => l.leadId), namedIds: null, addressKeys, contentHash, resumeOf: null, repeat: null, pending, alreadySent });
   if (plan.kind !== 'send') throw new Error(plan.kind);
-  return groupEmailStore.claimGroupEmail({ listId: 'list-1', sender: { id: 'ol-1', email: 'hunter@baldwin.com', fromName: 'Hunter' }, ...content, contentHash, plan, pending });
+  return groupEmailStore.claimGroupEmail({ listId: 'list-1', sender: { id: 'ol-1', email: 'hunter@baldwin.com', fromName: 'Hunter' }, ...content, contentHash, addressKeys, plan, pending });
 };
 const backgroundDone = async () => {
   for (let i = 0; i < 5000 && progressItem(); i++) await new Promise((r) => setImmediate(r));
@@ -249,6 +251,7 @@ describe('CRM Group Email Endpoints', () => {
         doNotContactCount: 1,
         smartleadCount: 0,
         lemlistCount: 0,
+        duplicateCount: 0,
         noEmailCount: 1,
         repliedCount: 0,
         undeliverableCount: 0,
@@ -285,6 +288,7 @@ describe('CRM Group Email Endpoints', () => {
         doNotContactCount: 0,
         smartleadCount: 0,
         lemlistCount: 0,
+        duplicateCount: 0,
         noEmailCount: 0,
         repliedCount: 0,
         undeliverableCount: 0,
