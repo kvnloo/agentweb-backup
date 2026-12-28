@@ -243,14 +243,12 @@ export async function runMetaEventSourceTool(
   const pixelState = async (pixel: any, now: number): Promise<{ state: FiringState; events_last_24h: number | null }> => {
     const base = firingState(pixel, now);
     if (base !== 'NOT_FIRING' && base !== 'NEVER_FIRED') return { state: base, events_last_24h: null };
-    let events: number | null = null;
-    try {
-      events = countEvents(await deps.readGraph(userId, accountId, `${String(pixel?.id)}/stats`, {
-        aggregation: 'event', start_time: String(Math.floor((now - STALE_FIRE_MS) / 1000)),
-      }));
-    } catch {
-      events = null;
-    }
+    const readEvents = async () => countEvents(await deps.readGraph(userId, accountId, `${String(pixel?.id)}/stats`, {
+      aggregation: 'event', start_time: String(Math.floor((now - STALE_FIRE_MS) / 1000)),
+    }));
+    let events = await readEvents().catch(() => null);
+    // ENG-3920: Meta sometimes answers 200 with no events although there were some, so an empty answer is read once more.
+    if (events === 0) events = await readEvents().catch(() => 0);
     return { state: events !== null && events > 0 ? 'ACTIVE' : base, events_last_24h: events };
   };
   const connected = async (catalogId: string) => list(await readAllPages(read, `${catalogId}/external_event_sources`, { fields: EVENT_SOURCE_FIELDS, limit: '100' }))

@@ -1,3 +1,32 @@
+## ENG-3920: A pixel is called not firing only after two empty stats answers (2026-12-27)
+
+- When a pixel's `last_fired_time` is old, Zoma counts its events of the last 24 hours. Meta sometimes answers with none although there were some, and `meta_event_source_get_health` and `meta_event_source_get_recommendations` then called a firing pixel not firing. An empty answer is now read once more. The texts are the same.
+
+## ENG-3918: The check for a pixel's own event reads Meta's stats again before it refuses (2026-12-27)
+
+- Meta's pixel stats sometimes leave events out, with status 200 and no error, so Zoma refused an ad set for an event the pixel had reported. The check now reads the stats up to three times and refuses only when the event is in none of the answers. The texts are the same.
+
+## ENG-3916: change history and pixel stats include the last day of the window (2026-12-27)
+
+Meta reads a day (YYYY-MM-DD) as its first second in UTC. `ads_account_get_activity_logs` and `ads_get_dataset_stats` passed `until` and `end_time` on as given, so the last day was missing and a window of one day was empty. A day is now sent as the start of the next one. Meta also ignores `until` on the activities edge when `since` is missing; the week before `until` is asked for then.
+
+## ENG-3915: the learning phase read includes archived ad sets with include_inactive (2026-12-27)
+
+Meta's ad set list leaves archived ad sets out unless a status filter asks for them. `meta_learning_phase` with `include_inactive: true` sent no filter, so it never returned them, although its argument text says it does. It now names every status except DELETED.
+
+## ENG-3913: The check for a pixel's own event looks back 28 days (2026-12-27)
+
+- Zoma refuses a new Meta ad set that is optimised for a pixel event the pixel has not reported. The check only saw the last 24 hours, which is what Meta answers without a start time, so an event from two days ago was refused. It now looks back 28 days. The refusal text is the same.
+
+## ENG-3912: A website audience can use any pixel event name (2026-12-27)
+
+- `zoma_audiences_write` CREATE with a `website` source takes event names with spaces, hyphens or non-English letters, such as "Schedule Demo". It used to refuse them, although Meta allows them. The preview shows such a name in quotes.
+- An empty name, one over 100 characters, one with a line break and a value that isn't text are still refused.
+
+## ENG-3910: calendar and Fathom reads say when there is more (2026-12-27)
+
+`google_calendar_list_events`, `google_calendar_list_calendars` and `fathom_get_meetings` answer `has_more: true` when the provider's page token says more exists than was read. Over MCP `total` is then left out, because it isn't known. Google can end a page before `maxResults`, so comparing the count with the limit is not enough. The event and Fathom reads add `more_note`, which says how to see the rest.
+
 ## ENG-3911: YouTube Ads reads look up every video (2026-12-27)
 
 `readVideoAssets` stopped at the first 50 different videos of a campaign, so the ad list had empty fields for the rest and `DIAGNOSE` missed a disapproved one. It now reads them in groups of 50. One failed group fails the whole read.
