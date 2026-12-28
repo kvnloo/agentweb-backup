@@ -8,7 +8,7 @@
  *   2. nobody is called "already sent" who was not;
  *   3. every person a request is about is accounted for: emailed, or left out for a reason that is given;
  *   4. nobody who certainly did not get the email is ever unreachable: "send only to the others" gets it to every one of them, and to nobody else;
- *   5. an outage costs a send at most three people in a row.
+ *   5. in an outage a send tries six people in a row at most, and leaves at most three uncertain; an email that an outage stopped tries one.
  */
 jest.mock('../services/outreachPause', () => ({ ...jest.requireActual('../services/outreachPause'), assertOutreachNotPaused: jest.fn(async () => undefined), outreachPauseRefusal: jest.fn(async () => null) }));
 jest.mock('../server', () => ({ io: { to: jest.fn().mockReturnValue({ emit: jest.fn() }), emit: jest.fn() }, app: {} }));
@@ -143,7 +143,14 @@ async function history(seed: number, features: Features, steps: number): Promise
   let hangAt = -1;
   let outage: { kind: (typeof OUTAGES)[number]; after: number; length: number } | null = null;
   let wake: Array<() => void> = [];
-  let down = { run: '', inARow: 0 };
+  /** Emails that stopped because the provider was down, as the page showed them. */
+  const stoppedByOutage = new Set<string>();
+  const seeRun = () => {
+    const run = String(db.items(TABLE).find((i) => i.configId === 'pending:progress')?.runId);
+    const email = String(db.items(TABLE).find((i) => i.configId === 'pending:current')?.createdAt);
+    if (down.run !== run) down = { run, inARow: 0, uncertain: 0, patient: !stoppedByOutage.has(email) };
+  };
+  let down = { run: '', inARow: 0, uncertain: 0, patient: true };
   mockSend.mockImplementation(async (_u: string, _s: any, m: any) => {
     const email = String(db.items(TABLE).find((i) => i.configId === 'pending:current')?.createdAt);
     const address = person(m.to);
@@ -153,16 +160,18 @@ async function history(seed: number, features: Features, steps: number): Promise
     left--;
     if (outage && outage.after-- <= 0 && outage.length-- > 0) {
       const { kind } = outage;
-      const run = String(db.items(TABLE).find((i) => i.configId === 'pending:progress')?.runId);
-      down = { run, inARow: down.run === run ? down.inARow + 1 : 1 };
-      if (down.inARow > 3) fail(`sent into the outage ${down.inARow} times in a row`);
+      seeRun();
+      down.inARow++;
+      if (kind.sent === null) down.uncertain++;
+      if (down.inARow > (down.patient ? 6 : 1) || down.uncertain > 3) fail(`sent into the outage ${down.inARow} times in a row, ${down.uncertain} of them uncertain (${down.patient ? 'a new send' : 'after an outage'})`);
       if (kind.sent === null) {
         judge(address, m.subject, email);
         deliveries.push({ address, text: m.subject, at: now, email, sure: false });
       }
       throw fromProvider(kind.error());
     }
-    down.inARow = 0;
+    seeRun();
+    Object.assign(down, { inARow: 0, uncertain: 0, patient: true });
     if (features.failures && rnd.chance(0.08)) throw fromProvider(Object.assign(new Error('no such mailbox'), { response: { status: 422 } }));
     judge(address, m.subject, email);
     const uncertain = features.failures && rnd.chance(0.06);
@@ -344,6 +353,8 @@ async function history(seed: number, features: Features, steps: number): Promise
     }
     await idle(); // or the judge would only see the end of a background send after the clock has moved on
     lookAtEmails();
+    stoppedByOutage.clear();
+    for (const i of db.items(TABLE)) if (i.stopReason === 'provider_unreachable') stoppedByOutage.add(String(i.createdAt));
     outage = null;
     if (features.outages && !wrong && rnd.chance(0.4)) await checkReachable(rnd.pick(texts));
     if (wrong) throw wrong;
@@ -378,6 +389,9 @@ beforeEach(() => {
   (crmDb.getLeadListById as jest.Mock).mockImplementation(async (listId: string) => ({ listId, userId: 'owner' }));
   (crmDb.findAllLeadsByEmail as jest.Mock).mockResolvedValue([]);
   for (const level of ['log', 'warn', 'error'] as const) jest.spyOn(console, level).mockImplementation(() => undefined);
+  // A pause of the send takes no time here. How long it is has its own tests.
+  const real = global.setTimeout;
+  jest.spyOn(global, 'setTimeout').mockImplementation(((fn: () => void, ms?: number, ...rest: any[]) => (ms && ms >= 1000 ? setImmediate(fn) : real(fn, ms, ...rest))) as any);
 });
 afterEach(() => {
   jest.useRealTimers();

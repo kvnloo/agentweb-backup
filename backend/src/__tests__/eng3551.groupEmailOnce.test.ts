@@ -1007,7 +1007,20 @@ describe('what is remembered, and until when (the model in the store)', () => {
   });
 });
 
+/** Pauses of the send take no time, but move the clock. */
+function pausesAtOnce(pauses: number[] = []) {
+  const real = global.setTimeout;
+  jest.spyOn(global, 'setTimeout').mockImplementation(((fn: () => void, ms?: number, ...rest: any[]) => {
+    if (!ms || ms < 1000) return real(fn, ms, ...rest);
+    pauses.push(ms);
+    jest.setSystemTime(Date.now() + ms);
+    return setImmediate(fn) as any;
+  }) as any);
+  return pauses;
+}
+
 describe('an outage does not use up the list', () => {
+  beforeEach(() => { pausesAtOnce(); });
   const down = (code: string) => markNotSent(Object.assign(new Error(`getaddrinfo ${code}`), { code }));
   const failFrom = (from: number, err: () => Error, until = Infinity) => {
     let n = 0;
@@ -1015,17 +1028,17 @@ describe('an outage does not use up the list', () => {
   };
 
   it.each([
-    ['no connection', () => down('ENOTFOUND'), { failed: 3, uncertain: 0, stopReason: 'provider_unreachable' }],
+    ['no connection', () => down('ENOTFOUND'), { failed: 6, uncertain: 0, stopReason: 'provider_unreachable' }],
     ['no answer', () => new Error('socket hang up'), { failed: 0, uncertain: 3, stopReason: 'provider_unreachable' }],
     ['the login revoked', () => markNotSent(Object.assign(new Error('Gmail access was revoked'), { statusCode: 401 })), { failed: 3, uncertain: 0, stopReason: 'sender_refused' }],
-  ])('in the background, %s after 50 of 300: stops after three, everyone else is still owed, and a resume reaches them', async (_n, err, want) => {
+  ])('in the background, %s after 50 of 300: stops, everyone else is still owed, and a resume reaches them', async (_n, err, want) => {
     lists['list-1'] = people(0, 300);
     failFrom(50, err);
     mockSend.mockClear();
     await send();
     await settled();
     const { batch } = await pendingNow();
-    expect(mockSend).toHaveBeenCalledTimes(53);
+    expect(mockSend).toHaveBeenCalledTimes(50 + want.failed + want.uncertain);
     expect(batch).toEqual(expect.objectContaining({ sentSoFar: 50, stopReason: want.stopReason, skippedLeadIds: ids(people(want.failed ? 50 : 53, 300)) }));
     expect(batch.uncertainSoFar ?? 0).toBe(want.uncertain);
     normalSending();
@@ -1039,7 +1052,7 @@ describe('an outage does not use up the list', () => {
     lists['list-1'] = people(0, 20);
     failFrom(5, () => down('ECONNREFUSED'));
     const { body } = await send(FROM_RESEND);
-    expect(body).toEqual(expect.objectContaining({ sent: 5, failed: 3, uncertain: 0, skippedDueToLimit: 15, skippedLeadIds: ids(people(5, 20)), stoppedEarlyReason: expect.stringContaining('could not be reached') }));
+    expect(body).toEqual(expect.objectContaining({ sent: 5, failed: 4, uncertain: 0, skippedDueToLimit: 15, skippedLeadIds: ids(people(5, 20)), stoppedEarlyReason: expect.stringContaining('could not be reached') }));
     const { batch } = await pendingNow();
     expect(batch).toEqual(expect.objectContaining({ stopReason: 'provider_unreachable', skippedLeadIds: ids(people(5, 20)) }));
     normalSending();
@@ -1070,6 +1083,196 @@ describe('an outage does not use up the list', () => {
     normalSending();
     expect((await send()).body.sent).toBe(10);
     expect(emailed).toEqual(addresses(people(0, 10)));
+  });
+});
+
+describe('a glitch does not stop a long send', () => {
+  const down = () => markNotSent(Object.assign(new Error('getaddrinfo ENOTFOUND x'), { code: 'ENOTFOUND' }));
+  const quota = (retryAfter?: string) => markNotSent(Object.assign(new Error('slow down'), { httpStatus: 429, retryAfter }));
+  /** Sends from the 51st on fail, `count` times in a row. */
+  const glitch = (count: number, err: () => Error, after = 50) => {
+    let n = 0;
+    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { n++; if (n > after && n <= after + count) throw err(); emailed.push(m.to); });
+  };
+  beforeEach(() => { lists['list-1'] = people(0, 200); });
+
+  it.each([
+    [1, [], 199, null], [2, [], 198, null], [3, [5000], 197, null], [4, [5000, 30000], 196, null], [5, [5000, 30000, 60000], 195, null],
+    [6, [5000, 30000, 60000], 50, 'provider_unreachable'], [10, [5000, 30000, 60000], 50, 'provider_unreachable'],
+  ])('%i failures without a connection: pauses %j, %i of 200 delivered', async (count, want, delivered, stopReason) => {
+    const pauses = pausesAtOnce();
+    glitch(count, down);
+    await send();
+    await settled();
+    expect(pauses).toEqual(want);
+    expect(emailed).toHaveLength(delivered);
+    const { batch } = await pendingNow();
+    expect(batch.stopReason ?? null).toBe(stopReason);
+    expect(batch.skippedLeadIds).toHaveLength(200 - delivered); // everyone else is owed: nobody is uncertain
+    expect(batch).not.toHaveProperty('uncertainSoFar');
+    nobodyTwice();
+  });
+
+  it('a success between two glitches starts the count again', async () => {
+    const pauses = pausesAtOnce();
+    let n = 0;
+    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { n++; if (n % 6 !== 0) throw down(); emailed.push(m.to); });
+    await send();
+    await settled();
+    expect(pauses.slice(0, 6)).toEqual([5000, 30000, 60000, 5000, 30000, 60000]);
+    expect(emailed).toHaveLength(33);
+  });
+
+  it('sends that may have gone out: stops at the third, also while it tries again after a pause; never more than three uncertain', async () => {
+    const pauses = pausesAtOnce();
+    glitch(200, () => new Error('timeout'));
+    await send();
+    await settled();
+    expect(pauses).toEqual([]);
+    expect((await pendingNow()).batch).toEqual(expect.objectContaining({ uncertainSoFar: 3, stopReason: 'provider_unreachable' }));
+
+    let n = 0;
+    mockSend.mockImplementation(async () => { throw ++n <= 3 ? down() : new Error('timeout'); });
+    await send({ subject: 'Second' });
+    await settled();
+    expect(pauses).toEqual([5000]);
+    expect((await pendingNow()).batch).toEqual(expect.objectContaining({ subject: 'Second', uncertainSoFar: 1, stopReason: 'provider_unreachable' }));
+  });
+
+  it('a sender that may not send is not waited for', async () => {
+    const pauses = pausesAtOnce();
+    glitch(200, () => markNotSent(Object.assign(new Error('revoked'), { statusCode: 401 })));
+    await send();
+    await settled();
+    expect(pauses).toEqual([]);
+    expect((await pendingNow()).batch.stopReason).toBe('sender_refused');
+  });
+
+  it.each([['20', [20000]], ['3', [5000]], ['600', [60000]], [undefined, [5000]]])('a Retry-After of %s is honoured, up to a minute', async (retryAfter, want) => {
+    const pauses = pausesAtOnce();
+    glitch(3, () => quota(retryAfter));
+    await send();
+    await settled();
+    expect(pauses).toEqual(want);
+    expect(emailed).toHaveLength(197);
+  });
+
+  it('in the request: one short pause, and only when the answer still comes in time', async () => {
+    lists['list-1'] = people(0, 20);
+    let pauses = pausesAtOnce();
+    glitch(3, down, 5);
+    expect((await send({ subject: 'One' })).body).toEqual(expect.objectContaining({ sent: 17, failed: 3, stoppedEarlyReason: null }));
+    glitch(4, down, 5);
+    expect((await send({ subject: 'Two' })).body).toEqual(expect.objectContaining({ sent: 5, failed: 4, skippedDueToLimit: 15 }));
+    let n = 0; // twice three failures: the second time there is no pause left
+    mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { n++; if ([3, 4, 5, 8, 9, 10].includes(n)) throw down(); emailed.push(m.to); });
+    expect((await send({ subject: 'Three' })).body).toEqual(expect.objectContaining({ sent: 4, failed: 6 }));
+    expect(pauses).toEqual([5000, 5000, 5000]);
+
+    pauses = pausesAtOnce();
+    const slowly = (perSend: number) => {
+      let k = 0;
+      mockSend.mockImplementation(async (_u: string, _s: any, m: any) => { jest.setSystemTime(Date.now() + perSend); if (++k > 5 && k <= 8) throw down(); emailed.push(m.to); });
+    };
+    slowly(2100); // 20 of them take 42 s: 5 s more is still in time
+    expect((await send({ subject: 'Four' })).body.sent).toBe(17);
+    slowly(2400); // 48 s: not any more
+    expect((await send({ subject: 'Five' })).body).toEqual(expect.objectContaining({ sent: 5, failed: 3, skippedDueToLimit: 15 }));
+    glitch(3, () => quota('55'), 5);
+    expect((await send({ subject: 'Six' })).body.sent).toBe(5);
+    expect(pauses).toEqual([5000]);
+  });
+
+  describe('during a pause', () => {
+    const paused = async () => {
+      jest.useFakeTimers({ now: T0, doNotFake: ['setImmediate', 'clearImmediate', 'setInterval', 'clearInterval', 'nextTick', 'queueMicrotask', 'performance', 'hrtime'] });
+      glitch(5, down);
+      await send();
+      const settle = async (ms: number) => { await jest.advanceTimersByTimeAsync(ms); for (let i = 0; i < 40; i++) { await tick(); await jest.advanceTimersByTimeAsync(0); } };
+      for (let i = 0; i < 400 && !(await pendingNow()).batch?.pausedUntil; i++) await settle(0);
+      await settle(5000); // the first pause, then one more failure, then the second
+      return settle;
+    };
+
+    it('it is running, says until when, and goes on by itself', async () => {
+      const settle = await paused();
+      const { batch, backgroundStatus } = await pendingNow();
+      expect(backgroundStatus).toBe('running');
+      expect(batch.pausedUntil).toBe(new Date(T0 + 35_000).toISOString());
+      expect(batch.sentSoFar).toBe(50);
+      expect((await send()).body.code).toBe('GROUP_EMAIL_ALREADY_SENDING');
+      await settle(29_000);
+      expect(mockSend).toHaveBeenCalledTimes(54);
+      await settle(1000);
+      expect((await pendingNow()).batch.pausedUntil).toBe(new Date(T0 + 95_000).toISOString());
+      await settle(59_000);
+      expect((await pendingNow()).backgroundStatus).toBe('running'); // never stale while it waits
+      await settle(1000);
+      for (let i = 0; i < 100; i++) await settle(0);
+      expect(emailed).toHaveLength(195);
+      expect((await pendingNow()).batch).not.toHaveProperty('pausedUntil');
+    });
+
+    it('it can be dismissed: it sends nothing more, and who got it stays known', async () => {
+      const settle = await paused();
+      expect((await call('delete', 'pending')).status).toBe(200);
+      await settle(120_000);
+      expect(mockSend).toHaveBeenCalledTimes(54);
+      expect(await pendingNow()).toEqual({ batch: null });
+      normalSending();
+      expect((await send()).body).toEqual(expect.objectContaining({ alreadySentCount: 50, uncertainCount: 0, notYetSentCount: 150 }));
+    });
+
+    it('taken over (its instance looked dead): it sends nothing more', async () => {
+      const settle = await paused();
+      const { batch } = await pendingNow();
+      const progress = db.items(TABLE).find((i) => i.configId === 'pending:progress')!;
+      db.seed(TABLE, { ...progress, heartbeatAt: new Date(T0 - 10 * MIN).toISOString() });
+      normalSending();
+      await send({ leadIds: batch.skippedLeadIds, resumeOf: batch.createdAt });
+      await settle(0);
+      await settle(120_000);
+      for (let i = 0; i < 100; i++) await settle(0);
+      expect(emailed).toHaveLength(200);
+      nobodyTwice();
+    });
+
+    it('the daily limit reached after it stops the send for that reason', async () => {
+      const settle = await paused();
+      mockSend.mockImplementation(async () => { throw capped(); });
+      await settle(30_000);
+      expect((await pendingNow()).batch).toEqual(expect.objectContaining({ stopReason: 'daily_cap', sentSoFar: 50 }));
+      expect((await pendingNow()).batch.skippedLeadIds).toHaveLength(150);
+    });
+  });
+
+  it('resuming in an outage costs one person at most, and nothing when there is no connection', async () => {
+    const pauses = pausesAtOnce();
+    glitch(200, () => new Error('timeout'));
+    await send();
+    await settled();
+    let { batch } = await pendingNow();
+    for (let n = 1; n <= 3; n++) {
+      await send({ leadIds: batch.skippedLeadIds, resumeOf: batch.createdAt });
+      await settled();
+      batch = (await pendingNow()).batch;
+      expect(batch).toEqual(expect.objectContaining({ uncertainSoFar: 3 + n, stopReason: 'provider_unreachable' }));
+    }
+    mockSend.mockClear();
+    mockSend.mockImplementation(async () => { throw down(); });
+    await send({ leadIds: batch.skippedLeadIds, resumeOf: batch.createdAt });
+    await settled();
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect((await pendingNow()).batch).toEqual(expect.objectContaining({ skippedLeadIds: expect.arrayContaining(batch.skippedLeadIds), uncertainSoFar: 6 }));
+    expect(pauses).toEqual([]);
+    // One send works: from then on it is patient again.
+    glitch(3, down, 1);
+    batch = (await pendingNow()).batch;
+    await send({ leadIds: batch.skippedLeadIds, resumeOf: batch.createdAt });
+    await settled();
+    expect(pauses).toEqual([5000]);
+    expect((await pendingNow()).batch).toEqual(expect.objectContaining({ sentSoFar: 191 }));
+    expect((await pendingNow()).batch).not.toHaveProperty('stopReason');
   });
 });
 
@@ -1189,6 +1392,15 @@ describe('what the answers say', () => {
     const seen = (await pendingNow('viewer')).lastFinished;
     expect(seen).toEqual({ createdAt: expect.any(String), endedAt: expect.any(String), sentSoFar: 65, totalOriginal: 130, uncertainSoFar: 64 });
     expect(crmDb.getLeadById).not.toHaveBeenCalled();
+    let hold: (v?: unknown) => void = () => undefined;
+    mockSend.mockImplementation(async () => { await new Promise((r) => { hold = r; }); });
+    const running = send({ subject: 'Another', leadIds: ['L0'] });
+    while (!(await pendingNow()).backgroundStatus) await tick();
+    (crmDb.getLeadById as jest.Mock).mockClear();
+    expect((await pendingNow()).lastFinished).toEqual(expect.objectContaining({ uncertainSoFar: 64 }));
+    expect(crmDb.getLeadById).not.toHaveBeenCalled(); // asked every 10 seconds while it runs
+    hold();
+    await running;
   });
 });
 
