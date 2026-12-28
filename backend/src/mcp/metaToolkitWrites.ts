@@ -552,6 +552,11 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   let scheduleBudgetState: Record<string, any> | undefined;
   if (scheduleChange) {
     if (!prior?.status) throw new MetaToolkitRefusal('Could not read the current status of this ad set, so its schedule was not changed. Try again.');
+    // ENG-3901: with one new time, the other is the one Meta has stored. A stored end of 0 or before 1970 means no end
+    // (an epoch date can come back a second early); Date.parse reads "0" as the year 2000.
+    const [startMs, endMs] = TIME_FIELDS.map((f) => Date.parse(String(params[f] ?? prior[f]).replace(/^0$/, '')));
+    const noEnd = params.end_time !== undefined ? endMs === 0 : endMs <= 0;
+    if (!noEnd && endMs <= startMs) throw new MetaToolkitRefusal('end_time must be after start_time.');
     if (prior.status === 'ACTIVE') {
       const extra = Object.keys(params).filter((k) => params[k] !== undefined && !TIME_FIELDS.includes(k as any));
       if (extra.length) {
@@ -642,13 +647,20 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   });
   const now = deps.now();
   const secret = deps.secret();
+  // ENG-3719: the summary cuts a long value (targeting, usually). An UPDATE shows it in full in its diff; a CREATE has no diff.
+  const summary = String(preview.summary ?? '');
+  const cutInSummary = action !== 'CREATE' ? [] : Object.keys(params)
+    .filter((k) => summary.includes(`${k} → `) && params[k] && ['string', 'object'].includes(typeof params[k]) && !summary.includes(show(params[k])))
+    .map((k) => `${k} in full: ${show(params[k])}`);
+  const replacesTargeting = action === 'UPDATE' && params.targeting !== undefined;
   const previewText = [
     'PREVIEW — nothing has changed yet.',
     String(preview.summary ?? `${action} ${entity}`),
     entity === 'CAMPAIGN' && action === 'CREATE' ? `Objective: ${params.objective} (cannot be changed after creation)` : '',
     money.confirmation ? `Money${money.confirmation}` : '',
     diff.length ? `Changes (current → proposed):\n${diff.join('\n')}` : '',
-    params.targeting !== undefined ? 'Targeting is replaced as a whole by the proposed spec; anything not in it is removed.' : '',
+    ...cutInSummary,
+    replacesTargeting ? 'Targeting is replaced as a whole by the proposed spec; anything not in it is removed.' : '',
     scheduleChange && prior?.status === 'ACTIVE' ? 'This ad set is ACTIVE: the new schedule can start or extend delivery (and spend) as soon as it is applied.' : '',
     ...trackingLines,
     statusLine(action, params),
@@ -659,7 +671,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     params, minorParams: money.params, currency: money.currency, prior,
     addedBidStrategy: action === 'UPDATE' && entity === 'CAMPAIGN' ? campaignBidStrategyDefault(params, prior) || undefined : undefined,
     notes: [
-      params.targeting !== undefined ? 'The new targeting replaces the current targeting completely; anything not in it is removed.' : '',
+      replacesTargeting ? 'The new targeting replaces the current targeting completely; anything not in it is removed.' : '',
       scheduleChange && prior?.status === 'ACTIVE' ? 'This ad set is running: the new schedule can start or extend delivery, and spending, as soon as it is applied.' : '',
       tracking && 'waived' in tracking ? 'Meta\'s tracking check blocks this launch. Approving launches it anyway, so Meta may not be able to measure conversions from it.' : '',
     ],

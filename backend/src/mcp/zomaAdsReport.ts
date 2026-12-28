@@ -25,6 +25,8 @@ const LEVELS = ['campaign', 'account'] as const;
 const MAX_PAGES = 10;
 const READ_TIMEOUT_MS = 20_000;
 const MAX_CAMPAIGN_IDS = 50;
+/** Every status a campaign can have. Meta leaves archived campaigns out of a filtered insights read unless the filter names their status. */
+export const EVERY_CAMPAIGN_STATUS = ['ACTIVE', 'PAUSED', 'ARCHIVED', 'DELETED', 'IN_PROCESS', 'WITH_ISSUES'];
 
 /** Conversion actions tried in order when the caller does not name one. Each group is one concept. */
 const CONVERSION_PRIORITY: ReadonlyArray<readonly string[]> = [
@@ -37,6 +39,9 @@ const PURCHASE_TYPES = new Set(CONVERSION_PRIORITY[0]);
 /** ENG-3156: the KPI each CONVERSION_PRIORITY group measures, in the same order. */
 export const CONVERSION_KPIS = ['purchase', 'lead', 'registration'] as const;
 export type ConversionKpi = (typeof CONVERSION_KPIS)[number];
+
+/** A Meta action type. A pixel's own event keeps its name as it was sent: offsite_conversion.fb_pixel_custom.Meeting Booked. */
+const CONVERSION_EVENT = /^(?:[a-z0-9_.]{1,100}|offsite_conversion\.fb_pixel_custom\.[^\p{C}]{1,200})$/u;
 
 /** The KPI a Meta action type counts toward, or null when it is outside the priority groups. */
 export function kpiOfConversionEvent(event: string | null): ConversionKpi | null {
@@ -88,6 +93,10 @@ export interface ZomaAdsReport {
   conversion_event: string | null;
   rows: ZomaAdsReportRow[];
   totals: Omit<ZomaAdsReportRow, 'campaign_id' | 'campaign_name'>;
+  /** ENG-3531: requested campaigns that are not in this ad account, so their zero is not a result. */
+  campaign_ids_not_in_account?: string[];
+  /** ENG-3531: requested campaigns without a row that Meta could not be asked about. */
+  campaign_ids_not_checked?: string[];
   summary: string;
 }
 
@@ -156,7 +165,7 @@ export function parseZomaAdsReportArgs(args: any): ParsedArgs {
   }
   let conversionEvent: string | null = null;
   if (a.conversion_event !== undefined) {
-    if (typeof a.conversion_event !== 'string' || !/^[a-z0-9_.]{1,100}$/.test(a.conversion_event)) {
+    if (typeof a.conversion_event !== 'string' || !CONVERSION_EVENT.test(a.conversion_event)) {
       throw new MetaToolkitRefusal('conversion_event must be a Meta action type such as purchase, lead or complete_registration.');
     }
     conversionEvent = a.conversion_event;
@@ -203,16 +212,23 @@ function metrics(spend: number, impressions: number, clicks: number, conversions
 
 const money = (v: number | null, currency?: string) => (v === null ? '—' : `${v.toFixed(2)}${currency ? ` ${currency}` : ''}`);
 
-function summarize(r: Omit<ZomaAdsReport, 'summary'>): string {
+function summarize(r: Omit<ZomaAdsReport, 'summary'>, noneInAccount: boolean): string {
   const range = 'preset' in r.date_range ? r.date_range.preset : `${r.date_range.since} to ${r.date_range.until}`;
   const t = r.totals;
   const line = (label: string, m: Omit<ZomaAdsReportRow, 'campaign_id' | 'campaign_name'>) =>
     `${label}: spend ${money(m.spend, r.currency)}, ${m.impressions} impressions, ${m.clicks} clicks, CTR ${m.ctr === null ? '—' : `${m.ctr}%`}, ` +
     `CPC ${money(m.cpc, r.currency)}, ${m.conversions} conversions, ROAS ${m.roas === null ? '—' : m.roas}`;
   const head = `Meta ads report for act_${r.account_id}, ${range}${r.conversion_event ? ` (conversions = ${r.conversion_event})` : ' (no conversion actions recorded)'}:`;
-  if (r.rows.length === 0) return `${head}\nNo delivery in this range (no spend or impressions).`;
+  const missing = [
+    ...(r.campaign_ids_not_in_account ?? []).map((id) => `Campaign ${id} is not in the selected ad account.`),
+    ...(r.campaign_ids_not_checked ?? []).map((id) => `Could not check whether campaign ${id} is in the selected ad account.`),
+  ];
+  if (r.rows.length === 0) {
+    return [head, ...(noneInAccount ? [] : ['No delivery in this range (no spend or impressions).']), ...missing].join('\n');
+  }
   return [
     head,
+    ...missing,
     line('Total', t),
     ...(r.level === 'campaign' ? r.rows.map((row) => `• ${line(row.campaign_name || row.campaign_id || 'campaign', row)}`) : []),
   ].join('\n');
@@ -226,6 +242,37 @@ function graphError(status: number, body: any): MetaToolkitRefusal {
   }
   const detail = typeof err.message === 'string' && err.message ? err.message.slice(0, 300) : `HTTP ${status}`;
   return new MetaToolkitRefusal(`Meta did not return the report (${detail}${err.code ? `, code ${err.code}` : ''}). Nothing was changed.`, failure);
+}
+
+/**
+ * ENG-3531: Meta answers a report on another account's campaign with no rows, exactly like a campaign that had no
+ * delivery. Ask the account which of these ids it has. A failed check never costs the caller the report.
+ */
+async function campaignsMissingFromAccount(
+  ids: string[], accountId: string, token: string, deps: ZomaAdsReportDeps,
+): Promise<Pick<ZomaAdsReport, 'campaign_ids_not_in_account' | 'campaign_ids_not_checked'>> {
+  if (ids.length === 0) return {};
+  const params = new URLSearchParams({
+    fields: 'id',
+    limit: String(MAX_CAMPAIGN_IDS),
+    filtering: JSON.stringify([
+      { field: 'id', operator: 'IN', value: ids },
+      { field: 'effective_status', operator: 'IN', value: EVERY_CAMPAIGN_STATUS },
+    ]),
+    access_token: token,
+  });
+  try {
+    const res = await deps.fetch(`${deps.graphBaseUrl.replace(/\/+$/, '')}/act_${accountId}/campaigns?${params.toString()}`, { signal: AbortSignal.timeout(20000) });
+    const body = await res.json();
+    if (!res.ok || body?.error || !Array.isArray(body?.data)) return { campaign_ids_not_checked: ids };
+    const found = new Set(body.data.map((c: any) => String(c?.id ?? '')));
+    const missing = ids.filter((id) => !found.has(id));
+    if (missing.length === 0) return {};
+    // Meta can return fewer campaigns than it has and offer a next page, so absence is only proven on a last page.
+    return body.paging?.next ? { campaign_ids_not_checked: missing } : { campaign_ids_not_in_account: missing };
+  } catch {
+    return { campaign_ids_not_checked: ids };
+  }
 }
 
 export async function runZomaAdsReport(
@@ -243,12 +290,17 @@ export async function runZomaAdsReport(
   }
   const params = new URLSearchParams({
     level: parsed.level,
-    fields: [...(parsed.level === 'campaign' ? ['campaign_id', 'campaign_name'] : []), 'spend', 'impressions', 'clicks', 'actions', 'action_values', 'account_currency'].join(','),
+    fields: [...(parsed.level === 'campaign' ? ['campaign_id', 'campaign_name'] : []), 'spend', 'impressions', 'clicks', 'actions', 'action_values', ...(parsed.conversionEvent ? ['conversions'] : []), 'account_currency'].join(','),
     limit: '500',
   });
   if ('preset' in parsed.range) params.set('date_preset', parsed.range.preset);
   else params.set('time_range', JSON.stringify(parsed.range));
-  if (parsed.campaignIds.length) params.set('filtering', JSON.stringify([{ field: 'campaign.id', operator: 'IN', value: parsed.campaignIds }]));
+  if (parsed.campaignIds.length) {
+    params.set('filtering', JSON.stringify([
+      { field: 'campaign.id', operator: 'IN', value: parsed.campaignIds },
+      { field: 'campaign.effective_status', operator: 'IN', value: EVERY_CAMPAIGN_STATUS },
+    ]));
+  }
   params.set('access_token', token);
 
   const raw: any[] = [];
@@ -273,6 +325,8 @@ export async function runZomaAdsReport(
   }
 
   const conversionEvent = chooseConversionEvent(raw, parsed.conversionEvent, options.kpi);
+  // ENG-3917: Meta lists Schedule, Contact, Subscribe and a pixel's own events by name only under `conversions`.
+  const countIn = conversionEvent && !hasAction(raw, conversionEvent) ? 'conversions' : 'actions';
   // ROAS is always purchase value / spend, whatever is counted as a conversion.
   const valueEvent = conversionEvent && PURCHASE_TYPES.has(conversionEvent)
     ? conversionEvent
@@ -283,7 +337,7 @@ export async function runZomaAdsReport(
       num(r.spend),
       Math.round(num(r.impressions)),
       Math.round(num(r.clicks)),
-      conversionEvent ? actionValue(r.actions, conversionEvent) : 0,
+      conversionEvent ? actionValue(r[countIn], conversionEvent) : 0,
       valueEvent ? actionValue(r.action_values, valueEvent) : 0,
     ),
   }));
@@ -291,6 +345,10 @@ export async function runZomaAdsReport(
   const sum = (k: 'spend' | 'impressions' | 'clicks' | 'conversions' | 'conversion_value') => rows.reduce((s, r) => s + r[k], 0);
   const totals = metrics(sum('spend'), sum('impressions'), sum('clicks'), sum('conversions'), sum('conversion_value'));
   const currency = raw.find((r) => typeof r?.account_currency === 'string')?.account_currency ?? (account.config as any)?.currency;
+  // An account-level row does not say which campaigns it covers, so every requested id is checked there.
+  const requested = [...new Set(parsed.campaignIds)];
+  const withRow = new Set(rows.map((r) => r.campaign_id));
+  const missing = await campaignsMissingFromAccount(requested.filter((id) => !withRow.has(id)), accountId, token, deps);
   const report = {
     account_id: accountId,
     ...(currency ? { currency } : {}),
@@ -299,8 +357,9 @@ export async function runZomaAdsReport(
     conversion_event: conversionEvent,
     rows,
     totals,
+    ...missing,
   };
-  return { ...report, summary: summarize(report) };
+  return { ...report, summary: summarize(report, requested.length > 0 && missing.campaign_ids_not_in_account?.length === requested.length) };
 }
 
 

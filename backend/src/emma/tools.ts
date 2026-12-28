@@ -129,6 +129,7 @@ import * as videoImpl from './impl/video';
 // entirely on the class instead (deep out-of-scope skills-subsystem
 // coupling), also explained in emma/impl/misc.ts's module header.
 import * as miscImpl from './impl/misc';
+import { LEAD_DELETE_FILTER_OPERATORS } from '../utils/leadSchema';
 
 // Register browser cookie persistence tools
 import './browserCookieTools';
@@ -1678,7 +1679,7 @@ REQUIRED PARAMS PER ENTITY + ACTION:
     NO_RETAGGABLE_DESTINATION. Tell the user this plainly rather than treating it as a generic failure — it
     means a human needs to look, not that the call is broken.
   TARGETING SEARCH: facet (URN like urn:li:adTargetingFacet:locations), query (optional — omit for facets without typeahead like seniorities/industries)
-    Common facets: locations, titles (job titles — NOT jobTitles), seniorities, industries, functions, staffCountRanges, memberInterests, skills
+    Common facets: locations, titles (job titles — NOT jobTitles), seniorities, industries, jobFunctions (NOT functions), staffCountRanges, memberInterests, skills
   TARGETING ESTIMATE_REACH: targeting_include (array of { facet_urn, values } — SAME shape as CAMPAIGN CREATE; resolve value URNs via TARGETING SEARCH first). Optional targeting_exclude. Returns { active, total }; total is 0 when the audience is under the 300-member minimum. ALWAYS run this before CAMPAIGN CREATE to confirm reach ≥ 300.
   MEDIA UPLOAD_IMAGE: image_url (public URL). Returns image_urn.
   MEDIA UPLOAD_VIDEO: video_url (public URL). Auto-downloads, measures size, handles multipart upload. Returns video_urn. NEVER ask the user for file size.
@@ -3843,7 +3844,7 @@ emmaToolRegistry.register({
     // authorization and partial-read semantics cannot drift from ask_crm.
     const loadLeadsForUser = createAskCrmLeadLoader({
       getLeadListsForUser: (uid) => crmDb.getLeadListsForUser(uid),
-      getLeadsByListId: (listId, limit) => crmDb.getLeadsByListId(listId, limit),
+      getLeadsByListId: (listId, limit, startKey) => crmDb.getLeadsByListId(listId, limit, startKey),
       getUserById: (uid) => userDb.getUserById(uid),
       getUserByEmail: (email) => userDb.getUserByEmail(email),
       getDealsByOwner: (uid, opts) => dealDb.getDealsByOwner(uid, opts),
@@ -4071,7 +4072,7 @@ emmaToolRegistry.register({
               },
               operator: {
                 type: 'string',
-                enum: ['equals', 'not_equals', 'contains', 'starts_with', 'is_empty', 'is_not_empty', 'greater_than', 'less_than'],
+                enum: LEAD_DELETE_FILTER_OPERATORS,
                 description: 'Comparison operator'
               },
               value: {

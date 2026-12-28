@@ -260,10 +260,15 @@ export async function delegateTokenStanding(token: string): Promise<DelegateStan
     const req = { headers: { authorization: `Bearer ${token}` } } as unknown as Request;
     return (await getUserFromToken(req, { rethrowErrors: true })).user ? 'stands' : 'refused';
   } catch (error) {
-    if (error instanceof EvaluationDenied || !isLoginToken(token)) return 'refused';
+    if (isRefusal(error, token)) return 'refused';
     console.warn('[auth] a delegate token could not be checked:', (error as Error)?.message);
     return 'unchecked';
   }
+}
+
+/** Whether what `getUserFromToken` threw says no to this login. Anything else means the accounts could not be read. */
+function isRefusal(error: unknown, token: string): boolean {
+  return error instanceof EvaluationDenied || !isLoginToken(token);
 }
 
 function isLoginToken(token: string): boolean {
@@ -303,7 +308,17 @@ export function isOutsideAgentToken(decoded: UserPayload | undefined): boolean {
 }
 
 export async function authenticateToken(req: Request, res: Response, next: NextFunction) {
-  const result = await getUserFromToken(req);
+  let result: Awaited<ReturnType<typeof getUserFromToken>>;
+  try {
+    result = await getUserFromToken(req, { rethrowErrors: true });
+  } catch (error) {
+    // ENG-3889: the portal ends the session on a 401 `session_invalid`, and accounts that can't be read say nothing about the login.
+    if (!isRefusal(error, req.headers['authorization']?.split(' ')[1] ?? '')) {
+      console.error('[auth] a login could not be checked:', (error as Error)?.message);
+      return res.status(503).json({ message: 'Service temporarily unavailable' });
+    }
+    result = { user: null };
+  }
 
   if (!result.user) {
     const authHeader = req.headers['authorization'];

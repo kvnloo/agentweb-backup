@@ -5,6 +5,8 @@ import { agentModeService } from '../services/agentModeService';
 import { currentRunFunding, resolveRunFunding, withRunFunding } from '../services/funding/runFunding';
 import { resolveModelForUser } from '../services/modelRoles';
 import axios from "axios";
+import { CALLER_URL_MAX_TEXT_BYTES, fetchCallerUrlBuffer, fetchCallerUrlText } from '../utils/callerUrlFetch';
+import { DEFAULT_MAX_IMAGE_BYTES } from '../utils/ssrfGuard';
 import AWS from "aws-sdk";
 import { v4 as uuidv4 } from "uuid";
 // remark and its plugins are ES modules, will be imported dynamically
@@ -1732,13 +1734,9 @@ async function publishToWordPress(
     try {
       console.log("Uploading featured image to WordPress...");
       // Download the image
-      const imageResponse = await axios.get(imageUrl, {
-        responseType: 'arraybuffer',
-        timeout: 30000,
-      });
-
-      const imageBuffer = Buffer.from(imageResponse.data as ArrayBuffer);
-      const contentType = String(imageResponse.headers['content-type'] || 'image/png');
+      const image = await fetchCallerUrlBuffer(imageUrl, { tool: 'wordpress_image', userId, maxBytes: DEFAULT_MAX_IMAGE_BYTES });
+      const imageBuffer = image.buffer;
+      const contentType = image.contentType || 'image/png';
       const ext = contentType.includes('jpeg') || contentType.includes('jpg') ? 'jpg' : 'png';
       const filename = `blog-hero-${Date.now()}.${ext}`;
 
@@ -2165,12 +2163,7 @@ export const publishBlogDirect = async (req: AuthRequest, res: Response) => {
     }
 
     // Fetch the HTML
-    const htmlResponse = await axios.get(blogHtmlUrl, {
-      timeout: 30000,
-      responseType: 'text',
-      headers: { 'User-Agent': 'AgentWeb-Backend/1.0' },
-    });
-    const html = htmlResponse.data as string;
+    const html = await fetchCallerUrlText(blogHtmlUrl, { tool: 'publish_blog_direct', userId, maxBytes: CALLER_URL_MAX_TEXT_BYTES });
 
     // Extract title from <title> tag
     const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
