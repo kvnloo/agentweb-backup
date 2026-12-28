@@ -56,12 +56,6 @@ jest.mock('../services/senderUsageTrackerFactory', () => ({
 jest.mock('../services/resendService', () => ({ resendService: { sendEmail: jest.fn() } }));
 jest.mock('../services/emailProviderService', () => ({ getEmailProvider: jest.fn(), bootstrapEmailProviders: jest.fn().mockResolvedValue(undefined) }));
 jest.mock('../services/leadListAlertService', () => ({ leadListAlertService: { handleLeadEvent: jest.fn() } }));
-jest.mock('../services/groupEmailPendingBatchService', () => ({
-  ...jest.requireActual('../services/groupEmailPendingBatchService'),
-  getPendingBatch: jest.fn().mockResolvedValue(null),
-  upsertPendingBatch: jest.fn().mockResolvedValue(undefined),
-  deletePendingBatch: jest.fn().mockResolvedValue(undefined),
-}));
 jest.mock('../utils/s3Utils', () => ({ uploadFileToS3: jest.fn() }));
 jest.mock('../services/agentMode/linkedInDailyVolumeGate', () => ({ resolveLinkedInAccountForWrite: jest.fn() }));
 jest.mock('../services/dripSequenceDb', () => ({ dripSequenceDb: {}, SequenceNotFoundError: class extends Error {}, SequenceAuthError: class extends Error {} }));
@@ -82,6 +76,8 @@ import { emailEventsDb } from '../services/emailEventsDb';
 import { senderAddressProblem, taskCustomFromLine } from '../services/senderAddressPolicy';
 import { resendService } from '../services/resendService';
 import { settingsService } from '../services/settingsService';
+import { __setGroupEmailStoreClientForTests } from '../services/groupEmailPendingBatchService';
+import { InMemoryDynamo } from './helpers/inMemoryDynamo';
 import { senderUsageTracker } from '../services/senderUsageTrackerFactory';
 
 const app = express();
@@ -109,6 +105,7 @@ function senderConfig(senders: any[]) {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  __setGroupEmailStoreClientForTests(new (new InMemoryDynamo({ 'Dev-AW-Configs': { hash: 'userId', range: 'configId' } }).documentClient)() as any);
   for (const d of Object.keys(mockHolders)) delete mockHolders[d];
   for (const id of Object.keys(mockOthers)) delete mockOthers[id];
   mockHolder.mockImplementation(async (domain) => mockHolders[domain] ?? null);
@@ -298,9 +295,9 @@ describe.each(ROUTES)('$name', ({ path, extra }) => {
     expect((await send({ senderEmail: 'me@draft.com', senderName: 'Me' })).status).toBe(200);
     delete mockHolders['draft.com'];
     (orgDb.getOrgMembers as jest.Mock).mockResolvedValue([{ userId: 'user-f', emailDomain: 'draft.com', fathomDraftAccount: true, isActive: true }]);
-    expect((await send({ senderEmail: 'me@draft.com', senderName: 'Me' })).status).toBe(200);
+    expect((await send({ senderEmail: 'me@draft.com', senderName: 'Me', repeat: 'send' })).status).toBe(200);
     mockUser.current = { ...TENANT_A, fathomDraftAccount: true, isActive: true };
-    expect((await send({ senderEmail: 'me@tenant-a.com', senderName: 'Me' })).status).toBe(200);
+    expect((await send({ senderEmail: 'me@tenant-a.com', senderName: 'Me', repeat: 'send' })).status).toBe(200);
   });
 
   it('refuses an address written in a name even with nothing before its at-sign', async () => {
@@ -460,7 +457,7 @@ describe('who a CRM send may reach', () => {
     twin({ ...OPTED_OUT, userId: 'user-b', listId: 'list-b' }); // whose a row is comes from its list
     expect((await send(i as number, over as any)).body.sent ?? 1).toBe(1);
     twin({});
-    expect((await send(i as number, over as any)).body.sent ?? 1).toBe(1);
+    expect((await send(i as number, { ...over, repeat: 'send' } as any)).body.sent ?? 1).toBe(1); // the same email again, on purpose (ENG-3551)
     expect(resendService.sendEmail).toHaveBeenCalledTimes(2);
   });
 
@@ -476,7 +473,7 @@ describe('who a CRM send may reach', () => {
     const res = await send(GROUP);
     expect(res.body).toMatchObject({ total: 1, sent: 1, skippedDoNotContact: 2, skippedUndeliverable: 1 });
     expect((resendService.sendEmail as jest.Mock).mock.calls.map((c) => c[0].to)).toEqual(['ok@realcorp.io']);
-    expect((await send(GROUP, { includeUndeliverableEmails: ['dead@realcorp.io'] })).body.sent).toBe(2);
+    expect((await send(GROUP, { includeUndeliverableEmails: ['dead@realcorp.io'], repeat: 'send' })).body.sent).toBe(2);
   });
 
   it('a group send that fails logs no address, even when the error quotes it', async () => {
