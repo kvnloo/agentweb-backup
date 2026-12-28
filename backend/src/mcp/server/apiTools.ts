@@ -17,7 +17,7 @@ import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
 import { KB_WRITE_REQUEST_REF_MAX_CHARS, runGatedKbWrite } from './kbWriteGate';
 import { API_KEY_SCOPE_KNOWLEDGE_DELETE, API_KEY_SCOPE_KNOWLEDGE_WRITE, KNOWLEDGE_API_KEY_SCOPES } from './apiKeyScopes';
-import { sendEmmaTurn } from './emmaTurnCall';
+import { requireTurnText, sendEmmaTurn } from './emmaTurnCall';
 import { sessionForExternalAgent } from './sessionForAgent';
 import { PUBLIC_NODE_BUDGET, publicNodeCount } from './publicResponseSanitizer';
 import './adminLookupTools';
@@ -245,6 +245,8 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    // An image may come with only spaces: the route needs some text to accept it.
+    if (!args.media_urls?.length) requireTurnText('emma_send_message', 'message', args.message);
     const body: any = {
       sessionId: args.session_id,
       userMessage: args.message,
@@ -422,7 +424,8 @@ mcpToolRegistry.register({
       // Terminal means the request ended, not that all detached or continuation work did.
       completion_confirmed: run !== null && run.status !== 'running' &&
         !['detached_still_building', 'timeout_partial_media', 'timeout_partial_work'].includes(run.finishReason ?? '') &&
-        data?.pendingUserQuestion?.status !== 'awaiting' && data?.pendingWorkPlanInput?.status !== 'awaiting',
+        data?.pendingUserQuestion?.status !== 'awaiting' && data?.pendingApprovalDeck?.status !== 'awaiting' &&
+        data?.pendingWorkPlanInput?.status !== 'awaiting',
     };
     return jsonResult(context?.externalMcp ? sessionForExternalAgent(answer) : answer);
   }
@@ -3003,12 +3006,14 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
-    // ENG-3852: nothing checks the inputs of an outside agent's call before this. Clearing the list loses the page's leads, so only a stated null (or empty text) does it.
-    if (args?.lead_list_id !== null && typeof args?.lead_list_id !== 'string') {
-      exactArgs('set_landing_page_lead_list', args, ['page_id', 'lead_list_id']);
+    // ENG-3852: nothing checks the inputs of an outside agent's call before this. Clearing the list loses the page's leads, so only a stated null
+    // (or empty text) does it, and not beside an input the tool doesn't have, which may be the list the agent meant (ENG-3858).
+    // userId, sessionId and llmModel never get here: mcpServerCore takes them out of every tool's call, and none of them can be a list.
+    const leadListId = typeof args?.lead_list_id === 'string' ? args.lead_list_id.trim() || null : args?.lead_list_id;
+    if (typeof leadListId !== 'string') exactArgs('set_landing_page_lead_list', args, ['page_id', 'lead_list_id']);
+    if (leadListId !== null && typeof leadListId !== 'string') {
       throw new Error('set_landing_page_lead_list: lead_list_id is required: the id of a lead list as text, or null to remove the list from the page. Nothing was changed.');
     }
-    const leadListId = args.lead_list_id?.trim() || null;
     const data = await mcpFetch({
       method: 'PATCH', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/lead-list`, context: ctx(context),
       body: { leadListId }

@@ -59,6 +59,18 @@ describe('ENG-3563 spend in different currencies', () => {
 });
 
 describe('ENG-3563 what stays the same', () => {
+  it('reads the spend with the configured Meta API version (ENG-3793)', async () => {
+    const before = process.env.META_API_VERSION;
+    process.env.META_API_VERSION = 'v99.0';
+    try {
+      await pick({ '111': spent('30000', 'JPY'), '222': spent('5000', 'JPY') });
+    } finally {
+      if (before === undefined) delete process.env.META_API_VERSION;
+      else process.env.META_API_VERSION = before;
+    }
+    expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(['/v99.0/act_111/insights', '/v99.0/act_222/insights']);
+  });
+
   it('picks the biggest spender when the currencies match', async () => {
     await expect(pick({ '111': spent('30000', 'JPY'), '222': spent('5000', 'JPY') })).resolves.toBe('111');
   });

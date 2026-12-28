@@ -1138,6 +1138,30 @@ describe('the production wiring', () => {
       expect(mockRunReport.mock.calls[0][1]).toBe('2000'); // the ranking is read only for the account that delivered
     });
 
+    it('ENG-3926: an account that ran only last week counts in last week\'s total, and changes nothing about this week', async () => {
+      accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([metaAccount, second]);
+      mockRunReport.mockResolvedValue({ rows: [camp('Only', 100, 2)] });
+      byAccount({ '1339': [], '2000': [mrow('2026-11-10', 100, 2), mrow('2026-11-17', 100, 2)] });
+      const [alone] = (await read()) as any[];
+      byAccount({ '1339': [mrow('2026-11-10', 1000, 8)], '2000': [mrow('2026-11-10', 100, 2), mrow('2026-11-17', 100, 2)] });
+      const [w] = (await read()) as any[];
+      expect(w.ads.previous).toMatchObject({ spend: 1100, conversions: 10 });
+      expect({ ...w.ads, previous: null }).toEqual({ ...alone.ads, previous: null });
+      expect(weekInsight(alone.ads)).toContain('Spend is about the same');
+      expect(weekInsight(w.ads)).toContain('Spend is down 91%');
+    });
+
+    it('ENG-3926: a stopped account in another currency is not added, and one that counted another event leaves the event unnamed', async () => {
+      const running = { ...(META_WEEK as any).ads, currency: 'USD', conversionEvent: 'lead', previous: { spend: 100, impressions: 10, clicks: 1, conversions: 2 } };
+      const stopped = (over: object) => combinePlatformWeeks('meta', [
+        { platform: 'meta', status: 'no_delivery', lastWeek: { currency: 'USD', conversionEvent: 'purchase', totals: { spend: 50, impressions: 5, clicks: 1, conversions: 3 }, ...over } },
+        { platform: 'meta', status: 'delivered', ads: running },
+      ]) as any;
+      expect(stopped({ currency: 'EUR' }).ads).toEqual(running);
+      expect(stopped({}).ads).toMatchObject({ spend: running.spend, roas: running.roas, conversionEvent: null, previous: { spend: 150, conversions: 5 } });
+      expect(stopped({ totals: { spend: 50, impressions: 5, clicks: 1, conversions: 0 } }).ads.conversionEvent).toBe('lead');
+    });
+
     it('accounts in the same currency are added together', async () => {
       accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([metaAccount, second]);
       byAccount({ '1339': [mrow('2026-11-16', 10, 1)], '2000': [mrow('2026-11-16', 20, 2)] });

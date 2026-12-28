@@ -727,6 +727,8 @@ export async function executeLinkedInAdsWrite(
       if (v.kind === 'campaign') {
         const cp = priorState as any;
         if (v.newStartMs !== undefined) {
+          // ENG-3901: the stored end is sent along with the new start.
+          if (typeof cp.end === 'number' && cp.end <= v.newStartMs) throw new MetaToolkitRefusal('end_time must be after start_time.');
           v.params.run_schedule_start = v.newStartMs;
           if (cp.end !== undefined) v.params.run_schedule_end = cp.end;
           lines.push(`New start ${iso(v.newStartMs)}${cp.end !== undefined ? ` (end ${iso(cp.end)} kept)` : ''}.`);
@@ -791,6 +793,7 @@ export async function executeLinkedInAdsWrite(
       if (v.newStartMs !== undefined) {
         // LinkedIn replaces the whole schedule object, so the stored end is carried over unless a new one is given.
         const end = v.newEndMs ?? (typeof p.end === 'number' ? p.end : undefined);
+        if (end !== undefined && end <= v.newStartMs) throw new MetaToolkitRefusal('end_time must be after start_time.');
         v.params.run_schedule_start = v.newStartMs;
         if (end !== undefined) { v.params.run_schedule_end = end; v.expect.push({ path: 'runSchedule.end', value: end, as: 'number' }); }
         lines.push(`Schedule: starts ${iso(v.newStartMs)}${end !== undefined ? `, ends ${iso(end)}` : ', no end date'}.`);
