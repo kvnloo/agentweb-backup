@@ -5,7 +5,7 @@
  *   - every campaign that spent in the window, with spend, impressions, clicks, CTR, CPC, conversions
  *     and ROAS (the zoma_ads_report definitions, reused, not re-implemented);
  *   - CRM leads and cost per lead per campaign, from the same ENG-916 snapshot store and pure builder
- *     monitor_lead_volume uses (scoped to the caller's own account, so no admin lookup);
+ *     monitor_lead_volume uses (only rows saved under the caller or a teammate whose CRM they may read);
  *   - ad-level, demographics, placement and device breakdowns, each only when Meta returned rows;
  *   - findings that never misread a campaign: OUTCOME_ENGAGEMENT / LINK_CLICKS campaigns with no
  *     destination URL are listed as excluded (they cannot record conversions by design), and a
@@ -263,7 +263,7 @@ export interface LeadFigures {
 export interface MeasurementReportDeps extends ZomaAdsReportDeps {
   now: () => number;
   runAdsReport: (account: ConnectedAccount, accountId: string, args: any) => Promise<ZomaAdsReport>;
-  /** CRM leads for the user's own account in the window; null when there is no CRM data at all. */
+  /** CRM leads on the ad account in the window, saved under the user or a teammate; null when there is no CRM data at all. */
   getLeads: (userId: string, accountId: string, range: { since: string; until: string }) => Promise<LeadFigures | null>;
   uploadHtml: (html: string, filename: string, userId: string) => Promise<string>;
 }
@@ -691,10 +691,20 @@ export async function runZomaMeasurementReport(
   return report;
 }
 
+/** What a person reads about CRM leads that match no campaign, or undefined when there are none (ENG-3962). */
+export function unmatchedLeadsLine(r: MeasurementReport): string | undefined {
+  const n = r.unattributed_crm_leads ?? 0;
+  if (n <= 0) return undefined;
+  return n === 1
+    ? '1 CRM lead came in that matches no campaign, so it is not counted in the campaign figures.'
+    : `${n.toLocaleString('en-US')} CRM leads came in that match no campaign, so they are not counted in the campaign figures.`;
+}
+
 export function measurementSummary(r: MeasurementReport): string {
   const money = (v: number | null) => (v === null ? '—' : `${v.toFixed(2)}${r.currency ? ` ${r.currency}` : ''}`);
   const head = `Measurement report for act_${r.account_id}, ${r.date_range.since} to ${r.date_range.until}.`;
-  if (!r.campaigns.length) return `${head} No campaign spent in this window.`;
+  const unmatched = unmatchedLeadsLine(r);
+  if (!r.campaigns.length) return `${head} No campaign spent in this window.${unmatched ? ` ${unmatched}` : ''}`;
   const t = r.totals;
   const lines = [
     head,
@@ -702,6 +712,7 @@ export function measurementSummary(r: MeasurementReport): string {
       `${t.conversions} conversions${r.conversion_event ? ` (${r.conversion_event})` : ''}, ROAS ${t.roas ?? '—'}` +
       `${t.crm_leads !== null ? `, ${t.crm_leads} CRM leads (cost per lead ${money(t.cost_per_lead)})` : ''}.`,
   ];
+  if (unmatched) lines.push(unmatched);
   if (r.caveats.length) lines.push(`${r.new_account ? 'This ad account' : `${r.caveats.length} campaign${r.caveats.length === 1 ? '' : 's'}`} started delivering in the last ${NEW_DELIVERY_DAYS} days: ${NEW_DELIVERY_CAVEAT}`);
   for (const f of r.findings) lines.push(`• ${f.text}`);
   for (const e of r.excluded_from_conversion_findings) lines.push(`• Not judged on conversions: ${e.campaign_name} (${e.reason})`);
@@ -760,6 +771,7 @@ export const ZOMA_MEASUREMENT_REPORT_TEMPLATE = `<!DOCTYPE html>
   </header>
 {{caveat_section}}
   <section class="summary-grid">{{summary_tiles}}</section>
+{{unmatched_leads}}
 {{findings_section}}
 {{campaign_section}}
 {{excluded_section}}
@@ -813,12 +825,14 @@ export function renderMeasurementReportHtml(r: MeasurementReport): string {
     ? NEW_DELIVERY_CAVEAT
     : r.caveats.length ? `${NEW_DELIVERY_CAVEAT} Applies to: ${r.caveats.map((c) => c.campaign_name).join(', ')}.` : '';
   const b = r.breakdowns;
+  const unmatched = unmatchedLeadsLine(r);
   return fill(ZOMA_MEASUREMENT_REPORT_TEMPLATE, {
     report_title: esc('Meta Ads Measurement Report'),
     account_id: esc(r.account_id),
     date_range: esc(`${r.date_range.since} to ${r.date_range.until}`),
     caveat_section: caveatText ? `  <div class="caveat">${esc(caveatText)}</div>` : '',
     summary_tiles: tiles,
+    unmatched_leads: unmatched ? `  <p>${esc(unmatched)}</p>` : '',
     findings_section: r.findings.length ? `  <section><h2>Findings</h2><ul>${r.findings.map((f) => `<li>${esc(f.text)}</li>`).join('')}</ul></section>` : '',
     campaign_section: r.campaigns.length
       ? `  <section><h2>Campaign Breakdown</h2><div class="scroll"><table><thead><tr><th>Campaign</th><th>Spend</th><th>Impressions</th><th>Clicks</th><th>CTR</th><th>CPC</th><th>Conversions</th><th>ROAS</th>${showLeads ? '<th>CRM Leads</th><th>Cost / Lead</th>' : ''}</tr></thead><tbody>${campaignRows}</tbody></table></div></section>`
@@ -841,20 +855,29 @@ export function renderMeasurementReportHtml(r: MeasurementReport): string {
 
 const bareId = (id: string) => String(id ?? '').replace(/^act_/, '');
 
-/** The monitor_lead_volume data path (ENG-916 snapshots + buildLeadVolumeReport), for the caller's own account. */
+/**
+ * The monitor_lead_volume data path (ENG-916 snapshots + buildLeadVolumeReport). The cron saves an ad
+ * account's rows under ONE user, so the account's own day rows say whose they are (ENG-3962). Rows of
+ * anyone but the caller count only when the caller may read that teammate's CRM: an agency on the same
+ * ad account never gets its client's leads.
+ */
 async function defaultGetLeads(userId: string, accountId: string, range: { since: string; until: string }): Promise<LeadFigures | null> {
-  const [{ adsMetricsDb }, { buildLeadVolumeReport }] = await Promise.all([import('../services/adsMetricsDb'), import('../services/leadVolumeMonitor')]);
-  const [campaignResult, accountDayResult] = await Promise.all([
-    adsMetricsDb.getSnapshotsByUserDateRange(userId, range.since, range.until, { platform: 'meta' }),
-    adsMetricsDb.getAccountDaySnapshots(userId, range.since, range.until, { platform: 'meta' }),
-  ]);
-  // A truncated read is never presented as complete counts.
-  if (campaignResult.truncated || accountDayResult.truncated) return null;
+  const [{ ACCOUNT_DAY_SENTINEL, adsMetricsDb }, { buildLeadVolumeReport }] = await Promise.all([import('../services/adsMetricsDb'), import('../services/leadVolumeMonitor')]);
   const id = bareId(accountId);
+  const accountDays = await adsMetricsDb.getSnapshotsByCampaign('meta', id, ACCOUNT_DAY_SENTINEL, range);
+  const owners = new Set([userId]);
+  if (accountDays.rows.some((r) => r.userId !== userId)) {
+    const { getReadableOrgMemberIds } = await import('../services/crmAccessControl');
+    const readable = new Set(await getReadableOrgMemberIds(userId));
+    for (const r of accountDays.rows) if (readable.has(r.userId)) owners.add(r.userId);
+  }
+  const campaignResults = await Promise.all([...owners].map((o) => adsMetricsDb.getSnapshotsByUserDateRange(o, range.since, range.until, { platform: 'meta' })));
+  // A truncated read is never presented as complete counts.
+  if (accountDays.truncated || campaignResults.some((r) => r.truncated)) return null;
   const report = buildLeadVolumeReport({
     platform: 'meta', accountId: id, windowStart: range.since, windowEnd: range.until,
-    campaignRows: campaignResult.rows.filter((r) => bareId(r.accountId) === id),
-    accountDayRows: accountDayResult.rows.filter((r) => bareId(r.accountId) === id),
+    campaignRows: campaignResults.flatMap((r) => r.rows).filter((r) => bareId(r.accountId) === id),
+    accountDayRows: accountDays.rows.filter((r) => owners.has(r.userId)),
   });
   if (!report.campaigns.length && !report.unattributedContext.length) return null;
   return { byCampaign: new Map(report.campaigns.map((c) => [String(c.campaignId), c.totalLeads])), unattributed: report.totalUnattributedLeads };

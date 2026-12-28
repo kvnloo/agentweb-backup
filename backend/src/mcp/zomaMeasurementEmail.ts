@@ -10,6 +10,7 @@ import {
   NEW_DELIVERY_DAYS,
   industryNoteForPeople,
   plainReason,
+  unmatchedLeadsLine,
   type FindingType,
   type MeasurementReport,
 } from './zomaMeasurementReport';
@@ -77,7 +78,9 @@ export function measurementEmailBody(report: MeasurementReport): string {
   const subtitle = `<div style="margin:0 0 14px;font-size:13px;color:${C.inkSoft}">${
     report.account_id ? `Meta ad account act_${escapeHtml(report.account_id)} &middot; ` : ''
   }${escapeHtml(dateRange(report.date_range))}</div>`;
-  if (!report.campaigns?.length) return `${subtitle}<p style="${Z.paragraph}">No campaign spent in this window.</p>`;
+  const unmatchedLine = unmatchedLeadsLine(report);
+  const unmatched = unmatchedLine ? `<p style="margin:12px 0 0;font-size:14px;color:${C.inkSoft}">${escapeHtml(unmatchedLine)}</p>` : '';
+  if (!report.campaigns?.length) return `${subtitle}<p style="${Z.paragraph}">No campaign spent in this window.</p>${unmatched}`;
 
   const early = report.caveats.length
     ? block(
@@ -99,5 +102,5 @@ export function measurementEmailBody(report: MeasurementReport): string {
         .join('')
     : '';
   const spending = `<p style="margin:0 0 4px;font-size:14px;color:${C.inkSoft}">${report.campaigns.length} campaign${report.campaigns.length === 1 ? '' : 's'} spent in this period.</p>`;
-  return subtitle + spending + totalsHtml(report) + (early ? `<div style="margin-top:14px">${early}</div>` : '') + findings + excluded + industryHtml(report);
+  return subtitle + spending + totalsHtml(report) + unmatched + (early ? `<div style="margin-top:14px">${early}</div>` : '') + findings + excluded + industryHtml(report);
 }
