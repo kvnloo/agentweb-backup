@@ -33,7 +33,7 @@
 import { getJwtSecret } from '../config/jwt';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import { isMetaAdAccount } from '../services/metaTokenRefresh';
-import { applyMetaAdSetCreateRules, META_AD_SET_LOCATION_KINDS } from '../services/agentMode/metaAdSetCreateRules';
+import { applyMetaAdSetCreateRules, metaGoalInUse, META_AD_SET_LOCATION_KINDS } from '../services/agentMode/metaAdSetCreateRules';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
@@ -109,6 +109,8 @@ export interface MetaToolkitWriteDeps {
   assertCreativeOwned: (userId: string, accountId: string, creativeId: string) => Promise<void>;
   /** ENG-3129: one-click Meta reconnect link for the Page-access refusal. */
   connectLink?: (userId: string) => Promise<string>;
+  /** ENG-3956: the campaign's ad sets with their optimization goals. */
+  listAdSetGoals?: (userId: string, accountId: string, campaignId: string) => Promise<{ adSets?: any[]; complete?: boolean }>;
   /** ENG-2942: account-scoped custom conversion / pixel event reads for AD_SET CREATE. */
   conversionLookup?: (userId: string, accountId: string) => Promise<ConversionLookup>;
   spendCeilingPolicy: () => MetaSpendCeilingPolicy | null;
@@ -198,6 +200,7 @@ const defaultDeps: MetaToolkitWriteDeps = {
   readBack: async (userId, accountId, entity, id) => (await ams()).readBackMetaWriteTarget(userId, accountId, entity, id),
   readEntity: async (...a) => (await import('./metaToolkitLifecycle')).readMetaEntity(...a),
   assertCreativeOwned: async (userId, accountId, creativeId) => (await ams()).assertToolkitMetaCreativeOwned(userId, accountId, creativeId),
+  listAdSetGoals: async (userId, accountId, campaignId) => (await ams()).listMetaAdsAdSets(userId, campaignId, accountId, { fields: ['id', 'optimization_goal'] }),
   conversionLookup: async (userId, accountId) => (await ams()).toolkitMetaConversionLookup(userId, accountId),
   trackingCheck: async (userId, d) => (await ams()).toolkitMetaTrackingCheck(userId, d),
   // Zoma-token callers: the zoma state claim routes the Meta callback back to Zoma's pages.
@@ -599,6 +602,17 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
       applyMetaAdSetCreateRules(structuredClone(params), campaign);
     } catch (error) {
       throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${errorText(error)}`);
+    }
+    // ENG-3956: a list that can't be read refuses nothing; Meta still checks the create.
+    if (deps.listAdSetGoals && campaign.bid_strategy === 'LOWEST_COST_WITHOUT_CAP' && (Number(campaign.daily_budget) > 0 || Number(campaign.lifetime_budget) > 0)) {
+      const inUse = metaGoalInUse(params.optimization_goal, await deps.listAdSetGoals(userId, accountId, String(args.campaign_id)).catch(() => null));
+      if (inUse) {
+        throw new MetaToolkitRefusal(
+          `Not prepared, nothing was sent to Meta: the ad sets in campaign ${args.campaign_id} use optimization goal "${inUse}". ` +
+            `Meta takes only that goal for new ad sets there, because the campaign has its own budget and lowest cost bidding. ` +
+            `Tell the user, then use "${inUse}", or a campaign without its own budget for "${params.optimization_goal}".`,
+        );
+      }
     }
   }
   // ENG-3593: the object could be deleted. Checked after the gate, so a wrong id gets the gate's ad account message.

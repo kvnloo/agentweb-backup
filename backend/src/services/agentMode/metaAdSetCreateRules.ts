@@ -126,6 +126,12 @@ export function applyMetaAdSetCreateRules(args: any, campaign: any): { campaignH
     throw new Error('ROAS bidding (LOWEST_COST_WITH_MIN_ROAS) is not yet supported.');
   }
 
+  // ENG-3956: Meta takes a cost cap only when billed by impressions (100/2446167, validate_only on 2026-12-28).
+  // Only for a cap set on this ad set: whether Meta says the same for a cap inherited from the campaign was not tested.
+  if (args.bid_strategy === 'COST_CAP' && args.billing_event !== 'IMPRESSIONS') {
+    throw new Error(`Meta takes COST_CAP only with billing_event "IMPRESSIONS", not "${args.billing_event}".`);
+  }
+
   // Validate bid strategy compatibility with optimization goal
   const allowedStrategies = META_GOAL_BID_STRATEGY_MAP[args.optimization_goal];
   if (allowedStrategies && !allowedStrategies.includes(strategy)) {
@@ -185,4 +191,16 @@ export function applyMetaAdSetCreateRules(args: any, campaign: any): { campaignH
   }
 
   return { campaignHasBudget, sendBidStrategy, strategy };
+}
+
+/**
+ * ENG-3956: in a lowest cost campaign with its own budget, Meta takes only ad sets with the same optimization goal (100/1885760).
+ * Returns the goal the campaign's ad sets already use when `goal` is another one. Ad sets with different goals, an incomplete list
+ * or none at all return undefined: then Meta decides.
+ */
+export function metaGoalInUse(goal: unknown, listed: { adSets?: any[]; complete?: boolean } | null | undefined): string | undefined {
+  if (!Array.isArray(listed?.adSets) || !listed.complete) return undefined;
+  const goals = new Set(listed.adSets.map((adSet) => adSet?.optimization_goal));
+  const [inUse] = goals;
+  return goals.size === 1 && typeof inUse === 'string' && inUse && inUse !== goal ? inUse : undefined;
 }
