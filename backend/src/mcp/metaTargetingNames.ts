@@ -6,7 +6,11 @@ type MetaGet = (path: string, params: Record<string, string>) => Promise<any>;
 
 /** More places than this (zip code lists can hold thousands) are counted, not named. */
 const MAX_PLACES = 200;
-const DETAIL_LISTS_WITHOUT_NAMES = ['custom_audiences', 'excluded_custom_audiences', 'connections', 'excluded_connections', 'friends_of_connections'];
+/** Meta's detailed targeting lists. Any other list of ids (audiences, publisher lists, a field Meta adds later) gets no line rather than a wrong one. */
+const DETAIL_LISTS = [
+  'interests', 'behaviors', 'life_events', 'industries', 'income', 'net_worth', 'family_statuses', 'user_adclusters', 'work_employers', 'work_positions',
+  'education_schools', 'education_majors', 'home_ownership', 'home_type', 'home_value', 'household_composition', 'generation', 'moms', 'office_type', 'politics', 'ethnic_affinity',
+];
 
 /** Geo lists by name, only entries with a key: {cities: ["2478130"]}. */
 function placeKeys(geo: any): Record<string, string[]> {
@@ -16,7 +20,7 @@ function placeKeys(geo: any): Record<string, string[]> {
 
 /** Ids of interests, behaviors and the like in one or more {interests: [{id}], behaviors: [{id}]} specs. */
 const detailIds = (specs: any[]): string[] => [...new Set(specs.flatMap((spec) => (spec && typeof spec === 'object' ? Object.entries(spec) : []))
-  .flatMap(([list, items]) => (Array.isArray(items) && !DETAIL_LISTS_WITHOUT_NAMES.includes(list) ? items : []))
+  .flatMap(([list, items]) => (Array.isArray(items) && DETAIL_LISTS.includes(list) ? items : []))
   .map((x) => String(x?.id ?? x)).filter((id) => /^\d{6,}$/.test(id)))];
 
 const oneLine = (parts: unknown[]) => [...new Set(parts.filter(Boolean).map((p) => String(p).replace(/\s+/g, ' ').trim()))].join(', ');

@@ -45,6 +45,13 @@ describe('metaTargetingNameLines', () => {
     expect(get).toHaveBeenCalledWith('act_111/targetingvalidation', { id_list: '["6003306084421","6071631541183"]' });
   });
 
+  it.each(['excluded_dynamic_audience_ids', 'dynamic_audience_ids', 'excluded_publisher_list_ids', 'custom_audiences', 'a_list_meta_adds_later'])(
+    'does not show the ids in %s as interests', async (list) => {
+      const get = meta();
+      expect(await names({ [list]: ['1234567890123'], interests: [{ id: '6003306084421' }] }, get)).toEqual(['- Interests and other details: Yoga (fitness) (6003306084421)']);
+      expect(get).toHaveBeenCalledWith('act_111/targetingvalidation', { id_list: '["6003306084421"]' });
+    });
+
   it('asks nothing when no id needs a name, and only counts a very long list', async () => {
     const get = meta();
     expect(await names({ geo_locations: { countries: ['US'] }, custom_audiences: [{ id: '1234567890' }] }, get)).toEqual([]);
