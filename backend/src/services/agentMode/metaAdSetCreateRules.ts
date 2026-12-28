@@ -1,7 +1,7 @@
 import { META_GOAL_BID_STRATEGY_MAP, META_GOAL_BILLING_MAP, META_OBJ_GOAL_MAP } from '../../utils/metaConstants';
 
 /** The kinds of place Meta takes as an ad set's only location. The create and the update check both use this list (ENG-3952). */
-export const META_AD_SET_LOCATION_KINDS = ['countries', 'country_groups', 'regions', 'cities', 'zips', 'geo_markets', 'custom_locations', 'places'];
+export const META_AD_SET_LOCATION_KINDS = ['countries', 'country_groups', 'regions', 'cities', 'zips', 'geo_markets', 'custom_locations', 'places', 'neighborhoods', 'subcities', 'medium_geo_areas'];
 
 /**
  * ENG-3950: the rules a new Meta ad set must pass, taken as they were from createMetaAdsAdSet. The create runs them, and Zoma runs

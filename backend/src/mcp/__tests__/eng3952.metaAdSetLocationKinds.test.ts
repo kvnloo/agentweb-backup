@@ -32,6 +32,9 @@ describe('ENG-3952 locations of a Meta ad set', () => {
     ['a media market', { geo_markets: [{ key: 'COMSCORE_MARKET:2001' }] }],
     ['a place', { places: [{ key: '1', radius: 5, distance_unit: 'mile' }] }],
     ['a country group', { country_groups: ['europe'] }],
+    ['a neighborhood', { neighborhoods: [{ key: '2504843' }] }],
+    ['a part of a city', { subcities: [{ key: '2719007' }] }],
+    ['a county', { medium_geo_areas: [{ key: '2791478' }] }],
     ['a country beside an empty list', { countries: ['US'], geo_markets: [] }],
   ])('previews %s, on a new ad set and on a change', async (_what, geo) => {
     expect(await create(geo)).toMatchObject({ status: 'PREVIEW' });
