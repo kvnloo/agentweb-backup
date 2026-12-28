@@ -7,7 +7,7 @@ import { publishWithdrawnMidFlight } from '../../utils/scheduledPublishConsentGu
 
 const text = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 const object = (value: any): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value);
-const failed = (error: string, extra: object = {}) => jsonResult({ status: 'failed', published: false, url: null, error, ...extra });
+const failed = (error: string, extra: object = {}) => ({ ...jsonResult({ status: 'failed', published: false, url: null, error, ...extra }), isError: true });
 const select = (args: any, keys: string[]) => Object.fromEntries(keys.filter(key => args?.[key] !== undefined).map(key => [key, args[key]]));
 const DEEP_RESEARCH_REFUSAL = 'deep_research is not available in this tool: the research alone can take longer than this call can wait. '
   + 'Run perform_deep_research first, then call this tool again with its report as researchContext. Nothing was created or published.';
@@ -207,7 +207,7 @@ mcpToolRegistry.register({
       }
     } catch (error) {
       // ENG-3837: a refused request is thrown. The plan exists by now, so say so: an agent that isn't told makes a second one.
-      return { ...failed((error as Error).message, { plan_id: planId, phase_id: foundPhaseId, plan: plan?.data }), isError: true };
+      return failed((error as Error).message, { plan_id: planId, phase_id: foundPhaseId, plan: plan?.data });
     }
     return jsonResult({ plan_id: planId, plan: plan.data });
   },
@@ -246,6 +246,8 @@ mcpToolRegistry.register({
     for (const [source, target] of Object.entries({ next_run_time: 'nextRunTime', timezone: 'timezone', email_notifications: 'emailNotifications', required_function_calls: 'requiredFunctionCalls', variable_values: 'variableValues' })) {
       if (args[source] !== undefined) body[target] = args[source];
     }
+    // ENG-3892: the route takes a bare [] for "not set" and emails the caller, so an empty list has to say that it is meant (as in manage_scheduled_chat).
+    if (Array.isArray(args.email_notifications) && args.email_notifications.length === 0) body.emailNotificationsOptOut = true;
     const schedule: any = await mcpFetch({ method: 'POST', path: '/api/agent-mode/scheduled-chats', context: ctx(context), body });
     if (!text(schedule?.scheduleId)) return failed('Schedule creation did not return a schedule ID.', { result: schedule });
     return jsonResult({ ...schedule, schedule_id: schedule.scheduleId });

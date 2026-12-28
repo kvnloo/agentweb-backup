@@ -173,7 +173,7 @@ describe.each([[TENANT_A], [TENANT_B]])('tenant %s: deleting the other tenant\'s
     for (const id of memoryIds(other)) {
       for (const tool of ['delete_memory', 'delete_org_memory']) {
         const out = await caller.call(tool, { memoryId: id });
-        expect(out.isError).toBe(false);
+        expect(out.isError).toBe(true);
         expect(out.json).toMatchObject({ success: false });
         expect(out.json.message).toMatch(/not found; nothing was deleted/);
         for (const text of [...memoryText(other), ...markers(other)]) expect(out.text).not.toContain(text);
