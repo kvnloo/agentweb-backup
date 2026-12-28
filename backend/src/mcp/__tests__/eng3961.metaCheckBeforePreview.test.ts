@@ -29,7 +29,7 @@ const deps = () => ({
     awaitingUserConfirmation: true, summary: `${action} ${entity_type}`, metaWriteDispatch: { entity_type, action, account_id, campaign_id, ad_set_id, ad_id, params },
   }),
   dispatch: jest.fn(async () => ({ result: { success: true, message: 'created' }, createdId: '999' })),
-  createCheck: (u: string, d: any) => service.toolkitMetaCreateCheck(u, d),
+  metaCheck: (u: string, d: any) => service.toolkitMetaCheck(u, d),
   readBack: async (_u: string, _a: string, entity: string, id: string) => (entity === 'CAMPAIGN' ? { id, name: 'C', status: 'PAUSED', objective: 'OUTCOME_TRAFFIC' } : { id, status: 'PAUSED' }),
   assertCreativeOwned: async () => undefined,
   spendCeilingPolicy: () => null,
@@ -96,13 +96,12 @@ describe('ENG-3961 Meta checks a create before the preview', () => {
     expect(posts()[0].params).toEqual(check);
   });
 
-  it('does not check again on the confirm, nor an update', async () => {
+  it('does not check again on the confirm', async () => {
     const d = deps();
     const { preview_token } = await executeMetaToolkitWrite('u1', call(CREATES[1][2]), d) as any;
     sent = [];
     await executeMetaToolkitWrite('u1', { ...call(CREATES[1][2]), confirm: true, preview_token }, d);
     expect(d.dispatch).toHaveBeenCalledTimes(1);
-    expect(await executeMetaToolkitWrite('u1', { entity_type: 'CAMPAIGN', action: 'UPDATE', account_id: '111', campaign_id: '10', params: { name: 'D' } }, deps())).toMatchObject({ status: 'PREVIEW' });
     expect(posts()).toEqual([]);
   });
 

@@ -18,7 +18,7 @@ import { enforceEvaluationTool, isEvaluationUser, shouldOfferEvaluationWorkspace
 import { restrictionRefusal, ToolRestrictionDenied, SHARE_VISITOR_SCHEDULE_PROFILE, scheduleProvenanceUnverifiableRefusal, isSensitiveToolCall, isSensitiveInVisitorScheduleCall, isServerSideBrowserCodeTool, browserCallTouchesServerFiles, sensitiveActionScheduleRefusal, scheduleContentEditTarget, isSensitiveWholeTool, isFullControlGatedWholeTool, isRefusedByScheduleBlockList, sensitiveActionRefusal, sensitiveActionUnverifiableRefusal, normalizeRestrictionClaim, type RestrictionProfileId } from './toolRestrictionProfiles';
 import { readScheduleProvenance, SCHEDULE_WRITE_TOOL_NAMES } from '../utils/scheduleProvenance';
 import { normalizeEmailList } from '../utils/validation';
-import { describeMetaError, isMetaOutcomeUnknown, metaErrorFields, rethrownMetaError } from '../utils/metaErrorDetail';
+import { describeMetaError, isMetaOutcomeUnknown, metaErrorFields, rethrownMetaError, metaFailureReason } from '../utils/metaErrorDetail';
 import { metaErrorForLog, metaReadRefusal } from '../utils/metaReadErrorClass';
 import { applyEvaluationWorkspaceListing } from './agentMode/evaluationWorkspaceListing';
 import { sandboxAwarePollDelayMs } from './agentMode/sandboxPolling';
@@ -13780,7 +13780,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         error: 'SPEND_CAP_UNCONFIRMED',
       });
     } catch (error: any) {
-      if (error.isMetaAuthError) throw error;
+      if (error.isMetaAuthError || error.isMetaCheckAccepted) throw error;
       console.error('AgentMode: Error updating Meta ad campaign:', metaErrorForLog(error));
       return {
         success: false,
@@ -13838,7 +13838,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         ...verdict,
       };
     } catch (error: any) {
-      if (error.isMetaAuthError) throw error;
+      if (error.isMetaAuthError || error.isMetaCheckAccepted) throw error;
       console.error('AgentMode: Error updating Meta ad set:', metaErrorForLog(error));
       return {
         success: false,
@@ -13969,7 +13969,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
         message: `Ad updated successfully`
       };
     } catch (error: any) {
-      if (error.isMetaAuthError) throw error;
+      if (error.isMetaAuthError || error.isMetaCheckAccepted) throw error;
       console.error('AgentMode: Error updating Meta ad:', metaErrorForLog(error));
       return {
         success: false,
@@ -16090,24 +16090,33 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
   }
 
   /**
-   * ENG-3961: lets Meta check the create an approval would send (validate_only, nothing is created) and returns the
-   * failed result when Meta calls the request invalid. Undefined when Meta accepts it, or gave no clear answer.
-   * Calls the create itself, not dispatchAuthorizedMetaWrite, so a check uses none of the rate shaper's write slots.
+   * ENG-3961, ENG-3964: lets Meta check the create or edit an approval would send (validate_only, nothing is applied) and
+   * returns the failed result when Meta calls the request invalid. Undefined when Meta accepts it, or gave no clear answer.
+   * Calls the write itself, not dispatchAuthorizedMetaWrite, so a check uses none of the rate shaper's write slots.
    */
-  public async toolkitMetaCreateCheck(
+  public async toolkitMetaCheck(
     userId: string,
-    dispatch: { entity_type: string; account_id: string; resolvedAccountId?: string; campaign_id?: string; ad_set_id?: string; params: any },
+    dispatch: { entity_type: string; action: string; account_id: string; resolvedAccountId?: string; campaign_id?: string; ad_set_id?: string; ad_id?: string; params: any },
   ): Promise<MetaApiResult | undefined> {
+    const { entity_type: entity, campaign_id, ad_set_id, ad_id } = dispatch;
     const account_id = dispatch.resolvedAccountId || dispatch.account_id;
     // A copy: the create fills in defaults on what it gets.
     const params = structuredClone(dispatch.params ?? {});
+    const editId = dispatch.action !== 'UPDATE' ? undefined : String((entity === 'CAMPAIGN' ? campaign_id : entity === 'AD_SET' ? ad_set_id : ad_id) ?? '');
+    const write = (): Promise<any> => {
+      if (editId !== undefined) {
+        return entity === 'CAMPAIGN' ? this.updateMetaAdsCampaign(userId, editId, params, account_id)
+          : entity === 'AD_SET' ? this.updateMetaAdsAdSet(userId, editId, params, account_id)
+            : this.updateMetaAdsAd(userId, editId, params, account_id);
+      }
+      return entity === 'CAMPAIGN' ? this.createMetaAdsCampaign(userId, { ...params, account_id })
+        : entity === 'AD_SET' ? this.createMetaAdsAdSet(userId, { ...params, account_id, campaign_id })
+          : this.createMetaAdsAd(userId, { ...params, account_id, adset_id: ad_set_id });
+    };
     try {
       // Its own backoff state: a rate limit on the check must not become the answer of the whole preview, nor the check count as a change.
-      const result = await withMetaToolkitBackoff(true, undefined, () => metaService.checkOnly<any>(() =>
-        dispatch.entity_type === 'CAMPAIGN' ? this.createMetaAdsCampaign(userId, { ...params, account_id })
-          : dispatch.entity_type === 'AD_SET' ? this.createMetaAdsAdSet(userId, { ...params, account_id, campaign_id: dispatch.campaign_id })
-            : this.createMetaAdsAd(userId, { ...params, account_id, adset_id: dispatch.ad_set_id })));
-      return result?.details?.classification === 'VALIDATION_ERROR' ? result : undefined;
+      const result = await withMetaToolkitBackoff(true, undefined, () => metaService.checkOnly<any>(write, editId));
+      return metaFailureReason(result).errorCode === 'meta_100' ? result : undefined;
     } catch {
       return undefined;
     }
