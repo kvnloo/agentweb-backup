@@ -94,6 +94,10 @@ verify_setup:
     marks only when that answer is code 190 with error_subcode 458, 460, 463 or 467. A twin rule
     {"error":"190"} sent no error_subcode (run 3519), so read the twin's body first. If you can't produce
     these answers, report the check as something you couldn't test, not as a problem in the app.
+    Google Ads requests: the app reads its developer token from AWS Secrets Manager (dev/AgentWeb/Google/Ads)
+    before it sends or logs any Google Ads request. Here that read fails, so neither the request nor its
+    "[GoogleAds] callApi request" log line ever appears (probably run 3851). Report a check on what the app
+    sends to Google Ads as something you couldn't test, not as a problem in the app.
     Budget cuts from a Databricks client: a budget change gets an approval_code, not an approval link, only when the
     app can read a current budget of the same field and the new one is not above it. Without a current budget
     the change counts as one that can raise spend, so it gets the link. In run 3501 the twin's campaign "Spring
