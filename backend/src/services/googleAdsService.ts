@@ -1801,7 +1801,7 @@ export class GoogleAdsService {
 
   // ── Location search ───────────────────────────────────────────────────────
 
-  async searchLocations(userId: string, customerId: string, query: string, locale: string = 'en'): Promise<{ id: string; name: string; countryCode: string; targetType: string }[]> {
+  async searchLocations(userId: string, customerId: string, query: string, locale: string = 'en'): Promise<{ id: string; name: string; canonicalName?: string; countryCode: string; targetType: string }[]> {
     const { accessToken, loginCustomerId } = await this.getAccountCredentials(userId, customerId);
     const secrets = await getGoogleAdsCredentials();
     let response;
@@ -1823,6 +1823,8 @@ export class GoogleAdsService {
     return (responseData.geoTargetConstantSuggestions || []).map((s: any) => ({
       id: String(s.geoTargetConstant.id),
       name: s.geoTargetConstant.name,
+      // ENG-3936: with state and country ("Springfield,Missouri,United States"). Without it, cities of the same name look the same.
+      canonicalName: s.geoTargetConstant.canonicalName,
       countryCode: s.geoTargetConstant.countryCode,
       targetType: s.geoTargetConstant.targetType,
     }));

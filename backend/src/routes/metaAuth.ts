@@ -4,6 +4,7 @@ import { authenticateToken } from '../middleware/auth';
 import { getMetaFlowConfig, MetaFlowType } from '../config/integrations';
 import { createAccount } from '../services/connectedAccountsDb';
 import { redactAccountSecrets, redactAccountsSecrets } from '../utils/accountSecretRedaction';
+import { metaErrorForLog } from '../utils/metaReadErrorClass';
 import { getJwtSecret } from '../config/jwt';
 import { buildMetaConnectUrl, readMetaStateRoute } from '../services/metaConnectUrl';
 import {
@@ -140,7 +141,7 @@ router.post('/finalize', authenticateToken, async (req: any, res) => {
         return res.json({ success: true, ...result });
 
     } catch (error: any) {
-        console.error('[Meta Finalize] Error:', error);
+        console.error('[Meta Finalize] Error:', metaErrorForLog(error));
         res.status(500).json({ error: 'Failed to finalize Meta OAuth' });
     }
 });
@@ -178,7 +179,7 @@ router.post('/connect-ad-accounts', authenticateToken, async (req: any, res) => 
         if (error instanceof MetaTokenSessionError) {
             return res.status(400).json({ error: 'Invalid or expired token session' });
         }
-        console.error('[Meta Connect Ad Accounts] Error:', error);
+        console.error('[Meta Connect Ad Accounts] Error:', metaErrorForLog(error));
         res.status(500).json({ error: 'Failed to connect Meta ad accounts' });
     }
 });
@@ -225,7 +226,7 @@ router.post('/connect-instagram', authenticateToken, async (req: any, res) => {
         res.json({ success: true, connectedAccount: redactAccountSecrets(account) });
 
     } catch (error: any) {
-        console.error('[Meta Connect Instagram] Error:', error);
+        console.error('[Meta Connect Instagram] Error:', metaErrorForLog(error));
         res.status(500).json({ error: 'Failed to connect Instagram account' });
     }
 });
