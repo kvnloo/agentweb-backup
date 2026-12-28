@@ -1,0 +1,3 @@
+## ENG-3944: An archive, delete or copy that Meta answers with an error without a message gets a clear answer (2026-12-28)
+
+Meta's SDK error has no message when Meta's answer has none, for example HTTP 408 with an empty body. Zoma then answered "Cannot read properties of undefined", did not read the status back and recorded nothing, although the change may have gone through. With an empty message it said Meta had accepted a change that Meta refused. Now such an error is treated like one with a message: refused is `FAILED`, unclear is `UNCONFIRMED`, and an archive or delete that did apply is confirmed by the read-back. Pause, budget and create (`metaToolkitWrites.ts`) already had a fallback text.

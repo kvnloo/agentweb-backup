@@ -277,7 +277,8 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
     else if (action === 'DELETE') await deps.remove(userId, accountId, entity, id);
     else copied = await deps.copy(userId, accountId, entity, id, opts);
   } catch (error) {
-    applyError = redactMetaToken(error instanceof Error ? error.message : String(error));
+    // ENG-3944: Meta's SDK error has no message when the answer has none; an empty applyError would read as success below.
+    applyError = redactMetaToken(String((error instanceof Error ? error.message : error) || 'Meta request failed'));
     // A 5xx or 408 is not a refusal: the copy may exist, and a retry would make a second one (ENG-3515).
     metaRefused = !isMetaOutcomeUnknown(error);
     reason = unansweredChangeReason(error);
