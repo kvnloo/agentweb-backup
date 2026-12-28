@@ -25,7 +25,9 @@ import crypto from 'crypto';
 import { getJwtSecret } from '../config/jwt';
 import { accountFlag } from '../services/journeyProductBackfill';
 import { getMcpUsageByUser, hasZomaFunnelRow, recordZomaBillingFunnel, type McpUserUsage } from '../services/mcpUsageEventsService';
+import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import type { ZomaUserRecord } from '../services/zomaScoreboard';
+import { withLinkedInRequestTimeout } from '../services/linkedInRequestTimeout';
 import { getBackendUrl } from './oauth/authChallenge';
 import { ZOMA_PAL, zomaLeadClassification } from './zomaAdsExperience';
 import { linkedInAdsToolkitEnabled } from './zomaToolDefinitions';
@@ -156,11 +158,17 @@ export interface ZomaAdsWeek extends WeekTotals {
   notIncluded?: number;
 }
 
+/** The 7 days before, of an ad account that did not deliver in the last 7. */
+export type LastWeekOnly = Pick<ZomaAdsWeek, 'currency' | 'conversionEvent'> & { totals: WeekTotals };
+
 /** What the report can say about one connected ad platform. */
 export type PlatformWeek =
   | { platform: AdPlatform; status: 'delivered'; ads: ZomaAdsWeek }
-  /** `notIncluded`: usable accounts that were not checked (beyond the per-platform limit). */
-  | { platform: AdPlatform; status: 'no_delivery'; notIncluded?: number }
+  /**
+   * `notIncluded`: usable accounts that were not checked (beyond the per-platform limit).
+   * `lastWeek`: one account that delivered only the week before, for the comparison of its platform (ENG-3926).
+   */
+  | { platform: AdPlatform; status: 'no_delivery'; notIncluded?: number; lastWeek?: LastWeekOnly }
   | { platform: AdPlatform; status: 'unreadable' }
   /** Connected, but this email cannot report the platform's numbers yet (X Ads). */
   | { platform: AdPlatform; status: 'not_reported' };
@@ -595,7 +603,7 @@ export interface ZomaWeeklyReportDeps {
   listUsers: () => Promise<ZomaUserRecord[]>;
   /**
    * A fresh, consistent read of the account right before the send: where to send and whether they opted out.
-   * `undefined` when the account cannot be resolved (deleted, tombstoned, index lagging): then nobody is emailed.
+   * `undefined` when the account cannot be resolved (deleted, tombstoned, index lagging) or is frozen: then nobody is emailed.
    */
   freshRecipient: (userId: string) => Promise<{ email: string; optedOut: boolean } | undefined>;
   hasClaimed: (userId: string, week: string) => Promise<boolean>;
@@ -797,6 +805,13 @@ export function weekFromDaily(
   };
 }
 
+/** The answer for an account without delivery this week; it keeps last week's totals when that week had delivery. */
+function noDelivery(platform: AdPlatform, rows: DailyInputRow[], win: AdsWindows, base: Pick<ZomaAdsWeek, 'currency' | 'conversionEvent'>): PlatformWeek {
+  const totals = emptyTotals();
+  for (const r of rows) if (r.date >= win.prevSince && r.date <= win.prevUntil) addInto(totals, r);
+  return totals.spend > 0 || totals.impressions > 0 ? { platform, status: 'no_delivery', lastWeek: { ...base, totals } } : { platform, status: 'no_delivery' };
+}
+
 const sumTotals = (x: WeekTotals, y: WeekTotals): WeekTotals => ({
   spend: x.spend + y.spend, impressions: x.impressions + y.impressions, clicks: x.clicks + y.clicks, conversions: x.conversions + y.conversions,
 });
@@ -820,6 +835,16 @@ export function mergeAdsWeeks(a: ZomaAdsWeek, b: ZomaAdsWeek): ZomaAdsWeek {
 }
 
 /**
+ * ENG-3926: an account that stopped still belongs to last week's total, or the change against last week is wrong. This
+ * week's numbers stay as they are. As in mergeAdsWeeks, conversions of two different events have no common name.
+ */
+function addLastWeek(ads: ZomaAdsWeek, stopped: LastWeekOnly): ZomaAdsWeek {
+  if (!ads.previous || (stopped.currency ?? '') !== (ads.currency ?? '')) return ads;
+  const sameEvent = stopped.totals.conversions === 0 || stopped.conversionEvent === ads.conversionEvent;
+  return { ...ads, previous: sumTotals(ads.previous, stopped.totals), conversionEvent: sameEvent ? ads.conversionEvent : null };
+}
+
+/**
  * One platform's answer from all of its ad accounts that were read. "No delivery" only when every account was read and
  * none delivered; accounts in the same currency are added together (the currency with most accounts is shown); accounts
  * that are not in the numbers are counted.
@@ -838,7 +863,8 @@ export function combinePlatformWeeks(platform: AdPlatform, results: PlatformWeek
   for (const ads of delivered) groups.set(ads.currency ?? '', [...(groups.get(ads.currency ?? '') ?? []), ads]);
   // Currencies cannot be compared, so the group with the most accounts wins (a tie goes to the one listed first).
   const biggest = [...groups.values()].sort((x, y) => y.length - x.length)[0];
-  const merged = biggest.reduce((acc, w) => mergeAdsWeeks(acc, w));
+  const stopped = results.flatMap((r) => (r.status === 'no_delivery' && r.lastWeek ? [r.lastWeek] : []));
+  const merged = stopped.reduce(addLastWeek, biggest.reduce((acc, w) => mergeAdsWeeks(acc, w)));
   const notIncluded = delivered.length - biggest.length + unreadable + skipped;
   return { platform, status: 'delivered', ads: notIncluded > 0 ? { ...merged, notIncluded } : merged };
 }
@@ -857,7 +883,7 @@ async function metaWeek(account: any, accountId: string, win: AdsWindows): Promi
   const daily = await runZomaAdsDaily(account, accountId, { since: win.prevSince, until: win.until });
   const base = { currency: daily.currency, conversionEvent: daily.conversion_event };
   const week = weekFromDaily(daily.rows, win, { ...base, topCampaigns: [] });
-  if (!week) return { platform: 'meta', status: 'no_delivery' };
+  if (!week) return noDelivery('meta', daily.rows, win, base);
   // Campaign ranking is a bonus: if it cannot be read the rest of the report still goes out.
   try {
     const report = await runZomaAdsReport(account, accountId, { level: 'campaign', since: win.since, until: win.until, ...(daily.conversion_event ? { conversion_event: daily.conversion_event } : {}) });
@@ -884,8 +910,9 @@ async function googleWeek(userId: string, customerId: string, win: AdsWindows): 
     daily.push({ date, spend: num(m.costMicros ?? m.cost_micros) / 1_000_000, impressions: num(m.impressions), clicks: num(m.clicks), conversions: num(m.conversions) });
     currency = currency ?? r?.customer?.currencyCode ?? r?.customer?.currency_code;
   }
-  const week = weekFromDaily(daily, win, { currency, conversionEvent: null, topCampaigns: [] });
-  if (!week) return { platform: 'google_ads', status: 'no_delivery' };
+  const base = { currency, conversionEvent: null };
+  const week = weekFromDaily(daily, win, { ...base, topCampaigns: [] });
+  if (!week) return noDelivery('google_ads', daily, win, base);
   try {
     const camps: any[] = await googleAdsService.queryReporting(
       userId,
@@ -948,8 +975,10 @@ async function linkedInWeek(ownerUserId: string, account: any, accountId: string
   const elements = linkedInElements(r.data);
   const cfg: any = account?.config;
   const currency = typeof cfg?.currency === 'string' && cfg.currency.trim() ? cfg.currency.trim().toUpperCase() : undefined;
-  const week = weekFromDaily(linkedInDailyRows(elements), win, { currency, conversionEvent: null, topCampaigns: [] });
-  if (!week) return { platform: 'linkedin_ads', status: 'no_delivery' };
+  const daily = linkedInDailyRows(elements);
+  const base = { currency, conversionEvent: null };
+  const week = weekFromDaily(daily, win, { ...base, topCampaigns: [] });
+  if (!week) return noDelivery('linkedin_ads', daily, win, base);
   // Campaign ranking is a bonus, as for Meta and Google: if it cannot be read the rest of the report still goes out.
   try {
     const { listCampaigns } = await import('../services/linkedInAdsService');
@@ -958,8 +987,9 @@ async function linkedInWeek(ownerUserId: string, account: any, accountId: string
     const campElements = linkedInElements(camp.data);
     let names: any[] = [];
     if (campElements.length) {
-      const list = await listCampaigns(accessToken, accountId);
-      if (list.success) names = list.data?.elements ?? [];
+      // ENG-3924: the default list leaves out ended and canceled campaigns. Read on their own, so a refusal costs only their names.
+      const lists = await Promise.all([listCampaigns(accessToken, accountId), listCampaigns(accessToken, accountId, { status: 'COMPLETED,CANCELED' })]);
+      names = lists.flatMap((list) => (list.success ? list.data?.elements ?? [] : []));
     }
     week.topCampaigns = linkedInTopCampaigns(campElements, names);
   } catch (error) {
@@ -998,6 +1028,21 @@ export function linkedInTopCampaigns(elements: any[], campaigns: any[]): TopCamp
   return topThree([...byId.values()]);
 }
 
+/**
+ * ENG-3626: the email sends the reader of an unreadable account to zoma_status, which offers a reconnect only for a marked
+ * connection. So a read that failed because the login is gone marks it, by the same rules as a failed tool call. Never throws.
+ */
+async function noteLoginGone(platform: AdPlatform, error: unknown, userId: string, account: ConnectedAccount & { userId?: string }): Promise<void> {
+  if (platform === 'google_ads') {
+    // Asks Google about this row's own login: the failed read may have used another saved copy of the same ad account.
+    await (await import('./googleAdsLogin')).assertGoogleLoginAlive(userId, account, { accessError: (message) => new Error(message) }).catch(() => undefined);
+  }
+  else if (platform === 'meta') await (await import('./metaLogin')).noteMetaLoginGone(error, userId, async () => account);
+  else if (platform === 'linkedin_ads' && (error as { loginGone?: boolean } | null)?.loginGone) {
+    await (await import('./linkedInAdsToolkitGateway')).markLinkedInLoginGone(String(account.userId ?? userId), account);
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Production wiring
 // ---------------------------------------------------------------------------------------------
@@ -1019,6 +1064,7 @@ export const defaultZomaWeeklyReportDeps: ZomaWeeklyReportDeps = {
   async freshRecipient(userId) {
     const { userDb } = await import('../services/db');
     const user = await userDb.getUserByIdConsistent(userId);
+    if (user?.isActive === false) return undefined; // ENG-3625: frozen
     return user?.email ? { email: user.email, optedOut: !!user.zomaWeeklyReportOptOutAt } : undefined;
   },
   hasClaimed: (userId, week) => hasZomaFunnelRow(userId, 'weekly_report_claimed', claimKey(userId, week)),
@@ -1054,21 +1100,24 @@ export const defaultZomaWeeklyReportDeps: ZomaWeeklyReportDeps = {
         try {
           results.push(await run(t.account, t.id));
         } catch (error) {
+          await noteLoginGone(platform, error, userId, t.account);
           // Transient: let the next hourly tick try again, until the window's last tick.
           if (!opts.final && !isPermanentReadError(error)) throw error;
           console.error(`[zoma-weekly-report] ${platform} read failed:`, error instanceof Error ? error.message : error);
           results.push({ platform, status: 'unreadable' });
         }
       }
-      // Expired accounts could not be read; usable ones beyond the limit were simply not checked.
-      weeks.push(combinePlatformWeeks(platform, results, { unreadable: connected.length - usable.length, skipped: unique.length - targets.length }));
+      // Expired accounts could not be read, unless another copy of the same ad account has a working login (ENG-3806).
+      const lost = new Set(connected.filter((a) => !usable.includes(a)).map((a) => provider.accountIds(a)[0] ?? a).filter((id) => typeof id !== 'string' || !seen.has(id)));
+      // Usable ones beyond the limit were simply not checked.
+      weeks.push(combinePlatformWeeks(platform, results, { unreadable: lost.size, skipped: unique.length - targets.length }));
     };
     await read('meta', META_PROVIDER, (a, id) => metaWeek(a, id, win));
     // The Google toolkit is dark until its flag is on: no Google section (and no "run zoma_status" advice) before then.
     if (googleToolkitEnabled()) await read('google_ads', GOOGLE_ADS_PROVIDER as typeof META_PROVIDER, (_a, id) => googleWeek(userId, id, win));
     // LinkedIn is read whatever the Zoma LinkedIn toolkit flag says: the account may have been connected in AgentWeb,
     // and reporting only needs the stored r_ads_reporting connection. An org-shared account refreshes on its owner.
-    await read('linkedin_ads', LINKEDIN_ADS_PROVIDER as typeof META_PROVIDER, (a, id) => linkedInWeek(String(a?.userId ?? userId), a, id, win));
+    await read('linkedin_ads', LINKEDIN_ADS_PROVIDER as typeof META_PROVIDER, (a, id) => withLinkedInRequestTimeout(() => linkedInWeek(String(a?.userId ?? userId), a, id, win)));
     // X Ads has no weekly reader yet: name it, so a connected X account never reads as "no ad account is connected".
     if (accounts.some((a) => X_ADS_PROVIDER.isAdAccount(a))) weeks.push({ platform: 'x_ads', status: 'not_reported' });
     return weeks;

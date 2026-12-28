@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { INTEGRATION_CONFIG } from '../config/integrations';
 import { MetaInstagramAccount } from '../types/meta';
+import { metaErrorForLog, redactMetaToken } from '../utils/metaReadErrorClass';
 import { PublishConsentWithdrawn, isPublishConsentWithdrawn } from '../utils/publishConsentWithdrawn';
 
 export interface CarouselItem {
@@ -28,11 +29,11 @@ export class InstagramService {
         if (isPublishConsentWithdrawn(error)) throw error;
 
         console.error(`[InstagramServiceError] Context: ${context || 'Unknown'}`);
-        console.error(error?.response?.data || error?.message || error);
+        console.error(metaErrorForLog(error?.response?.data || error?.message || error));
 
         if (error.response) {
             const status = error.response.status;
-            const message = error.response.data?.error?.message || error.message;
+            const message = redactMetaToken(String(error.response.data?.error?.message || error.message));
 
             if (status === 401 || status === 190) {
                 throw new Error('Instagram access token expired or invalid');

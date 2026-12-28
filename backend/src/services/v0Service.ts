@@ -2306,7 +2306,7 @@ async function addPageToExistingRepo(
       .update({
         TableName: TABLE_NAME,
         Key: { id },
-        UpdateExpression: "SET #status = :status, updatedAt = :updatedAt",
+        UpdateExpression: "SET #status = :status, updatedAt = :updatedAt REMOVE errorMessage",
         ExpressionAttributeNames: { "#status": "status" },
         ExpressionAttributeValues: {
           ":status": "deploying",
@@ -3017,7 +3017,9 @@ async function addPageToExistingRepo(
         UpdateExpression:
           "SET #status = :status, updatedAt = :updatedAt, githubRepoUrl = :repoUrl, vercelProjectId = :vercelId" +
           (pixelLeadEventVerified !== undefined ? ", pixelLeadEventVerified = :pixelLeadEventVerified" : "") +
-          (bridgeOutVerified !== undefined ? ", bridgeOutVerified = :bridgeOutVerified" : ""),
+          (bridgeOutVerified !== undefined ? ", bridgeOutVerified = :bridgeOutVerified" : "") +
+          // The stuck-build janitor can mark a slow build failed while it is still running (ENG-3888).
+          " REMOVE errorMessage",
         ExpressionAttributeNames: { "#status": "status" },
         ExpressionAttributeValues: {
           ":status": "deployed",
@@ -3863,7 +3865,8 @@ export async function deployLandingPage(
           "googleAdsTrackingInstalled = :googleAdsTrackingInstalled, updatedAt = :updatedAt" +
           (metaPixelId ? ", metaPixelId = :metaPixelId, metaAdAccountId = :metaAdAccountId" : "") +
           (pixelLeadEventVerified !== undefined ? ", pixelLeadEventVerified = :pixelLeadEventVerified" : "") +
-          (bridgeOutVerified !== undefined ? ", bridgeOutVerified = :bridgeOutVerified" : ""),
+          (bridgeOutVerified !== undefined ? ", bridgeOutVerified = :bridgeOutVerified" : "") +
+          " REMOVE errorMessage",
         ExpressionAttributeNames: { "#status": "status" },
         ExpressionAttributeValues: {
           ":status": "deploying",
@@ -3878,6 +3881,8 @@ export async function deployLandingPage(
         },
       })
       .promise();
+    // The reason of an earlier attempt must not travel with this one, in the record or in the answer (ENG-3888).
+    delete record.errorMessage;
 
     // Step 4: Create Vercel project linked to the GitHub repo
     console.log(`[V0 SERVICE] Step 4: Creating Vercel project linked to ${repoFullName}`);
@@ -3897,7 +3902,9 @@ export async function deployLandingPage(
       ":updatedAt": now,
     };
 
-    if (buildError) {
+    if (finalStatus === "deployed") {
+      updateExpression += " REMOVE errorMessage";
+    } else if (buildError) {
       updateExpression += ", errorMessage = :error";
       exprValues[":error"] = buildError;
     }

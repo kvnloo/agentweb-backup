@@ -20,9 +20,9 @@
  */
 import { ZOMA_BODY_FONT, ZOMA_COLORS, ZOMA_DISPLAY_FONT, ZOMA_MARK_SVG } from '../services/zomaBrandKit';
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
-import { kpiOfConversionEvent, optionalString, runZomaAdsReport, validDate, type ZomaAdsReport, type ZomaAdsReportDeps } from './zomaAdsReport';
-import { BENCHMARK_NA, type BenchmarkFigure, compareCpa } from './zomaIndustryBenchmark';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
+import { EVERY_CAMPAIGN_STATUS, kpiOfConversionEvent, optionalString, runZomaAdsReport, validDate, type ZomaAdsReport, type ZomaAdsReportDeps } from './zomaAdsReport';
+import { BENCHMARK_NA, type BenchmarkFigure, compareCpa, creativeLinks } from './zomaIndustryBenchmark';
 import {
   BENCHMARK_INDUSTRIES,
   type BenchmarkIndustry,
@@ -124,8 +124,12 @@ type Preset = keyof typeof PRESET_DAYS;
 const MAX_SPAN_DAYS = 92;
 const MAX_PAGES = 10;
 const TOP_ADS = 10;
-/** Objectives that are not built to produce conversions unless they send people somewhere. */
-const NON_CONVERSION_OBJECTIVES = new Set(['OUTCOME_ENGAGEMENT', 'LINK_CLICKS', 'POST_ENGAGEMENT', 'PAGE_LIKES']);
+/** Objectives that are not built to produce conversions, current and older names (ENG-3809): never judged on them. */
+const NON_CONVERSION_OBJECTIVES = new Set([
+  'OUTCOME_ENGAGEMENT', 'POST_ENGAGEMENT', 'PAGE_LIKES', 'OUTCOME_TRAFFIC', 'LINK_CLICKS', 'OUTCOME_AWARENESS', 'BRAND_AWARENESS', 'REACH', 'VIDEO_VIEWS',
+]);
+/** ENG-3923: Meta leaves these out of a list unless the filter names them. They can still have spent in the window. */
+const GONE_STATUSES = ['ARCHIVED', 'DELETED'];
 const EXCLUSION_OBJECTIVES = new Set(['OUTCOME_ENGAGEMENT', 'LINK_CLICKS']);
 
 export const ZOMA_MEASUREMENT_REPORT_DEFINITION = {
@@ -244,6 +248,7 @@ export interface MeasurementReport {
 export interface CampaignMeta {
   id: string;
   name?: string;
+  effective_status?: string;
   objective?: string;
   start_time?: string;
   created_time?: string;
@@ -309,14 +314,17 @@ const round = (v: number, places = 2) => Math.round(v * 10 ** places) / 10 ** pl
 
 /**
  * Findings, exclusions and caveats from campaign rows. Deterministic; facts only.
- *  - excluded: OUTCOME_ENGAGEMENT / LINK_CLICKS campaigns with no destination URL (never a conversion failure).
+ *  - excluded: a campaign whose objective and start date could not be read (it may be new, or not built for conversions).
+ *  - excluded: OUTCOME_ENGAGEMENT / LINK_CLICKS campaigns with no destination URL (never a conversion failure), or one that couldn't be checked.
  *  - new-delivery campaigns (or every campaign, on a new account) get the caveat and nothing else.
+ *  - a campaign whose objective is not built for conversions gets no finding, also when it has a destination.
  *  - no_conversions: an established campaign that spent with zero of the report's conversion event.
  *  - lowest / highest cost per conversion: needs two established campaigns with at least one whole conversion each.
+ *    Not said when that campaign is archived or deleted: its budget can't be raised or moved.
  */
 export function measurementFindings(
   campaigns: MeasurementCampaign[],
-  opts: { conversionEvent: string | null; newAccount: boolean; withDestination: Set<string> | null; currency?: string },
+  opts: { conversionEvent: string | null; newAccount: boolean; withDestination: Set<string> | null; uncheckedDestination?: Set<string>; withoutDetails?: Set<string>; gone?: Set<string>; currency?: string },
 ): { findings: MeasurementFinding[]; excluded: ExcludedCampaign[]; caveats: MeasurementCaveat[] } {
   const excluded: ExcludedCampaign[] = [];
   const caveats: MeasurementCaveat[] = [];
@@ -324,12 +332,20 @@ export function measurementFindings(
   if (opts.newAccount) caveats.push({ scope: 'account', text: NEW_DELIVERY_CAVEAT });
   const eligible: MeasurementCampaign[] = [];
   for (const c of campaigns) {
+    if (opts.withoutDetails?.has(c.campaign_id)) {
+      excluded.push({
+        campaign_id: c.campaign_id,
+        campaign_name: c.campaign_name,
+        reason: 'Its objective and start date could not be checked: not judged on conversions.',
+      });
+      continue;
+    }
     const objective = String(c.objective ?? '').toUpperCase();
     if (EXCLUSION_OBJECTIVES.has(objective) && !(opts.withDestination?.has(c.campaign_id))) {
       excluded.push({
         campaign_id: c.campaign_id,
         campaign_name: c.campaign_name,
-        reason: opts.withDestination
+        reason: opts.withDestination && !opts.uncheckedDestination?.has(c.campaign_id)
           ? `${objective} campaign with no destination URL: it records zero conversions by design, so that is not a failure.`
           : `${objective} campaign whose destination URL could not be checked: not judged on conversions.`,
       });
@@ -339,7 +355,7 @@ export function measurementFindings(
       caveats.push({ scope: 'campaign', campaign_id: c.campaign_id, campaign_name: c.campaign_name, text: NEW_DELIVERY_CAVEAT });
       continue;
     }
-    if (opts.newAccount) continue;
+    if (opts.newAccount || NON_CONVERSION_OBJECTIVES.has(objective)) continue;
     eligible.push(c);
   }
   if (opts.newAccount) return { findings, excluded, caveats };
@@ -348,8 +364,7 @@ export function measurementFindings(
   const money = (n: number) => `${n.toFixed(2)}${opts.currency ? ` ${opts.currency}` : ''}`;
   if (event) {
     for (const c of eligible) {
-      // Engagement-type campaigns that DO have a destination still are not built for this event: say nothing.
-      if (c.spend > 0 && c.conversions === 0 && !NON_CONVERSION_OBJECTIVES.has(String(c.objective ?? '').toUpperCase())) {
+      if (c.spend > 0 && c.conversions === 0) {
         findings.push({
           type: 'no_conversions',
           campaign_id: c.campaign_id,
@@ -364,9 +379,9 @@ export function measurementFindings(
       const lo = priced[0];
       const hi = priced[priced.length - 1];
       if (round(lo.cost) !== round(hi.cost)) {
-        findings.push({ type: 'lowest_cost_per_conversion', campaign_id: lo.c.campaign_id, campaign_name: lo.c.campaign_name, recommendation: 'scale',
+        if (!opts.gone?.has(lo.c.campaign_id)) findings.push({ type: 'lowest_cost_per_conversion', campaign_id: lo.c.campaign_id, campaign_name: lo.c.campaign_name, recommendation: 'scale',
           text: `${lo.c.campaign_name} had the lowest cost per conversion (${money(lo.cost)}): a candidate for more budget.` });
-        findings.push({ type: 'highest_cost_per_conversion', campaign_id: hi.c.campaign_id, campaign_name: hi.c.campaign_name, recommendation: 'review_or_pause',
+        if (!opts.gone?.has(hi.c.campaign_id)) findings.push({ type: 'highest_cost_per_conversion', campaign_id: hi.c.campaign_id, campaign_name: hi.c.campaign_name, recommendation: 'review_or_pause',
           text: `${hi.c.campaign_name} had the highest cost per conversion (${money(hi.cost)}): review it, and consider pausing it or moving its budget.` });
       }
     }
@@ -437,15 +452,7 @@ export function measurementIndustryBenchmark(input: {
 
 /** A destination is a real http(s) URL off Facebook/Instagram (a link back to the Page is not one). */
 export function creativeDestination(creative: any): string | null {
-  const candidates = [
-    creative?.object_story_spec?.link_data?.link,
-    creative?.object_story_spec?.video_data?.call_to_action?.value?.link,
-    creative?.object_story_spec?.link_data?.call_to_action?.value?.link,
-    creative?.link_url,
-    creative?.object_url,
-    ...(Array.isArray(creative?.asset_feed_spec?.link_urls) ? creative.asset_feed_spec.link_urls.map((l: any) => l?.website_url) : []),
-  ];
-  for (const raw of candidates) {
+  for (const raw of creativeLinks(creative)) {
     if (typeof raw !== 'string') continue;
     try {
       const u = new URL(raw);
@@ -459,6 +466,24 @@ export function creativeDestination(creative: any): string | null {
   return null;
 }
 
+/**
+ * Campaigns with a destination, and campaigns whose destination can't be told: Meta listed no ad,
+ * or an ad whose creative doesn't say what it links to (made from an existing post).
+ */
+export function campaignDestinations(ids: string[], ads: any[]): { withDestination: Set<string>; unchecked: Set<string> } {
+  const withDestination = new Set<string>();
+  const seen = new Set<string>();
+  const unclear = new Set<string>();
+  for (const ad of ads) {
+    const id = String(ad?.campaign_id);
+    const c = ad?.creative;
+    seen.add(id);
+    if (creativeDestination(c)) withDestination.add(id);
+    else if (!c?.asset_feed_spec && !creativeLinks(c).some(Boolean) && !Object.keys(c?.object_story_spec ?? {}).some((k) => k.endsWith('_data'))) unclear.add(id);
+  }
+  return { withDestination, unchecked: new Set(ids.filter((id) => !withDestination.has(id) && (!seen.has(id) || unclear.has(id)))) };
+}
+
 // ---------------------------------------------------------------------------------------------
 // Graph reads (each optional section fails soft: no rows -> no section)
 // ---------------------------------------------------------------------------------------------
@@ -470,17 +495,25 @@ const num = (v: unknown) => {
 const actionCount = (list: unknown, type: string | null) =>
   type && Array.isArray(list) ? list.filter((x: any) => x?.action_type === type).reduce((s: number, x: any) => s + num(x?.value), 0) : 0;
 
+async function graphRead(deps: ZomaAdsReportDeps, url: string): Promise<any> {
+  const res = await deps.fetch(url, { signal: AbortSignal.timeout(20000) });
+  const body = await res.json();
+  if (!res.ok || body?.error) throw new Error(`Meta read failed (${body?.error?.message ?? `HTTP ${res.status}`})`);
+  return body;
+}
+
+const graphUrl = (deps: ZomaAdsReportDeps, path: string, params: Record<string, string>, token: string) =>
+  `${deps.graphBaseUrl.replace(/\/+$/, '')}/${path}?${new URLSearchParams({ ...params, access_token: token }).toString()}`;
+
+/** Every page of a list. An answer without a list is a failed read, never an empty or complete one (ENG-3569). */
 async function graphAll(deps: ZomaAdsReportDeps, path: string, params: Record<string, string>, token: string): Promise<any[]> {
-  const qs = new URLSearchParams({ ...params, access_token: token });
-  let url: string | undefined = `${deps.graphBaseUrl.replace(/\/+$/, '')}/${path}?${qs.toString()}`;
+  let url: string | undefined = graphUrl(deps, path, params, token);
   const out: any[] = [];
   for (let page = 0; url; page++) {
     if (page >= MAX_PAGES) throw new Error(`more than ${MAX_PAGES} pages`);
-    const res = await deps.fetch(url, { signal: AbortSignal.timeout(20000) });
-    const body = await res.json();
-    if (!res.ok || body?.error) throw new Error(`Meta read failed (${body?.error?.message ?? `HTTP ${res.status}`})`);
-    if (Array.isArray(body?.data)) out.push(...body.data);
-    else return [body];
+    const body = await graphRead(deps, url);
+    if (!Array.isArray(body?.data)) throw new Error('Meta answered without a list');
+    out.push(...body.data.filter((r: unknown) => r !== null && typeof r === 'object'));
     url = typeof body?.paging?.next === 'string' ? body.paging.next : undefined;
   }
   return out;
@@ -514,6 +547,9 @@ export async function buildZomaMeasurementReport(
   args: unknown,
   deps: MeasurementReportDeps = defaultMeasurementReportDeps(),
 ): Promise<MeasurementReport> {
+  // ENG-3742: `time_range` or `campaign_ids` was ignored, so the report covered 30 days or every campaign.
+  const unused = unusedArgs(args, ['limit', ...Object.keys(ZOMA_MEASUREMENT_REPORT_DEFINITION.inputSchema.properties)]);
+  if (unused.length) throw new MetaToolkitRefusal(`${ZOMA_MEASUREMENT_REPORT_TOOL} does not accept: ${unused.slice(0, 5).join(', ')}.`);
   const nowMs = deps.now();
   const range = measurementRange(args, nowMs);
   const industry = measurementIndustry(args);
@@ -531,22 +567,31 @@ export async function buildZomaMeasurementReport(
   const [campaignMeta, accountMeta, destinations, leads, adRows, demo, placement, device] = await Promise.all([
     ids.length
       ? optional('campaign details', () => graphAll(deps, `act_${accountId}/campaigns`, {
-        fields: 'id,name,objective,start_time,created_time',
-        filtering: JSON.stringify([{ field: 'id', operator: 'IN', value: ids }]),
+        fields: 'id,name,effective_status,objective,start_time,created_time',
+        filtering: JSON.stringify([
+          { field: 'id', operator: 'IN', value: ids },
+          { field: 'effective_status', operator: 'IN', value: EVERY_CAMPAIGN_STATUS },
+        ]),
         limit: '500',
       }, token) as Promise<CampaignMeta[]>)
       : Promise.resolve([] as CampaignMeta[]),
-    optional('account details', () => graphAll(deps, `act_${accountId}`, { fields: 'created_time' }, token)),
+    optional('account details', () => graphRead(deps, graphUrl(deps, `act_${accountId}`, { fields: 'created_time' }, token))),
     ids.length
       ? optional('ad destinations', async () => {
-        const rows = await graphAll(deps, `act_${accountId}/ads`, {
+        const readAds = (...more: object[]) => graphAll(deps, `act_${accountId}/ads`, {
           fields: 'campaign_id,creative{link_url,object_url,object_story_spec,asset_feed_spec}',
-          filtering: JSON.stringify([{ field: 'campaign.id', operator: 'IN', value: ids }]),
+          filtering: JSON.stringify([{ field: 'campaign.id', operator: 'IN', value: ids }, ...more]),
           limit: '200',
         }, token);
-        return new Set(rows.filter((r) => creativeDestination(r?.creative)).map((r) => String(r.campaign_id)));
+        const [ads, gone] = await Promise.all([
+          readAds(),
+          optional('archived ads', () => readAds({ field: 'effective_status', operator: 'IN', value: GONE_STATUSES })),
+        ]);
+        const found = campaignDestinations(ids, [...ads, ...(gone ?? [])]);
+        // Without the archived ads, a campaign with no destination so far may still have one.
+        return gone ? found : { ...found, unchecked: new Set(ids) };
       })
-      : Promise.resolve(new Set<string>()),
+      : Promise.resolve(campaignDestinations([], [])),
     optional('CRM leads', () => deps.getLeads(userId, accountId, range)),
     spending.length ? optional('ad-level', () => insights({ level: 'ad', fields: 'ad_id,ad_name,campaign_id,spend,impressions,clicks,actions' })) : Promise.resolve(undefined),
     spending.length ? optional('demographics', () => insights({ level: 'account', breakdowns: 'age,gender', fields: 'spend,impressions,clicks' })) : Promise.resolve(undefined),
@@ -555,7 +600,7 @@ export async function buildZomaMeasurementReport(
   ]);
 
   const metaById = new Map((campaignMeta ?? []).map((c) => [String(c.id), c]));
-  const newAccount = startedRecently(accountMeta?.[0]?.created_time, nowMs);
+  const newAccount = startedRecently(accountMeta?.created_time, nowMs);
   const campaigns: MeasurementCampaign[] = spending.map((r) => {
     const meta = metaById.get(String(r.campaign_id));
     const startedAt = meta?.start_time ?? meta?.created_time;
@@ -580,7 +625,10 @@ export async function buildZomaMeasurementReport(
   const { findings, excluded, caveats } = measurementFindings(campaigns, {
     conversionEvent: ads.conversion_event,
     newAccount,
-    withDestination: destinations ?? null,
+    withDestination: destinations?.withDestination ?? null,
+    uncheckedDestination: destinations?.unchecked,
+    withoutDetails: new Set(campaigns.filter((c) => !c.objective || Number.isNaN(Date.parse(c.started_at ?? ''))).map((c) => c.campaign_id)),
+    gone: new Set((campaignMeta ?? []).filter((c) => GONE_STATUSES.includes(String(c.effective_status))).map((c) => String(c.id))),
     currency: ads.currency,
   });
 

@@ -15,7 +15,7 @@ const REPORT_MS = 30_000;
 const MAX_PAGES = 5;
 const PAGE_SIZE = 1000;
 const GOOGLE = 'https://googleads.googleapis.com/v24';
-const META = 'https://graph.facebook.com/v25.0';
+const META = `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}`;
 const LINKEDIN = 'https://api.linkedin.com/rest';
 type Page = { rows: unknown[]; next?: string; partial?: boolean };
 type Slice = { status: 'complete' | 'partial'; rows: Row[]; error?: string };
@@ -111,7 +111,7 @@ export async function readAccount(channel: Channel, account: ConnectedAccountWit
     try {
       const result = await axios.request({ url, method, params, data, timeout: TIMEOUT_MS, signal: abort.signal,
         // Rest.li syntax stays literal; encode the validated URN leaf exactly once.
-        ...(channel === 'linkedin' ? { paramsSerializer: { serialize: (values: Record<string, unknown>) =>
+        ...(channel === 'linkedin' ? { paramsSerializer: { serialize: (values: object) =>
           Object.entries(values).map(([key, value]) => `${encodeURIComponent(key)}=${key === 'accounts'
             ? `List(${encodeURIComponent(`urn:li:sponsoredAccount:${id}`)})`
             : key === 'dateRange' ? String(value) : encodeURIComponent(String(value))}`).join('&') } } : {}),

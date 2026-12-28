@@ -304,6 +304,19 @@ test('tool list reads are counted at most once a minute, and a made-up trail hea
   assert.deepEqual(out, { reads: 1, surface: 'mcp', page: 'mcp:tools/list', leaked: false });
 });
 
+test('a tool list read carries the name of the program that asked, never the rest of its user agent, and no name for a browser', () => {
+  const read = (userAgent) => runSignups(`
+    const sent = [];
+    globalThis.fetch = async (url, opts) => { sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e)); return reply(200); };
+    toolListRead({ 'user-agent': ${JSON.stringify(userAgent)} });
+    await signup('after-read');
+    const reads = sent.filter((r) => r.type === 'doc.read');
+    out({ reads: reads.length, client: reads[0]?.data.mcp_client ?? null, leaked: /2\\.1\\.354|secret-device|Mozilla/.test(JSON.stringify(sent)) });
+  `);
+  assert.deepEqual(read('claude-code/2.1.354 (cli; secret-device)'), { reads: 1, client: 'claude-code', leaked: false });
+  assert.deepEqual(read('Mozilla/5.0 (X11; Linux x86_64; secret-device)'), { reads: 1, client: null, leaked: false });
+});
+
 test('a tool list read is written to the log only where there is a connection key', () => {
   const script = `
     const fs = (await import('node:fs')).default;
@@ -510,4 +523,33 @@ test('a full day of the most keys we allow is written and sent whole: the kit qu
     out({ sent: ids.size });
   `, KEYS);
   assert.equal(out.sent, 900);
+});
+
+test('the real kit takes and sends tool totals, units, a milestone, an ended subscription and the AI product, with no account id in them', () => {
+  const out = runSignups(`
+    const m = await import(process.env.ADAPTER_URL);
+    const sent = [];
+    globalThis.fetch = async (url, opts) => { sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e)); return reply(200); };
+    m.recordDailyKeyUsage({ accountId: 'acct-1', keyId: 'conn_' + 'a'.repeat(40), day: '2025-12-31', calls: 7, units: 5 });
+    m.recordDailyToolUsage({ tool: 'meta_ads_read', day: '2025-12-31', calls: 7, failed: 2 });
+    await m.finishDailyKeyUsage();
+    await m.recordMilestone({ accountId: 'acct-1', name: 'first_report_run' });
+    await m.recordMilestone({ accountId: 'acct-1', name: 'first_report_run' });
+    const ended = { accountId: 'acct-1', subscriptionId: 'sub_1AbC', monthlyAmount: 5000, currency: 'usd', livemode: true };
+    await m.subscriptionEnded(ended);
+    await m.subscriptionEnded(ended);
+    await m.deliverSignups([{ accountId: 'acct-2', createdAt: new Date().toISOString(), path: 'mcp', aiSource: 'chatgpt' }]);
+    await new Promise((r) => setTimeout(r, 300));
+    const page = m.pageRead({ kind: 'agent', page: '/api/meta-toolkit/skill.md', headers: {} });
+    const of = (type) => [...new Map(sent.filter((r) => r.type === type).map((r) => [r.event_id, r.data])).values()];
+    out({ usage: of('usage.daily'), tool: of('tool.daily'), milestone: of('milestone.reached'), ended: of('subscription.ended'), from: of('signup.created').map((d) => d.ai_from), leaks: JSON.stringify(sent).includes('acct-'), page });
+  `, { ...KEYS, ADAPTER_URL: new URL('../src/aim-signup.mjs', import.meta.url).href });
+  assert.deepEqual(out.usage, [{ day: '2025-12-31', calls: 7, units: 5 }]);
+  assert.deepEqual(out.tool, [{ tool: 'meta_ads_read', day: '2025-12-31', calls: 7, failed: 2 }]);
+  assert.deepEqual(out.milestone, [{ name: 'first_report_run' }]);
+  assert.equal(out.ended.length, 1);
+  assert.equal(out.ended[0].monthly_amount, 5000);
+  assert.deepEqual(out.from, ['chatgpt']);
+  assert.equal(out.leaks, false);
+  assert.match(out.page, /aim_code: aim1\./);
 });

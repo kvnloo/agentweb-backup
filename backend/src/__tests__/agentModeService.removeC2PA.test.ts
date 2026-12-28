@@ -8,6 +8,7 @@ import * as s3Utils from '../utils/s3Utils';
 jest.mock('../services/imageGeneration');
 jest.mock('../utils/s3Utils');
 jest.mock('axios');
+jest.mock('../utils/callerUrlFetch', () => require('./helpers/callerUrlFetchAxiosBridge').callerUrlFetchViaAxiosMock());
 
 describe('AgentModeService - remove_c2pa_from_image function', () => {
   let agentModeService: AgentModeService;

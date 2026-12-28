@@ -998,6 +998,7 @@ router.get("/generated", async (req, res: Response) => {
         healResults.forEach((result, idx) => {
           if (result.status === "fulfilled" && result.value.status === "deployed") {
             stalePages[idx].status = "deployed";
+            delete stalePages[idx].errorMessage; // getDeploymentStatus removed it from the record too (ENG-3888)
           }
         });
       } catch {
@@ -2294,11 +2295,13 @@ router.post("/generated/:id/revert-publish", async (req, res: Response) => {
     }
 
     void emitLanderLifecycle("publish_reverted", { pageId: page.id, userId: (req as unknown as AuthenticatedRequest).user?.userId, channel: landerChannelFromRequest(req) });
+    const liveUrl = await resolveLandingPageLiveUrl(page);
     res.json({
       success: true,
       reverted_to_sha: lastPublish.preMergeSha,
+      live_url: liveUrl,
       deployed_url: page.deployedUrl,
-      message: `Reverted the last publish. Your site at ${page.deployedUrl} will update shortly.`,
+      message: `Reverted the last publish. Your site at ${liveUrl} will update shortly.`,
     });
   } catch (error: any) {
     const ghStatus = error.response?.status;

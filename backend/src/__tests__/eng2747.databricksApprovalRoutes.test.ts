@@ -68,6 +68,9 @@ async function openAndSignIn(app: express.Express, d: string) {
   return { state, cookies };
 }
 
+/** Changes one character near the end. Not the last one: part of it can be unused bits, and the link stays valid. */
+const altered = (link: string) => `${link.slice(0, -5)}${link.at(-5) === 'A' ? 'B' : 'A'}${link.slice(-4)}`;
+
 describe('Databricks approval routes', () => {
   // Each test is its own visitor for the per-minute route limit (one approval takes 3 requests; the limit is 20).
   let clock = Date.now();
@@ -199,6 +202,6 @@ describe('Databricks approval routes', () => {
     const { app, d } = setup();
     const res = await request(app).post('/api/zoma/approve/decision').type('form').send({ d, s: `${Math.floor(NOW / 1000) + 600}.forged`, decision: 'approve' }).expect(400);
     expect(res.text).not.toMatch(/ZA-[0-9A-Z]{5}-[0-9A-Z]{5}/);
-    await request(app).get('/api/zoma/approve').query({ d: `${d.slice(0, -2)}AA` }).expect(400);
+    await request(app).get('/api/zoma/approve').query({ d: altered(d) }).expect(400);
   });
 });
