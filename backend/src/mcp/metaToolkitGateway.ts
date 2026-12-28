@@ -15,7 +15,7 @@
 import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, metaGraphCode, redactMetaToken } from '../utils/metaReadErrorClass';
 import { noteMetaLoginGone } from './metaLogin';
 import { describeMetaError, metaErrorFields, metaFailureReason, noAnswerInReadResult, noAnswerReason, readableReadFailure } from '../utils/metaErrorDetail';
-import { META_LIMITED_STATUS, metaToolkitLimit, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
+import { META_LIMITED_STATUS, metaToolkitLimit, metaToolkitWriteSent, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
 import { agentApiKeyService } from '../services/agentApiKeyService';
 import { mcpOAuthService } from './oauth/oauthService';
 import {
@@ -23,9 +23,10 @@ import {
   type ConnectedAccount,
 } from '../services/connectedAccountsDb';
 import { recordMcpToolFailed, recordMcpToolRefused, recordMcpToolUse, recordMcpWriteExecuted, type McpAuthMethod } from '../services/mcpUsageEventsService';
-import { failedCallReason, previewMismatchReason, unconfirmedReason } from './zomaWriteGuard';
+import { failedCallReason, previewFingerprint, previewMismatchReason, rememberTokenOutcome, replayTokenOutcome, unconfirmedReason, withTokenUse } from './zomaWriteGuard';
 import { assertMetaToolkitV1Call, executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
 import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall, withMetaReadIds } from './zomaSplitAdsTools';
+import { pagedCreativeList } from './metaToolkitCreativeList';
 import { isSignalsRead } from './metaToolkitSignals';
 import { RateLimiter } from '../middleware/rateLimiter';
 import { effectiveApiKeyScopes, findScopeDenial } from './server/apiKeyScopes';
@@ -66,7 +67,7 @@ import { isCatalogGatedTool, zomaUnavailableToolMessage } from './zomaUnavailabl
 import { isMissingCatalogPermission, META_CATALOG_STATE, metaCatalogReconnectMessage, metaCatalogsOfferedTo } from './zomaCatalogAccess';
 import { noteProductUse, zomaMilestone } from '../services/journeyMilestones';
 import { zomaWriteKindFor } from '../services/zomaWriteKind';
-import { isZomaAdsReportTool, runZomaAdsReport } from './zomaAdsReport';
+import { isZomaAdsReportTool, noteCampaignsNotInAccount, runZomaAdsReport } from './zomaAdsReport';
 import { isZomaIndustryBenchmarkTool, runZomaIndustryBenchmark } from './zomaIndustryBenchmark';
 import { isZomaMeasurementReportTool, measurementReportsEnabledForUserId, runZomaMeasurementReport } from './zomaMeasurementReport';
 import {
@@ -91,6 +92,13 @@ const TOOLKIT_PRODUCT = 'zoma' as const;
 function journeyAfterCall(userId: string, event: 'first_read' | 'first_write', props: Record<string, unknown>) {
   void zomaMilestone(userId, event, { emit: 'if_advanced', props: { product: TOOLKIT_PRODUCT, ...props } });
 }
+
+/**
+ * A change was sent to Meta: the call made such a request, and the result, or one item of a bulk result, carries a read-back
+ * verdict. The verdict alone is not enough: an ARCHIVE stopped at the read before it is UNCONFIRMED too.
+ */
+const reachedMeta = (result: any): boolean =>
+  metaToolkitWriteSent() && [result, ...(Array.isArray(result?.results) ? result.results : [])].some((write) => typeof write?.verification === 'string');
 
 /** Says on an executed write (or each write of a bulk result) that it is missing from usage. Reads and previews are left alone. */
 function markWriteNotRecorded(result: any): void {
@@ -140,6 +148,8 @@ export interface MetaToolkitGatewayDeps {
   validateZomaToken?: (raw: string) => Promise<{ userId: string; tokenId: string } | null>;
   listAccounts: (userId: string) => Promise<ConnectedAccount[]>;
   execute: typeof executeMetaToolkitCall;
+  /** ENG-3760: the answer of each confirmed change per preview token, until the token expires. */
+  confirmedChanges?: Map<string, { exp: number; outcome: any; call?: string }>;
   recordUsage: typeof recordMcpToolUse;
   /** Databricks "Approve makes the change": where a preview awaiting approval is kept; defaults to AW-ZomaDeviceAuth. */
   approvalStore?: () => ZomaApprovalStore;
@@ -433,7 +443,7 @@ class AccountSpendUnknown extends Error {}
 async function defaultAccountSpend(account: ConnectedAccount, accountId: string): Promise<number | AccountSpend> {
   const token = (account.config as any)?.access_token;
   if (!token) return 0;
-  const url = `https://graph.facebook.com/v21.0/act_${accountId}/insights?fields=spend,account_currency&date_preset=last_30d&access_token=${encodeURIComponent(token)}`;
+  const url = `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}/act_${accountId}/insights?fields=spend,account_currency&date_preset=last_30d&access_token=${encodeURIComponent(token)}`;
   let res: Response;
   let body: any;
   try {
@@ -590,9 +600,21 @@ export async function handleAuthenticatedMetaToolkitCall(
     const link = await (deps.catalogReconnectLink ?? defaultCatalogReconnectLink)(caller.userId).catch(() => undefined);
     return new MetaToolkitRefusal(metaCatalogReconnectMessage(link));
   };
+  // ENG-3760: a client that lost the answer sends the same confirm again. It gets that answer before any tool runs, because
+  // a tool looks at the current state first and would answer "already archived" or "campaign already in a study".
+  // Only the same login repeating the same call gets it; anything else goes to the tool and its token check.
+  const confirmed = (deps.confirmedChanges ??= new Map());
+  const given = request.args?.confirm === true ? request.args.preview_token : undefined;
+  const token = typeof given === 'string' ? given : undefined;
+  const call = token && previewFingerprint({ caller, toolName: request.toolName, args: request.args });
+  if (token && confirmed.get(token)?.call === call) {
+    const replay = replayTokenOutcome(confirmed, token, deps.now());
+    if (replay) return replay;
+  }
   const audit = { recorded: false };
   try {
-    let result: any = await runAuthenticatedMetaToolkitCall(caller, request, deps, audit);
+    const ran = await withTokenUse<any>(() => runAuthenticatedMetaToolkitCall(caller, request, deps, audit));
+    let result = ran.result;
     // Databricks stage 2: a preview of a change that can raise spend carries the link where the user approves it.
     if (caller.databricksOrigin && needsDatabricksApproval(request.toolName, request.args)) {
       const executesOnApprove = await keepForApproval(caller, request.toolName, request.args, result, deps);
@@ -604,7 +626,14 @@ export async function handleAuthenticatedMetaToolkitCall(
       throw await reconnectRefusal();
     }
     // The change review (sealed into approval_url above) and the cannot-raise-spend mark are Zoma's own; no agent receives them.
-    return withoutPreviewInternals(result);
+    const answer: any = withoutPreviewInternals(result);
+    // Only a change that was sent has a verdict. A refused one is not kept: once its cause is solved, it needs a new preview.
+    // Nor is the answer of a call whose tool did not check and use the token: a video check must look again each time.
+    if (token && call && ran.usedToken === token && typeof answer?.verification === 'string') {
+      rememberTokenOutcome(confirmed, token, answer);
+      confirmed.get(token)!.call = call;
+    }
+    return answer;
   } catch (raw) {
     // A catalog tool on a Meta connection that did not grant the catalog permissions: say how to fix it
     // (reconnect and approve) instead of passing on Meta's raw "(#100) Requires business_management permission".
@@ -805,12 +834,16 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   // ENG-3527: neither does a usage row that cannot be saved. The change is already applied by then,
   // and an error would invite a retry and a duplicate.
   let metered = false;
+  // ENG-3760: a repeated confirm got the stored outcome of the first one, which was already recorded and billed.
+  let replayed = false;
   const meter = async (platform?: string, result?: unknown) => {
     metered = true;
     audit.recorded = true;
-    if (result !== undefined && !isBillableResult(result)) {
-      // ENG-3673: a handler that caught the rate limit returns a failure without a reason, or with a wrong one.
-      const limited = metaToolkitLimit();
+    if (replayed) return true;
+    // ENG-3673, ENG-3674: a handler that caught the rate limit returns a failure without a reason, a wrong one, or an ordinary
+    // preview or report. The caller gets the rate limit, so the call failed, unless a change reached Meta first.
+    const limited = platform === 'meta' ? metaToolkitLimit() : undefined;
+    if ((limited && !reachedMeta(result)) || (result !== undefined && !isBillableResult(result))) {
       const noAnswer = platform === 'meta' && !limited ? noAnswerInReadResult(result) : undefined;
       // Not metered and not counted as usage, but still audited: any call that failed in-band (read or write) leaves a row.
       auditFailedCall(caller, advertised, deps.recordFailure ?? recordMcpToolFailed, {
@@ -868,9 +901,8 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   // A metering failure must not make an executed write look failed (that invites a retry
   // and a duplicate), so it is logged and surfaced on the result instead of thrown.
   const recordExecutedWrite = async (entityType: string, action: string, result: any, params?: unknown) => {
-    if (typeof result?.verification !== 'string') return;
-    // ENG-3060: a replayed confirm sends nothing to Meta, so it is not a second executed write.
-    if (result?.replayed === true) return;
+    if (result?.replayed === true) replayed = true;
+    if (replayed || typeof result?.verification !== 'string') return;
     await (deps.recordWrite ?? recordMcpWriteExecuted)({
       product: TOOLKIT_PRODUCT,
       userId: caller.userId,
@@ -1094,6 +1126,10 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   chosenAccount = chosen;
   usedAccountId = accountId;
   if (audienceTool || toolAcceptsAccountId(toolName)) args.account_id = accountId;
+  // ENG-3532, ENG-3535: a read on a campaign of another ad account says so.
+  const noteMissing = (read: any) => noteCampaignsNotInAccount(request.toolName, read, args, async () => (await deps.listAccounts(caller.userId)).find(
+    (a) => META_PROVIDER.isAdAccount(a) && META_PROVIDER.isUsable(a, deps.now()) && META_PROVIDER.accountIds(a).includes(accountId),
+  ), accountId);
 
   // ENG-3134: reporting on the resolved (owned, usable) account with that connection's own token.
   // ENG-3156: the industry benchmark reads the same report on the same account.
@@ -1135,7 +1171,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
 
   // ENG-2916: read-only account health / learning phase on the resolved (owned) account.
   if (isMetaHealthTool(request.toolName)) {
-    const health = await (deps.runHealthTool ?? runMetaHealthTool)(request.toolName, caller.userId, accountId, args);
+    const health = await noteMissing(await (deps.runHealthTool ?? runMetaHealthTool)(request.toolName, caller.userId, accountId, args));
     await meter('meta', health);
     return stripCredentials(health);
   }
@@ -1198,7 +1234,7 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   if (isMetaBoostTool(request.toolName)) {
     const result: any = await (deps.runBoostTool ?? runMetaBoostTool)(request.toolName, caller.userId, accountId, args);
     await recordExecutedWrite('AD', 'CREATE', result);
-    if ((await meter('meta')) === false) markWriteNotRecorded(result);
+    await meter('meta', result);
     return stripCredentials(result);
   }
 
@@ -1240,7 +1276,8 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   else if (creativeAsset) result = await (deps.executeCreative ?? executeMetaToolkitCreative)(caller.userId, args);
   else if (lifecycle) result = await (deps.executeLifecycle ?? executeMetaToolkitLifecycle)(caller.userId, args);
   else if (guardedWrite) result = await (deps.executeWrite ?? executeMetaToolkitWrite)(caller.userId, args);
-  else result = refusedListResult(readableReadFailure(await deps.execute(request.toolName, args, { userId: caller.userId, sessionId: request.sessionId })));
+  else result = pagedCreativeList(args, refusedListResult(readableReadFailure(await deps.execute(request.toolName, args, { userId: caller.userId, sessionId: request.sessionId }))));
+  result = await noteMissing(result);
 
   // ENG-2915: a BULK_CREATE result carries one verdict per creative; each is its own write event.
   if (guardedWrite) {

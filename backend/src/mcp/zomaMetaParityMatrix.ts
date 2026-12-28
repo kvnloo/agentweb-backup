@@ -62,6 +62,10 @@ const NO_PUBLIC_INSIGHTS_ENDPOINT =
 const NO_PUBLIC_PIXEL_RULE_WRITE =
   'No public Graph write: the Ads Pixel event_rules and extractors edge references each state that creating, updating and deleting cannot be performed on the endpoint, the Ad Pixel reference lists no other rule edge, and the rule nodes (CalibratorExistingRule, SignalsIWLExtractor) have no reference page, checked 2026-11-16.';
 
+/** ENG-3055: Meta documents this read but refuses it. Try it again when the app gets more access. */
+const PIXEL_PARAMETER_READ_REFUSED =
+  'Meta refuses GET /{pixel id}/extractors for our app: "Tried accessing nonexisting field (extractors)" (code 100), seen on 2026-12-27 on two of our own pixels with v25.0, v23.0 and v21.0, while event_rules works on both. Its docs still list it.';
+
 /** ENG-3291: the tool exists, but it is hidden and refused for every caller (zomaUnavailableTools.ts). */
 const AD_LIBRARY_NOT_CALLABLE =
   'No customer can use it: Meta refuses the Ad Library API unless the caller has a role on the Meta app (code 10, subcode 2332004), and it only returns political/issue ads and ads delivered to the UK/EU.';
@@ -136,7 +140,7 @@ export const ZOMA_META_PARITY_MATRIX: readonly ParityRow[] = [
   notApplicable(SIG, 'ENG-3056', 'ads_pixel_event_create', NO_PUBLIC_PIXEL_RULE_WRITE),
   notApplicable(SIG, 'ENG-3056', 'ads_pixel_event_update', NO_PUBLIC_PIXEL_RULE_WRITE),
   notApplicable(SIG, 'ENG-3056', 'ads_pixel_event_delete', NO_PUBLIC_PIXEL_RULE_WRITE),
-  gap(SIG, 'ENG-2917', 'ads_pixel_parameter_read'),
+  notApplicable(SIG, 'ENG-3055', 'ads_pixel_parameter_read', PIXEL_PARAMETER_READ_REFUSED),
   notApplicable(SIG, 'ENG-3056', 'ads_pixel_parameter_create', NO_PUBLIC_PIXEL_RULE_WRITE),
   notApplicable(SIG, 'ENG-3056', 'ads_pixel_parameter_update', NO_PUBLIC_PIXEL_RULE_WRITE),
   notApplicable(SIG, 'ENG-3056', 'ads_pixel_parameter_delete', NO_PUBLIC_PIXEL_RULE_WRITE),

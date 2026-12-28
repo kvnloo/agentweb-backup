@@ -1117,6 +1117,7 @@ describe('MetaService', () => {
             expect(mockGetTargetingSearch).toHaveBeenCalledWith([], {
                 q: query,
                 type: type,
+                limit_type: 'interests',
             });
             expect(result).toEqual([
                 { id: '123', name: 'Marketing', type: 'adinterest' },
@@ -1146,6 +1147,25 @@ describe('MetaService', () => {
             expect(result).toEqual([
                 { id: '789', name: 'Frequent Travelers', type: 'behaviors' }
             ]);
+        });
+
+        // ENG-3937: like Meta, this fake reads only limit_type, and without it answers with a mix.
+        it.each([
+            ['adinterest', ['Travel', 'Air travel']],
+            ['adbehavior', ['Frequent Travelers']],
+            ['addemographics', ['Travel agent', 'Moved']],
+        ])('%s gives only options of that category, in the order of Meta', async (type, names) => {
+            const rows = [
+                { name: 'Travel', type: 'interests' }, { name: 'Travel agent', type: 'work_positions' }, { name: 'Frequent Travelers', type: 'behaviors' },
+                { name: 'Air travel', type: 'interests' }, { name: 'Moved', type: 'life_events' },
+            ];
+            (AdAccount as unknown as jest.Mock).mockImplementation(() => ({
+                getTargetingSearch: async (_fields: string[], params: any) =>
+                    rows.filter((row) => !params.limit_type || row.type === params.limit_type).map((_data) => ({ _data })),
+            }));
+
+            const result: any = await service.searchTargeting(mockAdAccountId, mockAccessToken, 'travel', type);
+            expect(result).toEqual(names.map((name) => rows.find((row) => row.name === name)));
         });
 
         describe('geolocation search routing', () => {

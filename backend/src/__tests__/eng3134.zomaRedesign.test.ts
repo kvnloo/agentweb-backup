@@ -90,6 +90,17 @@ const metaAccount = {
   config: { account_type: 'ad_account', access_token: 'EAAG-secret-token', ad_account_id: '111', currency: 'USD', granted_scopes: ['ads_management'] },
 };
 
+/** What the person does on the page that names the Zoma account: Connect, with every offered ad account ticked. */
+const connectOn = (page: request.Response) => {
+  expect(page.text).toContain('<h1>Connect Meta Ads</h1>');
+  expect(page.text).toContain('<p class="account">nikhil@gmail.com</p>');
+  expect(connectMetaAdAccounts).not.toHaveBeenCalled();
+  return request(app).post('/api/zoma/meta/select').type('form').send({
+    t: /name="t" value="([^"]+)"/.exec(page.text)![1],
+    account_id: [...page.text.matchAll(/name="account_id" value="([^"]+)"/g)].map((m) => m[1]),
+  });
+};
+
 let rpcId = 0;
 const rpc = (method: string, params: Record<string, unknown> = {}, auth = AUTH) =>
   request(app).post('/api/meta-toolkit/mcp').set('Authorization', auth).send({ jsonrpc: '2.0', id: ++rpcId, method, params });
@@ -148,7 +159,7 @@ describe('ENG-3134 first connect: welcome -> one question -> Meta connect -> doc
     });
     const cb = await request(app).get('/api/oauth/meta/callback').query({ code: 'meta-code', state }).expect(302);
     expect(cb.headers.location.startsWith('/api/zoma/meta/callback?')).toBe(true);
-    const page = await request(app).get(cb.headers.location).expect(200);
+    const page = await connectOn(await request(app).get(cb.headers.location).expect(200)).expect(200);
     expect(finalizeMetaOAuth).toHaveBeenCalledWith({ userId: 'u1', code: 'meta-code', flow: 'marketing' });
     expect(connectMetaAdAccounts).toHaveBeenCalledWith({ userId: 'u1', adAccounts: [expect.objectContaining({ account_id: '111' })], tokenSessionId: 'ts-1' });
     expect(page.text).toContain('Meta connected');
@@ -182,7 +193,8 @@ describe('ENG-3134 first connect: welcome -> one question -> Meta connect -> doc
       ],
     });
     const picker = await request(app).get('/api/zoma/meta/callback').query({ code: 'c', state }).expect(200);
-    expect(picker.text).toContain('Choose your ad account');
+    expect(picker.text).toContain('<h1>Connect Meta Ads</h1>');
+    expect(picker.text).toContain('<p class="account">nikhil@gmail.com</p>');
     const token = /name="t" value="([^"]+)"/.exec(picker.text)![1];
     const chose = await request(app).post('/api/zoma/meta/select').type('form').send({ t: token, account_id: '222' }).expect(200);
     expect(connectMetaAdAccounts).toHaveBeenCalledWith({ userId: 'u1', adAccounts: [expect.objectContaining({ account_id: '222' })], tokenSessionId: 'ts-2' });
@@ -321,7 +333,7 @@ describe('ENG-3134 zoma_ads_report', () => {
     await call('zoma_ads_report', { date_preset: 'last_30d', campaign_ids: ['9001'] }).expect(200);
     const url = new URL(fetchMock.mock.calls[0][0]);
     expect(url.searchParams.get('date_preset')).toBe('last_30d');
-    expect(JSON.parse(url.searchParams.get('filtering')!)).toEqual([{ field: 'campaign.id', operator: 'IN', value: ['9001'] }]);
+    expect(JSON.parse(url.searchParams.get('filtering')!)).toContainEqual({ field: 'campaign.id', operator: 'IN', value: ['9001'] });
 
     fetchMock.mockClear();
     for (const bad of [{ date_preset: 'forever' }, { since: '2026-11-15', until: '2026-11-01' }, { campaign_ids: ['abc'] }, { level: 'ad' }]) {

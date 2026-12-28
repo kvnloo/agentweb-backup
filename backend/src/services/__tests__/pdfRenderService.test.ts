@@ -10,6 +10,7 @@
  *   - preferCSSPageSize/printBackground are always on
  */
 
+import net from "net";
 import { renderHtmlToPdf } from "../pdfRenderService";
 import { computePageContentWidthPx } from "../../utils/pdfPrintLayout";
 import { assertPublicHostname, SsrfBlockedError } from "../../utils/ssrfGuard";
@@ -402,5 +403,41 @@ describe("renderHtmlToPdf — SSRF guard on url-sourced renders (ENG-1867)", () 
 
     expect(abort).toHaveBeenCalledWith("blockedbyclient");
     expect(continueReq).not.toHaveBeenCalled();
+  });
+});
+
+describe("renderHtmlToPdf — Chrome only reaches public addresses (ENG-3868)", () => {
+  const portOf = (args: string[]) =>
+    Number(args.find((a) => a.startsWith("--proxy-server=http://127.0.0.1:"))!.split(":").pop());
+  /** What the proxy answers when Chrome asks for a tunnel, or "closed" when nothing listens there. */
+  const askTunnel = (port: number, target: string) =>
+    new Promise<string>((resolve) => {
+      const socket = net.connect(port, "127.0.0.1", () => socket.write(`CONNECT ${target} HTTP/1.1\r\n\r\n`));
+      socket.once("data", (d) => { resolve(String(d).split("\r\n")[0]); socket.destroy(); });
+      socket.on("error", () => resolve("closed"));
+    });
+
+  it.each([{ html: "<x/>" }, { url: "https://example.com/deck.html" }])("starts Chrome behind the proxy, and closes it with the browser: %j", async (source) => {
+    const { puppeteer } = makeFakePuppeteer(800, 600);
+    let args: string[] = [];
+    const answers: string[] = [];
+    const launch = async (o: any) => {
+      args = o.args;
+      for (const target of ["127.0.0.1:80", "169.254.169.254:80", "10.0.0.5:443"]) answers.push(await askTunnel(portOf(args), target));
+      return puppeteer.launch();
+    };
+
+    await renderHtmlToPdf(source, { launch });
+
+    expect(answers).toEqual(Array(3).fill("HTTP/1.1 403 Forbidden"));
+    expect(args).toEqual(expect.arrayContaining(["--no-sandbox", "--proxy-bypass-list=<-loopback>", "--webrtc-ip-handling-policy=disable_non_proxied_udp"]));
+    expect(await askTunnel(portOf(args), "127.0.0.1:80")).toBe("closed");
+  });
+
+  it("closes the proxy when Chrome doesn't start", async () => {
+    let args: string[] = [];
+    const launch = async (o: any) => { args = o.args; throw new Error("no chrome"); };
+    await expect(renderHtmlToPdf({ html: "<x/>" }, { launch })).rejects.toThrow("no chrome");
+    expect(await askTunnel(portOf(args), "127.0.0.1:80")).toBe("closed");
   });
 });

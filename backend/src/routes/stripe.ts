@@ -632,8 +632,8 @@ const SUBSCRIBED_STATUSES = new Set(["active", "trialing", "past_due", "cancelin
  * @route GET /api/stripe/billing-summary
  * @desc ENG-2571: whether the user has a card on file (on any of their Stripe customers),
  *       its brand/last4, and whether it was saved through Zoma's setup Checkout. Read-only;
- *       never returns a Stripe customer id. Org members billed through the owner get the
- *       empty summary without a Stripe call. A Stripe error is a 503, never "no card".
+ *       never returns a Stripe customer id. Org members billed through the owner get no
+ *       card, only their own Zoma plan (ENG-3954). A Stripe error is a 503, never "no card".
  *       ENG-3686: `zomaPlan` is there only for a user who holds a Zoma plan.
  * @access Private (requires authentication)
  */
@@ -654,13 +654,10 @@ router.get("/billing-summary", authenticateToken, async (req: Request, res: Resp
     console.error("[billing-summary] user lookup failed:", error?.message);
     return res.status(500).json({ error: "Failed to load billing summary." });
   }
-  if (orgManaged) {
-    return res.json({ hasPaymentMethod: false, isZoma: false, card: null });
-  }
 
   try {
     const [pm, zomaPlan] = await Promise.all([
-      stripeService.resolveUserPaymentMethod(user, userId),
+      orgManaged ? { hasPaymentMethod: false, isZoma: false, card: null } : stripeService.resolveUserPaymentMethod(user, userId),
       getZomaHeldPlan(userId),
     ]);
     res.json({ hasPaymentMethod: pm.hasPaymentMethod, isZoma: pm.isZoma, card: pm.card, ...(zomaPlan ? { zomaPlan } : {}) });

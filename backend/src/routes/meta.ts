@@ -3,9 +3,11 @@ import { authenticateToken } from "../middleware/auth";
 import { userDb, taskDb } from "../services/db";
 import { getMetaAccessToken } from "../utils/secretsManager";
 import { applyLeadMetrics, finalizeLeadCosts } from "../utils/metaActionFamilies";
+import { metaErrorForLog } from "../utils/metaReadErrorClass";
 import { ADSET_DELIVERY_FIELDS, CAMPAIGN_DELIVERY_FIELDS, extractDeliveryConfig } from "../utils/metaDeliveryConfig";
 import { sandboxManagementUrl } from "../services/sandboxManagementUrl";
 import { isEvaluationUser } from "../services/evaluationPolicy";
+import { CallerUrlBlockedError, CallerUrlTooLargeError, fetchCallerImage } from "../utils/callerUrlFetch";
 import { stampMetaImageUpload, stampMetaPublish } from "../services/creativeLineage";
 
 const router = express.Router();
@@ -102,7 +104,7 @@ router.get("/ad-performance", async (req, res) => {
       console.log("Testing access token with /me endpoint...");
       const testResponse = await fetch(`https://graph.facebook.com/${apiVersion}/me?access_token=${accessToken}`);
       const testData = await testResponse.json();
-      console.log("Token test response:", testData);
+      console.log("Token test response:", metaErrorForLog(testData));
 
       if (testData.error) {
         return res.status(401).json({
@@ -112,7 +114,7 @@ router.get("/ad-performance", async (req, res) => {
         });
       }
     } catch (tokenError: any) {
-      console.error("Token validation error:", tokenError);
+      console.error("Token validation error:", metaErrorForLog(tokenError));
       return res.status(401).json({
         message: "Meta access token validation failed",
         error: "Could not validate access token",
@@ -173,7 +175,7 @@ router.get("/ad-performance", async (req, res) => {
       if (campaignsData.pagingTruncated === true) truncatedSections.push('Campaigns');
       console.log("Campaigns fetched successfully:", campaigns.length);
     } catch (campaignError: any) {
-      console.error("Error fetching campaigns:", campaignError);
+      console.error("Error fetching campaigns:", metaErrorForLog(campaignError));
       throw new Error(`Failed to fetch campaigns: ${campaignError.message || 'Unknown error'}`);
     }
 
@@ -194,7 +196,7 @@ router.get("/ad-performance", async (req, res) => {
       if (adSetsData.pagingTruncated === true) truncatedSections.push('Ad Sets');
       console.log("Ad Sets fetched successfully:", adSets.length);
     } catch (adSetsError: any) {
-      console.error("Error fetching ad sets:", adSetsError);
+      console.error("Error fetching ad sets:", metaErrorForLog(adSetsError));
       throw new Error(`Failed to fetch ad sets: ${adSetsError.message || 'Unknown error'}`);
     }
 
@@ -221,7 +223,7 @@ router.get("/ad-performance", async (req, res) => {
       if (adsData.pagingTruncated === true) truncatedSections.push('Ads');
       console.log("Ads fetched successfully:", ads.length);
     } catch (adsError: any) {
-      console.error("Error fetching ads:", adsError);
+      console.error("Error fetching ads:", metaErrorForLog(adsError));
       throw new Error(`Failed to fetch ads: ${adsError.message || 'Unknown error'}`);
     }
 
@@ -268,7 +270,7 @@ router.get("/ad-performance", async (req, res) => {
       if (campaignInsightsData.pagingTruncated === true) truncatedSections.push('Campaign-level Insights');
       console.log("Campaign-level insights fetched successfully:", campaignInsights.length);
     } catch (insightsError: any) {
-      console.error("Error fetching insights:", insightsError);
+      console.error("Error fetching insights:", metaErrorForLog(insightsError));
       throw new Error(`Failed to fetch insights: ${insightsError.message || 'Unknown error'}`);
     }
 
@@ -297,7 +299,7 @@ router.get("/ad-performance", async (req, res) => {
       ...(truncatedSections.length > 0 ? { truncatedSections, complete: false } : { complete: true })
     });
   } catch (error: any) {
-    console.error("Error fetching ad performance:", error);
+    console.error("Error fetching ad performance:", metaErrorForLog(error));
     
     // Expose the real error to the client
     res.status(500).json({ 
@@ -596,10 +598,10 @@ router.get("/campaigns-and-adsets", async (req, res) => {
     const businessResponse = await fetch(businessUrl);
     const businessData = await businessResponse.json();
     
-    console.log("Business API Response:", JSON.stringify(businessData, null, 2));
+    console.log("Business API Response:", metaErrorForLog(JSON.stringify(businessData, null, 2)));
     
     if (businessData.error) {
-      console.error("Business API Error:", businessData.error);
+      console.error("Business API Error:", metaErrorForLog(businessData.error));
       throw new Error(`Business API Error: ${businessData.error.message}`);
     }
     
@@ -618,10 +620,10 @@ router.get("/campaigns-and-adsets", async (req, res) => {
     const pagesResponse = await fetch(pagesUrl);
     const pagesData = await pagesResponse.json();
     
-    console.log("Pages API Response:", JSON.stringify(pagesData, null, 2));
+    console.log("Pages API Response:", metaErrorForLog(JSON.stringify(pagesData, null, 2)));
     
     if (pagesData.error) {
-      console.error("Pages API Error:", pagesData.error);
+      console.error("Pages API Error:", metaErrorForLog(pagesData.error));
       throw new Error(`Pages API Error: ${pagesData.error.message}`);
     }
     
@@ -650,7 +652,7 @@ router.get("/campaigns-and-adsets", async (req, res) => {
       pages: pages
     });
   } catch (error: any) {
-    console.error("Error fetching campaigns and ad sets:", error);
+    console.error("Error fetching campaigns and ad sets:", metaErrorForLog(error));
     res.status(500).json({ 
       message: "Error fetching campaigns and ad sets",
       error: error.message || "Unknown error"
@@ -736,10 +738,10 @@ router.post("/create-ad", async (req, res) => {
     
     const accountResponse = await fetch(accountUrl);
     const accountData = await accountResponse.json();
-    console.log("Account response:", JSON.stringify(accountData, null, 2));
+    console.log("Account response:", metaErrorForLog(JSON.stringify(accountData, null, 2)));
     
     if (accountData.error) {
-      console.error("Account verification error:", accountData.error);
+      console.error("Account verification error:", metaErrorForLog(accountData.error));
       throw new Error(`Account verification failed: ${accountData.error.message}`);
     }
     
@@ -752,8 +754,9 @@ router.post("/create-ad", async (req, res) => {
     
     // Download the image
     console.log("=== Downloading Image ===");
-    const imageResponse = await fetch(imageUrl);
-    const imageBuffer = await imageResponse.arrayBuffer();
+    const { buffer: imageBuffer } = await fetchCallerImage(imageUrl, { tool: 'meta_create_ad', userId }).catch((error: any) => {
+      throw error?.response?.status ? new Error(`Failed to download image from ${imageUrl}: ${error.response.status}`) : error;
+    });
     
     // Get file extension from URL for proper filename
     const urlParts = imageUrl.split('.');
@@ -787,7 +790,7 @@ router.post("/create-ad", async (req, res) => {
     }
     
     const filename = `ad_image.${finalExtension}`;
-    const imageBlob = new Blob([finalBuffer], { type: finalMimeType });
+    const imageBlob = new Blob([new Uint8Array(finalBuffer)], { type: finalMimeType });
     
     console.log("Image prepared for upload:", filename, "Size:", imageBlob.size, "bytes");
     
@@ -803,10 +806,10 @@ router.post("/create-ad", async (req, res) => {
     });
     
     const uploadResult = await uploadResponse.json();
-    console.log("Image upload response:", JSON.stringify(uploadResult, null, 2));
+    console.log("Image upload response:", metaErrorForLog(JSON.stringify(uploadResult, null, 2)));
     
     if (uploadResult.error) {
-      console.error("Image upload error:", uploadResult.error);
+      console.error("Image upload error:", metaErrorForLog(uploadResult.error));
       throw new Error(`Image upload failed: ${uploadResult.error.message}`);
     }
     
@@ -850,10 +853,10 @@ router.post("/create-ad", async (req, res) => {
 
     const creativeResult = await creativeResponse.json();
     
-    console.log("Creative creation response:", creativeResult);
+    console.log("Creative creation response:", metaErrorForLog(creativeResult));
     
     if (creativeResult.error) {
-      console.error("Creative API Error details:", creativeResult.error);
+      console.error("Creative API Error details:", metaErrorForLog(creativeResult.error));
       
       // Check if it's a Dynamic Creative Ad Set issue
       if (creativeResult.error.error_subcode === 2446391) {
@@ -887,10 +890,10 @@ router.post("/create-ad", async (req, res) => {
 
     const createAdData = await createAdResponse.json();
     
-    console.log("Ad creation response:", createAdData);
+    console.log("Ad creation response:", metaErrorForLog(createAdData));
     
     if (createAdData.error) {
-      console.error("Ad creation API Error details:", createAdData.error);
+      console.error("Ad creation API Error details:", metaErrorForLog(createAdData.error));
       throw new Error(`Graph API Error: ${createAdData.error.message} (Code: ${createAdData.error.code})`);
     }
 
@@ -997,11 +1000,11 @@ router.post("/create-ad", async (req, res) => {
       managementUrl: adManagementUrl
     });
   } catch (error: any) {
-    console.error("Error creating Meta ad:", error);
+    console.error("Error creating Meta ad:", metaErrorForLog(error));
     
     // Return the actual error message from Meta API
     const errorMessage = error.message || "Unknown error";
-    const statusCode = error.message?.includes('Graph API Error') || error.message?.includes('Creative API Error') || error.message?.includes('Image upload failed') ? 400 : 500;
+    const statusCode = error instanceof CallerUrlBlockedError || error instanceof CallerUrlTooLargeError || error.message?.includes('Graph API Error') || error.message?.includes('Creative API Error') || error.message?.includes('Image upload failed') || error.message?.includes('Failed to download image') ? 400 : 500;
     
     res.status(statusCode).json({ 
       message: errorMessage,
