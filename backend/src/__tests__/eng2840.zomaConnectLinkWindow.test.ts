@@ -99,6 +99,7 @@ const metaDeps = (over: Record<string, unknown> = {}): ZomaDeviceFlowDeps => ({
   mintMcpMetaLink: defaultZomaDeviceFlowDeps.mintMcpMetaLink,
   finalizeMeta: jest.fn().mockRejectedValue(new Error('This authorization code has been used.')),
   connectAdAccounts: jest.fn().mockResolvedValue(undefined),
+  getUserEmail: async () => 'owner@shop.example',
   readiness: jest.fn().mockResolvedValue({ blocker: null }),
   ...over,
 }) as unknown as ZomaDeviceFlowDeps;
@@ -116,6 +117,7 @@ const notAdsUser = () =>
 const googleDeps = (over: Partial<ZomaGoogleDeps> = {}): ZomaGoogleDeps => ({
   ...defaultZomaGoogleDeps,
   enabled: () => true,
+  getUserEmail: async () => 'owner@shop.example',
   finalize: jest.fn().mockRejectedValue(new Error('invalid_grant')),
   connect: jest.fn().mockResolvedValue({ ok: false, reason: 'invalid_session' }),
   ...over,
@@ -172,10 +174,8 @@ const meta: Flow = {
     ['no ad account', (state) => completeMetaConnect({ state, code: 'c' }, metaDeps({ finalizeMeta: metaFound(0) }))],
     ['ad accounts unavailable', (state) =>
       completeMetaConnect({ state, code: 'c' }, metaDeps({ finalizeMeta: jest.fn().mockResolvedValue({ flow: 'marketing', tokenSessionId: 'ts', adAccounts: [], adAccountsError: 'boom' }) }))],
-    ['Page blocker after connecting', (state) =>
-      completeMetaConnect({ state, code: 'c' }, metaDeps({ finalizeMeta: metaFound(1), readiness: jest.fn().mockResolvedValue({ blocker: pageBlocker }) }))],
-    ['Page blocker after the picker', async (state) => {
-      const deps = metaDeps({ finalizeMeta: metaFound(2), readiness: jest.fn().mockResolvedValue({ blocker: pageBlocker }) });
+    ['Page blocker after connecting', async (state) => {
+      const deps = metaDeps({ finalizeMeta: metaFound(1), readiness: jest.fn().mockResolvedValue({ blocker: pageBlocker }) });
       const picker: any = await completeMetaConnect({ state, code: 'c' }, deps);
       return selectMetaAccounts({ t: picker.token, account_id: '111' }, deps);
     }],
@@ -204,9 +204,11 @@ const google: Flow = {
     ['account not enabled', (state) => completeGoogleConnect({ state, code: 'c' }, googleDeps({ finalize: googleFound([], { notEnabledCustomerIds: ['999'] }) }))],
     ['manager without clients', (state) =>
       completeGoogleConnect({ state, code: 'c' }, googleDeps({ finalize: googleFound([], { accountTree: [{ type: 'manager', customerId: '9', children: [] }] }) }))],
-    ['single account not saved', (state) => completeGoogleConnect({ state, code: 'c' }, googleDeps({ finalize: googleFound(['111']) }))],
-    ['single account save throws', (state) =>
-      completeGoogleConnect({ state, code: 'c' }, googleDeps({ finalize: googleFound(['111']), connect: jest.fn().mockRejectedValue(new Error('db')) }))],
+    ['single account save throws', async (state) => {
+      const deps = googleDeps({ finalize: googleFound(['111']), connect: jest.fn().mockRejectedValue(new Error('db')) });
+      const picker: any = await completeGoogleConnect({ state, code: 'c' }, deps);
+      return selectGoogleAccounts({ t: picker.token, account_id: '111' }, deps);
+    }],
     ['picked account not saved', async (state) => {
       const deps = googleDeps({ finalize: googleFound(['111', '222']) });
       const picker: any = await completeGoogleConnect({ state, code: 'c' }, deps);
