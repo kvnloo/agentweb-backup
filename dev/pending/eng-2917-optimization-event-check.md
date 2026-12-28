@@ -9,3 +9,4 @@
 - Not proven live: the nested-insights field expansion against a real account, and whether 200 ad sets with nested insights trips Meta's "reduce the amount of data" error on a large account (`campaign_id` narrows the read). Authenticated prod probe waits on the ENG-2405 fixture.
 - An ad set whose insights carry `app_custom_event.*` actions and whose counted total is under 50 is `not_judged`: the shared family map (`metaActionFamilies.ts`, also used by `metaTrackingMonitor`) does not count app spellings, so the total could be short. The map itself is unchanged.
 - The `no_events` note lists possible causes (little delivery, reporting delay, event not firing, wrong event). Zero attributed conversions alone does not show a tracking fault.
+- An ad set with a `custom_conversion_id` is `not_judged` even beside a standard event: Meta may send it with `PURCHASE`, and that count is of every purchase.
