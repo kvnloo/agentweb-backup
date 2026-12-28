@@ -23,7 +23,7 @@ jest.mock('../services/connectedAccountsDb', () => ({
   getAccountsByUserIdIncludingOrgShared: jest.fn().mockResolvedValue([]),
 }));
 jest.mock('../services/journeyMilestones', () => ({ zomaMilestone: jest.fn().mockResolvedValue(undefined) }));
-jest.mock('../services/db', () => ({ userDb: { getUserById: jest.fn() } }));
+jest.mock('../services/db', () => ({ userDb: { getUserById: jest.fn(async () => ({ email: 'owner@shop.example' })) } }));
 jest.mock('../services/stripeService', () => ({ stripeService: {} }));
 jest.mock('../middleware/auth', () => ({ authenticateToken: (_q: any, _r: any, n: any) => n() }));
 
@@ -122,7 +122,11 @@ describe('completeGoogleConnect', () => {
   });
 
   it('one existing account: connected for the state user, back to the agent, nothing created', async () => {
-    const step: any = await completeGoogleConnect({ code: 'c', state: zomaState('u7') }, deps());
+    const d = deps();
+    const confirm: any = await completeGoogleConnect({ code: 'c', state: zomaState('u7') }, d);
+    expect(confirm).toMatchObject({ kind: 'pick_account', title: 'Connect Google Ads', confirm: { zomaAccount: 'owner@shop.example' } });
+    expect(createAccount).not.toHaveBeenCalled();
+    const step: any = await selectGoogleAccounts({ t: confirm.token, account_id: '1112223333' }, d);
     expect(step).toMatchObject({ kind: 'page', status: 200, title: 'Google Ads connected', done: true });
     expect(step.message).toContain(ZOMA_AGENT_CONTINUES); // a finished connect: the waiting agent carries on
     expect(step.message).toContain('no campaign was created');
@@ -233,7 +237,9 @@ describe('completeGoogleConnect', () => {
       if (diag) diag.notEnabledCustomerIds = ['9990001111'];
       return [leaf('1112223333')];
     });
-    expect(await completeGoogleConnect({ code: 'c', state: zomaState() }, deps())).toMatchObject({ status: 200, title: 'Google Ads connected' });
+    const d = deps();
+    const confirm: any = await completeGoogleConnect({ code: 'c', state: zomaState() }, d);
+    expect(await selectGoogleAccounts({ t: confirm.token, account_id: confirm.accounts.map((a: any) => a.account_id) }, d)).toMatchObject({ status: 200, title: 'Google Ads connected' });
     expect(createAccount).toHaveBeenCalledTimes(1);
   });
 
@@ -262,7 +268,11 @@ describe('POST /api/zoma/google/select + GET /api/zoma/google/callback routes', 
   afterAll(() => { if (prev === undefined) delete process.env.ZOMA_GOOGLE_ENABLED; else process.env.ZOMA_GOOGLE_ENABLED = prev; });
   const app = express().use(express.urlencoded({ extended: false })).use('/api/zoma', createZomaRouter());
   it('renders the connected page on Zoma (not a redirect to the portal)', async () => {
-    const res = await request(app).get('/api/zoma/google/callback').query({ code: 'c', state: zomaState() });
+    const confirm = await request(app).get('/api/zoma/google/callback').query({ code: 'c', state: zomaState() });
+    expect(confirm.text).toContain('<p class="account">owner@shop.example</p>');
+    expect(createAccount).not.toHaveBeenCalled();
+    const t = /name="t" value="([^"]+)"/.exec(confirm.text)![1];
+    const res = await request(app).post('/api/zoma/google/select').type('form').send({ t, account_id: '1112223333' });
     expect(res.status).toBe(200);
     expect(res.text).toContain('Google Ads connected');
     expect(res.headers.location).toBeUndefined();
