@@ -399,6 +399,23 @@ describe('AgentModeService - Meta Ads Complete CRUD', () => {
         );
       });
 
+      it.each([
+        ['no default', null, null, ''],
+        ['a default', { utm_source: 'customer' }, null, 'utm_source=customer&'],
+        ['an override', null, { utm_medium: 'page' }, 'utm_medium=page&'],
+      ])('ENG-3739: custom url_tags reach Meta as written with %s', async (_what, def, override, prefix) => {
+        (userDb.getUserById as jest.Mock).mockResolvedValue(mockUser);
+        (getCustomerUtmDefault as jest.Mock).mockResolvedValue(def);
+        (getLanderUtmOverride as jest.Mock).mockResolvedValue(override);
+        (metaService.createAdCreative as jest.Mock).mockResolvedValue({ id: 'creative_utm', name: 'UTM Creative' });
+        const url_tags = 'utm_campaign=spring-{{campaign.id}}&ad_id={{ad.id}}&partner_id=123';
+
+        await agentModeService.createMetaAdsAdCreative('user123', { ...utmParams, url_tags });
+
+        const sent = (metaService.createAdCreative as jest.Mock).mock.calls.slice(-1)[0][2].url_tags;
+        expect(sent).toBe(prefix ? `${prefix}${url_tags}&aw_lander=1` : url_tags);
+      });
+
       it('keeps url_tags absent when no default or override exists', async () => {
         (userDb.getUserById as jest.Mock).mockResolvedValue(mockUser);
         (getCustomerUtmDefault as jest.Mock).mockResolvedValue(null);

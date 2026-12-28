@@ -233,6 +233,22 @@ describe('getAdsWeeks: X Ads', () => {
     expect(await read()).toEqual([{ platform: 'x_ads', status: 'no_delivery' }]);
   });
 
+  it("an X account that ran only last week counts in last week's total, and changes nothing about this week (ENG-3926)", async () => {
+    accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('stopped'), xAccount('abc')]);
+    const answer = xAnswers([{ id: 'c1', name: 'Launch', micro: 1_000_000 }]);
+    mockRequest.mockImplementation(async (o: any) => {
+      const body: any = await answer(o);
+      if (isCampaignList(o) || !String(o.path).includes('/stopped')) return body;
+      // Nothing from 2026-11-16 on.
+      const metrics = body.data[0].id_data[0].metrics;
+      const cut = (v: any) => (Array.isArray(v) ? v.map((x, i) => (Date.parse(o.query.start_time) + i * 86_400_000 < Date.parse(WIN.since) ? x : 0)) : v);
+      return { data: [entity('c1', { ...Object.fromEntries(Object.entries(metrics).map(([k, v]) => [k, cut(v)])), conversion_purchases: null })] };
+    });
+    const weeks = await read();
+    expect(weeks).toHaveLength(1);
+    expect(weeks[0]).toMatchObject({ platform: 'x_ads', status: 'delivered', ads: { currency: 'USD', spend: 7, impressions: 700, conversions: 7, previous: { spend: 14, impressions: 1400, clicks: 28, conversions: 7 } } });
+  });
+
   it('a failed stats read after the campaign list never sends partial numbers', async () => {
     accounts.getAccountsByUserIdIncludingOrgShared.mockResolvedValue([xAccount('abc')]);
     mockRequest.mockImplementation(async (o: any) => {

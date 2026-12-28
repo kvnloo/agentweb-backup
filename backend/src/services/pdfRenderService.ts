@@ -26,6 +26,7 @@ import {
   parsePageSize,
   Orientation,
 } from "../utils/pdfPrintLayout";
+import { startPublicOnlyProxy } from "../utils/publicOnlyProxy";
 import { assertPublicHostname } from "../utils/ssrfGuard";
 
 const CHROME_PATH = "/usr/bin/google-chrome";
@@ -90,17 +91,21 @@ export async function renderHtmlToPdf(
 
   const puppeteer = puppeteerModule || (await import("puppeteer-core")).default;
 
+  // ENG-3868: whatever the page does (a frame, a script, a change of page, a pop-up, a web socket), Chrome only reaches public
+  // addresses. The answer of an internal one would be painted into the PDF.
+  const proxy = await startPublicOnlyProxy();
   let browser: any = null;
   try {
     browser = await puppeteer.launch({
       executablePath: CHROME_PATH,
-      args: CHROME_ARGS,
+      args: [...CHROME_ARGS, ...proxy.chromeArgs],
       headless: true,
     });
     const page = await browser.newPage();
 
     if (opts.url) {
-      // SSRF guard: a url-sourced render fetches whatever server-side content
+      // SSRF guard, on top of the proxy: a blocked address fails the render
+      // instead of printing an empty page. A url-sourced render fetches whatever server-side content
       // the caller points it at (e.g. the convert_to_pdf agent tool, reachable
       // by every session as a foundation tool). Validate the requested URL up
       // front, then re-validate on EVERY subsequent HTTP(S) request Chrome
@@ -229,5 +234,6 @@ export async function renderHtmlToPdf(
         /* ignore close errors */
       }
     }
+    proxy.close();
   }
 }

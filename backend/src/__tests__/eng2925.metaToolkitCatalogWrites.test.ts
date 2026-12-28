@@ -59,6 +59,16 @@ function graph(overrides: Record<string, any> = {}) {
 
 const PRODUCT = { catalog_id: '501', retailer_id: 'sku9', name: 'Boot', price: 1299, currency: 'USD', url: 'https://x.test/boot', image_url: 'https://x.test/boot.png', availability: 'in stock' };
 
+/** Previews a change, then confirms that preview, as an agent does after the user approves. */
+async function approved(run: (...a: any[]) => Promise<any>, name: string, args: Record<string, unknown>, deps: any): Promise<any> {
+  deps.consumedTokens.clear(); // the clock is fixed, so a second identical preview would get the same token
+  const writesBefore = deps.writeGraph.mock.calls.length;
+  const preview = await run(name, 'u', '111', args, deps);
+  expect(preview).toMatchObject({ status: 'PREVIEW', success: false });
+  expect(deps.writeGraph.mock.calls.length).toBe(writesBefore);
+  return run(name, 'u', '111', { ...args, confirm: true, preview_token: preview.preview_token }, deps);
+}
+
 describe('ENG-2925 catalog writes', () => {
   it('advertises all seven tools; only the six mutating ones are writes', () => {
     const names = getMetaToolkitManifest().map((d: any) => d.name);
@@ -71,7 +81,7 @@ describe('ENG-2925 catalog writes', () => {
 
   it('creates a product in an owned catalog and confirms it by read-back', async () => {
     const g = graph();
-    const out: any = await runMetaCatalogWriteTool('meta_product_create', 'u', '111', PRODUCT, g.deps);
+    const out: any = await approved(runMetaCatalogWriteTool, 'meta_product_create', PRODUCT, g.deps);
     expect(out).toMatchObject({ success: true, verification: 'CONFIRMED', id: '801', catalog_id: '501' });
     expect(g.writes).toEqual([{ method: 'POST', path: '501/products', params: expect.objectContaining({ retailer_id: 'sku9', price: '1299' }) }]);
     expect(g.reads).toContain('801');
@@ -93,17 +103,17 @@ describe('ENG-2925 catalog writes', () => {
       g.nodes[path] = { ...g.nodes[path], ...params, name: 'Something else' };
       return { success: true };
     });
-    const out: any = await runMetaCatalogWriteTool('meta_update_product', 'u', '111', { product_id: '601', name: 'Shoe v2' }, g.deps);
+    const out: any = await approved(runMetaCatalogWriteTool, 'meta_update_product', { product_id: '601', name: 'Shoe v2' }, g.deps);
     expect(out).toMatchObject({ success: false, verification: 'MISMATCH', id: '601' });
   });
 
   it('a write without a definite Meta answer is UNCONFIRMED; a Meta refusal is FAILED (no verification)', async () => {
     const g = graph();
     g.writeGraph.mockRejectedValueOnce(Object.assign(new Error('timeout'), { outcomeUnknown: true }));
-    const unknown: any = await runMetaCatalogWriteTool('meta_product_create', 'u', '111', PRODUCT, g.deps);
+    const unknown: any = await approved(runMetaCatalogWriteTool, 'meta_product_create', PRODUCT, g.deps);
     expect(unknown).toMatchObject({ success: false, verification: 'UNCONFIRMED' });
     g.writeGraph.mockRejectedValueOnce(Object.assign(new Error('bad'), { outcomeUnknown: false, metaError: { code: 100, message: 'Invalid parameter' } }));
-    const failed: any = await runMetaCatalogWriteTool('meta_product_create', 'u', '111', PRODUCT, g.deps);
+    const failed: any = await approved(runMetaCatalogWriteTool, 'meta_product_create', PRODUCT, g.deps);
     expect(failed).toMatchObject({ status: 'FAILED', errorCode: 'meta_100' }); // ENG-3635
     expect(failed.verification).toBeUndefined();
   });
@@ -111,10 +121,10 @@ describe('ENG-2925 catalog writes', () => {
   it('product set create + update verify name and filter by read-back', async () => {
     const g = graph();
     const filter = { retailer_id: { is_any: ['sku1'] } };
-    const created: any = await runMetaCatalogWriteTool('meta_product_set_create', 'u', '111', { catalog_id: '501', name: 'Hero', filter }, g.deps);
+    const created: any = await approved(runMetaCatalogWriteTool, 'meta_product_set_create', { catalog_id: '501', name: 'Hero', filter }, g.deps);
     expect(created).toMatchObject({ success: true, verification: 'CONFIRMED', id: '802' });
     expect(g.writes[0].params.filter).toBe(JSON.stringify(filter));
-    const updated: any = await runMetaCatalogWriteTool('meta_product_set_update', 'u', '111', { product_set_id: '701', name: 'Renamed' }, g.deps);
+    const updated: any = await approved(runMetaCatalogWriteTool, 'meta_product_set_update', { product_set_id: '701', name: 'Renamed' }, g.deps);
     expect(updated).toMatchObject({ success: true, verification: 'CONFIRMED' });
   });
 
@@ -208,6 +218,7 @@ describe('ENG-2925 gateway: scope + metering', () => {
       rateLimiter: { check: () => ({ allowed: true, remaining: 1, resetInMs: 0 }) },
       // ENG-3226 hides these tools until Meta grants business_management; this suite covers their gating for when it does.
       unavailableToolMessage: () => null,
+      assertCatalogWriteReady: jest.fn().mockResolvedValue(undefined),
       runCatalogWriteTool: jest.fn().mockResolvedValue({ success: true, verification: 'CONFIRMED', id: '801' }),
     };
     return { raw, deps: raw as unknown as MetaToolkitGatewayDeps };

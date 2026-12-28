@@ -236,9 +236,10 @@ import { resolvePinnedPublicAddress } from '../../utils/ssrfGuard';
 // actually intercepts the internal call — the cluster-10 lesson.
 import * as self from './adsApis';
 import * as linkedInAdsService from '../../services/linkedInAdsService';
-import { normalizeMetaInsightsFiltering, describeMetaGraphApiError } from '../../utils/metaInsightsFiltering';
+import { normalizeMetaInsightsFiltering, describeMetaGraphApiError, namesFromArg, periodFromArg } from '../../utils/metaInsightsFiltering';
 import { sandboxAwarePollDelayMs } from '../../services/agentMode/sandboxPolling';
 import { normalizeMetaCampaignIds } from '../../utils/metaCampaignIds';
+import { validDate } from '../../mcp/zomaAdsReport';
 import { summarizeBreakdownSections } from '../../services/agentMode/metaBreakdownStatus';
 import {
   ALLOWED_NODE_TYPES,
@@ -486,15 +487,15 @@ export async function callMetaAdsInsightsApiWrapper(
       account_id,
       object_type,
       object_id,
-      fields,
       date_preset,
-      time_range,
       level,
-      breakdowns,
-      action_breakdowns,
       filtering,
       client_id,
     } = args;
+    const fields = typeof args.fields === "string" || Array.isArray(args.fields) ? namesFromArg(args.fields) : args.fields;
+    const breakdowns = namesFromArg(args.breakdowns);
+    const action_breakdowns = namesFromArg(args.action_breakdowns);
+    const time_range = periodFromArg(args.time_range);
 
     if (!ALLOWED_NODE_TYPES.includes(object_type)) {
       throw failedReport("invalid_args", `Invalid object_type: ${object_type}`);
@@ -579,12 +580,12 @@ export async function callMetaAdsInsightsApiWrapper(
 
     // Validate time_range format and logic
     if (time_range) {
-      const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
-      if (!time_range.since || !dateRegex.test(time_range.since)) {
-        throw failedReport("invalid_args", `time_range.since must be in YYYY-MM-DD format (got "${time_range.since}").`);
-      }
-      if (!time_range.until || !dateRegex.test(time_range.until)) {
-        throw failedReport("invalid_args", `time_range.until must be in YYYY-MM-DD format (got "${time_range.until}").`);
+      // ENG-3710: Meta moves a day that doesn't exist (2026-02-30 becomes 2 March) and reports on that period instead.
+      for (const end of ["since", "until"] as const) {
+        const day: unknown = time_range[end];
+        if (!validDate(day)) {
+          throw failedReport("invalid_args", `time_range.${end} must be in YYYY-MM-DD format (got "${typeof day === "object" ? JSON.stringify(day) : day}").`);
+        }
       }
       if (time_range.since > time_range.until) {
         throw failedReport("invalid_args", `time_range.since (${time_range.since}) must be on or before time_range.until (${time_range.until}).`);
@@ -1049,6 +1050,33 @@ const LIST_CAMPAIGNS_RETRY_BACKOFF_MS = 1000;
 // ============================================================================
 // 3. getMetaAdsMetrics (+ exclusive helpers)
 // ============================================================================
+
+/**
+ * ENG-3919: every status an ad, ad set or campaign can have. An insights read with any filter leaves out archived
+ * objects at the level it reports, unless the filter asks for their status.
+ */
+const EVERY_META_STATUS = [
+  'ACTIVE', 'PAUSED', 'ARCHIVED', 'DELETED', 'CAMPAIGN_PAUSED', 'ADSET_PAUSED', 'IN_PROCESS', 'WITH_ISSUES',
+  'DISAPPROVED', 'PENDING_REVIEW', 'PENDING_BILLING_INFO', 'PREAPPROVED',
+];
+
+/**
+ * ENG-3919: Meta's lists leave out archived objects. One that is only in the insights joins the list with the name
+ * and parents its insights row gives, so its spend is not dropped.
+ */
+function withReportedObjects(listed: any[], insights: any[], level: 'campaign' | 'adset' | 'ad'): any[] {
+  const known = new Set(listed.map((object) => object.id));
+  const all = [...listed];
+  for (const row of insights) {
+    const id = row?.[`${level}_id`];
+    if (!id || known.has(id)) continue;
+    known.add(id);
+    all.push({ id, name: row[`${level}_name`] ?? id, campaign_id: row.campaign_id, adset_id: row.adset_id });
+  }
+  return all;
+}
+
+const bySpend = (a: any, b: any) => b.spend - a.spend;
 
 // Helper function to process campaign data from Meta API
 function processCampaignData(campaigns: any[], insights: any[], adSets: any[]): any[] {
@@ -1630,7 +1658,7 @@ export async function formatMetricsSummary(data: any, userId: string): Promise<s
 
     // Campaign Performance (top 10 by spend)
     if (adPerformance && adPerformance.length > 0) {
-      const topCampaigns = adPerformance.slice(0, 10);
+      const topCampaigns = [...adPerformance].sort(bySpend).slice(0, 10);
       summary += `**🎯 Campaign Performance** (Top ${topCampaigns.length} by Spend)\n\n`;
       summary += `| Campaign Name | Spend | Impressions | Clicks | CTR | CPC | Website Leads | Form Leads | Total Leads | Cost/Lead |\n`;
       summary += `|---------------|-------|-------------|--------|-----|-----|---------------|------------|-------------|----------|\n`;
@@ -1643,7 +1671,7 @@ export async function formatMetricsSummary(data: any, userId: string): Promise<s
 
     // Ad Sets Performance (top 10 by spend)
     if (adSetsData && adSetsData.length > 0) {
-      const topAdSets = adSetsData.slice(0, 10);
+      const topAdSets = [...adSetsData].sort(bySpend).slice(0, 10);
       summary += `**📦 Ad Sets Performance** (Top ${topAdSets.length} by Spend)\n\n`;
       summary += `| Ad Set Name | Campaign | Spend | Impressions | Clicks | CTR | CPC | Website Leads | Form Leads | Total Leads | Cost/Lead |\n`;
       summary += `|-------------|----------|-------|-------------|--------|-----|-----|---------------|------------|-------------|----------|\n`;
@@ -1739,7 +1767,10 @@ export async function getMetaAdsMetrics(
     const filteringParam = campaignFilterIds.length > 0
       ? `&filtering=${encodeURIComponent(JSON.stringify([{ field: 'campaign.id', operator: 'IN', value: campaignFilterIds }]))}`
       : '';
-
+    const insightsFilter = (level: 'campaign' | 'adset' | 'ad') => `&level=${level}&filtering=${encodeURIComponent(JSON.stringify([
+      { field: 'campaign.id', operator: 'IN', value: campaignFilterIds },
+      { field: `${level}.effective_status`, operator: 'IN', value: EVERY_META_STATUS },
+    ]))}`;
 
     // Get campaigns, ad sets, ads, and insights using Graph API - fetch at multiple levels
     // Using fetchWithRetryAndPaging to automatically handle pagination if there are multiple pages
@@ -1753,17 +1784,17 @@ export async function getMetaAdsMetrics(
       // entirely absent; the encoded form returns real thumbnail_url/title/body/image_url.
       fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/ads?fields=id,name,status,adset_id,campaign_id,${encodeURIComponent('creative{thumbnail_url,title,body,image_url}')}${filteringParam}&access_token=${accessToken}`),
       // Ad-level insights for ads processing
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,adset_id,ad_id,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=ad${filteringParam}&access_token=${accessToken}`),
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,adset_id,ad_id,ad_name,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('ad')}&access_token=${accessToken}`),
       // Adset-level insights for ad sets processing
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,adset_id,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=adset${filteringParam}&access_token=${accessToken}`),
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,adset_id,adset_name,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('adset')}&access_token=${accessToken}`),
       // Campaign-level insights for campaigns processing
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=campaign${filteringParam}&access_token=${accessToken}`),
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,campaign_name,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('campaign')}&access_token=${accessToken}`),
       // Demographics breakdown (age/gender)
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=age,gender&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=campaign${filteringParam}&access_token=${accessToken}`),
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=age,gender&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('campaign')}&access_token=${accessToken}`),
       // Placement breakdown (publisher platform and position)
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=publisher_platform,platform_position&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=campaign${filteringParam}&access_token=${accessToken}`),
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=publisher_platform,platform_position&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('campaign')}&access_token=${accessToken}`),
       // Device breakdown (mobile/desktop, etc.)
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=impression_device&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=campaign${filteringParam}&access_token=${accessToken}`)
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=impression_device&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('campaign')}&access_token=${accessToken}`)
     ]);
 
 
@@ -1839,9 +1870,12 @@ export async function getMetaAdsMetrics(
     }
 
     // Process the data using simplified logic (filtering is now done at API level)
-    const adPerformance = processCampaignData(campaignsData.data || [], campaignInsightsData.data || [], adSetsData.data || []);
-    const processedAdSetsData = processAdSetsData(adSetsData.data || [], adSetInsightsData.data || [], campaignsData.data || []);
-    const processedAdsData = processAdsData(adsData.data || [], adInsightsData.data || [], adSetsData.data || [], campaignsData.data || []);
+    const campaigns = withReportedObjects(campaignsData.data, campaignInsightsData.data, 'campaign');
+    const adSets = withReportedObjects(adSetsData.data, adSetInsightsData.data, 'adset');
+    const ads = withReportedObjects(adsData.data, adInsightsData.data, 'ad');
+    const adPerformance = processCampaignData(campaigns, campaignInsightsData.data, adSets);
+    const processedAdSetsData = processAdSetsData(adSets, adSetInsightsData.data, campaigns);
+    const processedAdsData = processAdsData(ads, adInsightsData.data, adSets, campaigns);
     const campaignSummary = generateCampaignSummary(adPerformance);
     // Filter breakdown data by campaign if filtering is applied
     let demographicsBreakdown = insightsDemographicsData?.data || [];

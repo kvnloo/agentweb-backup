@@ -13,7 +13,7 @@
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
 import { metaFailureReason } from '../utils/metaErrorDetail';
 import { toolkitMetaFetch } from '../utils/metaToolkitBackoff';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, UNUSABLE_ANSWER, unusedArgs } from './metaToolkitErrors';
 
 export const ZOMA_ADS_REPORT_TOOL = 'zoma_ads_report';
 export const isZomaAdsReportTool = (name: string) => name === ZOMA_ADS_REPORT_TOOL;
@@ -25,6 +25,8 @@ const LEVELS = ['campaign', 'account'] as const;
 const MAX_PAGES = 10;
 const READ_TIMEOUT_MS = 20_000;
 const MAX_CAMPAIGN_IDS = 50;
+/** Every status a campaign can have. Meta leaves archived campaigns out of a filtered insights read unless the filter names their status. */
+export const EVERY_CAMPAIGN_STATUS = ['ACTIVE', 'PAUSED', 'ARCHIVED', 'DELETED', 'IN_PROCESS', 'WITH_ISSUES'];
 
 /** Conversion actions tried in order when the caller does not name one. Each group is one concept. */
 const CONVERSION_PRIORITY: ReadonlyArray<readonly string[]> = [
@@ -37,6 +39,9 @@ const PURCHASE_TYPES = new Set(CONVERSION_PRIORITY[0]);
 /** ENG-3156: the KPI each CONVERSION_PRIORITY group measures, in the same order. */
 export const CONVERSION_KPIS = ['purchase', 'lead', 'registration'] as const;
 export type ConversionKpi = (typeof CONVERSION_KPIS)[number];
+
+/** A Meta action type. A pixel's own event keeps its name as it was sent: offsite_conversion.fb_pixel_custom.Meeting Booked. */
+const CONVERSION_EVENT = /^(?:[a-z0-9_.]{1,100}|offsite_conversion\.fb_pixel_custom\.[^\p{C}]{1,200})$/u;
 
 /** The KPI a Meta action type counts toward, or null when it is outside the priority groups. */
 export function kpiOfConversionEvent(event: string | null): ConversionKpi | null {
@@ -103,7 +108,7 @@ const defaultDeps = (): ZomaAdsReportDeps => ({
 });
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
-export const validDate = (v: string) => DATE.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v);
+export const validDate = (v: unknown) => typeof v === 'string' && DATE.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v);
 
 /** ENG-3336: a supplied argument must already be a string; String() would turn ['last_7d'] into a valid value. */
 export function optionalString(a: Record<string, unknown>, key: string): string | undefined {
@@ -126,6 +131,9 @@ interface ParsedArgs {
 
 export function parseZomaAdsReportArgs(args: any): ParsedArgs {
   const a = args && typeof args === 'object' ? args : {};
+  // ENG-3731: not every client enforces the schema; `campaign_id` or `time_range` was ignored, so the report covered every campaign or 7 days.
+  const unused = unusedArgs(a, ['limit', ...Object.keys(ZOMA_ADS_REPORT_DEFINITION.inputSchema.properties)]);
+  if (unused.length) throw new MetaToolkitRefusal(`${ZOMA_ADS_REPORT_TOOL} does not take ${unused.join(', ')}.`);
   const since = optionalString(a, 'since');
   const until = optionalString(a, 'until');
   let range: ParsedArgs['range'];
@@ -153,7 +161,7 @@ export function parseZomaAdsReportArgs(args: any): ParsedArgs {
   }
   let conversionEvent: string | null = null;
   if (a.conversion_event !== undefined) {
-    if (typeof a.conversion_event !== 'string' || !/^[a-z0-9_.]{1,100}$/.test(a.conversion_event)) {
+    if (typeof a.conversion_event !== 'string' || !CONVERSION_EVENT.test(a.conversion_event)) {
       throw new MetaToolkitRefusal('conversion_event must be a Meta action type such as purchase, lead or complete_registration.');
     }
     conversionEvent = a.conversion_event;
@@ -240,12 +248,17 @@ export async function runZomaAdsReport(
   }
   const params = new URLSearchParams({
     level: parsed.level,
-    fields: [...(parsed.level === 'campaign' ? ['campaign_id', 'campaign_name'] : []), 'spend', 'impressions', 'clicks', 'actions', 'action_values', 'account_currency'].join(','),
+    fields: [...(parsed.level === 'campaign' ? ['campaign_id', 'campaign_name'] : []), 'spend', 'impressions', 'clicks', 'actions', 'action_values', ...(parsed.conversionEvent ? ['conversions'] : []), 'account_currency'].join(','),
     limit: '500',
   });
   if ('preset' in parsed.range) params.set('date_preset', parsed.range.preset);
   else params.set('time_range', JSON.stringify(parsed.range));
-  if (parsed.campaignIds.length) params.set('filtering', JSON.stringify([{ field: 'campaign.id', operator: 'IN', value: parsed.campaignIds }]));
+  if (parsed.campaignIds.length) {
+    params.set('filtering', JSON.stringify([
+      { field: 'campaign.id', operator: 'IN', value: parsed.campaignIds },
+      { field: 'campaign.effective_status', operator: 'IN', value: EVERY_CAMPAIGN_STATUS },
+    ]));
+  }
   params.set('access_token', token);
 
   const raw: any[] = [];
@@ -263,13 +276,15 @@ export async function runZomaAdsReport(
       throw new MetaToolkitRefusal(`Meta returned an unreadable report (HTTP ${res.status}). Nothing was changed; try again shortly.`, metaFailureReason({ status: res.status }));
     }
     if (!res.ok || body?.error) throw graphError(res.status, body);
-    if (!Array.isArray(body?.data)) throw new MetaToolkitRefusal('Meta returned a report without data rows. Nothing was changed; try again shortly.');
+    if (!Array.isArray(body?.data)) throw new MetaToolkitRefusal('Meta returned a report without data rows. Nothing was changed; try again shortly.', UNUSABLE_ANSWER);
     // ENG-3353: a null or non-object row is dropped rather than crashing the whole report.
     raw.push(...body.data.filter((r: unknown) => r !== null && typeof r === 'object'));
     url = typeof body?.paging?.next === 'string' ? body.paging.next : undefined;
   }
 
   const conversionEvent = chooseConversionEvent(raw, parsed.conversionEvent, options.kpi);
+  // ENG-3917: Meta lists Schedule, Contact, Subscribe and a pixel's own events by name only under `conversions`.
+  const countIn = conversionEvent && !hasAction(raw, conversionEvent) ? 'conversions' : 'actions';
   // ROAS is always purchase value / spend, whatever is counted as a conversion.
   const valueEvent = conversionEvent && PURCHASE_TYPES.has(conversionEvent)
     ? conversionEvent
@@ -280,7 +295,7 @@ export async function runZomaAdsReport(
       num(r.spend),
       Math.round(num(r.impressions)),
       Math.round(num(r.clicks)),
-      conversionEvent ? actionValue(r.actions, conversionEvent) : 0,
+      conversionEvent ? actionValue(r[countIn], conversionEvent) : 0,
       valueEvent ? actionValue(r.action_values, valueEvent) : 0,
     ),
   }));
@@ -365,7 +380,7 @@ export async function runZomaAdsDaily(
       throw new MetaToolkitRefusal(`Meta returned an unreadable report (HTTP ${res.status}). Nothing was changed; try again shortly.`, metaFailureReason({ status: res.status }));
     }
     if (!res.ok || body?.error) throw graphError(res.status, body);
-    if (!Array.isArray(body?.data)) throw new MetaToolkitRefusal('Meta returned a report without data rows. Nothing was changed; try again shortly.');
+    if (!Array.isArray(body?.data)) throw new MetaToolkitRefusal('Meta returned a report without data rows. Nothing was changed; try again shortly.', UNUSABLE_ANSWER);
     // ENG-3353: a null or non-object row is dropped rather than crashing the whole report.
     raw.push(...body.data.filter((r: unknown) => r !== null && typeof r === 'object'));
     url = typeof body?.paging?.next === 'string' ? body.paging.next : undefined;

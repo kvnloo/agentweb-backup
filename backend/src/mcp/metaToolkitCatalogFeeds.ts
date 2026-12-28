@@ -2,17 +2,17 @@
  * ENG-2926 (catalog slice 3) — Zoma catalog create/update, product feeds, feed upload sessions
  * and feed rules for external agents.
  *
- *   meta_catalog_create             create a catalog in the account's business       (read-back)
- *   meta_catalog_update             rename a business-owned catalog                   (read-back)
- *   meta_catalog_delete             delete a business-owned catalog         (preview → confirm)
- *   meta_product_feed_create        create a scheduled https feed on a catalog       (read-back)
- *   meta_product_feed_update        rename / reschedule a feed                        (read-back)
- *   meta_product_feed_delete        delete a feed                          (preview → confirm)
- *   meta_feed_upload_create         start a one-off upload session from an https URL  (read-back)
+ *   meta_catalog_create             create a catalog in the account's business
+ *   meta_catalog_update             rename a business-owned catalog
+ *   meta_catalog_delete             delete a business-owned catalog
+ *   meta_product_feed_create        create a scheduled https feed on a catalog
+ *   meta_product_feed_update        rename / reschedule a feed
+ *   meta_product_feed_delete        delete a feed
+ *   meta_feed_upload_create         start a one-off upload session from an https URL
  *   meta_feed_upload_get            READ: one upload session (or the feed's recent sessions)
- *   meta_feed_rule_create           add a feed rule                                    (read-back)
+ *   meta_feed_rule_create           add a feed rule
  *   meta_feed_rule_get              READ: a feed's rules
- *   meta_feed_rule_delete           delete a feed rule                      (preview → confirm)
+ *   meta_feed_rule_delete           delete a feed rule (hidden and refused: Meta retired it, zomaUnavailableTools.ts)
  *
  * Listing feeds is the existing read-only meta_list_product_feeds (ENG-2918); it is not
  * duplicated here.
@@ -22,17 +22,16 @@
  * must be on that catalog's product_feeds edge, and a rule id on that feed's rules edge, so a
  * caller cannot reach another business's feed by guessing an id. Feed URLs must be https and
  * may not embed credentials (user:pass@); a URL is never echoed back with its query string.
- * Deletes use the shared Zoma guard (zomaWriteGuard): PREVIEW + single-use preview_token, then
+ * Every change is previewed first (metaCatalogGuard.ts): PREVIEW + single-use preview_token, then
  * confirm. Every write is read back from Meta; only CONFIRMED is success.
  */
 import { getJwtSecret } from '../config/jwt';
+import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { readAllPages } from './metaToolkitPaging';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
-import {
-  consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
-  rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
-} from './zomaWriteGuard';
+import { CONFIRM_PROPS, guardedCatalogChange, noCatalogChange, PREVIEW_HEADER, shown, TWO_CALLS } from './metaCatalogGuard';
+import { defaultConsumedTokenStore, type ConsumedTokens, type WriteVerification } from './zomaWriteGuard';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 
 export const META_CATALOG_FEED_TOOL_NAMES = [
@@ -65,10 +64,11 @@ export function isMetaCatalogFeedWrite(name: string): boolean {
   return isMetaCatalogFeedTool(name) && CATALOG_FEED_WRITE_KIND[name] !== undefined;
 }
 
-const FEED_FIELDS = 'id,name,schedule,update_schedule,product_count';
+const FEED_FIELDS = 'id,name,schedule{url,interval,day_of_week,hour,timezone},product_count';
 const UPLOAD_FIELDS = 'id,start_time,end_time,url,num_detected_items,num_invalid_items,num_persisted_items,error_count,warning_count';
 const RULE_FIELDS = 'id,attribute,rule_type,params';
 const INTERVALS = ['HOURLY', 'DAILY', 'WEEKLY'] as const;
+const DAYS = ['MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY', 'SUNDAY'] as const;
 const RULE_TYPES = ['mapping_rule', 'value_mapping_rule', 'letter_case_rule', 'fallback_rule', 'regex_replace_rule'] as const;
 const VERTICALS = ['commerce', 'hotels', 'flights', 'destinations', 'home_listings', 'vehicles'] as const;
 
@@ -78,17 +78,14 @@ const FEED_PROP = { feed_id: { type: 'string', description: 'Numeric product fee
 const SCHEDULE_PROPS = {
   url: { type: 'string', description: 'https URL Meta fetches the feed file from. No embedded user:password.' },
   interval: { type: 'string', enum: [...INTERVALS], description: 'How often Meta fetches the URL.' },
-  hour: { type: 'integer', minimum: 0, maximum: 23, description: 'Hour of day (UTC) for DAILY / WEEKLY fetches.' },
-};
-const CONFIRM_PROPS = {
-  confirm: { type: 'boolean', description: 'Omit to get a PREVIEW (nothing changes). Set true only after the user explicitly approved that preview, together with its preview_token.' },
-  preview_token: { type: 'string', description: 'The preview_token of the preview the user approved. Single use, 15 minutes; repeat the previewed arguments exactly.' },
+  hour: { type: 'integer', minimum: 0, maximum: 23, description: 'Hour of day (UTC). Required for DAILY and WEEKLY.' },
+  day_of_week: { type: 'string', enum: [...DAYS], description: 'Day of the fetch (UTC). Required for WEEKLY, not used otherwise.' },
 };
 const obj = (properties: Record<string, unknown>, required: string[]) => ({ type: 'object', properties, required, additionalProperties: false });
 
 export const META_CATALOG_FEED_TOOL_DEFINITIONS = [
-  { name: 'meta_catalog_create', description: 'Create a product catalog in this ad account\'s Meta Business portfolio. Verified by read-back.', inputSchema: obj({ ...ACCOUNT_PROP, name: { type: 'string', description: 'Catalog name.' }, vertical: { type: 'string', enum: [...VERTICALS], description: 'What the catalog sells: commerce (products), hotels, flights, destinations, home_listings or vehicles. Omit for Meta\'s default.' } }, ['name']) },
-  { name: 'meta_catalog_update', description: 'Rename a catalog owned by this ad account\'s business. Verified by read-back.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, name: { type: 'string', description: 'New catalog name.' } }, ['catalog_id', 'name']) },
+  { name: 'meta_catalog_create', description: 'Create a product catalog in this ad account\'s Meta Business portfolio. ' + TWO_CALLS, inputSchema: obj({ ...ACCOUNT_PROP, name: { type: 'string', description: 'Catalog name.' }, vertical: { type: 'string', enum: [...VERTICALS], description: 'What the catalog sells: commerce (products), hotels, flights, destinations, home_listings or vehicles. Omit for Meta\'s default.' }, ...CONFIRM_PROPS }, ['name']) },
+  { name: 'meta_catalog_update', description: 'Rename a catalog owned by this ad account\'s business. ' + TWO_CALLS, inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, name: { type: 'string', description: 'New catalog name.' }, ...CONFIRM_PROPS }, ['catalog_id', 'name']) },
   {
     name: 'meta_catalog_delete',
     description: 'Delete a product catalog owned by this ad account\'s business, with its products, product sets and feeds. Two calls: PREVIEW + preview_token, then confirm=true with the token. Refused while ACTIVE campaigns or ad sets of this account advertise from it, unless confirm_in_use=true; Meta also blocks deleting a catalog with live product sets in any ad account of the business, and confirm_in_use lifts that block too. Verified by read-back.',
@@ -97,12 +94,12 @@ export const META_CATALOG_FEED_TOOL_DEFINITIONS = [
       confirm_in_use: { type: 'boolean', description: 'Delete even though ads may be using this catalog: ACTIVE campaigns or ad sets of this account, and any ads in other ad accounts of this business (Zoma cannot check those; Meta\'s own block is lifted). They stop delivering. Only after the user explicitly accepted that.' },
     }, ['catalog_id']),
   },
-  { name: 'meta_product_feed_create', description: 'Create a product feed on an owned catalog, optionally fetched on a schedule from an https URL. Verified by read-back. List feeds with meta_list_product_feeds.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, name: { type: 'string', description: 'Feed name.' }, ...SCHEDULE_PROPS }, ['catalog_id', 'name']) },
-  { name: 'meta_product_feed_update', description: 'Rename or reschedule a product feed of an owned catalog. Verified by read-back.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, name: { type: 'string', description: 'New feed name. Omit to keep the current one.' }, ...SCHEDULE_PROPS }, ['catalog_id', 'feed_id']) },
+  { name: 'meta_product_feed_create', description: 'Create a product feed on an owned catalog, optionally fetched on a schedule from an https URL. List feeds with meta_list_product_feeds. ' + TWO_CALLS, inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, name: { type: 'string', description: 'Feed name.' }, ...SCHEDULE_PROPS, ...CONFIRM_PROPS }, ['catalog_id', 'name']) },
+  { name: 'meta_product_feed_update', description: 'Rename or reschedule a product feed of an owned catalog. ' + TWO_CALLS, inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, name: { type: 'string', description: 'New feed name. Omit to keep the current one.' }, ...SCHEDULE_PROPS, ...CONFIRM_PROPS }, ['catalog_id', 'feed_id']) },
   { name: 'meta_product_feed_delete', description: 'Delete a product feed (its products stop updating from it). Two calls: PREVIEW + preview_token, then confirm=true with the token. Verified by read-back.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, ...CONFIRM_PROPS }, ['catalog_id', 'feed_id']) },
-  { name: 'meta_feed_upload_create', description: 'Start a one-off upload session: Meta fetches the given https URL into the feed now. Check progress with meta_feed_upload_get.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, url: SCHEDULE_PROPS.url, update_only: { type: 'boolean', description: 'Only update existing items; do not create or delete.' } }, ['catalog_id', 'feed_id', 'url']) },
+  { name: 'meta_feed_upload_create', description: 'Start a one-off upload session: Meta fetches the given https URL into the feed now. Check progress with meta_feed_upload_get. ' + TWO_CALLS, inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, url: SCHEDULE_PROPS.url, update_only: { type: 'boolean', description: 'Only update existing items; do not create or delete.' }, ...CONFIRM_PROPS }, ['catalog_id', 'feed_id', 'url']) },
   { name: 'meta_feed_upload_get', description: 'Read-only. One upload session of a feed (upload_id), or the feed\'s recent sessions with item/error counts.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, upload_id: { type: 'string', description: 'One upload session to read. Omit to list the feed\'s recent sessions and their IDs.' } }, ['catalog_id', 'feed_id']) },
-  { name: 'meta_feed_rule_create', description: 'Add a rule that transforms a feed attribute on ingest (e.g. map a column, set a fallback). Verified by read-back.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, attribute: { type: 'string', description: 'Feed column / attribute the rule applies to, e.g. brand (letters, digits, _ . -).' }, rule_type: { type: 'string', enum: [...RULE_TYPES], description: 'mapping_rule, value_mapping_rule, letter_case_rule, fallback_rule or regex_replace_rule.' }, params: { type: 'object', additionalProperties: { type: 'string' }, description: 'Rule settings as string key/value pairs, sent to Meta as the rule\'s params; the keys depend on rule_type.' } }, ['catalog_id', 'feed_id', 'attribute', 'rule_type', 'params']) },
+  { name: 'meta_feed_rule_create', description: 'Add a rule that transforms a feed attribute on ingest (e.g. map a column, set a fallback). A rule cannot be removed later without deleting the whole feed. ' + TWO_CALLS, inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, attribute: { type: 'string', description: 'Feed column / attribute the rule applies to, e.g. brand (letters, digits, _ . -).' }, rule_type: { type: 'string', enum: [...RULE_TYPES], description: 'mapping_rule, value_mapping_rule, letter_case_rule, fallback_rule or regex_replace_rule.' }, params: { type: 'object', additionalProperties: { type: 'string' }, description: 'Rule settings as string key/value pairs, sent to Meta as the rule\'s params; the keys depend on rule_type.' }, ...CONFIRM_PROPS }, ['catalog_id', 'feed_id', 'attribute', 'rule_type', 'params']) },
   { name: 'meta_feed_rule_get', description: 'Read-only. List a feed\'s rules.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP }, ['catalog_id', 'feed_id']) },
   { name: 'meta_feed_rule_delete', description: 'Delete a feed rule. Two calls: PREVIEW + preview_token, then confirm=true with the token. Verified by read-back.', inputSchema: obj({ ...ACCOUNT_PROP, ...CATALOG_PROP, ...FEED_PROP, rule_id: { type: 'string', description: 'Feed rule ID, from meta_feed_rule_get.' }, ...CONFIRM_PROPS }, ['catalog_id', 'feed_id', 'rule_id']) },
 ];
@@ -164,7 +161,7 @@ const defaultDeps: MetaCatalogFeedDeps = {
 
 const metaMessage = (error: any) => String(error?.metaError?.message || error?.message || 'Meta request failed');
 const numericId = (v: unknown) => /^\d+$/.test(String(v ?? ''));
-const list = (res: any): any[] => (Array.isArray(res?.data) ? res.data : []);
+const list = (res: any): any[] => requireMetaRows(res, 'Could not read from Meta: Meta request failed. Nothing was changed.');
 
 function assertOnlyKeys(args: any, allowed: string[]) {
   const extra = Object.keys(args).filter((k) => args[k] !== undefined && !allowed.includes(k));
@@ -191,20 +188,52 @@ export function validateFeedUrl(raw: unknown): { url: string; display: string } 
 }
 
 function scheduleParam(args: any): string | undefined {
-  if (args.url === undefined && args.interval === undefined && args.hour === undefined) return undefined;
+  if (args.url === undefined && args.interval === undefined && args.hour === undefined && args.day_of_week === undefined) return undefined;
   if (args.url === undefined || args.interval === undefined) throw new MetaToolkitRefusal('A schedule needs both url and interval.');
   const { url } = validateFeedUrl(args.url);
   if (!(INTERVALS as readonly string[]).includes(String(args.interval))) throw new MetaToolkitRefusal(`interval must be one of ${INTERVALS.join(', ')}.`);
-  const schedule: Record<string, unknown> = { url, interval: String(args.interval) };
+  const interval = String(args.interval);
+  const schedule: Record<string, unknown> = { url, interval };
+  // Meta requires these (ENG-3752); asked for here, so the user doesn't approve a schedule that Meta then refuses.
+  if (interval !== 'HOURLY' && args.hour === undefined) throw new MetaToolkitRefusal(`A ${interval} schedule needs hour (0-23, UTC).`);
+  if ((interval === 'WEEKLY') !== (args.day_of_week !== undefined)) {
+    throw new MetaToolkitRefusal(interval === 'WEEKLY' ? `A WEEKLY schedule needs day_of_week: ${DAYS.join(', ')}.` : 'day_of_week applies only to a WEEKLY schedule.');
+  }
+  if (interval === 'WEEKLY') {
+    if (!(DAYS as readonly string[]).includes(String(args.day_of_week))) throw new MetaToolkitRefusal(`day_of_week must be one of ${DAYS.join(', ')}.`);
+    schedule.day_of_week = String(args.day_of_week);
+  }
   if (args.hour !== undefined) {
     const hour = Number(args.hour);
     if (!Number.isInteger(hour) || hour < 0 || hour > 23) throw new MetaToolkitRefusal('hour must be an integer 0-23.');
     schedule.hour = hour;
+    schedule.timezone = 'UTC'; // Meta's default is America/Los_Angeles (ENG-3752)
   }
   return JSON.stringify(schedule);
 }
 
-const scheduleUrl = (feed: any): string | undefined => feed?.schedule?.url ?? feed?.update_schedule?.url;
+/** A schedule as the preview shows it. The feed URL never carries its query string: it can hold a token. */
+function scheduleText(schedule: any): string {
+  let where = 'an unreadable URL';
+  try {
+    where = validateFeedUrl(schedule?.url).display;
+  } catch {
+    /* an old feed can have an http or credentialed URL, which is not echoed */
+  }
+  const day = schedule?.day_of_week ? ` on ${shown(schedule.day_of_week)}` : '';
+  const hour = schedule?.hour === undefined ? '' : ` at ${shown(schedule.hour)}:00${schedule.timezone ? ` ${shown(schedule.timezone)}` : ''}`;
+  return `${where} ${String(schedule?.interval ?? '').toLowerCase()}${day}${hour}`;
+}
+
+/** ENG-3752: whether Meta stored the schedule that was sent. Throws when a sent setting can't be read, which is UNCONFIRMED. */
+function scheduleStored(sent: string | undefined, feed: any): boolean {
+  if (!sent) return true;
+  const plain = (v: unknown) => (v === 'Etc/UTC' ? 'UTC' : String(v));
+  const pairs = Object.entries(JSON.parse(sent)).map(([key, value]) => ({ got: feed?.schedule?.[key], value, key }));
+  if (pairs.some(({ got, value, key }) => got !== undefined && got !== null && (key === 'url' ? got !== value : plain(got).toUpperCase() !== plain(value).toUpperCase()))) return false;
+  if (pairs.some(({ got }) => got === undefined || got === null)) throw new Error('Meta did not return the whole schedule.');
+  return true;
+}
 
 /** Run one ENG-2926 tool. `accountId` is the resolved, ownership-checked ad account. */
 export async function runMetaCatalogFeedTool(
@@ -231,7 +260,7 @@ export async function runMetaCatalogFeedTool(
     if (forWrite && c.access !== 'owned') throw new MetaToolkitRefusal(`Catalog ${id} is shared with this business, not owned by it; only its owner can change it. Nothing was changed.`);
     return id;
   };
-  const feedsOf = async (catalogId: string) => list(await read(`${catalogId}/product_feeds`, { fields: FEED_FIELDS, limit: '100' }));
+  const feedsOf = async (catalogId: string) => list(await readAllPages(read, `${catalogId}/product_feeds`, { fields: FEED_FIELDS, limit: '100' }));
   const ownedFeed = async (catalogId: string, raw: unknown) => {
     const id = String(raw ?? '');
     if (!numericId(id)) throw new MetaToolkitRefusal('feed_id must be a numeric Meta product feed id.');
@@ -239,7 +268,7 @@ export async function runMetaCatalogFeedTool(
     if (!feed) throw new MetaToolkitRefusal(`Feed ${id} is not a feed of catalog ${catalogId}. Nothing was changed.`);
     return { id, feed };
   };
-  const rulesOf = async (feedId: string) => list(await read(`${feedId}/rules`, { fields: RULE_FIELDS, limit: '100' }));
+  const rulesOf = async (feedId: string) => list(await readAllPages(read, `${feedId}/rules`, { fields: RULE_FIELDS, limit: '100' }));
 
   /** Execute one write and verify it by read-back; never throws for a Meta outcome. */
   const write = async (
@@ -275,43 +304,20 @@ export async function runMetaCatalogFeedTool(
     };
   };
 
-  /** Preview → confirm wrapper for deletes (shared zomaWriteGuard semantics). */
-  const guarded = async (fingerprintInput: Record<string, unknown>, previewText: string, run: () => Promise<any>) => {
-    const fingerprint = previewFingerprint({ userId, tool: name, accountId, ...fingerprintInput });
-    const now = deps.now();
-    const secret = deps.secret();
-    const freshPreview = () => previewResponse({ secret, userId, now, fingerprint, preview: previewText });
-    if (confirm !== true) {
-      // Shadow mode (ENG-3270): no standing authorization is passed; classification is telemetry only.
-      try {
-        const change = metaCatalogFeedDeleteToCampaignChange(name, userId, accountId, fingerprintInput);
-        if (change) {
-          const pending = (deps.shadowClassify ?? defaultMetaCatalogFeedShadowClassify)(change, classifyCampaignChange(change, null));
-          if (pending) pending.catch(() => undefined);
-        }
-      } catch {
-        /* telemetry must never break a preview */
-      }
-      return freshPreview();
-    }
-    if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
-      return {
-        ...freshPreview(),
-        status: 'PREVIEW_MISMATCH',
-        note: 'The confirmation did not match a current preview (missing, expired, or the arguments or Meta state changed). Nothing was sent. Show this new preview and get approval again.',
-      };
-    }
-    if (!(await consumeToken(deps.consumedTokens, previewToken, now))) {
-      const replay = replayTokenOutcome(deps.tokenOutcomes, previewToken, now);
-      if (replay) return replay;
-      throw new MetaToolkitRefusal('This preview_token was already used. Run a new preview for another change.');
-    }
-    return rememberTokenOutcome(deps.tokenOutcomes, previewToken, await run());
-  };
-  if (confirm !== undefined || previewToken !== undefined) {
-    if (name !== 'meta_product_feed_delete' && name !== 'meta_feed_rule_delete' && name !== 'meta_catalog_delete') {
-      throw new MetaToolkitRefusal(`${name} takes no confirm / preview_token.`);
-    }
+  const catalogLabel = (id: string) => `catalog ${id} ("${catalogs.get(id)?.name ?? ''}")`;
+  /** Preview → confirm for this tool's change. */
+  const guarded = (fingerprint: Record<string, unknown>, preview: string, run: () => Promise<any>) => guardedCatalogChange({
+    deps, userId, accountId, tool: name, confirm, previewToken, fingerprint, preview,
+    // Shadow mode (ENG-3270, deletes only): no standing authorization is passed; classification is telemetry only.
+    onPreview: () => {
+      const change = metaCatalogFeedDeleteToCampaignChange(name, userId, accountId, fingerprint);
+      if (!change) return;
+      const pending = (deps.shadowClassify ?? defaultMetaCatalogFeedShadowClassify)(change, classifyCampaignChange(change, null));
+      if (pending) pending.catch(() => undefined);
+    },
+  }, run);
+  if ((confirm !== undefined || previewToken !== undefined) && !isMetaCatalogFeedWrite(name)) {
+    throw new MetaToolkitRefusal(`${name} takes no confirm / preview_token.`);
   }
   if (confirmInUse !== undefined) {
     if (name !== 'meta_catalog_delete') throw new MetaToolkitRefusal('confirm_in_use applies only to meta_catalog_delete.');
@@ -327,21 +333,28 @@ export async function runMetaCatalogFeedTool(
         if (!(VERTICALS as readonly string[]).includes(String(args.vertical))) throw new MetaToolkitRefusal(`vertical must be one of ${VERTICALS.join(', ')}.`);
         params.vertical = String(args.vertical);
       }
-      return write('catalog create', 'POST', `${businessId}/owned_product_catalogs`, params, async (res) => {
+      const preview = [
+        PREVIEW_HEADER,
+        `Create catalog "${catalogName}"${params.vertical ? ` (${params.vertical})` : ''} in Meta business ${businessId}.`,
+      ].join('\n');
+      return guarded({ businessId, params }, preview, () => write('catalog create', 'POST', `${businessId}/owned_product_catalogs`, params, async (res) => {
         const id = String(res?.id ?? '');
         const after = await readBusinessCatalogs(read, accountId);
         return { ok: numericId(id) && after.catalogs.get(id)?.name === catalogName, id };
-      }, { name: catalogName });
+      }, { name: catalogName }));
     }
 
     case 'meta_catalog_update': {
       assertOnlyKeys(args, ['account_id', 'catalog_id', 'name']);
       const catalogId = ownedCatalog(args.catalog_id, true);
       const catalogName = requireName(args.name, 'Catalog');
-      return write('catalog update', 'POST', catalogId, { name: catalogName }, async () => {
+      const before = catalogs.get(catalogId)?.name ?? null;
+      if (before === catalogName) return noCatalogChange('catalog', { id: catalogId });
+      const preview = [PREVIEW_HEADER, `Rename catalog ${catalogId} from "${before ?? ''}" to "${catalogName}".`].join('\n');
+      return guarded({ catalogId, name: catalogName, before }, preview, () => write('catalog update', 'POST', catalogId, { name: catalogName }, async () => {
         const after = await readBusinessCatalogs(read, accountId);
         return { ok: after.catalogs.get(catalogId)?.name === catalogName };
-      }, { id: catalogId });
+      }, { id: catalogId }));
     }
 
     case 'meta_catalog_delete': {
@@ -365,51 +378,66 @@ export async function runMetaCatalogFeedTool(
         ...list(adsets).filter((a) => isActive(a) && setIds.has(String(a?.promoted_object?.product_set_id ?? ''))),
       ];
       const scanIncomplete = Boolean(campaigns?.paging?.next || adsets?.paging?.next || sets?.paging?.next);
+      // ENG-3816: the users found are not all of them, and the delete can't be undone.
+      const mayBeMore = scanIncomplete ? ' Not every campaign, ad set and product set was checked, so more can use it.' : '';
       if ((users.length || scanIncomplete) && confirmInUse !== true) {
         throw new MetaToolkitRefusal(users.length
-          ? `Catalog ${catalogId} is used by ${users.length} ACTIVE campaign(s) / ad set(s) of this account (${users.map((u) => `${u.name || u.id} [${u.id}]`).join(', ')}); deleting it stops their delivery. Nothing was changed. Pause them first, or repeat with confirm_in_use=true after the user explicitly accepts that.`
+          ? `Catalog ${catalogId} is used by ${users.length} ACTIVE campaign(s) / ad set(s) of this account (${users.map((u) => `${u.name || u.id} [${u.id}]`).join(', ')}); deleting it stops their delivery.${mayBeMore} Nothing was changed. Pause them first, or repeat with confirm_in_use=true after the user explicitly accepts that.`
           : `This account has more than ${IN_USE_SCAN_LIMIT} campaigns or ad sets, or the catalog has more than 100 product sets, so Zoma could not prove catalog ${catalogId} is unused. Nothing was changed. Repeat with confirm_in_use=true only after the user explicitly accepts that ACTIVE ads may stop delivering.`);
       }
       const preview = [
-        'PREVIEW — nothing has changed yet.',
-        `Delete catalog ${catalogId} ("${catalog?.name ?? ''}", ${catalog?.product_count ?? 'unknown'} products, ${setIds.size} product set(s), ${feeds.length} feed(s)) from this business. This cannot be undone.`,
-        ...(confirmInUse === true ? [`confirm_in_use: ${users.length ? `${users.length} ACTIVE campaign(s) / ad set(s) of this account advertise from it and will stop delivering.` : 'Zoma could not prove the catalog is unused.'} Meta's own block on deleting a catalog with live product sets is lifted too, so ads in OTHER ad accounts of this business that use this catalog (Zoma did not check those) will also stop delivering.`] : []),
+        PREVIEW_HEADER,
+        `Delete catalog ${catalogId} ("${catalog?.name ?? ''}", ${catalog?.product_count ?? 'unknown'} products, ${sets?.paging?.next ? 'at least ' : ''}${setIds.size} product set(s), ${feeds.length} feed(s)) from this business. This cannot be undone.`,
+        ...(confirmInUse === true ? [`confirm_in_use: ${users.length ? `${users.length} ACTIVE campaign(s) / ad set(s) of this account advertise from it and will stop delivering.${mayBeMore}` : 'Zoma could not prove the catalog is unused.'} Meta's own block on deleting a catalog with live product sets is lifted too, so ads in OTHER ad accounts of this business that use this catalog (Zoma did not check those) will also stop delivering.`] : []),
       ].join('\n');
       const params: Record<string, string> = confirmInUse === true ? { allow_delete_catalog_with_live_product_set: 'true' } : {};
-      return guarded({ catalogId, confirmInUse: confirmInUse === true, users: users.map((u) => String(u.id)).sort() }, preview, () => write('catalog delete', 'DELETE', catalogId, params, async () => {
+      return guarded({ catalogId, confirmInUse: confirmInUse === true, users: users.map((u) => String(u.id)).sort(), scanIncomplete: scanIncomplete || undefined }, preview, () => write('catalog delete', 'DELETE', catalogId, params, async () => {
         const after = await readBusinessCatalogs(read, accountId);
         return { ok: !after.catalogs.has(catalogId) };
       }, { id: catalogId }));
     }
 
     case 'meta_product_feed_create': {
-      assertOnlyKeys(args, ['account_id', 'catalog_id', 'name', 'url', 'interval', 'hour']);
+      assertOnlyKeys(args, ['account_id', 'catalog_id', 'name', 'url', 'interval', 'hour', 'day_of_week']);
       const catalogId = ownedCatalog(args.catalog_id, true);
       const feedName = requireName(args.name, 'Feed');
       const schedule = scheduleParam(args);
       const params: Record<string, string> = { name: feedName, ...(schedule ? { schedule } : {}) };
-      return write('product feed create', 'POST', `${catalogId}/product_feeds`, params, async (res) => {
+      const preview = [
+        PREVIEW_HEADER,
+        `Create feed "${feedName}" on ${catalogLabel(catalogId)}.`,
+        schedule ? `Meta fetches ${scheduleText(JSON.parse(schedule))}, and adds, changes or removes products to match the file.` : 'No schedule: products arrive only when a file is uploaded.',
+      ].join('\n');
+      return guarded({ catalogId, params }, preview, () => write('product feed create', 'POST', `${catalogId}/product_feeds`, params, async (res) => {
         const id = String(res?.id ?? '');
         const feed = (await feedsOf(catalogId)).find((f) => String(f?.id) === id);
-        return { ok: !!feed && feed.name === feedName, id };
-      }, { catalog_id: catalogId });
+        return { ok: !!feed && feed.name === feedName && scheduleStored(schedule, feed), id };
+      }, { catalog_id: catalogId }));
     }
 
     case 'meta_product_feed_update': {
-      assertOnlyKeys(args, ['account_id', 'catalog_id', 'feed_id', 'name', 'url', 'interval', 'hour']);
+      assertOnlyKeys(args, ['account_id', 'catalog_id', 'feed_id', 'name', 'url', 'interval', 'hour', 'day_of_week']);
       const catalogId = ownedCatalog(args.catalog_id, true);
-      const { id: feedId } = await ownedFeed(catalogId, args.feed_id);
+      const { id: feedId, feed: current } = await ownedFeed(catalogId, args.feed_id);
       const params: Record<string, string> = {};
       if (args.name !== undefined) params.name = requireName(args.name, 'Feed');
       const schedule = scheduleParam(args);
       if (schedule) params.schedule = schedule;
       if (!Object.keys(params).length) throw new MetaToolkitRefusal('Nothing to update: pass name and/or url + interval.');
-      return write('product feed update', 'POST', feedId, params, async () => {
+      if (!schedule && params.name === current?.name) return noCatalogChange('product feed', { id: feedId, catalog_id: catalogId });
+      const now = current?.schedule;
+      const before = { name: current?.name ?? null, schedule: now ? { url: now.url, interval: now.interval, day_of_week: now.day_of_week, hour: now.hour, timezone: now.timezone } : null };
+      const preview = [
+        PREVIEW_HEADER,
+        `Change feed ${feedId} ("${before.name ?? ''}") on ${catalogLabel(catalogId)}.`,
+        ...(params.name !== undefined && params.name !== before.name ? [`name: ${shown(before.name)} → ${params.name}`] : []),
+        ...(schedule ? [`schedule: ${before.schedule ? scheduleText(before.schedule) : 'none'} → ${scheduleText(JSON.parse(schedule))}`] : []),
+      ].join('\n');
+      return guarded({ catalogId, feedId, params, before }, preview, () => write('product feed update', 'POST', feedId, params, async () => {
         const feed = (await feedsOf(catalogId)).find((f) => String(f?.id) === feedId);
         const nameOk = params.name === undefined || feed?.name === params.name;
-        const urlOk = !schedule || scheduleUrl(feed) === undefined || scheduleUrl(feed) === JSON.parse(schedule).url;
-        return { ok: !!feed && nameOk && urlOk };
-      }, { id: feedId, catalog_id: catalogId });
+        return { ok: !!feed && nameOk && scheduleStored(schedule, feed) };
+      }, { id: feedId, catalog_id: catalogId }));
     }
 
     case 'meta_product_feed_delete': {
@@ -417,7 +445,7 @@ export async function runMetaCatalogFeedTool(
       const catalogId = ownedCatalog(args.catalog_id, true);
       const { id: feedId, feed } = await ownedFeed(catalogId, args.feed_id);
       const preview = [
-        'PREVIEW — nothing has changed yet.',
+        PREVIEW_HEADER,
         `Delete feed ${feedId} ("${feed?.name ?? ''}", ${feed?.product_count ?? 'unknown'} products) from catalog ${catalogId}. Its products stop updating from this feed.`,
       ].join('\n');
       return guarded({ catalogId, feedId }, preview, () => write('product feed delete', 'DELETE', feedId, {}, async () => ({
@@ -428,14 +456,19 @@ export async function runMetaCatalogFeedTool(
     case 'meta_feed_upload_create': {
       assertOnlyKeys(args, ['account_id', 'catalog_id', 'feed_id', 'url', 'update_only']);
       const catalogId = ownedCatalog(args.catalog_id, true);
-      const { id: feedId } = await ownedFeed(catalogId, args.feed_id);
+      const { id: feedId, feed } = await ownedFeed(catalogId, args.feed_id);
       const { url, display } = validateFeedUrl(args.url);
       const params: Record<string, string> = { url, ...(args.update_only === true ? { update_only: 'true' } : {}) };
-      return write('feed upload', 'POST', `${feedId}/uploads`, params, async (res) => {
+      const preview = [
+        PREVIEW_HEADER,
+        `Meta fetches ${display} into feed ${feedId} ("${feed?.name ?? ''}", ${feed?.product_count ?? 'unknown'} products) on ${catalogLabel(catalogId)} now.`,
+        args.update_only === true ? 'Only products already in the feed are changed; none are added or deleted.' : 'This can add, change and delete products of this feed to match the file.',
+      ].join('\n');
+      return guarded({ catalogId, feedId, params }, preview, () => write('feed upload', 'POST', `${feedId}/uploads`, params, async (res) => {
         const id = String(res?.id ?? '');
         const uploads = list(await read(`${feedId}/uploads`, { fields: 'id', limit: '25' }));
         return { ok: numericId(id) && uploads.some((u) => String(u?.id) === id), id };
-      }, { feed_id: feedId, url: display });
+      }, { feed_id: feedId, url: display }));
     }
 
     case 'meta_feed_upload_get': {
@@ -462,10 +495,18 @@ export async function runMetaCatalogFeedTool(
       if (!ruleParams || typeof ruleParams !== 'object' || Array.isArray(ruleParams) || !Object.values(ruleParams).every((v) => typeof v === 'string')) {
         throw new MetaToolkitRefusal('params must be an object of string values.');
       }
-      return write('feed rule create', 'POST', `${feedId}/rules`, { attribute, rule_type: String(args.rule_type), params: JSON.stringify(ruleParams) }, async (res) => {
+      const params = { attribute, rule_type: String(args.rule_type), params: JSON.stringify(ruleParams) };
+      const preview = [
+        PREVIEW_HEADER,
+        `Add a ${params.rule_type} on attribute "${attribute}" to feed ${feedId} on ${catalogLabel(catalogId)}.`,
+        `Settings: ${shown(params.params)}`,
+        'It changes product data on the feed\'s next uploads.',
+        'It cannot be removed later: Meta no longer lets apps delete a feed rule. Only deleting the whole feed removes it.',
+      ].join('\n');
+      return guarded({ catalogId, feedId, params }, preview, () => write('feed rule create', 'POST', `${feedId}/rules`, params, async (res) => {
         const id = String(res?.id ?? '');
         return { ok: numericId(id) && (await rulesOf(feedId)).some((r) => String(r?.id) === id), id };
-      }, { feed_id: feedId });
+      }, { feed_id: feedId }));
     }
 
     case 'meta_feed_rule_get': {
@@ -484,7 +525,7 @@ export async function runMetaCatalogFeedTool(
       const rule = (await rulesOf(feedId)).find((r) => String(r?.id) === ruleId);
       if (!rule) throw new MetaToolkitRefusal(`Rule ${ruleId} is not a rule of feed ${feedId}. Nothing was changed.`);
       const preview = [
-        'PREVIEW — nothing has changed yet.',
+        PREVIEW_HEADER,
         `Delete ${rule?.rule_type ?? 'rule'} ${ruleId} on attribute "${rule?.attribute ?? ''}" from feed ${feedId}. Future ingests no longer apply it.`,
       ].join('\n');
       return guarded({ catalogId, feedId, ruleId }, preview, () => write('feed rule delete', 'DELETE', ruleId, {}, async () => ({

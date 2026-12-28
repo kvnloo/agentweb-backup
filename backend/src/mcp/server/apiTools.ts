@@ -17,8 +17,9 @@ import { mcpToolRegistry } from './registry';
 import { mcpFetch } from './httpClient';
 import { KB_WRITE_REQUEST_REF_MAX_CHARS, runGatedKbWrite } from './kbWriteGate';
 import { API_KEY_SCOPE_KNOWLEDGE_DELETE, API_KEY_SCOPE_KNOWLEDGE_WRITE, KNOWLEDGE_API_KEY_SCOPES } from './apiKeyScopes';
-import { sendEmmaTurn } from './emmaTurnCall';
+import { requireTurnText, sendEmmaTurn } from './emmaTurnCall';
 import { sessionForExternalAgent } from './sessionForAgent';
+import { PUBLIC_NODE_BUDGET, publicNodeCount } from './publicResponseSanitizer';
 import './adminLookupTools';
 import './readEmailTool';
 // Smartlead for outside agents (aw_ keys with smartlead:read / smartlead:control only).
@@ -27,7 +28,7 @@ import './stackadaptReportingTool';
 // Lemlist for outside agents (aw_ keys with lemlist:read only; read tools only).
 import './lemlistTools';
 import './conversionSummaryTool';
-import './memoryTools';
+import { exactArgs } from './memoryTools';
 import './gtmTools';
 import './gtmEmailTool';
 import './leadReadTools';
@@ -49,7 +50,7 @@ import './deepResearchTool';
 import './htmlTemplateTool';
 import type { AgentRunStatus } from '../../services/agentMode/runStore';
 import { fetchMergedPRs, formatDigestText } from '../../services/prDigestService';
-import { SCHEDULED_CHATS_DEFAULT_LIMIT, SCHEDULED_CHATS_MAX_LIMIT } from '../../utils/scheduledChatsPage';
+import { encodeListCursor, LIST_PAGE_DEFAULT_LIMIT, LIST_PAGE_MAX_LIMIT, parseListPage } from '../../utils/listPage';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -63,6 +64,7 @@ import { publishWithdrawnMidFlight } from '../../utils/scheduledPublishConsentGu
 import { resolveClientScopedContext } from './adminClientScope';
 import { executeCrossAccountLeadAdd, normalizeAddLeadPayload, previewLeadAdd, resolveDryRunFlag } from './manageLeadsCrossAccountAdd';
 import { executeBrandRead, executeBrandUpdate } from './manageBrandWrites';
+import { LEAD_FILTER_OPERATORS } from '../../utils/leadSchema';
 import { executeStrategyRead, executeStrategyUpdate } from './manageStrategyWrites';
 import { buildKbListQuery, KB_LIST_TYPES, MAX_KB_LIST_LIMIT, MAX_KB_LIST_OFFSET, withoutSignedStorageLinks } from './knowledgeBaseParams';
 import { buildLeadListQuery, executeLeadAdd, executeLeadDelete, executeLeadListDelete, executeLeadListUpdate, executeLeadUpdate, MAX_LEAD_ROWS_PER_CALL } from './manageLeadsWrites';
@@ -243,6 +245,8 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    // An image may come with only spaces: the route needs some text to accept it.
+    if (!args.media_urls?.length) requireTurnText('emma_send_message', 'message', args.message);
     const body: any = {
       sessionId: args.session_id,
       userMessage: args.message,
@@ -420,7 +424,8 @@ mcpToolRegistry.register({
       // Terminal means the request ended, not that all detached or continuation work did.
       completion_confirmed: run !== null && run.status !== 'running' &&
         !['detached_still_building', 'timeout_partial_media', 'timeout_partial_work'].includes(run.finishReason ?? '') &&
-        data?.pendingUserQuestion?.status !== 'awaiting' && data?.pendingWorkPlanInput?.status !== 'awaiting',
+        data?.pendingUserQuestion?.status !== 'awaiting' && data?.pendingApprovalDeck?.status !== 'awaiting' &&
+        data?.pendingWorkPlanInput?.status !== 'awaiting',
     };
     return jsonResult(context?.externalMcp ? sessionForExternalAgent(answer) : answer);
   }
@@ -452,16 +457,52 @@ mcpToolRegistry.register({
   }
 });
 
+// ENG-1611: the list tools always ask for one bounded page, so a large client account cannot produce an unbounded response.
+const LIST_PAGE_SCHEMA_PROPERTIES = {
+  limit: { type: 'number', description: `Page size (default ${LIST_PAGE_DEFAULT_LIMIT}, max ${LIST_PAGE_MAX_LIMIT})` },
+  cursor: { type: 'string', description: 'Opaque nextCursor from a previous page' },
+};
+
+function listPageQueryParams(args: any): Record<string, string> {
+  // Models send null, '' or 0 for "not set": each of them means the default page, not a page of one row.
+  const asked = ['number', 'string'].includes(typeof args?.limit) ? Math.floor(Number(args.limit)) : 0;
+  const limit = asked >= 1 ? Math.min(LIST_PAGE_MAX_LIMIT, asked) : LIST_PAGE_DEFAULT_LIMIT;
+  return { limit: String(limit), ...(typeof args?.cursor === 'string' && args.cursor ? { cursor: args.cursor } : {}) };
+}
+
+/** Room for nextCursor and the envelope around the tool's answer. */
+const LIST_PAGE_NODE_MARGIN = 100;
+
+/**
+ * The public sanitiser nulls everything past its node budget, so an outside agent's page ends before that and nextCursor points at the
+ * first row left out. The first row is always kept, or a row bigger than the budget would stop the walk; nextCursor goes first for that case.
+ */
+function listPageForCaller(data: any, args: any, context: any): any {
+  if (context?.externalMcp !== true || !Array.isArray(data?.items)) return data;
+  const { items, nextCursor, ...rest } = data;
+  let room = PUBLIC_NODE_BUDGET - LIST_PAGE_NODE_MARGIN;
+  let kept = 0;
+  while (kept < items.length) {
+    room -= publicNodeCount(items[kept]);
+    if (room < 0 && kept > 0) break;
+    kept += 1;
+  }
+  if (kept === items.length) return { nextCursor, ...rest, items };
+  const page = parseListPage(listPageQueryParams(args));
+  const offset = page && 'offset' in page ? page.offset : 0;
+  return { nextCursor: encodeListCursor(offset + kept), ...rest, items: items.slice(0, kept) };
+}
+
 // ─── Tasks ──────────────────────────────────────────────────────────────────
 
 mcpToolRegistry.register({
   name: 'list_tasks',
   definition: {
     name: 'list_tasks',
-    description: 'List all tasks owned by the authenticated user, or a specific client (admin-only, via client_id).',
+    description: 'List tasks (newest first) for the authenticated user, or a specific client (admin-only, via client_id). Paginated: returns { items, nextCursor }; pass nextCursor back as cursor to get the next page (null = last page).',
     inputSchema: {
       type: 'object',
-      properties: { client_id: CLIENT_ID_SCHEMA_PROPERTY },
+      properties: { client_id: CLIENT_ID_SCHEMA_PROPERTY, ...LIST_PAGE_SCHEMA_PROPERTIES },
       required: []
     }
   },
@@ -470,9 +511,10 @@ mcpToolRegistry.register({
     const data = await mcpFetch({
       method: 'GET',
       path: '/api/tasks',
+      queryParams: listPageQueryParams(args),
       context: await resolveClientScopedContext(context, args?.client_id, 'list_tasks')
     });
-    return jsonResult(withoutSignedStorageLinks(data));
+    return jsonResult(listPageForCaller(withoutSignedStorageLinks(data), args, context));
   }
 });
 
@@ -641,30 +683,22 @@ mcpToolRegistry.register({
       type: 'object',
       properties: {
         client_id: CLIENT_ID_SCHEMA_PROPERTY,
-        limit: { type: 'number', description: `Page size (default ${SCHEDULED_CHATS_DEFAULT_LIMIT}, max ${SCHEDULED_CHATS_MAX_LIMIT})` },
-        cursor: { type: 'string', description: 'Opaque nextCursor from a previous page' },
+        ...LIST_PAGE_SCHEMA_PROPERTIES,
       },
       required: []
     }
   },
   /**
    * Lists scheduled chats for the caller, or (admin-only) for `args.client_id`'s account.
-   * ENG-1611: always requests a bounded page so a large client account cannot
-   * produce an unbounded response.
    */
   execute: async (args: any, context: any) => {
-    const limit = Number.isFinite(Number(args?.limit))
-      ? Math.min(SCHEDULED_CHATS_MAX_LIMIT, Math.max(1, Math.floor(Number(args.limit))))
-      : SCHEDULED_CHATS_DEFAULT_LIMIT;
-    const queryParams: Record<string, string> = { limit: String(limit) };
-    if (typeof args?.cursor === 'string' && args.cursor) queryParams.cursor = args.cursor;
     const data = await mcpFetch({
       method: 'GET',
       path: '/api/agent-mode/scheduled-chats',
-      queryParams,
+      queryParams: listPageQueryParams(args),
       context: await resolveClientScopedContext(context, args?.client_id, 'list_scheduled_chats')
     });
-    return jsonResult(data);
+    return jsonResult(listPageForCaller(data, args, context));
   }
 });
 
@@ -1097,10 +1131,10 @@ mcpToolRegistry.register({
   readOnly: true,
   definition: {
     name: 'list_lead_lists',
-    description: 'List all lead lists for the authenticated user, or for a specific client (admin-only, via client_id).',
+    description: 'List lead lists (your own first, newest first) for the authenticated user, or for a specific client (admin-only, via client_id). Paginated: returns { items, nextCursor }; pass nextCursor back as cursor to get the next page (null = last page).',
     inputSchema: {
       type: 'object',
-      properties: { client_id: CLIENT_ID_SCHEMA_PROPERTY },
+      properties: { client_id: CLIENT_ID_SCHEMA_PROPERTY, ...LIST_PAGE_SCHEMA_PROPERTIES },
       required: []
     }
   },
@@ -1114,9 +1148,10 @@ mcpToolRegistry.register({
     const data = await mcpFetch({
       method: 'GET',
       path: '/api/crm/lists',
+      queryParams: listPageQueryParams(args),
       context: await resolveClientScopedContext(context, args?.client_id, 'list_lead_lists')
     });
-    return jsonResult(data);
+    return jsonResult(listPageForCaller(data, args, context));
   }
 });
 
@@ -1899,14 +1934,22 @@ mcpToolRegistry.register({
             type: 'object',
             properties: {
               field: { type: 'string' },
-              operator: { type: 'string' },
-              value: {}
+              // ENG-3866: the text is the one Emma's own search_leads has.
+              operator: {
+                type: 'string',
+                enum: LEAD_FILTER_OPERATORS,
+                description: 'Comparison operator. ilike supports SQL-style wildcards: % matches any sequence of characters, _ matches any single character (case-insensitive). Example: "%@gmail.com" matches any Gmail address.'
+              },
+              value: { description: 'The value to compare against (not required for is_empty/is_not_empty)' }
             },
             required: ['field', 'operator']
           },
           description: 'Array of filter conditions'
         },
+        // ENG-3876: the texts are the ones Emma's own search_leads and get_leads have.
+        search: { type: 'string', description: 'Optional keyword search across all fields (name, email, company, title, notes, custom fields, etc.). Applied in addition to filters (AND logic).' },
         limit: { type: 'number', description: 'Max results (default 20, max 50)' },
+        cursor: { type: 'string', description: 'Pagination cursor returned as next_cursor from a previous call. Pass this to retrieve the next page of results.' },
         client_id: CLIENT_ID_SCHEMA_PROPERTY
       },
       required: ['list_id', 'filters']
@@ -1916,7 +1959,7 @@ mcpToolRegistry.register({
   execute: async (args: any, context: any) => {
     const data = await mcpFetch({
       method: 'POST', path: '/api/emma/search-leads', context: await resolveClientScopedContext(context, args.client_id, 'search_leads'),
-      body: { list_id: args.list_id, filters: args.filters, limit: args.limit }
+      body: { list_id: args.list_id, filters: args.filters, limit: args.limit, search: args.search, cursor: args.cursor }
     });
     return jsonResult(data);
   }
@@ -2963,7 +3006,12 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
-    const leadListId = typeof args.lead_list_id === 'string' && args.lead_list_id.trim() ? args.lead_list_id.trim() : null;
+    // ENG-3852: nothing checks the inputs of an outside agent's call before this. Clearing the list loses the page's leads, so only a stated null (or empty text) does it.
+    if (args?.lead_list_id !== null && typeof args?.lead_list_id !== 'string') {
+      exactArgs('set_landing_page_lead_list', args, ['page_id', 'lead_list_id']);
+      throw new Error('set_landing_page_lead_list: lead_list_id is required: the id of a lead list as text, or null to remove the list from the page. Nothing was changed.');
+    }
+    const leadListId = args.lead_list_id?.trim() || null;
     const data = await mcpFetch({
       method: 'PATCH', path: `/api/landing-pages/v0/generated/${encodeURIComponent(args.page_id)}/lead-list`, context: ctx(context),
       body: { leadListId }
@@ -3364,10 +3412,12 @@ mcpToolRegistry.register({
       properties: {
         prompt: { type: 'string', description: 'Detailed description of the image to generate' },
         filename: { type: 'string', description: 'Filename for the generated image' },
-        size: { type: 'string', description: 'Image size (e.g., 1024x1024, auto)', default: 'auto' },
+        size: { type: 'string', description: 'Image size (e.g., 1024x1024, auto)', default: '1024x1024' },
         quality: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Quality', default: 'medium' },
         input_images: { type: 'array', items: { type: 'string' }, description: 'Input images for editing' },
         logo_image: { type: 'string', description: 'Logo image URL to add' },
+        // ENG-3859: without this input an edit could never be confirmed. Same text as Emma's own generate_image.
+        confirm: { type: 'boolean', description: 'EDITING existing images only (when input_images is set): on the first call, omit (or false) — the tool returns the source image(s) it will edit and asks the user to confirm. Set true ONLY after the user has seen those images and approved. Ignored for text-to-image (no input_images), which never needs confirmation.' },
         image_model: { type: 'string', description: 'Model to use' },
         category: { type: 'string', enum: ['ad', 'organic_post'], description: "Use-case declaration for the human eval queue: 'ad' for paid ad creatives, 'organic_post' for organic social/content imagery" }
       },
@@ -3381,7 +3431,7 @@ mcpToolRegistry.register({
         prompt: args.prompt, filename: args.filename,
         size: args.size || '1024x1024', quality: args.quality || 'medium',
         input_images: args.input_images || [],
-        image_model: args.image_model, logo_image: args.logo_image,
+        image_model: args.image_model, logo_image: args.logo_image, confirm: args.confirm,
         category: args.category
       }
     });
@@ -5093,6 +5143,8 @@ mcpToolRegistry.register({
     }
   },
   execute: async (args: any, context: any) => {
+    // ENG-3852: any other value, such as "deactivate", used to unfreeze the account.
+    if (args?.action !== 'freeze' && args?.action !== 'unfreeze') throw new Error('freeze_user_account: action must be "freeze" or "unfreeze". Nothing was changed.');
     const path = args.action === 'freeze'
       ? `/api/admin/users/${encodeURIComponent(args.user_id)}/deactivate`
       : `/api/admin/users/${encodeURIComponent(args.user_id)}/reactivate`;

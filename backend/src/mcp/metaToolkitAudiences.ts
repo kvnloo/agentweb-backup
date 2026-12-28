@@ -29,7 +29,8 @@
 import { getJwtSecret } from '../config/jwt';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
+import { nextCursor } from './metaToolkitPaging';
 import { assertAdsManagementGranted } from './metaToolkitWrites';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import {
@@ -133,6 +134,20 @@ const MAX_EXCLUDE_AD_SETS = 50;
 const DEFAULT_EXCLUSION_NAME = 'Existing customers (Zoma)';
 const FORBIDDEN_PARAMS = ['confirm', 'override_tracking_check', 'tracking_override_token', 'budget_confirmation_token'];
 
+/** ENG-3734: what each action uses besides the account. Anything else used to be ignored without a word. */
+const ACTION_ARGS: Record<string, readonly string[]> = {
+  LIST: [],
+  GET: ['audience_id'],
+  LIST_AD_SETS: ['audience_id'],
+  CREATE: ['source', 'params'],
+  UPDATE: ['audience_id', 'params'],
+  ADD_USERS: ['audience_id', 'params'],
+  REMOVE_USERS: ['audience_id', 'params'],
+  DELETE: ['audience_id'],
+  EXCLUDE_CUSTOMERS: ['audience_id', 'ad_set_ids', 'ad_set_id', 'params'],
+};
+const CREATE_PARAMS = ['name', 'description', 'emails', 'phones'];
+
 const normAccount = (v: unknown) => String(v ?? '').trim().replace(/^act_/, '');
 
 interface Ctx {
@@ -235,9 +250,14 @@ async function listPaged(ctx: Ctx, path: string, fields: string) {
   let after: string | undefined;
   for (let page = 0; page < MAX_LIST_PAGES; page++) {
     const res = await ctx.deps.graph(ctx.userId, ctx.accountId, 'GET', path, { fields, limit: 200, ...(after ? { after } : {}) });
-    items.push(...(Array.isArray(res?.data) ? res.data : []));
-    after = res?.paging?.next ? res?.paging?.cursors?.after : undefined;
-    if (!after) return { items, truncated: false };
+    // ENG-3543: no list is a failed read, not "no ad set uses this audience". Each caller words the refusal and takes its
+    // reason from this error; a 200 without a Meta error is `invalid_output` (ENG-3708).
+    if (!Array.isArray(res?.data)) throw Object.assign(new Error('Meta request failed'), { status: 200 });
+    items.push(...res.data);
+    if (!res.paging?.next) return { items, truncated: false };
+    const next = nextCursor(res.paging);
+    if (!next || next === after) break; // another page that cannot be asked for: the list is not complete
+    after = next;
   }
   return { items, truncated: true };
 }
@@ -371,13 +391,26 @@ function audienceSummary(a: any) {
   };
 }
 
+/** `source` / `params` as an object, also when a client sends it as JSON text. Anything else is refused, never dropped. */
+function objectArg(raw: unknown, field: string): Record<string, any> {
+  if (raw === undefined || raw === null || raw === '') return {};
+  let value: unknown = raw;
+  if (typeof raw === 'string') {
+    try { value = JSON.parse(raw); } catch { value = undefined; }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new MetaToolkitRefusal(`${field} must be an object.`);
+  return { ...value };
+}
+
 // ── actions ─────────────────────────────────────────────────────────────────────────
 
 async function createAudience(ctx: Ctx, args: any, params: any) {
+  const unused = unusedArgs(params, CREATE_PARAMS);
+  if (unused.length) throw new MetaToolkitRefusal(`CREATE takes only params: ${CREATE_PARAMS.join(', ')}. Not allowed: ${unused.join(', ')}. Who is in the audience goes in source.`);
   const name = String(params.name ?? '').trim();
   if (!name || name.length > 200) throw new MetaToolkitRefusal('params.name is required (1-200 characters).');
   const description = params.description === undefined ? undefined : String(params.description).slice(0, 500);
-  const spec = buildAudienceSpec(args.source);
+  const spec = buildAudienceSpec(objectArg(args.source, 'source'));
   if (spec.type !== 'customer_list' && (params.emails !== undefined || params.phones !== undefined)) {
     throw new MetaToolkitRefusal('params.emails / params.phones are only for source.type customer_list.');
   }
@@ -577,14 +610,16 @@ async function deleteAudience(ctx: Ctx, args: any) {
       'Deleting it changes who those ad sets reach. Pause them or remove the audience from their targeting first, or, if the user explicitly wants this, repeat with confirm_in_use=true.',
     );
   }
+  const notAllChecked = 'This ad account has too many ad sets to check them all for this audience.';
   if (usage.truncated && args.confirm_in_use !== true) {
-    throw new MetaToolkitRefusal('This ad account has too many ad sets to check them all for this audience. Repeat with confirm_in_use=true only if the user accepts deleting it without that check.');
+    throw new MetaToolkitRefusal(`${notAllChecked} Repeat with confirm_in_use=true only if the user accepts deleting it without that check.`);
   }
-  return guarded(ctx, 'DELETE', { audienceId: audience.id, usage: usage.adSets.map((a) => `${a.id}:${a.usage}:${a.effective_status}`) }, [
+  return guarded(ctx, 'DELETE', { audienceId: audience.id, usage: usage.adSets.map((a) => `${a.id}:${a.usage}:${a.effective_status}`), truncated: usage.truncated || undefined }, [
     `DELETE audience "${audience.name}" (${audience.id}). This cannot be undone.`,
     usage.adSets.length
       ? `Used by ${usage.adSets.length} ad set(s): ${usage.adSets.map((a) => `${a.name ?? a.id} (${a.id}, ${a.usage}, ${a.effective_status ?? a.status})`).join('; ')}.`
-      : 'No ad sets in this account use it.',
+      : usage.truncated ? '' : 'No ad sets in this account use it.',
+    usage.truncated ? notAllChecked : '',
   ], async () => {
     try {
       await ctx.deps.graph(ctx.userId, ctx.accountId, 'DELETE', String(audience.id));
@@ -762,7 +797,9 @@ export async function executeMetaToolkitAudience(userId: string, rawArgs: any, d
   if (![...AUDIENCE_READ_ACTIONS, ...AUDIENCE_WRITE_ACTIONS].includes(action as any)) {
     throw new MetaToolkitRefusal(`action must be one of: ${[...AUDIENCE_READ_ACTIONS, ...AUDIENCE_WRITE_ACTIONS].join(', ')}.`);
   }
-  const params = args.params && typeof args.params === 'object' && !Array.isArray(args.params) ? { ...args.params } : {};
+  const unused = unusedArgs(args, ['action', 'account_id', 'confirm_in_use', ...ACTION_ARGS[action]]);
+  if (unused.length) throw new MetaToolkitRefusal(`${action} does not accept: ${unused.join(', ')}.`);
+  const params = objectArg(args.params, 'params');
   for (const key of FORBIDDEN_PARAMS) {
     if (params[key] !== undefined) throw new MetaToolkitRefusal(`params.${key} is not available to external Meta Toolkit callers. Use the top-level confirm + preview_token flow.`);
   }

@@ -86,6 +86,25 @@ beforeEach(() => {
   mockGetAccountByPlatform.mockResolvedValue(readAccount());
 });
 
+describe('has_more (ENG-3910)', () => {
+  it.each([
+    ['events', runListEvents, mockEventsList],
+    ['calendars', runListCalendars, mockCalendarListList],
+  ])('%s: says so when Google has more, also on an empty page, and never passes the page token on', async (key, run, list) => {
+    list.mockResolvedValueOnce({ data: { items: [{ id: 'a' }], nextPageToken: 'PAGE2' } });
+    const more = await run();
+    expect(more).toMatchObject({ success: true, count: 1, has_more: true });
+    expect(more.more_note).toBe(key === 'events' ? 'More exist: raise max_results or narrow time_min / time_max to see the rest.' : undefined);
+    expect(JSON.stringify(more)).not.toContain('PAGE2');
+    list.mockResolvedValueOnce({ data: { items: [], nextPageToken: 'PAGE2' } });
+    expect(await run()).toMatchObject({ success: true, count: 0, has_more: true, [key]: [] });
+    list.mockResolvedValueOnce({ data: { items: [{ id: 'a' }] } });
+    const all = await run();
+    expect(all).not.toHaveProperty('has_more');
+    expect(all).not.toHaveProperty('more_note');
+  });
+});
+
 describe('google_calendar_list_events error mapping', () => {
   it('maps a 403 to an access-denied message', async () => {
     mockEventsList.mockRejectedValue({ response: { status: 403 }, message: 'forbidden' });
