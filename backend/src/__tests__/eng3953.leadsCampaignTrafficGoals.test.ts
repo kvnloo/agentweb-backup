@@ -17,3 +17,18 @@ it.each(['REACH', 'IMPRESSIONS', 'THRUPLAY', 'POST_ENGAGEMENT', 'APP_INSTALLS', 
 it('a sales campaign still refuses link clicks', () => {
   expect(() => create('LINK_CLICKS', 'OUTCOME_SALES')).toThrow('Allowed: OFFSITE_CONVERSIONS, VALUE');
 });
+
+it.each([
+  ['OUTCOME_LEADS', 'REACH', 'OUTCOME_AWARENESS'],
+  ['OUTCOME_SALES', 'LINK_CLICKS', 'OUTCOME_LEADS'],
+])('a %s campaign refuses %s although the caller claims %s', (objective, optimization_goal, campaign_objective) => {
+  expect(() => applyMetaAdSetCreateRules({
+    name: 'Ad set', optimization_goal, campaign_objective, billing_event: 'IMPRESSIONS', daily_budget: 20, targeting: { geo_locations: { countries: ['US'] } },
+  }, { id: 'c1', objective })).toThrow(`is not compatible with campaign objective "${objective}"`);
+});
+
+it('the claimed objective still counts for a campaign with an old objective', () => {
+  expect(() => applyMetaAdSetCreateRules({
+    name: 'Ad set', optimization_goal: 'LINK_CLICKS', campaign_objective: 'OUTCOME_TRAFFIC', billing_event: 'IMPRESSIONS', daily_budget: 20, targeting: { geo_locations: { countries: ['US'] } },
+  }, { id: 'c1', objective: 'LINK_CLICKS' })).not.toThrow();
+});
