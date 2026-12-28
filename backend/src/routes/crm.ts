@@ -308,6 +308,7 @@ import {
   recallGroupEmails,
   rememberOldRecipients,
   shownPendingGroupEmail,
+  stillOwed,
 } from '../services/groupEmailPendingBatchService';
 import { certainlyNotSent, failureKind, markNotSent } from '../services/sendOutcome';
 import { effectiveDailyLimit } from '../services/senderUsageTracker';
@@ -7585,6 +7586,8 @@ const GROUP_EMAIL_ALREADY_SENDING = {
 };
 /** A group email stops after this many sends in a row that failed for a reason the next one most likely shares (see failureKind). */
 const MAX_FAILURES_IN_A_ROW = 3;
+/** GET .../group-email/pending gives at most this many addresses of people who may or may not have got an email. */
+const MAX_UNCERTAIN_EMAILS = 50;
 const REPEAT_UNVERIFIED = { code: 'repeat_unverified', message: 'Nothing was sent: could not check who already got this email. Try again in a minute.' };
 
 interface GroupEmailRunInput {
@@ -7607,8 +7610,10 @@ interface GroupEmailRunResult {
   stopReason?: string;
   /** Neither sent nor failed: the provider may have taken these (a timeout, a dropped connection, a server error). Never sent again by itself. */
   uncertainEmails: string[];
-  /** Leads never attempted because the send stopped early. */
+  /** Everyone this email still owes, the same leads GET .../pending names: not attempted, or failed and still owed (those are in `failed` too). */
   skippedLeadIds: string[];
+  /** How many were not emailed and still wait: `skippedLeadIds`, or, when the email was dismissed while it was sending, those it did not get to. */
+  notReached: number;
   /** Another run took the list over, or the record was dismissed. */
   aborted: boolean;
   /** Progress could not be saved, which stopped the send. */
@@ -7643,7 +7648,7 @@ async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmai
   const failedAt = new Set<number>();
   const uncertainAt = new Set<number>();
   const progressNow = (nextIndex: number) => ({ nextIndex, sentCount: result.sent, failed: failedAt, uncertain: uncertainAt });
-  const result: GroupEmailRunResult = { sent: 0, failed: 0, timedOut: 0, failedEmails: [], failureReasons: [], uncertainEmails: [], stoppedEarlyReason: null, skippedLeadIds: [], aborted: false };
+  const result: GroupEmailRunResult = { sent: 0, failed: 0, timedOut: 0, failedEmails: [], failureReasons: [], uncertainEmails: [], stoppedEarlyReason: null, skippedLeadIds: [], notReached: 0, aborted: false };
   let stopReason: string | undefined;
   let attempted = total;
   let failuresInARow = 0;
@@ -7666,6 +7671,7 @@ async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmai
       console.error(`[ENG-2929] group email ${listId} run ${claim.runId} stopped: pending record no longer owned`);
       result.aborted = true;
       result.stoppedEarlyReason = 'Send stopped: its saved progress was replaced or dismissed.';
+      attempted = i;
       break;
     }
     let message: ReturnType<typeof input.buildMessage> | undefined;
@@ -7713,16 +7719,18 @@ async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmai
     if (stopReason) break;
   }
 
-  if (!result.aborted) {
-    result.stopReason = stopReason;
-    result.skippedLeadIds = leads.slice(attempted).map((l: any) => l.leadId);
-    const failedIds = [...failedAt].filter((i) => !reportsRefusals || !refusedAt.has(i)).map((i) => leads[i].leadId);
-    await finishGroupEmail(claim, {
-      ...progressNow(attempted),
-      owedLeadIds: [...failedIds, ...result.skippedLeadIds, ...claim.heldLeadIds],
-      stopReason,
-    });
+  result.stopReason = stopReason;
+  const notAttempted = leads.slice(attempted).map((l: any) => l.leadId);
+  if (result.aborted) {
+    // Whoever took the list over, or dismissed the email, decided who is owed now.
+    result.skippedLeadIds = await stillOwed(listId, claim.item.createdAt).catch(() => notAttempted);
+    result.notReached = result.skippedLeadIds.length || notAttempted.length;
+    return result;
   }
+  const failedIds = [...failedAt].filter((i) => !reportsRefusals || !refusedAt.has(i)).map((i) => leads[i].leadId);
+  result.skippedLeadIds = [...failedIds, ...notAttempted, ...claim.heldLeadIds];
+  result.notReached = result.skippedLeadIds.length;
+  await finishGroupEmail(claim, { ...progressNow(attempted), owedLeadIds: result.skippedLeadIds, stopReason });
   return result;
 }
 
@@ -7958,18 +7966,19 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
         return res.status(503).json(REPEAT_UNVERIFIED);
       }
       const plan = planGroupEmail({ eligibleIds, namedIds, addressKeys, onList, contentHash, repeat: repeatChoice, open: opened.open, recall });
+      const people = (n: number) => `${n} ${n === 1 ? 'person' : 'people'}`;
       if (plan.kind === 'already_sent') {
-        return res.json({
-          alreadySent: true,
-          sent: 0,
-          total: 0,
-          ...(plan.uncertainCount > 0 ? { uncertainCount: plan.uncertainCount } : {}),
-          message: 'Nothing was sent. This group email has already finished or was dismissed, so nobody is left to send it to.',
-        });
+        const { why, alreadySentCount, uncertainCount } = plan;
+        const unsure = uncertainCount ? `${people(uncertainCount)} may or may not have got it: we cannot tell.` : '';
+        const message = {
+          ended: 'Nothing was sent. This group email has already finished or was dismissed, so nobody is waiting for it any more.',
+          not_waiting: 'Nothing was sent. Nobody in this request is still waiting for this group email.',
+          everyone: alreadySentCount > 0 ? `Nothing was sent. ${people(alreadySentCount)} in this send already got this exact email.` : 'Nothing was sent.',
+        }[why];
+        return res.json({ alreadySent: true, sent: 0, total: 0, ...(uncertainCount === undefined ? {} : { uncertainCount }), message: `${message}${unsure ? ` ${unsure}` : ''}` });
       }
       if (plan.kind === 'repeat') {
         const { alreadySentCount, uncertainCount, notYetSentCount } = plan;
-        const people = (n: number) => `${n} ${n === 1 ? 'person' : 'people'}`;
         const got = [
           ...(alreadySentCount > 0 ? [`${people(alreadySentCount)} in this send already got this exact email`] : []),
           ...(uncertainCount > 0 ? [`${people(uncertainCount)} may have got it (we cannot tell)`] : []),
@@ -8036,7 +8045,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
       uncertain: result?.uncertainEmails.length ?? 0,
       uncertainEmails: result?.uncertainEmails ?? [],
       ...skippedCounts(),
-      skippedDueToLimit: result?.skippedLeadIds.length ?? 0,
+      skippedDueToLimit: result?.notReached ?? 0,
       skippedLeadIds: result?.skippedLeadIds ?? [],
       stoppedEarlyReason: result?.stoppedEarlyReason ?? null,
     });
@@ -8070,15 +8079,25 @@ router.get('/lists/:listId/group-email/pending', async (req: Request, res: Respo
 
     const shown = shownPendingGroupEmail((await loadOpenGroupEmails(listId, [userId, list.userId], { consistent: false })).open);
     // The last email that ended is only reported when it left something to tell: people who may or may not have got it.
-    let lastFinished: Partial<EndedGroupEmail> & { uncertainSoFar?: number } | undefined;
+    let lastFinished: Partial<EndedGroupEmail> & { uncertainSoFar?: number; uncertainEmails?: string[] } | undefined;
     const ended = await lastEndedGroupEmail(listId).catch(() => null);
     if (ended && ended.uncertainLeadIds.length > 0) {
       const { createdAt, endedAt, subject, sentSoFar, totalOriginal, uncertainLeadIds } = ended;
       lastFinished = { createdAt, endedAt, subject, sentSoFar, totalOriginal, uncertainSoFar: uncertainLeadIds.length, uncertainLeadIds };
     }
-    let batch: Partial<GroupEmailPendingBatch> | null = shown?.batch ?? null;
+    let batch: (Partial<GroupEmailPendingBatch> & { uncertainEmails?: string[] }) | null = shown?.batch ?? null;
     // Everybody who can see the list sees how far it got. The email itself and its sender are for people who may send to the list: it can be a teammate's.
-    if ((batch || lastFinished) && !(await canDestructiveCrmList(userId, list))) {
+    const maySend = !(batch || lastFinished) || (await canDestructiveCrmList(userId, list));
+    if (maySend) {
+      // The addresses as they are on the list now, so the page need not read every lead. Left out when they cannot be read: the ids are still there.
+      const addressesOf = async (leadIds: string[] = []): Promise<{ uncertainEmails?: string[] }> => {
+        if (leadIds.length === 0) return {};
+        const found = await Promise.all(leadIds.slice(0, MAX_UNCERTAIN_EMAILS).map((leadId) => crmDb.getLeadById(listId, leadId))).catch(() => null);
+        return found ? { uncertainEmails: found.map((l: any) => l?.email).filter(Boolean) } : {};
+      };
+      if (batch) batch = { ...batch, ...(await addressesOf(batch.uncertainLeadIds)) };
+      if (lastFinished) lastFinished = { ...lastFinished, ...(await addressesOf(lastFinished.uncertainLeadIds)) };
+    } else {
       if (batch) {
         const { listId: id, skippedLeadIds, sentSoFar, totalOriginal, uncertainSoFar, createdAt, updatedAt, stopReason, backgroundRunId, backgroundHeartbeatAt } = batch;
         batch = { listId: id, skippedLeadIds, sentSoFar, totalOriginal, uncertainSoFar, createdAt, updatedAt, stopReason, backgroundRunId, backgroundHeartbeatAt };
