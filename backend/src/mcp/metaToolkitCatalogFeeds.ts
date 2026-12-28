@@ -368,7 +368,8 @@ export async function runMetaCatalogFeedTool(
       // blocks deleting a catalog with live product sets unless allow_delete_catalog_with_live_product_set.
       const [feeds, sets, campaigns, adsets] = await Promise.all([
         feedsOf(catalogId),
-        read(`${catalogId}/product_sets`, { fields: 'id,name', limit: '100' }),
+        // ENG-3932: every page, because Meta can name a next page that is empty; that is not "more than 100 product sets".
+        readAllPages(read, `${catalogId}/product_sets`, { fields: 'id,name', limit: '100' }),
         read(`${act}/campaigns`, { fields: 'id,name,status,effective_status,promoted_object', limit: IN_USE_SCAN_LIMIT }),
         read(`${act}/adsets`, { fields: 'id,name,status,effective_status,promoted_object', limit: IN_USE_SCAN_LIMIT }),
       ]);

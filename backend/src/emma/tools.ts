@@ -1679,7 +1679,7 @@ REQUIRED PARAMS PER ENTITY + ACTION:
     NO_RETAGGABLE_DESTINATION. Tell the user this plainly rather than treating it as a generic failure — it
     means a human needs to look, not that the call is broken.
   TARGETING SEARCH: facet (URN like urn:li:adTargetingFacet:locations), query (optional — omit for facets without typeahead like seniorities/industries)
-    Common facets: locations, titles (job titles — NOT jobTitles), seniorities, industries, functions, staffCountRanges, memberInterests, skills
+    Common facets: locations, titles (job titles — NOT jobTitles), seniorities, industries, jobFunctions (NOT functions), staffCountRanges, memberInterests, skills
   TARGETING ESTIMATE_REACH: targeting_include (array of { facet_urn, values } — SAME shape as CAMPAIGN CREATE; resolve value URNs via TARGETING SEARCH first). Optional targeting_exclude. Returns { active, total }; total is 0 when the audience is under the 300-member minimum. ALWAYS run this before CAMPAIGN CREATE to confirm reach ≥ 300.
   MEDIA UPLOAD_IMAGE: image_url (public URL). Returns image_urn.
   MEDIA UPLOAD_VIDEO: video_url (public URL). Auto-downloads, measures size, handles multipart upload. Returns video_urn. NEVER ask the user for file size.

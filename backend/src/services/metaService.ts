@@ -3629,6 +3629,8 @@ export class MetaService {
     'adzipcode',
   ]);
 
+  private static readonly TARGETING_LIMIT_TYPES = new Map([['adinterest', 'interests'], ['adbehavior', 'behaviors']]);
+
   /**
    * Search for Detailed Targeting options
    */
@@ -3661,6 +3663,10 @@ export class MetaService {
           delete params.class;
       }
 
+      // ENG-3937: Meta ignores `type` and `class` here and answers with a mix of everything; `limit_type` is what it reads.
+      const limitType = MetaService.TARGETING_LIMIT_TYPES.get(type);
+      if (limitType) params.limit_type = limitType;
+
       this.log(`Searching targeting options in account: ${adAccountId}`, params);
 
       // 'targetingsearch' edge returns a list of targeting options
@@ -3668,7 +3674,8 @@ export class MetaService {
 
       // Handle both Cursor and plain array responses
       const data = results.map((item: any) => item._data);
-      return data;
+      // Meta has no limit_type for demographics as a whole, so the two other categories are left out here.
+      return type === 'addemographics' ? data.filter((row: any) => row?.type !== 'interests' && row?.type !== 'behaviors') : data;
     } catch (error) {
       return this.handleError(error, 'searchTargeting');
     }

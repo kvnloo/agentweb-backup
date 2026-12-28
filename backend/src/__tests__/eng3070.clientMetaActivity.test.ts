@@ -68,7 +68,7 @@ describe('readClientMetaActivity (ENG-3070)', () => {
 
     const [url, options] = graphGet.mock.calls[0];
     expect(url).toMatch(/\/act_111\/activities$/);
-    expect(options.params).toMatchObject({ since: '2026-11-01', until: '2026-11-15', access_token: 'client-token' });
+    expect(options.params).toMatchObject({ since: '2026-11-01', until: '2026-11-16', access_token: 'client-token' });
     expect(getMetaAccessToken).not.toHaveBeenCalled();
   });
 

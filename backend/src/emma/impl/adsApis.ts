@@ -1051,6 +1051,33 @@ const LIST_CAMPAIGNS_RETRY_BACKOFF_MS = 1000;
 // 3. getMetaAdsMetrics (+ exclusive helpers)
 // ============================================================================
 
+/**
+ * ENG-3919: every status an ad, ad set or campaign can have. An insights read with any filter leaves out archived
+ * objects at the level it reports, unless the filter asks for their status.
+ */
+const EVERY_META_STATUS = [
+  'ACTIVE', 'PAUSED', 'ARCHIVED', 'DELETED', 'CAMPAIGN_PAUSED', 'ADSET_PAUSED', 'IN_PROCESS', 'WITH_ISSUES',
+  'DISAPPROVED', 'PENDING_REVIEW', 'PENDING_BILLING_INFO', 'PREAPPROVED',
+];
+
+/**
+ * ENG-3919: Meta's lists leave out archived objects. One that is only in the insights joins the list with the name
+ * and parents its insights row gives, so its spend is not dropped.
+ */
+function withReportedObjects(listed: any[], insights: any[], level: 'campaign' | 'adset' | 'ad'): any[] {
+  const known = new Set(listed.map((object) => object.id));
+  const all = [...listed];
+  for (const row of insights) {
+    const id = row?.[`${level}_id`];
+    if (!id || known.has(id)) continue;
+    known.add(id);
+    all.push({ id, name: row[`${level}_name`] ?? id, campaign_id: row.campaign_id, adset_id: row.adset_id });
+  }
+  return all;
+}
+
+const bySpend = (a: any, b: any) => b.spend - a.spend;
+
 // Helper function to process campaign data from Meta API
 function processCampaignData(campaigns: any[], insights: any[], adSets: any[]): any[] {
   const campaignMap = new Map();
@@ -1631,7 +1658,7 @@ export async function formatMetricsSummary(data: any, userId: string): Promise<s
 
     // Campaign Performance (top 10 by spend)
     if (adPerformance && adPerformance.length > 0) {
-      const topCampaigns = adPerformance.slice(0, 10);
+      const topCampaigns = [...adPerformance].sort(bySpend).slice(0, 10);
       summary += `**🎯 Campaign Performance** (Top ${topCampaigns.length} by Spend)\n\n`;
       summary += `| Campaign Name | Spend | Impressions | Clicks | CTR | CPC | Website Leads | Form Leads | Total Leads | Cost/Lead |\n`;
       summary += `|---------------|-------|-------------|--------|-----|-----|---------------|------------|-------------|----------|\n`;
@@ -1644,7 +1671,7 @@ export async function formatMetricsSummary(data: any, userId: string): Promise<s
 
     // Ad Sets Performance (top 10 by spend)
     if (adSetsData && adSetsData.length > 0) {
-      const topAdSets = adSetsData.slice(0, 10);
+      const topAdSets = [...adSetsData].sort(bySpend).slice(0, 10);
       summary += `**📦 Ad Sets Performance** (Top ${topAdSets.length} by Spend)\n\n`;
       summary += `| Ad Set Name | Campaign | Spend | Impressions | Clicks | CTR | CPC | Website Leads | Form Leads | Total Leads | Cost/Lead |\n`;
       summary += `|-------------|----------|-------|-------------|--------|-----|-----|---------------|------------|-------------|----------|\n`;
@@ -1740,7 +1767,10 @@ export async function getMetaAdsMetrics(
     const filteringParam = campaignFilterIds.length > 0
       ? `&filtering=${encodeURIComponent(JSON.stringify([{ field: 'campaign.id', operator: 'IN', value: campaignFilterIds }]))}`
       : '';
-
+    const insightsFilter = (level: 'campaign' | 'adset' | 'ad') => `&level=${level}&filtering=${encodeURIComponent(JSON.stringify([
+      { field: 'campaign.id', operator: 'IN', value: campaignFilterIds },
+      { field: `${level}.effective_status`, operator: 'IN', value: EVERY_META_STATUS },
+    ]))}`;
 
     // Get campaigns, ad sets, ads, and insights using Graph API - fetch at multiple levels
     // Using fetchWithRetryAndPaging to automatically handle pagination if there are multiple pages
@@ -1754,17 +1784,17 @@ export async function getMetaAdsMetrics(
       // entirely absent; the encoded form returns real thumbnail_url/title/body/image_url.
       fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/ads?fields=id,name,status,adset_id,campaign_id,${encodeURIComponent('creative{thumbnail_url,title,body,image_url}')}${filteringParam}&access_token=${accessToken}`),
       // Ad-level insights for ads processing
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,adset_id,ad_id,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=ad${filteringParam}&access_token=${accessToken}`),
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,adset_id,ad_id,ad_name,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('ad')}&access_token=${accessToken}`),
       // Adset-level insights for ad sets processing
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,adset_id,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=adset${filteringParam}&access_token=${accessToken}`),
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,adset_id,adset_name,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('adset')}&access_token=${accessToken}`),
       // Campaign-level insights for campaigns processing
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=campaign${filteringParam}&access_token=${accessToken}`),
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,frequency,campaign_id,campaign_name,actions,cost_per_action_type&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('campaign')}&access_token=${accessToken}`),
       // Demographics breakdown (age/gender)
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=age,gender&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=campaign${filteringParam}&access_token=${accessToken}`),
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=age,gender&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('campaign')}&access_token=${accessToken}`),
       // Placement breakdown (publisher platform and position)
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=publisher_platform,platform_position&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=campaign${filteringParam}&access_token=${accessToken}`),
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=publisher_platform,platform_position&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('campaign')}&access_token=${accessToken}`),
       // Device breakdown (mobile/desktop, etc.)
-      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=impression_device&time_range={'since':'${sinceStr}','until':'${untilStr}'}&level=campaign${filteringParam}&access_token=${accessToken}`)
+      fetchWithRetryAndPaging(`https://graph.facebook.com/${apiVersion}/act_${accountId}/insights?fields=impressions,clicks,spend,ctr,cpc,reach,actions,cost_per_action_type,campaign_id&breakdowns=impression_device&time_range={'since':'${sinceStr}','until':'${untilStr}'}${insightsFilter('campaign')}&access_token=${accessToken}`)
     ]);
 
 
@@ -1840,9 +1870,12 @@ export async function getMetaAdsMetrics(
     }
 
     // Process the data using simplified logic (filtering is now done at API level)
-    const adPerformance = processCampaignData(campaignsData.data || [], campaignInsightsData.data || [], adSetsData.data || []);
-    const processedAdSetsData = processAdSetsData(adSetsData.data || [], adSetInsightsData.data || [], campaignsData.data || []);
-    const processedAdsData = processAdsData(adsData.data || [], adInsightsData.data || [], adSetsData.data || [], campaignsData.data || []);
+    const campaigns = withReportedObjects(campaignsData.data, campaignInsightsData.data, 'campaign');
+    const adSets = withReportedObjects(adSetsData.data, adSetInsightsData.data, 'adset');
+    const ads = withReportedObjects(adsData.data, adInsightsData.data, 'ad');
+    const adPerformance = processCampaignData(campaigns, campaignInsightsData.data, adSets);
+    const processedAdSetsData = processAdSetsData(adSets, adSetInsightsData.data, campaigns);
+    const processedAdsData = processAdsData(ads, adInsightsData.data, adSets, campaigns);
     const campaignSummary = generateCampaignSummary(adPerformance);
     // Filter breakdown data by campaign if filtering is applied
     let demographicsBreakdown = insightsDemographicsData?.data || [];
@@ -3375,6 +3408,13 @@ function linkedInReadError(result: linkedInAdsService.LinkedInAdsApiResult, fall
   return Object.assign(new Error(result.error || fallback), { linkedInStatus: result.status });
 }
 
+/** ENG-3928: the list of a LinkedIn read. A success without a list is a failed read: as an empty list it would say there is nothing there. */
+function linkedInElements(result: linkedInAdsService.LinkedInAdsApiResult, fallback: string): any[] {
+  if (!result.success) throw linkedInReadError(result, fallback);
+  // The 200 is left out: the read routes would show it as the reason.
+  if (result.data?.unreadable || !Array.isArray(result.data?.elements)) throw linkedInReadError({ success: false }, fallback);
+  return result.data.elements;
+}
 
 /**
  * Master method for LinkedIn Ads entity management (campaigns, creatives, targeting, etc.)
@@ -3463,8 +3503,7 @@ export async function callLinkedInMarketingApi(
     case 'AD_ACCOUNT': {
       if (action === 'LIST') {
         const result = await li.listAdAccounts(accessToken);
-        if (!result.success) throw linkedInReadError(result, 'Failed to list ad accounts');
-        return { success: true, adAccounts: result.data?.elements || [], ...cut(result.data) };
+        return { success: true, adAccounts: linkedInElements(result, 'Failed to list ad accounts'), ...cut(result.data) };
       }
       return unknownLinkedInAction('AD_ACCOUNT', action, ['LIST']);
     }
@@ -3472,8 +3511,7 @@ export async function callLinkedInMarketingApi(
     case 'CAMPAIGN_GROUP': {
       if (action === 'LIST') {
         const result = await li.listCampaignGroups(accessToken, accountId, params);
-        if (!result.success) throw linkedInReadError(result, 'Failed to list campaign groups');
-        return { success: true, campaignGroups: result.data?.elements || [], ...cut(result.data) };
+        return { success: true, campaignGroups: linkedInElements(result, 'Failed to list campaign groups'), ...cut(result.data) };
       }
       if (action === 'CREATE') {
         const result = await linkedInAdsService.createCampaignGroup(accessToken, accountId, params);
@@ -3497,8 +3535,7 @@ export async function callLinkedInMarketingApi(
     case 'CAMPAIGN': {
       if (action === 'LIST') {
         const result = await li.listCampaigns(accessToken, accountId, params);
-        if (!result.success) throw linkedInReadError(result, 'Failed to list campaigns');
-        return { success: true, campaigns: result.data?.elements || [], ...cut(result.data) };
+        return { success: true, campaigns: linkedInElements(result, 'Failed to list campaigns'), ...cut(result.data) };
       }
       if (action === 'CREATE') {
         const result = await linkedInAdsService.createCampaign(accessToken, accountId, params);
@@ -3523,8 +3560,7 @@ export async function callLinkedInMarketingApi(
       if (action === 'LIST') {
         if (!params.campaign_id) throw new Error('LIST creatives requires params.campaign_id');
         const result = await li.listCreatives(accessToken, accountId, params.campaign_id);
-        if (!result.success) throw linkedInReadError(result, 'Failed to list creatives');
-        const rawCreatives: any[] = result.data?.elements || [];
+        const rawCreatives = linkedInElements(result, 'Failed to list creatives');
         // ENG-239: a content.reference creative only carries a bare post URN
         // pointer -- expand it with the referenced post's own fields
         // (contentLandingPage etc) so a caller can see the actual destination
@@ -3635,14 +3671,12 @@ export async function callLinkedInMarketingApi(
     case 'TARGETING': {
       if (action === 'LIST_FACETS') {
         const result = await li.listTargetingFacets(accessToken);
-        if (!result.success) throw linkedInReadError(result, 'Failed to list targeting facets');
-        return { success: true, facets: result.data?.elements || [] };
+        return { success: true, facets: linkedInElements(result, 'Failed to list targeting facets') };
       }
       if (action === 'SEARCH') {
         if (!params.facet) throw new Error('SEARCH requires facet');
         const result = await li.searchTargetingEntities(accessToken, { facet_urn: params.facet, query: params.query });
-        if (!result.success) throw linkedInReadError(result, 'Failed to search targeting entities');
-        return { success: true, entities: result.data?.elements || [] };
+        return { success: true, entities: linkedInElements(result, 'Failed to search targeting entities') };
       }
       if (action === 'ESTIMATE_REACH') {
         // Accept the same targeting shapes as CAMPAIGN CREATE: the flat
@@ -3652,7 +3686,7 @@ export async function callLinkedInMarketingApi(
           throw new Error('ESTIMATE_REACH requires targeting: pass targeting_include (array of { facet_urn, values }) or targeting_criteria.');
         }
         const result = await li.getAudienceCount(accessToken, targetingCriteria);
-        if (!result.success) throw linkedInReadError(result, 'Failed to estimate audience reach');
+        linkedInElements(result, 'Failed to estimate audience reach');
         return { success: true, audienceCount: result.data };
       }
       return unknownLinkedInAction('TARGETING', action, ['LIST_FACETS', 'SEARCH', 'ESTIMATE_REACH']);
@@ -3857,8 +3891,5 @@ export async function callLinkedInAdsInsightsApi(
     params.fields || ['impressions', 'clicks', 'costInLocalCurrency'],
     { campaign_group_ids: params.campaign_groups, campaign_ids: params.campaigns, creative_ids: params.creatives }
   );
-  if (!result.success) {
-    throw linkedInReadError(result, 'LinkedIn Ads API request failed');
-  }
-  return { success: true, analytics: result.data?.elements || result.data };
+  return { success: true, analytics: linkedInElements(result, 'LinkedIn Ads API request failed') };
 }

@@ -22,6 +22,8 @@ export type YouTubeReportPreset = (typeof YOUTUBE_REPORT_PRESETS)[number];
 export const YOUTUBE_LIST_LIMIT = 200;
 /** Ad group rows the channel-label read asks for: up to this many ad groups per listed campaign, so a label never rests on a cut list. */
 export const YOUTUBE_CHANNEL_ROWS_LIMIT = YOUTUBE_LIST_LIMIT * 5;
+/** Video assets one query asks for; more are read in several queries. */
+const VIDEO_ASSETS_PER_QUERY = 50;
 /** Longest custom report range, in days. */
 export const YOUTUBE_REPORT_MAX_DAYS = 366;
 
@@ -100,10 +102,10 @@ export const youtubeQueries = {
     `SELECT ${AD_FIELDS} FROM ad_group_ad WHERE campaign.id = ${requireNumericId(campaignId, 'campaign_id')} ` +
     `AND campaign.advertising_channel_type IN (${TYPE_LIST}) AND ad_group_ad.status != 'REMOVED' ORDER BY ad_group_ad.ad.id LIMIT ${YOUTUBE_LIST_LIMIT}`,
 
-  /** Video assets by resource name (customers/<id>/assets/<id>), at most 50. */
+  /** Video assets by resource name (customers/<id>/assets/<id>), at most VIDEO_ASSETS_PER_QUERY. */
   videoAssets: (assetNames: string[]) => {
     const names = [...new Set(assetNames)];
-    if (!names.length || names.length > 50 || !names.every((n) => /^customers\/\d+\/assets\/\d+$/.test(n))) {
+    if (!names.length || names.length > VIDEO_ASSETS_PER_QUERY || !names.every((n) => /^customers\/\d+\/assets\/\d+$/.test(n))) {
       throw new MetaToolkitRefusal('Invalid video asset list.');
     }
     return 'SELECT asset.resource_name, asset.youtube_video_asset.youtube_video_id, asset.youtube_video_asset.youtube_video_title, ' +
@@ -111,6 +113,7 @@ export const youtubeQueries = {
       `WHERE asset.type = 'YOUTUBE_VIDEO' AND asset.resource_name IN (${names.map((n) => `'${n}'`).join(', ')})`;
   },
 
+  /** No LIMIT: the totals need every row (ENG-3925). reportYouTubeCampaigns cuts the list it returns. */
   report: (range: YouTubeReportRange, split: boolean, campaignId?: string) => {
     const when = 'preset' in range ? `segments.date DURING ${range.preset}` : `segments.date BETWEEN '${range.startDate}' AND '${range.endDate}'`;
     const campaign = campaignId === undefined ? '' : ` AND campaign.id = ${requireNumericId(campaignId, 'campaign_id')}`;
@@ -119,7 +122,7 @@ export const youtubeQueries = {
     return 'SELECT campaign.id, campaign.name, campaign.advertising_channel_type' + segments +
       ', metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.conversions, metrics.video_trueview_views, metrics.video_trueview_view_rate, ' +
       'metrics.video_quartile_p25_rate, metrics.video_quartile_p50_rate, metrics.video_quartile_p75_rate, metrics.video_quartile_p100_rate ' +
-      `FROM campaign WHERE campaign.advertising_channel_type IN (${TYPE_LIST}) AND ${when}${campaign} ORDER BY metrics.cost_micros DESC LIMIT ${YOUTUBE_LIST_LIMIT}`;
+      `FROM campaign WHERE campaign.advertising_channel_type IN (${TYPE_LIST}) AND ${when}${campaign} ORDER BY metrics.cost_micros DESC`;
   },
 
   diagnoseCampaign: (campaignId: string) =>
@@ -303,10 +306,12 @@ function adVideoAssetNames(row: any): string[] {
 }
 
 async function readVideoAssets(src: YouTubeAdsSource, adRows: any[]) {
-  const names = [...new Set(adRows.flatMap(adVideoAssetNames))].slice(0, 50);
+  const names = [...new Set(adRows.flatMap(adVideoAssetNames))];
   const assets = new Map<string, { youtube_video_id: string | null; title: string | null; approval: string | null; review: string | null }>();
-  if (!names.length) return assets;
-  for (const r of await src.query(youtubeQueries.videoAssets(names))) {
+  // ENG-3911: every video is read. One left out would hide a disapproval from the delivery diagnosis.
+  const batches: string[][] = [];
+  for (let i = 0; i < names.length; i += VIDEO_ASSETS_PER_QUERY) batches.push(names.slice(i, i + VIDEO_ASSETS_PER_QUERY));
+  for (const r of (await Promise.all(batches.map((batch) => src.query(youtubeQueries.videoAssets(batch))))).flat()) {
     assets.set(String(r.asset?.resourceName), {
       youtube_video_id: r.asset?.youtubeVideoAsset?.youtubeVideoId ?? null,
       title: r.asset?.youtubeVideoAsset?.youtubeVideoTitle ?? null,
@@ -381,10 +386,10 @@ export async function reportYouTubeCampaigns(src: YouTubeAdsSource, args: { rang
     currency,
     range: args.range,
     split: args.split ? 'YOUTUBE_SURFACE' : 'NONE',
-    rows: lines,
+    rows: lines.slice(0, YOUTUBE_LIST_LIMIT),
     totals: { ...totals, cost_per_view: totals.trueview_views > 0 ? totals.cost / totals.trueview_views : null },
     note: 'Money is in the account currency, major units. YouTube surfaces (YOUTUBE_INSTREAM, YOUTUBE_INFEED, YOUTUBE_SHORTS) are only broken out for Demand Gen campaigns; other rows show UNSEGMENTED.',
-    ...(lines.length >= YOUTUBE_LIST_LIMIT ? { truncated: true } : {}),
+    ...(lines.length > YOUTUBE_LIST_LIMIT ? { truncated: true } : {}),
   };
 }
 
