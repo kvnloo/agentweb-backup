@@ -3,6 +3,7 @@ import { applyMetaAdSetCreateRules } from '../services/agentMode/metaAdSetCreate
 
 const create = (optimization_goal: string, objective = 'OUTCOME_LEADS') => applyMetaAdSetCreateRules({
   name: 'Ad set', optimization_goal, billing_event: 'IMPRESSIONS', daily_budget: 20, targeting: { geo_locations: { countries: ['US'] } },
+  ...(optimization_goal === 'OFFSITE_CONVERSIONS' && { promoted_object: { pixel_id: '5', custom_event_type: 'LEAD' } }),
 }, { id: 'c1', objective });
 
 it.each(['OFFSITE_CONVERSIONS', 'LINK_CLICKS', 'LANDING_PAGE_VIEWS'])('a leads campaign takes an ad set for %s', (goal) => {
