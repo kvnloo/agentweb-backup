@@ -168,7 +168,7 @@ function limitRefusal(what: string, policy: LinkedInCurrencyPolicy, currency: st
 
 export type LinkedInAdsWriteApi = Pick<
   typeof linkedInAdsService,
-  | 'getCampaignGroup' | 'getCampaign' | 'getCreative' | 'getPost' | 'listCampaigns'
+  | 'getCampaignGroup' | 'getCampaign' | 'getCreative' | 'getPost' | 'listCampaigns' | 'getTargetingEntitiesByUrn'
   | 'createCampaignGroup' | 'updateCampaignGroup' | 'createCampaign' | 'updateCampaign' | 'createCreative' | 'updateCreativeStatus'
 >;
 
@@ -575,9 +575,28 @@ const stateOf = (kind: Kind, row: any) => {
 
 /** An ISO time without the pointless .000, so the preview shows the time the caller typed. */
 const iso = (ms: number) => new Date(ms).toISOString().replace('.000Z', 'Z');
-/** One line per targeting facet, with the facet URN and every value, exactly as they will be sent. */
-const targetingLines = (label: string, clauses: Array<{ facet_urn: string; values: string[] }> | undefined): string[] =>
-  (clauses ?? []).map((c) => `${label} ${c.facet_urn}: ${c.values.join(', ')}`);
+type TargetingClauses = Array<{ facet_urn: string; values: string[] }> | undefined;
+/** One line per targeting facet, with the facet URN and every value, exactly as they will be sent. A value LinkedIn named has the name in front. */
+const targetingLines = (label: string, clauses: TargetingClauses, names: Map<string, string>): string[] =>
+  (clauses ?? []).map((c) => (c.values.some((v) => names.has(v))
+    ? `${label} ${c.facet_urn}: ${c.values.map((v) => (names.has(v) ? `${names.get(v)} (${v})` : v)).join('; ')}`
+    : `${label} ${c.facet_urn}: ${c.values.join(', ')}`));
+
+/** A campaign with more targeting values than this is previewed without names, so the names never make a preview too large to show. */
+const MAX_NAMED_TARGETING_VALUES = 100;
+
+/** ENG-3948: LinkedIn's names for the targeting values. Display only: not part of the preview token, and a failed read leaves the names out. */
+async function targetingNames(session: LinkedInAdsSession, api: LinkedInAdsWriteApi, ...clauses: TargetingClauses[]): Promise<Map<string, string>> {
+  const urns = clauses.flatMap((list) => list ?? []).flatMap((c) => c.values);
+  if (!urns.length || urns.length > MAX_NAMED_TARGETING_VALUES) return new Map();
+  try {
+    const answer = await callLinkedIn(session, (token) => api.getTargetingEntitiesByUrn(token, [...new Set(urns)], { timeoutMs: 8_000 }), { unauthorized: 'return' });
+    const rows: any[] = answer.success && Array.isArray(answer.data?.elements) ? answer.data.elements : [];
+    return new Map(rows.filter((r) => typeof r?.urn === 'string' && typeof r.name === 'string' && r.name.trim()).map((r) => [r.urn, previewText(r.name, 60)]));
+  } catch {
+    return new Map();
+  }
+}
 
 const ID_ARG: Record<Kind, string> = { group: 'campaign group', campaign: 'campaign', creative: 'creative' };
 
@@ -667,7 +686,10 @@ export async function executeLinkedInAdsWrite(
       lines.push(`Schedule: starts ${iso(v.params.run_schedule_start)}${v.params.run_schedule_end ? `, ends ${iso(v.params.run_schedule_end)}` : ', no end date'}.`);
       if (v.params.run_schedule_start < deps.now()) lines.push('The start time is already in the past: LinkedIn may refuse the campaign, and a later ACTIVATE then needs a new start_time.');
       lines.push(`Locale ${v.params.locale_country}/${v.params.locale_language}, political intent ${v.params.politicalIntent}, no LinkedIn Audience Network, no audience expansion.`);
-      lines.push(...targetingLines('Targeting include', v.params.targeting_include), ...targetingLines('Targeting exclude', v.params.targeting_exclude));
+      const { targeting_include: include, targeting_exclude: exclude } = v.params;
+      // Read only for a preview that is shown, not for an approved change.
+      const names = confirm === true ? new Map<string, string>() : await targetingNames(session, api, include, exclude);
+      lines.push(...targetingLines('Targeting include', include, names), ...targetingLines('Targeting exclude', exclude, names));
     } else {
       const campaign = await readEntity('campaign', v.parent!.id);
       if (TERMINAL.includes(campaign.status)) throw new MetaToolkitRefusal(`Campaign ${v.parent!.id} is ${campaign.status}, so no creative can be added to it. Nothing was sent.`);
