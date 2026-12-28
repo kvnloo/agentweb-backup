@@ -1,7 +1,9 @@
-export const validateEmail = (email: string): boolean => {
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  return emailRegex.test(email);
-};
+/**
+ * ENG-3768: accepts the same addresses as the usual `[^\s@]+@[^\s@]+\.[^\s@]+`, which takes seconds on a very long wrong
+ * one. Here only the first dot after the domain's first character can match, so the time grows with the length alone.
+ */
+export const validateEmail = (email: unknown): boolean =>
+  typeof email === 'string' && /^[^\s@]+@[^\s@][^\s@.]*\.[^\s@]+$/.test(email);
 
 const PERSONAL_EMAIL_DOMAINS = new Set([
   'gmail.com', 'googlemail.com',

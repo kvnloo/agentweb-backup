@@ -108,6 +108,57 @@ describe('siteLinkCrawlerService', () => {
     expect(calls).toContain('GET https://site.test/private/public');
   });
 
+  describe('a page with <base href> (ENG-3849)', () => {
+    const PAGE = 'https://site.test/blog/post';
+    const scan = async (base: string, routes: Record<string, Reply>) => {
+      const { deps, calls } = fakeDeps({
+        'GET https://site.test/robots.txt': { status: 404 },
+        [`GET ${PAGE}`]: { status: 200, headers: { 'content-type': 'text/html' }, data: `<head>${base}</head><a href="about">About</a>` },
+        ...routes,
+      });
+      return { result: await crawlWebsiteLinks(PAGE, { requestDelayMs: 0 }, deps), calls };
+    };
+    const okAt = (url: string): Record<string, Reply> => ({ [`GET ${url}`]: { status: 200 }, 'GET https://site.test/blog/about': { status: 404 } });
+
+    it.each([
+      ['an absolute base', '<base href="https://site.test/">', 'https://site.test/about'],
+      ['a relative base', '<base href="/docs/">', 'https://site.test/docs/about'],
+      ['the first base with an address', '<base target="_blank"><base href="/"><base href="/no/">', 'https://site.test/about'],
+    ])('resolves links against %s', async (_name, base, expected) => {
+      const { result, calls } = await scan(base, okAt(expected));
+      expect(calls).toContain(`GET ${expected}`);
+      expect(calls).not.toContain('GET https://site.test/blog/about');
+      expect(result).toMatchObject({ linksChecked: 1, brokenLinkCount: 0, unverifiableLinkCount: 0 });
+    });
+
+    it.each(['', '<base href="">', '<base href="http://">', '<base href="javascript:void(0)">', '<base href="data:text/html,x">'])('uses the page itself for %j', async (base) => {
+      const { result } = await scan(base, okAt('https://site.test/unused'));
+      expect(result.brokenLinks).toEqual([expect.objectContaining({ url: 'https://site.test/blog/about', status: 404 })]);
+    });
+
+    it('ignores a very long base, which would be parsed again for every link', async () => {
+      const { result } = await scan(`<base href="https://site.test/${'a'.repeat(3_000)}/">`, okAt('https://site.test/unused'));
+      expect(result.brokenLinks).toEqual([expect.objectContaining({ url: 'https://site.test/blog/about', status: 404 })]);
+    });
+
+    it('does not reach a private address through a base', async () => {
+      const { result, calls } = await scan('<base href="http://169.254.169.254/">', {});
+      expect(calls.join()).not.toContain('169.254.169.254');
+      expect(result).toMatchObject({ brokenLinkCount: 0, unverifiableLinks: [expect.objectContaining({ url: 'http://169.254.169.254/about' })] });
+    });
+  });
+
+  it('keeps the reason of a failed scan readable when the host name is too long for DNS (ENG-3849)', async () => {
+    const dead = fakeDeps({});
+    dead.deps.resolvePinned = async () => { throw new SsrfBlockedError('DNS lookup failed: ENOTFOUND'); };
+    const reason = async (host: string) => (await crawlWebsiteLinks(`https://${host}/`, {}, dead.deps)).robotsError ?? '';
+    const long = await reason(`${'a'.repeat(900)}.com`);
+    expect(long).toContain('could not be resolved (DNS lookup failed)');
+    expect(long.length).toBeLessThan(800);
+    const allowed = `${`${'b'.repeat(60)}.`.repeat(4)}test`; // 248 characters, still a valid host: shown in full
+    expect(await reason(allowed)).toContain(`the host ${allowed} could not be resolved`);
+  });
+
   it('deduplicates cycles and reports a loud max-pages truncation', async () => {
     const { deps, calls } = fakeDeps({
       'GET https://site.test/robots.txt': { status: 404 },

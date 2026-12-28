@@ -10,7 +10,7 @@ jest.mock('../mcp/zomaSetupLog', () => ({ logZomaSetup: jest.fn() }));
 
 import { executeXAdsRead } from '../mcp/xAdsToolkitManifest';
 import { executeXAdsWrite, type XAdsWriteDeps } from '../mcp/xAdsToolkitWrites';
-import { completeXAdsConnect, PendingXConnects, type ZomaXAdsConnectDeps } from '../mcp/zomaXAdsConnect';
+import { completeXAdsConnect, ApprovedXConnects, PendingXConnects, type ZomaXAdsConnectDeps } from '../mcp/zomaXAdsConnect';
 import { xAdsListAll, xAdsRequest } from '../services/xAdsClient';
 
 const credentials = { consumerKey: 'ck', consumerSecret: 'cs', token: 't', tokenSecret: 'ts' };
@@ -55,7 +55,8 @@ describe('ENG-3555 x_ads_read', () => {
 
   it('GET_STATS: complete and empty answers are as before', async () => {
     expect(await read(stats, week, week)).toMatchObject({ windows: 2, data: [{ id: 'c1', metrics: { impressions: 20 } }] });
-    expect(await read(stats, { data: [] }, { data: [] })).toMatchObject({ success: true, data: [] });
+    // ENG-3822: a campaign without a row is looked up; this one is in the account.
+    expect(await read(stats, { data: [] }, { data: [] }, { data: [{ id: 'c1' }] })).toMatchObject({ success: true, data: [] });
   });
 });
 
@@ -115,7 +116,9 @@ describe('ENG-3555 connecting X Ads', () => {
     const queue: unknown[] = ['oauth_token=at&oauth_token_secret=as&user_id=9&screen_name=me', body];
     const d = {
       enabled: () => true, backendUrl: () => 'https://api.test/', getAppCredentials: async () => ({ consumerKey: 'ck', consumerSecret: 'cs' }),
-      encrypt: (p: string) => `enc(${p.length})`, saveAccount: jest.fn(), pending: new PendingXConnects(), now: () => 1_000_000,
+      encrypt: (p: string) => `enc(${p.length})`, saveAccount: jest.fn(), pending: new PendingXConnects(),
+    approved: new ApprovedXConnects(),
+    getUserEmail: async () => 'owner@shop.example', now: () => 1_000_000,
       fetchImpl: jest.fn(async () => http(queue.shift())),
       connectFailures: { save: jest.fn(), get: jest.fn(), clear: jest.fn() },
     } as unknown as ZomaXAdsConnectDeps;

@@ -268,7 +268,8 @@ export const INTEGRATION_CONFIG = {
     tokenUrl: 'https://www.linkedin.com/oauth/v2/accessToken',
     profileUrl: 'https://api.linkedin.com/v2/userinfo',
     apiBaseUrl: 'https://api.linkedin.com',
-    apiVersion: '202603',
+    // LinkedIn removes a version after about a year: 202609 on 2027-09-15. From 202610 a creative's content can come back in new fields (ENG-3798).
+    apiVersion: '202609',
   }
 };
 

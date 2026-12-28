@@ -4,6 +4,8 @@
 
 // Mock agentModeService
 const mockPublishBlogArticle = jest.fn();
+// The download goes through utils/callerUrlFetch (guarded, covered in callerUrlFetch.test.ts); here it is handed to the axios mock.
+jest.mock('../utils/callerUrlFetch', () => require('./helpers/callerUrlFetchAxiosBridge').callerUrlFetchViaAxiosMock());
 jest.mock('../services/agentModeService', () => ({
   agentModeService: {
     publishBlogArticle: mockPublishBlogArticle,

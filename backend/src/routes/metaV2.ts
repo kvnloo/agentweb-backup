@@ -6,11 +6,13 @@ import { metaService } from '../services/metaService';
 import { getCachedPixels, setCachedPixels } from '../services/metaPixelsCache';
 import { sandboxManagementUrl } from '../services/sandboxManagementUrl';
 import { isEvaluationUser } from '../services/evaluationPolicy';
+import { fetchCallerImage } from '../utils/callerUrlFetch';
 import { stampMetaImageUpload, stampMetaPublish } from '../services/creativeLineage';
 import {
   getConnectedMetaAccountsList,
   getMetaAccountCredentials,
 } from '../services/metaAccountCredentials';
+import { metaErrorForLog } from '../utils/metaReadErrorClass';
 
 const router = express.Router();
 router.use(authenticateToken);
@@ -30,11 +32,10 @@ async function downloadAndPrepareImage(
   imageUrl: string,
   fallbackName = 'ad-image.jpg'
 ): Promise<{ buffer: Buffer; filename: string }> {
-  const response = await fetch(imageUrl);
-  if (!response.ok) {
-    throw new Error(`Failed to download image from ${imageUrl}: ${response.status}`);
-  }
-  let buffer = Buffer.from(await response.arrayBuffer());
+  // ENG-3863: the caller chooses this address, so it is fetched through the guard, which refuses private ones.
+  let { buffer } = await fetchCallerImage(imageUrl, { tool: 'meta_ad_image' }).catch((error: any) => {
+    throw error?.response?.status ? new Error(`Failed to download image from ${imageUrl}: ${error.response.status}`) : error;
+  });
 
   // Resolve filename from URL
   let filename = fallbackName;
@@ -175,7 +176,7 @@ router.get('/campaigns-and-adsets', async (req, res) => {
       pages: (pages || []).map((p: any) => ({ id: p.id, name: p.name })),
     });
   } catch (error: any) {
-    console.error('[MetaV2] /campaigns-and-adsets error:', error);
+    console.error('[MetaV2] /campaigns-and-adsets error:', metaErrorForLog(error));
     const status = error.message?.includes('not connected') || error.message?.includes('not found') ? 400 : 500;
     res.status(status).json({ message: error.message });
   }
@@ -211,7 +212,7 @@ router.get('/pixels', async (req, res) => {
           const { pixels } = await metaService.listPixels(accountId, accessToken);
           return (pixels || []).map((p: any) => ({ pixelId: p.id, accountId, accountName: acc.accountName }));
         } catch (err) {
-          console.error(`[MetaV2] /pixels: skipping account ${acc.accountId} (lookup failed):`, err);
+          console.error(`[MetaV2] /pixels: skipping account ${acc.accountId} (lookup failed):`, metaErrorForLog(err));
           return [];
         }
       })
@@ -221,7 +222,7 @@ router.get('/pixels', async (req, res) => {
     setCachedPixels(userId, pixels);
     res.json({ pixels });
   } catch (error: any) {
-    console.error('[MetaV2] /pixels error:', error);
+    console.error('[MetaV2] /pixels error:', metaErrorForLog(error));
     res.status(500).json({ message: error.message });
   }
 });
@@ -309,7 +310,7 @@ router.post('/create-image-ad', async (req, res) => {
       message: 'Ad created successfully in paused status. Review and publish in Facebook Ads Manager.',
     });
   } catch (error: any) {
-    console.error('[MetaV2] /create-image-ad error:', error);
+    console.error('[MetaV2] /create-image-ad error:', metaErrorForLog(error));
     res.status(400).json({ message: error.message, error: error.message });
   }
 });
@@ -401,7 +402,7 @@ router.post('/create-carousel-ad', async (req, res) => {
       message: `Carousel ad with ${images.length} slides created successfully in paused status.`,
     });
   } catch (error: any) {
-    console.error('[MetaV2] /create-carousel-ad error:', error);
+    console.error('[MetaV2] /create-carousel-ad error:', metaErrorForLog(error));
     res.status(400).json({ message: error.message, error: error.message });
   }
 });
@@ -495,7 +496,7 @@ router.post('/create-video-ad', async (req, res) => {
       message: 'Video ad created successfully in paused status. Review and publish in Facebook Ads Manager.',
     });
   } catch (error: any) {
-    console.error('[MetaV2] /create-video-ad error:', error);
+    console.error('[MetaV2] /create-video-ad error:', metaErrorForLog(error));
     res.status(400).json({ message: error.message, error: error.message });
   }
 });

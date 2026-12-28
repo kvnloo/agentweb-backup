@@ -97,6 +97,12 @@ describe('ENG-3033 ads_boost_ig_post', () => {
     expect(deps.dispatch).not.toHaveBeenCalled();
   });
 
+  it('ENG-3950: a budget the ad set create refuses is refused before the campaign is created', async () => {
+    const { deps } = makeDeps();
+    await expect(run({ ...args, daily_budget: 0.5 }, deps)).rejects.toThrow('Not prepared, nothing was sent to Meta: Minimum budget must be at least $1.00 USD.');
+    expect(deps.dispatch).not.toHaveBeenCalled();
+  });
+
   it('AC1/AC2/AC4: confirm with the valid token creates campaign, ad set, creative and ad, all PAUSED, CONFIRMED by read-back', async () => {
     const { deps, dispatched, creatives } = makeDeps();
     const done = await confirmed(deps, { ...args, duration_days: 7 });
@@ -236,6 +242,18 @@ describe('ENG-3033 ads_boost_ig_post', () => {
     expect(done).toMatchObject({ success: false, verification: 'UNCONFIRMED', created: { campaign_id: '1001', ad_set_id: '2001', creative_id: '3001' } });
     expect(done.status).toBeUndefined();
     expect(dispatched.map((d) => d.entity_type)).toEqual(['CAMPAIGN', 'AD_SET']);
+  });
+
+  it('ENG-3784: when the campaign request gets no definite answer, the message does not say that nothing was created', async () => {
+    const lost = makeDeps({ throwAt: 'CAMPAIGN' });
+    const noId = makeDeps();
+    noId.deps.dispatch = (async () => ({ result: { success: true } })) as any;
+    for (const { deps } of [lost, noId]) {
+      const done = await confirmed(deps);
+      expect(done).toMatchObject({ success: false, verification: 'UNCONFIRMED', id: null, created: {} });
+      expect(done.message).toMatch(/may or may not exist/);
+      expect(done.message).not.toMatch(/Nothing was created/);
+    }
   });
 
   it('a creative refused by Meta stops before the ad', async () => {

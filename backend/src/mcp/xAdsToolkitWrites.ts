@@ -204,6 +204,8 @@ const ID = /^[A-Za-z0-9]{1,32}$/;
 const NUMERIC_ID = /^\d{1,25}$/;
 /** X media keys look like 3_1234567890 (type prefix + media id). */
 const MEDIA_KEY = /^\d{1,2}_\d{1,25}$/;
+/** ENG-3930: X refuses a whole targeting batch above this size. */
+const X_TARGETING_BATCH_MAX = 500;
 const PLACEMENTS = ['ALL_ON_TWITTER', 'PUBLISHER_NETWORK', 'TWITTER_PROFILE', 'TWITTER_SEARCH', 'TWITTER_TIMELINE'];
 
 const requireId = (v: unknown, field: string): string => {
@@ -228,6 +230,13 @@ const optionalIso = (v: unknown, field: string): string | undefined => {
   // ENG-3713: Date.parse turns a day that doesn't exist (2027-02-30) into another one, and reads "March 5 2027" in the server's time zone.
   if (typeof v !== 'string' || !validDate(v.slice(0, 10)) || !Number.isFinite(Date.parse(v))) throw new MetaToolkitRefusal(`${field} must be an ISO 8601 date-time.`);
   return toXTime(Date.parse(v));
+};
+/** ENG-3901: the start_time and end_time of a create, as X takes them; an end that isn't after the start is refused. */
+const scheduleFields = (args: any): Record<string, string> => {
+  const start = optionalIso(args.start_time, 'start_time');
+  const end = optionalIso(args.end_time, 'end_time');
+  if (start && end && Date.parse(end) <= Date.parse(start)) throw new MetaToolkitRefusal('end_time must be after start_time.');
+  return { ...(start ? { start_time: start } : {}), ...(end ? { end_time: end } : {}) };
 };
 const stringList = (v: unknown, field: string, max: number, re: RegExp): string[] => {
   if (!Array.isArray(v) || v.length === 0 || v.length > max || !v.every((s) => typeof s === 'string' && re.test(s))) {
@@ -336,10 +345,7 @@ export function validateXAdsWriteShape(args: any, currency: string, media: boole
       fields.name = requireName(args.name);
       fields.funding_instrument_id = requireId(args.funding_instrument_id, 'funding_instrument_id');
       fields.budget_optimization = 'LINE_ITEM';
-      const start = optionalIso(args.start_time, 'start_time');
-      const end = optionalIso(args.end_time, 'end_time');
-      if (start) fields.start_time = start;
-      if (end) fields.end_time = end;
+      Object.assign(fields, scheduleFields(args));
       fields.entity_status = 'PAUSED';
       return { op, parent: { kind: 'funding_instrument', id: String(fields.funding_instrument_id) }, fields, targeting: [] };
     }
@@ -372,10 +378,7 @@ export function validateXAdsWriteShape(args: any, currency: string, media: boole
       }
       // X requires start_time on line items. An explicit one is part of the previewed fields;
       // otherwise "now" is filled in at apply time (outside the preview fingerprint).
-      const liStart = optionalIso(args.start_time, 'start_time');
-      const liEnd = optionalIso(args.end_time, 'end_time');
-      if (liStart) fields.start_time = liStart;
-      if (liEnd) fields.end_time = liEnd;
+      Object.assign(fields, scheduleFields(args));
       fields.entity_status = 'PAUSED';
       const targeting: TargetingCriterion[] = [];
       const t = args.targeting;
@@ -385,7 +388,9 @@ export function validateXAdsWriteShape(args: any, currency: string, media: boole
           for (const v of stringList(t.locations, 'targeting.locations', 2000, /^[a-f0-9]{16}$/)) targeting.push({ targeting_type: 'LOCATION', targeting_value: v });
         }
         if (t.keywords !== undefined) {
-          for (const v of stringList(t.keywords, 'targeting.keywords', 100, /^[^\n]{1,80}$/)) targeting.push({ targeting_type: 'BROAD_KEYWORD', targeting_value: v.trim() });
+          // ENG-3783: trimmed before the check, so a blank keyword is refused and " shoes " is the same keyword as "shoes".
+          const keywords = Array.isArray(t.keywords) ? t.keywords.map((k: unknown) => (typeof k === 'string' ? k.trim() : k)) : t.keywords;
+          for (const v of stringList(keywords, 'targeting.keywords', 100, /^[^\n]{1,80}$/)) targeting.push({ targeting_type: 'BROAD_KEYWORD', targeting_value: v });
         }
         if (t.follower_lookalike_user_ids !== undefined) {
           for (const v of stringList(t.follower_lookalike_user_ids, 'targeting.follower_lookalike_user_ids', 100, NUMERIC_ID)) {
@@ -742,7 +747,10 @@ export async function executeXAdsWrite(
     // A proven cut needs no browser approval on Databricks (zomaSpendDirection); a classification failure means it can raise spend.
     let cannotRise = false;
     try {
-      cannotRise = spendCannotRise(xWriteToCampaignChanges(userId, session.accountId, v, (state as any).prior), Object.keys(args));
+      // ENG-3814: a post on a PAUSED line item spends nothing until a separate ACTIVATE. The token is bound to that status.
+      cannotRise = v.op === 'PROMOTED_TWEET CREATE'
+        ? (state as any).parent?.entity_status === 'PAUSED'
+        : spendCannotRise(xWriteToCampaignChanges(userId, session.accountId, v, (state as any).prior), Object.keys(args));
     } catch {
       cannotRise = false;
     }
@@ -825,19 +833,25 @@ export async function executeXAdsWrite(
     throw new MetaToolkitRefusal(`X rejected the change, so nothing was changed: ${(error as Error).message}`, xAdsFailureReason(error));
   }
 
-  // Targeting for a new line item (one batch request); a failure leaves a PAUSED line item without it.
+  // Targeting for a new line item, in batches X accepts; a failure stops there and leaves a PAUSED line item without the rest.
   let targetingError: string | undefined;
   let targetingRejected = false;
+  let targetingCutShort = false;
   if (v.op === 'LINE_ITEM CREATE' && createdId && v.targeting.length) {
+    let sent = 0;
     try {
-      await call({
-        method: 'POST',
-        path: `/batch/accounts/${acct}/targeting_criteria`,
-        json: v.targeting.map((c) => ({ operation_type: 'Create', params: { line_item_id: createdId, operator_type: 'EQ', ...c } })),
-      });
+      for (; sent < v.targeting.length; sent += X_TARGETING_BATCH_MAX) {
+        await call({
+          method: 'POST',
+          path: `/batch/accounts/${acct}/targeting_criteria`,
+          json: v.targeting.slice(sent, sent + X_TARGETING_BATCH_MAX)
+            .map((c) => ({ operation_type: 'Create', params: { line_item_id: createdId, operator_type: 'EQ', ...c } })),
+        });
+      }
     } catch (error) {
       targetingError = (error as Error).message;
-      targetingRejected = !outcomeUnknown(error);
+      targetingRejected = !outcomeUnknown(error) && sent === 0;
+      targetingCutShort = !outcomeUnknown(error) && sent > 0;
     }
   }
 
@@ -845,6 +859,8 @@ export async function executeXAdsWrite(
   const result: Record<string, unknown> = { success: false, op: v.op };
   // Set before the read-back, which can fail: X already refused the targeting.
   if (targetingRejected) result.targeting_error = `The line item was created PAUSED but its targeting was not set: ${targetingError}`;
+  // An earlier batch is set, so only X's own reason is given; the read-back lists what is missing.
+  if (targetingCutShort) result.targeting_error = targetingError;
   let verification: WriteVerification = 'UNCONFIRMED';
   try {
     if (v.op === 'PROMOTED_TWEET CREATE') {
@@ -896,13 +912,13 @@ export async function executeXAdsWrite(
         if (targetingRejected) {
           verification = 'MISMATCH';
         } else {
-          const criteria = await deps.listAll({ credentials: session.credentials, fetchImpl: session.fetchImpl, path: `/accounts/${acct}/targeting_criteria`, query: { line_item_ids: id } });
+          const criteria = await deps.listAll({ credentials: session.credentials, fetchImpl: session.fetchImpl, path: `/accounts/${acct}/targeting_criteria`, query: { line_item_ids: id, count: 1000 } });
           const have = new Set(criteria.filter((c) => !c.deleted).map((c) => `${c.targeting_type}:${String(c.targeting_value).toLowerCase()}`));
           const missing = v.targeting.filter((c) => !have.has(`${c.targeting_type}:${c.targeting_value.toLowerCase()}`));
           if (missing.length) {
             verification = 'MISMATCH';
             result.missing_targeting = missing;
-            if (targetingError) result.targeting_error = `The line item was created PAUSED but X did not give a definite answer setting its targeting: ${targetingError}`;
+            if (targetingError) result.targeting_error ??= `The line item was created PAUSED but X did not give a definite answer setting its targeting: ${targetingError}`;
           }
         }
       }

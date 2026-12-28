@@ -180,6 +180,7 @@ import { videoGenerationCostUsd, imageGenerationCostUsd } from '../../utils/llmP
 import { normalizeImageModel } from '../../services/imageModelRegistry';
 import { isTransientLLMError } from '../../utils/agentModeErrors';
 import { fetchBufferFollowingRedirects, DEFAULT_MAX_IMAGE_BYTES } from '../../utils/ssrfGuard';
+import { CallerUrlBlockedError, CallerUrlTooLargeError, fetchCallerImage } from '../../utils/callerUrlFetch';
 import {
   getPersistedBrandLogoUrlForUser,
   missingBrandLogoToolResult,
@@ -1261,6 +1262,10 @@ export async function deleteVideoCharacter(userId: string, characterId: string):
     }
   }
 
+/** A refused or oversized picture stays refused, so its class says that a retry won't help (as generate_image does). */
+const refusedImageClass = (error: unknown) =>
+  error instanceof CallerUrlBlockedError || error instanceof CallerUrlTooLargeError ? { errorClass: 'invalid_args' } : {};
+
   /**
    * Remove C2PA metadata from an image by downloading it, stripping metadata, and uploading to S3
    */
@@ -1281,27 +1286,11 @@ export async function removeC2PAFromImage(
       }
 
       // Import required services
-      const axios = require('axios');
       const { uploadFileToS3 } = await import('../../utils/s3Utils');
       const { imageService } = await import('../../services/imageGeneration');
 
       // Download the image
-      let imageBuffer: Buffer;
-      if (imageUrl.startsWith('data:image/')) {
-        // Handle data URL
-        const base64Data = imageUrl.split(',')[1];
-        imageBuffer = Buffer.from(base64Data, 'base64');
-      } else {
-        // Download from URL
-        const response = await axios.get(imageUrl, {
-          responseType: 'arraybuffer',
-          timeout: 30000,
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (compatible; AgentWeb/1.0)'
-          }
-        });
-        imageBuffer = Buffer.from(response.data);
-      }
+      const { buffer: imageBuffer } = await fetchCallerImage(imageUrl, { tool: 'remove_c2pa_from_image', userId });
 
       // Remove C2PA metadata using the imageService's method
       const cleanedBuffer = await imageService.removeC2PAMetadata(imageBuffer);
@@ -1384,7 +1373,8 @@ export async function removeC2PAFromImage(
       return {
         success: false,
         message: 'Failed to remove C2PA metadata from image',
-        error: error.message
+        error: error.message,
+        ...refusedImageClass(error)
       };
     }
   }
@@ -1421,25 +1411,11 @@ export async function removeImageBackground(
         };
       }
 
-      const axios = require('axios');
       const { uploadFileToS3 } = await import('../../utils/s3Utils');
       const { imageService, ImageService } = await import('../../services/imageGeneration');
 
       // Download the image (supports data URLs and HTTP(S) URLs).
-      let imageBuffer: Buffer;
-      if (imageUrl.startsWith('data:image/')) {
-        const base64Data = imageUrl.split(',')[1];
-        imageBuffer = Buffer.from(base64Data, 'base64');
-      } else {
-        const response = await axios.get(imageUrl, {
-          responseType: 'arraybuffer',
-          timeout: 30000,
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (compatible; AgentWeb/1.0)'
-          }
-        });
-        imageBuffer = Buffer.from(response.data);
-      }
+      const { buffer: imageBuffer } = await fetchCallerImage(imageUrl, { tool: 'remove_image_background', userId });
 
       const { buffer, detectedBackground, removedRatio } = await imageService.removeImageBackground(
         imageBuffer,
@@ -1552,7 +1528,8 @@ export async function removeImageBackground(
       return {
         success: false,
         message: 'Failed to remove background from image',
-        error: error.message
+        error: error.message,
+        ...refusedImageClass(error)
       };
     }
   }

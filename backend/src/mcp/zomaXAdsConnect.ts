@@ -4,16 +4,19 @@
  *   zoma_status → signed start link (15 min, bound to the user, purpose x_ads_connect)
  *   GET /api/oauth/x-ads/start?t=…   → request_token (our callback) → redirect to X authorize
  *   GET /api/oauth/x-ads/callback    → access_token → list the ad accounts this X login can
- *                                      manage → one connected_accounts row (platform x_ads) per
+ *                                      manage → a page that names the Zoma account and offers them
+ *   POST /api/oauth/x-ads/select     → one connected_accounts row (platform x_ads) per chosen
  *                                      account, token + secret encrypted → "return to your agent".
  *
  * Like the Google/Meta Zoma links, the start link is a bearer link: whoever approves on X with it
- * connects THEIR X login to that user. The pending request-token secret lives in memory for 15
- * minutes and is single use (same pattern as routes/twitterAuth.ts PKCE sessions).
+ * connects THEIR X login to that user, so nothing is saved before that page's Connect (ENG-3808,
+ * zomaConnectConfirm.ts). The pending request-token secret (15 minutes) and the approved X login
+ * (10 minutes) live in memory and are single use (same pattern as routes/twitterAuth.ts PKCE sessions).
  *
  * Connecting is read-only toward X: it lists accounts; it creates no campaign or funding instrument.
  * Everything here 404s while ZOMA_X_ADS_ENABLED is off.
  */
+import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import { getJwtSecret } from '../config/jwt';
 import type { CreateAccountInput, PlatformType } from '../services/connectedAccountsDb';
@@ -21,13 +24,17 @@ import { xAccessToken, xAdsListAll, xAuthorizeUrl, xRequestToken, type XFetch } 
 import type { XAdsCredentials } from '../utils/secretsManager';
 import { xAdsToolkitEnabled } from './zomaToolDefinitions';
 import { ZOMA_AGENT_CONTINUES } from './zomaPageText';
+import { confirmConnectStep, NO_ACCOUNT_EMAIL, zomaAccountEmail, zomaUserEmail } from './zomaConnectConfirm';
+import type { BrowserStep } from './zomaDeviceFlow';
 import { clearZomaConnectFailure, defaultZomaConnectFailureStore, noteZomaConnectFailure, type ZomaConnectFailureStore } from './zomaConnectFailure';
 import { logZomaSetup } from './zomaSetupLog';
 
 export const X_ADS_START_PATH = '/api/oauth/x-ads/start';
 export const X_ADS_CALLBACK_PATH = '/api/oauth/x-ads/callback';
+export const X_ADS_SELECT_PATH = '/api/oauth/x-ads/select';
 const LINK_TTL_S = 15 * 60;
 const PENDING_TTL_MS = 15 * 60 * 1000;
+const APPROVED_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING_PER_USER = 5;
 const PURPOSE = 'x_ads_connect';
 
@@ -66,6 +73,32 @@ export class PendingXConnects {
   }
 }
 
+type XAccess = Awaited<ReturnType<typeof xAccessToken>>;
+interface ApprovedConnect { userId: string; access: XAccess; accounts: any[]; expires: number }
+
+/** In-memory store of X logins approved on X and waiting for Connect on our page, keyed by a random id. */
+export class ApprovedXConnects {
+  private readonly approved = new Map<string, ApprovedConnect>();
+
+  add(entry: Omit<ApprovedConnect, 'expires'>, now: number): string {
+    for (const [k, v] of this.approved) if (v.expires <= now) this.approved.delete(k);
+    const own = [...this.approved].filter(([, v]) => v.userId === entry.userId);
+    if (own.length >= MAX_PENDING_PER_USER) this.approved.delete(own[0][0]);
+    const id = crypto.randomBytes(32).toString('hex');
+    this.approved.set(id, { ...entry, expires: now + APPROVED_TTL_MS });
+    return id;
+  }
+
+  get(id: string, now: number): ApprovedConnect | null {
+    const hit = this.approved.get(id);
+    return hit && hit.expires > now ? hit : null;
+  }
+
+  remove(id: string): void {
+    this.approved.delete(id);
+  }
+}
+
 export interface ZomaXAdsConnectDeps {
   enabled: () => boolean;
   backendUrl: () => string;
@@ -73,6 +106,9 @@ export interface ZomaXAdsConnectDeps {
   encrypt: (plaintext: string, userId: string) => string;
   saveAccount: (userId: string, platform: PlatformType, input: CreateAccountInput) => Promise<unknown>;
   pending: PendingXConnects;
+  approved: ApprovedXConnects;
+  /** The Zoma login's email, to show whose account is being connected; undefined when unknown. */
+  getUserEmail?: (userId: string) => Promise<string | undefined>;
   now: () => number;
   fetchImpl?: XFetch;
   /** Where a failed connect is recorded for the waiting agent (zoma_status). Absent: not recorded. */
@@ -81,7 +117,8 @@ export interface ZomaXAdsConnectDeps {
 
 export type XConnectStep =
   | { kind: 'redirect'; url: string }
-  | { kind: 'page'; status: number; title: string; body: string };
+  | { kind: 'page'; status: number; title: string; body: string }
+  | Extract<BrowserStep, { kind: 'pick_account' }>;
 
 const BACK = 'You can now go back to your agent and ask it to check your Zoma status.';
 const page = (status: number, title: string, body: string): XConnectStep => ({ kind: 'page', status, title, body });
@@ -124,8 +161,12 @@ export async function completeXAdsConnect(query: { oauth_token?: unknown; oauth_
     return page(502, title, `${message}\n\n${BACK}`);
   };
 
+  // Whose account this connects must be nameable on the confirm page. Without an email it cannot be, so do not proceed.
+  const email = await zomaAccountEmail(userId, deps.getUserEmail);
+  if (!email) return failed('x_ads_callback', 'no_account_email', `${NO_ACCOUNT_EMAIL} Ask your agent for a fresh X Ads connect link.`);
+
   let app: XAdsCredentials;
-  let access: Awaited<ReturnType<typeof xAccessToken>>;
+  let access: XAccess;
   try {
     app = await deps.getAppCredentials();
     access = await xAccessToken(app, { token: query.oauth_token, tokenSecret: pending.tokenSecret }, query.oauth_verifier, deps.fetchImpl);
@@ -149,8 +190,38 @@ export async function completeXAdsConnect(query: { oauth_token?: unknown; oauth_
     await noteZomaConnectFailure(deps.connectFailures, userId, 'x_ads', { title, message }, deps.now());
     return page(200, title, `${message}\n\n${BACK}`);
   }
+  return picker(deps.approved.add({ userId, access, accounts: usable }, deps.now()), usable, email);
+}
+
+/** Every account is ticked: one X login covers them all, and a reconnect must renew each account saved from it. */
+function picker(id: string, accounts: any[], zomaAccount: string, problem?: string): XConnectStep {
+  return confirmConnectStep({
+    platform: 'X',
+    action: X_ADS_SELECT_PATH,
+    token: id,
+    accounts: accounts.map((a) => ({ account_id: String(a.id), name: String(a.name ?? a.id), currency: String(a.currency ?? ''), checked: true })),
+    zomaAccount,
+    problem,
+  });
+}
+
+/** POST /api/oauth/x-ads/select — only accounts X listed for that login can be chosen. */
+export async function selectXAdsAccounts(params: { t?: unknown; account_id?: unknown }, deps: ZomaXAdsConnectDeps): Promise<XConnectStep> {
+  if (!deps.enabled()) return page(404, 'Not found', 'Not found.');
+  const id = typeof params.t === 'string' ? params.t : '';
+  const parked = deps.approved.get(id, deps.now());
+  const expired = page(400, 'X Ads not connected', `This connection expired before it finished. (If it already said "X Ads connected", you are already done.)\n\n${BACK}`);
+  if (!parked) return expired;
+  const { userId, access } = parked;
+  const wanted = new Set((Array.isArray(params.account_id) ? params.account_id : [params.account_id]).filter((v): v is string => typeof v === 'string'));
+  const chosen = parked.accounts.filter((a) => wanted.has(String(a.id)));
+  if (!chosen.length) {
+    const email = await zomaAccountEmail(userId, deps.getUserEmail);
+    return email ? picker(id, parked.accounts, email, 'Choose at least one X Ads account.') : expired;
+  }
+  deps.approved.remove(id); // single use, also when saving fails below
   try {
-    for (const a of usable) {
+    for (const a of chosen) {
       await deps.saveAccount(userId, 'x_ads', {
         account_id: String(a.id),
         account_name: String(a.name ?? a.id),
@@ -168,10 +239,14 @@ export async function completeXAdsConnect(query: { oauth_token?: unknown; oauth_
       });
     }
   } catch (error) {
-    return failed('x_ads_save', error, 'Zoma could not save your X Ads connection, so it may be incomplete. Ask your agent for a fresh X Ads connect link and try again.');
+    logZomaSetup({ userId, step: 'x_ads_save', outcome: 'failed', reason: error });
+    const title = 'X Ads not connected';
+    const message = 'Zoma could not save your X Ads connection, so it may be incomplete. Ask your agent for a fresh X Ads connect link and try again.';
+    await noteZomaConnectFailure(deps.connectFailures, userId, 'x_ads', { title, message }, deps.now());
+    return page(502, title, `${message}\n\n${BACK}`);
   }
   await clearZomaConnectFailure(deps.connectFailures, userId);
-  return page(200, 'X Ads connected', `Thank you. Your X Ads ${usable.length === 1 ? 'account is' : 'accounts are'} connected to Zoma: ${usable.map((a) => a.name ?? a.id).join(', ')}.\n\n${ZOMA_AGENT_CONTINUES}`);
+  return page(200, 'X Ads connected', `Thank you. Your X Ads ${chosen.length === 1 ? 'account is' : 'accounts are'} connected to Zoma: ${chosen.map((a) => a.name ?? a.id).join(', ')}.\n\n${ZOMA_AGENT_CONTINUES}`);
 }
 
 export function defaultZomaXAdsConnectDeps(): ZomaXAdsConnectDeps {
@@ -184,9 +259,12 @@ export function defaultZomaXAdsConnectDeps(): ZomaXAdsConnectDeps {
     encrypt: (plaintext, userId) => (require('../utils/crypto') as typeof import('../utils/crypto')).encryptPassword(plaintext, userId),
     saveAccount: async (userId, platform, input) => (await import('../services/connectedAccountsDb')).createAccount(userId, platform, input, { resetSharing: true }),
     pending: defaultPendingXConnects,
+    approved: defaultApprovedXConnects,
+    getUserEmail: zomaUserEmail,
     now: () => Date.now(),
     connectFailures: defaultZomaConnectFailureStore,
   };
 }
 
 export const defaultPendingXConnects = new PendingXConnects();
+export const defaultApprovedXConnects = new ApprovedXConnects();
