@@ -1,0 +1,3 @@
+## ENG-3240: the log says how Meta reports a login without Page ids (2026-12-28)
+
+When `/me/accounts` is empty and `debug_token` has no Page id for `pages_show_list`, `getPagesFromGranularScopes` counts zero Pages. Meta's docs say `target_ids` is left out when a permission applies to all objects, so "no `target_ids`" could also mean all Pages. The backend log now says which shape Meta sent: `getPages granular fallback: no Page ids, pages_show_list has no target_ids` (or `has no usable id in target_ids`, or `is not in the grant`). It has no user, Page or token in it. How Pages are counted is unchanged.
