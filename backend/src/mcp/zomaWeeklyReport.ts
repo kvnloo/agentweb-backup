@@ -960,8 +960,9 @@ async function linkedInWeek(ownerUserId: string, account: any, accountId: string
     const campElements = linkedInElements(camp.data);
     let names: any[] = [];
     if (campElements.length) {
-      const list = await listCampaigns(accessToken, accountId);
-      if (list.success) names = list.data?.elements ?? [];
+      // ENG-3924: the default list leaves out ended and canceled campaigns. Read on their own, so a refusal costs only their names.
+      const lists = await Promise.all([listCampaigns(accessToken, accountId), listCampaigns(accessToken, accountId, { status: 'COMPLETED,CANCELED' })]);
+      names = lists.flatMap((list) => (list.success ? list.data?.elements ?? [] : []));
     }
     week.topCampaigns = linkedInTopCampaigns(campElements, names);
   } catch (error) {
