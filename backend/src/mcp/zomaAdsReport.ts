@@ -11,6 +11,7 @@
  * or the caller's conversion_event) so rows are comparable and totals are a true sum.
  */
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
+import { normalizeMetaCampaignIds } from '../utils/metaCampaignIds';
 import { metaFailureReason } from '../utils/metaErrorDetail';
 import { toolkitMetaFetch } from '../utils/metaToolkitBackoff';
 import { MetaToolkitRefusal, UNUSABLE_ANSWER, unusedArgs } from './metaToolkitErrors';
@@ -102,12 +103,15 @@ export interface ZomaAdsReport {
 
 export interface ZomaAdsReportDeps {
   fetch: (url: string, init?: { signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<any> }>;
+  /** For a check that may fail: no wait and no second try, so Meta's rate limit on it never replaces the finished answer. */
+  fetchOnce?: ZomaAdsReportDeps['fetch'];
   graphBaseUrl: string;
 }
 
 const defaultDeps = (): ZomaAdsReportDeps => ({
   // ENG-3680: inside a tool call a rate limited read is tried once more, then says when to retry. Elsewhere it is a plain fetch.
   fetch: (url) => toolkitMetaFetch(url, { timeoutMs: READ_TIMEOUT_MS, onlyRefusals: true }),
+  fetchOnce: (url, init) => fetch(url, init),
   graphBaseUrl: `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}`,
 });
 
@@ -212,6 +216,12 @@ function metrics(spend: number, impressions: number, clicks: number, conversions
 
 const money = (v: number | null, currency?: string) => (v === null ? '—' : `${v.toFixed(2)}${currency ? ` ${currency}` : ''}`);
 
+type MissingCampaigns = Pick<ZomaAdsReport, 'campaign_ids_not_in_account' | 'campaign_ids_not_checked'>;
+const missingCampaignSentences = (missing: MissingCampaigns): string[] => [
+  ...(missing.campaign_ids_not_in_account ?? []).map((id) => `Campaign ${id} is not in the selected ad account.`),
+  ...(missing.campaign_ids_not_checked ?? []).map((id) => `Could not check whether campaign ${id} is in the selected ad account.`),
+];
+
 function summarize(r: Omit<ZomaAdsReport, 'summary'>, noneInAccount: boolean): string {
   const range = 'preset' in r.date_range ? r.date_range.preset : `${r.date_range.since} to ${r.date_range.until}`;
   const t = r.totals;
@@ -219,10 +229,7 @@ function summarize(r: Omit<ZomaAdsReport, 'summary'>, noneInAccount: boolean): s
     `${label}: spend ${money(m.spend, r.currency)}, ${m.impressions} impressions, ${m.clicks} clicks, CTR ${m.ctr === null ? '—' : `${m.ctr}%`}, ` +
     `CPC ${money(m.cpc, r.currency)}, ${m.conversions} conversions, ROAS ${m.roas === null ? '—' : m.roas}`;
   const head = `Meta ads report for act_${r.account_id}, ${range}${r.conversion_event ? ` (conversions = ${r.conversion_event})` : ' (no conversion actions recorded)'}:`;
-  const missing = [
-    ...(r.campaign_ids_not_in_account ?? []).map((id) => `Campaign ${id} is not in the selected ad account.`),
-    ...(r.campaign_ids_not_checked ?? []).map((id) => `Could not check whether campaign ${id} is in the selected ad account.`),
-  ];
+  const missing = missingCampaignSentences(r);
   if (r.rows.length === 0) {
     return [head, ...(noneInAccount ? [] : ['No delivery in this range (no spend or impressions).']), ...missing].join('\n');
   }
@@ -250,7 +257,7 @@ function graphError(status: number, body: any): MetaToolkitRefusal {
  */
 async function campaignsMissingFromAccount(
   ids: string[], accountId: string, token: string, deps: ZomaAdsReportDeps,
-): Promise<Pick<ZomaAdsReport, 'campaign_ids_not_in_account' | 'campaign_ids_not_checked'>> {
+): Promise<MissingCampaigns> {
   if (ids.length === 0) return {};
   const params = new URLSearchParams({
     fields: 'id',
@@ -262,7 +269,7 @@ async function campaignsMissingFromAccount(
     access_token: token,
   });
   try {
-    const res = await deps.fetch(`${deps.graphBaseUrl.replace(/\/+$/, '')}/act_${accountId}/campaigns?${params.toString()}`, { signal: AbortSignal.timeout(20000) });
+    const res = await (deps.fetchOnce ?? deps.fetch)(`${deps.graphBaseUrl.replace(/\/+$/, '')}/act_${accountId}/campaigns?${params.toString()}`, { signal: AbortSignal.timeout(20000) });
     const body = await res.json();
     if (!res.ok || body?.error || !Array.isArray(body?.data)) return { campaign_ids_not_checked: ids };
     const found = new Set(body.data.map((c: any) => String(c?.id ?? '')));
@@ -273,6 +280,27 @@ async function campaignsMissingFromAccount(
   } catch {
     return { campaign_ids_not_checked: ids };
   }
+}
+
+/**
+ * ENG-3532: get_meta_ads_metrics also reports $0 for another account's campaign. Its handler is shared with Emma, so
+ * the check is made here, on the finished answer. `totalCampaigns` counts the requested campaigns Meta listed: when it
+ * covers all of them there is nothing to ask.
+ */
+export async function noteCampaignsNotInAccount(
+  result: any, args: any, loadAccount: () => Promise<ConnectedAccount | undefined>, accountId: string, deps: ZomaAdsReportDeps = defaultDeps(),
+): Promise<any> {
+  const listed = result?.success === true ? result.campaignSummary?.totalCampaigns : undefined;
+  const requested = normalizeMetaCampaignIds(args?.campaign_ids, args?.campaign_id);
+  if (typeof listed !== 'number' || listed >= requested.length) return result;
+  // Like a failed Meta call, a failed account read never costs the caller the metrics.
+  const token = ((await loadAccount().catch(() => undefined))?.config as any)?.access_token;
+  const missing = typeof token === 'string' && token
+    ? await campaignsMissingFromAccount(requested, accountId, token, deps)
+    : { campaign_ids_not_checked: requested };
+  const sentences = missingCampaignSentences(missing);
+  const before = typeof result.message === 'string' ? result.message.replace(/[^.!?]$/, '$&.') : ''; // the tool's own message has no full stop
+  return { ...result, ...missing, ...(sentences.length ? { message: [before, ...sentences].filter(Boolean).join(' ') } : {}) };
 }
 
 export async function runZomaAdsReport(
