@@ -309,7 +309,7 @@ import {
   rememberOldRecipients,
   shownPendingGroupEmail,
 } from '../services/groupEmailPendingBatchService';
-import { certainlyNotSent, markNotSent } from '../services/sendOutcome';
+import { certainlyNotSent, failureKind, markNotSent } from '../services/sendOutcome';
 import { effectiveDailyLimit } from '../services/senderUsageTracker';
 import { senderUsageTracker } from '../services/senderUsageTrackerFactory';
 import { brandMessagingContextFromGuidelines } from '../services/brandMessagingContext';
@@ -7583,6 +7583,8 @@ const GROUP_EMAIL_ALREADY_SENDING = {
   message: 'A group email to this list is already sending. Wait for it to finish.',
   code: 'GROUP_EMAIL_ALREADY_SENDING',
 };
+/** A group email stops after this many sends in a row that failed for a reason the next one most likely shares (see failureKind). */
+const MAX_FAILURES_IN_A_ROW = 3;
 const REPEAT_UNVERIFIED = { code: 'repeat_unverified', message: 'Nothing was sent: could not check who already got this email. Try again in a minute.' };
 
 interface GroupEmailRunInput {
@@ -7602,6 +7604,7 @@ interface GroupEmailRunResult {
   failedEmails: string[];
   failureReasons: Array<{ email: string; reason: string }>;
   stoppedEarlyReason: string | null;
+  stopReason?: string;
   /** Neither sent nor failed: the provider may have taken these (a timeout, a dropped connection, a server error). Never sent again by itself. */
   uncertainEmails: string[];
   /** Leads never attempted because the send stopped early. */
@@ -7628,10 +7631,13 @@ export function groupEmailStopReason(err: unknown): string {
 
 /**
  * Sends one claimed group email, in the request or in the background. At most once per lead: each lead is saved as attempted BEFORE its send, so a
- * crash leaves at most that one lead unsent and never emails anybody twice. `failedStayOwed`: whether leads that were certainly not sent are kept for a
- * resume.
+ * crash leaves at most that one lead unsent and never emails anybody twice.
+ *
+ * After any failure, everyone who certainly did not get the email can still get it: they stay owed, for a resume. One exception, `reportsRefusals` (a send
+ * in the request): an address the provider refused is in the answer instead, as it always was; sending the email again offers it.
+ * The send stops when the provider or the sender stops working, so that an outage does not use up the list.
  */
-async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmailClaim, failedStayOwed: boolean): Promise<GroupEmailRunResult> {
+async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmailClaim, reportsRefusals: boolean): Promise<GroupEmailRunResult> {
   const { userId, listId, leads, socketId } = input;
   const total = leads.length;
   const failedAt = new Set<number>();
@@ -7640,6 +7646,8 @@ async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmai
   const result: GroupEmailRunResult = { sent: 0, failed: 0, timedOut: 0, failedEmails: [], failureReasons: [], uncertainEmails: [], stoppedEarlyReason: null, skippedLeadIds: [], aborted: false };
   let stopReason: string | undefined;
   let attempted = total;
+  let failuresInARow = 0;
+  const refusedAt = new Set<number>();
 
   for (let i = 0; i < total; i++) {
     const lead = leads[i];
@@ -7660,8 +7668,8 @@ async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmai
       result.stoppedEarlyReason = 'Send stopped: its saved progress was replaced or dismissed.';
       break;
     }
+    let message: ReturnType<typeof input.buildMessage> | undefined;
     try {
-      let message: ReturnType<typeof input.buildMessage>;
       try {
         message = input.buildMessage(lead);
       } catch (err) {
@@ -7669,6 +7677,7 @@ async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmai
       }
       await sendAsSender(userId, input.sender, message);
       result.sent++;
+      failuresInARow = 0;
     } catch (err: any) {
       // ENG-265: once the sender hits its daily cap (or outreach is paused), every remaining send would fail the same way. This lead was not sent.
       if (err instanceof SenderDailyLimitExceededError) {
@@ -7689,13 +7698,25 @@ async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmai
         uncertainAt.add(i);
         result.uncertainEmails.push(lead.email);
       }
+      const kind = message ? failureKind(err) : 'address';
+      if (kind === 'address') refusedAt.add(i);
+      failuresInARow = kind === 'address' ? 0 : failuresInARow + 1;
+      if (failuresInARow === MAX_FAILURES_IN_A_ROW && i + 1 < total) {
+        stopReason = kind === 'sender' ? 'sender_refused' : 'provider_unreachable';
+        result.stoppedEarlyReason = kind === 'sender'
+          ? `Sending stopped: this sender is not allowed to send at the moment (${withoutAddresses(reason)}). Nobody after that point was emailed.`
+          : 'Sending stopped because the email service could not be reached or did not answer. Nobody after that point was emailed.';
+        attempted = i + 1;
+      }
     }
     if (socketId) io.to(socketId).emit('group-email-progress', { sent: result.sent, failed: result.failed, uncertain: uncertainAt.size, total });
+    if (stopReason) break;
   }
 
   if (!result.aborted) {
+    result.stopReason = stopReason;
     result.skippedLeadIds = leads.slice(attempted).map((l: any) => l.leadId);
-    const failedIds = failedStayOwed ? [...failedAt].map((i) => leads[i].leadId) : [];
+    const failedIds = [...failedAt].filter((i) => !reportsRefusals || !refusedAt.has(i)).map((i) => leads[i].leadId);
     await finishGroupEmail(claim, {
       ...progressNow(attempted),
       owedLeadIds: [...failedIds, ...result.skippedLeadIds, ...claim.heldLeadIds],
@@ -7708,15 +7729,15 @@ async function sendClaimedGroupEmail(input: GroupEmailRunInput, claim: GroupEmai
 /** A claimed mailbox send that outlives its request (ENG-2929). Exported for tests. */
 export async function runMailboxGroupEmailBackground(input: GroupEmailRunInput, claim: GroupEmailClaim): Promise<GroupEmailRunResult> {
   const total = input.leads.length;
-  const result = await sendClaimedGroupEmail(input, claim, true);
-  const { sent, failed, timedOut, failedEmails, uncertainEmails, stoppedEarlyReason, aborted, storageError } = result;
+  const result = await sendClaimedGroupEmail(input, claim, false);
+  const { sent, failed, timedOut, failedEmails, uncertainEmails, stoppedEarlyReason, stopReason, aborted, storageError } = result;
   const uncertain = uncertainEmails.length;
   // ENG-3236: every exit of a background run is logged with its reason, so a run can never end without a trace.
   const log = { listId: input.listId, runId: claim.runId, sent, failed, uncertain, timedOut, total };
   if (storageError) {
     console.error('[ENG-3236] background group email stopped', { ...log, reason: 'error', error: (storageError as Error)?.message || String(storageError) });
   } else {
-    const reason = aborted ? 'cancelled' : stoppedEarlyReason ? 'daily_limit' : failed + uncertain > 0 ? 'completed_with_failures' : 'completed';
+    const reason = aborted ? 'cancelled' : stopReason === 'provider_unreachable' || stopReason === 'sender_refused' ? stopReason : stoppedEarlyReason ? 'daily_limit' : failed + uncertain > 0 ? 'completed_with_failures' : 'completed';
     console.log('[ENG-3236] background group email stopped', { ...log, reason });
   }
   if (input.socketId) io.to(input.socketId).emit('group-email-complete', { sent, failed, total, stoppedEarlyReason, ...(aborted ? { aborted } : {}), failedEmails, uncertain, uncertainEmails });
@@ -7732,7 +7753,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
     const authReq = req as AuthenticatedRequest;
     const userId = authReq.user?.userId;
     const { listId } = req.params;
-    const { socketId, senderId, senderEmail, senderName, subject, htmlContent, textContent, leadIds, unsubscribeFooterHtml, includeUndeliverable, includeUndeliverableEmails, excludeUnvalidated, resumeOf, repeat, requestId } = req.body;
+    const { socketId, senderId, senderEmail, senderName, subject, htmlContent, textContent, leadIds, unsubscribeFooterHtml, includeUndeliverable, includeUndeliverableEmails, excludeUnvalidated, resumeOf, repeat } = req.body;
 
     if (!userId) {
       return res.status(401).json({ message: 'Unauthorized' });
@@ -7890,7 +7911,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
         mailingAddress,
       });
 
-    let skipped = { duplicate: 0, alreadySent: 0, maybeSent: 0 };
+    let skipped = { duplicate: 0, alreadySent: 0, maybeSent: 0, noLongerOnList: 0 };
     const skippedCounts = () => ({
       skippedUnsubscribed: skippedDoNotContact,
       skippedDoNotContact,
@@ -7908,6 +7929,8 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
       skippedAlreadySent: skipped.alreadySent,
       /** Left out because the person may have got this exact email: we cannot tell. */
       skippedMaybeSent: skipped.maybeSent,
+      /** Still owed this email, but not on the list any more. */
+      skippedNoLongerOnList: skipped.noLongerOnList,
     });
 
     // ENG-3551: who still gets it, and the claim on the list. Two sends to one list never overlap (also a teammate's), a resume only reaches leads still
@@ -7918,8 +7941,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
     const eligibleIds: string[] = eligibleLeads.map((l: any) => l.leadId);
     const namedIds = Array.isArray(leadIds) && leadIds.length > 0 ? new Set<string>(leadIds) : null;
     const addressKeys = new Map<string, string>(listLeads.filter((l: any) => l.email).map((l: any) => [l.leadId, groupEmailAddressKey(listId, l.email)]));
-    // Optional name for this request: the same request arriving again (its answer was lost) goes on with what it started instead of sending again.
-    const requestName = typeof requestId === 'string' && requestId.length > 0 && requestId.length <= 100 ? requestId : null;
+    const onList = new Set<string>(listLeads.map((l: any) => l.leadId));
     let claim: GroupEmailClaim | null = null;
     for (let attempt = 0; !claim; attempt++) {
       // Lost to another request three times over: that one is sending.
@@ -7930,12 +7952,12 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
         opened = await loadOpenGroupEmails(listId, [userId, list.userId]);
         if (opened.open.some((p) => p.live)) return res.status(409).json(GROUP_EMAIL_ALREADY_SENDING);
         addOldRecipients(opened.open, listId, listLeads, contentHash);
-        recall = await recallGroupEmails(listId, contentHash, opened.open, { resumeOf: resumeOfBatch, requestId: requestName });
+        recall = await recallGroupEmails(listId, contentHash, opened.open, resumeOfBatch);
       } catch (e) {
         console.error('[group-email] could not read what was already sent, not sending:', { listId, error: (e as Error)?.message });
         return res.status(503).json(REPEAT_UNVERIFIED);
       }
-      const plan = planGroupEmail({ eligibleIds, namedIds, addressKeys, contentHash, repeat: repeatChoice, open: opened.open, recall });
+      const plan = planGroupEmail({ eligibleIds, namedIds, addressKeys, onList, contentHash, repeat: repeatChoice, open: opened.open, recall });
       if (plan.kind === 'already_sent') {
         return res.json({
           alreadySent: true,
@@ -7958,11 +7980,11 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
       if (plan.leadIds.length === 0 && plan.continues.length === 0) break; // nobody to email and nothing to close
 
       try {
-        claim = await claimGroupEmail({ listId, sender, subject, htmlContent, textContent, unsubscribeFooterHtml, contentHash, requestId: requestName, addressKeys, plan, opened });
+        claim = await claimGroupEmail({ listId, sender, subject, htmlContent, textContent, unsubscribeFooterHtml, contentHash, addressKeys, plan, opened });
       } catch (e) {
         if (e instanceof PendingBatchConflictError) continue;
         if (e instanceof GroupEmailTooLargeError) {
-          return res.status(422).json({ code: 'group_email_too_large', message: `Nothing was sent: ${e.recipients} people and this email are too much for one group email. Send it to fewer people at a time.` });
+          return res.status(422).json({ code: 'group_email_too_large', message: `Nothing was sent: ${e.recipients} people are too many for one group email. Send it to fewer people at a time (about 8,000 at most).` });
         }
         console.error('[group-email] could not start, nothing sent:', { listId, error: (e as Error)?.message });
         return res.status(503).json({ code: 'group_email_not_started', message: 'Nothing was sent: could not start the group email. Try again in a minute.' });
@@ -8003,7 +8025,7 @@ router.post('/lists/:listId/group-email/send', async (req: Request, res: Respons
       });
     }
 
-    const result = claim ? await sendClaimedGroupEmail(run, claim, false) : null;
+    const result = claim ? await sendClaimedGroupEmail(run, claim, true) : null;
     return res.json({
       total: run.leads.length,
       sent: result?.sent ?? 0,

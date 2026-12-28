@@ -8,7 +8,8 @@
  *   is a new send of a text that an unfinished email was changed to.
  * - What: each run of an email leaves a SENT RECORD: the text (a hash) and the people it reached, each either `sent` (the provider took it) or `maybe`
  *   (it may have: a timeout, a dropped connection, a crash in the middle of a send). Neither is ever emailed again by itself, and only `sent` is
- *   ever called "already sent". Somebody the provider certainly refused is not in it.
+ *   ever called "already sent". Somebody the provider certainly refused is not in it. So after any failure, everybody who certainly did
+ *   not get the email can still get it: as still owed, or as "the others" when it is sent again.
  * - Until when: a record counts exactly as long as the email that owns it: while that is unfinished, however long, and for 24 hours after it ENDS. All
  *   of its records count until then, the oldest too, and the same text to the same people is asked about first. For an UNFINISHED email, what other
  *   emails did since it was created counts for as long as it is unfinished, so an ended email is kept while an older unfinished one is on the list.
@@ -49,7 +50,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const REPEAT_WINDOW_MS = DAY_MS;
 const WAITING_MAX_AGE_MS = 30 * DAY_MS;
 const WAITING_MAX = 5;
-/** DynamoDB refuses an item over 400 KB (409,600 bytes). A lead takes 48 of them: about 8,300 leads with a small email, 6,200 with a 100 KB one. */
+/** DynamoDB refuses an item over 400 KB (409,600 bytes). A lead takes 48 of them: about 8,300 leads. An email that does not fit beside its leads is not kept. */
 const MAX_ITEM_BYTES = 400_000;
 
 /** Waiting between tries of a write that must not be lost, e.g. when AW-Configs is throttled (ENG-3633). Mutable for tests. */
@@ -61,9 +62,12 @@ export interface GroupEmailPendingBatch {
   senderEmail: string;
   senderName: string;
   subject: string;
-  htmlContent: string;
+  /** Absent with `contentNotKept`. */
+  htmlContent?: string;
   textContent?: string;
   unsubscribeFooterHtml?: string;
+  /** The email is too large to keep beside its people: a resume has nothing to fill in. Sending the same email again goes on with this one. */
+  contentNotKept?: true;
   /** Leads still owed this email. */
   skippedLeadIds: string[];
   /** Cumulative across every send/resume in this campaign's lifecycle, not just the latest call. */
@@ -100,8 +104,6 @@ export interface EndedGroupEmail {
 interface Memory {
   /** Ids of its sent records. */
   records?: string[];
-  /** The callers' names for the requests that sent it: a request that arrives twice is recognised. */
-  requestIds?: string[];
 }
 
 /** As stored. While a run owns it, `skippedLeadIds` is that run's whole ordered list (written once) and the progress item says how far it got. */
@@ -110,6 +112,8 @@ interface StoredBatch extends Omit<GroupEmailPendingBatch, 'listId' | 'uncertain
   addressKeys?: string;
   /** Unfinished leads the running request did not name; still owed after it. */
   heldLeadIds?: string[];
+  /** With `contentNotKept`: the hash of the text that is not here. */
+  textHash?: string;
   /** Hash of the text this email was started with by "send to everyone again": repeating what went out before it was the point. */
   repeatOf?: string;
   /** The running send keeps its position in the progress item. */
@@ -174,7 +178,7 @@ export class PendingBatchConflictError extends Error {
   }
 }
 
-/** The recipients and the email do not fit in one record, so progress could not be kept. Nothing was sent. */
+/** So many recipients do not fit in one record, even without the email itself, so progress could not be kept. Nothing was sent. */
 export class GroupEmailTooLargeError extends Error {
   constructor(public recipients: number) {
     super(`A group email to ${recipients} recipients does not fit in one record.`);
@@ -253,11 +257,17 @@ async function transact(listId: string, TransactItems: Write[], attempts?: numbe
   }
 }
 
+/** A read is tried again a few times, so that one that fails does not refuse a send; not for long, because somebody waits for the answer. */
+const READ_ATTEMPTS = 4;
+
+const getItem = (Key: { userId: string; configId: string }, ConsistentRead = true): Promise<any> =>
+  withRetry(() => client().get({ TableName: CONFIGS_TABLE, Key, ConsistentRead }).promise(), READ_ATTEMPTS).then((r) => r.Item);
+
 async function queryAll(params: Omit<AWS.DynamoDB.DocumentClient.QueryInput, 'TableName'>): Promise<any[]> {
   const items: any[] = [];
   let ExclusiveStartKey: any;
   do {
-    const page = await client().query({ TableName: CONFIGS_TABLE, ...params, ExclusiveStartKey }).promise();
+    const page: AWS.DynamoDB.DocumentClient.QueryOutput = await withRetry(() => client().query({ TableName: CONFIGS_TABLE, ...params, ExclusiveStartKey }).promise(), READ_ATTEMPTS);
     items.push(...(page.Items ?? []));
     ExclusiveStartKey = page.LastEvaluatedKey;
   } while (ExclusiveStartKey);
@@ -285,10 +295,10 @@ function decodeBits(text: string): (i: number) => boolean {
 }
 
 function readPending(kind: PendingGroupEmail['kind'], listId: string, item: any, progressItem: any): PendingGroupEmail {
-  const { userId, configId, heldLeadIds = [], addressKeys = '', records = [], requestIds = [], repeatOf, progressItem: _p, ...stored } = item as StoredBatch & { userId: string; configId: string };
+  const { userId, configId, heldLeadIds = [], addressKeys = '', records = [], textHash, repeatOf, progressItem: _p, ...stored } = item as StoredBatch & { userId: string; configId: string };
   const order = stored.skippedLeadIds ?? [];
   const progress: Progress | null = stored.backgroundRunId && progressItem?.runId === stored.backgroundRunId ? progressItem : null;
-  const contentHash = stored.subject || stored.htmlContent ? groupEmailContentHash(stored.subject, stored.htmlContent) : null;
+  const contentHash = textHash ?? (stored.subject || stored.htmlContent ? groupEmailContentHash(stored.subject, stored.htmlContent) : null);
   const heartbeat = progress?.heartbeatAt ?? stored.backgroundHeartbeatAt;
   const live = !!stored.backgroundRunId && !!heartbeat && Date.now() - new Date(heartbeat).getTime() < BACKGROUND_RUN_STALE_MS;
 
@@ -322,7 +332,7 @@ function readPending(kind: PendingGroupEmail['kind'], listId: string, item: any,
     },
     live,
     contentHash,
-    memory: { records, requestIds },
+    memory: { records },
     ...(repeatOf ? { repeatOf } : {}),
     unrecorded: progress && contentHash && sentKeys + maybeKeys ? [{ id: recordId(contentHash, progress.runId), at: progress.heartbeatAt > stored.updatedAt ? progress.heartbeatAt : stored.updatedAt, sent: sentKeys, maybe: maybeKeys }] : [],
     key: { userId, configId },
@@ -347,8 +357,7 @@ export async function loadOpenGroupEmails(listId: string, userIds: Array<string 
       if (o.consistent !== false) throw err; // a teammate's old email would be missed
       console.warn('[group-email] could not look for old records of teammates:', { listId, error: (err as Error)?.message });
     }
-    const legacy = await Promise.all([...senders].map((userId) =>
-      client().get({ TableName: CONFIGS_TABLE, Key: { userId, configId: legacyId(listId) }, ConsistentRead }).promise()));
+    const legacy = await Promise.all([...senders].map((userId) => getItem({ userId, configId: legacyId(listId) }, ConsistentRead)));
     const items = await queryAll({
       KeyConditionExpression: 'userId = :partition AND begins_with(configId, :pending)',
       ExpressionAttributeValues: { ':partition': partitionOf(listId), ':pending': PENDING },
@@ -363,7 +372,7 @@ export async function loadOpenGroupEmails(listId: string, userIds: Array<string 
       open: [
         ...(current && !current.idle ? [readPending('current', listId, current, progress)] : []),
         ...waiting.map((i) => readPending('waiting', listId, i, null)),
-        ...legacy.flatMap((r) => (r.Item ? [readPending('legacy', listId, r.Item, null)] : [])),
+        ...legacy.flatMap((item) => (item ? [readPending('legacy', listId, item, null)] : [])),
       ],
     };
   }
@@ -412,24 +421,21 @@ export interface GroupEmailRecall {
 
 /**
  * Reads what is remembered, for one request. Read after loadOpenGroupEmails: whatever changes later moves the slot, so the claim is refused. Throws when
- * anything cannot be read. `resumeOf`: createdAt of the email to resume; `requestId`: a request that already sent something is a resume of just that.
+ * anything cannot be read. `resumeOf`: createdAt of the email to resume.
  */
-export async function recallGroupEmails(listId: string, contentHash: string, open: PendingGroupEmail[], o: { resumeOf: string | null; requestId?: string | null }): Promise<GroupEmailRecall> {
+export async function recallGroupEmails(listId: string, contentHash: string, open: PendingGroupEmail[], resumeOf: string | null): Promise<GroupEmailRecall> {
   const since = new Date(Date.now() - REPEAT_WINDOW_MS).toISOString();
-  let resumed: PendingGroupEmail | null | undefined = null;
-  if (o.resumeOf !== null) resumed = open.find((p) => p.batch.createdAt === o.resumeOf);
-  else if (o.requestId) resumed = open.find((p) => p.memory.requestIds.includes(o.requestId!)) ?? null;
+  const resumed = resumeOf === null ? null : open.find((p) => p.batch.createdAt === resumeOf);
 
   const unfinishedSince = open.filter((p) => p === resumed || isSameEmail(p, contentHash)).map((p) => p.batch.createdAt).reduce((a, b) => (b < a ? b : a), '~');
   const markers = await readEndMarkers(listId, unfinishedSince < since ? unfinishedSince : since);
-  if (resumed === null && o.requestId && markers.some((m) => m.requestIds?.includes(o.requestId!))) resumed = undefined;
 
   const loaded = new Map<string, Promise<SentRecord>>();
   const read = (id: string): Promise<SentRecord> => {
     if (!loaded.has(id)) {
-      loaded.set(id, client().get({ TableName: CONFIGS_TABLE, Key: { userId: partitionOf(listId), configId: id }, ConsistentRead: true }).promise().then((r) => {
-        if (!r.Item) throw new Error(`sent record ${id} is missing`);
-        return r.Item as SentRecord;
+      loaded.set(id, getItem({ userId: partitionOf(listId), configId: id }).then((item) => {
+        if (!item) throw new Error(`sent record ${id} is missing`);
+        return item as SentRecord;
       }));
     }
     return loaded.get(id)!;
@@ -479,18 +485,19 @@ export type GroupEmailPlan =
       repeatOf?: string;
       sentSoFar: number;
       totalOriginal: number;
-      /** Eligible leads left out: the person gets it or got it as another lead; got this text from another send; may have got it. */
-      skipped: { duplicate: number; alreadySent: number; maybeSent: number };
+      /** Eligible leads left out: the person gets it or got it as another lead; got this text from another send; may have got it. And the leads still owed it that are not on the list any more. */
+      skipped: { duplicate: number; alreadySent: number; maybeSent: number; noLongerOnList: number };
     };
 
 /**
  * Decides who a request emails. Pure. `eligibleIds`: who may be emailed at all, in list order; `namedIds`: the request's leadIds, null for the whole
- * list; `addressKeys`: of every lead of the list.
+ * list; `addressKeys`: of every lead of the list that has an address; `onList`: every lead of the list.
  */
 export function planGroupEmail(o: {
   eligibleIds: string[];
   namedIds: ReadonlySet<string> | null;
   addressKeys: ReadonlyMap<string, string>;
+  onList: ReadonlySet<string>;
   contentHash: string;
   repeat: 'skip' | 'send' | null;
   open: PendingGroupEmail[];
@@ -516,7 +523,7 @@ export function planGroupEmail(o: {
   for (const id of o.eligibleIds) if (!resumed || owed.has(id)) people.set(keyOf(id), [...(people.get(keyOf(id)) ?? []), id]);
 
   const leadIds: string[] = [];
-  const skipped = { duplicate: 0, alreadySent: 0, maybeSent: 0 };
+  const skipped = { duplicate: 0, alreadySent: 0, maybeSent: 0, noLongerOnList: [...owed].filter((id) => isNamed(id) && !o.onList.has(id)).length };
   for (const [key, ids] of people) {
     skipped.duplicate += ids.length - 1;
     const own = resumed ? recall.byResumed.get(key) : undefined;
@@ -530,7 +537,7 @@ export function planGroupEmail(o: {
   if (!resumed && !again) {
     const nobodyNew = leadIds.length === 0 && people.size > 0;
     if (o.repeat === 'skip' && nobodyNew) return { kind: 'already_sent', uncertainCount: skipped.maybeSent };
-    if (o.repeat !== 'skip' && (skipped.alreadySent > 0 || nobodyNew)) {
+    if (o.repeat !== 'skip' && (skipped.alreadySent > 0 || skipped.maybeSent > 0)) {
       return { kind: 'repeat', alreadySentCount: skipped.alreadySent, uncertainCount: skipped.maybeSent, notYetSentCount: leadIds.length };
     }
   }
@@ -581,7 +588,6 @@ async function saveRecord(listId: string, r: SentRecord, attempts?: number): Pro
 /** What `batches` hand on, once their `unrecorded` people are saved. */
 const memoryOf = (batches: PendingGroupEmail[]): Required<Memory> => ({
   records: [...new Set(batches.flatMap((p) => [...p.memory.records, ...p.unrecorded.map((r) => r.id)]))],
-  requestIds: [...new Set(batches.flatMap((p) => p.memory.requestIds))],
 });
 
 function endMarker(listId: string, b: Pick<GroupEmailPendingBatch, 'createdAt' | 'subject' | 'sentSoFar' | 'totalOriginal' | 'uncertainLeadIds'>, memory: Memory, endedAt: string): EndMarker {
@@ -615,7 +621,6 @@ export async function claimGroupEmail(o: {
   textContent?: string;
   unsubscribeFooterHtml?: string;
   contentHash: string;
-  requestId?: string | null;
   addressKeys: ReadonlyMap<string, string>;
   plan: Extract<GroupEmailPlan, { kind: 'send' }>;
   opened: OpenGroupEmails;
@@ -628,7 +633,7 @@ export async function claimGroupEmail(o: {
   const updatedAt = strictlyAfter(slot);
   const memory = memoryOf(continues);
   const uncertainLeadIds = continues.flatMap((p) => p.batch.uncertainLeadIds ?? []);
-  const item: GroupEmailClaim['item'] = {
+  let item: GroupEmailClaim['item'] = {
     userId: partition,
     configId: CURRENT_ID,
     senderId: o.sender.id,
@@ -648,12 +653,16 @@ export async function claimGroupEmail(o: {
     updatedAt,
     ...(plan.repeatOf ? { repeatOf: plan.repeatOf } : {}),
     records: memory.records,
-    requestIds: [...new Set([...memory.requestIds, ...(o.requestId ? [o.requestId] : [])])],
     backgroundRunId: runId,
     backgroundHeartbeatAt: updatedAt,
     progressItem: true,
   };
-  if (itemBytes(item) > MAX_ITEM_BYTES) throw new GroupEmailTooLargeError(plan.leadIds.length);
+  if (itemBytes(item) > MAX_ITEM_BYTES) {
+    // Who got it matters more than the email itself, which whoever sends it has.
+    const { htmlContent: _h, textContent: _t, unsubscribeFooterHtml: _u, ...people } = item;
+    item = { ...people, contentNotKept: true, textHash: o.contentHash };
+    if (itemBytes(item) > MAX_ITEM_BYTES) throw new GroupEmailTooLargeError(plan.leadIds.length);
+  }
 
   // The email in the slot goes on as this one, ends, or is set aside: never just overwritten.
   const current = open.find((p) => p.kind === 'current');
@@ -679,7 +688,7 @@ export async function claimGroupEmail(o: {
 
 function waitingItem(p: PendingGroupEmail, partition: string, updatedAt: string) {
   const { listId: _l, uncertainSoFar: _u, backgroundRunId: _r, backgroundHeartbeatAt: _h, ...batch } = p.batch;
-  return { ...batch, ...memoryOf([p]), ...(p.repeatOf ? { repeatOf: p.repeatOf } : {}), userId: partition, configId: waitingId(batch.createdAt), updatedAt };
+  return { ...batch, ...memoryOf([p]), ...(p.repeatOf ? { repeatOf: p.repeatOf } : {}), ...(batch.contentNotKept ? { textHash: p.contentHash } : {}), userId: partition, configId: waitingId(batch.createdAt), updatedAt };
 }
 
 export interface GroupEmailRunState {
@@ -739,7 +748,7 @@ export async function finishGroupEmail(claim: GroupEmailClaim, r: GroupEmailRunS
     await transact(listId, [
       ...(r.owedLeadIds.length > 0
         ? [put(batch, ownRun('backgroundRunId'))]
-        : [put(idleSlot(item.userId, batch.updatedAt), ownRun('backgroundRunId')), put(endMarker(listId, batch, { records: batch.records, requestIds: batch.requestIds }, now))]),
+        : [put(idleSlot(item.userId, batch.updatedAt), ownRun('backgroundRunId')), put(endMarker(listId, batch, { records: batch.records }, now))]),
       remove({ userId: item.userId, configId: PROGRESS_ID }, ownRun('runId')),
     ]);
   } catch (err) {

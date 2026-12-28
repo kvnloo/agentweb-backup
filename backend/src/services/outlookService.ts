@@ -2,6 +2,7 @@ import axios from 'axios';
 import { getAccountById, updateAccountTokens, OutlookConfig } from './connectedAccountsDb';
 import { getOutlookConfig } from '../config/integrations';
 import { EmailProviderError } from './emailProviderService';
+import { markNotSent, neverConnected } from './sendOutcome';
 import type {
   IEmailService,
   SendEmailParams,
@@ -91,7 +92,9 @@ const graphError = (error: any): Error => {
   if (status === 401) return Object.assign(new OutlookTokenRevokedError(), { httpStatus: status });
   if (status === 429 || status === 503) return Object.assign(new OutlookQuotaError(), { httpStatus: status });
   const detail = error?.response?.data?.error?.message || error?.message || 'Unknown Graph error';
-  return Object.assign(new Error(`Microsoft Graph request failed${status ? ` (HTTP ${status})` : ''}: ${detail}`), { httpStatus: status });
+  // The axios error itself is not kept: it holds the access token.
+  const failure = Object.assign(new Error(`Microsoft Graph request failed${status ? ` (HTTP ${status})` : ''}: ${detail}`), { httpStatus: status, networkCode: error?.code });
+  return neverConnected(error) ? markNotSent(failure) : failure;
 };
 
 // ── OutlookService ─────────────────────────────────────────────────────────

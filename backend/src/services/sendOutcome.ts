@@ -3,10 +3,28 @@
  *
  * A caller that emails many people must not try the second kind again by itself. Everything counts as "may have been sent" unless it is proven here:
  *   - it failed before the provider was asked to send (sendAsSender marks those: no account, no permission, the daily limit, the pause, ...), or
+ *   - no connection to the provider was ever made, so there was nothing to send it over: see neverConnected, or
  *   - the provider answered the send with a refusal: one of the HTTP statuses below. Not among them: 408 and 5xx (the request arrived and its fate is
  *     open) and 409 (Resend: another request with this idempotency key was accepted or is running).
  */
 const REFUSED = new Set([400, 401, 402, 403, 404, 405, 406, 410, 411, 413, 414, 415, 422, 429, 431, 451]);
+
+/** The name was not found, nothing listens there, there is no route, or the server could not prove who it is (checked before anything is sent). */
+const NO_CONNECTION = new Set([
+  'ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'ENETDOWN', 'EHOSTDOWN', 'EADDRNOTAVAIL',
+  'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'UNABLE_TO_GET_ISSUER_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'ERR_TLS_CERT_ALTNAME_INVALID',
+]);
+
+/**
+ * True when the error proves that no connection was made. A reset or a timeout proves it only when it is of the connecting itself: axios keeps that in
+ * the cause, node-fetch (Gmail) in the text. Resend's library hides the error of a failed request, so nothing can be proven there.
+ */
+export function neverConnected(err: any): boolean {
+  if (!err || err.response) return false;
+  const causes = [err, err.cause].filter(Boolean);
+  return causes.some((e) => NO_CONNECTION.has(e.code) || e.syscall === 'connect' || e.syscall === 'getaddrinfo' || /(^|reason: )(connect|getaddrinfo) E[A-Z]/.test(String(e.message)));
+}
 
 const notSent = new WeakSet<object>();
 
@@ -25,6 +43,21 @@ export function provesNotSent(err: any): boolean {
   if (!err || err.mayHaveBeenSent === true) return false;
   // Gmail's one retry only follows a 429, so two of them mean two refusals. The other typed Gmail errors are raised before the request.
   if (['GmailQuotaError', 'GmailNotConnectedError', 'GmailTokenRevokedError', 'GmailSendNotAuthorizedError'].includes(err.constructor?.name)) return true;
-  const status = err.httpStatus ?? err.response?.status ?? err.statusCode ?? err.status;
-  return REFUSED.has(Number(status));
+  return neverConnected(err) || REFUSED.has(statusOf(err));
+}
+
+const statusOf = (err: any): number => Number(err?.httpStatus ?? err?.response?.status ?? err?.statusCode ?? err?.status);
+
+/**
+ * What a failed send says about the NEXT one, for a caller that emails many people.
+ *   'address': the provider refused this one email. The next can well go out.
+ *   'sender':  the account may not send (login revoked, no permission, blocked). So will the next one be.
+ *   'provider': no connection, no answer, a server error, too many requests, or anything unknown. Most likely the same for the next one.
+ */
+export function failureKind(err: any): 'address' | 'sender' | 'provider' {
+  const status = statusOf(err);
+  if ([400, 404, 410, 413, 414, 415, 422].includes(status)) return 'address';
+  if ([401, 402, 403].includes(status)) return 'sender';
+  if (/(NotConnected|TokenRevoked|SendNotAuthorized)Error$/.test(err?.constructor?.name ?? '')) return 'sender';
+  return err?.constructor?.name === 'SenderSendError' && certainlyNotSent(err) ? 'sender' : 'provider';
 }
