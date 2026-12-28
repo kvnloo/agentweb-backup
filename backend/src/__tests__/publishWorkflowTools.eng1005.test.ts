@@ -211,6 +211,29 @@ describe('blog: draft locally, create then publish in one confirmed call', () =>
     expect(tool(NAMES[1]).definition.inputSchema.properties.deep_research.description).toMatch(/perform_deep_research/);
   });
 
+  // ENG-3839: the article is made and paid for before the publish request, so a failure there must name it.
+  it('names the article when the publish request fails, as a failed call that says neither published nor not published', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    mockMcpFetch.mockResolvedValueOnce(ARTICLE).mockRejectedValueOnce(new Error('API error (500): boom'));
+    const args = { ...BLOG, publish: true };
+    const result: any = await mcpToolRegistry.execute(NAMES[1], args, { userId: 'user-1' });
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0].text)).toEqual({
+      status: 'unconfirmed', url: null, preview_url: ARTICLE.data.htmlUrl, title: ARTICLE.data.title, error: 'API error (500): boom',
+    });
+    expect(mockMcpFetch).toHaveBeenCalledTimes(2);
+    // A scheduled run must not count it as a post, whether or not the isError mark survives.
+    for (const answer of [result, JSON.parse(result.content[0].text)]) {
+      expect(countsTowardRequirement({ name: NAMES[1], arguments: args, result: answer })).toBe(false);
+    }
+  });
+
+  it('still throws when the article request fails, because nothing was made', async () => {
+    mockMcpFetch.mockRejectedValueOnce(new Error('API error (500): boom'));
+    await expect(mcpToolRegistry.execute(NAMES[1], { ...BLOG, publish: true }, { userId: 'user-1' })).rejects.toThrow('API error (500): boom');
+    expect(paths()).toEqual(['/api/emma/create-blog-article']);
+  });
+
   it('reports a successful publication with an unavailable URL honestly so it is not retried', async () => {
     mockMcpFetch.mockResolvedValueOnce(ARTICLE).mockResolvedValueOnce({ success: true, data: { cmsType: 'Webflow' } });
     expect(await run(NAMES[1], { ...BLOG, publish: true })).toMatchObject({ published: true, url: null, status: 'url_unavailable' });
@@ -330,10 +353,49 @@ describe('GTM plan and work items in one call', () => {
       expect(await run(NAMES[2], { title: 'Go to market', phases: [{ title: 'Launch' }, { title: 'Grow' }] })).not.toHaveProperty('phase_id');
     });
 
+    it.each([
+      ['does not give back a phase ID that is not in the plan', 'gone', undefined],
+      ['names an existing phase of the plan', 'phase-1', 'phase-1'],
+    ])('%s (ENG-3846)', async (_label, phase_id, named) => {
+      const args = { plan_id: 'plan-1', phases: [{ phase_id, work_items: [{ title: 'a' }] }] };
+      mockMcpFetch.mockResolvedValueOnce({ success: true, data: withPhase }).mockRejectedValueOnce(new Error('Phase not found'));
+      const thrown = await run(NAMES[2], args);
+      expect(thrown).toMatchObject({ status: 'failed', error: 'Phase not found', plan_id: 'plan-1', plan: withPhase });
+      expect(thrown.phase_id).toBe(named);
+      mockMcpFetch.mockResolvedValueOnce({ success: true, data: withPhase }).mockResolvedValueOnce({ success: false });
+      const answered = await run(NAMES[2], args);
+      expect(answered).toMatchObject({ status: 'failed', plan_id: 'plan-1' });
+      expect(answered.phase_id).toBe(named);
+    });
+
     it('still throws when the plan itself is refused, because nothing was made', async () => {
       mockMcpFetch.mockRejectedValueOnce(new Error(refusal));
       await expect(run(NAMES[2], { title: 'Go to market', phases })).rejects.toThrow(refusal);
     });
+  });
+
+  it.each([
+    ['a phase date in words', { title: 'P', phases: [{ title: 'One', dueDate: 'end of March' }] }, 'phases[0]: dueDate must be a date written YYYY-MM-DD'],
+    ['a phase date as a number', { title: 'P', phases: [{ title: 'One', dueDate: 20270115 }] }, 'phases[0]: dueDate must be text written YYYY-MM-DD'],
+    ['a work item date that does not exist', { title: 'P', phases: [{ title: 'One' }, { phase_id: 'x', work_items: [{ title: 'a' }, { title: 'b', dueDate: '2027-02-30' }] }] }, 'phases[1].work_items[1]: dueDate must be'],
+    ['a plan contact that is not an email address', { plan_id: 'plan-1', dri: 'Jane' }, 'emma_create_gtm_plan: dri must be an email address'],
+    ['a work item contact that is not an email address', { title: 'P', phases: [{ title: 'One', work_items: [{ title: 'a', dri: 'Jane' }] }] }, 'phases[0].work_items[0]: dri must be an email address'],
+    ['a phase without a title', { title: 'P', phases: [{ title: 'One' }, { work_items: [{ title: 'a' }] }] }, 'emma_create_gtm_plan phases[1]: title is required.'],
+    ['a phase with an empty title', { title: 'P', phases: [{ title: ' ' }] }, 'phases[0]: title is required and cannot be empty.'],
+    ['a work item without a title', { title: 'P', phases: [{ title: 'One', work_items: [{ title: 'a' }, { description: 'b' }] }] }, 'phases[0].work_items[1]: title is required.'],
+  ])('refuses %s before anything is sent (ENG-3840, ENG-3846)', async (_label, args, message) => {
+    await expect(run(NAMES[2], args)).rejects.toThrow(message);
+    expect(mockMcpFetch).not.toHaveBeenCalled();
+  });
+
+  it('sends correct dates and contacts on, and an empty one as none (ENG-3840)', async () => {
+    mockMcpFetch.mockResolvedValueOnce({ success: true, data: { planId: 'plan-1', phases: [] } })
+      .mockResolvedValueOnce({ success: true, data: { planId: 'plan-1', phases: [{ id: 'phase-1', title: 'One' }] } })
+      .mockResolvedValue({ success: true, data: { planId: 'plan-1' } });
+    await run(NAMES[2], { title: 'P', dri: 'a@example.com', phases: [{ title: ' One ', dueDate: '2027-01-15', work_items: [{ title: 'a', dri: '', dueDate: '' }] }] });
+    expect(mockMcpFetch.mock.calls.map(([r]) => r.body)).toEqual([
+      { title: 'P', dri: 'a@example.com' }, { title: 'One', dueDate: '2027-01-15' }, { title: 'a', dri: '', dueDate: '' },
+    ]);
   });
 
   it.each([null, { success: true, data: { planId: {} } }])('stops on a malformed plan response', async response => {
@@ -358,6 +420,16 @@ describe('one-call recurring work', () => {
       body: { scheduleName: 'Report', startingMessage: 'Summarize traffic', scheduleFrequency: cadence } });
   });
 
+  // ENG-3892: the route reads a bare [] as "not set" and fills in the caller's own address, so "no email" has to be said.
+  it.each([
+    ['an empty list', [], { emailNotifications: [], emailNotificationsOptOut: true }],
+    ['addresses', ['a@example.com'], { emailNotifications: ['a@example.com'] }],
+  ])('passes %s for the result emails on as it was meant', async (_label, email_notifications, sent) => {
+    mockMcpFetch.mockResolvedValueOnce({ scheduleId: 'schedule-1' });
+    await run(NAMES[3], { schedule_name: 'Report', starting_message: 'Summarize traffic', cadence: 'daily', email_notifications });
+    expect(mockMcpFetch.mock.calls[0][0].body).toEqual({ scheduleName: 'Report', startingMessage: 'Summarize traffic', scheduleFrequency: 'daily', ...sent });
+  });
+
   it('names missing variables explicitly before creating an unusable schedule', async () => {
     expect(await run(NAMES[3], { schedule_name: 'Report', starting_message: 'Summarize {{company}} for {{audience}}', cadence: 'weekly', variable_values: { company: 'Acme' } }))
       .toMatchObject({ missing_variables: ['audience'] });
@@ -369,5 +441,45 @@ describe('one-call recurring work', () => {
     await run(NAMES[3], { schedule_name: 'Report', starting_message: 'Summarize {{company}}', cadence: 'monthly', variable_values: { company: 'Acme' } });
     expect(mockMcpFetch).toHaveBeenCalledTimes(1);
     expect(mockMcpFetch.mock.calls[0][0].body.variableValues).toEqual({ company: 'Acme' });
+  });
+});
+
+describe('a failed or refused call is marked as one (ENG-3879)', () => {
+  const REFUSED = { success: false, message: 'Denied' };
+  const PLAN = { success: true, data: { planId: 'plan-1', phases: [{ id: 'phase-1' }] } };
+  it.each([
+    ['a post without text', NAMES[0], { ...SOCIAL, content: ' ' }, []],
+    ['a post with a media list that is not URLs', NAMES[0], { ...SOCIAL, media_urls: [1] }, []],
+    ['a post the platform refused', NAMES[0], { ...SOCIAL, publish: true }, [REFUSED]],
+    ['an article without text', NAMES[1], { ...BLOG, content_draft: '' }, []],
+    ['an article without categories', NAMES[1], { ...BLOG, categories: [], publish: true }, []],
+    ['deep research while publishing', NAMES[1], { ...BLOG, deep_research: true, publish: true }, []],
+    ['an article that was not made', NAMES[1], { ...BLOG, publish: true }, [REFUSED]],
+    ['an article the CMS refused', NAMES[1], { ...BLOG, publish: true }, [ARTICLE, REFUSED]],
+    ['a null phase', NAMES[2], { title: 'P', phases: [null] }, []],
+    ['a null work item', NAMES[2], { title: 'P', phases: [{ title: 'One', work_items: [null] }] }, []],
+    ['a plan that was not made', NAMES[2], { title: 'P' }, [REFUSED]],
+    ['a phase that was not added', NAMES[2], { title: 'P', phases: [{ title: 'One' }] }, [PLAN, REFUSED]],
+    ['a work item that was not added', NAMES[2], { plan_id: 'plan-1', phases: [{ phase_id: 'phase-1', work_items: [{ title: 'a' }] }] }, [PLAN, REFUSED]],
+    ['an unknown cadence', NAMES[3], { schedule_name: 'R', starting_message: 'Go', cadence: 'hourly' }, []],
+    ['a schedule that was not made', NAMES[3], { schedule_name: 'R', starting_message: 'Go', cadence: 'daily' }, [REFUSED]],
+  ])('%s', async (_label, name, args, answers) => {
+    for (const answer of answers) mockMcpFetch.mockResolvedValueOnce(answer);
+    const result = await tool(name).execute(args, CALLER);
+    expect(JSON.parse(result.content[0].text)).toMatchObject({ status: 'failed', error: expect.any(String) });
+    expect(result.isError).toBe(true);
+    expect(mockMcpFetch).toHaveBeenCalledTimes(answers.length);
+  });
+
+  it.each([
+    ['a post preview', NAMES[0], SOCIAL, []],
+    ['the list of accounts', NAMES[0], {}, [{ accounts: [] }]],
+    ['a post without a known URL', NAMES[0], { ...SOCIAL, publish: true }, [{ success: true }]],
+    ['an article preview', NAMES[1], BLOG, []],
+    ['a plan', NAMES[2], { title: 'P' }, [PLAN]],
+    ['a schedule that needs variables', NAMES[3], { schedule_name: 'R', starting_message: 'Go {{x}}', cadence: 'daily' }, []],
+  ])('but not %s', async (_label, name, args, answers) => {
+    for (const answer of answers) mockMcpFetch.mockResolvedValueOnce(answer);
+    expect(await tool(name).execute(args, CALLER)).not.toHaveProperty('isError');
   });
 });
