@@ -1,3 +1,17 @@
+## ENG-3760: A Zoma confirm that is sent twice is billed and recorded once (2026-12-25)
+
+A client that loses an answer can send the same confirm again. The gateway (`mcp/metaToolkitGateway.ts`) now keeps the answer of each confirmed change until its preview token expires (15 minutes) and returns it to the same login repeating the same call, before any tool runs. Nothing is sent, recorded or billed a second time. This covers every ad platform. Before, a repeated pause was billed twice, a repeated archive said "already ARCHIVED" and was billed, a repeated A/B test create could say "Campaigns already in a study" although the test had just been made, and a repeated `COPY` or audience `CREATE` asked for a new preview, which made a duplicate. A refused change is not kept, and neither is the answer of a call whose tool ignores the token, such as a video check. Not covered: a repeat while the first confirm is still running, or one that reaches another server.
+
+## ENG-3674: A Meta change preview that ends in the rate limit is not billed (2026-12-24)
+
+When Meta rate limited a read that Zoma makes before a preview, the caller got the rate limit answer and no preview, but the call was billed and counted. Now it is not, and it leaves one failed-call row with `rate_limit` and Meta's HTTP status. The same goes for a boost preview and a report. A change that Meta accepted is still billed when only the check afterwards is rate limited. A confirmed archive or delete that stops at the ownership read before the change is not billed either: nothing was sent. The same goes for an archive or delete that Meta itself refuses because of the limit, as was already the case for a pause, a create and a copy.
+
+## ENG-3557: Zoma names the platform that failed, not Meta (2026-12-22)
+
+When an X, LinkedIn, Google or YouTube Ads call throws, the agent used to be told "before Meta answered ... report it
+rather than retrying". It now gets the right platform and the right next step: retry a read or a preview, check a
+confirmed change before repeating it. Meta's own text is unchanged. The text is in `backend/src/mcp/zomaPlatformFailure.ts`.
+
 ## Zoma: the agent guide explains the product catalog tools (2026-12-28)
 
 `backend/docs/meta-toolkit-skill.md` (served as `/api/meta-toolkit/reference.md`) named the catalog tools but did not say how to use them. The new section sits between `zoma-catalogs` markers, so the `ZOMA_META_CATALOGS` kill switch removes it. The trap worth knowing: prices in the catalog tools are whole numbers in minor units (1299 = 12.99), while budgets are in major units (50 = 50.00).
