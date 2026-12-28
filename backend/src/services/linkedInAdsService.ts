@@ -1590,6 +1590,9 @@ export async function getAudienceCount(
 
 // ─── Analytics ────────────────────────────────────────────────────────────────
 
+/** LinkedIn takes at most this many fields in one analytics request. */
+const MAX_ANALYTICS_FIELDS = 20;
+
 /**
  * Fetch ad analytics. LinkedIn analytics is synchronous (no polling needed).
  *
@@ -1614,7 +1617,10 @@ export async function getAdAnalytics(
   // fields must not be URL-encoded (commas must stay literal).
   const { start, end } = dateRange;
   const dateRangeParam = `dateRange=(start:(year:${start.year},month:${start.month},day:${start.day}),end:(year:${end.year},month:${end.month},day:${end.day}))`;
-  const fieldsParam = `fields=${fields.join(',')}`;
+  // ENG-3935: LinkedIn answers only the fields it is asked for, so without these two a row does not say which campaign or which day it is about.
+  const rowNames = ['pivotValues', ...(timeGranularity === 'ALL' ? [] : ['dateRange'])].filter((f) => !fields.includes(f));
+  const asked = [...fields, ...rowNames.slice(0, Math.max(0, MAX_ANALYTICS_FIELDS - fields.length))];
+  const fieldsParam = `fields=${asked.join(',')}`;
 
   // LinkedIn requires at least one facet filter. accounts= is always included.
   const accountUrn = sponsorAccountId.startsWith('urn:li:') ? sponsorAccountId : `urn:li:sponsoredAccount:${sponsorAccountId}`;
