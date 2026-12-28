@@ -76,14 +76,14 @@ describe('get_meta_ads_metrics', () => {
   it('returns the full result when the limit is gone after the wait', async () => {
     answers = [OK];
     const unlimited = await metrics();
-    const requests = sent.length;
+    const requests = sent.length - 1; // the last one asks whether campaign 5 is in the account (ENG-3532)
     expect(requests).toBeGreaterThan(1);
     sent = [];
     recordUsage.mockClear();
     answers = [...Array(requests).fill(LIMITED), OK];
     const strip = (s: string) => s.replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, '');
     expect(strip(await metrics())).toBe(strip(unlimited));
-    expect(sent).toHaveLength(requests * 2);
+    expect(sent).toHaveLength(requests * 2 + 1);
     expect(sleep).toHaveBeenCalledTimes(1);
     expect(recordFailure).not.toHaveBeenCalled();
     expect(recordUsage).toHaveBeenCalledTimes(1);

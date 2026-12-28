@@ -282,12 +282,25 @@ describe('ENG-3461 runMetaHealthTool: reads and failures', () => {
     expect(out).toEqual({ account_id: '111', ad_sets: [], summary: { total: 0, learning: 0, success: 0, learning_limited: 0, unknown: 0 } });
   });
 
-  it('meta_learning_phase sends no filter with include_inactive and no campaign, and flags a further page', async () => {
+  it('meta_learning_phase asks for every status but DELETED with include_inactive, archived too (ENG-3915), and flags a further page', async () => {
     const { deps, readAccountGraph } = depsReturning({ data: [{ id: '1', learning_stage_info: { status: 'LEARNING' } }], paging: { next: 'https://graph.facebook.com/next' } });
     const out: any = await runMetaHealthTool('meta_learning_phase', 'u1', '111', { include_inactive: true }, deps);
-    expect(readAccountGraph.mock.calls).toEqual([['u1', '111', 'adsets', { fields: ADSET_FIELDS, limit: '200' }]]);
+    const filtering = JSON.stringify([{ field: 'effective_status', operator: 'IN', value: ['ACTIVE', 'PAUSED', 'CAMPAIGN_PAUSED', 'ARCHIVED', 'IN_PROCESS', 'WITH_ISSUES'] }]);
+    expect(readAccountGraph.mock.calls).toEqual([['u1', '111', 'adsets', { fields: ADSET_FIELDS, limit: '200', filtering }]]);
     expect(out).toMatchObject({ truncated: true, summary: { total: 1, learning: 1 } });
     expect(out.note).toMatch(/first 200 ad sets/);
+  });
+
+  it('meta_learning_phase finds the ad sets of an archived campaign with include_inactive (ENG-3915)', async () => {
+    // Like Meta: a list without a status filter leaves archived ad sets out.
+    const readAccountGraph = jest.fn(async (_u: string, _a: string, _e: string, params: any) => {
+      const statuses = JSON.parse(params.filtering ?? '[]').find((f: any) => f.field === 'effective_status')?.value ?? ['ACTIVE', 'PAUSED'];
+      return { data: [{ id: '7', campaign_id: '5', effective_status: 'ARCHIVED' }].filter((a) => statuses.includes(a.effective_status)) };
+    });
+    const all: any = await runMetaHealthTool('meta_learning_phase', 'u1', '111', { campaign_id: '5', include_inactive: true }, { readAccountGraph });
+    expect(all.ad_sets).toMatchObject([{ ad_set_id: '7', effective_status: 'ARCHIVED' }]);
+    const active: any = await runMetaHealthTool('meta_learning_phase', 'u1', '111', { campaign_id: '5' }, { readAccountGraph });
+    expect(active.summary.total).toBe(0);
   });
 
   it('only include_inactive === true lifts the delivering-only filter', async () => {

@@ -208,12 +208,14 @@ const ITEM_INPUTS: Record<ItemAction, readonly string[]> = {
   add_common_items: ['action', 'plan_id', 'items', 'target_phase_id', 'new_phase_name'],
 };
 
-function workItemBody(tool: string, a: Record<string, unknown>): Record<string, unknown> {
+/** The checked fields of a new phase or work item. `emma_create_gtm_plan` uses it too: its due date input is named `dueDate`, and an existing plan needs no title. */
+export function workItemBody(tool: string, a: Record<string, unknown>, dueDateInput = 'due_date', titleRequired = true): Record<string, unknown> {
+  const dueDate = a[dueDateInput];
   return defined({
-    title: titleArg(tool, a, true),
+    title: titleArg(tool, a, titleRequired),
     description: a.description === undefined ? undefined : textArg(tool, 'description', a.description, GTM_MAX_TEXT_CHARS),
     dri: a.dri === undefined ? undefined : emailArg(tool, 'dri', a.dri),
-    dueDate: a.due_date === undefined ? undefined : dateArg(tool, 'due_date', a.due_date),
+    dueDate: dueDate === undefined ? undefined : dateArg(tool, dueDateInput, dueDate),
   });
 }
 

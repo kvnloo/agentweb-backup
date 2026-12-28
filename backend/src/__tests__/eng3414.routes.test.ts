@@ -1,6 +1,6 @@
 jest.mock('../services/db', () => ({ userDb: { getUserById: jest.fn() } }));
 jest.mock('../utils/loginToken', () => ({ verifyLoginToken: jest.fn() }));
-jest.mock('../services/evaluationPolicy', () => ({ isEvaluationUser: () => false }));
+jest.mock('../services/evaluationPolicy', () => ({ ...jest.requireActual('../services/evaluationPolicy'), isEvaluationUser: () => false }));
 jest.mock('../services/paidAdsDashboard/service', () => ({ dashboardAccess: jest.fn(), dashboardReport: jest.fn() }));
 import router from '../routes/paidAdsDashboard';
 import { userDb } from '../services/db';

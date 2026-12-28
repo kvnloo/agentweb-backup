@@ -213,6 +213,13 @@ describe('answers: fixed fields, no phone, untrusted text bounded', () => {
     expect(JSON.stringify(a)).not.toMatch(/secret-token|assignee@example.com|raw@example.com|javascript|status/);
   });
 
+  it('fathom_get_meetings says has_more, and gives no total, when Fathom has more than was read (ENG-3910)', async () => {
+    mockFetch.mockResolvedValueOnce({ success: true, count: 2, has_more: true, more_note: 'N', meetings: [{ recording_id: 1 }, { recording_id: 2 }] });
+    const a = parse(await call('fathom_get_meetings', { limit: 1 }));
+    expect(a).toMatchObject({ has_more: true, more_note: 'N', count: 1 });
+    expect(a).not.toHaveProperty('total');
+  });
+
   it('fathom_get_transcript answers turns {speaker, text, start_time}: a speaker object becomes its name, nothing else of it', async () => {
     mockFetch.mockResolvedValueOnce({
       success: true,

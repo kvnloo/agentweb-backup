@@ -103,6 +103,40 @@ describe('ENG-3556 conversion check before an ad set', () => {
     expect(await check(conversion, expired)).toMatch(/Session has expired .*[Rr]econnect/);
   });
 
+  // ENG-3913: like Meta, the fake reports the last 24 hours when no start time is sent.
+  it.each([[0, true], [2, true], [27, true], [29, false]])('an event last reported %i days ago: allowed %p', async (daysAgo, allowed) => {
+    const now = Date.now() / 1000;
+    const firedAt = now - daysAgo * 86_400;
+    const stats = (path: string, params: any) => {
+      expect(path).toBe('9/stats');
+      const from = params.start_time === undefined ? now - 86_400 : Number(params.start_time);
+      return { data: firedAt >= from ? [{ aggregation: 'event', data: [{ value: 'BookedCall', count: 1 }] }] : [] };
+    };
+    const result = await check(pixelEvent, stats);
+    if (allowed) expect(result).toBe('allowed');
+    else expect(result).toMatch(/^Pixel 9 has not reported a "BookedCall" event/);
+  });
+
+  // ENG-3918: Meta sometimes answers 200 with events left out.
+  describe('ENG-3918 an incomplete answer from Meta', () => {
+    const names = (...values: string[]) => ({ data: [{ aggregation: 'event', data: values.map((value) => ({ value, count: 1 })) }] });
+    const NOT_REPORTED = /^Pixel 9 has not reported a "BookedCall" event, so an ad set optimised for it would get no signal\./;
+    const COULD_NOT = /^Could not check the optimisation event with Meta right now/;
+    it.each([
+      ['in the first answer: no second read', [names('BookedCall')], 'allowed', 1],
+      ['missing once, other events present', [names('PageView'), names('PageView', 'BookedCall')], 'allowed', 2],
+      ['missing twice, once with an empty list', [{ data: [] }, names('PageView'), names('BookedCall')], 'allowed', 3],
+      ['in none of the answers', [names('PageView'), { data: [] }, names('PageView')], NOT_REPORTED, 3],
+      ['the second read fails', [names('PageView'), {}], COULD_NOT, 2],
+    ])('%s', async (_label, answers: any[], expected: any, reads) => {
+      let read = 0;
+      const result = await check(pixelEvent, () => answers[read++]);
+      if (expected instanceof RegExp) expect(result).toMatch(expected);
+      else expect(result).toBe(expected);
+      expect(read).toBe(reads);
+    });
+  });
+
   it('a real empty list keeps today\'s messages', async () => {
     expect(await check(conversion, () => ({ data: [] }))).toMatch(/^Custom conversion 42 is not configured in this ad account\./);
     expect(await check(pixelEvent, () => ({ data: [] }))).toMatch(/^Pixel 9 has not reported a "BookedCall" event/);

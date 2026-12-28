@@ -259,7 +259,8 @@ describe('Emma API Routes', () => {
         'list-1',
         [{ field: 'email', operator: 'contains', value: '@test.com' }],
         'user-123',
-        10
+        10,
+        {}
       );
     });
   });

@@ -241,7 +241,7 @@ export function setupMcpOAuth(app: express.Express) {
   // Body parser is applied globally in app.ts (express.json + urlencoded)
   // so we don't need a per-route parser here any more.
 
-  app.post('/oauth/register', async (req: Request, res: Response) => {
+  app.post('/oauth/register', async (req: Request, res: Response, next: NextFunction) => {
     const { redirect_uris, client_name, grant_types, response_types, token_endpoint_auth_method, scope } = req.body;
 
     if (!redirect_uris || !Array.isArray(redirect_uris) || redirect_uris.length === 0) {
@@ -273,6 +273,8 @@ export function setupMcpOAuth(app: express.Express) {
         scope: result.scope,
       });
     } catch (error: any) {
+      // ENG-3831: AWS errors carry a code, our validation errors don't. new URL() is the exception.
+      if (error?.code && error.code !== 'ERR_INVALID_URL') return next(error);
       return res.status(400).json({ error: error.message });
     }
   });

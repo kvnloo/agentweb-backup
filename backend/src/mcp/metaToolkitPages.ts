@@ -88,7 +88,7 @@ export const META_PAGES_TOOL_DEFINITIONS = [
 
 export const PAGE_FIELDS = 'id,name,category,link,verification_status';
 export const USER_PAGE_FIELDS = 'id,name,category,tasks';
-export const IG_ACCOUNT_FIELDS = 'id,username,profile_pic';
+export const IG_ACCOUNT_FIELDS = 'id,username';
 export const IG_MEDIA_FIELDS = 'id,caption,media_type,permalink,timestamp,like_count,comments_count';
 export const AD_LIBRARY_FIELDS = 'id,page_id,page_name,ad_creative_bodies,ad_creative_link_titles,ad_delivery_start_time,ad_delivery_stop_time,ad_snapshot_url,publisher_platforms';
 

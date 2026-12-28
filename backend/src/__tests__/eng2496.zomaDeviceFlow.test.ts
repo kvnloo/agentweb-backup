@@ -142,6 +142,7 @@ function harness(over: Partial<ZomaDeviceFlowDeps> = {}) {
     verifyMetaState: defaultZomaDeviceFlowDeps.verifyMetaState,
     finalizeMeta: jest.fn().mockResolvedValue({ flow: 'marketing', adAccounts: [ACCT('111')], tokenSessionId: 'tsid-secret', preconnectInstructions: '' }),
     connectAdAccounts: jest.fn().mockResolvedValue(undefined),
+    getUserEmail: async () => 'owner@shop.example',
     getCheckoutSession: jest.fn().mockResolvedValue({ status: 'complete', userId: 'user-1' }),
     saveAdsExperience: jest.fn().mockResolvedValue(undefined),
     ...over,
@@ -436,7 +437,7 @@ describe('ENG-2496 Zoma Meta connect — session-independent, bound to the setup
     const res = await request(app)
       .get(forwarded.headers.location)
       .set('Authorization', `Bearer ${otherUsersSession}`)
-      .set('Cookie', `token=${otherUsersSession}`);
+      .set('Cookie', `token=${otherUsersSession}; __Host-zoma_setup_browser=${deviceId}`);
     expect(h.deps.finalizeMeta).toHaveBeenCalledWith('user-1', 'meta-code');
     expect((h.deps.connectAdAccounts as jest.Mock).mock.calls[0][0]).toBe('user-1');
     // ...and goes straight on to payment.
@@ -464,7 +465,7 @@ describe('ENG-2496 one browser journey: approval -> Meta -> payment -> done', ()
     const state = new URL((afterApproval as any).url).searchParams.get('state');
 
     // Meta's callback goes straight on to Stripe setup-mode Checkout.
-    const afterMeta = await completeMetaConnect({ code: 'meta-code', state }, h.deps);
+    const afterMeta = await completeMetaConnect({ code: 'meta-code', state, signedInSetup: deviceId }, h.deps);
     expect(afterMeta).toMatchObject({ kind: 'redirect', url: expect.stringMatching(/^https:\/\/checkout\.stripe\.com\//) });
     expect(h.deps.mintPaymentLink).toHaveBeenCalledTimes(1);
     const [payUser, urls] = (h.deps.mintPaymentLink as jest.Mock).mock.calls[0];
@@ -514,8 +515,8 @@ describe('ENG-2496 setup tracing never leaks codes or tokens', () => {
       const deviceId = sha256(start.device_code);
       const toMeta = (await continueInBrowser(deviceId, h.deps)) as any;
       const state = new URL(toMeta.url).searchParams.get('state')!;
-      await completeMetaConnect({ code: 'meta-code-123', state }, h.deps); // fails with a secret-laden error
-      const toPay = (await completeMetaConnect({ code: 'meta-code-123', state }, h.deps)) as any;
+      await completeMetaConnect({ code: 'meta-code-123', state, signedInSetup: deviceId }, h.deps); // fails with a secret-laden error
+      const toPay = (await completeMetaConnect({ code: 'meta-code-123', state, signedInSetup: deviceId }, h.deps)) as any;
       live.payment = true;
       h.advance(5_000);
       const issued = await pollSetup(start.device_code, h.deps);
