@@ -251,6 +251,8 @@ export const defaultGoogleToolkitWriteDeps: GoogleToolkitWriteDeps = {
 
 const CPA_TARGETS = ['MAXIMIZE_CONVERSIONS', 'TARGET_CPA'];
 const ROAS_TARGETS = ['MAXIMIZE_CONVERSION_VALUE', 'TARGET_ROAS'];
+/** ENG-3940: Google takes none of these on Performance Max (checked with validateOnly). */
+const NOT_ON_PMAX = ['TARGET_SPEND', 'MANUAL_CPC', 'TARGET_IMPRESSION_SHARE'];
 /** Strategies whose target the service would otherwise default silently (0 CPA, 100% ROAS / share). */
 const TARGET_REQUIRED = ['TARGET_CPA', 'TARGET_ROAS', 'TARGET_IMPRESSION_SHARE'];
 
@@ -269,6 +271,17 @@ function bidTarget(strategy: unknown, raw: unknown, currency: string): number | 
   if (CPA_TARGETS.includes(s)) return positiveMicros(raw, currency, 'bidding_strategy_target') / 1_000_000;
   if (s === 'TARGET_IMPRESSION_SHARE' && raw > 1) throw new MetaToolkitRefusal('bidding_strategy_target for TARGET_IMPRESSION_SHARE is a fraction in (0, 1], e.g. 0.65 for 65%.');
   return raw;
+}
+
+/** ENG-3940: Google never accepts these on a shared budget (checked with validateOnly), so they are refused before the preview. */
+function refuseSharedBudget(budget: GoogleBudgetState, args: any): void {
+  if (!budget.explicitlyShared) return;
+  if (args.type === 'PERFORMANCE_MAX') {
+    throw new MetaToolkitRefusal('This budget is shared, and Performance Max needs its own. Create one with BUDGET CREATE without explicitly_shared. Nothing was sent.');
+  }
+  if (['MAXIMIZE_CONVERSIONS', 'MAXIMIZE_CONVERSION_VALUE'].includes(args.bidding_strategy) && args.bidding_strategy_target === undefined) {
+    throw new MetaToolkitRefusal(`This budget is shared, and Google does not allow ${args.bidding_strategy} without a target on a shared budget. Set bidding_strategy_target or use a budget of its own. Nothing was sent.`);
+  }
 }
 
 /** CAMPAIGN CREATE preview: the strategy with its target and CPC cap, from the dispatched values. */
@@ -510,6 +523,7 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
     const v = args[field] ?? [];
     need(Array.isArray(v) && v.length >= min && v.length <= max && v.every((a: unknown) => isCustomerResource(cid, 'asset', a)),
       `${field} must be ${min}-${max} asset resource names in customer ${cid} (customers/${cid}/assets/<id>, from ASSET UPLOAD).`);
+    need(new Set(v).size === v.length, `${field} contains the same asset twice. Nothing was sent.`);
     return v as string[];
   };
   const httpsUrl = (field: string): string => {
@@ -620,6 +634,8 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
         need(typeof args.bidding_strategy_resource_name === 'string' && new RegExp(`^customers/${cid}/biddingStrategies/\\d+$`).test(args.bidding_strategy_resource_name),
           `bidding_strategy_resource_name must be in customer ${cid}.`);
       }
+      need(args.type !== 'PERFORMANCE_MAX' || !NOT_ON_PMAX.includes(args.bidding_strategy),
+        `Performance Max does not take ${args.bidding_strategy}. Use MAXIMIZE_CONVERSIONS or MAXIMIZE_CONVERSION_VALUE. Nothing was sent.`);
       need(args.location_target_ids === undefined || (Array.isArray(args.location_target_ids) && args.location_target_ids.every((n: unknown) => Number.isSafeInteger(n))),
         'location_target_ids must be an array of numeric location ids (from LOCATION SEARCH).');
       const target = bidTarget(args.bidding_strategy, args.bidding_strategy_target, currency);
@@ -1139,6 +1155,7 @@ export async function executeGoogleToolkitWrite(
     if (!budget!.explicitlyShared && budget!.referenceCount > 0) {
       throw new MetaToolkitRefusal('That budget already belongs to another campaign and is not shared. Create a new BUDGET for this campaign (or use a shared one). Nothing was sent.');
     }
+    refuseSharedBudget(budget!, args);
     state = { budget };
     lines.push(`Create ${args.type} campaign "${args.name}" on budget "${budget!.name ?? budget!.resourceName}" (${money(budget!.amountMicros)}).`);
     const note = sharedNote(budget!);
