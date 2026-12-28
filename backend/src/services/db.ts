@@ -33,7 +33,7 @@ import { normalizeLinkedInUrl } from "./enrichmentGroups";
 import { isLinkedInPlaceholderName } from "../utils/anonymizedLinkedInLead";
 import { isConditionalFailure } from "./voice/setupWrites";
 import { LEAD_SUBMISSION_CLAIM_PARTITION } from "./leadSubmissionIdempotency";
-import { GROUP_EMAIL_PARTITION_PREFIX } from "./groupEmailPendingBatchService";
+import { deleteGroupEmailRecords, GROUP_EMAIL_PARTITION_PREFIX } from "./groupEmailPendingBatchService";
 import { MAX_ATOMIC_RUN_RESULT_REMOVALS, isDynamoItemSizeError, trimListToItemBudget } from "../utils/dynamoItemBudget";
 import { readScheduleProvenance } from "../utils/scheduleProvenance";
 
@@ -6907,6 +6907,8 @@ export const crmDb = {
 
       await dynamodb.delete(params).promise();
       ingestListCache.invalidate(listId);
+      // ENG-3551: the list's group email records. The list is gone either way: a failure here only leaves items nobody reads.
+      await deleteGroupEmailRecords(listId).catch((err) => console.error("[deleteLeadList] could not delete the group email records:", { listId, error: err?.message }));
       return { success: true };
     } catch (error) {
       handleDynamoDbError(error, "deleteLeadList");

@@ -787,6 +787,7 @@ export class GmailService implements IEmailService {
    * Requires gmail.send scope — throws GmailSendNotAuthorizedError if not granted.
    */
   async sendEmail(userId: string, accountId: string, params: SendEmailParams): Promise<SentEmailResult> {
+    if (params.dispatch) params.dispatch.started = false;
     // Verify send scope was granted before touching the API
     const account = await getAccountById(accountId, userId, 'gmail');
     if (!account) throw new GmailNotConnectedError();
@@ -857,6 +858,7 @@ export class GmailService implements IEmailService {
       .replace(/\//g, '_')
       .replace(/=+$/, '');
 
+    if (params.dispatch) params.dispatch.started = true;
     const result = await this.withQuotaRetry(() =>
       gmail.users.messages.send({
         userId: 'me',

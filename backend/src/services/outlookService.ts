@@ -88,10 +88,10 @@ const toRecipients = (addresses?: string | string[]) => {
 
 const graphError = (error: any): Error => {
   const status = error?.response?.status;
-  if (status === 401) return new OutlookTokenRevokedError();
-  if (status === 429 || status === 503) return new OutlookQuotaError();
+  if (status === 401) return Object.assign(new OutlookTokenRevokedError(), { httpStatus: status });
+  if (status === 429 || status === 503) return Object.assign(new OutlookQuotaError(), { httpStatus: status });
   const detail = error?.response?.data?.error?.message || error?.message || 'Unknown Graph error';
-  return new Error(`Microsoft Graph request failed${status ? ` (HTTP ${status})` : ''}: ${detail}`);
+  return Object.assign(new Error(`Microsoft Graph request failed${status ? ` (HTTP ${status})` : ''}: ${detail}`), { httpStatus: status });
 };
 
 // ── OutlookService ─────────────────────────────────────────────────────────
@@ -198,6 +198,7 @@ export class OutlookService implements IEmailService {
   // ── Send ─────────────────────────────────────────────────────────────────
 
   async sendEmail(userId: string, accountId: string, params: SendEmailParams): Promise<SentEmailResult> {
+    if (params.dispatch) params.dispatch.started = false;
     await this.assertCanSend(userId, accountId);
 
     const oauth = await getOutlookConfig();
@@ -221,6 +222,7 @@ export class OutlookService implements IEmailService {
       message.singleValueExtendedProperties = [{ id: SEND_ID_PROPERTY, value: params.correlationId }];
     }
 
+    if (params.dispatch) params.dispatch.started = true;
     try {
       await axios.post(
         oauth.sendMailUrl,
