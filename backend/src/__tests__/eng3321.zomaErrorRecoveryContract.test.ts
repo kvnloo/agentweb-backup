@@ -10,9 +10,9 @@
  *    it nor the preview carries the credentials Zoma holds (HMAC signing secret, stored access
  *    token, X OAuth credentials).
  *
- * NOT asserted, because it does not hold today (tracked in ENG-3449): no response
- * carries a machine-readable `retryable` marker, and provider error text is passed through
- * unscrubbed, so a credential echoed by the provider itself would reach the caller.
+ * Not asserted here, because ENG-3449 (#5166) added it with its own tests (eng3449.*): the
+ * `retryable` marker on a rate limit that changed nothing, and cutting credentials out of
+ * provider error text.
  *
  * Offline: Meta, Google and X are faked behind the injected deps. No network, no DynamoDB.
  */
