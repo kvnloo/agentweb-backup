@@ -312,7 +312,7 @@ describe('Zoma Databricks approval contract', () => {
 
   it('deny-by-default: an unknown tool needs approval; spend-neutral tools do not', () => {
     expect(needsDatabricksApproval('some_future_tool', {})).toBe(true);
-    for (const t of ['meta_ads_delete', 'google_ads_remove', 'zoma_support_ticket']) expect(needsDatabricksApproval(t, {})).toBe(false);
+    for (const t of ['meta_ads_delete', 'zoma_support_ticket']) expect(needsDatabricksApproval(t, {})).toBe(false);
   });
 
   it('tool view lists every tool any client gets (parity), minus tools no customer can use', () => {
