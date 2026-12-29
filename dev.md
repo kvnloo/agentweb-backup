@@ -1,3 +1,12 @@
+## ENG-3972: null for an unused setting no longer gets a Google, YouTube, X or LinkedIn change refused (2026-12-29)
+
+- The four gateways drop a top-level `null` for a setting the tool has before a change is checked (`withoutNullSettings` in `zomaWriteGuard.ts`). The preview, the token and the request are the same as without that setting.
+- Still handled as before: a `null` for a name the tool doesn't have, `end_time: null` in a LinkedIn edit (it can mean "remove the end date"), a `null` inside a setting such as X's `targeting`, and all reads.
+
+## ENG-3971: catalog recommendations find an active pixel past the 20th (2026-12-29)
+
+- `meta_event_source_get_recommendations`, for a catalog without an event source, now looks at the 20 available pixels that fired last, not at the first 20 Meta lists. Before, it could say that no pixel fired in the last 24 hours although one had (`metaToolkitEventSources.ts`).
+
 ## ENG-3970: Zoma reads the next page when Meta sends only a link (2026-12-29)
 
 - When Meta leaves `cursors` out, the checks that a pixel, A/B test or lift study belongs to the ad account, the search for the Instagram post to boost and the custom conversion check now take the cursor from the next-page link (`nextCursor` in `metaToolkitPaging.ts`), instead of stopping after page 1.
