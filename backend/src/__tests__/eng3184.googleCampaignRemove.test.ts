@@ -155,6 +155,41 @@ describe('ENG-3184 CAMPAIGN REMOVE', () => {
     expect(d.dispatch).not.toHaveBeenCalled();
   });
 
+  describe('YouTube campaigns, which google_ads_write may only pause', () => {
+    const withType = (channelType: string | undefined, youtubeRulesOn: boolean) => {
+      const d = writeDeps({ youtubeRulesOn: () => youtubeRulesOn });
+      d.state[CAMPAIGN].channelType = channelType;
+      return d;
+    };
+
+    it.each([['DEMAND_GEN', /Demand Gen \(YouTube\) campaign/], ['VIDEO', /classic Video campaign/]])(
+      'a %s campaign is refused before any token, and nothing is sent', async (type, reason) => {
+        const d = withType(type, true);
+        await expect(executeGoogleToolkitWrite('u1', remove, 'USD', d)).rejects.toThrow(reason);
+        await expect(executeGoogleToolkitWrite('u1', { ...remove, confirm: true, preview_token: 'x' }, 'USD', d)).rejects.toThrow(/Nothing was sent/);
+        expect(d.dispatch).not.toHaveBeenCalled();
+      });
+
+    it('a campaign that turned out to be Demand Gen after the preview is not removed on confirm', async () => {
+      const d = withType('SEARCH', true);
+      const token = (await preview(d)).preview_token;
+      d.state[CAMPAIGN].channelType = 'DEMAND_GEN';
+      await expect(confirm(d, token)).rejects.toThrow(/Demand Gen/);
+      expect(d.dispatch).not.toHaveBeenCalled();
+    });
+
+    it('a campaign whose type cannot be read is refused', async () => {
+      const d = withType(undefined, true);
+      await expect(executeGoogleToolkitWrite('u1', remove, 'USD', d)).rejects.toThrow(/Could not check which kind of campaign/);
+      expect(d.dispatch).not.toHaveBeenCalled();
+    });
+
+    it('a Search campaign can still be removed', async () => {
+      const d = withType('SEARCH', true);
+      expect(await confirm(d, (await preview(d)).preview_token)).toMatchObject({ success: true, verification: 'CONFIRMED' });
+    });
+  });
+
   it('shape: another customer\'s campaign or extra fields are refused before any read', async () => {
     const d = writeDeps();
     for (const bad of [

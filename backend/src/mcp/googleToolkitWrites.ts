@@ -1204,6 +1204,12 @@ export async function executeGoogleToolkitWrite(
   } else if (op === 'CAMPAIGN REMOVE') {
     const prior: GoogleCampaignState | null = await deps.read(userId, cid, 'campaign', validated.target!.resourceName);
     if (!prior || prior.status === 'REMOVED') refuseNotFound('Campaign', validated.target!.resourceName);
+    if (youtubeRulesOn) {
+      // google_ads_write may only pause a Demand Gen / Video campaign, so this tool never removes one for good.
+      const what = `Campaign "${prior!.name ?? prior!.resourceName}"`;
+      if (!prior!.channelType) throw new MetaToolkitRefusal(`Could not check which kind of campaign ${what} is, so nothing was sent. Try again shortly.`);
+      refuseYouTubeCampaign(prior!.channelType, what);
+    }
     state = { prior };
     lines.push(`Remove ${prior!.channelType ? `${prior!.channelType} ` : ''}campaign "${prior!.name ?? prior!.resourceName}" (currently ${prior!.status}).`);
     lines.push('Removal is permanent: Google Ads cannot enable a removed campaign again. Its history stays in reporting.');
