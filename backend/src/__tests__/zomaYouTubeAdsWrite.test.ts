@@ -168,6 +168,9 @@ function route(w: World, gaql: string): any[] {
     const g = name(/ad_group\.resource_name = '([^']+)'/);
     return w.criteria.filter((c) => c.adGroup === g).map((c) => ({ adGroupCriterion: c.body }));
   }
+  const constantIds = () => gaql.match(/IN \(([\d, ]+)\)/)![1].split(', ').filter((id) => id !== '99999999');
+  if (has('FROM geo_target_constant')) return constantIds().map((id) => ({ geoTargetConstant: { id, canonicalName: id === '2840' ? 'United States' : `Place ${id}` } }));
+  if (has('FROM language_constant')) return constantIds().map((id) => ({ languageConstant: { id, name: id === '1000' ? 'English' : `Language ${id}` } }));
   throw new Error(`unrouted query: ${gaql}`);
 }
 
@@ -470,10 +473,21 @@ describe('CAMPAIGN CREATE: preview, confirm, read-back', () => {
     expect(checked(deps)).toHaveLength(1);
     expect(real(deps)).toHaveLength(0);
     expect(w.campaigns.size).toBe(0);
-    for (const text of ['25.00 USD', 'twice the daily budget', 'YouTube in-stream, in-feed and Shorts only', 'Locations: 2840', 'Languages: 1000', 'Audience: none',
+    for (const text of ['25.00 USD', 'twice the daily budget', 'YouTube in-stream, in-feed and Shorts only', 'Locations: United States (2840). Languages: English (1000).', 'Audience: none',
       "leaves Google's other targeting options at their defaults", 'does NOT contain political advertising', 'PAUSED everywhere', 'enhancements', 'would accept it']) {
       expect(p.preview).toContain(text);
     }
+  });
+
+  it('ENG-3938: an unknown location or language id is refused before Google checks the request; ids are shown when the names cannot be read', async () => {
+    const w = freshWorld();
+    const deps = makeDeps(w);
+    await expect(executeYouTubeAdsWrite('u1', createArgs({ location_target_ids: [2840, 99999999] }), 'USD', deps)).rejects.toThrow(/does not know the location id 99999999/);
+    await expect(executeYouTubeAdsWrite('u1', createArgs({ language_ids: [99999999] }), 'USD', deps)).rejects.toThrow(/does not know the language id 99999999/);
+    expect(deps.mutate).not.toHaveBeenCalled();
+    w.failQueries = /FROM (geo_target|language)_constant/;
+    const p: any = await executeYouTubeAdsWrite('u1', createArgs(), 'USD', deps);
+    expect(p.preview).toContain('Locations: 2840 (Google location ids). Languages: 1000 (Google language ids).');
   });
 
   it('sends one atomic request: own budget, DEMAND_GEN campaign, typeless ad group with all seven channel flags, criteria, ad; everything PAUSED', async () => {

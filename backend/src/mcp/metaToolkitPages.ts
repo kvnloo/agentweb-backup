@@ -123,7 +123,7 @@ const GRANTED_PAGES_NOTE =
   'me/accounts returned no Pages, so these are the Pages granted to this connection through Business Manager (Meta granular pages_show_list). Page tasks are not available for them.';
 
 function parseLimit(raw: unknown): string {
-  if (raw === undefined) return '25';
+  if (raw === undefined || raw === null) return '25'; // ENG-3968: null is not given
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 1 || n > 100) throw new MetaToolkitRefusal('limit must be an integer between 1 and 100.');
   return String(n);
@@ -134,7 +134,7 @@ const rows = (res: any) => requireMetaRows(res, 'Could not read from Meta: Meta 
 const truncation = (res: any, limit: string) => (res?.paging?.next ? { truncated: true, note: `Only the first ${limit} rows were read.` } : {});
 
 function idList(raw: unknown, field: string, re: RegExp): string[] | undefined {
-  if (raw === undefined) return undefined;
+  if (raw === undefined || raw === null) return undefined;
   if (!Array.isArray(raw) || raw.some((v) => typeof v !== 'string' || !re.test(v))) throw new MetaToolkitRefusal(`${field} has an invalid value.`);
   return raw as string[];
 }
@@ -226,7 +226,7 @@ export async function runMetaPagesTool(name: MetaPagesToolName, userId: string, 
       const countries = idList(args?.ad_reached_countries, 'ad_reached_countries', /^[A-Z]{2}$/);
       if (!countries?.length) throw new MetaToolkitRefusal('ad_reached_countries must list at least one ISO country code, e.g. ["US"].');
       const pageIds = idList(args?.search_page_ids, 'search_page_ids', /^\d+$/);
-      const terms = args?.search_terms === undefined ? '' : String(args.search_terms).trim();
+      const terms = String(args?.search_terms ?? '').trim();
       if (!terms && !pageIds?.length) throw new MetaToolkitRefusal('Provide search_terms or search_page_ids.');
       if (terms.length > 100) throw new MetaToolkitRefusal('search_terms must be at most 100 characters.');
       const status = args?.ad_active_status ?? 'ALL';

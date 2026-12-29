@@ -8,6 +8,7 @@
  * gets nothing appended — its whole answer is the thank-you.
  */
 import { ZOMA_NOT_INTERESTED_MESSAGE } from './zomaAdsExperience';
+import { limitedChangeNextStep, retryNextStep, type RetryMarker } from './zomaRetryable';
 import { googleToolkitEnabled } from './zomaToolDefinitions';
 import { scheduleNoticeText, type ScheduleNotice } from './zomaReportSchedule';
 import { isFeedRuleDeleteRefusal, isZomaUnavailableRefusal } from './zomaUnavailableTools';
@@ -216,11 +217,11 @@ const unconfirmedNextStep = (verification: string) =>
 
 const isObject = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 
-/** What else is available after a read: every change (on Databricks, with its approval step: DATABRICKS_NOTE). */
-const CHANGE_NOTE = ' Changes are available too; every change is previewed before it runs.';
+/** What else is available after a read. Uploads run without a preview, so this must not say every change has one (on Databricks, with its approval step: DATABRICKS_NOTE). */
+const CHANGE_NOTE = ' Changes are available too; changes to campaigns, ad sets, ads, budgets and audiences are previewed before they run.';
 /** Databricks stage 2 (zomaDatabricksApproval.ts): the same changes, and spend-raising ones need the user's approval. */
 const DATABRICKS_NOTE =
-  " Changes are available too; every change is previewed before it runs, and a change that can raise spend also needs the user's approval at the preview's approval_url.";
+  " Changes are available too; changes to campaigns, ad sets, ads, budgets and audiences are previewed before they run, and a change that can raise spend also needs the user's approval at the preview's approval_url.";
 
 export interface ZomaNextStepOptions {
   /** A Databricks-origin connection: spend-raising changes need the user's approval (zomaDatabricksApproval.ts). */
@@ -240,6 +241,8 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
     // ENG-3565: checked before success:false. The write tools report these two with success:false, but the change may
     // have been made, so "retry once" could create a duplicate.
     if (result.verification === 'UNCONFIRMED' || result.verification === 'MISMATCH') return unconfirmedNextStep(result.verification);
+    if (result.success === false && result.retryable === true) return retryNextStep(result as unknown as RetryMarker, args);
+    if (result.success === false && result.rate_limited === true) return limitedChangeNextStep(result.retry_after_seconds);
     if (result.success === false) return zomaErrorNextStep(String(result.message ?? result.error ?? ''), options);
     if (typeof result.preview_token === 'string') {
       return 'Show this preview to the user. Only after they approve it, repeat the exact same call with confirm=true and this preview_token.';

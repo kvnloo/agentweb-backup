@@ -24,7 +24,7 @@ import { applyMetaAdSetCreateRules } from '../services/agentMode/metaAdSetCreate
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { metaFailureReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
-import { readAllPages } from './metaToolkitPaging';
+import { nextCursor, readAllPages } from './metaToolkitPaging';
 import { assertAdsManagementGranted, spendCeilingPolicyFromEnv } from './metaToolkitWrites';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import {
@@ -219,8 +219,8 @@ export async function runMetaBoostTool(
   for (let i = 0; i < MEDIA_MAX_PAGES && !media; i += 1) {
     const res = await read(`${spec.ig_account_id}/media`, { fields: 'id,caption,media_type,permalink', limit: MEDIA_PAGE_SIZE, ...(after ? { after } : {}) });
     media = rows(res).find((m: any) => String(m?.id) === spec.ig_media_id);
-    const next = res?.paging?.next ? res?.paging?.cursors?.after : undefined;
-    if (typeof next !== 'string' || !next || next === after) break;
+    const next = nextCursor(res?.paging);
+    if (!next || next === after) break;
     after = next;
   }
   if (!media) {

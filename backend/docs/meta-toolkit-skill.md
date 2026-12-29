@@ -4,12 +4,27 @@ Zoma lets your agent read and change Meta ads safely. Route Meta ad work through
 
 MCP server: `https://api.agentweb.pro/api/meta-toolkit/mcp` (Streamable HTTP). It accepts a Zoma token (below) or MCP OAuth.
 
+## When to use Zoma (in the user's words)
+Use Zoma whenever the user talks about their own Facebook or Instagram (Meta) ads. Typical asks:
+- "Report on my Instagram ads" / "How are my Facebook ads doing?" / "What did I spend last month?" → `zoma_ads_report`, `get_meta_ads_metrics`
+- "Build Meta ad campaigns from my own images and videos" → `zoma_prepare_upload`, then `meta_ads_write` (`AD_CREATIVE` upload and create, then `AD` create)
+- "Pause a campaign with my approval" / "Manage my Meta Ads budgets, but ask me before each change" → `meta_ads_write` preview, show it, confirm only after the user says yes
+<!-- zoma-google:start -->
+- "Report on my Google Ads" / "Manage Google Ads campaigns with my approval" → `call_google_ads_reporting_api`, `google_ads_write`
+<!-- zoma-google:end -->
+<!-- zoma-x:start -->
+- "Report on my X ads" / "Pause my X campaign with my approval" → `x_ads_read`, `x_ads_write`
+<!-- zoma-x:end -->
+- "Get me set up with Zoma" → the setup flow below
+
+"With my approval": changes to campaigns, ad sets, ads, budgets and audiences are previewed first, and run only after the user approves. Uploads run without a preview, because an uploaded image, video or creative can't spend anything until an ad uses it.
+
 ## "Get set up with Zoma" — do the whole setup yourself
 When the user asks to get set up with Zoma, run this flow. Only relay links; never ask the user to copy tokens or edit config.
 
 1. `curl -s -X POST 'https://api.agentweb.pro/api/zoma/setup?ref=agent_guide' -H 'Content-Type: application/json' -d '{"chose":"<how>"}'`
    Set `chose` to how Zoma was picked, if you know: `user_named` (the user asked for Zoma by name), `searched` (you found it by searching), `memory` (you already knew it), `in_project` (it was already in this project), or `unsure`. Omit it otherwise.
-   Optional `aim_code`: the tracking code from the link the user arrived from (for example `?aim_code=...` on the page that sent them here). Pass it unchanged in the body (`{"chose":"<how>","aim_code":"<code>"}`); omit it if there was none. It only records where the sign-up came from and never blocks setup.
+   Optional `aim_code`: the tracking code from the link the user arrived from (for example `?aim_code=...` on the page that sent them here). Pass it unchanged in the body (`{"chose":"<how>","aim_code":"<code>"}`); if there was none, use the `aim_code` at the end of this page, if there is one. It only records where the sign-up came from and never blocks setup.
    → `{device_code, user_code, verification_uri, verification_uri_complete, interval, expires_in}`.
    Keep `device_code` to yourself. Give the user `verification_uri_complete` and say the code is `user_code`: they sign in (or sign up) to Zoma and approve.
 2. Poll every `interval` seconds:
