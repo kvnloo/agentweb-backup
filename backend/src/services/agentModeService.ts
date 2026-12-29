@@ -13258,7 +13258,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       // traffic/conversion goals so the ad-level Destination is explicitly "Website" in Ads Manager
       // rather than UNDEFINED (the "not selected" symptom). An explicit caller value always wins;
       // non-website goals (engagement/reach/app installs, instant-form lead goals) are left untouched.
-      if (args.destination_type === undefined &&
+      if (!args.destination_type &&
           META_WEBSITE_OPTIMIZATION_GOALS.includes(args.optimization_goal)) {
         args.destination_type = 'WEBSITE';
       }

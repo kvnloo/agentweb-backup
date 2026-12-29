@@ -22,7 +22,7 @@
 import { getJwtSecret } from '../config/jwt';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import type { LifecycleEntity, MetaCopyOptions, MetaGraphContext, MetaNodeState } from '../services/agentMode/metaToolkitLifecycleGraph';
-import { isMetaOutcomeUnknown, unansweredChangeReason } from '../utils/metaErrorDetail';
+import { isMetaOutcomeUnknown, unansweredChangeReason, UNREADABLE_ANSWER_TEXT } from '../utils/metaErrorDetail';
 import { redactMetaToken } from '../utils/metaReadErrorClass';
 import { metaToolkitLimit } from '../utils/metaToolkitBackoff';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
@@ -283,7 +283,10 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
     else if (action === 'DELETE') await deps.remove(userId, accountId, entity, id);
     else copied = await deps.copy(userId, accountId, entity, id, opts);
   } catch (error) {
-    applyError = redactMetaToken(error instanceof Error ? error.message : String(error));
+    // ENG-3944: Meta's SDK error has no message when the answer has none; an empty applyError would read as success below.
+    applyError = redactMetaToken(String((error instanceof Error ? error.message : error) || 'Meta request failed'));
+    // An answer that is not JSON: our own text, without the parser's ("Unexpected token ...").
+    if (applyError.startsWith(UNREADABLE_ANSWER_TEXT)) applyError = UNREADABLE_ANSWER_TEXT;
     // A 5xx or 408 is not a refusal: the copy may exist, and a retry would make a second one (ENG-3515).
     metaRefused = !isMetaOutcomeUnknown(error);
     reason = unansweredChangeReason(error);
