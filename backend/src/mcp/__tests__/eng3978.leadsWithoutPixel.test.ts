@@ -62,6 +62,15 @@ describe('ENG-3978 a leads ad set without a pixel', () => {
     expect(jest.mocked(d.dispatch).mock.calls[0][1].params).toEqual({ ...adSet().params, status: 'PAUSED' });
   });
 
+  it('an approval of a preview without the warning (campaign unreadable) does not count once the campaign is readable', async () => {
+    const { preview_token } = await executeMetaToolkitWrite('u1', adSet(), deps(null)) as any;
+    const d = deps();
+    const answer = await executeMetaToolkitWrite('u1', { ...adSet(), confirm: true, preview_token }, d) as any;
+    expect(answer.status).toBe('PREVIEW_MISMATCH');
+    expect(answer.preview).toContain(WARNING);
+    expect(d.dispatch).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['a pixel', { promoted_object: { pixel_id: '5', custom_event_type: 'LEAD' } }, LEADS],
     ['a custom conversion', { promoted_object: { custom_conversion_id: '6' } }, LEADS],

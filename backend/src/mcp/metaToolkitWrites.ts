@@ -640,6 +640,10 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     ]
     : tracking.notes;
 
+  // ENG-3978: a leads campaign takes these goals without a pixel, and then nothing measures its leads. Valid, so said and not refused.
+  const leadsNotMeasured = campaign?.objective === 'OUTCOME_LEADS' && ['LINK_CLICKS', 'LANDING_PAGE_VIEWS'].includes(params.optimization_goal)
+    && !params.promoted_object?.pixel_id && !params.promoted_object?.custom_conversion_id;
+
   const fingerprint = previewFingerprint({
     userId, entity, action, accountId,
     campaign_id: args.campaign_id, ad_set_id: args.ad_set_id, ad_id: args.ad_id, params,
@@ -655,6 +659,8 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     // ENG-3358: a waiver is approved only if the previewed call carried it (the reason text can
     // vary between fetches, so the fact of the waiver is bound, not its wording).
     ...(tracking ? { tracking: 'waived' in tracking ? { waived: true } : { notes: tracking.notes } } : {}),
+    // ENG-3978: an approval counts only if its preview carried the warning.
+    ...(leadsNotMeasured ? { leadsNotMeasured } : {}),
   });
   const now = deps.now();
   const secret = deps.secret();
@@ -664,9 +670,6 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     .filter((k) => summary.includes(`${k} → `) && params[k] && ['string', 'object'].includes(typeof params[k]) && !summary.includes(show(params[k])))
     .map((k) => `${k} in full: ${show(params[k])}`);
   const replacesTargeting = action === 'UPDATE' && params.targeting !== undefined;
-  // ENG-3978: a leads campaign takes these goals without a pixel, and then nothing measures its leads. Valid, so said and not refused.
-  const leadsNotMeasured = campaign?.objective === 'OUTCOME_LEADS' && ['LINK_CLICKS', 'LANDING_PAGE_VIEWS'].includes(params.optimization_goal)
-    && !params.promoted_object?.pixel_id && !params.promoted_object?.custom_conversion_id;
   const previewText = [
     'PREVIEW — nothing has changed yet.',
     String(preview.summary ?? `${action} ${entity}`),
