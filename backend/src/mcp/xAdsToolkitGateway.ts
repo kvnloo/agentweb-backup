@@ -20,10 +20,10 @@ import { confirmXLoginRevoked, XAdsApiError, xAdsFailureReason } from '../servic
 import { xAdsMediaEnabledForUser } from './zomaToolDefinitions';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import {
-  assertXAdsToolkitCall, executeXAdsRead, isXAdsToolkitTool, isXAdsToolkitWrite, X_ADS_READ_TOOL, type XAdsSession,
+  assertXAdsToolkitCall, executeXAdsRead, getXAdsToolkitManifest, isXAdsToolkitTool, isXAdsToolkitWrite, X_ADS_READ_TOOL, type XAdsSession,
 } from './xAdsToolkitManifest';
 import { resolveProviderAccount, X_ADS_PROVIDER } from './zomaProviders';
-import { unconfirmedReason } from './zomaWriteGuard';
+import { unconfirmedReason, withoutNullSettings } from './zomaWriteGuard';
 
 export { isXAdsToolkitTool, isXAdsToolkitWrite };
 
@@ -123,8 +123,10 @@ export async function handleXAdsToolkitCall(
   request: { toolName: string; args?: any; sessionId?: string; userAgent?: string },
   deps: XAdsToolkitGatewayDeps,
 ) {
-  const args = { ...(request.args ?? {}) };
+  let args = { ...(request.args ?? {}) };
   assertXAdsToolkitCall(request.toolName, args, xAdsMediaEnabledForUser(caller.userId));
+  const write = isXAdsToolkitWrite(request.toolName);
+  if (write) args = withoutNullSettings(args, getXAdsToolkitManifest(true).filter((tool) => tool.name === request.toolName));
 
   const accounts = await deps.listAccounts(caller.userId);
   const resolved = resolveProviderAccount(X_ADS_PROVIDER, accounts, args.account_id, deps.now(), caller.userId);
@@ -161,7 +163,6 @@ export async function handleXAdsToolkitCall(
   let revoked: Promise<boolean> | undefined;
   const loginRevoked = () => (revoked ??= (deps.confirmRevoked ?? defaultConfirmRevoked)(session));
 
-  const write = isXAdsToolkitWrite(request.toolName);
   let result: any;
   try {
     result = write
