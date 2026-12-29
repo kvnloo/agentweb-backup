@@ -402,11 +402,6 @@ export class MetaService {
     return MetaService.withReadDeadline(() => checkingOnly.run({ editId }, write), 'check of a change');
   }
 
-  /** Whether the current code runs inside `checkOnly`. */
-  isCheckOnly(): boolean {
-    return checkingOnly.getStore() !== undefined;
-  }
-
   private log(message: string, data?: any) {
     console.log(`[MetaService] ${message}`, data ? JSON.stringify(data, null, 2) : '');
   }

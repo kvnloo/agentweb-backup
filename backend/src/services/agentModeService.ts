@@ -13229,7 +13229,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     }
   }
 
-  public async createMetaAdsAdSet(userId: string, args: any): Promise<any> {
+  public async createMetaAdsAdSet(userId: string, args: any, { checkOnly = false } = {}): Promise<any> {
     try {
       const { accountId, accessToken } = await this.getMetaCredentials(userId, args.account_id);
 
@@ -13269,7 +13269,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       else delete normalizedParams.bid_strategy;
 
       // ENG-3961: a check doesn't use this warning, and a rate limit on its pixel read would stop the check itself.
-      const optimisationEventWarning = metaService.isCheckOnly() ? undefined : await this.buildMetaOptimisationEventWarning(
+      const optimisationEventWarning = checkOnly ? undefined : await this.buildMetaOptimisationEventWarning(
         accessToken,
         normalizedParams.promoted_object,
       );
@@ -16112,7 +16112,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
             : this.updateMetaAdsAd(userId, editId, params, account_id);
       }
       return entity === 'CAMPAIGN' ? this.createMetaAdsCampaign(userId, { ...params, account_id })
-        : entity === 'AD_SET' ? this.createMetaAdsAdSet(userId, { ...params, account_id, campaign_id })
+        : entity === 'AD_SET' ? this.createMetaAdsAdSet(userId, { ...params, account_id, campaign_id }, { checkOnly: true })
           : this.createMetaAdsAd(userId, { ...params, account_id, adset_id: ad_set_id });
     };
     try {
