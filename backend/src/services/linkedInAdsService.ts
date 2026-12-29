@@ -1564,6 +1564,11 @@ export async function searchTargetingEntities(
   return found.length ? { ...result, data: { ...result.data, elements: found } } : result;
 }
 
+/** ENG-3948: LinkedIn's names for targeting values (places, job titles, companies), asked by URN. A URN LinkedIn doesn't know is left out of the answer. */
+export async function getTargetingEntitiesByUrn(accessToken: string, urns: string[], bounds?: LinkedInRequestBounds): Promise<LinkedInAdsApiResult> {
+  return makeRequest('GET', `/rest/adTargetingEntities?q=urns&queryVersion=QUERY_USES_URNS&urns=List(${urns.map(encodeRestLiValue).join(',')})`, accessToken, undefined, undefined, bounds);
+}
+
 export async function getAudienceCount(
   accessToken: string,
   targetingCriteria: Record<string, any>,

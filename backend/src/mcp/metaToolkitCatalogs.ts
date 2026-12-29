@@ -111,7 +111,7 @@ const defaultDeps: MetaCatalogDeps = {
 };
 
 function parseLimit(raw: unknown): string {
-  if (raw === undefined) return '25';
+  if (raw === undefined || raw === null) return '25'; // ENG-3968: null is not given
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 1 || n > 100) throw new MetaToolkitRefusal('limit must be an integer between 1 and 100.');
   return String(n);
