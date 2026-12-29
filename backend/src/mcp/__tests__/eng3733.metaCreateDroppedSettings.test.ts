@@ -103,9 +103,8 @@ describe("ENG-3733 a new ad set's own budget", () => {
     expect(d.dispatch).toHaveBeenCalledTimes(1);
   });
 
-  it('does not read the campaign when the ad set has none', async () => {
-    const d = deps({ id: '10', daily_budget: '30000' });
+  it('previews an ad set without its own budget under a campaign that has one', async () => {
+    const d = deps({ id: '10', daily_budget: '30000', objective: 'OUTCOME_TRAFFIC' });
     expect(await executeMetaToolkitWrite('u1', adSet(), d)).toMatchObject({ status: 'PREVIEW' });
-    expect(d.readBack).not.toHaveBeenCalled();
   });
 });

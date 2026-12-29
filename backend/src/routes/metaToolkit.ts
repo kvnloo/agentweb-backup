@@ -34,6 +34,8 @@ import { toZomaVoice, zomaErrorNextStep, zomaNextStep } from '../mcp/zomaNextSte
 import { measurementReportsEnabled, measurementReportsEnabledForUserId } from '../mcp/zomaMeasurementReport';
 import { ZOMA_SETUP_GUIDE, zomaWhenToUse } from '../mcp/zomaAgentKit';
 import { describeMetaError, metaErrorFields } from '../utils/metaErrorDetail';
+import { refusalRetryMarker, retryNextStep } from '../mcp/zomaRetryable';
+import { redactPlatformText, zomaPlatformFailureMessage } from '../mcp/zomaPlatformFailure';
 
 /**
  * What a caller that presented no token is told, over MCP and over the plain HTTPS routes. The setup and poll URLs come from
@@ -65,7 +67,7 @@ function isNotConnected(error: MetaToolkitAuthError, authorization: string | und
 /** Per-IP request ceiling, applied before bearer auth so unauthenticated floods are throttled too. */
 export const META_TOOLKIT_MAX_PER_MINUTE = 60;
 
-export function sendMetaToolkitError(res: Response, error: unknown) {
+export function sendMetaToolkitError(res: Response, error: unknown, call?: { toolName: string; args: unknown }) {
   if (error instanceof MetaToolkitAuthError) {
     if (error.retryAfterSeconds) res.setHeader('Retry-After', String(error.retryAfterSeconds));
     if (error.status === 403) return res.status(403).json({ error: toZomaVoice(error.message), next_step: zomaErrorNextStep(error.message) });
@@ -75,10 +77,11 @@ export function sendMetaToolkitError(res: Response, error: unknown) {
     return res.status(error.status).json({ error: error.message });
   }
   if (error instanceof MetaToolkitRefusal) {
-    return res.status(400).json({ error: toZomaVoice(error.message), next_step: zomaErrorNextStep(error.message) });
+    const retry = refusalRetryMarker(error);
+    return res.status(400).json({ error: toZomaVoice(error.message), ...retry, next_step: retry ? retryNextStep(retry, call?.args) : zomaErrorNextStep(error.message) });
   }
   console.error('[meta-toolkit] call failed:', error instanceof Error ? error.message : error);
-  return res.status(500).json({ error: metaToolkitFailureMessage(error) });
+  return res.status(500).json({ error: metaToolkitFailureMessage(error, call) });
 }
 
 /**
@@ -88,13 +91,11 @@ export function sendMetaToolkitError(res: Response, error: unknown) {
  * own request, and the only thing that names the field to fix. Any other exception is ours: its
  * text can carry internals, so only its class is named (with any token redacted defensively).
  */
-export function metaToolkitFailureMessage(error: unknown): string {
-  const redact = (text: string) => text
-    .replace(/access_token=[^&\s"']+/gi, 'access_token=[redacted]')
-    .replace(/\bEAA[A-Za-z0-9]{20,}\b/g, '[redacted]')
-    .trim()
-    .slice(0, 600);
-  if (metaErrorFields(error)) return `Meta Toolkit call failed: Meta refused the request: ${redact(describeMetaError(error))}`;
+export function metaToolkitFailureMessage(error: unknown, call?: { toolName: string; args: unknown }): string {
+  // ENG-3557: an X, LinkedIn, Google or YouTube tool names its own platform, never Meta.
+  const platformMessage = call ? zomaPlatformFailureMessage(error, call.toolName, call.args) : null;
+  if (platformMessage) return platformMessage;
+  if (metaErrorFields(error)) return `Meta Toolkit call failed: Meta refused the request: ${redactPlatformText(describeMetaError(error))}`;
   const kind = error instanceof Error && error.name ? error.name : typeof error;
   return `Meta Toolkit call failed: internal error (${kind}) before Meta answered. This is not a problem with the request; report it rather than retrying.`;
 }
@@ -162,6 +163,9 @@ const LINKEDIN_WRITES_DOC_SECTION = /<!-- zoma-linkedin-writes:start -->[\s\S]*?
 const LINKEDIN_WRITES_DOC_MARKERS = /<!-- zoma-linkedin-writes:(start|end) -->\n?/g;
 const LINKEDIN_DOC_SECTION = /<!-- zoma-linkedin:start -->[\s\S]*?<!-- zoma-linkedin:end -->\n?/g;
 const LINKEDIN_DOC_MARKERS = /<!-- zoma-linkedin:(start|end) -->\n?/g;
+/** The product catalogs section (between zoma-catalogs markers) is served unless the ZOMA_META_CATALOGS kill switch is off. */
+const CATALOGS_DOC_SECTION = /<!-- zoma-catalogs:start -->[\s\S]*?<!-- zoma-catalogs:end -->\n?/g;
+const CATALOGS_DOC_MARKERS = /<!-- zoma-catalogs:(start|end) -->\n?/g;
 const X_DOC_SECTION = /<!-- zoma-x:start -->[\s\S]*?<!-- zoma-x:end -->\n?/g;
 const X_DOC_MARKERS = /<!-- zoma-x:(start|end) -->\n?/g;
 const X_MEDIA_DOC_SECTION = /<!-- zoma-x-media:start -->[\s\S]*?<!-- zoma-x-media:end -->\n?/g;
@@ -181,8 +185,10 @@ export function zomaSkillDoc(
   youtube: boolean = youtubeAdsToolkitEnabled(),
   youtubeWrites: boolean = youtubeAdsWritesEnabled(),
   xMedia: boolean = xAdsMediaEnabled(),
+  catalogs: boolean = metaCatalogsOnForEveryone(),
 ): string {
-  const withXMedia = x && xMedia ? doc.replace(X_MEDIA_DOC_MARKERS, '') : doc.replace(X_MEDIA_DOC_SECTION, '');
+  const withCatalogs = doc.replace(catalogs ? CATALOGS_DOC_MARKERS : CATALOGS_DOC_SECTION, '');
+  const withXMedia = withCatalogs.replace(x && xMedia ? X_MEDIA_DOC_MARKERS : X_MEDIA_DOC_SECTION, '');
   const withX = (x ? withXMedia.replace(X_DOC_MARKERS, '') : withXMedia.replace(X_DOC_SECTION, ''))
     .replace(...(youtubeWrites ? [YOUTUBE_WRITES_DOC_MARKERS, ''] as const : [YOUTUBE_WRITES_DOC_SECTION, ''] as const))
     .replace(...(youtube && google ? [YOUTUBE_DOC_MARKERS, ''] as const : [YOUTUBE_DOC_SECTION, ''] as const));
@@ -281,9 +287,11 @@ function argumentsBesideArgs(toolName: string, body: Record<string, unknown>): R
 }
 
 router.post('/tools/:name/call', async (req: Request, res: Response) => {
+  // Outside the try: a failure message must see the same `confirm` the gateway got, wherever the caller put it (ENG-3600).
+  const body = (req.body && typeof req.body === 'object') ? req.body : {};
+  let args: Record<string, unknown> = {};
   try {
-    const body = (req.body && typeof req.body === 'object') ? req.body : {};
-    const args = { ...argumentsBesideArgs(req.params.name, body), ...(body.args && typeof body.args === 'object' ? body.args : {}) };
+    args = { ...argumentsBesideArgs(req.params.name, body), ...(body.args && typeof body.args === 'object' ? body.args : {}) };
     let databricks = false;
     const result = await handleMetaToolkitCall({
       authorization: req.headers.authorization,
@@ -297,7 +305,7 @@ router.post('/tools/:name/call', async (req: Request, res: Response) => {
     const next = zomaNextStep(req.params.name, args, result, { databricks });
     return res.json({ result, ...(next ? { next_step: next } : {}) });
   } catch (error) {
-    return sendMetaToolkitError(res, error);
+    return sendMetaToolkitError(res, error, { toolName: req.params.name, args });
   }
 });
 
@@ -325,12 +333,14 @@ function rpcError(res: Response, id: unknown, code: number, message: string, htt
 /**
  * ENG-3134: the result as text (Emma-app references rewritten for Zoma), then — on every response
  * except the friend path and zoma_status, which carry their own — one "Next step:" line.
+ * ENG-3805: that block starts with a line break, because some clients (Hermes, on a failed call) join the blocks with
+ * nothing between them, and a link at the end of the first one then ran into the words after it.
  */
 function toolResultContent(result: unknown, nextStep: string | null) {
   // The friend path is exactly its one sentence (zoma_status for a "just a friend" answer).
   const friend = (result as any)?.ads_experience === 'not_interested' && typeof (result as any)?.summary === 'string';
   const text = friend ? (result as any).summary : toZomaVoice(typeof result === 'string' ? result : JSON.stringify(result ?? null));
-  return [{ type: 'text', text }, ...(nextStep ? [{ type: 'text', text: `Next step: ${nextStep}` }] : [])];
+  return [{ type: 'text', text }, ...(nextStep ? [{ type: 'text', text: `\nNext step: ${nextStep}` }] : [])];
 }
 
 /**
@@ -483,6 +493,11 @@ router.post('/mcp', async (req: Request, res: Response) => {
           }
           // A refusal is a tool-level failure the model should see, not a transport error.
           if (error instanceof MetaToolkitRefusal) {
+            const retry = refusalRetryMarker(error);
+            if (retry) {
+              const failure = { success: false, message: toZomaVoice(error.message), ...retry };
+              return rpcResult(res, id, { content: toolResultContent(failure, retryNextStep(retry, callArgs)), structuredContent: failure, isError: true });
+            }
             return rpcResult(res, id, { content: toolResultContent(error.message, zomaErrorNextStep(error.message)), isError: true });
           }
           throw error;
@@ -516,7 +531,8 @@ router.post('/mcp', async (req: Request, res: Response) => {
       return rpcError(res, id, -32001, message, error.status);
     }
     console.error('[meta-toolkit] MCP call failed:', error instanceof Error ? error.message : error);
-    return rpcError(res, id, -32603, metaToolkitFailureMessage(error));
+    const call = method === 'tools/call' ? { toolName: String(params.name), args: params.arguments } : undefined;
+    return rpcError(res, id, -32603, metaToolkitFailureMessage(error, call));
   }
 });
 

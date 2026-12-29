@@ -16,6 +16,13 @@ const DATABRICKS_MARKER = 'db';
 const AD_VISIT_MARKER = /^v([0-9a-f]{8})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{4})([0-9a-f]{12})$/;
 /** The AI product that sent the visitor, as a last segment before the mac: `f<word>`. Absent from every other intent, whose form is unchanged. */
 const AI_SOURCE_MARKER = /^f([a-z]{2,10})$/;
+/**
+ * ENG-3791: who picked the product, as a segment before the AI source. Accepted and ignored: nothing mints it yet, so that a server
+ * already accepts it when another one starts to, during a deploy and after a rollback.
+ */
+const CHOICE_MARKER = /^c[usmpx]$/;
+/** Longest intent: an ad visitor's, with a choice and an AI source, is 103 characters. */
+const INTENT_MAX_LENGTH = 120;
 export function mintZomaSignupIntent(opts: { databricks?: boolean; adVisitId?: string; aiSource?: string } = {}): string {
   const expiry = String(Math.floor(Date.now() / 1000) + 3600);
   const adVisitId = safeAdVisitId(opts.adVisitId);
@@ -41,12 +48,13 @@ export function mintSignupIntent(product: SignupProduct): string {
 
 /** The signed intent's content, or null when it is forged, malformed, expired or an unknown product. */
 function readSignupIntent(intent: unknown): { product: SignupProduct; databricks: boolean; adVisitId?: string; aiSource?: string } | null {
-  if (typeof intent !== 'string' || intent.length > 100) return null;
+  if (typeof intent !== 'string' || intent.length > INTENT_MAX_LENGTH) return null;
   const parts = intent.split('.');
-  // The AI source segment is taken out first; what is left has the forms described above. The mac covers all of it.
+  // The AI source and choice segments are taken out first; what is left has the forms described above. The mac covers all of it.
   const source = parts.length >= 3 ? parts[parts.length - 2].match(AI_SOURCE_MARKER)?.[1] : undefined;
   const payload = parts.slice(0, -1).join('.');
   if (source) parts.splice(-2, 1);
+  if (parts.length >= 3 && CHOICE_MARKER.test(parts[parts.length - 2])) parts.splice(-2, 1);
   const marker = parts.length === 3 ? parts[1] : undefined;
   const adVisit = marker?.match(AD_VISIT_MARKER);
   if (parts.length !== 2 && marker !== DATABRICKS_MARKER && marker !== AGENTSUITE_MARKER && !adVisit) return null;

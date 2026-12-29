@@ -56,6 +56,8 @@ describe('tools/list applies the catalog gate per caller', () => {
     for (const names of [await listFor(), anonymous]) {
       expect(names).toEqual(expect.arrayContaining(['meta_list_catalogs', 'meta_catalog_create', 'meta_product_create']));
       expect(names).not.toContain('ads_library_search');
+      expect(names).toEqual(expect.arrayContaining(['meta_feed_rule_create', 'meta_feed_rule_get']));
+      expect(names).not.toContain('meta_feed_rule_delete');
     }
   });
 

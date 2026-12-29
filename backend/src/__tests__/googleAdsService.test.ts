@@ -971,6 +971,21 @@ describe('searchLocations', () => {
     expect(locations[0].id).toBe('2840');
     expect(locations[0].name).toBe('United States');
   });
+
+  it('tells places with the same name apart by their full name, and keeps a place without one (ENG-3936)', async () => {
+    const city = { name: 'Springfield', countryCode: 'US', targetType: 'City' };
+    const google = [
+      { ...city, id: '1020610', canonicalName: 'Springfield,Missouri,United States', status: 'ENABLED' },
+      { ...city, id: '1016864', canonicalName: 'Springfield,Illinois,United States', status: 'ENABLED' },
+      { ...city, id: '7' },
+    ];
+    mockAxiosPost.mockResolvedValueOnce({ data: { geoTargetConstantSuggestions: google.map((geoTargetConstant) => ({ geoTargetConstant })) } });
+    expect(await service.searchLocations('user-123', '1234567890', 'Springfield')).toEqual([
+      { ...city, id: '1020610', canonicalName: 'Springfield,Missouri,United States' },
+      { ...city, id: '1016864', canonicalName: 'Springfield,Illinois,United States' },
+      { ...city, id: '7' },
+    ]);
+  });
 });
 
 describe('createAdGroup', () => {

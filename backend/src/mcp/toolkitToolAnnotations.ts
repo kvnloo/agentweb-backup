@@ -81,6 +81,7 @@ export const READ_ONLY_TOOLKIT_TOOLS: ReadonlySet<string> = new Set([
   'ads_account_get_activity_logs',
   'meta_account_health',
   'meta_learning_phase',
+  'meta_optimization_event_check',
   'ads_get_opportunity_score',
   // Meta: creative asset libraries (ENG-3032)
   'ads_get_ad_images',
@@ -240,6 +241,7 @@ export const TOOLKIT_TOOL_TITLES: Readonly<Record<string, string>> = Object.free
   ads_get_errors: 'Explain a Meta Ads Error',
   meta_account_health: 'Check Meta Ad Account Health',
   meta_learning_phase: 'Check Meta Learning Phase',
+  meta_optimization_event_check: 'Check Ad Set Optimization Events',
   ads_get_opportunity_score: 'Get Meta Opportunity Score',
   ads_get_ad_images: 'List Meta Ad Images',
   ads_get_ad_videos: 'List Meta Ad Videos',

@@ -9,6 +9,7 @@
  * what it was before the extraction, so tokens and tests are unchanged); this module signs,
  * verifies and consumes tokens only.
  */
+import { AsyncLocalStorage } from 'async_hooks';
 import crypto from 'crypto';
 import { META_READ_REFUSAL, type metaReadRefusal } from '../utils/metaReadErrorClass';
 import { reviewFromPreviewLines, type ChangeReview } from './zomaChangeReview';
@@ -44,6 +45,33 @@ export function previewTokenMatches(token: unknown, secret: string, userId: stri
   const expected = Buffer.from(signPreviewToken(secret, userId, exp, fingerprint));
   const given = Buffer.from(token);
   return expected.length === given.length && crypto.timingSafeEqual(expected, given);
+}
+
+/**
+ * ENG-3764: when the preview behind this token was made, so that a confirm works out a default that depends on the
+ * time exactly as its preview did. `now` for anything but an unexpired token. The time is not proven here: it only
+ * feeds the fingerprint, and a token with an altered time does not match its signature.
+ */
+export function previewedAt(token: unknown, now: number): number {
+  const exp = typeof token === 'string' && token.startsWith('v1.') ? Number(token.split('.')[1]) : NaN;
+  return Number.isSafeInteger(exp) && exp > now && exp <= now + PREVIEW_TOKEN_TTL_MS ? exp - PREVIEW_TOKEN_TTL_MS : now;
+}
+
+/**
+ * ENG-3972: some clients send null for a setting they don't use. Such a null is the same as leaving the setting out. A null for
+ * a name the tool doesn't have stays, so the tool still names a typo, and so does a null for a name in `keep`.
+ */
+export function withoutNullSettings(args: Record<string, any>, tools: ReadonlyArray<{ inputSchema: any }>, keep: readonly string[] = []): Record<string, any> {
+  const known = new Set(tools.flatMap((tool) => Object.keys(tool.inputSchema.properties)));
+  return Object.fromEntries(Object.entries(args).filter(([key, value]) => value !== null || !known.has(key) || keep.includes(key)));
+}
+
+/** ENG-3757: why a confirm got PREVIEW_MISMATCH, for its failed-call row. A plain code, never the token. */
+export function previewMismatchReason(token: unknown, now: number): string {
+  if (token === undefined || token === null || token === '') return 'preview_token_missing';
+  if (typeof token !== 'string' || !/^v1\.\d+\.[\w-]{43}$/.test(token)) return 'preview_token_invalid';
+  // A copying mistake inside the signature looks the same as changed arguments or a changed ad account.
+  return Number(token.split('.')[1]) <= now ? 'preview_token_expired' : 'preview_changed';
 }
 
 /**
@@ -86,8 +114,22 @@ export const defaultConsumedTokenStore: ConsumedTokenStore = new InMemoryConsume
 export type ConsumedTokens = ConsumedTokenStore | Map<string, number>;
 
 export async function consumeToken(store: ConsumedTokens, token: string, now: number): Promise<boolean> {
-  if (store instanceof Map) return consumePreviewToken(store, token, now);
-  return store.consume(token, Number(token.split('.')[1]), now);
+  const first = store instanceof Map ? consumePreviewToken(store, token, now) : await store.consume(token, Number(token.split('.')[1]), now);
+  const use = tokenUse.getStore();
+  if (first && use) use.token = token;
+  return first;
+}
+
+const tokenUse = new AsyncLocalStorage<{ token?: string }>();
+
+/**
+ * ENG-3760: runs one call and says which preview token a tool verified and used in it, if any. A token in the arguments
+ * proves nothing: some calls (creative uploads, a video check) ignore it, and then it can be old or made up.
+ */
+export async function withTokenUse<T>(run: () => Promise<T>): Promise<{ result: T; usedToken?: string }> {
+  const use: { token?: string } = {};
+  const result = await tokenUse.run(use, run);
+  return { result, usedToken: use.token };
 }
 
 /**
@@ -137,14 +179,17 @@ export const unconfirmedReason = (result: any) => (result?.verification === 'CON
  * and TTL-bound like the consumed-token set (no durable store — data-plane gate).
  */
 export function rememberTokenOutcome(outcomes: Map<string, { exp: number; outcome: any }>, token: string, outcome: any): any {
-  outcomes.set(token, { exp: Number(token.split('.')[1]), outcome });
+  const exp = Number(token.split('.')[1]);
+  // Drops outcomes that had expired when this token was made; a replay alone would leave them in memory.
+  for (const [t, v] of outcomes) if (v.exp <= exp - PREVIEW_TOKEN_TTL_MS) outcomes.delete(t);
+  outcomes.set(token, { exp, outcome });
   return outcome;
 }
 
 export function replayTokenOutcome(outcomes: Map<string, { exp: number; outcome: any }>, token: string, now: number): any | null {
   for (const [t, v] of outcomes) if (v.exp <= now) outcomes.delete(t);
   const hit = outcomes.get(token);
-  return hit ? { ...hit.outcome, replayed: true, note: 'This preview_token was already confirmed; this is the outcome of that confirm. Nothing new was sent.' } : null;
+  return hit ? { ...hit.outcome, replayed: true, note: 'This preview_token was already confirmed; this is the outcome of that confirm. Nothing new was sent, and the current state was not read: read the object if it may have changed since.' } : null;
 }
 
 /** The PREVIEW response every provider returns for an unconfirmed call. */

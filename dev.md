@@ -1,3 +1,837 @@
+## ENG-3974: after Approve on Databricks, the user sees the result even if saving it fails (2026-12-29)
+
+- When the user clicks Approve, Zoma makes the change and then saves the result for the agent. A failed save showed the user a general error page although the change was made. Now Zoma tries the save three times, logs the failure and shows the real result (`zomaApprovalExecution.ts`).
+- Still open: if all three tries fail, the agent keeps hearing that Zoma is making the change now. Another answer needs a new text.
+
+## ENG-3973: a Google keyword without the negative field needs the approval on Databricks (2026-12-29)
+
+- From Databricks, removing a keyword now needs the user's approval when Google's answer has no `negative` field, or one that isn't true or false. Before, such a keyword counted as a normal one and the agent got the code (`mapGoogleReadRow` in `googleToolkitWrites.ts`; the ENG-3969 test handed over an already read keyword and missed it).
+
+## ENG-3972: null for an unused setting no longer gets a Google, YouTube, X or LinkedIn change refused (2026-12-29)
+
+- The four gateways drop a top-level `null` for a setting the tool has before a change is checked (`withoutNullSettings` in `zomaWriteGuard.ts`). The preview, the token and the request are the same as without that setting.
+- Still handled as before: a `null` for a name the tool doesn't have, `end_time: null` in a LinkedIn edit (it can mean "remove the end date"), a `null` inside a setting such as X's `targeting`, and all reads.
+
+## ENG-3971: catalog recommendations find an active pixel past the 20th (2026-12-29)
+
+- `meta_event_source_get_recommendations`, for a catalog without an event source, now looks at the 20 available pixels that fired last, not at the first 20 Meta lists. Before, it could say that no pixel fired in the last 24 hours although one had (`metaToolkitEventSources.ts`).
+
+## ENG-3970: Zoma reads the next page when Meta sends only a link (2026-12-29)
+
+- When Meta leaves `cursors` out, the checks that a pixel, A/B test or lift study belongs to the ad account, the search for the Instagram post to boost and the custom conversion check now take the cursor from the next-page link (`nextCursor` in `metaToolkitPaging.ts`), instead of stopping after page 1.
+- The pixel, custom conversion, experiment and activity lists give the agent that cursor as `paging.cursors.after` (`cursorsOf`).
+- Not changed: `metaLaunchGate.ts` and `metaService.ts`, which Emma also uses, still need `paging.cursors.after`.
+
+## ENG-3969: from Databricks, removing a negative Google keyword needs the user's approval (2026-12-28)
+
+- Without a negative keyword, ads show for its searches again, so its removal can raise spend. `google_ads_remove` is no longer on the list of tools that never need the browser approval (`zomaDatabricksApproval.ts`).
+- Removing a normal keyword still needs no browser step: the preview reads the keyword and carries the code, as for a budget cut (`googleToolkitWrites.ts`).
+
+## ENG-3967: a new X line item without a start can't end in the past (2026-12-28)
+
+- `x_ads_write` LINE_ITEM CREATE: without `start_time` Zoma sends the current time as the start, so an `end_time` that is now or earlier is refused before the preview, and at the confirm, with the existing "end_time must be after start_time." (`xAdsToolkitWrites.ts`).
+
+## ENG-3966: a setting sent as null no longer becomes the word "null" (2026-12-28)
+
+- `zoma_custom_audiences`: a setting in `source` or `params` that is `null` counts as not given (`objectArg` in `metaToolkitAudiences.ts`). Before, `url_contains: null` made an audience of people whose page address contains "null", `event: null` asked Meta for an event "null", and a null name or description was stored as "null".
+- `ads_library_search`: `search_terms: null` sends no search terms.
+- An empty text still clears a description. No texts changed.
+
+## ENG-3551: a CRM group email reaches nobody twice (ENG-3551, ENG-3633, ENG-3186 prepare) (2026-12-28)
+
+- Cause: the pending record was the only memory of who was sent to, and it was deleted when a run finished, so a late resume or a second click emailed every id given. In-request sends (50 leads or fewer, or Resend) took no claim, and the record was per user, so a teammate's send was not seen.
+- The model (header of `services/groupEmailPendingBatchService.ts`): a person is an address on a list; an email is one unit through all its stops and resumes; who it reached is remembered while it is unfinished and for 24 hours after it ENDS; only what the provider took is "already sent", what it may have taken is "uncertain", and neither is sent again by itself. After any failure, everyone who certainly did not get the email can still get it without anybody getting it twice.
+- `POST /api/crm/lists/:listId/group-email/send`: every send claims the list first (409 `GROUP_EMAIL_ALREADY_SENDING` while one runs). `resumeOf: <batch.createdAt>` sends only to people still owed, or answers 200 `{ alreadySent: true, sent: 0, total: 0 }`. The same subject and HTML to people who got it is 409 `GROUP_EMAIL_REPEAT` `{ alreadySentCount, uncertainCount, notYetSentCount }`; `repeat: 'skip' | 'send'` answers it. Unreadable records: 503, nothing sent.
+- New in the answer: `uncertain`, `uncertainEmails` (may have been delivered: not in `sent` or `failed`, not owed), `skippedDuplicate`, `skippedAlreadySent`, `skippedMaybeSent`, `skippedNoLongerOnList`. `skippedLeadIds` is everyone still owed, the same people `/pending` names, also those whose send failed. `/preview` and `/prepare` have `duplicateCount`; `/prepare` takes `leadIds`.
+- `services/sendOutcome.ts` decides which failed sends certainly did not go out: anything before the request, no connection made (name not found, refused, no route, bad certificate), and the provider's own refusal (most 4xx). Timeouts, dropped connections, 408, 409, 5xx and unknown errors may have gone out. A timed-out lead used to stay owed and was emailed again by a resume.
+- After 3 failures in a row that are not about the address: when the emails certainly did not go out (no connection, 429), the send pauses 5 s, 30 s and 60 s (or the provider's Retry-After, up to 60 s), trying one lead after each, and then stops; in a request it pauses once, for 5 s, if the answer still comes within 50 s. When they may have gone out (no answer, 5xx) or the sender may not send, it stops at once. `stopReason` is `provider_unreachable` or `sender_refused`, and everyone else stays owed. A resume of an email stopped by `provider_unreachable` stops at its first failure until one send works. While it pauses the batch has `pausedUntil` and can be dismissed.
+- `GET .../group-email/pending`: `uncertainSoFar`, `uncertainLeadIds`, `uncertainEmails` (50 at most, and not while a send is running) on the batch, and `lastFinished` when an email that ended in the last 24 hours left uncertain people. Somebody who can only view the list gets the counts, without the email or its sender.
+- Storage: additive items in AW-Configs, one partition per LIST (`__system__:groupEmail:<listId>`). Per lead only a progress item is written (under 1 KB; the whole email and id list before). No plain addresses: 11 characters of a hash each. One group email holds about 8,300 leads; more is 422 `group_email_too_large`. An email that does not fit beside its people (400 KB together) is sent and remembered but not kept: the batch has `contentNotKept` and no body, and sending the same email again goes on with it. Deleting a list deletes them.
+- Emails saved by the old version are read for every teammate (ConfigIdIndex), resumed and dismissed. They do not say who got them, so everyone else then on the list counts as uncertain, and a later send asks before it leaves them out.
+- An unfinished email is no longer lost when a different one is sent to the same list: it waits (30 days, 5 at most) and is shown again afterwards.
+- The same email to a DIFFERENT list is not asked about.
+- Deploy the portal first, then the backend, and the backend when no group email is running: while old and new servers run side by side, neither sees the other's sends.
+- Rollback: revert the PR. The old code does not read the new records. It does not show unfinished emails of this version, and it does not know who got what: sending an email again, or resuming one from a page that is still open, can then email people twice. Before a rollback, let running group emails finish, and do not repeat recent ones until this version is back.
+
+## ENG-3449: Zoma says when a rate-limited call is safe to retry, and removes credentials from platform errors (2026-12-28)
+
+- A Zoma call that an ad platform refused for its rate limit, when nothing was changed, answers `retryable: true`, with `retry_after_seconds` when a wait is known. The next step says to wait, and after a confirm to start again from a new preview. A change made in part, or whose outcome is unknown, never gets it (`backend/src/mcp/zomaRetryable.ts`).
+- Meta: a change that was sent and answered with a rate limit keeps the warning that it "may have executed" and is not marked retryable. Its next step now says to look for the change before a new preview.
+- Text of a failed call goes through `backend/src/utils/redactCredentials.ts`: Meta, Google and X token shapes, bearer tokens and named credentials. X errors also lose the exact credentials used for the request, because those have no recognisable shape.
+- A change that the platform accepted is noted where the request is sent (`backend/src/utils/acceptedChange.ts`), so a rate limit on a later step never reads as "nothing was changed".
+- Google Ads: a change that Google accepted, but whose built-in read-back failed, was reported as `FAILED` and not recorded. It is now `UNCONFIRMED`, recorded and billed, like every other change that was made but could not be confirmed. A rate limit on a read before a change is now a refusal that names Google, not a 500 that names Meta.
+
+## ENG-3760: A Zoma confirm that is sent twice is billed and recorded once (2026-12-25)
+
+A client that loses an answer can send the same confirm again. The gateway (`mcp/metaToolkitGateway.ts`) now keeps the answer of each confirmed change until its preview token expires (15 minutes) and returns it to the same login repeating the same call, before any tool runs. Nothing is sent, recorded or billed a second time. This covers every ad platform. Before, a repeated pause was billed twice, a repeated archive said "already ARCHIVED" and was billed, a repeated A/B test create could say "Campaigns already in a study" although the test had just been made, and a repeated `COPY` or audience `CREATE` asked for a new preview, which made a duplicate. A refused change is not kept, and neither is the answer of a call whose tool ignores the token, such as a video check. Not covered: a repeat while the first confirm is still running, or one that reaches another server.
+
+## ENG-3674: A Meta change preview that ends in the rate limit is not billed (2026-12-24)
+
+When Meta rate limited a read that Zoma makes before a preview, the caller got the rate limit answer and no preview, but the call was billed and counted. Now it is not, and it leaves one failed-call row with `rate_limit` and Meta's HTTP status. The same goes for a boost preview and a report. A change that Meta accepted is still billed when only the check afterwards is rate limited. A confirmed archive or delete that stops at the ownership read before the change is not billed either: nothing was sent. The same goes for an archive or delete that Meta itself refuses because of the limit, as was already the case for a pause, a create and a copy.
+
+## ENG-3557: Zoma names the platform that failed, not Meta (2026-12-22)
+
+When an X, LinkedIn, Google or YouTube Ads call throws, the agent used to be told "before Meta answered ... report it
+rather than retrying". It now gets the right platform and the right next step: retry a read or a preview, check a
+confirmed change before repeating it. Meta's own text is unchanged. The text is in `backend/src/mcp/zomaPlatformFailure.ts`.
+
+## Zoma: the agent guide explains the product catalog tools (2026-12-28)
+
+`backend/docs/meta-toolkit-skill.md` (served as `/api/meta-toolkit/reference.md`) named the catalog tools but did not say how to use them. The new section sits between `zoma-catalogs` markers, so the `ZOMA_META_CATALOGS` kill switch removes it. The trap worth knowing: prices in the catalog tools are whole numbers in minor units (1299 = 12.99), while budgets are in major units (50 = 50.00).
+
+## ENG-3954: billing-summary returns an organization member's own Zoma plan (2026-12-28)
+
+`GET /api/stripe/billing-summary` answered members billed through the owner before it looked for a Zoma plan. It now returns the member's own `zomaPlan`, and still no card. A member's request can now answer 503 when Stripe can't be read.
+
+## ENG-3952: a new Meta ad set can use a radius, media market or other kind of place as its only location (2026-12-28)
+
+`createMetaAdsAdSet` refused these, although the ad set update already took most of them. Both now use `META_AD_SET_LOCATION_KINDS` in `services/agentMode/metaAdSetCreateRules.ts`. Add a kind there only after Meta has accepted it alone (`~/.agentweb-swarm/evidence/adSetLocationKinds.ts` asks with `validate_only`). On 2026-12-28 it accepted every kind on the list except `places`, for which its search returned nothing to test with.
+
+## ENG-3808: A Zoma connect link names the Zoma account before anything is connected (2026-12-28)
+
+A connect link works for whoever opens it. Someone could send theirs to another person, and that person's Meta, Google or X ad account landed on the sender's Zoma login (one Meta or Google account at once, on X all of them). Every link from an agent now ends on the page LinkedIn already had (`mcp/zomaConnectConfirm.ts`): the full email of the Zoma account, a warning, the ad accounts and Connect. Nothing is saved before that click, and nothing is exchanged when the email can't be read. X customers now choose which ad accounts to connect. The approved X login waits in memory for up to 10 minutes, so a deploy in between means asking for a new link (Google already worked like this for several accounts).
+
+The browser sign-up skips the page only in the browser that signed in. Two cookies prove it: `/activate` sets the sign-in `state`, which now carries a random part per visit, and the sign-in callback marks the browser only when it brings that same state. Skipping the page for every sign-up would have left the gap open, because a connect link can be copied out of the sign-up too.
+
+The confirm page is the answer to a callback whose code works once, so the routers keep it for 10 minutes and show it again when the person reloads (`ShownConfirmPages`). The sign-in `state` is no longer the bare device id: read it with `signInStateDevice()`, as the signup attribution (`mcp/zomaDeviceSignupAttribution.ts`) does.
+
+## ENG-3759: Excluding customers says what was changed when a later step fails (2026-12-25)
+
+`EXCLUDE_CUSTOMERS` creates a customer list, adds members and changes up to 50 ad sets in one call. When a later step threw, for example because the Meta login stopped working, the answer was only that error. It now names the list and gives one step per ad set, and the change is recorded. A `CREATE` with a customer list keeps its audience ID the same way. When Meta asks for its terms after the list was created, the answer no longer says that nothing was changed. If nothing was changed yet, the error is the same as before. When Meta refuses every ad set of an existing list, so nothing was changed, the call is a failed one: not recorded as a change and not billed. Code: `mcp/metaToolkitAudiences.ts`.
+
+## ENG-3756: Zoma lists a large account's Meta creatives in pages (2026-12-25)
+
+- `meta_ads_read` with AD_CREATIVE LIST returned every creative in one answer: 2 MB for an account with 1,590. Over 60,000 characters it now answers in pages of short rows (id, name, status, type, title), with the total and an `after` cursor for the next page. A list that fits is answered as before.
+- The paging is in `mcp/metaToolkitCreativeList.ts` and only Zoma uses it. Emma's list is unchanged.
+- Each page reads the whole library from Meta again, because Meta's own cursors can't be set to a size in characters.
+
+## ENG-3595: Zoma says that archiving a Meta campaign is final (2026-12-23)
+
+- The DELETE preview said "Archive instead if the user may want it back", but Meta never lets an archived campaign, ad set or ad run again; it can only be renamed or deleted. Both previews now say the change can't be undone and name pausing as the choice for later. The `meta_ads_delete` description says the same.
+- The pausing advice is left out when the object, or the campaign or ad set above it, is already archived or deleted. The public guide (`backend/docs/meta-toolkit-skill.md`) no longer says to prefer archiving over deleting.
+- Only the texts changed. Code: `backend/src/mcp/metaToolkitLifecycle.ts`, `backend/src/mcp/metaToolkitManifest.ts`.
+
+## ENG-3530: a boost that Meta refused is no longer counted or billed (2026-12-22)
+
+`ads_boost_ig_post` was counted as usage and billed even when Meta refused it and nothing was created. It now
+follows the same rule as every other Zoma write: a call that failed is not counted. A partly created boost and
+a preview still count.
+
+## ENG-3950: the rules for a new Meta ad set run before Zoma's preview (2026-12-28)
+
+Zoma previewed ad sets that `createMetaAdsAdSet` then refused after the approval (no budget, wrong goal, no end time and so on). The rules now live in `services/agentMode/metaAdSetCreateRules.ts`; the create and the preview both call them. Add a new rule there, not in the service. The function fills in defaults, so a caller that only checks passes a copy. `readBackMetaNode` now returns a campaign's `objective`, which the goal rule needs.
+
+## ENG-3949: Delivery checks name a Google or YouTube campaign that isn't in the account (2026-12-28)
+
+`youtube_ads_read` DIAGNOSE and the Google `serving_chain` check answered "could not be verified: Campaign not returned" for a campaign that isn't in the account. Both now use the sentence of the other Google reads: "Campaign ... was not found in this Google Ads account." DIAGNOSE also reads removed campaigns, so it says that they are removed. A read that Google fails or refuses is still "could not be verified", with Google's reason.
+
+## ENG-3947: After a temporary Meta error, Zoma's next step allows one retry (2026-12-28)
+
+`zomaErrorNextStep` treated every text with a Meta code, or with "Meta refused", as a wrong value and said "Do not retry it unchanged". For Meta's codes 1 and 2, its rate limit codes, and answers that give no reason, no value is wrong. Those now get the existing general next step ("Fix what the error above names, then retry once"). The codes come from `classifyMetaReadFailure`; a message without a code is recognised by Meta's own text. Wrong values, missing permissions, expired logins and unconfirmed changes are as before.
+
+## ENG-3240: the log says how Meta reports a login without Page ids (2026-12-28)
+
+When `/me/accounts` is empty and `debug_token` has no Page id for `pages_show_list`, `getPagesFromGranularScopes` counts zero Pages. Meta's docs say `target_ids` is left out when a permission applies to all objects, so "no `target_ids`" could also mean all Pages. The backend log now says which shape Meta sent: `getPages granular fallback: no Page ids, pages_show_list has no target_ids` (or `has no usable id in target_ids`, or `is not in the grant`). It has no user, Page or token in it. How Pages are counted is unchanged.
+
+## ENG-3535: three more Zoma reads say when a campaign is not in the ad account (2026-12-22)
+
+- `call_google_ads_reporting_api` (dashboard), `meta_learning_phase` and `call_meta_ads_insights_api` now name a requested campaign of another ad account (`campaign_ids_not_in_account`, and a sentence in `message`), as ENG-3531 and ENG-3532 did for the two reports.
+- Meta insights on a campaign id returned the other account's real spend under this account's id. The numbers are still returned, with the campaign named.
+- The checks run in the Zoma gateways, because the handlers are shared with Emma. A Meta or Google check costs one extra read, and is skipped when the answer already proves the campaign is in the account.
+
+## ENG-3532: get_meta_ads_metrics says when a campaign is not in the ad account (2026-12-22)
+
+- Through Zoma, a campaign of another ad account came back as "Total Spend $0.00". The answer now names it (`campaign_ids_not_in_account`, and a sentence in `message`), using the lookup ENG-3531 added to `zoma_ads_report`.
+- The check runs in the gateway (`noteCampaignsNotInAccount`), because the handler is shared with Emma. It costs one Meta call, and only when Meta listed fewer campaigns than were asked for.
+- The check is sent once (`fetchOnce`), also for `zoma_ads_report`. When Meta's rate limit stopped only the check, the finished numbers were thrown away for a "rate limited" answer; now they come back with `campaign_ids_not_checked`.
+
+## ENG-3941: Meta ad sets for reach and impressions without a bid cap (2026-12-28)
+
+- `META_GOAL_BID_STRATEGY_MAP` in `utils/metaConstants.ts` allowed only a bid cap or cost cap for `REACH` and `IMPRESSIONS`, and `META_GOAL_BILLING_MAP` had no `IMPRESSIONS` row. So we refused a reach ad set with Meta's default bidding, and every impressions ad set, before Meta was asked.
+- Real Meta accepted both without a cap (`validate_only`, in a traffic campaign on our own ad account; the account has no awareness campaign to try).
+- Now both goals take `LOWEST_COST_WITHOUT_CAP` as well, and `IMPRESSIONS` is billed by impressions. The sandbox's data check reads the same tables.
+
+## ENG-3937: a Meta targeting search keeps to the type that was asked for (2026-12-28)
+
+- `searchTargeting` (`services/metaService.ts`, used by Zoma's `meta_ads_read` TARGETING SEARCH and Emma's Meta tool) sent `type` and `class`. Meta's `targetingsearch` ignores both, so interests, behaviors and demographics all got the same mixed list. It reads `limit_type`.
+- Now `adinterest` sends `limit_type=interests` and `adbehavior` sends `limit_type=behaviors`. Meta has no value for demographics as a whole, so for `addemographics` the interests and behaviors are taken out of its answer.
+- For behaviors and demographics Meta still fills the list up with unrelated large groups after the matches.
+- Checked on our own ad account.
+
+## ENG-3936: Google location search gives the full name of a place (2026-12-28)
+
+`searchLocations` (`services/googleAdsService.ts`, used by Zoma's `google_ads_read` LOCATION SEARCH and Emma's Google Ads tool) dropped Google's `canonicalName`. A search for "Springfield" answered five rows that differed only in the id. Each row now has `canonicalName`, for example "Springfield,Missouri,United States". Checked on our own Google Ads account.
+
+## ENG-3935: LinkedIn analytics rows without their campaign or day (2026-12-28)
+
+- LinkedIn's adAnalytics answers only the fields in `fields`. `pivotValues` (which campaign, ad or member group a row is about) and `dateRange` are such fields, not something every row has.
+- Before: Zoma's GET_ANALYTICS with the agent's own `fields`, and Emma's insights tool by default, got rows of numbers that could not be told apart.
+- Now `getAdAnalytics` adds `pivotValues` to every request, and `dateRange` when the rows are split by day, month or year, as long as the request stays within LinkedIn's 20 fields.
+- Not tested on real LinkedIn: the AgentWeb user checked has no LinkedIn Ads login.
+
+## ENG-3934: a LinkedIn targeting search with text in a facet that is a fixed list (2026-12-28)
+
+- `searchTargetingEntities` serves Zoma (`linkedin_ads_read` SEARCH_TARGETING_ENTITIES) and Emma (TARGETING SEARCH). LinkedIn has two finders: `typeahead` searches by text, `adTargetingFacet` lists. Which facet takes which is in the "Types of Finder" table of LinkedIn's Ad Targeting page.
+- Before: for industries, job functions, seniorities and company sizes the text was dropped, and the whole list came back. Genders, age ranges, interface languages and years of experience went to `typeahead`, which LinkedIn's table does not give them.
+- Now all eight are listed, and the text is applied to the names here, from the start of a word. When no name has it, the whole list comes back, as before.
+- LinkedIn's table also gives industries `typeahead`. It is not used: we have no LinkedIn login of our own to try it with, and the list is known to work.
+- Not tested on real LinkedIn.
+
+## ENG-3933: pixel stats say has_next only when there is more (2026-12-28)
+
+Meta answers `/{pixel}/stats` with the whole window at once and still names a next page, which is empty (checked on our own pixel for 1, 3, 7 and 28 days). `ads_get_dataset_stats` passed that on as `has_next: true`, although it takes no cursor. It now looks at that page once (`hasRowsAfter`, `mcp/metaToolkitSignals.ts`), so a stats read costs one more Meta call. A complete answer always says `has_next: false`, also when Meta sends no paging section.
+
+## ENG-3932: an empty next page no longer blocks a catalog delete (2026-12-28)
+
+Meta can name a next page of a catalog list that turns out to be empty. `meta_catalog_delete` (`mcp/metaToolkitCatalogFeeds.ts`) took that as "more than 100 product sets", refused, and told the agent to repeat with `confirm_in_use=true`, which also lifts Meta's own block on live product sets. It now reads every page of product sets, so it also finds an active ad set that uses a set after the first 100. `meta_get_suggested_filter` (`mcp/metaToolkitCatalogWrites.ts`) says `more_matches` only after looking at the next page with the same filter.
+
+## ENG-3901: Zoma refuses an ad schedule that ends before it starts (2026-12-27)
+
+Zoma now refuses these before the preview, with the existing sentence "end_time must be after start_time.":
+
+- X: a new campaign or line item whose `end_time` is not after its `start_time`.
+- LinkedIn: `CAMPAIGN UPDATE` or `ACTIVATE` with a new start at or after the stored end, because the stored end is sent along.
+- Meta: `AD_SET UPDATE` with one new time that doesn't fit the stored other one. A stored end of 0 means no end.
+
+## ENG-3899: Zoma refuses LinkedIn targeting facets that don't go together (2026-12-27)
+
+LinkedIn doesn't take job titles together with seniorities or job functions in a campaign's include targeting, nor employers together with industries or company sizes. Zoma's `CAMPAIGN CREATE` now refuses these pairs before the preview and names both facets. It also refuses `ageRanges`, `genders`, `groups` and `interfaceLocales` in the exclude targeting, and `staffCountRanges` in both lists (`targetingRefusal` in `services/linkedInTargetingFacets.ts`). Audience estimates and Emma's own LinkedIn tool still send them.
+
+## ENG-3858: set_landing_page_lead_list refuses to clear the list beside an unknown input (2026-12-27)
+
+`lead_list_id: null` (or empty text) together with an input the tool doesn't have, such as `list_id: "l1"`, is refused and names that input. It used to remove the lead list from the live page. ENG-3852 had added the check only for a missing `lead_list_id` or one of the wrong type.
+
+## ENG-3857: emma_search_tools finds the organization tools, in one order for every key (2026-12-27)
+
+`organization` and `organizations` count as `org` in `searchTools`, so they find the tools that `org` finds. The weight of a word is counted over all unlisted tools before the ones the caller can't call are left out, so two API keys get the tools they share in the same order. Which tools a key can find is unchanged.
+
+## ENG-3838: emma_create_landing_page names the page when the status check fails (2026-12-26)
+
+- The tool makes and deploys a page, then reads the deployment status in a second request. When only that read was refused, the agent got the error alone and could make, and pay for, a second page.
+- The answer now has `page_id`, `status: "unconfirmed"`, no URL, and the reason. The call still counts as failed. A refused generation answers as before.
+
+## ENG-3824: the industry benchmark says when the ads could not be read (2026-12-26)
+
+- Without a named industry, `zoma_industry_benchmark` works it out from the website the ads link to. A failed read of the ads was reported as "no ad destination website found", and a failed model call as if the website had been checked. Both now say what failed.
+- `classifyIndustryWithLlm` throws when the call fails; `classifyFromAdDestinations` catches it, so the scheduled report still gets no industry instead of an error.
+- When the ads could not be read, one log line gives the reason (HTTP status and Meta error code, or the kind of failure), never the access token. Before, such a failure left no trace.
+
+## ENG-3793: the last two fixed Meta API versions follow META_API_VERSION (2026-12-26)
+
+Zoma's spend read that picks the ad account (the Marketing API's `insights` of an ad account) used v21.0. That Marketing API version already ended on 2025-09-09, and the read only works because Meta upgrades old calls where it can; Graph API v21.0 itself ends on 2027-01-21. The paid ads dashboard had v25.0 written in. Both now use `META_API_VERSION` (default v25.0), like the other Meta calls. Marketing API v25.0 itself ends on 2027-02-23.
+
+## ENG-3790: Zoma no longer asks Meta for two fields that do not exist (2026-12-26)
+
+Meta refuses a whole read (`#100`) when one requested field doesn't exist on the returned object. `ads_get_ig_accounts` asked for `profile_pic`, which `IGUser` doesn't have. The catalog diagnostics read asked for `call_to_action` on the group, but Meta has it on the single entries inside `diagnostics`; `meta_get_catalog_diagnostics`, `meta_get_dynamic_ads_health` and `meta_event_source_get_recommendations` use that read. Both fields are gone from the request. A test compares the fields with Meta's SDK.
+
+## ENG-3784: a Zoma boost no longer says that nothing was created when the campaign may exist (2026-12-26)
+
+When Meta gave no definite answer to the first request of `ads_boost_ig_post`, the message said that the campaign may or may not exist and then "Nothing was created." An agent could run the boost again and leave a second paused campaign. `mcp/metaToolkitBoost.ts` now leaves that sentence out in this case; a campaign that Meta refused still gets it.
+
+## ENG-3700: a Meta list without a list in the answer says so (2026-12-24)
+
+Campaign, ad set, ad, creative and audience lists answered "Cannot read properties of undefined" when Meta's JSON had no `data`
+list. `markUnreadableMetaAnswer` now also recognises the SDK's row reader, so they say "Meta's answer could not be read" like
+other reads (ENG-3659).
+
+## ENG-3675: The portal's Meta routes keep tokens and the app secret out of the log (2026-12-24)
+
+`routes/metaV2.ts`, `routes/meta.ts` and `routes/metaAuth.ts` printed Meta's errors and answers whole. Those can hold the access token: in the request URL of an SDK error, in a "Malformed access token" message, and in the `paging.next` URL of a page list that worked. A refused login (`/finalize`) printed our Meta app secret too, because an axios error holds its request settings. These lines now go through `metaErrorForLog`, which also cuts out `client_secret` and `fb_exchange_token`.
+
+## ENG-3594: a refusal for a deleted, archived or removed ad object no longer says to retry (2026-12-23)
+
+- When Zoma refuses a change because the Meta, Google, YouTube or LinkedIn object is gone or has ended, the next step now says not to retry. It used to say "Fix what the error above names, then retry once", so agents repeated the same refused change.
+- X is unchanged: X Ads reads a deleted object as "was not found", which can also be a wrong id, so the general step still fits.
+- The patterns match the exact refusal texts. A new refusal of this kind, or a changed text, must be added to `OBJECT_GONE` in `backend/src/mcp/zomaNextStep.ts`.
+
+## ENG-3593: meta_ads_write refuses changes to deleted and archived Meta objects before the preview (2026-12-23)
+
+- Meta still returns a deleted or archived campaign, ad set or ad when it is read by id, but refuses to change it. An archived one can only be renamed or deleted (Meta's docs). `meta_ads_write` previewed such an UPDATE as normal, so the user approved something that could only fail. It is now refused first. Same fix as ENG-3591 for Google; X and LinkedIn already had it.
+- Setting an object to ACTIVE is also refused when Meta can't read it, because its status is then unknown. Other changes still preview, so a user can pause a running ad while Meta's reads fail.
+- An ad whose campaign or ad set is archived is not caught: only the object being changed is read.
+- Code: `refuseGoneObject` in `backend/src/mcp/metaToolkitWrites.ts`.
+
+## ENG-3531: Meta reports are empty for another account's campaign (2026-12-22)
+
+Meta's `/insights` with a `campaign.id` filter returns no rows, and no error, for a campaign of another ad account. That looks exactly like a campaign without delivery. `zoma_ads_report` now asks `/act_<id>/campaigns` about requested ids that have no row. Archived and deleted campaigns are only listed there when `effective_status` asks for them. `get_meta_ads_metrics` still has the same problem.
+
+## ENG-2917: Zoma optimization-event check for existing ad sets (2026-11-15)
+
+- New read-only Zoma toolkit tool `meta_optimization_event_check` (in `backend/src/mcp/metaToolkitHealth.ts`, beside `meta_account_health` / `meta_learning_phase`). Per ad set it returns the optimization event, 7-day spend, and how many of those conversions Meta attributed to the ad set. Verdicts: `ok`, `low_volume` (fewer than 50 in 7 days), `no_events` (spend with none), `not_judged`.
+- One Graph read: `act_<id>/adsets` with `insights.date_preset(last_7d){spend,actions,conversions}` nested in `fields`, through the existing `readToolkitMetaAccountGraph` seam. No agentModeService change, no storage.
+- Evidence is ad-set insights on purpose. A pixel-wide count from `/stats` lets a busy sibling ad set vouch for a dead one.
+- Counting reuses `resolveOptimisationEvent` + `INSIGHTS_FAMILY_BY_OPTIMISATION` and `collapseActions` (family maximum, never a sum of aliases).
+- Meta lists Schedule, Submit application, Contact and Subscribe under `conversions` (`schedule_total`), not `actions`. The check reads both and takes the larger number.
+- `not_judged` rows carry no `events_7d`. No delivery, a custom event (`OTHER` / custom conversion) and events with no insights family (`SEARCH`, `CONTENT_VIEW`, ...) are not counted, so "could not count" never reads as zero.
+- Not proven live: the nested-insights field expansion against a real account, and whether 200 ad sets with nested insights trips Meta's "reduce the amount of data" error on a large account (`campaign_id` narrows the read). Authenticated prod probe waits on the ENG-2405 fixture.
+- An ad set whose insights carry `app_custom_event.*` actions and whose counted total is under 50 is `not_judged`: the shared family map (`metaActionFamilies.ts`, also used by `metaTrackingMonitor`) does not count app spellings, so the total could be short. The map itself is unchanged.
+- The `no_events` note lists possible causes (little delivery, reporting delay, event not firing, wrong event). Zero attributed conversions alone does not show a tracking fault.
+- An ad set with a `custom_conversion_id` is `not_judged` even beside a standard event: Meta may send it with `PURCHASE`, and that count is of every purchase.
+
+## ENG-3931: every campaign of a study cell counts, not only the first 25 (2026-12-28)
+
+Meta returns 25 entries of a nested list unless the request sets a limit. The check for campaigns that are already in a study (`campaignsInStudies` in `mcp/metaToolkitExperimentWrites.ts`) and the two experiment get tools (`EXPERIMENT_FIELDS.detail` in `mcp/metaToolkitExperiments.ts`) set none, so from the 26th campaign of a cell on, a campaign counted as free for a new test. Both now ask for 500, like the check after a create.
+
+## ENG-3930: an X line item gets all of its targeting when there are more than 500 values (2026-12-28)
+
+X refuses a targeting batch of more than 500 values, and Zoma sent all of them in one request (up to 2,200), so the new line item stayed without targeting. `executeXAdsWrite` in `mcp/xAdsToolkitWrites.ts` now sends batches of 500 and stops at the first one that fails. The check afterwards reads up to 5,000 values instead of 1,000. When a later batch is refused, `targeting_error` is X's own reason and `missing_targeting` lists what is not set.
+
+## ENG-3928: Emma's LinkedIn Ads tools fail when LinkedIn's answer can't be read (2026-12-28)
+
+When LinkedIn answered 200 without a list (an empty body, an HTML page), `call_linkedin_marketing_api` returned an empty list, so Emma could tell a customer they have no campaigns. `linkedInElements` in `emma/impl/adsApis.ts` now treats such an answer as a failed read, with the error each read already had. It covers the six lists, ESTIMATE_REACH, the insights read, and the read routes that use the same functions. A real empty list is still an empty answer.
+
+## ENG-3927: a stuck measurement report no longer holds back the weekly Zoma email (2026-12-28)
+
+A customer with an active measurement-report schedule does not get the weekly email. When that report could not be built, for example because the Meta login was revoked, the schedule stayed active and due, so the customer got neither email. `hasActiveReportSchedule` now ignores a schedule that is more than one day overdue. The schedule itself does not change.
+
+## ENG-3926: the weekly email counts a stopped ad account in last week's total (2026-12-28)
+
+The email adds up the ad accounts of one platform, but an account that delivered last week and not this week was left out of both weeks. The change against last week was then wrong. Its totals of last week are now added when another account in the same currency delivered this week. This week's numbers do not change.
+
+## ENG-3925: the YouTube report totals cover every row (2026-12-28)
+
+`youtube_ads_read` REPORT asked Google for at most 200 rows and added up only those, so `totals` was too low for an account with more. The query has no limit now: the totals use every row, and the answer lists the 200 biggest spenders with `truncated: true` when more exist.
+
+## ENG-3924: the weekly Zoma email names LinkedIn campaigns that ended (2026-12-28)
+
+The names of the top 3 LinkedIn campaigns come from LinkedIn's campaign list, whose default statuses leave out completed and canceled campaigns. Such a campaign was listed as "Campaign 123456". The email now reads those two statuses as well, in a separate call, so a refusal costs only their names.
+
+## ENG-3923: zoma_measurement_report checks archived campaigns and ads (2026-12-28)
+
+Meta leaves archived and deleted objects out of a list filtered by id, unless the filter names their status. The measurement report therefore said the objective and start date of an archived campaign that spent "could not be checked", and missed a website link on an archived ad. Both reads now ask for those statuses. The report never advises more budget for, or pausing, an archived or deleted campaign; when such a campaign has the lowest or highest cost per conversion, no other campaign is named in its place.
+
+## ENG-3922: zoma_ads_report counts archived campaigns named in campaign_ids (2026-12-27)
+
+Meta leaves archived objects out of an insights read that has a filter, unless the filter names their status. `zoma_ads_report` filtered by `campaign.id` only, so an archived campaign that spent came back as "No delivery in this range". The filter now names every campaign status. Without `campaign_ids` there is still no filter.
+
+## ENG-3919: get_meta_ads_metrics counts archived campaigns, and its top 10 is sorted by spend (2026-12-27)
+
+Meta leaves archived objects out of its lists, and also out of an insights read that has a filter, unless the filter names their status. So their spend was missing from the totals. The insights reads now ask for every status, and an object that is only in the insights joins the list with the name its row gives. The two "Top 10 by Spend" tables took the first ten rows in Meta's order; they are now sorted.
+
+## ENG-3917: zoma_ads_report counts Schedule, Contact, Subscribe and a pixel's own events (2026-12-27)
+
+Meta lists these only under the insights field `conversions`, not `actions`, so a report with such a `conversion_event` said 0 conversions, and a pixel event with capitals or spaces was refused. The report now also reads `conversions` when a `conversion_event` is given, and counts there only if no row has the event under `actions`. Without `conversion_event` nothing changes.
+
+## ENG-3055: ads_pixel_parameter_read is marked not applicable in the Zoma parity matrix (2026-12-27)
+
+- No tool is added. Meta's docs list `GET /{pixel id}/extractors`, but Meta refused it with error 100 on two of our own pixels (v25.0, v23.0, v21.0). `event_rules` works on both.
+- Worth another try if our Meta app gets more access. The unmerged tool is in the history of PR #4101.
+
+## ENG-3920: A pixel is called not firing only after two empty stats answers (2026-12-27)
+
+- When a pixel's `last_fired_time` is old, Zoma counts its events of the last 24 hours. Meta sometimes answers with none although there were some, and `meta_event_source_get_health` and `meta_event_source_get_recommendations` then called a firing pixel not firing. An empty answer is now read once more. The texts are the same.
+
+## ENG-3918: The check for a pixel's own event reads Meta's stats again before it refuses (2026-12-27)
+
+- Meta's pixel stats sometimes leave events out, with status 200 and no error, so Zoma refused an ad set for an event the pixel had reported. The check now reads the stats up to three times and refuses only when the event is in none of the answers. The texts are the same.
+
+## ENG-3916: change history and pixel stats include the last day of the window (2026-12-27)
+
+Meta reads a day (YYYY-MM-DD) as its first second in UTC. `ads_account_get_activity_logs` and `ads_get_dataset_stats` passed `until` and `end_time` on as given, so the last day was missing and a window of one day was empty. A day is now sent as the start of the next one. Meta also ignores `until` on the activities edge when `since` is missing; the week before `until` is asked for then.
+
+## ENG-3915: the learning phase read includes archived ad sets with include_inactive (2026-12-27)
+
+Meta's ad set list leaves archived ad sets out unless a status filter asks for them. `meta_learning_phase` with `include_inactive: true` sent no filter, so it never returned them, although its argument text says it does. It now names every status except DELETED.
+
+## ENG-3913: The check for a pixel's own event looks back 28 days (2026-12-27)
+
+- Zoma refuses a new Meta ad set that is optimised for a pixel event the pixel has not reported. The check only saw the last 24 hours, which is what Meta answers without a start time, so an event from two days ago was refused. It now looks back 28 days. The refusal text is the same.
+
+## ENG-3912: A website audience can use any pixel event name (2026-12-27)
+
+- `zoma_audiences_write` CREATE with a `website` source takes event names with spaces, hyphens or non-English letters, such as "Schedule Demo". It used to refuse them, although Meta allows them. The preview shows such a name in quotes.
+- An empty name, one over 100 characters, one with a line break and a value that isn't text are still refused.
+
+## ENG-3910: calendar and Fathom reads say when there is more (2026-12-27)
+
+`google_calendar_list_events`, `google_calendar_list_calendars` and `fathom_get_meetings` answer `has_more: true` when the provider's page token says more exists than was read. Over MCP `total` is then left out, because it isn't known. Google can end a page before `maxResults`, so comparing the count with the limit is not enough. The event and Fathom reads add `more_note`, which says how to see the rest.
+
+## ENG-3911: YouTube Ads reads look up every video (2026-12-27)
+
+`readVideoAssets` stopped at the first 50 different videos of a campaign, so the ad list had empty fields for the rest and `DIAGNOSE` missed a disapproved one. It now reads them in groups of 50. One failed group fails the whole read.
+
+## ENG-3905: a LinkedIn audience estimate without a list is a failed read (2026-12-27)
+
+`linkedin_ads_read` `ESTIMATE_AUDIENCE` goes through `listStep` like the other list reads (ENG-3552), so an answer without `elements` is an error instead of `success: true`.
+
+## ENG-3904: a name that is too long is refused before the preview of a new Google object (2026-12-27)
+
+`google_ads_write` `CREATE` checks the name like a rename does: at most 255 characters for a budget, campaign or ad group, 128 for an asset group (Google's own limits; `nameFits` in `mcp/googleToolkitWrites.ts`).
+
+## ENG-3902: an empty goal or message is refused before Emma starts (2026-12-27)
+
+- `emma_run_marketing_task` made the chat first and only then sent the goal. The chat route refuses `''`, so the answer was "unconfirmed" with an empty chat's id.
+- The route's check is `!userMessage`: text of only spaces passes and starts a real turn, which uses the customer's allowance.
+- Both tools now check their text first (`requireTurnText` in `emmaTurnCall.ts`). Only spaces together with `media_urls` still goes through, because the route needs some text to accept an image.
+
+## ENG-3900: a tool's own default must pass its own checks (2026-12-27)
+
+`list_connected_account_posts` filled in `limit` 10 and then refused it when `include_metrics` was true, because metrics allow at most 5 posts. The default is now 5 with metrics. When one argument lowers the limit of another, test the call that leaves the second one out.
+
+## ENG-3896: two scheduled chat emails ignored the opt-out (2026-12-27)
+
+A schedule's emails about the owner's own runs must take their recipients from `resolveScheduleAlertRecipients` (`controllers/agentModeController.ts`), which knows `emailOptOut`. The email for a run that stopped on a question and the one that asks for variables worked it out themselves and wrote to the owner anyway. The LinkedIn reconnect email still goes to the owner on purpose.
+
+## ENG-3894: LinkedIn's job function facet is `jobFunctions` (2026-12-27)
+
+LinkedIn refuses `urn:li:adTargetingFacet:functions` ("Failed to fully deserialize expression"). The name is `jobFunctions`, and it can only be listed (`q=adTargetingFacet`), not searched by text. `services/linkedInTargetingFacets.ts` holds the wrong names we correct (`functions`, `jobTitles`); it applies to targeting searches, audience estimates and new campaigns, for Emma and Zoma. A raw `targeting_criteria` on a campaign update is still sent as given.
+
+## ENG-3889: a login that can't be checked is a 503, not a dead login (2026-12-27)
+
+- The portal ends the session on any `401` with `code: "session_invalid"`. `authenticateToken` gave that for a failed database read too, so one failed read logged people out.
+- `authenticateToken` now answers `503` when the accounts can't be read. A refused login is still `401 session_invalid`.
+- `getUserFromToken` is unchanged. Its other callers only ask whether somebody is signed in, and "no" is the safe answer there.
+- Sandbox (`eval_*`) logins keep `401` in an outage: `evaluationHttpBoundary` runs first, and `evaluationAccess.test.ts` pins that.
+- On a page load the portal drops the login after any error of `/api/auth/me` (ENG-3890).
+
+## ENG-3888: a landing page that is deployed again loses the error message of its failed attempt (2026-12-27)
+
+- `errorMessage` in `AW-LandingPages` was written on failure and removed only by the auto-heal in `getDeploymentStatus`. A retry that worked left a `deployed` record with a build error, and `get_landing_page` and `list_landing_pages` passed it on.
+- `deployLandingPage` and `addPageToExistingRepo` now remove it when the page becomes `deploying` and again when it becomes `deployed`. The second one matters because the stuck-build janitor can mark a slow build failed while it is still running.
+- The page list heals a stale status in its answer; it now drops the message there too.
+- Records that already have an old message are unchanged. Keep the check from ENG-3886 (`landingWorkflowTools.ts`) for them.
+
+## ENG-3887: publishing or undoing a landing page answers with the page's own domain (2026-12-27)
+
+- `emma_edit_landing_page` returned the raw `*.vercel.app` address after a publish, although the publish route also gives `live_url`, the domain attached to the page. It now returns `live_url`, and the Vercel address only when there is no live one.
+- The undo route (`revert-publish`) names the live address in its message and also returns `live_url`. `deployed_url` is unchanged.
+
+## ENG-3886: emma_create_landing_page no longer answers with the reason of an earlier attempt (2026-12-27)
+
+- The generate call can return a page another call is already building. If that page failed before, its record still has the old `errorMessage`, and the tool gave that as the reason (since ENG-3884). `errorMessage` now counts only when the generate call says the page is `failed`; otherwise the reason is the build error or the deployment status.
+
+## ENG-3884: emma_create_landing_page gives the real reason a page failed (2026-12-27)
+
+- The reason is now the generation's `errorMessage`, else the build error, else the deployment status. Launch readiness (for example missing tracking) is no longer given as the reason, and the error is never empty.
+- `emma_edit_landing_page` marks its two answers for a publish right withdrawn during the call with `isError`.
+
+## ENG-3883: search_leads no longer says "more remain" after the last matching lead (2026-12-27)
+
+- When the limit is reached, `searchLeads` checks the rest of the page it already read. If nothing there matches and there is no further page or list, the answer is "Found N matching lead(s)" without a cursor. No extra read.
+- With a further page or list it still says "more remain" without looking there, so the last page can still be empty for lists of more than 200 leads.
+
+## ENG-3880: an answer with success: false is a failed call for outside agents (2026-12-27)
+
+- Most Emma tools put a refusal only in the text (`{"success": false}`, or only `{"error": "..."}`), so over MCP the call counted as successful. `mcpServerCore.ts` now adds `isError: true` for API key and OAuth callers. The text is the same, and Emma's own calls are unchanged.
+- An answer that asks for a confirmation (`requiresConfirmation`, `requires_confirmation`, `awaitingUserConfirmation`) stays a successful call. A new tool that asks for one with `success: false` must set one of these.
+
+## ENG-3879: an MCP answer with status "failed" is a failed call (2026-12-27)
+
+The plan, schedule, post, article and landing page tools answered some failures
+with `status: "failed"` but without `isError`, so MCP reported a successful
+call. They now set it, through `failed()` in `publishWorkflowTools.ts` and in
+`landingWorkflowTools.ts`. The text of the answers is unchanged.
+
+`emma_review_site` and the `success: false` answers in `apiTools.ts` still don't
+set it.
+
+## ENG-3876: search_leads over MCP can read past the first page (2026-12-27)
+
+- The answer told outside agents to "pass next_cursor to continue", but the tool had no `cursor` input and dropped one that was sent, so every page was the first page again. `cursor` and `search` now reach the search that Emma's own tool uses.
+- A cursor that isn't from an earlier answer for the same list is refused with 400 instead of starting again from the first page.
+
+## ENG-3874: ask_crm reads both ways of writing an accent (2026-12-27)
+
+"É" can be one character or an E followed by an accent character (U+0301), which
+is how macOS writes file names. The two don't compare as equal. Compare text a
+person typed only after `normalize('NFC')` on both sides; `askCrmService.ts` now
+does. Other CRM searches were not checked.
+
+When a phone number in a question is followed by another number ("2125557391 2nd
+floor"), groups are left out from its end until it belongs to a contact.
+
+`ask_crm` reads up to 500 leads. Until now it stopped after the first 200 of
+each list, so a list of 206 lost six even when nothing else was in the CRM. It
+now reads 200 of every list first, then the rest of the big ones.
+
+## ENG-3872: a lead filter without a value no longer matches every lead (2026-12-27)
+
+- `search_leads` answered "Found 3" of 3 leads for `company contains` with the value left out or misspelled, and `delete_leads_by_filter` selected the same leads for deletion. Both now refuse such a filter and say which one it is. `is_empty` and `is_not_empty` need no value, and `equals ""` still finds leads where the field is empty.
+- `delete_leads_by_filter` also refuses an operator it doesn't know instead of saying that no leads matched.
+- Both tools use the same matching code; the delete tool had its own copy.
+- `less_than` and `greater_than` no longer match a lead whose field is empty: "ICP score below 30" found, and would have deleted, every lead without a score. A lead without an engagement count still counts as 0.
+- Both also refuse a value of the wrong kind: an object or a list where one text or number is needed, and for `in` / `not_in` anything but a list with at least one text or number. `not_in []` matched every lead, and `in "Acme"` answered "Found 0".
+- `equals` and `not_equals` tell 0, false and an empty field apart: "ICP score equals 0" found, and would have deleted, every lead without a score. A missing engagement count still equals 0 and a missing ICP match still equals false, because `search_leads` shows them that way.
+
+## ENG-3689: the twin suites have their own Jest config (2026-12-27)
+
+`npm run test:twins` now uses `backend/jest.twins.config.js`: the default config
+without the `@slack/web-api` stand-in, which throws on every call. With it the
+Slack twin suite could not pass from 2026-08-06 on. A stand-in added to
+`jest.config.js` for a service that has a twin suite must be left out of the
+twin config too; `twinsJestConfig.test.ts` checks this for Slack and Stripe.
+
+`npm run test:twins:setup` needs the twin's name (`-- slack` or `-- stripe`),
+because the free Arga plan allows one twin per run.
+
+Checked against a small local stand-in for the twin, not against Arga.
+
+## ENG-3836: ask_crm finds a contact when the name is followed by a question mark (2026-12-26)
+
+- "is anyone at Acme?" answered "No contacts matched the question." for a contact who is in the CRM, because the question mark was searched for too. Punctuation around a word, and a final 's, is now left out. Emails and phone numbers inside a question stay whole.
+- The contact with the exact email or phone number comes first, then contacts who match the word after "at" or "from" (else "with" or "of"), then the one who matches the most words. "is anyone at Acme in marketing?" shows Acme before Marketing Partners, and "is Jane at Acme?" shows Jane even when more than ten people at Acme match.
+- Words such as "customer", "contact", "sales", "today" and "Inc" are not searched for, unless they come directly after "at", "from", "with" or "of", also with "the" between ("a customer of the Sales team"), but not in "some of the leads". "Sales", "deals", "active", "today" and "show" also count directly after "is", "our", "named" or "called" ("is our Sales contact a customer?"). A word of three letters must start a word in the contact's data: "Ben" finds Benjamin, "any" no longer finds Tiffany.
+- A company whose whole name stands in the question is found even when it is made of such words ("is Sales Inc a customer of ours?"). "our" and "ours" are never searched for.
+- A phone number is found with or without its country code: "212 555 9876" finds +1 212 555 9876. When several numbers fit, the one with the fewest added digits comes first.
+- Same code for Emma in chat and for `ask_crm` over MCP.
+
+## ENG-3870: the email of a task run opens only public addresses (2026-12-27)
+
+The email of a task run and the prompt of a task that is run again in a workflow downloaded the run's result files with a plain request. An address in Emma's reply could get into those files when `.amazonaws.com/` was anywhere in it, for example in the query. Now `amazonaws.com` has to be the host, and the three downloads go through `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request, and a file over 20 MB or slower than 30 seconds counts as a failed download.
+
+## ENG-3868: the PDF export only opens public addresses (2026-12-27)
+
+- HTML given to `renderHtmlToPdf` (`POST /api/files/export-pdf`, `convert_to_pdf`) could make Chrome open an address inside our own network, and the answer appeared in the PDF. Chrome now starts behind `utils/publicOnlyProxy.ts`, as the LinkedIn link preview does. The PDF is still made, without the refused part. A `url` that is internal, or redirects to an internal address, still fails with an error.
+- ENG-3869: Chrome behind that proxy gets `--webrtc-ip-handling-policy=disable_non_proxied_udp`, because WebRTC doesn't use the proxy and could send small UDP packets inside our network.
+
+## ENG-3867: book pictures and enrichment pages come from public addresses only (2026-12-27)
+
+The PDF export of a book (cover, and pictures in the text) and lead enrichment (the first two search results) now download through `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request. The export goes on without that picture and the enrichment without that page. A book picture over 40 MB, or slower than 30 seconds, is left out. Enrichment still reads the first 1 MB of a page, but skips a page over 20 MB. An inline picture written as `data:image/png; base64,...`, with a space, is decoded as base64 again.
+
+## ENG-3866: search_leads refuses a filter operator it doesn't know (2026-12-27)
+
+- With an operator such as `eq`, the answer was "Found 0 matching lead(s)", so the agent reported that no such leads exist. The call is now refused and names the operators that work. The same for `filters` that is not a list, which used to return the whole list.
+- A `limit` that isn't a number counts as not given (20 leads). Before, every match came back.
+- Over MCP, `search_leads` now lists the operators.
+
+## ENG-3865: LinkedIn posts open only public addresses (2026-12-27)
+
+The media of a LinkedIn post and the link preview of a post without media downloaded any address with a plain request. Both now go through `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request. A post with such a link is still published, with a title taken from the address. When a page can only be read with the headless browser, the browser is started behind `backend/src/utils/publicOnlyProxy.ts`, which connects to public addresses only, whatever the page does.
+
+## ENG-3863: brand logo and Meta ad picture downloads go through the URL guard (2026-12-27)
+
+The download and the check of a brand logo, and the picture of an ad created from the portal (`/api/meta/create-ad` and `/api/meta/v2`), used a plain request. They now use `fetchCallerImage`: an address that leads into our own network, directly or after a redirect, is refused without a request. `fetchCallerImage` also decodes inline `data:` pictures now, so its callers no longer do that themselves. `/api/meta/create-ad` no longer uploads the error page of a picture that is gone.
+
+## ENG-3859: generate_image over MCP can edit an image (2026-12-27)
+
+- An outside agent that passed `input_images` was asked to confirm, but the tool had no `confirm` input and the route dropped it, so it was asked again without end. `confirm` now goes from the tool through `/api/emma/generate-image` to the existing check. Only `true` counts.
+- The tool said `size` defaults to `auto`; it has always sent `1024x1024`, and now says so.
+
+## ENG-3862: publishing fetches the addresses it is given through the URL guard (2026-12-27)
+
+Publishing and repairing a blog article, the WordPress and Webflow picture steps, a YouTube post and the thumbnail of a LinkedIn link post downloaded any address with a plain request. They now use `backend/src/utils/callerUrlFetch.ts`: an address that leads into our own network, directly or after a redirect, is refused without a request. A YouTube video may be up to 1 GB and take up to 10 minutes to download; there was no limit before.
+
+## ENG-3860: image tools fetch the pictures they are given through the URL guard (2026-12-27)
+
+`generate_image` (`inputImages`, `logo_image`), `remove_c2pa_from_image` and `remove_image_background` downloaded any address with a plain request. An address that leads into our own network, directly or after a redirect, is now refused without a request, and so is a picture over 40 MB. The shared function is `fetchCallerImage` in `backend/src/utils/callerUrlFetch.ts`.
+
+## ENG-3850: a new API key works as soon as it is returned (2026-12-26)
+
+- The first call with a brand-new `aw_` key was sometimes answered 401 "Invalid API key" (4 times on 2026-12-26, all our own scripts). Most likely `KeyHashIndex`, which `validateKey` reads, was not updated yet.
+- `generateKey` now waits until the index shows the key, at most about 2 seconds. If the index stays behind or can't be read, the key is returned as before. Checking a key is unchanged.
+
+## ENG-3846: emma_create_gtm_plan says which phase is wrong (2026-12-26)
+
+- A phase or work item without a title is refused with its place, for example `phases[1]`, in the words the due date check already uses.
+- When a work item is refused, the answer names `phase_id` only if that phase is in the plan or was made by this call. Before, it gave back an unknown ID, and a retry with it failed the same way.
+
+## ENG-3840: emma_create_gtm_plan checks due dates and contacts (2026-12-26)
+
+- The tool stored any text as a due date, and the status report then showed "Invalid Date". A date sent as a number failed with a 500 after the plan was already made.
+- Due dates, contacts, titles and descriptions now go through `workItemBody` in `gtmTools.ts`, the function `manage_gtm_items` uses, before the first request is sent.
+
+## ENG-3839: a failed blog post or marketing task names what was already made (2026-12-26)
+
+- `emma_publish_blog_post` writes the article before it publishes. When the publish request failed, the agent got the error alone and would pay for a second article. The answer now has `preview_url`, `title`, `status: "unconfirmed"` and the reason, and the call still counts as failed.
+- `emma_run_marketing_task` does the same with `task_id` when the turn fails.
+- The outside publish gate still decides from the thrown error whether the same call may be made again. A tool attaches `made` to the error; the registry turns it into the answer.
+
+## ENG-3834: a stranger's HTML needs linear-time reading (2026-12-26)
+
+`emma_review_site` runs for any signed-in caller (and without an account once `MCP_ANONYMOUS_DISCOVERY` is on; it is off in production). It read up to 2 MB of any page with patterns such as `<[^>]+>` and `<h1[^>]*>([\s\S]*?)<\/h1>`.
+When the closing part is missing, each "<" scans to the end of the page: 2.4 s for 80,000 characters, and about 26 squared times that at 2 MB,
+with the event loop blocked. `backend/src/utils/linearHtml.ts` has forward scans that find the same matches. Use it for any HTML we didn't write.
+
+## ENG-3830: a campaign id sent as an ad or ad set id is refused (2026-12-26)
+
+- Meta archives, deletes, copies or updates whatever has the id. `meta_ads_delete` DELETE AD with a campaign's id gave the preview `DELETE AD "<campaign name>"`.
+- `readOwnedMetaNode` now also asks for a field the other two kinds don't have (`objective`, `campaign_id` + `bid_strategy`, `adset_id`). Meta answers "nonexisting field" for another kind, and that counts as not found.
+- An UPDATE asks the same when its target can't be read back. If that read fails too, the preview goes on as before.
+- AD COPY: a top-level `ad_set_id` is now the destination. It was dropped, so the copy landed in the ad's own ad set.
+
+## ENG-3829: emma_review_site counts a signed-in caller by user (2026-12-26)
+
+- The tool put everyone under the limits for callers without an account (5 an hour per address, 200 a day in total), so a signed-in user was refused after five reviews and told to connect an account.
+- A signed-in caller now goes through `CallGuard`, like the other Emma MCP tools: 60 reviews an hour per user, 5 at a time per user, 20 at a time per process. The counts are per server process. The texts are the guard's existing ones.
+- Callers without an account keep the limits and texts of ENG-1034.
+- `CallGuard` moved from `contentTools.ts` to `callGuard.ts` (no imports) and takes an optional number of parallel calls per caller; the other tools stay at one.
+
+## ENG-3831: a database error during the MCP sign-in is a server error (2026-12-26)
+
+- A refresh token that is sent twice within 60 seconds gets new tokens. If saving them failed, the error was swallowed and the whole sign-in was revoked. Now the call fails with a 500 and the client can try again.
+- In `replayGraceSuccessor` (`backend/src/mcp/oauth/oauthService.ts`), `null` means "revoke this sign-in". Never return it for a storage error.
+- `POST /oauth/register` answered a database error with a 400 and the AWS message. It now goes to the app's error handler.
+
+## ENG-3828: a credit note with more than 10 lines takes referral commission back (2026-12-26)
+
+- Stripe sends a credit note with at most 10 lines. A longer one ended as `unsafe: lines_truncated`, so the referrer kept commission on refunded money. `zomaReferralWebhook.ts` now reads the other lines first, as it already did for invoices.
+- If that read fails, the webhook answers 5xx and Stripe sends the event again. The referral program is off (`ZOMA_REFERRAL_ENABLED`).
+
+## ENG-3827: a voided credit note no longer takes referral commission back (2026-12-26)
+
+- Stripe repeats `credit_note.created` with the note's old state. If the note was voided in between, the repeat took the referrer's commission back for good. `onCreditNoteCreated` in `zomaReferralWebhook.ts` now reads the note's current state from Stripe first.
+- One more Stripe read per credit note on a Zoma invoice. If it fails, the webhook answers 5xx and Stripe sends the event again. The referral program is off (`ZOMA_REFERRAL_ENABLED`).
+
+## ENG-3826: LinkedIn Ads reads name ids that aren't in the ad account (2026-12-26)
+
+- For an unknown campaign, campaign group or creative, `linkedin_ads_read` answered as for one with nothing in it. It now looks up the requested ids that have no row (at most 10 per kind) and names those LinkedIn answers 404 for in `<kind>_ids_not_in_account`.
+- A lookup that fails otherwise never fails the read: reporting works on ad accounts LinkedIn hasn't enabled for the app, the lookups may not. Those ids are in `<kind>_ids_not_checked`.
+- Same idea as ENG-3821 (Google, YouTube) and ENG-3822 (X).
+
+## ENG-3823: AgentSuite, a rejection ends earlier approvals of the same task (2026-12-26)
+
+`authorizeTaskAction` took any approval that was still valid, so an approval kept counting after the person rejected a later request for the same task and action class. Now only approvals given after the last rejection count. Nothing calls the gate yet.
+
+## ENG-3822: an X Ads read names a campaign or line item that isn't in the account (2026-12-26)
+
+- X answers a list or stats read for an unknown id like one for an empty campaign: no rows, or metrics that are all null. `x_ads_read` now looks up the requested campaign and line item ids that came back without rows or numbers (`with_deleted=true`, `with_draft=true`), and names the ones X doesn't have in `campaign_ids_not_in_account` / `line_item_ids_not_in_account` and in `note`.
+- One extra X call, only when an id came back empty. If it fails, the read fails. If its list is cut off, nothing is called missing. Stats of promoted posts and funding instruments are not checked.
+
+## ENG-3821: Zoma says when a Google campaign or ad group isn't in the account (2026-12-26)
+
+- Google answers a list for an unknown campaign or ad group with the same empty list as for an empty one. When `google_ads_read` LIST (AD_GROUP, KEYWORD, AD, CAMPAIGN_CONVERSION_GOAL with a campaign) or `youtube_ads_read` (AD_GROUP LIST, AD LIST, REPORT with a campaign) gets no rows, it now asks Google whether the parent exists, and refuses with its name when it doesn't. A YouTube read of another campaign type says which type it is.
+- One extra Google call, only on an empty answer. If that call fails, the read is reported as failed. Emma's tools are unchanged.
+
+## ENG-3816: the catalog delete preview says when not everything was checked (2026-12-26)
+
+- `meta_catalog_delete` named the active campaigns and ad sets it found as if they were all of them, also when it had read only the first 500 of each or the first 100 product sets. The refusal and the preview now say that more can use the catalog, the number of product sets reads "at least 100", and a preview made after a full check no longer confirms a delete made without one.
+- The refusal of `meta_product_set_delete` says the same about ad sets; its preview already did.
+
+## ENG-3813: the Zoma scoreboard counts X and LinkedIn go-lives and pauses as such (2026-12-26)
+
+- X and LinkedIn turn delivery on and off with the actions ACTIVATE and PAUSE. `classifyZomaWrite` now reads them as approve and pause; before, both were counted as an edit. Rows recorded earlier are read the same way.
+- `goLiveApprovalsAwaitingProof` counts only Meta and Google (YouTube included), the platforms the first-ad check can read.
+
+## ENG-3817: editing a Google search ad keeps its pinned headlines (2026-12-26)
+
+- `google_ads_write` AD UPDATE sent all headlines (or descriptions) as plain text, which removed every pinned position, also from texts that stayed. `updateResponsiveSearchAdContent` now reads the ad first and sends the pin of each text that stays.
+- The preview names the pins that stay and those that go with their text. A pin that is missing on read-back is a MISMATCH.
+
+## ENG-3814: from Databricks, promoting a post on a running X line item needs the user's approval (2026-12-26)
+
+- `needsDatabricksApproval` let every X CREATE through, but a `PROMOTED_TWEET` on an ACTIVE line item delivers at once. Now only campaign, line item and ad post creates pass; anything else needs the approval.
+- The arguments don't show the line item's status, so the X preview sets `spend_cannot_rise` when it is PAUSED, and the agent gets the code without the browser step. The preview token is bound to that status.
+
+## ENG-3812: A/B test and lift study creates refuse deleted and archived campaigns (2026-12-26)
+
+- `ads_experiment_abtest_create_test` and `ads_experiment_lift_create_test` now refuse a deleted or archived campaign before the preview and again on the confirm, as `ads_experiment_check_eligibility` already said it can't run. Before, they previewed it like any other.
+
+## ENG-3811: the audience delete preview says when not every ad set was checked (2026-12-26)
+
+- `zoma_audiences_delete` said "No ad sets in this account use it." after the user had accepted a delete without the full check. The preview now repeats that there are too many ad sets to check them all, and a preview made after a full check no longer confirms a delete made without one.
+- `nextCursor` in `metaToolkitPaging.ts` takes the cursor from Meta's next-page link when `cursors` is missing. The audience lists and the A/B test in-use check use it; a next page without any cursor makes an audience list incomplete.
+
+## ENG-3809: the measurement report no longer judges awareness and traffic campaigns on conversions (2026-12-26)
+
+- `measurementFindings` gives no "no conversions" finding and no scale or pause advice for campaigns with a traffic, awareness, engagement or video objective. They stay in the campaign table.
+- The report is still off in production (`ZOMA_MEASUREMENT_REPORTS_ENABLED`).
+
+## ENG-3807: a cancelled Meta A/B test no longer blocks its campaigns (2026-12-26)
+
+- The in-use check for A/B tests and lift studies skips a study with a `canceled_time`. Before, only a past `end_time` ended a study, and Meta keeps the cancellation in its own field.
+- `ads_experiment_list_tests` and the two get tools now return `canceled_time`, so an agent can tell a cancelled test from a running one.
+
+## ENG-1611: list_tasks and list_lead_lists answer in pages (2026-12-26)
+
+- `list_tasks`, `list_lead_lists` and `list_scheduled_chats` always ask for one page: 50 rows by default, 200 at most, answer `{ items, nextCursor }`.
+- The routes (`GET /api/tasks`, `/api/crm/lists`, `/api/agent-mode/scheduled-chats`) still answer the plain array when neither `limit` nor `cursor` is sent. The portal relies on that.
+- `getTasksByUserId` makes three reads per task. A paged route reads the rows with `getTaskRowsByUserId`, cuts the page, then calls `addTaskDetails` on that page only.
+- The rows themselves are still all read on every call, because the cursor is an offset. Bounding that too needs a cursor per org member.
+- An outside agent's answer is nulled past 10,000 values (`publicResponseSanitizer.ts`), so `listPageForCaller` ends its page before that and points `nextCursor` at the first row left out. A page can hold fewer rows than `limit`; only a null `nextCursor` means the end.
+
+## ENG-3803: zoma_usage tells the truth about the plan (2026-12-26)
+
+- When Stripe can't be read, `zoma_usage` says that the plan could not be checked (`check_failed: true`), as `zoma_status` does. Before, a paying customer read "not started".
+- Without a running plan, and during the trial, there is no overage line and `overage_cents` is 0. Stripe doesn't bill usage recorded during a trial.
+- Stripe keeps the last billing period on a cancelled subscription. `usagePeriod` uses a subscription's period only while the plan runs, otherwise the UTC month.
+
+## ENG-3806: the weekly Zoma email counted an expired copy of an ad account as an unread account (2026-12-26)
+
+- One ad account can be saved more than once for a user (an old record, a teammate's shared copy). `getAdsWeeks` in `mcp/zomaWeeklyReport.ts` reads it once, through a copy whose login works.
+- A copy with an expired login now counts as "could not be read" only when no copy of that ad account id works, and once per ad account, not per saved row.
+
+## ENG-3805: the "Next step" block of a Zoma answer starts with a line break (2026-12-26)
+
+- Zoma sends the result and the next step as two text blocks. Hermes joins the blocks of a failed call with nothing between them (`_error_result_text`), so a reconnect link ended in `auth_type=rerequestNext`.
+- `toolResultContent` in `routes/metaToolkit.ts` now starts the second block with a line break. Don't trim it: a client that joins with a line break only shows an empty line.
+
+## ENG-3802: a new A/B test is confirmed only with its campaigns (2026-12-26)
+
+- The read-back of a new A/B test or lift study compared only the names and percentages of the cells. It now also compares the campaigns, and a mismatch names the cells.
+- Meta lists a cell's campaigns as its own list with a default page size, so the read asks for `campaigns.limit(500){id}`.
+- A test fake that returns what was sent hides this kind of gap. Meta answers `campaigns: { data: [{ id }] }`, not the list of ids it was given.
+
+## ENG-3800: Opslane notes: recorded Meta paths have no API version (2026-12-26)
+
+`opslane.yml` now tells Opslane's tester two things about the Meta requests it records: the paths leave out the
+API version, so a check on the version can't be done there, and nested values such as `lookalike_spec` arrive as
+JSON text. Both led to a failure on a correct PR (#4996 in run 3704, #4995 in run 3703). The old note gave an
+example path with a version in it.
+
+## ENG-3798: LinkedIn Ads calls use API version 202609 (2026-12-26)
+
+LinkedIn removes 202603 on 2027-03-16 and does not move old calls to a newer version. All LinkedIn Ads calls now use 202609, which works until 2027-09-15. Before going to 202610 or later, check the creative reads: a creative's content can come back in new fields next to `content.reference`. LinkedIn posting has its own version in `linkedInService.ts`.
+
+## ENG-3797: calls through Meta's library follow META_API_VERSION (2026-12-26)
+
+`facebook-nodejs-business-sdk` 24.0.1 has Graph `v24.0` built in, whose Marketing API ended on 2026-11-10. In production Meta still answered with `facebook-api-version: v24.0` and "You are calling a deprecated version of the Ads API" (2026-12-25). `metaService.initApi` now makes the library use `META_API_VERSION` (default `v25.0`), like every other Meta call, so one setting moves all of them.
+
+## ENG-3791: a new part in the signed Zoma sign-up link needs two deploys (2026-12-26)
+
+`readSignupIntent` refuses any link with a segment it does not know, so a server without the change tells people "This sign-up link has expired". Old and new servers run side by side during a deploy, and links live for an hour, so a rollback has the same effect.
+
+Teach the server to read the new segment first, and add it to links in a later deploy. ENG-3791 does the first half for "who picked Zoma" (`c` plus one letter, accepted and ignored); #4958 does the second.
+
+## ENG-3787: AgentSuite reply claims refuse malformed requests (2026-12-26)
+
+`POST /api/agentsuite/claim` (still off: `SLACK_START_PROVISION_ENABLED`) answers 400 when `channel`, `ts` or `agent` is not text or is blank, or when `ttlMs` is not a number. Send the Slack `ts` as text: as a number it loses its trailing zeros and names another message. Before, a bad `ttlMs` made a claim that never held, and a blank field got no answer.
+
+## ENG-3778: Zoma refuses a true/false argument sent as text (2026-12-26)
+
+Some clients send `confirm: "true"` as text. Every tool read that as "not confirmed" and answered with a new preview each time, so the change was never made and the agent couldn't tell why. The gateway (`mcp/metaToolkitGateway.ts`) now refuses `confirm`, `confirm_in_use`, `update_only` and `include_inactive` when they are anything else than true or false, before anything is read, sent or billed. It doesn't convert the text, so text never confirms a change. `"false"`, `0`, `"0"` and an empty text pass as before: every tool reads them as not set.
+
+## ENG-3782: a LinkedIn exclusion facet given twice lost its first values (2026-12-26)
+
+`resolveTargetingCriteria` (`backend/src/services/linkedInAdsService.ts`) turns the flat `targeting_exclude` list into one map per facet. A second entry with the same facet replaced the first, while the Zoma preview showed both. The values are now merged. The raw `targeting_criteria` form with an `or` list had the same fault. `targeting_include` is different on purpose: each entry is its own condition and all must match, so a repeated facet there stays two conditions.
+
+## ENG-3783: a blank or repeated X targeting keyword passed the check (2026-12-26)
+
+`x_ads_write` LINE_ITEM CREATE (`backend/src/mcp/xAdsToolkitWrites.ts`) checked keywords and removed duplicates before trimming them, so `"  "` went to X as an empty keyword and `"shoes"` plus `" shoes "` as two. Targeting is one batch after the line item is created, so one refused keyword can leave the line item without any targeting. Keywords are now trimmed first. How X answers such a batch was not tried.
+
+## ENG-3780: a wrong expiresAt no longer creates an unusable or endless API key (2026-12-26)
+
+- `POST /api/v1/agent/api-keys` stored any `expiresAt`. Text that isn't a date, a number or a past date gave a key that
+  answered 401 from the first call; `0` and `""` gave a key without an expiry. Now 400, as on the admin route.
+- Both routes use `checkExpiresAt` (`routes/agentApi.ts`). Leaving it out, or `null`, still means no expiry.
+
+## ENG-3779: Zoma's Google and YouTube tracking block no longer names an override it refuses (2026-12-26)
+
+- The tracking check's block message (`googleAdsTrackingPreflight.ts`) is written for Emma. Zoma passes it through
+  `trackingMessageForZoma`, which leaves out the advice only Emma can act on. Emma's message is unchanged.
+
+## ENG-3776: the landing page check connects to the address it checked (2026-12-26)
+
+- `fetchHtmlFollowingRedirects` (`googleAdsTrackingPreflight.ts`) passes the checked address of each hop to `get`, and the
+  Google and Meta checks connect to it. Before, the request looked the address up again and could get another one.
+- `pinnedLookup` in `utils/ssrfGuard.ts` is the axios `lookup` for that; the three copies of it there use it too.
+- `emma/impl/htmlTools.ts`, `services/pdfRenderService.ts` and `routes/crm.ts` still use `assertPublicHostname`.
+
+## ENG-3774: checking a landing page for its tracking tag can't hold up the server (2026-12-26)
+
+- `detectMetaPixels`, `stripInertJavaScript` (`metaTrackingPreflight.ts`) and `detectTrackingSnippets`
+  (`googleAdsTrackingPreflight.ts`) took time that grew with the square of the page's length on unclosed tags,
+  comments and brackets, and on a long line of code. They now grow with the length only.
+- `backend/src/utils/htmlScan.ts` has the shared search functions. Use them instead of `/<tag[\s\S]*?<\/tag>/g`
+  on a page someone else wrote.
+- Similar patterns are still in the CRM, sequences and admin routes that read a customer's page.
+
+## ENG-3770: the sign-in routes answer when a database call fails (2026-12-26)
+
+- `GET /oauth/authorize` and `POST /oauth/authorize/decision` (`backend/src/mcp/oauth/oauthRoutes.ts`) are async, and
+  Express 4 doesn't pass on their errors. One failed DynamoDB call left the browser waiting without an answer. Both now
+  go through `answerFailures`, so the app's error handler answers 500.
+- `getClient` treats a client ID over 200 characters as unknown. DynamoDB fails a read for a key over 2,048 bytes.
+- The same pattern is still in other route files (Smartlead, lemlist, Twilio voice, some admin routes).
+
+## ENG-3769: a new campaign without spend keeps its measurement report schedule for 14 days (2026-12-26)
+
+- The job in `backend/src/mcp/zomaReportSchedule.ts` stopped a schedule as `dormant` at the first report, 7 days after
+  the launch, when there was no spend yet. A campaign that began to spend on day 8 never got its report.
+- Now a schedule launched less than 14 days ago is looked at again a week later. After 14 days without spend it goes
+  dormant, as before.
+- Measurement reports are still off in production (`ZOMA_MEASUREMENT_REPORTS_ENABLED`).
+
+## ENG-3768: one email check that is fast at any length (2026-12-25)
+
+- The usual email pattern (`[^\s@]+@[^\s@]+\.[^\s@]+`) takes seconds on a wrong address of 80,000 characters, and four times as long on twice the length. Node does nothing else in that time. `validateEmail` in `utils/validation.ts` now uses `[^\s@]+@[^\s@][^\s@.]*\.[^\s@]+`, which accepts the same addresses and is fast at any length. Use it for text from a request instead of a new copy of the pattern.
+- The public `POST /api/waitlist` had this problem. The routes for CRM, sequences and admin and the evaluation store had their own copies and now use the shared function (ENG-3766).
+- `/\/+$/` is slow in the same way on a long run of slashes that isn't at the end. `/(?<!\/)\/+$/` isn't.
+
+## ENG-3767: Zoma finds the website behind catalog ads (2026-12-25)
+
+- `creativeLinks` in `mcp/zomaIndustryBenchmark.ts` is now the one list of places Meta keeps an ad's link. It includes `object_story_spec.template_data`, where catalog ads have it. The industry benchmark and the measurement report both use it.
+- The measurement report says an engagement or link clicks campaign has no destination URL only when it could see that. For ads made from an existing post, or when Meta lists no ad, it says the destination could not be checked.
+
+## ENG-3765: catalog health and diagnostics no longer stop at the first page without saying so (2026-12-25)
+
+- `meta_get_dynamic_ads_health` and `meta_get_catalog_data_sources` read every page of a catalog's product sets, feeds, event sources and issues (`readAllPages`). They read only the first 100 of each before, and reported 100 as the total.
+- `meta_get_catalog_diagnostics` still returns 25 issues, or `limit`, and now sets `truncated` with a note when Meta has more, like the other catalog lists.
+
+## ENG-3764: an A/B test or lift study without a start time can be confirmed (2026-12-25)
+
+`ads_experiment_abtest_create_test` and `ads_experiment_lift_create_test` start 24 hours from now when `start_time` is left out. That default was counted again on the confirm. The start time is part of what the `preview_token` is tied to, so every confirm after the preview's own second got `PREVIEW_MISMATCH`.
+
+- The confirm now counts the default from the time of the preview, which the token carries (`previewedAt` in `zomaWriteGuard.ts`). The study starts when the preview said it would.
+- A token with an altered time still doesn't match its signature.
+- A new time-based default in any previewed Zoma tool should use `previewedAt`, or stay out of the fingerprint as the X Ads line item dates do.
+
+## ENG-3763: a very long email address no longer holds up the server (2026-12-25)
+
+The usual email pattern takes seconds on an address of 80,000 characters, and Node does nothing else meanwhile. `isValidEmail` in `routes/leadMagnet.ts` (public, no login) and `normalizeEmail` in `mcp/metaToolkitAudienceSources.ts` now check for 254 characters first. Up to 254 characters nothing changes. The lead-magnet call also answers 400 for an address that is not text.
+
+## Zoma: feed rule delete retired, Meta refuses it (2026-12-26)
+
+Found in the production test after catalogs opened to customers (#4939). `meta_feed_rule_delete` previewed
+fine, but the confirmed `DELETE /{rule id}` always failed: `Accesssing Deprecated Platform API Endpoint -
+GraphProductFeedRuleDelete` (code 100, HTTP 400, v25.0). Same answer on two feeds. Meta's support page and its
+published API spec (facebook-business-sdk-codegen `ProductFeedRule.json`) still list the call, and no changelog
+page we could read mentions the removal, so only a live call shows it.
+
+- The tool is no longer listed, and a client with an old tool list gets a refusal that says why and what works
+  (`zomaUnavailableTools.ts`). Zoma lists 80 tools to a signed-out caller, was 81.
+- `meta_feed_rule_create` says in its description and its preview that the rule cannot be removed later without
+  deleting the whole feed. A rule only acts on its own feed, and deleting the feed works (checked in production).
+- The code stays, as for `ads_library_search`: if Meta restores the call, remove the check in
+  `zomaUnavailableToolMessage` and the warning.
+
+## ENG-3762: an X ad post is measured the way X measures it (2026-12-25)
+
+`x_ads_write` AD_POST CREATE counted code points, so a post with a long tracking link was refused, and one with many emoji or Chinese characters passed the preview and could only fail at X. `xPostLength` in `xAdsToolkitWrites.ts` follows twitter-text config v3: a link is 23, an emoji 2, most other scripts 2 a character. Compared once with the twitter-text 3 package, which is not a dependency. Known differences: a link without `http(s)://` or with a non-Latin host is still counted letter by letter.
+
+## ENG-3761: a responsive search ad's dynamic text counts as the text shown, not the tag (2026-12-25)
+
+`google_ads_write` counted `{KeyWord:default}` letter by letter, so `Buy {KeyWord:Dark Chocolate Bars}` (23 characters when shown) was refused as 33. `searchAdChars` in `googleToolkitWrites.ts` now counts the default text of a keyword, location or customizer tag, and 8 characters for a countdown, as Google documents. Only responsive search ads use it; a tag in any other form still counts in full. Not tried on a live Google account.
+
+## ENG-3758: A product price change is checked before it is called confirmed (2026-12-25)
+
+After `meta_update_product` changed a price, the read-back compared every field except the price, because Meta returns it as text. The answer said "confirmed" even when Meta still showed the old price. It is now `MISMATCH` when the price text didn't change and its digits aren't the price that was sent. Not covered: the price of a new product, because we haven't seen Meta's exact format on a real one.
+
+## ENG-3757: A confirm that doesn't match its preview is recorded with a reason (2026-12-25)
+
+A Zoma confirm that didn't match its preview (`PREVIEW_MISMATCH`) left a failed-call row without a reason. The row now has `preview_token_missing`, `preview_token_invalid`, `preview_token_expired` or `preview_changed` (the arguments or the ad account changed, or the token was copied wrongly). The answer, the billing and the check are the same.
+
+## ENG-3750: One running Performance Max campaign no longer fails the Google serving check for the whole account (2026-12-25)
+
+The serving check (`mode: serving_chain`) looks at the ads of Search campaigns only. In Zoma, one running campaign of another type made the answer for the account a failure, also when a Search campaign was serving. Zoma now answers with the state of the checked campaigns and lists the others in `not_checked` as unknown. It stays a failure when nothing could be checked, or when a campaign couldn't be checked for another reason. Emma's answer is unchanged.
+
+## ENG-3752: a product feed is fetched at the approved hour, and weekly feeds work (2026-12-25)
+
+Zoma called the hour of a feed schedule UTC but sent no time zone, and Meta's default is `America/Los_Angeles`, so a feed was fetched 7 or 8 hours later than approved. `mcp/metaToolkitCatalogFeeds.ts` now sends `timezone: UTC` with the hour. WEEKLY takes `day_of_week`, which Meta requires; DAILY and WEEKLY without an hour are refused before the preview. CONFIRMED now needs Meta's stored schedule to match what was sent: before, only the name (and on an update the URL) was compared. Feeds that were scheduled earlier keep their old time zone until their schedule is changed.
+
+## ENG-3751: a bulk create no longer says to retry creatives that may exist (2026-12-25)
+
+When Meta gave no definite answer for a creative in a BULK_CREATE, the item said to look before retrying, but the summary counted it as failed and said to retry it. `bulkCreateCreatives` in `mcp/metaToolkitCreatives.ts` now counts these items as `unconfirmed`, and the summary and `next_step` say to list the account's creatives first. The status is `UNCONFIRMED` instead of `NONE_CREATED` when nothing else was created. An item that fails after its `video_url` was uploaded now gives the `video_id`, so a retry doesn't upload the file again.
+
+## ENG-3747: a step stopped by Meta's rate limit after an accepted change says so (2026-12-25)
+
+When Meta accepted one creative of a BULK_CREATE and then limited the rest, the other items said "Something happened in setting up the request that triggered an Error". The error thrown in `utils/metaToolkitBackoff.ts` had no `response`, and Meta's SDK then writes its own text. `limitError` now gives it one, with HTTP 429 and Meta's code, so every handler sees a refusal for the rate limit, with the minutes to wait. A request stopped before it is sent no longer says it "may have executed". The same applies to the member upload of a new audience.
+
+## ENG-3650: Two Zoma read failures answer 400 instead of 500 (2026-12-24)
+
+Over plain HTTPS, an A/B test or lift study read that Meta never answers is now refused like the catalog reads: 400 with a next step. `meta_ads_read` with an unknown `entity_type` is a 400 that names the accepted values. Both were a 500 that said not to retry. Failed-call rows and billing are unchanged. An `entity_type` that cannot be read as text, such as `{"toString":1}`, is a 400 on every tool. The type check now runs before the ad account is picked, so a caller with several accounts sees it first.
+
+## ENG-3603: A Databricks approval_code sent beside `args` is used (2026-12-23)
+
+`approval_code` is advertised only to Databricks callers (`databricksToolView`), so the route's check of names beside `args` (ENG-3600) did not know it and dropped it: a spend-raising confirm was refused although the user's code was valid. The check now uses the Databricks view of the tools. The gateway already removes the field for other callers.
+
+## ENG-3558: Zoma's catalog reads no longer say "empty" when Meta's answer can't be read (2026-12-22)
+
+- An answer from Meta without a list was read as an empty list by `meta_list_products`, `meta_list_product_sets`, `meta_list_product_feeds`, `meta_get_catalog_data_sources`, `meta_list_dpa_eligible_catalogs` and `meta_get_suggested_filter`. They now give their existing "Could not read catalogs from Meta" or "Meta could not evaluate this filter" error. A real empty list still means none.
+
+## ENG-3553: Zoma's Page, Instagram and Ad Library reads no longer say "none" when Meta's answer can't be read (2026-12-22)
+
+- An answer from Meta without a list was read as an empty list, so an agent could tell a user they have no Facebook Pages. These reads now give their existing "Could not read from Meta" error (`requireMetaRows`, from ENG-3543).
+
 ## ENG-3749: A paused Performance Max campaign is reported as paused, not as unverifiable (2026-12-25)
 
 The Google Ads serving check (`mode: serving_chain`) looked at the campaign type first, so a paused Performance Max or Display campaign gave "Serving status could not be verified: Unsupported campaign type". `getServingChainStatus` now checks the status, dates and budget of every campaign type first and answers `BLOCKED_BY_CAMPAIGN` or `BLOCKED_BY_BUDGET`. A paused Search campaign without ad groups gets the same answer. A running campaign that isn't Search stays `UNVERIFIED`, because its ads are not checked. Zoma and Emma share this check.

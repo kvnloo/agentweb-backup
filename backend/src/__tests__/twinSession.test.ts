@@ -14,10 +14,14 @@ jest.mock('fs');
 jest.mock('child_process');
 
 import {
+  buildProvisionArgs,
+  DEFAULT_SCENARIO_ID,
   DEFAULT_TWIN_CONFIG_PATH,
   describeTwinSkip,
   getTwin,
   loadTwinConfig,
+  parseProvisionOutput,
+  parseRequestedTwins,
   resetTwinToBaseline,
   resolveArgaBin,
   resolveConfigPath,
@@ -161,6 +165,71 @@ describe('twinSession — reusable-twin config helper (mocked fs + child_process
       const res = resolveTwinSession('slack');
       expect(res.config).toBeNull();
       expect(res.skipReason).toMatch(/no 'slack' twin/);
+    });
+  });
+
+  describe('provisioning', () => {
+    const slackTwin = {
+      base_url: 'https://pub-slack.twin',
+      admin_url: 'https://slack.twin',
+      env_vars: { SLACK_BOT_TOKEN: 'xoxb-seed' },
+    };
+    const ready = { status: 'ready', run_id: 'run_1', proxy_token: 'jwt_xyz' };
+
+    it('reads one twin, or several, from the command line', () => {
+      expect(parseRequestedTwins(['slack'])).toEqual(['slack']);
+      expect(parseRequestedTwins(['slack,stripe'])).toEqual(['slack', 'stripe']);
+      expect(parseRequestedTwins(['stripe', 'stripe'])).toEqual(['stripe']);
+    });
+
+    it('refuses to guess when no twin, or an unknown one, is named', () => {
+      expect(() => parseRequestedTwins([])).toThrow(/No twin named.*test:twins:setup -- slack/);
+      expect(() => parseRequestedTwins(['slak'])).toThrow(/Unknown twin: slak/);
+    });
+
+    it('asks Arga for only the named twin, with the scenario UUID', () => {
+      const args = buildProvisionArgs(['slack'], DEFAULT_SCENARIO_ID, '10');
+      expect(args[args.indexOf('--twins') + 1]).toBe('slack');
+      expect(args[args.indexOf('--scenario-id') + 1]).toBe('e4fb58e1-e5bf-5ef5-9032-35cd675e40f0');
+      expect(args[args.indexOf('--ttl') + 1]).toBe('10');
+    });
+
+    it('accepts a slack-only response', () => {
+      const out = JSON.stringify({ ...ready, twins: { slack: slackTwin } });
+      expect(parseProvisionOutput(out, ['slack'])).toEqual({
+        runId: 'run_1',
+        twins: { slack: VALID_CONFIG.twins.slack },
+      });
+    });
+
+    it('accepts a stripe-only response, which has no admin token', () => {
+      const out = JSON.stringify({
+        status: 'ready',
+        run_id: 'run_1',
+        twins: { stripe: { base_url: 'https://pub-stripe.twin' } },
+      });
+      expect(parseProvisionOutput(out, ['stripe'])).toEqual({
+        runId: 'run_1',
+        twins: { stripe: { baseUrl: 'https://pub-stripe.twin' } },
+      });
+    });
+
+    it('fails when the session is not ready or a requested twin is missing', () => {
+      expect(() => parseProvisionOutput('{"status":"failed"}', ['slack'])).toThrow(/not ready/);
+      const out = JSON.stringify({ ...ready, twins: { slack: slackTwin } });
+      expect(() => parseProvisionOutput(out, ['slack', 'stripe'])).toThrow(/missing stripe twin/);
+    });
+
+    it('names a missing slack field without printing the tokens', () => {
+      const out = JSON.stringify({ ...ready, twins: { slack: { ...slackTwin, admin_url: '' } } });
+      let message = '';
+      try {
+        parseProvisionOutput(out, ['slack']);
+      } catch (err) {
+        message = (err as Error).message;
+      }
+      expect(message).toContain('admin_url');
+      expect(message).not.toMatch(/xoxb-seed|jwt_xyz/);
     });
   });
 
