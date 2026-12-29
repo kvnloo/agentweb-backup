@@ -38,7 +38,7 @@ describe('ENG-3968 a list reads a null argument as not given', () => {
 
 const ALL_NULL: Record<string, any> = {
   CAMPAIGN: { status: null, daily_budget: null, lifetime_budget: null, budget_amount: null, bid_strategy: null, spend_cap: null, name: null },
-  AD_SET: { status: null, daily_budget: null, lifetime_budget: null, bid_amount: null, bid_strategy: null, targeting: null, start_time: null, end_time: null, name: null },
+  AD_SET: { status: null, daily_budget: null, lifetime_budget: null, bid_amount: null, bid_strategy: null, targeting: null, start_time: null, name: null },
   AD: { status: null, creative_id: null, name: null },
 };
 const ID: Record<string, any> = { CAMPAIGN: { campaign_id: '5' }, AD_SET: { ad_set_id: '5' }, AD: { ad_id: '5' } };
@@ -96,6 +96,13 @@ describe('ENG-3968 a Meta edit reads a null setting as not given', () => {
     const empty = await edit({});
     expect(empty).toContain('UPDATE via the Meta Toolkit can change only:');
     expect(await edit(ALL_NULL[entity])).toBe(empty);
+  });
+
+  it.each<[string, any, string]>([
+    ['CAMPAIGN', { name: 'New', daily_budegt: null }, 'Not allowed: daily_budegt.'],
+    ['AD_SET', { name: 'New', end_time: null }, 'end_time must be an ISO 8601 date-time'],
+  ])('%s %j is still refused, not dropped without a word', async (entity, params, text) => {
+    await expect(apply(entity, params)).rejects.toThrow(text);
   });
 
   it('a null inside a targeting spec is sent as it is', async () => {
