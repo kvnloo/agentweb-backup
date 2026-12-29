@@ -1,3 +1,12 @@
+## ENG-3974: after Approve on Databricks, the user sees the result even if saving it fails (2026-12-29)
+
+- When the user clicks Approve, Zoma makes the change and then saves the result for the agent. A failed save showed the user a general error page although the change was made. Now Zoma tries the save three times, logs the failure and shows the real result (`zomaApprovalExecution.ts`).
+- Still open: if all three tries fail, the agent keeps hearing that Zoma is making the change now. Another answer needs a new text.
+
+## ENG-3973: a Google keyword without the negative field needs the approval on Databricks (2026-12-29)
+
+- From Databricks, removing a keyword now needs the user's approval when Google's answer has no `negative` field, or one that isn't true or false. Before, such a keyword counted as a normal one and the agent got the code (`mapGoogleReadRow` in `googleToolkitWrites.ts`; the ENG-3969 test handed over an already read keyword and missed it).
+
 ## ENG-3972: null for an unused setting no longer gets a Google, YouTube, X or LinkedIn change refused (2026-12-29)
 
 - The four gateways drop a top-level `null` for a setting the tool has before a change is checked (`withoutNullSettings` in `zomaWriteGuard.ts`). The preview, the token and the request are the same as without that setting.
