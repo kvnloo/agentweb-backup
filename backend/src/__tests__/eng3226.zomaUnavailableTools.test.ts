@@ -127,6 +127,11 @@ describe('ENG-3226 the next step after the refusal is a dead end for retries, no
     }
   });
 
+  it('feed rule delete: says the rule stays, and offers deleting the feed only if the user asks', () => {
+    const step = zomaNextStep('meta_feed_rule_delete', {}, { success: false, message: zomaUnavailableToolMessage('meta_feed_rule_delete', true) }, {}) ?? '';
+    expect(step).toMatch(/^Tell the user this rule cannot be removed on its own, and do not retry\. Only if they ask for it, preview meta_product_feed_delete/);
+  });
+
   it('a message that only quotes the phrase (e.g. an echoed field name) keeps its normal next step', () => {
     for (const message of [
       'Unsupported campaign field(s): not available in Zoma yet. Supported fields: id, name.',

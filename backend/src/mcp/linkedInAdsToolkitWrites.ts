@@ -40,6 +40,7 @@ import { getJwtSecret } from '../config/jwt';
 import { buildUtmSpec, mergeUtmIntoUrl } from '../utils/adUtm';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import * as linkedInAdsService from '../services/linkedInAdsService';
+import { targetingRefusal } from '../services/linkedInTargetingFacets';
 import { formatMicros, googleSpendCeilingPolicyFromEnv, majorToMicros } from './googleToolkitWrites';
 import {
   assertLinkedInAdsToolkitCall, LINKEDIN_ADS_WRITE_TOOL, LINKEDIN_CAMPAIGN_TYPES, LINKEDIN_COST_TYPES, LINKEDIN_OBJECTIVE_TYPES,
@@ -446,6 +447,8 @@ export function validateLinkedInAdsWriteShape(rawArgs: any, currency: string): V
       if (end !== undefined && end <= start) throw new MetaToolkitRefusal('end_time must be after start_time.');
       const include = validateTargetingClauses(a.targeting_include, 'targeting_include', { required: true });
       const exclude = validateTargetingClauses(a.targeting_exclude, 'targeting_exclude', { required: false });
+      const refusal = targetingRefusal(include!.map((clause) => clause.facet_urn), (exclude ?? []).map((clause) => clause.facet_urn));
+      if (refusal) throw new MetaToolkitRefusal(refusal);
       const params: Record<string, any> = {
         name, status: 'DRAFT', type, objective_type: objective, cost_type: costType,
         unit_cost_amount: unit.amount, unit_cost_currency: cur,
@@ -724,6 +727,8 @@ export async function executeLinkedInAdsWrite(
       if (v.kind === 'campaign') {
         const cp = priorState as any;
         if (v.newStartMs !== undefined) {
+          // ENG-3901: the stored end is sent along with the new start.
+          if (typeof cp.end === 'number' && cp.end <= v.newStartMs) throw new MetaToolkitRefusal('end_time must be after start_time.');
           v.params.run_schedule_start = v.newStartMs;
           if (cp.end !== undefined) v.params.run_schedule_end = cp.end;
           lines.push(`New start ${iso(v.newStartMs)}${cp.end !== undefined ? ` (end ${iso(cp.end)} kept)` : ''}.`);
@@ -788,6 +793,7 @@ export async function executeLinkedInAdsWrite(
       if (v.newStartMs !== undefined) {
         // LinkedIn replaces the whole schedule object, so the stored end is carried over unless a new one is given.
         const end = v.newEndMs ?? (typeof p.end === 'number' ? p.end : undefined);
+        if (end !== undefined && end <= v.newStartMs) throw new MetaToolkitRefusal('end_time must be after start_time.');
         v.params.run_schedule_start = v.newStartMs;
         if (end !== undefined) { v.params.run_schedule_end = end; v.expect.push({ path: 'runSchedule.end', value: end, as: 'number' }); }
         lines.push(`Schedule: starts ${iso(v.newStartMs)}${end !== undefined ? `, ends ${iso(end)}` : ', no end date'}.`);

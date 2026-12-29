@@ -76,7 +76,7 @@ describe('Portal CRUD Tools (API-wrapping)', () => {
       const result = await mcpToolRegistry.execute('list_tasks', {}, context);
 
       expect(mockMcpFetch).toHaveBeenCalledWith({
-        method: 'GET', path: '/api/tasks',
+        method: 'GET', path: '/api/tasks', queryParams: { limit: '50' },
         context: { userId: USER_ID, agentUserId: USER_ID }
       });
       expect(result.content[0].text).toContain(TASK_ID);

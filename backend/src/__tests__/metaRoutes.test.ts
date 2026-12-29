@@ -5,6 +5,7 @@ import express from 'express';
 // using jest.mock
 
 // Mock dependencies
+jest.mock('../utils/callerUrlFetch', () => require('./helpers/callerUrlFetchAxiosBridge').callerImageViaFetchMock());
 jest.mock('../middleware/auth', () => ({
   authenticateToken: (req: any, res: any, next: any) => {
     req.user = { userId: 'user123' };

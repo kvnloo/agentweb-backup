@@ -47,15 +47,25 @@ export function claimKey(channel: string, ts: string): string {
   return `${channel}:${ts}`;
 }
 
+/** ENG-3787: a claim that cannot be read is refused, so it never counts as nobody's or as everybody's. */
+export class InvalidClaimError extends Error {}
+
+/** Text only: a Slack ts sent as a number loses its trailing zeros and would name another message. */
+const requiredText = (value: unknown): string => {
+  const text = typeof value === "string" ? value.trim() : "";
+  if (!text) throw new InvalidClaimError("channel, ts and agent are required and must be text");
+  return text;
+};
+
 export async function claimReply(
-  input: { channel: string; ts: string; agent: string; ttlMs?: number },
+  input: { channel: string; ts: string; agent: string; ttlMs?: number | null },
   store: ClaimStore,
   now: number = Date.now(),
 ): Promise<ClaimResult> {
-  const channel = String(input.channel ?? "").trim();
-  const ts = String(input.ts ?? "").trim();
-  const agent = String(input.agent ?? "").trim().toLowerCase();
-  if (!channel || !ts || !agent) throw new Error("channel, ts and agent are required");
+  const channel = requiredText(input.channel);
+  const ts = requiredText(input.ts);
+  const agent = requiredText(input.agent).toLowerCase();
+  if (input.ttlMs != null && !Number.isFinite(input.ttlMs)) throw new InvalidClaimError("ttlMs must be a number of milliseconds");
   const ttl = Math.min(Math.max(input.ttlMs ?? DEFAULT_CLAIM_TTL_MS, 1_000), 60 * 60 * 1000);
   const key = claimKey(channel, ts);
   const existing = await store.get(key);

@@ -33,6 +33,7 @@ import { normalizeLinkedInUrl } from "./enrichmentGroups";
 import { isLinkedInPlaceholderName } from "../utils/anonymizedLinkedInLead";
 import { isConditionalFailure } from "./voice/setupWrites";
 import { LEAD_SUBMISSION_CLAIM_PARTITION } from "./leadSubmissionIdempotency";
+import { deleteGroupEmailRecords, GROUP_EMAIL_PARTITION_PREFIX } from "./groupEmailPendingBatchService";
 import { MAX_ATOMIC_RUN_RESULT_REMOVALS, isDynamoItemSizeError, trimListToItemBudget } from "../utils/dynamoItemBudget";
 import { readScheduleProvenance } from "../utils/scheduleProvenance";
 
@@ -2906,7 +2907,8 @@ export const taskDb = {
     }
   },
 
-  async getTasksByUserId(userId: string) {
+  /** Every task row of the user, without the per-task reads of addTaskDetails. */
+  async getTaskRowsByUserId(userId: string): Promise<any[]> {
     try {
       const params = {
         TableName: `${TABLE_PREFIX}AW-Tasks`,
@@ -2942,8 +2944,16 @@ export const taskDb = {
         lastEvaluatedKey = result.LastEvaluatedKey;
       } while (lastEvaluatedKey);
 
-      // Get latest execution, schedules and subscribers for each task
-      const tasksWithDetails = await Promise.all(
+      return tasks;
+    } catch (error) {
+      return handleDynamoDbError(error, "getTaskRowsByUserId");
+    }
+  },
+
+  /** Adds the latest execution and the schedule and subscriber counts: three reads per task, so page the rows first (ENG-1611). */
+  async addTaskDetails(tasks: any[]): Promise<any[]> {
+    try {
+      return await Promise.all(
         tasks.map(async (task) => {
           const [executions, schedules, subscribers] = await Promise.all([
             this.getTaskExecutions(task.taskId),
@@ -2965,11 +2975,13 @@ export const taskDb = {
           };
         })
       );
-
-      return tasksWithDetails;
     } catch (error) {
-      handleDynamoDbError(error, "getTasksByUserId");
+      return handleDynamoDbError(error, "addTaskDetails");
     }
+  },
+
+  async getTasksByUserId(userId: string) {
+    return this.addTaskDetails(await this.getTaskRowsByUserId(userId));
   },
 
   async getTaskById(taskId: string) {
@@ -3356,8 +3368,9 @@ export const taskDb = {
         // ENG-2837: exclude the lead-submission claim partition server-side — claims are not
         // configs, and an unbounded set of them must not be loaded into analytics memory.
         this.scanAllItems(`${TABLE_PREFIX}AW-Configs`, {
-          FilterExpression: "userId <> :leadSubmissionClaimPartition",
-          ExpressionAttributeValues: { ":leadSubmissionClaimPartition": LEAD_SUBMISSION_CLAIM_PARTITION },
+          // ENG-3551: nor the group email records, for the same reason.
+          FilterExpression: "userId <> :leadSubmissionClaimPartition AND NOT begins_with(userId, :groupEmailPartitions)",
+          ExpressionAttributeValues: { ":leadSubmissionClaimPartition": LEAD_SUBMISSION_CLAIM_PARTITION, ":groupEmailPartitions": GROUP_EMAIL_PARTITION_PREFIX },
         }),
         this.scanAllItems(`${TABLE_PREFIX}AW-Workflows`),
         this.scanAllItems(`${TABLE_PREFIX}AW-WorkflowExecutions`),
@@ -6894,6 +6907,8 @@ export const crmDb = {
 
       await dynamodb.delete(params).promise();
       ingestListCache.invalidate(listId);
+      // ENG-3551: the list's group email records. The list is gone either way: a failure here only leaves items nobody reads.
+      await deleteGroupEmailRecords(listId).catch((err) => console.error("[deleteLeadList] could not delete the group email records:", { listId, error: err?.message }));
       return { success: true };
     } catch (error) {
       handleDynamoDbError(error, "deleteLeadList");

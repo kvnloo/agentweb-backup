@@ -24,13 +24,14 @@ import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '..
 import type { LifecycleEntity, MetaCopyOptions, MetaGraphContext, MetaNodeState } from '../services/agentMode/metaToolkitLifecycleGraph';
 import { isMetaOutcomeUnknown, unansweredChangeReason } from '../utils/metaErrorDetail';
 import { redactMetaToken } from '../utils/metaReadErrorClass';
+import { metaToolkitLimit } from '../utils/metaToolkitBackoff';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { assertAdsManagementGranted } from './metaToolkitWrites';
 import { LIFECYCLE_WRITE_ACTIONS } from './metaToolkitWriteSurface';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
-  consumePreviewToken, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
+  consumeToken, previewFingerprint, previewResponse, previewTokenMatches, type WriteVerification,
 } from './zomaWriteGuard';
 
 type LifecycleAction = (typeof LIFECYCLE_WRITE_ACTIONS)[number];
@@ -38,7 +39,7 @@ type LifecycleAction = (typeof LIFECYCLE_WRITE_ACTIONS)[number];
 export interface MetaToolkitLifecycleDeps {
   assertReady: (userId: string) => Promise<void>;
   listAccounts: (userId: string) => Promise<ConnectedAccount[]>;
-  /** Ownership-scoped read; null = missing or not in this ad account. */
+  /** Ownership-scoped read; null = missing, not in this ad account, or another kind of object. */
   readNode: (userId: string, accountId: string, entity: LifecycleEntity, id: string) => Promise<MetaNodeState | null>;
   /** Spend over at least the last 24 hours, major units of the account currency. */
   recentSpend: (userId: string, accountId: string, entity: LifecycleEntity, id: string) => Promise<number>;
@@ -94,10 +95,15 @@ async function metaWriter(userId: string, accountId: string) {
   return { metaService, ctx };
 }
 
+/** The campaign, ad set or ad with this id in this ad account; null = there is none of that kind. */
+export async function readMetaEntity(userId: string, accountId: string, entity: LifecycleEntity, id: string): Promise<MetaNodeState | null> {
+  return (await graph()).readOwnedMetaNode(await graphContext(userId, accountId), entity, id);
+}
+
 const defaultDeps: MetaToolkitLifecycleDeps = {
   assertReady: (userId) => assertZomaWriteReady(userId),
   listAccounts: getAccountsByUserIdIncludingOrgShared,
-  readNode: async (userId, accountId, _entity, id) => (await graph()).readOwnedMetaNode(await graphContext(userId, accountId), id),
+  readNode: readMetaEntity,
   recentSpend: async (userId, accountId, _entity, id) => (await graph()).readMetaRecentSpend(await graphContext(userId, accountId), id, Date.now()),
   // metaService's writers re-verify ownership inside the write itself (ENG-1724).
   archive: async (userId, accountId, entity, id) => {
@@ -142,6 +148,10 @@ function validateShape(entity: LifecycleEntity, action: LifecycleAction, args: a
   // its own campaign instead of the one the user named.
   if (action === 'COPY' && entity === 'AD_SET' && params.campaign_id === undefined && args.campaign_id !== undefined) {
     params.campaign_id = typeof args.campaign_id === 'number' ? String(args.campaign_id) : args.campaign_id;
+  }
+  // ENG-3830: the same for an AD, whose destination is an ad set.
+  if (action === 'COPY' && entity === 'AD' && params.adset_id === undefined && args.ad_set_id !== undefined) {
+    params.adset_id = typeof args.ad_set_id === 'number' ? String(args.ad_set_id) : args.ad_set_id;
   }
   const keys = Object.keys(params).filter((k) => params[k] !== undefined);
   const allowed = action === 'COPY' ? COPY_PARAMS[entity] : [];
@@ -220,10 +230,15 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
   const now = deps.now();
   const secret = deps.secret();
   const spendLine = spend === null ? '' : `Spend in the last 24 hours: ${spend.toFixed(2)} (account currency).`;
+  // ENG-3595: an archived object can only be renamed or deleted, so archiving is as final as deleting.
+  // https://developers.facebook.com/docs/marketing-api/best-practices/storing_adobjects
+  // effective_status covers an ad set or ad whose parent is archived or deleted: pausing can't keep it usable either.
+  const final = [node.status, node.effective_status].some((s) => s === 'ARCHIVED' || s === 'DELETED');
+  const pauseInstead = final ? '' : ` If the user may want to run it again, ${node.status === 'PAUSED' ? 'leave it paused' : 'pause it'} instead.`;
   const previewText = [
     'PREVIEW — nothing has changed yet.',
-    action === 'ARCHIVE' ? `Archive ${describe(entity, node)}. Delivery stops; Meta keeps it and its history (it can no longer be edited, only viewed).` : '',
-    action === 'DELETE' ? `DELETE ${describe(entity, node)}. This cannot be undone: it stops delivery and can never run again. Archive instead if the user may want it back.` : '',
+    action === 'ARCHIVE' ? `Archive ${describe(entity, node)}. This cannot be undone: it stops delivery and can never run again. Meta keeps it and its history.${pauseInstead}` : '',
+    action === 'DELETE' ? `DELETE ${describe(entity, node)}. This cannot be undone: it stops delivery and can never run again.${pauseInstead}` : '',
     action === 'COPY'
       ? `Copy ${describe(entity, node)}${destination ? ` into ${opts.campaign_id ? 'campaign' : 'ad set'} ${destination.name ? `"${destination.name}" ` : ''}(id ${destination.id})` : ''}${opts.deep_copy ? ', including its ad sets and ads' : ''}.`
       : '',
@@ -254,7 +269,7 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
       note: 'The confirmation did not match a current preview (missing, expired, or the arguments or Meta state changed). Nothing was sent. Show this new preview and get approval again.',
     };
   }
-  if (!consumePreviewToken(deps.consumedTokens, previewToken, now)) {
+  if (!(await consumeToken(deps.consumedTokens, previewToken, now))) {
     throw new MetaToolkitRefusal('This preview_token was already used. Run a new preview for another change.');
   }
 
@@ -284,8 +299,10 @@ export async function executeMetaToolkitLifecycle(userId: string, rawArgs: any, 
       readFailed = true;
     }
   }
-  // Meta refused it, or the read-back shows nothing changed: a definite failure.
-  const unchanged = action === 'COPY' ? !readId && metaRefused : !!readBack && readBack.status === node.status;
+  // Meta refused it, or the read-back shows nothing changed: a definite failure. The rate limit that refuses an ARCHIVE or
+  // DELETE also stops the read-back, so there the refusal is the evidence (ENG-3674).
+  const unchanged = action === 'COPY' ? !readId && metaRefused
+    : readBack ? readBack.status === node.status : metaRefused && !!metaToolkitLimit();
   if (applyError && unchanged) {
     return { status: 'FAILED', success: false, message: `Meta refused the ${action}: ${applyError}. Nothing was changed.`, ...reason };
   }

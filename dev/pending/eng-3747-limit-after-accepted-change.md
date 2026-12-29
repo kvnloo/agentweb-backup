@@ -1,3 +1,0 @@
-## ENG-3747: a step stopped by Meta's rate limit after an accepted change says so (2026-12-25)
-
-When Meta accepted one creative of a BULK_CREATE and then limited the rest, the other items said "Something happened in setting up the request that triggered an Error". The error thrown in `utils/metaToolkitBackoff.ts` had no `response`, and Meta's SDK then writes its own text. `limitError` now gives it one, with HTTP 429 and Meta's code, so every handler sees a refusal for the rate limit, with the minutes to wait. A request stopped before it is sent no longer says it "may have executed". The same applies to the member upload of a new audience.

@@ -16,6 +16,7 @@
  * Transport, clock and sleep are injectable; nothing here reads secrets or storage.
  */
 import { buildOAuth1Header, type OAuth1Credentials } from '../utils/oauth1';
+import { redactCredentials } from '../utils/redactCredentials';
 import { XAdsApiError } from './xAdsClient';
 
 export const X_MEDIA_UPLOAD_BASE = 'https://api.x.com/2/media/upload';
@@ -136,11 +137,12 @@ async function call(opts: XMediaUploadOptions, method: 'GET' | 'POST', url: stri
     throw new XAdsApiError(`X media upload: the response was cut off (${error instanceof Error ? error.message : String(error)})`, 0);
   }
   if (res.status < 200 || res.status >= 300) {
-    let detail = text.slice(0, 200);
+    const clean = (s: string) => redactCredentials(s, Object.values(opts.credentials)); // ENG-3449: before it is shortened
+    let detail = clean(text).slice(0, 200);
     try {
       const parsed = JSON.parse(text);
       const first = parsed?.errors?.[0];
-      detail = String(first?.message ?? first?.detail ?? parsed?.detail ?? parsed?.title ?? detail);
+      detail = clean(String(first?.message ?? first?.detail ?? parsed?.detail ?? parsed?.title ?? detail));
     } catch {
       /* not JSON */
     }

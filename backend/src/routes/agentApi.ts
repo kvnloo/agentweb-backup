@@ -47,6 +47,13 @@ export function checkRateLimitPerMin(value: unknown): { ok: true; value: number 
   return { ok: true, value };
 }
 
+/** `undefined` or `null` means "no expiry"; anything else must be a date in the future, as text. A key with any other value never works (ENG-3780). */
+export function checkExpiresAt(value: unknown): { ok: true; value: string | undefined } | { ok: false; error: string } {
+  if (value === undefined || value === null) return { ok: true, value: undefined };
+  if (typeof value !== "string" || !(Date.parse(value) > Date.now())) return { ok: false, error: "expiresAt must be a future ISO date" };
+  return { ok: true, value };
+}
+
 const router = Router();
 
 // ─── Key Management (JWT auth - for logged-in users) ───
@@ -67,6 +74,10 @@ router.post(
       const rate = checkRateLimitPerMin(rateLimitPerMin);
       if (!rate.ok) {
         return res.status(400).json({ error: rate.error });
+      }
+      const expiry = checkExpiresAt(expiresAt);
+      if (!expiry.ok) {
+        return res.status(400).json({ error: expiry.error });
       }
 
       // Scopes are a closed set: an unknown string would be stored verbatim and
@@ -164,8 +175,8 @@ router.post(
 
       const keyScopes = scopes === undefined ? undefined : Array.from(new Set<string>(scopes));
       const { rawKey, keyRecord } = provenance
-        ? await agentApiKeyService.generateKey(authReq.user.userId, keyName, keyScopes, rate.value, expiresAt, provenance)
-        : await agentApiKeyService.generateKey(authReq.user.userId, keyName, keyScopes, rate.value, expiresAt);
+        ? await agentApiKeyService.generateKey(authReq.user.userId, keyName, keyScopes, rate.value, expiry.value, provenance)
+        : await agentApiKeyService.generateKey(authReq.user.userId, keyName, keyScopes, rate.value, expiry.value);
 
       // Knowledge-scoped keys are not minted for Zoma. Only pass the DB identifier, never the credential.
       if (!requestedKnowledgeScope && !authReq.delegateInfo?.isDelegated &&

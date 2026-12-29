@@ -21,7 +21,7 @@ import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDet
 import { redactMetaToken } from '../utils/metaReadErrorClass';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { readAllPages, readForEach } from './metaToolkitPaging';
-import { readBusinessCatalogs } from './metaToolkitCatalogs';
+import { DIAGNOSTIC_FIELDS, readBusinessCatalogs } from './metaToolkitCatalogs';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
 import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewResponse, previewTokenMatches,
@@ -243,14 +243,12 @@ export async function runMetaEventSourceTool(
   const pixelState = async (pixel: any, now: number): Promise<{ state: FiringState; events_last_24h: number | null }> => {
     const base = firingState(pixel, now);
     if (base !== 'NOT_FIRING' && base !== 'NEVER_FIRED') return { state: base, events_last_24h: null };
-    let events: number | null = null;
-    try {
-      events = countEvents(await deps.readGraph(userId, accountId, `${String(pixel?.id)}/stats`, {
-        aggregation: 'event', start_time: String(Math.floor((now - STALE_FIRE_MS) / 1000)),
-      }));
-    } catch {
-      events = null;
-    }
+    const readEvents = async () => countEvents(await deps.readGraph(userId, accountId, `${String(pixel?.id)}/stats`, {
+      aggregation: 'event', start_time: String(Math.floor((now - STALE_FIRE_MS) / 1000)),
+    }));
+    let events = await readEvents().catch(() => null);
+    // ENG-3920: Meta sometimes answers 200 with no events although there were some, so an empty answer is read once more.
+    if (events === 0) events = await readEvents().catch(() => 0);
     return { state: events !== null && events > 0 ? 'ACTIVE' : base, events_last_24h: events };
   };
   const connected = async (catalogId: string) => list(await readAllPages(read, `${catalogId}/external_event_sources`, { fields: EVENT_SOURCE_FIELDS, limit: '100' }))
@@ -328,13 +326,15 @@ export async function runMetaEventSourceTool(
       const catalogId = ownedCatalog(args.catalog_id);
       const [sources, pixels, diagnostics] = await Promise.all([
         connected(catalogId), accountPixels(),
-        read(`${catalogId}/diagnostics`, { fields: 'type,severity,title,diagnostics,number_of_affected_items,call_to_action', limit: '100' }),
+        read(`${catalogId}/diagnostics`, { fields: DIAGNOSTIC_FIELDS, limit: '100' }),
       ]);
       const now = deps.now();
       const recommendations: Array<{ type: string; severity: string; message: string; pixel_id?: string }> = [];
       if (sources.length === 0) {
-        // Bounded: one stats read per stale pixel, for at most 20 pixels.
-        const states = await Promise.all([...pixels.values()].slice(0, 20).map(async (p) => ({ p, s: (await pixelState(p, now)).state })));
+        // Bounded: one stats read per stale pixel, for at most 20 pixels: those that fired last (ENG-3971), so an active one is not cut off.
+        const firedAt = (p: any) => parseFiredTime(p?.last_fired_time) || 0;
+        const newest = [...pixels.values()].filter((p) => p?.is_unavailable !== true).sort((a, b) => firedAt(b) - firedAt(a)).slice(0, 20);
+        const states = await Promise.all(newest.map(async (p) => ({ p, s: (await pixelState(p, now)).state })));
         const candidates = states.filter(({ s }) => s === 'ACTIVE').map(({ p }) => String(p.id));
         recommendations.push({
           type: 'NO_EVENT_SOURCE', severity: 'MUST_FIX',

@@ -29,6 +29,7 @@ import { getJwtSecret } from '../config/jwt';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
 import { readBusinessCatalogs } from './metaToolkitCatalogs';
+import { hasRowsAfter } from './metaToolkitPaging';
 import { targetingApplied } from './metaToolkitWrites';
 import { CONFIRM_PROPS, guardedCatalogChange, noCatalogChange, PREVIEW_HEADER, shown, shownPrice, TWO_CALLS } from './metaCatalogGuard';
 import { defaultConsumedTokenStore, type ConsumedTokens, stableStringify, type WriteVerification } from './zomaWriteGuard';
@@ -64,7 +65,7 @@ const AVAILABILITY = ['in stock', 'out of stock', 'preorder', 'available for ord
 const CONDITION = ['new', 'refurbished', 'used'];
 const PRODUCT_FIELDS = ['retailer_id', 'name', 'description', 'price', 'currency', 'availability', 'condition', 'url', 'image_url', 'brand'] as const;
 const PRODUCT_REQUIRED = ['retailer_id', 'name', 'price', 'currency', 'url', 'image_url'];
-/** Fields compared on read-back. price is reformatted by Meta and image_url is re-hosted, so they are not. */
+/** Fields compared on read-back. image_url is re-hosted by Meta, so it is not; price is reformatted, see priceStillOld. */
 const PRODUCT_VERIFIED = ['retailer_id', 'name', 'description', 'availability', 'condition', 'url', 'brand', 'currency'];
 const PRODUCT_READ_FIELDS = 'id,retailer_id,name,description,price,currency,availability,condition,url,image_url,brand,product_catalog{id}';
 const SET_READ_FIELDS = 'id,name,filter,product_count,product_catalog{id}';
@@ -324,6 +325,17 @@ function verifyProduct(sent: Record<string, string>, got: any, catalogId: string
   return 'CONFIRMED';
 }
 
+/**
+ * Whether Meta still shows the old price after a change to another one. Meta returns the price as text in a format we don't
+ * rely on ($12.99), so only an unchanged text counts, and not when its digits are the price that was sent.
+ */
+function priceStillOld(sent: Record<string, string>, before: any, got: any): boolean {
+  if (sent.price === undefined || typeof got?.price !== 'string' || got.price !== before?.price) return false;
+  if (sent.currency !== undefined && sent.currency !== before?.currency) return false;
+  const digits = Number(got.price.replace(/\D/g, ''));
+  return digits !== Number(sent.price) && digits * 100 !== Number(sent.price);
+}
+
 function verifySet(sent: Record<string, string>, got: any, catalogId: string): WriteVerification {
   if (!got) return 'UNCONFIRMED';
   if (got.product_catalog?.id !== undefined && String(got.product_catalog.id) !== catalogId) return 'MISMATCH';
@@ -428,16 +440,19 @@ export async function runMetaCatalogWriteTool(
       assertOnlyKeys(args, ['account_id', 'catalog_id', 'retailer_ids', 'brand', 'availability', 'product_type', 'name_contains', 'price_min', 'price_max']);
       const catalogId = ownedCatalog(args.catalog_id);
       const filter = buildSuggestedFilter(args);
+      const readMatches = (path: string, params: Record<string, string>) => read(path, { ...params, filter: JSON.stringify(filter) });
       let res: any;
       try {
-        res = await read(`${catalogId}/products`, { fields: 'id,retailer_id,name,availability,price', filter: JSON.stringify(filter), limit: '10' });
+        res = await readMatches(`${catalogId}/products`, { fields: 'id,retailer_id,name,availability,price', limit: '10' });
       } catch (error: any) {
         throw new MetaToolkitRefusal(`Meta could not evaluate this filter: ${metaMessage(error)}.`, metaFailureReason(error));
       }
-      const matches = Array.isArray(res?.data) ? res.data : [];
+      const matches = requireMetaRows(res, 'Meta could not evaluate this filter: Meta request failed.');
+      // ENG-3932: Meta can name a next page that is empty.
+      const more = Boolean(res?.paging?.next) && await hasRowsAfter(readMatches, `${catalogId}/products`, res.paging);
       return {
         account_id: accountId, catalog_id: catalogId, filter, sample_matches: matches,
-        ...(res?.paging?.next ? { more_matches: true } : {}),
+        ...(more ? { more_matches: true } : {}),
         note: matches.length
           ? 'Pass this filter to meta_product_set_create (or meta_product_set_update). Nothing was written.'
           : 'No products currently match this filter. A set created with it would be empty.',
@@ -486,7 +501,9 @@ export async function runMetaCatalogWriteTool(
         } catch (error) {
           return writeFailure(error, 'product update', id);
         }
-        const verification = verifyProduct(params, await readBack(id, PRODUCT_READ_FIELDS), catalogId);
+        const got = await readBack(id, PRODUCT_READ_FIELDS);
+        const checked = verifyProduct(params, got, catalogId);
+        const verification = checked === 'CONFIRMED' && priceStillOld(params, node, got) ? 'MISMATCH' : checked;
         return { success: verification === 'CONFIRMED', verification, id, catalog_id: catalogId, message: writeMessage(verification, 'product update', id) };
       });
     }
@@ -566,7 +583,7 @@ export async function runMetaCatalogWriteTool(
         inUseUnknown = Boolean(adsets?.paging?.next);
         if ((inUse.length || inUseUnknown) && confirmInUse !== true) {
           throw new MetaToolkitRefusal(inUse.length
-            ? `Product set ${id} is used by ${inUse.length} ACTIVE ad set(s) of this account (${inUse.map((a) => `${a.name || a.id} [${a.id}]`).join(', ')}); deleting it stops their delivery. Nothing was changed. Pause or retarget them first, or repeat with confirm_in_use=true after the user explicitly accepts that.`
+            ? `Product set ${id} is used by ${inUse.length} ACTIVE ad set(s) of this account (${inUse.map((a) => `${a.name || a.id} [${a.id}]`).join(', ')}); deleting it stops their delivery.${inUseUnknown ? ' Not every ad set was checked, so more can use it.' : ''} Nothing was changed. Pause or retarget them first, or repeat with confirm_in_use=true after the user explicitly accepts that.`
             : `This account has more than ${IN_USE_SCAN_LIMIT} ad sets, so Zoma could not prove product set ${id} is unused. Nothing was changed. Repeat with confirm_in_use=true only after the user explicitly accepts that ACTIVE ad sets may stop delivering.`);
         }
       }

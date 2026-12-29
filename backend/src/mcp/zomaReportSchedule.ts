@@ -11,7 +11,8 @@
  *   ship (a confirmed write that sets a campaign ACTIVE) -> enroll: first report 7 days after launch,
  *   then every `cadence`. Enrolling again while active changes nothing (conditional write).
  *   A due schedule whose account had no spend in the last 14 days goes `dormant` (no email); the next
- *   ship resumes it. A user's own pause/stop is never undone by a ship; zoma_report_schedule resumes it.
+ *   ship resumes it. Launched less than 14 days ago, it is looked at again a week later instead (ENG-3769).
+ *   A user's own pause/stop is never undone by a ship; zoma_report_schedule resumes it.
  *   Once every schedule of a user is stopped, a ship in another ad account saves that one as stopped too.
  *
  * Exactly once per slot: the runner claims a slot by advancing `nextReportAt` with a conditional update
@@ -620,6 +621,11 @@ export async function runZomaMeasurementReports(deps: MeasurementRunnerDeps = de
       if (!user || !deps.enabledFor(user) || !isReportRecipient(user)) continue;
       // No spend for 14+ days: go dormant without emailing; the next ship resumes it.
       if ((await deps.recentSpend(s.userId, s.adAccountId, DORMANT_AFTER_DAYS)) <= 0) {
+        // ENG-3769: a new campaign can still be in review or start later, so it gets its 14 days first.
+        if (Date.parse(s.launchedAt) > nowMs - DORMANT_AFTER_DAYS * DAY_MS) {
+          await store.claimSlot(s.userId, s.adAccountId, s.nextReportAt, nextSlot(s.nextReportAt, 'weekly', nowMs), nowIso);
+          continue;
+        }
         if (await store.markDormant(s.userId, s.adAccountId, nowIso)) result.dormant += 1;
         continue;
       }
@@ -659,15 +665,20 @@ export async function stopAllReportSchedules(userId: string, store: ZomaReportSc
   return all.length > 0;
 }
 
-/** For the weekly email: users with an active measurement schedule get that report instead (no double email). */
+/**
+ * For the weekly email: users with an active measurement schedule get that report instead (no double email).
+ * ENG-3927: a report more than a day overdue is not going out (Meta cannot be read, say), so it does not count.
+ */
 export async function hasActiveReportSchedule(
   userId: string,
   store: ZomaReportScheduleStore = getZomaReportScheduleStore(),
   env: NodeJS.ProcessEnv = process.env,
   loadUser?: LoadMeasurementReportsSubject,
+  now: () => number = Date.now,
 ): Promise<boolean> {
   if (!(await measurementReportsEnabledForUserId(userId, env, loadUser))) return false;
-  return (await store.listForUser(userId)).some((s) => s.status === 'active');
+  const overdueBefore = now() - DAY_MS;
+  return (await store.listForUser(userId)).some((s) => s.status === 'active' && Date.parse(s.nextReportAt) >= overdueBefore);
 }
 
 // ---------------------------------------------------------------------------------------------

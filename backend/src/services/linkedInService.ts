@@ -1,10 +1,12 @@
 import axios from 'axios';
 import { PublishConsentWithdrawn } from '../utils/publishConsentWithdrawn';
+import { CALLER_URL_MAX_TEXT_BYTES, CallerUrlBlockedError, CallerUrlTooLargeError, fetchCallerUrlBuffer, fetchCallerUrlText, openCallerUrlStream } from '../utils/callerUrlFetch';
+import { startPublicOnlyProxy } from '../utils/publicOnlyProxy';
+import { DEFAULT_MAX_IMAGE_BYTES } from '../utils/ssrfGuard';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { randomUUID } from 'crypto';
-import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import {
   assertImageDownload,
@@ -578,20 +580,25 @@ export class LinkedInService {
 
     for (const ua of userAgents) {
       try {
-        const response = await axios.get(url, {
-          timeout: 10000,
-          headers: {
-            'User-Agent': ua,
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
+        const html = await fetchCallerUrlText(url, {
+          tool: 'linkedin_link_preview',
+          maxBytes: CALLER_URL_MAX_TEXT_BYTES,
+          timeoutMs: 10000,
+          deps: {
+            headers: {
+              'User-Agent': ua,
+              'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+              'Accept-Language': 'en-US,en;q=0.9',
+            },
           },
         });
-        const html = typeof response.data === 'string' ? response.data : '';
         const og = parseOg(html);
         if (og.title) {
           return { title: og.title, description: og.description, image: og.image };
         }
-      } catch {
+      } catch (error) {
+        // An address that leads into our own network is not opened in the browser either.
+        if (error instanceof CallerUrlBlockedError) return { title: this.titleFromUrl(url) };
         // Will try next UA or fall through to browser fallback
       }
     }
@@ -612,12 +619,14 @@ export class LinkedInService {
         if (fs.existsSync(p)) { executablePath = p; break; }
       }
       if (executablePath) {
-        const browser = await puppeteer.default.launch({
-          executablePath,
-          headless: true,
-          args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
-        });
+        const proxy = await startPublicOnlyProxy();
+        let browser: Awaited<ReturnType<typeof puppeteer.default.launch>> | undefined;
         try {
+          browser = await puppeteer.default.launch({
+            executablePath,
+            headless: true,
+            args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu', '--disable-dev-shm-usage', ...proxy.chromeArgs],
+          });
           const page = await browser.newPage();
           await page.setUserAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36');
           await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15000 });
@@ -636,7 +645,7 @@ export class LinkedInService {
             return { title: og.title, description: og.description, image: og.image };
           }
         } finally {
-          await browser.close();
+          try { await browser?.close(); } finally { proxy.close(); }
         }
       }
     } catch (error) {
@@ -978,14 +987,10 @@ export class LinkedInService {
   async uploadImageFromUrl(accessToken: string, ownerUrn: string, imageUrl: string): Promise<string> {
     return this.safeRequest(async () => {
       // Download image from URL (e.g., S3)
-      const imageResponse = await axios.get(imageUrl, {
-        responseType: 'arraybuffer',
-        timeout: 30000,
-      });
-
-      const imageBuffer = Buffer.from(imageResponse.data as ArrayBuffer);
-      assertImageDownload(imageResponse.headers['content-type'], imageBuffer);
-      const contentType = String(imageResponse.headers['content-type'] || 'image/png');
+      const image = await fetchCallerUrlBuffer(imageUrl, { tool: 'linkedin_image', maxBytes: DEFAULT_MAX_IMAGE_BYTES });
+      const imageBuffer = image.buffer;
+      assertImageDownload(image.contentType || undefined, imageBuffer);
+      const contentType = image.contentType || 'image/png';
 
       // Step 1: Initialize upload
       const { uploadUrl, imageUrn } = await this.initializeImageUpload(accessToken, ownerUrn);
@@ -1019,37 +1024,24 @@ export class LinkedInService {
     const tooLarge = () => new LinkedInUnsupportedMediaError(
       `The media file is larger than the ${LINKEDIN_MAX_VIDEO_BYTES / 1024 / 1024} MB limit for LinkedIn uploads. Nothing was posted.`,
     );
-    const response: any = await axios.get(url, {
-      responseType: 'stream',
-      timeout: 30000,
-      signal: AbortSignal.timeout(LinkedInService.MEDIA_DOWNLOAD_DEADLINE_MS),
-      validateStatus: () => true,
-    } as any);
-    if (response.status < 200 || response.status >= 300) {
-      response.data.destroy();
-      throw new Error(`Could not download the media_url (HTTP ${response.status}).`);
-    }
-    const declared = Number(response.headers?.['content-length']);
-    if (declared > LINKEDIN_MAX_VIDEO_BYTES) {
-      response.data.destroy();
-      throw tooLarge();
-    }
     const file = path.join(LinkedInService.spoolDir(), `li-media-${randomUUID()}`);
-    let bytes = 0;
-    const counter = new Transform({
-      transform(chunk, _enc, cb) {
-        bytes += chunk.length;
-        if (bytes > LINKEDIN_MAX_VIDEO_BYTES) cb(tooLarge());
-        else cb(null, chunk);
-      },
-    });
     try {
-      await pipeline(response.data, counter, fs.createWriteStream(file, { mode: 0o600 }));
-    } catch (err) {
+      const download = await openCallerUrlStream(url, {
+        tool: 'linkedin_media',
+        maxBytes: LINKEDIN_MAX_VIDEO_BYTES,
+        timeoutMs: LinkedInService.MEDIA_DOWNLOAD_DEADLINE_MS,
+        idleTimeoutMs: 30000,
+      });
+      await pipeline(download.body, fs.createWriteStream(file, { mode: 0o600 }));
+      return { file, bytes: (await fs.promises.stat(file)).size, contentType: download.contentType || undefined };
+    } catch (err: any) {
       await fs.promises.rm(file, { force: true });
+      const message = String(err?.message || '');
+      if (err instanceof CallerUrlTooLargeError || /^file too large/.test(message)) throw tooLarge();
+      const status = /^Request failed with status code (\d+)$/.exec(message)?.[1];
+      if (status) throw new Error(`Could not download the media_url (HTTP ${status}).`);
       throw err;
     }
-    return { file, bytes, contentType: response.headers?.['content-type'] };
   }
 
   /**
