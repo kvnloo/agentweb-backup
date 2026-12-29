@@ -22,7 +22,7 @@ export const AD_ACCOUNTS_TOOL_DEFINITION = {
   description:
     'Read-only list of the Meta ad accounts connected to this Zoma login (your own and any shared with your organization): ' +
     'account_id, name, status (ACTIVE, DISABLED, UNSETTLED and so on), currency and timezone. ' +
-    'Works when several accounts are connected: use an account_id from this list on other tools. ' +
+    'Works when several accounts are connected: use an account_id from this list on other Meta tools. ' +
     'Ad accounts you can reach on Meta but have not connected to Zoma are not listed; zoma_status gives the connect link.',
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
 };
@@ -81,16 +81,22 @@ export async function runMetaAdAccountsTool(
   deps: MetaAdAccountsDeps = defaultDeps,
   /** Why the caller's one connection is unusable, when connecting again would not fix it. */
   unusableReason?: string,
+  /** Connected accounts Zoma can't use right now, so the list never looks complete without them. */
+  notUsable: string[] = [],
 ) {
   const unknownArgs = Object.keys(args ?? {});
   if (unknownArgs.length) throw new MetaToolkitRefusal(`${AD_ACCOUNTS_TOOL_NAME} takes no arguments (got ${unknownArgs.join(', ')}).`);
 
+  const leftOut = [...new Set(notUsable.filter((id) => !connected.some((a) => a.accountId === id)))];
+  const leftOutNote = leftOut.length
+    ? `Also connected but not listed, because the Meta login or its ads permission is gone: ${leftOut.join(', ')}. Call zoma_status to see what to do.` : '';
   const seen = new Set<string>();
   const unique = connected.filter((a) => /^\d+$/.test(a.accountId) && !seen.has(a.accountId) && !!seen.add(a.accountId));
   if (unique.length === 0) {
     // The message carries its own next step; pointing to the connect link would contradict it.
     if (unusableReason) return { accounts: [], count: 0, note: unusableReason, next_step: unusableReason };
-    return { accounts: [], count: 0, note: 'No usable Meta ad account is connected. Call zoma_status for the connect link.',
+    return { accounts: [], count: 0, note: `No usable Meta ad account is connected. ${leftOutNote || 'Call zoma_status for the connect link.'}`,
+      ...(leftOut.length ? { not_usable: leftOut } : {}),
       // Own next step so the shared generic follow-up (zoma_ads_report, which refuses with no
       // connected account) is not appended to this reply.
       next_step: 'Call zoma_status for the Meta connect link, then call ads_get_ad_accounts again once an account is connected.',
@@ -130,9 +136,12 @@ export async function runMetaAdAccountsTool(
     }
   }));
 
-  // Says so on both replies below when more accounts are connected than were read.
-  const truncation = unique.length > listed.length
-    ? { truncated: true, note: `Only the first ${MAX_AD_ACCOUNTS} of ${unique.length} connected accounts were read.` } : {};
+  // Says so on both replies below when more accounts are connected than are listed.
+  const cut = unique.length > listed.length;
+  const note = [cut && `Only the first ${MAX_AD_ACCOUNTS} of ${unique.length} connected accounts were read.`, leftOutNote].filter(Boolean).join(' ');
+  const truncation = {
+    ...(cut ? { truncated: true } : {}), ...(leftOut.length ? { not_usable: leftOut } : {}), ...(note ? { note } : {}),
+  };
   if (accounts.every((a) => a.status === 'UNREADABLE')) {
     // Still list the connected rows (a lone connection must not vanish), but as an in-band
     // failure: success:false keeps the call unmetered (isBillableResult) and audited as failed.

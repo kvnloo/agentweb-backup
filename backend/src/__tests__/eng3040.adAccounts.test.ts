@@ -296,7 +296,7 @@ describe('ENG-3040 ads_get_ad_accounts', () => {
       expect(deps.recordUsage).not.toHaveBeenCalled();
     });
 
-    it('leaves out a revoked or expired connection and anything that is not a Meta ad account', async () => {
+    it('leaves out a revoked or expired connection, says so, and leaves out anything that is not a Meta ad account', async () => {
       const deps = makeDeps({
         listAccounts: jest.fn().mockResolvedValue([
           metaAccount('111'),
@@ -307,7 +307,26 @@ describe('ENG-3040 ads_get_ad_accounts', () => {
       });
       const out: any = await call(deps);
       expect(out.accounts.map((a: any) => a.account_id)).toEqual(['111']);
+      expect(out.not_usable).toEqual(['222', '333']);
+      expect(out.note).toContain('not listed, because the Meta login or its ads permission is gone: 222, 333.');
+      expect(out.note).not.toContain('444');
       expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('names the expired accounts when none is usable', async () => {
+      const deps = makeDeps({ listAccounts: jest.fn().mockResolvedValue([metaAccount('222', { token_expires_at: NOW - 1 }), metaAccount('333', { token_expires_at: NOW - 1 })]) });
+      const out: any = await call(deps);
+      expect(out).toMatchObject({ accounts: [], count: 0, not_usable: ['222', '333'] });
+      expect(out.note).toContain('222, 333');
+      expect(out.note).toContain('zoma_status');
+    });
+
+    it('an account that is usable through another connection is not called unusable', async () => {
+      const deps = makeDeps({ listAccounts: jest.fn().mockResolvedValue([metaAccount('111'), metaAccount('111', { token_expires_at: NOW - 1 })]) });
+      const out: any = await call(deps);
+      expect(out.count).toBe(1);
+      expect(out).not.toHaveProperty('not_usable');
+      expect(out).not.toHaveProperty('note');
     });
 
     it('a lone account that never granted this person access says who can fix it, not to reconnect', async () => {

@@ -137,6 +137,7 @@ export const READ_ONLY_TOOLKIT_TOOLS: ReadonlySet<string> = new Set([
  */
 export const CLOSED_WORLD_TOOLKIT_TOOLS: ReadonlySet<string> = new Set([
   // Meta reads on the connected ad account
+  'ads_get_ad_accounts',
   'list_meta_ads_campaigns',
   'get_meta_ads_metrics',
   'meta_ads_read',
