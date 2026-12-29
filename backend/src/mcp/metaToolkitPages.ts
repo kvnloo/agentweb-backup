@@ -123,7 +123,7 @@ const GRANTED_PAGES_NOTE =
   'me/accounts returned no Pages, so these are the Pages granted to this connection through Business Manager (Meta granular pages_show_list). Page tasks are not available for them.';
 
 function parseLimit(raw: unknown): string {
-  if (raw === undefined) return '25';
+  if (raw === undefined || raw === null) return '25'; // ENG-3968: null is not given
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 1 || n > 100) throw new MetaToolkitRefusal('limit must be an integer between 1 and 100.');
   return String(n);
@@ -134,7 +134,7 @@ const rows = (res: any) => requireMetaRows(res, 'Could not read from Meta: Meta 
 const truncation = (res: any, limit: string) => (res?.paging?.next ? { truncated: true, note: `Only the first ${limit} rows were read.` } : {});
 
 function idList(raw: unknown, field: string, re: RegExp): string[] | undefined {
-  if (raw === undefined) return undefined;
+  if (raw === undefined || raw === null) return undefined;
   if (!Array.isArray(raw) || raw.some((v) => typeof v !== 'string' || !re.test(v))) throw new MetaToolkitRefusal(`${field} has an invalid value.`);
   return raw as string[];
 }

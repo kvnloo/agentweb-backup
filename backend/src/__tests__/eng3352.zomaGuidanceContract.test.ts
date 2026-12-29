@@ -88,9 +88,9 @@ describe('zomaNextStep — connected (success) states', () => {
     expect(zomaNextStep('meta_ads_write', { confirm: true }, {})).toMatch(/Read the object back/);
   });
 
-  it('Databricks callers are offered every change plus the approval step; others every change', () => {
-    expect(zomaNextStep('zoma_ads_report', {}, {}, { databricks: true })).toMatch(/Changes are available too; every change.*approval_url/);
-    expect(zomaNextStep('zoma_ads_report', {}, {})).toMatch(/Changes are available too; every change/);
+  it('Databricks callers are offered previewed changes plus the approval step; others previewed changes', () => {
+    expect(zomaNextStep('zoma_ads_report', {}, {}, { databricks: true })).toMatch(/Changes are available too; changes to campaigns, ad sets, ads, budgets and audiences are previewed before they run.*approval_url/);
+    expect(zomaNextStep('zoma_ads_report', {}, {})).toMatch(/Changes are available too; changes to campaigns, ad sets, ads, budgets and audiences are previewed before they run/);
     expect(zomaNextStep('zoma_ads_report', {}, {})).not.toMatch(/approval_url/);
   });
 
