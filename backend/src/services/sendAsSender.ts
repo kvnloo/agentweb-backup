@@ -19,6 +19,7 @@ import { effectiveDailyLimit, SenderDailyLimitExceededError, SenderLimitUnverifi
 import { senderUsageTracker } from './senderUsageTrackerFactory';
 import { assertSenderAddressAllowed, formatFromLine } from './senderAddressPolicy';
 import { assertOutreachNotPaused } from './outreachPause';
+import { markNotSent, provesNotSent } from './sendOutcome';
 
 export { SenderDailyLimitExceededError };
 
@@ -119,6 +120,29 @@ export async function sendAsSender(
   sender: CrmSender,
   params: SendAsSenderParams,
 ): Promise<SendAsSenderResult> {
+  const handover: Handover = { handedOver: false, dispatch: {} };
+  try {
+    return await sendThrough(userId, sender, params, handover);
+  } catch (err) {
+    // ENG-3551: whether the email may have gone out all the same is known here and nowhere else (see sendOutcome). The error itself is unchanged.
+    const beforeTheRequest = !handover.handedOver || (handover.dispatch.started === false && !(err instanceof SenderSendTimeoutError));
+    if (beforeTheRequest || provesNotSent(err)) markNotSent(err);
+    throw err;
+  }
+}
+
+/** How far a send got: `handedOver` once the provider was called; `dispatch.started` as the provider reports it (undefined: it does not). */
+interface Handover {
+  handedOver: boolean;
+  dispatch: { started?: boolean };
+}
+
+async function sendThrough(
+  userId: string,
+  sender: CrmSender,
+  params: SendAsSenderParams,
+  handover: Handover,
+): Promise<SendAsSenderResult> {
   // Pre-flight: resolved/validated before reserving quota below, so none of it can be
   // confused with an ambiguous dispatch-time failure. bootstrapEmailProviders() and
   // getEmailProvider() belong here too, not just the sync checks — a registry-lookup or
@@ -184,6 +208,7 @@ export async function sendAsSender(
   // unclear outcome is the safe direction to be wrong in.
   if (sender.senderProvider === 'resend') {
     const from = formatFromLine(checkedFrom!.address, checkedFrom!.name);
+    handover.handedOver = true;
     const result = await resendService.sendEmail({
       from,
       to: params.to,
@@ -218,6 +243,7 @@ export async function sendAsSender(
     }, MAILBOX_SEND_TIMEOUT_MS);
   });
   let result: SentEmailResult;
+  handover.handedOver = true;
   try {
     result = await Promise.race([
       mailboxProvider!.sendEmail(userId, sender.connectedAccountId!, {
@@ -230,6 +256,7 @@ export async function sendAsSender(
         replyToMessageId: params.replyToMessageId,
         headers: params.headers,
         signal: controller.signal,
+        dispatch: handover.dispatch,
         ...(params.correlationId ? { correlationId: params.correlationId } : {}),
         ...(params.outreach ? { outreach: params.outreach } : {}),
         ...(params.replyThread ? { replyThread: params.replyThread } : {}),
