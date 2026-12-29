@@ -43,6 +43,34 @@ import { sendMetaToolkitError } from '../routes/metaToolkit';
 
 const NEXT = 'https://graph.facebook.com/v25.0/act_9/adimages?access_token=SECRET&after=QVFI';
 
+describe.each(META_ASSET_LIBRARY_TOOL_NAMES)('ENG-3032 %s: a next page and a failed read are never silent', (tool) => {
+  const run = (readAccountGraph: jest.Mock) => runMetaAssetLibraryTool(tool, 'u', '9', {}, { readAccountGraph }) as Promise<any>;
+
+  it('takes the cursor from the link when Meta leaves out cursors', async () => {
+    const r = await run(jest.fn().mockResolvedValue({ data: [{ id: '1' }], paging: { next: NEXT } }));
+    expect(r.next_cursor).toBe('QVFI');
+    expect(JSON.stringify(r)).not.toContain('SECRET');
+  });
+
+  it('says the list is cut short when the next page has no usable cursor', async () => {
+    const r = await run(jest.fn().mockResolvedValue({ data: [{ id: '1' }], paging: { next: 'https://graph.facebook.com/x?access_token=SECRET' } }));
+    expect(r).toMatchObject({ truncated: true, note: 'Only the first 1 rows were read.' });
+    expect(r.next_cursor).toBeUndefined();
+    expect(JSON.stringify(r)).not.toContain('SECRET');
+  });
+
+  it("keeps Meta's reason when the read fails", async () => {
+    const error = Object.assign(new Error('x'), { status: 400, metaError: { code: 100, message: 'Invalid parameter' } });
+    await expect(run(jest.fn().mockRejectedValue(error))).rejects.toMatchObject({
+      message: expect.stringContaining('Invalid parameter'), failure: { errorCode: 'meta_100', code: 400 },
+    });
+  });
+
+  it('marks an answer without a list as unusable', async () => {
+    await expect(run(jest.fn().mockResolvedValue({}))).rejects.toMatchObject({ failure: { errorCode: 'invalid_output' } });
+  });
+});
+
 describe('ENG-3032 ads_get_ad_images', () => {
   it('returns one page with the documented fields and an opaque cursor, never the paging URL', async () => {
     const readAccountGraph = jest.fn().mockResolvedValue({

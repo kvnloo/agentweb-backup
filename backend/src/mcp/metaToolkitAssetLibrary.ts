@@ -15,7 +15,9 @@
  * opaque `after` cursor is handed back.
  */
 
-import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { metaFailureReason } from '../utils/metaErrorDetail';
+import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
+import { nextCursor } from './metaToolkitPaging';
 
 export const META_ASSET_LIBRARY_TOOL_NAMES = ['ads_get_ad_images', 'ads_get_ad_videos'] as const;
 export type MetaAssetLibraryToolName = (typeof META_ASSET_LIBRARY_TOOL_NAMES)[number];
@@ -88,10 +90,15 @@ function numberOrNull(value: unknown): number | null {
 const stringOrNull = (value: unknown): string | null => (typeof value === 'string' && value ? value : null);
 const rowsOf = (res: any): any[] => res.data.filter((r: any) => r && typeof r === 'object' && !Array.isArray(r));
 
-/** Only when Meta says there is another page; the `next` URL itself carries the access token. */
-function nextCursor(res: any): string | undefined {
-  const after = res?.paging?.cursors?.after;
-  return res?.paging?.next && typeof after === 'string' && CURSOR.test(after) ? after : undefined;
+/**
+ * The cursor only, never the `next` URL, which carries the access token. When Meta names a next page whose cursor
+ * can't be passed on, the list says it is cut short instead of looking complete.
+ */
+function nextPage(res: any, count: number): { next_cursor?: string; truncated?: true; note?: string } {
+  if (!res?.paging?.next) return {};
+  const after = nextCursor(res.paging);
+  if (after && CURSOR.test(after)) return { next_cursor: after };
+  return { truncated: true, note: `Only the first ${count} rows were read.` };
 }
 
 export function summarizeAdImages(accountId: string, res: any) {
@@ -103,8 +110,7 @@ export function summarizeAdImages(accountId: string, res: any) {
     height: numberOrNull(r.height),
     status: stringOrNull(r.status),
   }));
-  const cursor = nextCursor(res);
-  return { account_id: accountId, images, count: images.length, ...(cursor ? { next_cursor: cursor } : {}) };
+  return { account_id: accountId, images, count: images.length, ...nextPage(res, images.length) };
 }
 
 export function summarizeAdVideos(accountId: string, res: any) {
@@ -116,8 +122,7 @@ export function summarizeAdVideos(accountId: string, res: any) {
     length_seconds: numberOrNull(r.length),
     thumbnail_url: stringOrNull(r.picture),
   }));
-  const cursor = nextCursor(res);
-  return { account_id: accountId, videos, count: videos.length, ...(cursor ? { next_cursor: cursor } : {}) };
+  return { account_id: accountId, videos, count: videos.length, ...nextPage(res, videos.length) };
 }
 
 export interface MetaAssetLibraryDeps {
@@ -143,14 +148,15 @@ export async function runMetaAssetLibraryTool(
   const images = name === 'ads_get_ad_images';
   const params: Record<string, string> = { fields: images ? AD_IMAGE_FIELDS : AD_VIDEO_FIELDS, limit: String(limit) };
   if (after) params.after = after;
+  const failed = `Could not read the ${images ? 'image' : 'video'} library from Meta`;
   let res: any;
   try {
     res = await deps.readAccountGraph(userId, accountId, images ? 'adimages' : 'advideos', params);
-    // An answer with no row list is a failed read, not an empty library: the caller would upload everything again.
-    if (!Array.isArray(res?.data)) throw new Error('Meta request failed');
   } catch (error: any) {
     // Re-thrown as a refusal with Meta's own message only (never the request, which holds the token).
-    throw new MetaToolkitRefusal(`Could not read the ${images ? 'image' : 'video'} library from Meta: ${error?.metaError?.message || error?.message || 'Meta request failed'}.`);
+    throw new MetaToolkitRefusal(`${failed}: ${error?.metaError?.message || error?.message || 'Meta request failed'}.`, metaFailureReason(error));
   }
+  // An answer with no row list is a failed read, not an empty library: the caller would upload everything again.
+  requireMetaRows(res, `${failed}: Meta request failed.`);
   return images ? summarizeAdImages(accountId, res) : summarizeAdVideos(accountId, res);
 }
