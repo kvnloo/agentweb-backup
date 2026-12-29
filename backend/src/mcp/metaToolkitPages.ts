@@ -226,7 +226,7 @@ export async function runMetaPagesTool(name: MetaPagesToolName, userId: string, 
       const countries = idList(args?.ad_reached_countries, 'ad_reached_countries', /^[A-Z]{2}$/);
       if (!countries?.length) throw new MetaToolkitRefusal('ad_reached_countries must list at least one ISO country code, e.g. ["US"].');
       const pageIds = idList(args?.search_page_ids, 'search_page_ids', /^\d+$/);
-      const terms = args?.search_terms === undefined ? '' : String(args.search_terms).trim();
+      const terms = String(args?.search_terms ?? '').trim();
       if (!terms && !pageIds?.length) throw new MetaToolkitRefusal('Provide search_terms or search_page_ids.');
       if (terms.length > 100) throw new MetaToolkitRefusal('search_terms must be at most 100 characters.');
       const status = args?.ad_active_status ?? 'ALL';
