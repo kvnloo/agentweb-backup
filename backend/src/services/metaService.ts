@@ -1933,7 +1933,7 @@ export class MetaService {
       // Conversion location (ENG-415). Literal key — Meta accepts 'destination_type' directly and it
       // is not guaranteed to exist on the SDK's AdSet.Fields enum across versions. Emitted only when
       // present so the payload is byte-identical to before when the caller passes nothing.
-      if (params.destination_type !== undefined) adSetParams['destination_type'] = params.destination_type;
+      if (params.destination_type) adSetParams['destination_type'] = params.destination_type;
       // Dayparting (ENG-842). Emitted only when present so the payload is byte-identical to before
       // for every existing caller that never sends a schedule.
       if (params.adset_schedule !== undefined) adSetParams[AdSet.Fields.adset_schedule] = params.adset_schedule;

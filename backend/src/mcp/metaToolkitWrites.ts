@@ -240,7 +240,7 @@ function validateWriteShape(entity: string, action: string, args: any): any {
       );
     }
     const settable = CREATE_FIELDS[entity];
-    // campaign_objective is only read to check the goal, never sent.
+    // campaign_objective is never sent. It is only read when the campaign's own objective can't decide which goals fit.
     const unused = settable ? unusedArgs(params, [...settable, ...CREATE_IDS, 'campaign_objective']) : [];
     if (unused.length) {
       throw new MetaToolkitRefusal(`${entity} CREATE via the Meta Toolkit can set only: ${settable.join(', ')}. Not allowed: ${unused.join(', ')}.`);
