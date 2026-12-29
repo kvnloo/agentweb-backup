@@ -838,7 +838,7 @@ export function formatZomaUsage(
 
 /** ENG-3225 / Databricks stage 2: what zoma_status adds for a Databricks caller (the approval step for spend-raising changes). */
 export const ZOMA_DATABRICKS_STATUS_NOTE =
-  'From Databricks, Zoma works as it does everywhere: every change is previewed first. A change that can raise spend ' +
+  'From Databricks, Zoma works as it does everywhere: changes to campaigns, ad sets, ads, budgets and audiences are previewed first. A change that can raise spend ' +
   '(turning ads on, budget, bid or schedule changes, boosting a post, experiments) also needs the user\'s approval: its ' +
   'preview returns an approval_url, and when the user clicks Approve there, Zoma makes the change itself. Then repeat ' +
   'the call with confirm=true and the preview_token to get the result.';
