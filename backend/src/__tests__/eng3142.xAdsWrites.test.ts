@@ -133,6 +133,22 @@ describe('ENG-3142 X Ads guarded writes', () => {
     }
   });
 
+  it('ENG-3967: LINE_ITEM CREATE without a start refuses an end that has passed, before the preview and at the confirm', async () => {
+    let now = NOW;
+    const { d, x } = deps(undefined, { now: () => now });
+    const args = { entity_type: 'LINE_ITEM', action: 'CREATE', name: 'n', campaign_id: 'c2', objective: 'ENGAGEMENTS', daily_budget: 20 };
+    for (const end_time of ['2026-01-10T09:00:00Z', '2026-11-20T00:00:00Z']) {
+      await expect(executeXAdsWrite('u1', { ...args, end_time }, session, 'USD', d)).rejects.toThrow('end_time must be after start_time.');
+    }
+    const soon = { ...args, end_time: '2026-11-20T00:05:00Z' };
+    const { preview_token }: any = await executeXAdsWrite('u1', soon, session, 'USD', d);
+    now += 6 * 60_000;
+    await expect(executeXAdsWrite('u1', { ...soon, confirm: true, preview_token }, session, 'USD', d)).rejects.toThrow('end_time must be after start_time.');
+    expect(x.writes).toHaveLength(0);
+    now = NOW;
+    expect(await previewThenConfirm(soon, d)).toMatchObject({ verification: 'CONFIRMED' });
+  });
+
   it('CAMPAIGN CREATE without a usable funding instrument tells the user to add a payment method at ads.x.com', async () => {
     const args = { entity_type: 'CAMPAIGN', action: 'CREATE', name: 'n', funding_instrument_id: 'fi1' };
     for (const fi of [undefined, { id: 'fi1', entity_status: 'CANCELLED', currency: 'USD' }, { id: 'fi1', entity_status: 'ACTIVE', able_to_fund: false, currency: 'USD' }]) {

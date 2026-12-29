@@ -97,6 +97,35 @@ describe('ENG-3033 ads_boost_ig_post', () => {
     expect(deps.dispatch).not.toHaveBeenCalled();
   });
 
+  it('ENG-3950: a budget the ad set create refuses is refused before the campaign is created', async () => {
+    const { deps } = makeDeps();
+    await expect(run({ ...args, daily_budget: 0.5 }, deps)).rejects.toThrow('Not prepared, nothing was sent to Meta: Minimum budget must be at least $1.00 USD.');
+    expect(deps.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('ENG-3958: a one-day boost still runs 24 hours when Meta gets the ad set, however long the campaign took', async () => {
+    const { deps, dispatched } = makeDeps();
+    let now = NOW_MS;
+    deps.now = () => now;
+    const dispatch = deps.dispatch;
+    let adSetSentAt = 0;
+    deps.dispatch = async (u, d) => {
+      now += 40_000; // each create takes 40 seconds to reach Meta
+      if (d.entity_type === 'AD_SET') adSetSentAt = now;
+      return dispatch(u, d);
+    };
+    expect(await confirmed(deps, { ...args, duration_days: 1 })).toMatchObject({ success: true });
+    const hours = (Date.parse(dispatched[1].params.end_time) - adSetSentAt) / 3_600_000;
+    expect(hours).toBeGreaterThanOrEqual(24);
+    expect(hours).toBeLessThan(24.1);
+  });
+
+  it('ENG-3958: a boost without duration_days has no end', async () => {
+    const { deps, dispatched } = makeDeps();
+    await confirmed(deps);
+    expect(dispatched[1].params).not.toHaveProperty('end_time');
+  });
+
   it('AC1/AC2/AC4: confirm with the valid token creates campaign, ad set, creative and ad, all PAUSED, CONFIRMED by read-back', async () => {
     const { deps, dispatched, creatives } = makeDeps();
     const done = await confirmed(deps, { ...args, duration_days: 7 });
@@ -105,7 +134,7 @@ describe('ENG-3033 ads_boost_ig_post', () => {
     for (const d of dispatched) expect(d.params.status).toBe('PAUSED');
     expect(dispatched[0].params).toMatchObject({ objective: 'OUTCOME_ENGAGEMENT' });
     expect(dispatched[1]).toMatchObject({ campaign_id: '1001', params: { daily_budget: 20, targeting: { geo_locations: { countries: ['US'] }, age_min: 18, age_max: 65 } } });
-    expect(dispatched[1].params.end_time).toBe(new Date(NOW_MS + 7 * 86_400_000).toISOString());
+    expect(dispatched[1].params.end_time).toBe(new Date(NOW_MS + 7 * 86_400_000 + 5 * 60_000).toISOString()); // ENG-3958: plus the margin
     expect(dispatched[2]).toMatchObject({ campaign_id: '1001', ad_set_id: '2001', params: { creative_id: '3001' } });
     expect(creatives).toEqual([{ name: 'Boost Instagram post 9001', page_id: '777', ig_account_id: '555', ig_media_id: '9001' }]);
   });
@@ -326,6 +355,19 @@ describe('ENG-3033 gateway, manifest and matrix', () => {
     expect(w.raw.recordUsage).toHaveBeenCalledTimes(1);
     expect(w.raw.recordWrite).toHaveBeenCalledTimes(1);
     expect(w.raw.recordWrite).toHaveBeenCalledWith(expect.objectContaining({ entityType: 'AD', action: 'CREATE', verification: 'CONFIRMED', objectId: '4001' }));
+  });
+
+  it.each([
+    ['a confirm that matches no preview', { success: false, status: 'PREVIEW_MISMATCH' }, 0],
+    ['a preview', { success: false, status: 'PREVIEW', preview_token: 'v1.x' }, 1],
+    ['a boost that left a campaign behind', { success: false, status: 'PARTIAL', verification: 'UNCONFIRMED', id: '4001' }, 1],
+  ])('ENG-3530: %s is counted and billed only if something was previewed or created', async (_label, result, billed) => {
+    const { raw } = gateway(['tools:read', 'tools:execute'], result);
+    const deps = { ...raw, recordFailure: jest.fn().mockResolvedValue(true), reportBillableCall: jest.fn().mockResolvedValue(true) };
+    await handleMetaToolkitCall(call(), deps as unknown as MetaToolkitGatewayDeps);
+    expect(deps.recordUsage).toHaveBeenCalledTimes(billed);
+    expect(deps.reportBillableCall).toHaveBeenCalledTimes(billed);
+    expect(deps.recordFailure).toHaveBeenCalledTimes(1 - billed);
   });
 
   it('is advertised in the manifest and AC8: the matrix row is covered', () => {

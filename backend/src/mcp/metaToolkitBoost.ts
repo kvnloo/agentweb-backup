@@ -20,10 +20,11 @@
  */
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import { getJwtSecret } from '../config/jwt';
+import { applyMetaAdSetCreateRules } from '../services/agentMode/metaAdSetCreateRules';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { metaFailureReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
-import { readAllPages } from './metaToolkitPaging';
+import { nextCursor, readAllPages } from './metaToolkitPaging';
 import { assertAdsManagementGranted, spendCeilingPolicyFromEnv } from './metaToolkitWrites';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import {
@@ -139,6 +140,7 @@ const defaultDeps: MetaBoostDeps = {
 
 /** The step a stopped boost names in `failed_step`, in the same form as meta_ads_write's `CREATE AD_SET`. */
 const BOOST_STEPS = { campaign: 'CREATE CAMPAIGN', 'ad set': 'CREATE AD_SET', creative: 'CREATE AD_CREATIVE', ad: 'CREATE AD' } as const;
+const AD_SET_END_MARGIN_MS = 5 * 60_000;
 const ALLOWED_ARGS = ['account_id', 'ig_account_id', 'ig_media_id', 'page_id', 'daily_budget', 'countries', 'age_min', 'age_max', 'duration_days', 'name'];
 const numericId = (v: unknown): v is string => typeof v === 'string' && /^\d+$/.test(v);
 /** ENG-3556: an answer without a list is a failed read, not a missing account, Page or post. */
@@ -217,8 +219,8 @@ export async function runMetaBoostTool(
   for (let i = 0; i < MEDIA_MAX_PAGES && !media; i += 1) {
     const res = await read(`${spec.ig_account_id}/media`, { fields: 'id,caption,media_type,permalink', limit: MEDIA_PAGE_SIZE, ...(after ? { after } : {}) });
     media = rows(res).find((m: any) => String(m?.id) === spec.ig_media_id);
-    const next = res?.paging?.next ? res?.paging?.cursors?.after : undefined;
-    if (typeof next !== 'string' || !next || next === after) break;
+    const next = nextCursor(res?.paging);
+    if (!next || next === after) break;
     after = next;
   }
   if (!media) {
@@ -257,6 +259,12 @@ export async function runMetaBoostTool(
   // The campaign is run through the shared gate now, so a refusal surfaces at preview.
   const campaignGate = await prepare('CAMPAIGN', campaignParams);
   if (!campaignGate.dispatch) throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${campaignGate.error}`);
+  // ENG-3950: the ad set's rules too. It is prepared only after the campaign exists, so a refusal there would leave an empty campaign behind.
+  try {
+    applyMetaAdSetCreateRules(adSetParams(), campaignParams);
+  } catch (error) {
+    throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${errorText(error)}`);
+  }
 
   const fingerprint = previewFingerprint({
     userId, tool: name, accountId, spec, money: money.confirmation,
@@ -347,7 +355,9 @@ export async function runMetaBoostTool(
     if ('stop' in campaign) return campaign.stop;
     created.campaign_id = campaign.id;
 
-    const endTime = spec.duration_days ? new Date(nowMs + spec.duration_days * 86_400_000).toISOString() : undefined;
+    // ENG-3958: Meta takes a daily budget only for at least 24 hours, counted when its request arrives (100/1487793). The campaign
+    // create above and the checks before the ad set take time, so the end counts from now, plus a margin that saves a one-day boost.
+    const endTime = spec.duration_days ? new Date(deps.now() + spec.duration_days * 86_400_000 + AD_SET_END_MARGIN_MS).toISOString() : undefined;
     const adSetGate = await prepare('AD_SET', adSetParams(endTime), created.campaign_id).catch((e: any) => ({ error: errorText(e), dispatch: undefined }));
     if (!adSetGate.dispatch) return stopped('ad set', adSetGate.error ?? 'not prepared', false);
     const adSet = await create('ad set', adSetGate.dispatch);

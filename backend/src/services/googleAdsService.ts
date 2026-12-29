@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { noteChangeAccepted } from '../utils/acceptedChange';
 import { getGoogleAdsCredentials } from '../utils/secretsManager';
 import { pinnedPositions } from '../utils/googleAdPins';
 import { resolvePinnedPublicAddress } from '../utils/ssrfGuard';
@@ -25,7 +26,7 @@ import {
   type ConversionUploadFailure,
 } from '../utils/googleAdsOfflineConversions';
 import { googleAdsErrorCodes, googleAdsFailureReason } from './googleAdsOAuthErrors';
-import { assertBidTargetIsAddressable } from './googleAdsBidTargets';
+import { assertBidTargetIsAddressable, sentBiddingStrategy } from './googleAdsBidTargets';
 import { rethrowWithoutRequest, scrubRequestSecrets } from '../utils/scrubHttpError';
 
 const GOOGLE_ADS_API_BASE = 'https://googleads.googleapis.com/v24';
@@ -346,7 +347,7 @@ export class GoogleAdsService {
         }
       }
       for (const missing of campaignIds || []) {
-        if (!seen.has(missing)) report.campaigns.push({ campaignId: missing, state: 'UNVERIFIED', adGroups: [], blockers: [blocker('UNVERIFIED', missing, 'Campaign not returned')] });
+        if (!seen.has(missing)) report.campaigns.push({ campaignId: missing, state: 'UNVERIFIED', adGroups: [], blockers: [blocker('UNVERIFIED', missing, `Campaign ${missing} was not found in this Google Ads account`)] });
       }
       report.state = rollup(report.campaigns.map((c) => c.state));
       report.blockers = report.campaigns.flatMap((c) => c.blockers);
@@ -489,14 +490,18 @@ export class GoogleAdsService {
   }
 
   async mutate(customerId: string, accessToken: string, resource: string, operations: any[], loginCustomerId?: string): Promise<any> {
-    return this.withConcurrentModificationRetry(() =>
+    const answer = await this.withConcurrentModificationRetry(() =>
       this.callApi('POST', `/customers/${customerId}/${resource}:mutate`, accessToken, { operations }, loginCustomerId));
+    noteChangeAccepted();
+    return answer;
   }
 
   /** `validateOnly` makes Google check the whole request (all-or-nothing) without applying any of it. */
   async batchMutate(customerId: string, accessToken: string, mutateOperations: any[], loginCustomerId?: string, opts?: { validateOnly?: boolean }): Promise<any> {
-    return this.withConcurrentModificationRetry(() =>
+    const answer = await this.withConcurrentModificationRetry(() =>
       this.callApi('POST', `/customers/${customerId}/googleAds:mutate`, accessToken, { mutateOperations, ...(opts?.validateOnly === true ? { validateOnly: true } : {}) }, loginCustomerId));
+    if (opts?.validateOnly !== true) noteChangeAccepted();
+    return answer;
   }
 
   /** Jittered backoff between CONCURRENT_MODIFICATION retries (overridable in tests). */
@@ -1284,6 +1289,7 @@ export class GoogleAdsService {
     if (!params.biddingStrategy && !params.biddingStrategyResourceName) {
       throw new Error('A campaign requires a bidding strategy: pass bidding_strategy (standard) or bidding_strategy_resource_name (portfolio/shared).');
     }
+    params = { ...params, biddingStrategy: sentBiddingStrategy(params.biddingStrategy, params.biddingStrategyTarget, params.type) };
 
     const biddingField: Record<string, any> = {};
     // Portfolio/shared strategy: attach by resource-name reference on campaign.bidding_strategy.
@@ -1516,6 +1522,10 @@ export class GoogleAdsService {
     }
     assertBidTargetIsAddressable(params);
     const { accessToken, loginCustomerId } = await this.getAccountCredentials(userId, customerId);
+    if (params.biddingStrategyTarget && ['TARGET_CPA', 'TARGET_ROAS'].includes(String(params.biddingStrategy)) && this.isValidGoogleAdsResourceName(campaignResourceName)) {
+      const [row] = await this.search(customerId, accessToken, `SELECT campaign.advertising_channel_type FROM campaign WHERE campaign.resource_name = '${campaignResourceName}'`, loginCustomerId);
+      params = { ...params, biddingStrategy: sentBiddingStrategy(params.biddingStrategy, params.biddingStrategyTarget, row?.campaign?.advertisingChannelType) };
+    }
     const updateMask: string[] = [];
     const update: any = { resourceName: campaignResourceName };
     if (params.name) { update.name = params.name; updateMask.push('name'); }

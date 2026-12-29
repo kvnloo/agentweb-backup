@@ -5,6 +5,7 @@ import { META_RECONNECT_MESSAGE, META_PERMISSION_MESSAGE, redactMetaToken } from
 import { classifyThrownMetaRead, graphReadData } from '../utils/metaErrorDetail';
 import { META_ADS_NO_PAGES_MESSAGE } from '../utils/metaAdsScope';
 import { metaPageAccessFixSteps } from './metaPageAccessRefusal';
+import { cursorsOf } from './metaToolkitPaging';
 import { endOfWindow } from './metaToolkitSignals';
 
 /**
@@ -147,7 +148,8 @@ export async function executeActivityLogRead(
     // Graph paging.next/previous URLs embed access_token; return cursors and has-more flags only.
     if (data?.paging) {
       const { next, previous, ...rest } = data.paging;
-      return { ...data, paging: { ...rest, has_next: Boolean(next), has_previous: Boolean(previous) } };
+      const cursors = cursorsOf(data.paging);
+      return { ...data, paging: { ...rest, ...(cursors ? { cursors } : {}), has_next: Boolean(next), has_previous: Boolean(previous) } };
     }
     return data;
   } catch (error: any) {

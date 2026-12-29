@@ -15,12 +15,12 @@ import { googleAdsFailureReason } from '../services/googleAdsOAuthErrors';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import type { McpAuthMethod, recordMcpWriteExecuted } from '../services/mcpUsageEventsService';
 import {
-  assertYouTubeAdsToolkitCall, executeYouTubeAdsToolkitRead, isYouTubeAdsToolkitTool, isYouTubeAdsToolkitWrite, refuseYouTubeWriteWhenNotOffered,
+  assertYouTubeAdsToolkitCall, executeYouTubeAdsToolkitRead, getYouTubeAdsToolkitManifest, isYouTubeAdsToolkitTool, isYouTubeAdsToolkitWrite, refuseYouTubeWriteWhenNotOffered,
 } from './youtubeAdsToolkitManifest';
 import { executeYouTubeAdsWrite, youtubeWriteKind } from './youtubeAdsToolkitWrites';
 import { assertGoogleLoginAlive } from './googleAdsLogin';
 import { GOOGLE_ADS_PROVIDER, resolveProviderAccount } from './zomaProviders';
-import { unconfirmedReason } from './zomaWriteGuard';
+import { unconfirmedReason, withoutNullSettings } from './zomaWriteGuard';
 
 export { isYouTubeAdsToolkitTool, isYouTubeAdsToolkitWrite, refuseYouTubeWriteWhenNotOffered };
 
@@ -48,9 +48,11 @@ export async function handleYouTubeAdsToolkitCall(
   request: { toolName: string; args?: any; sessionId?: string; userAgent?: string },
   deps: YouTubeAdsToolkitGatewayDeps,
 ) {
-  const args = { ...(request.args ?? {}) };
+  let args = { ...(request.args ?? {}) };
   // Surface check first: nothing outside the curated list touches accounts or Google.
   assertYouTubeAdsToolkitCall(request.toolName, args);
+  const write = isYouTubeAdsToolkitWrite(request.toolName);
+  if (write) args = withoutNullSettings(args, getYouTubeAdsToolkitManifest(true).filter((tool) => tool.name === request.toolName));
 
   const resolved = resolveProviderAccount(GOOGLE_ADS_PROVIDER, await deps.listAccounts(caller.userId), args.customer_id, deps.now(), caller.userId);
   if (!resolved.ok) {
@@ -67,7 +69,7 @@ export async function handleYouTubeAdsToolkitCall(
     throw error;
   };
 
-  if (isYouTubeAdsToolkitWrite(request.toolName)) {
+  if (write) {
     // The currency exactly as Zoma holds it: the per-currency limits refuse a missing or unlisted one.
     const currency = (resolved.account.config as any)?.currency;
     const result = await (deps.executeWrite ?? executeYouTubeAdsWrite)(caller.userId, args, currency).catch(recordFailure);

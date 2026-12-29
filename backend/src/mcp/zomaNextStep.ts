@@ -8,10 +8,12 @@
  * gets nothing appended — its whole answer is the thank-you.
  */
 import { ZOMA_NOT_INTERESTED_MESSAGE } from './zomaAdsExperience';
+import { limitedChangeNextStep, retryNextStep, type RetryMarker } from './zomaRetryable';
 import { googleToolkitEnabled } from './zomaToolDefinitions';
 import { scheduleNoticeText, type ScheduleNotice } from './zomaReportSchedule';
 import { isFeedRuleDeleteRefusal, isZomaUnavailableRefusal } from './zomaUnavailableTools';
 import { isMetaCatalogReconnectRefusal } from './zomaCatalogAccess';
+import { classifyMetaReadFailure } from '../utils/metaReadErrorClass';
 
 /** Shared Meta refusals (also used by the Emma app) name the Emma settings screen; Zoma users never see it. */
 const EMMA_RECONNECT = /under Settings -> ?Connected accounts/g;
@@ -50,6 +52,14 @@ const ADS_MANAGEMENT = /\bads_management\b/i;
 const META_UNKNOWN_OBJECT = /\bObject with ID '?(act_)?[^\s']*'? does not exist, cannot be loaded due to missing permissions/i;
 /** Meta (or our own pre-validation) refused the request's content. */
 const META_VALIDATION = /Invalid parameter|Meta refused|PARAM_VALIDATION_ERROR|subcode \d+|\(code \d+|\bcode 100\b|error_user_msg|fbtrace_id/i;
+/** Meta's texts for a temporary problem, and ours for an answer that gave no reason. */
+const META_TEMPORARY_TEXT =
+  /unexpected error has occurred|unknown error (has )?occurred|temporarily unavailable|no response was received|Meta's answer could not be read|Meta request failed/i;
+/** No value in the request is wrong: Meta's code says so (1, 2, rate limits); without a code, the text does. */
+function isTemporaryMetaError(message: string): boolean {
+  const code = /\((?:#|code )(\d+)/i.exec(message)?.[1];
+  return code ? classifyMetaReadFailure({ code }).kind === 'transient' : META_TEMPORARY_TEXT.test(message);
+}
 /** Connection / auth / onboarding: the only failures zoma_status can actually fix. */
 const SETUP_FAILURE =
   /no usable|not connected|\breconnect|re-connect|connect (meta|google|x|linkedin)|expired|revoked|access token|invalid token|oauth|permission|ads_management|granted scope|not ready|finish setup|sign in|log in|zoma_status/i;
@@ -192,6 +202,7 @@ function baseErrorNextStep(message: string, options: ZomaNextStepOptions): strin
   if (META_TOKEN_ERROR.test(message)) return SETUP_NEXT;
   const unknownObject = META_UNKNOWN_OBJECT.exec(message);
   if (unknownObject) return unknownObject[1] ? META_PERMISSION_NEXT : META_FIX_NEXT;
+  if (isTemporaryMetaError(message)) return OTHER_NEXT;
   if (META_GRAPH_ERROR.test(message) || META_VALIDATION.test(message)) {
     if (!META_PERMISSION_ERROR.test(message)) return META_FIX_NEXT;
     return ADS_MANAGEMENT.test(message) ? SETUP_NEXT : META_PERMISSION_NEXT;
@@ -206,11 +217,11 @@ const unconfirmedNextStep = (verification: string) =>
 
 const isObject = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v);
 
-/** What else is available after a read: every change (on Databricks, with its approval step: DATABRICKS_NOTE). */
-const CHANGE_NOTE = ' Changes are available too; every change is previewed before it runs.';
+/** What else is available after a read. Uploads run without a preview, so this must not say every change has one (on Databricks, with its approval step: DATABRICKS_NOTE). */
+const CHANGE_NOTE = ' Changes are available too; changes to campaigns, ad sets, ads, budgets and audiences are previewed before they run.';
 /** Databricks stage 2 (zomaDatabricksApproval.ts): the same changes, and spend-raising ones need the user's approval. */
 const DATABRICKS_NOTE =
-  " Changes are available too; every change is previewed before it runs, and a change that can raise spend also needs the user's approval at the preview's approval_url.";
+  " Changes are available too; changes to campaigns, ad sets, ads, budgets and audiences are previewed before they run, and a change that can raise spend also needs the user's approval at the preview's approval_url.";
 
 export interface ZomaNextStepOptions {
   /** A Databricks-origin connection: spend-raising changes need the user's approval (zomaDatabricksApproval.ts). */
@@ -230,6 +241,8 @@ export function zomaNextStep(toolName: string, args: any, result: unknown, optio
     // ENG-3565: checked before success:false. The write tools report these two with success:false, but the change may
     // have been made, so "retry once" could create a duplicate.
     if (result.verification === 'UNCONFIRMED' || result.verification === 'MISMATCH') return unconfirmedNextStep(result.verification);
+    if (result.success === false && result.retryable === true) return retryNextStep(result as unknown as RetryMarker, args);
+    if (result.success === false && result.rate_limited === true) return limitedChangeNextStep(result.retry_after_seconds);
     if (result.success === false) return zomaErrorNextStep(String(result.message ?? result.error ?? ''), options);
     if (typeof result.preview_token === 'string') {
       return 'Show this preview to the user. Only after they approve it, repeat the exact same call with confirm=true and this preview_token.';

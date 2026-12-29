@@ -1,6 +1,6 @@
 import axios from 'axios';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
-import { hasRowsAfter } from './metaToolkitPaging';
+import { cursorsOf, hasRowsAfter, nextCursor } from './metaToolkitPaging';
 import { validDate } from './zomaAdsReport';
 import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, redactMetaToken } from '../utils/metaReadErrorClass';
 import { classifyThrownMetaRead, graphReadData } from '../utils/metaErrorDetail';
@@ -50,7 +50,7 @@ export function sanitizePaging<T>(body: T): T {
   const b: any = body;
   if (!b || typeof b !== 'object' || !b.paging) return body;
   const { paging, ...rest } = b;
-  const cursors = paging?.cursors;
+  const cursors = cursorsOf(paging);
   return {
     ...rest,
     paging: {
@@ -180,8 +180,8 @@ async function runSignalsRead(
     if (!Array.isArray(owned?.data)) return signalsReadFailure({ response: { data: owned } });
     // An entry that is not an object is "not this pixel", never a TypeError (which would surface as a 500).
     if (owned.data.some((p: any) => String(p?.id) === args.pixel_id)) break;
-    const next = owned?.paging?.next ? owned?.paging?.cursors?.after : undefined;
-    if (typeof next !== 'string' || !next || seen.has(next)) throw new MetaToolkitRefusal('That pixel is not in the selected ad account.');
+    const next = nextCursor(owned.paging);
+    if (!next || seen.has(next)) throw new MetaToolkitRefusal('That pixel is not in the selected ad account.');
     seen.add(next); after = next;
   }
   if (name === 'ads_get_dataset_details') return get(args.pixel_id, { fields: SIGNAL_FIELDS.details });

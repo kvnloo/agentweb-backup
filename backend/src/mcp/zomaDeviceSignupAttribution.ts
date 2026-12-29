@@ -6,12 +6,13 @@
  * device callback is where the choice used to arrive, so the choice was always rejected as a
  * second attribution. The consent decision now reads the device itself.
  *
- * Binding: the device flow sends `state` = its device id and a PKCE challenge derived from that
+ * Binding: the device flow sends a `state` that names its device id and a PKCE challenge derived from that
  * device's verifier, which never leaves the server. Only an authorization carrying both belongs
  * to that device; anything else gets nothing and the signup is written as before.
  */
 import crypto from 'crypto';
 import { DynamoZomaDeviceStore, type ZomaDeviceStore } from './zomaDeviceStore';
+import { signInStateDevice } from './zomaConnectConfirm';
 import { validateChoice, validateRef } from '../services/journeyAttribution';
 
 let defaultStore: Pick<ZomaDeviceStore, 'getDevice'> | undefined;
@@ -21,8 +22,9 @@ export async function zomaDeviceSignupAnswers(
   codeChallenge: unknown,
   store: Pick<ZomaDeviceStore, 'getDevice'> = (defaultStore ??= new DynamoZomaDeviceStore()),
 ): Promise<{ ref?: string; choice?: string }> {
-  if (typeof state !== 'string' || !/^[0-9a-f]{64}$/.test(state) || typeof codeChallenge !== 'string' || !codeChallenge) return {};
-  const device = await store.getDevice(state);
+  const deviceId = signInStateDevice(state);
+  if (!deviceId || typeof codeChallenge !== 'string' || !codeChallenge) return {};
+  const device = await store.getDevice(deviceId);
   if (!device || typeof device.pkceVerifier !== 'string' || !device.pkceVerifier) return {};
   const expected = Buffer.from(crypto.createHash('sha256').update(device.pkceVerifier).digest('base64url'));
   const given = Buffer.from(codeChallenge);

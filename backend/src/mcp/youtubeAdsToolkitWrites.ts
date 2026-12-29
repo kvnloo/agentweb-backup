@@ -26,6 +26,7 @@ import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../servic
 import { summarizeChannels, YOUTUBE_LIST_LIMIT, youtubeQueries } from '../services/youtubeAdsReadService';
 import { googleAdsFailureReason } from '../services/googleAdsOAuthErrors';
 import { formatMicros, refuseTotalBudget, spendCeilingRefusalMessage, totalBudgetEnableLine, totalBudgetMicros } from './googleToolkitWrites';
+import { describeGoogleConstants } from './googleConstantNames';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { YOUTUBE_ADS_WRITE_TOOL } from './youtubeAdsToolkitManifest';
 import { buildYouTubeCreateOperations, YOUTUBE_OPTED_OUT_AUTOMATIONS } from './youtubeAdsWriteOperations';
@@ -315,6 +316,8 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
       throw new MetaToolkitRefusal('MAXIMIZE_CONVERSIONS needs recently recorded conversions, and this account has none in the last 30 days. Use MAXIMIZE_CLICKS, or set up conversion tracking first. Nothing was sent.');
     }
   }
+  const askGoogle = (gaql: string) => deps.query(userId, cid, gaql);
+  const [locations, languages] = await Promise.all([describeGoogleConstants('location', p.locationIds, askGoogle), describeGoogleConstants('language', p.languageIds, askGoogle)]);
   let tracking: YouTubeTrackingCheck | null = null;
   try {
     tracking = await deps.trackingPreview([p.finalUrl]);
@@ -333,7 +336,7 @@ async function runCreate(v: Extract<ValidatedYouTubeWrite, { kind: 'create' }>, 
     `Budget: ${cur(p.dailyBudgetMicros)} a day, its own budget (not shared). ${DAY_NOTE}`,
     `Bidding: ${p.bidding === 'MAXIMIZE_CLICKS' ? 'Maximize clicks' : (p.targetCpaMicros !== undefined ? `Target CPA of ${cur(p.targetCpaMicros)} (Google aims for conversions at about that cost each)` : 'Maximize conversions (no target CPA)')}.`,
     'Channels: YouTube in-stream, in-feed and Shorts only. Discover, Gmail, Display and Maps are switched off on the ad group.',
-    `Locations: ${p.locationIds.join(', ')} (Google location ids). Languages: ${p.languageIds.join(', ')} (Google language ids).`,
+    `Locations: ${locations}. Languages: ${languages}.`,
     audienceLines.length ? `Audience: ${audienceLines.join('; ')}.` : 'Audience: none chosen beyond location and language.',
     "Targeting: Zoma sets only the locations, languages and audience above and leaves Google's other targeting options at their defaults.",
     `Videos (${plan.videos.length}): ${plan.videos.map((x) => `https://www.youtube.com/watch?v=${x.id}${x.asset ? ' (already in the account)' : ''}`).join(', ')}. `

@@ -33,6 +33,7 @@
 import { getJwtSecret } from '../config/jwt';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import { isMetaAdAccount } from '../services/metaTokenRefresh';
+import { applyMetaAdSetCreateRules, META_AD_SET_LOCATION_KINDS } from '../services/agentMode/metaAdSetCreateRules';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
@@ -104,6 +105,8 @@ export interface MetaToolkitWriteDeps {
   readBack: (userId: string, accountId: string, entity: string, id: string) => Promise<Record<string, any> | null>;
   /** ENG-3830: asked when an UPDATE target could not be read back; null = the account has no `entity` with this id. */
   readEntity?: (userId: string, accountId: string, entity: LifecycleEntity, id: string) => Promise<unknown>;
+  /** ENG-3942: preview lines with Meta's names for the places and interests in a targeting. Optional: without them the preview shows the ids. */
+  targetingNames?: (userId: string, accountId: string, targeting: any) => Promise<string[]>;
   /** ENG-2913: throws unless the creative belongs to the selected ad account (creative ids are global). */
   assertCreativeOwned: (userId: string, accountId: string, creativeId: string) => Promise<void>;
   /** ENG-3129: one-click Meta reconnect link for the Page-access refusal. */
@@ -196,6 +199,7 @@ const defaultDeps: MetaToolkitWriteDeps = {
   dispatch: async (userId, d) => (await ams()).dispatchToolkitConfirmedMetaWrite(userId, d),
   readBack: async (userId, accountId, entity, id) => (await ams()).readBackMetaWriteTarget(userId, accountId, entity, id),
   readEntity: async (...a) => (await import('./metaToolkitLifecycle')).readMetaEntity(...a),
+  targetingNames: async (...a) => (await import('./metaTargetingNames')).readMetaTargetingNames(...a),
   assertCreativeOwned: async (userId, accountId, creativeId) => (await ams()).assertToolkitMetaCreativeOwned(userId, accountId, creativeId),
   conversionLookup: async (userId, accountId) => (await ams()).toolkitMetaConversionLookup(userId, accountId),
   trackingCheck: async (userId, d) => (await ams()).toolkitMetaTrackingCheck(userId, d),
@@ -239,7 +243,7 @@ function validateWriteShape(entity: string, action: string, args: any): any {
       );
     }
     const settable = CREATE_FIELDS[entity];
-    // campaign_objective is only read to check the goal, never sent.
+    // campaign_objective is never sent. It is only read when the campaign's own objective can't decide which goals fit.
     const unused = settable ? unusedArgs(params, [...settable, ...CREATE_IDS, 'campaign_objective']) : [];
     if (unused.length) {
       throw new MetaToolkitRefusal(`${entity} CREATE via the Meta Toolkit can set only: ${settable.join(', ')}. Not allowed: ${unused.join(', ')}.`);
@@ -247,7 +251,9 @@ function validateWriteShape(entity: string, action: string, args: any): any {
     params.status = 'PAUSED';
     return params;
   }
-  // UPDATE
+  // UPDATE. ENG-3968: a setting that is null is not given. An unknown name is still refused, and so is end_time: null,
+  // which can mean "remove the end date".
+  params = Object.fromEntries(Object.entries(params).filter(([k, v]) => v !== null || k === 'end_time' || !UPDATE_FIELDS[entity].includes(k)));
   if (!targetId(entity, args)) {
     const field = entity === 'CAMPAIGN' ? 'campaign_id' : entity === 'AD_SET' ? 'ad_set_id' : 'ad_id';
     throw new MetaToolkitRefusal(`${entity} UPDATE requires ${field}.`);
@@ -307,7 +313,7 @@ function validateEditFields(params: any, keys: string[]) {
   // strip the ad set's country targeting (the spec replaces the current one as a whole).
   if (params.targeting !== undefined) {
     const geo = params.targeting.geo_locations;
-    const hasLocation = geo && typeof geo === 'object' && ['countries', 'regions', 'cities', 'zips', 'geo_markets', 'custom_locations', 'places']
+    const hasLocation = geo && typeof geo === 'object' && META_AD_SET_LOCATION_KINDS
       .some((k) => Array.isArray(geo[k]) && geo[k].length > 0);
     if (!hasLocation) {
       throw new MetaToolkitRefusal('targeting.geo_locations is required and cannot be empty: the targeting spec replaces the current one, so include the locations (e.g. {"countries": ["US"]}) along with any other changes.');
@@ -469,9 +475,11 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
 
   // ENG-3733: Meta takes a budget on the campaign or on its ad sets, not both, so the create drops this one. Say so before the preview promises it.
   const ownBudget = ['daily_budget', 'lifetime_budget'].filter((f) => params[f] !== undefined && params[f] !== null);
-  if (entity === 'AD_SET' && action === 'CREATE' && ownBudget.length && args.campaign_id) {
-    const campaign = await deps.readBack(userId, accountId, 'CAMPAIGN', String(args.campaign_id)).catch(() => null);
-    if (campaign?.id === String(args.campaign_id) && (Number(campaign.daily_budget) > 0 || Number(campaign.lifetime_budget) > 0)) {
+  let campaign: Record<string, any> | null = null;
+  if (entity === 'AD_SET' && action === 'CREATE' && args.campaign_id) {
+    const read = await deps.readBack(userId, accountId, 'CAMPAIGN', String(args.campaign_id)).catch(() => null);
+    if (read?.id === String(args.campaign_id)) campaign = read;
+    if (campaign && ownBudget.length && (Number(campaign.daily_budget) > 0 || Number(campaign.lifetime_budget) > 0)) {
       throw new MetaToolkitRefusal(
         `Campaign ${args.campaign_id} has its own budget, which its ad sets share, so a new ad set there can't have ${ownBudget.join(' or ')}. ` +
           'Nothing was sent. Tell the user, then send it without that budget, or use a campaign without one.',
@@ -590,6 +598,14 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   if (!preview?.awaitingUserConfirmation || !preview.metaWriteDispatch) {
     throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${errorText(preview)}`);
   }
+  // ENG-3950: the create's own rules, on a copy because they fill in defaults. A campaign that couldn't be read is checked by the create, as before.
+  if (campaign?.objective) {
+    try {
+      applyMetaAdSetCreateRules(structuredClone(params), campaign);
+    } catch (error) {
+      throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${errorText(error)}`);
+    }
+  }
   // ENG-3593: the object could be deleted. Checked after the gate, so a wrong id gets the gate's ad account message.
   // Only an activation: a user must still be able to pause a running ad while Meta's reads fail.
   // The text speaks for this call only: an earlier confirm of the same change may already have been sent.
@@ -653,6 +669,9 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     .filter((k) => summary.includes(`${k} → `) && params[k] && ['string', 'object'].includes(typeof params[k]) && !summary.includes(show(params[k])))
     .map((k) => `${k} in full: ${show(params[k])}`);
   const replacesTargeting = action === 'UPDATE' && params.targeting !== undefined;
+  const confirmed = confirm === true && previewTokenMatches(previewToken, secret, userId, fingerprint, now);
+  // Read only for a preview that is shown, not for an approved change.
+  const targetingNames = params.targeting !== undefined && !confirmed ? await deps.targetingNames?.(userId, accountId, params.targeting).catch(() => []) ?? [] : [];
   const previewText = [
     'PREVIEW — nothing has changed yet.',
     String(preview.summary ?? `${action} ${entity}`),
@@ -660,6 +679,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     money.confirmation ? `Money${money.confirmation}` : '',
     diff.length ? `Changes (current → proposed):\n${diff.join('\n')}` : '',
     ...cutInSummary,
+    ...targetingNames,
     replacesTargeting ? 'Targeting is replaced as a whole by the proposed spec; anything not in it is removed.' : '',
     scheduleChange && prior?.status === 'ACTIVE' ? 'This ad set is ACTIVE: the new schedule can start or extend delivery (and spend) as soon as it is applied.' : '',
     ...trackingLines,
@@ -703,7 +723,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     return freshPreview();
   }
 
-  if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
+  if (!confirmed) {
     return {
       ...freshPreview(),
       status: 'PREVIEW_MISMATCH',
