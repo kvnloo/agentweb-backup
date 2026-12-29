@@ -117,6 +117,38 @@ describe('ENG-3142 X Ads guarded writes', () => {
     }
   });
 
+  it.each([
+    ['CAMPAIGN', { entity_type: 'CAMPAIGN', action: 'CREATE', name: 'n', funding_instrument_id: 'fi1' }],
+    ['LINE_ITEM', { entity_type: 'LINE_ITEM', action: 'CREATE', name: 'n', campaign_id: 'c2', objective: 'ENGAGEMENTS', daily_budget: 20 }],
+  ])('ENG-3901: %s CREATE refuses an end at or before the start, before the preview', async (_what, args) => {
+    const { d, x } = deps();
+    const start_time = '2027-01-10T09:00:00Z';
+    // The last one is an hour before the start, although it reads as later.
+    for (const end_time of ['2027-01-09T09:00:00Z', start_time, '2027-01-10T10:00:00+02:00']) {
+      await expect(executeXAdsWrite('u1', { ...args, start_time, end_time }, session, 'USD', d)).rejects.toThrow('end_time must be after start_time.');
+    }
+    expect(x.writes).toHaveLength(0);
+    for (const times of [{ start_time, end_time: '2027-01-10T10:00:00Z' }, { start_time }, { end_time: '2027-01-10T10:00:00Z' }]) {
+      expect(((await executeXAdsWrite('u1', { ...args, ...times }, session, 'USD', d)) as any).status).toBe('PREVIEW');
+    }
+  });
+
+  it('ENG-3967: LINE_ITEM CREATE without a start refuses an end that has passed, before the preview and at the confirm', async () => {
+    let now = NOW;
+    const { d, x } = deps(undefined, { now: () => now });
+    const args = { entity_type: 'LINE_ITEM', action: 'CREATE', name: 'n', campaign_id: 'c2', objective: 'ENGAGEMENTS', daily_budget: 20 };
+    for (const end_time of ['2026-01-10T09:00:00Z', '2026-11-20T00:00:00Z']) {
+      await expect(executeXAdsWrite('u1', { ...args, end_time }, session, 'USD', d)).rejects.toThrow('end_time must be after start_time.');
+    }
+    const soon = { ...args, end_time: '2026-11-20T00:05:00Z' };
+    const { preview_token }: any = await executeXAdsWrite('u1', soon, session, 'USD', d);
+    now += 6 * 60_000;
+    await expect(executeXAdsWrite('u1', { ...soon, confirm: true, preview_token }, session, 'USD', d)).rejects.toThrow('end_time must be after start_time.');
+    expect(x.writes).toHaveLength(0);
+    now = NOW;
+    expect(await previewThenConfirm(soon, d)).toMatchObject({ verification: 'CONFIRMED' });
+  });
+
   it('CAMPAIGN CREATE without a usable funding instrument tells the user to add a payment method at ads.x.com', async () => {
     const args = { entity_type: 'CAMPAIGN', action: 'CREATE', name: 'n', funding_instrument_id: 'fi1' };
     for (const fi of [undefined, { id: 'fi1', entity_status: 'CANCELLED', currency: 'USD' }, { id: 'fi1', entity_status: 'ACTIVE', able_to_fund: false, currency: 'USD' }]) {
@@ -342,7 +374,9 @@ describe('ENG-3142 X Ads guarded writes', () => {
       ['2027-03-05', '2027-03-05T00:00:00Z'],
     ])('sends %s as %s', (time, sent) => {
       for (const create of Object.values(CREATES)) {
-        expect(validateXAdsWriteShape({ ...create, start_time: time, end_time: time }, 'USD').fields).toMatchObject({ start_time: sent, end_time: sent });
+        for (const field of ['start_time', 'end_time']) {
+          expect(validateXAdsWriteShape({ ...create, [field]: time }, 'USD').fields).toMatchObject({ [field]: sent });
+        }
       }
     });
   });

@@ -133,7 +133,8 @@ export type AuthorizeResult =
 /**
  * Task-scoped check: an unexpired approved record for this task and action
  * class covers the call, whatever the individual payload. A different action
- * class needs its own approval.
+ * class needs its own approval. A rejection ends every approval given before it
+ * (ENG-3823): the last answer counts, and on equal times the rejection.
  */
 export async function authorizeTaskAction(
   call: { taskId: string; actionClass: ApprovalActionClass; actorUserId: string; payload?: unknown },
@@ -141,12 +142,14 @@ export async function authorizeTaskAction(
 ): Promise<AuthorizeResult> {
   const now = (deps.now ?? Date.now)();
   const recs = (await deps.store.listByTask(call.taskId)).filter((r) => r.actionClass === call.actionClass);
-  const live = recs.find((r) => r.status === 'approved' && now < r.expiresAt);
+  const lastRejection = Math.max(-Infinity, ...recs.filter((r) => r.status === 'rejected').map((r) => r.decidedAt ?? Infinity));
+  const approvals = recs.filter((r) => r.status === 'approved' && (r.decidedAt ?? -Infinity) > lastRejection);
+  const live = approvals.find((r) => now < r.expiresAt);
   if (live) {
     auditOf(deps)({ action: 'executed', actorUserId: call.actorUserId, approvalId: live.approvalId, taskId: call.taskId, actionClass: call.actionClass, payloadHash: hashApprovalPayload(call.payload) });
     return { allowed: true, approvalId: live.approvalId };
   }
-  if (recs.some((r) => r.status === 'approved')) return { allowed: false, reason: 'expired' };
+  if (approvals.length) return { allowed: false, reason: 'expired' };
   if (recs.some((r) => r.status === 'rejected')) return { allowed: false, reason: 'rejected' };
   return { allowed: false, reason: 'no_approval' };
 }

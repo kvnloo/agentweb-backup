@@ -35,7 +35,7 @@ export async function readBackMetaNode(
 ) {
   let node: any;
   if (entityType === 'CAMPAIGN') {
-    node = (await reader.listCampaigns(accountId, accessToken, { campaignId: id, fields: [...READ_BACK_FIELDS, ...CAMPAIGN_EDIT_FIELDS] })).campaigns?.[0];
+    node = (await reader.listCampaigns(accountId, accessToken, { campaignId: id, fields: [...READ_BACK_FIELDS, 'objective', ...CAMPAIGN_EDIT_FIELDS] })).campaigns?.[0];
   } else if (entityType === 'AD_SET') {
     node = (await reader.listAdSets(accountId, accessToken, undefined, { adSetId: id, fields: [...READ_BACK_FIELDS, 'campaign_id', ...AD_SET_EDIT_FIELDS] })).adSets?.[0];
   } else if (entityType === 'AD') {
@@ -51,6 +51,7 @@ export async function readBackMetaNode(
     daily_budget: node.daily_budget,
     lifetime_budget: node.lifetime_budget,
     ...(entityType === 'AD_SET' ? { campaign_id: node.campaign_id } : {}),
+    ...(entityType === 'CAMPAIGN' ? { objective: node.objective } : {}),
     ...pick(node, entityType === 'CAMPAIGN' ? CAMPAIGN_EDIT_FIELDS : entityType === 'AD_SET' ? AD_SET_EDIT_FIELDS : ['name']),
     ...(entityType === 'AD' && node.creative?.id ? { creative_id: String(node.creative.id) } : {}),
   };

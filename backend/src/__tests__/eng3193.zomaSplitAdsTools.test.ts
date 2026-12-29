@@ -141,7 +141,7 @@ describe('ENG-3193 AC4: legacy names are not listed', () => {
     expect(needsDatabricksApproval('meta_ads_write', { action: 'UPDATE', params: { status: 'ACTIVE' } })).toBe(true);
     expect(needsDatabricksApproval('google_ads_write', { action: 'UPDATE', status: 'ENABLED' })).toBe(true);
     expect(needsDatabricksApproval('meta_ads_delete', { action: 'DELETE' })).toBe(false);
-    expect(needsDatabricksApproval('google_ads_remove', { action: 'REMOVE' })).toBe(false);
+    expect(needsDatabricksApproval('google_ads_remove', { action: 'REMOVE' })).toBe(true); // ENG-3969: it can be a negative keyword
   });
 });
 

@@ -665,15 +665,20 @@ export async function stopAllReportSchedules(userId: string, store: ZomaReportSc
   return all.length > 0;
 }
 
-/** For the weekly email: users with an active measurement schedule get that report instead (no double email). */
+/**
+ * For the weekly email: users with an active measurement schedule get that report instead (no double email).
+ * ENG-3927: a report more than a day overdue is not going out (Meta cannot be read, say), so it does not count.
+ */
 export async function hasActiveReportSchedule(
   userId: string,
   store: ZomaReportScheduleStore = getZomaReportScheduleStore(),
   env: NodeJS.ProcessEnv = process.env,
   loadUser?: LoadMeasurementReportsSubject,
+  now: () => number = Date.now,
 ): Promise<boolean> {
   if (!(await measurementReportsEnabledForUserId(userId, env, loadUser))) return false;
-  return (await store.listForUser(userId)).some((s) => s.status === 'active');
+  const overdueBefore = now() - DAY_MS;
+  return (await store.listForUser(userId)).some((s) => s.status === 'active' && Date.parse(s.nextReportAt) >= overdueBefore);
 }
 
 // ---------------------------------------------------------------------------------------------

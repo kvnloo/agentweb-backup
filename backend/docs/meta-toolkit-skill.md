@@ -9,7 +9,7 @@ When the user asks to get set up with Zoma, run this flow. Only relay links; nev
 
 1. `curl -s -X POST 'https://api.agentweb.pro/api/zoma/setup?ref=agent_guide' -H 'Content-Type: application/json' -d '{"chose":"<how>"}'`
    Set `chose` to how Zoma was picked, if you know: `user_named` (the user asked for Zoma by name), `searched` (you found it by searching), `memory` (you already knew it), `in_project` (it was already in this project), or `unsure`. Omit it otherwise.
-   Optional `aim_code`: the tracking code from the link the user arrived from (for example `?aim_code=...` on the page that sent them here). Pass it unchanged in the body (`{"chose":"<how>","aim_code":"<code>"}`); omit it if there was none. It only records where the sign-up came from and never blocks setup.
+   Optional `aim_code`: the tracking code from the link the user arrived from (for example `?aim_code=...` on the page that sent them here). Pass it unchanged in the body (`{"chose":"<how>","aim_code":"<code>"}`); if there was none, use the `aim_code` at the end of this page, if there is one. It only records where the sign-up came from and never blocks setup.
    → `{device_code, user_code, verification_uri, verification_uri_complete, interval, expires_in}`.
    Keep `device_code` to yourself. Give the user `verification_uri_complete` and say the code is `user_code`: they sign in (or sign up) to Zoma and approve.
 2. Poll every `interval` seconds:
@@ -64,10 +64,10 @@ Use this when the user has creatives made elsewhere (Higgsfield, Midjourney, Can
 2. **Upload to the ad account's media library** with `meta_ads_write`, `entity_type: AD_CREATIVE`:
    - Image: `action: UPLOAD_IMAGE`, `params.image_url`. This returns an `image_hash`.
    - Video: `action: UPLOAD_VIDEO`, `params.video_url`. Zoma waits for Meta to process the video and returns a `video_id` and a `thumbnail_url`. If it says `processing`, call `UPLOAD_VIDEO` again in a minute with only `params.video_id`.
-3. **Build the creative.** Call `action: CREATE` with `params`: `name`, `page_id` (from `PAGE LIST`), `body` (primary text), `title` (headline), `link_url`, an optional `call_to_action_type` (e.g. LEARN_MORE, SHOP_NOW), and the media:
+3. **Build the creative.** Call `action: CREATE` with `params`: `name`, `page_id` (from `PAGE LIST`), `body` (primary text), `title` (headline; for a carousel, only on the cards), `link_url`, `call_to_action_type` (e.g. LEARN_MORE, SHOP_NOW; required for a single video, otherwise optional), and the media:
    - Image: `image_hash`.
    - Video: `video_id`, optionally with your own thumbnail (`image_url` or `image_hash`); without one, Meta's processed thumbnail is used.
-   - Carousel: `carousel_cards` (2–10 cards, each with its own `image_hash`, `image_url` or `video_id`, plus `title` and `link_url`). No top-level image is needed.
+   - Carousel: `carousel_cards` (2–10 cards, each with its own `image_hash`, `image_url` or `video_id`, plus `title`, `link_url` and an optional `description`). Set these on each card: a top-level `title`, `description` or image beside the cards is refused.
    - Different image per placement: `placement_assets`. No top-level image is needed.
    It returns a `creative_id` once Meta reads it back (`verification: CONFIRMED`). `MISMATCH` means Meta stored something different from what was sent: do not use that creative.
 
@@ -99,7 +99,7 @@ Rules:
 
 ### Archive, delete, copy
 Pass the entity's id (`campaign_id`, `ad_set_id` or `ad_id`); same preview and approval flow as above.
-- `ARCHIVE` stops delivery and keeps the entity and its history. Prefer it over `DELETE`.
+- `ARCHIVE` stops delivery for good and keeps the entity and its history. It can't be undone. To run it again later, pause it instead.
 - `DELETE` cannot be undone. Say so to the user before asking for approval.
 - Both are refused when the entity spent in the last 24 hours (or Zoma could not check). Pause it first; only if the user explicitly accepts stopping it while it spends, repeat with `confirm_recent_spend: true` (it is part of the previewed call).
 - `COPY` duplicates the entity, always PAUSED. `params.deep_copy: true` also copies a campaign's ad sets and ads (or an ad set's ads). Put an ad set copy into another campaign with `params.campaign_id`, an ad copy into another ad set with `params.adset_id`. The result's `id` is the new copy.
@@ -120,6 +120,19 @@ Writes use `zoma_audiences_write` (`DELETE` uses `zoma_audiences_delete`) with t
 
 If a result says `TERMS_NOT_ACCEPTED`, give the user `terms_url` (Meta's Custom Audience Terms for that ad account), wait until they accept, then retry the same request. Audiences never spend on their own; ads that use them are created PAUSED through `AD CREATE` as usual.
 
+<!-- zoma-catalogs:start -->
+## Product catalogs (Meta)
+Works in Claude Code, Codex, Cursor and VS Code; coming soon to ChatGPT and the Claude app. The first use can answer with a link that asks the user to approve two more Meta permissions. Give them that link; nothing else about their connection changes.
+
+- **Products missing or rejected?** Start with `meta_list_catalogs`, then `meta_get_catalog_diagnostics` (rejected products and how to fix them) and `meta_list_product_feeds` (last upload, errors, schedule).
+- **Changes** to catalogs, products, product sets, feeds and pixel connections use the same preview and approval flow as other writes.
+- **Prices** are whole numbers in minor units here: `1299` means 12.99. Campaign budgets are the other way round (`50` means 50.00).
+- **Product sets:** build the filter with `meta_get_suggested_filter` and show the user the sample products before creating the set.
+- **Feed rules can't be removed on their own.** Say so before adding one. Deleting the whole feed removes it.
+- **Deletes can't be undone.** Deleting a catalog also deletes its products, sets and feeds. If active ads use a catalog or set, the delete is refused; use `confirm_in_use: true` only when the user accepts that those ads stop.
+- **Zoma can't create the catalog ad itself yet.** It can prepare the catalog, product set and pixel; the user creates the ad in Meta Ads Manager.
+
+<!-- zoma-catalogs:end -->
 <!-- zoma-google:start -->
 ## Google Ads (when enabled for the account)
 Reads (LIST, LOCATION SEARCH) are `google_ads_read`. `google_ads_write` (changes) and `google_ads_remove` (`KEYWORD REMOVE`, `CAMPAIGN REMOVE`) use the same two-call preview → `confirm: true` + `preview_token` flow and the same `verification: CONFIRMED` rule. Keywords, ads and asset groups are always created PAUSED; enabling each is its own UPDATE `status: ENABLED` preview.

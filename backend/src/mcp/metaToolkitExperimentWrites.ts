@@ -18,6 +18,7 @@ import { getJwtSecret } from '../config/jwt';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
 import { explainMetaError } from './metaToolkitDiagnostics';
+import { nextCursor } from './metaToolkitPaging';
 import {
   consumeToken, defaultConsumedTokenStore, type ConsumedTokens, previewFingerprint, previewedAt, previewResponse, previewTokenMatches,
   rememberTokenOutcome, replayTokenOutcome, type WriteVerification,
@@ -258,6 +259,11 @@ export async function runMetaExperimentWriteTool(
     }
     return out;
   };
+  /** Why a campaign that is on the account can't run in a study, if so. */
+  const goneReason = (campaign: any) => {
+    const status = String(campaign?.effective_status ?? '');
+    return ['DELETED', 'ARCHIVED'].includes(status) ? `Campaign is ${status.toLowerCase()}.` : undefined;
+  };
   /** The account's studies, page by page. */
   const studyPages = async function* (fields: string) {
     let after: string | undefined;
@@ -267,16 +273,16 @@ export async function runMetaExperimentWriteTool(
       // ENG-3543: no list is a failed read, not "no campaign is in a study" or "not this account's study".
       requireMetaRows(res, 'Could not read from Meta: Meta request failed. Nothing was changed.');
       yield res;
-      const next = res?.paging?.next ? res?.paging?.cursors?.after : undefined;
-      if (typeof next !== 'string' || !next || seen.has(next)) return;
+      const next = nextCursor(res?.paging);
+      if (!next || seen.has(next)) return;
       seen.add(next); after = next;
     }
   };
-  /** Campaigns already in a running or scheduled study on this account; a cancelled one doesn't count. */
+  /** Campaigns already in a running or scheduled study on this account; a cancelled one doesn't count. ENG-3931: Meta gives 25 a cell unless asked for more. */
   const campaignsInStudies = async () => {
     const nowS = Math.floor(deps.now() / 1000);
     const busy = new Map<string, string>();
-    for await (const studies of studyPages('id,end_time,canceled_time,cells{campaigns}')) {
+    for await (const studies of studyPages('id,end_time,canceled_time,cells{campaigns.limit(500){id}}')) {
       for (const s of list(studies)) {
         // ENG-3807: a cancelled study may keep its planned end_time.
         if (s?.canceled_time) continue;
@@ -305,7 +311,8 @@ export async function runMetaExperimentWriteTool(
     const results = ids.map((id: string) => {
       const reasons: string[] = [];
       const status = String(campaigns.get(id)?.effective_status ?? '');
-      if (['DELETED', 'ARCHIVED'].includes(status)) reasons.push(`Campaign is ${status.toLowerCase()}.`);
+      const gone = goneReason(campaigns.get(id));
+      if (gone) reasons.push(gone);
       if (busy.has(id)) reasons.push(`Campaign is already in study ${busy.get(id)}.`);
       return { campaign_id: id, name: campaigns.get(id)?.name ?? null, effective_status: status || null, eligible: reasons.length === 0, reasons };
     });
@@ -330,7 +337,9 @@ export async function runMetaExperimentWriteTool(
     // ENG-3764: counted from the preview, also on its confirm. Counted from the confirm it would never match the token.
     const defaultStart = Math.floor(previewedAt(confirm === true ? previewToken : undefined, nowMs) / 1000) + DEFAULT_START_DELAY_S;
     const window = parseWindow(args, nowS, defaultStart);
-    await campaignsOf(cells.flatMap((c) => c.campaign_ids));
+    // ENG-3812: the create tools refuse what the eligibility check calls not eligible.
+    const gone = [...await campaignsOf(cells.flatMap((c) => c.campaign_ids))].flatMap(([id, c]) => (goneReason(c) ? [`${id}: ${goneReason(c)}`] : []));
+    if (gone.length) throw new MetaToolkitRefusal(`${gone.join(' ')} Nothing was changed.`);
     const busy = await campaignsInStudies();
     const clash = cells.flatMap((c) => c.campaign_ids).filter((id) => busy.has(id));
     if (clash.length) throw new MetaToolkitRefusal(`Campaigns already in a study: ${clash.join(', ')}. Nothing was changed.`);

@@ -34,12 +34,14 @@
  * refused, not rounded) and echoed as both.
  */
 import { trackingMessageForZoma, ZOMA_NO_TRACKING_OVERRIDE } from '../services/googleAdsTrackingPreflight';
+import { watchChanges } from '../utils/acceptedChange';
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, SPEND_CEILING_RAISE_PATH, type MetaSpendCeilingPolicy, type MetaSpendCeilingVerdict } from '../services/agentMode/metaSpendCeiling';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { spendCannotRise } from './zomaSpendDirection';
 import { youtubeAdsWritesEnabled } from './zomaToolDefinitions';
 import { assertBidTargetIsAddressable } from '../services/googleAdsBidTargets';
+import { pinnedPositions } from '../utils/googleAdPins';
 import { resolveZomaImageUrl } from './metaToolkitCreatives';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import { classifyCampaignChange, type CampaignChange, type CampaignChangeClassification } from '../services/campaignChangeRiskPolicy';
@@ -66,8 +68,10 @@ export interface GoogleCampaignState {
   googleSearch?: boolean; searchPartners?: boolean; displayNetwork?: boolean;
 }
 export interface GoogleAdGroupState { resourceName: string; name?: string; status: string; campaign?: string; cpcBidMicros?: number }
-export interface GoogleKeywordState { resourceName: string; text: string; matchType: string; status?: string; negative: boolean; adGroup?: string }
-export interface GoogleAdState { resourceName: string; status: string; type?: string; adGroup?: string; finalUrls?: string[]; headlines?: string[]; descriptions?: string[] }
+export interface GoogleKeywordState { resourceName: string; text: string; matchType: string; status?: string; /** Undefined: Google's answer didn't say. */ negative?: boolean; adGroup?: string }
+export interface GoogleAdState { resourceName: string; status: string; type?: string; adGroup?: string; finalUrls?: string[]; headlines?: string[]; descriptions?: string[];
+  /** ENG-3817: pinned position (HEADLINE_1, ...) by text. */
+  headlinePins?: Record<string, string>; descriptionPins?: Record<string, string> }
 export interface GoogleAssetState { resourceName: string; name?: string; type: string; text?: string }
 export interface GoogleAssetGroupState { resourceName: string; name?: string; status: string; campaign?: string; finalUrls?: string[] }
 export interface GoogleCampaignBrand { businessName?: string; logoAssets: string[] }
@@ -175,8 +179,10 @@ export function mapGoogleReadRow(kind: GoogleReadKind, row: any): any | null {
   }
   if (kind === 'keyword' || kind === 'ad_group_keywords') {
     const k = row.adGroupCriterion;
+    // ENG-3973: for one keyword, a missing or unreadable field stays unknown, so its removal needs the user's approval.
+    const negative = kind === 'keyword' && typeof k?.negative !== 'boolean' ? undefined : k?.negative === true;
     return k?.resourceName && k.keyword?.text
-      ? ({ resourceName: k.resourceName, text: k.keyword.text, matchType: k.keyword.matchType, status: k.status, negative: k.negative === true, adGroup: k.adGroup } as GoogleKeywordState) : null;
+      ? ({ resourceName: k.resourceName, text: k.keyword.text, matchType: k.keyword.matchType, status: k.status, negative, adGroup: k.adGroup } as GoogleKeywordState) : null;
   }
   if (kind === 'campaign_negative_keywords') {
     const k = row.campaignCriterion;
@@ -186,7 +192,8 @@ export function mapGoogleReadRow(kind: GoogleReadKind, row: any): any | null {
   if (kind === 'ad') {
     const a = row.adGroupAd;
     return a?.resourceName ? ({ resourceName: a.resourceName, status: a.status, type: a.ad?.type, adGroup: a.adGroup, finalUrls: a.ad?.finalUrls,
-      headlines: a.ad?.responsiveSearchAd?.headlines?.map((h: any) => h.text), descriptions: a.ad?.responsiveSearchAd?.descriptions?.map((d: any) => d.text) } as GoogleAdState) : null;
+      headlines: a.ad?.responsiveSearchAd?.headlines?.map((h: any) => h.text), descriptions: a.ad?.responsiveSearchAd?.descriptions?.map((d: any) => d.text),
+      headlinePins: pinnedPositions(a.ad?.responsiveSearchAd?.headlines), descriptionPins: pinnedPositions(a.ad?.responsiveSearchAd?.descriptions) } as GoogleAdState) : null;
   }
   if (kind === 'asset') {
     const a = row.asset;
@@ -392,6 +399,8 @@ interface ValidatedWrite {
   expectedEdit?: { name?: string; cpcBidMicros?: number; searchPartners?: boolean; displayNetwork?: boolean };
   /** ENG-2979: AD UPDATE responsive search ad content — the values the read-back must show. */
   expectedAdContent?: { headlines?: string[]; descriptions?: string[]; finalUrl?: string };
+  /** ENG-3817: AD UPDATE — the pins of the texts that stay, which the read-back must still show. */
+  expectedPins?: { headlines: Record<string, string>; descriptions: Record<string, string> };
   /** KEYWORD ADD / ADD_NEGATIVE: what the read-back of the parent's keyword list must contain. */
   keywords?: ToolkitKeyword[];
   /** Keyword list read before (duplicates) and after (read-back) the write. */
@@ -480,6 +489,8 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
     need(isCustomerResource(cid, kind, args[field]), `${field} must be a ${RESOURCE[kind]} resource name in customer ${cid} (customers/${cid}/${RESOURCE[kind]}/<id>).`);
     return args[field] as string;
   };
+  /** ENG-3904: Google refuses a longer name, on a new object as on a rename. */
+  const nameFits = (name: unknown = args.name, max = 255, count = chars) => need(nonBlank(name) && count(name) <= max, `name must be a non-empty string of at most ${max} characters.`);
   const createdPaused = () => {
     if (args.status !== undefined && args.status !== 'PAUSED') {
       throw new MetaToolkitRefusal('New campaigns, ad groups, keywords, ads and asset groups are always created PAUSED. Create it paused first, then enable it with a separate UPDATE status=ENABLED preview and approval.');
@@ -559,7 +570,7 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
       else expectedEdit.displayNetwork = args[key];
     }
     if (args.name !== undefined) {
-      need(nonBlank(args.name) && chars(args.name.trim()) <= 255, 'name must be a non-empty string of at most 255 characters.');
+      nameFits(typeof args.name === 'string' ? args.name.trim() : args.name);
       dispatchArgs.name = expectedEdit.name = (args.name as string).trim();
     }
     if (args.cpc_bid !== undefined) dispatchArgs.cpc_bid_micros = expectedEdit.cpcBidMicros = positiveMicros(args.cpc_bid, currency, 'cpc_bid');
@@ -574,6 +585,7 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
     }
     case 'BUDGET CREATE': {
       need(nonBlank(args.name), 'BUDGET CREATE requires name.');
+      nameFits();
       need(args.explicitly_shared === undefined || typeof args.explicitly_shared === 'boolean', 'explicitly_shared must be true or false.');
       const micros = positiveMicros(args.amount, currency, 'amount');
       return {
@@ -589,6 +601,7 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
     case 'CAMPAIGN CREATE': {
       createdPaused();
       need(nonBlank(args.name), 'CAMPAIGN CREATE requires name.');
+      nameFits();
       // Display is not offered: Zoma cannot create Display ads, so a Display campaign could never serve.
       need(['SEARCH', 'PERFORMANCE_MAX'].includes(args.type), 'type must be SEARCH or PERFORMANCE_MAX (Display campaigns are not available in Zoma).');
       for (const key of ['target_search_network', 'target_content_network']) {
@@ -653,6 +666,7 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
     case 'AD_GROUP CREATE': {
       createdPaused();
       need(nonBlank(args.name), 'AD_GROUP CREATE requires name.');
+      nameFits();
       need(args.type === 'SEARCH_STANDARD', 'type must be SEARCH_STANDARD (Display ad groups are not available in Zoma).');
       const campaign = resource('campaign', 'campaign_resource_name');
       return {
@@ -743,6 +757,8 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
     case 'ASSET_GROUP CREATE': {
       createdPaused();
       need(nonBlank(args.name), 'ASSET_GROUP CREATE requires name.');
+      // Google's limit here is 128, with no mention of double-width characters.
+      nameFits(args.name, 128, (v) => [...v].length);
       const campaign = resource('campaign', 'campaign_resource_name');
       const descriptions = texts('descriptions', GOOGLE_TEXT_LIMITS.pmaxDescriptions);
       need(descriptions.some((d) => chars(d) <= 60), 'Performance Max needs at least one description of 60 characters or fewer.');
@@ -871,6 +887,10 @@ function verify(validated: ValidatedWrite, entity: string, readBack: any | null)
     if (e.finalUrl !== undefined && !Array.isArray(readBack.finalUrls)) return 'UNCONFIRMED';
     if (e.headlines && !same(readBack.headlines, e.headlines)) return 'MISMATCH';
     if (e.descriptions && !same(readBack.descriptions, e.descriptions)) return 'MISMATCH';
+    const pinsKept = (kept: Record<string, string> | undefined, now: Record<string, string> | undefined) =>
+      Object.entries(kept ?? {}).every(([text, position]) => now?.[text] === position);
+    if (!pinsKept(validated.expectedPins?.headlines, readBack.headlinePins)) return 'MISMATCH';
+    if (!pinsKept(validated.expectedPins?.descriptions, readBack.descriptionPins)) return 'MISMATCH';
     if (e.finalUrl !== undefined && !same(readBack.finalUrls, [e.finalUrl])) return 'MISMATCH';
     return 'CONFIRMED';
   }
@@ -1242,6 +1262,17 @@ export async function executeGoogleToolkitWrite(
       lines.push(`Responsive search ad ${prior.resourceName} (status ${prior.status}, unchanged):`);
       if (e.headlines) lines.push(`Headlines: ${list(prior.headlines)} → ${list(e.headlines)}.`);
       if (e.descriptions) lines.push(`Descriptions: ${list(prior.descriptions)} → ${list(e.descriptions)}.`);
+      // ENG-3817: a pinned text always shows in its position, for example a legal line. It stays pinned only while it is in the ad.
+      const pins = (now: Record<string, string> | undefined, next: string[] | undefined) => {
+        const all = next ? Object.entries(now ?? {}) : [];
+        const say = (some: Array<[string, string]>) => some.map(([text, position]) => `"${text}" (${position.toLowerCase().replace('_', ' ')})`).join(', ');
+        const kept = all.filter(([text]) => next!.includes(text));
+        const lost = all.filter(([text]) => !next!.includes(text));
+        if (kept.length) lines.push(`Pinned, stays pinned: ${say(kept)}.`);
+        if (lost.length) lines.push(`Pinned now, but no longer in the ad: ${say(lost)}. The new texts are not pinned, so Google decides what shows there.`);
+        return Object.fromEntries(kept);
+      };
+      validated.expectedPins = { headlines: pins(prior.headlinePins, e.headlines), descriptions: pins(prior.descriptionPins, e.descriptions) };
       if (e.finalUrl !== undefined) lines.push(`Final URL: ${prior.finalUrls?.[0] ?? '(none)'} → ${e.finalUrl}.`);
       lines.push('Edited ads go back through Google policy review; the ad may stop serving until it is approved again.');
     } else if (validated.expectedEdit) {
@@ -1348,7 +1379,10 @@ export async function executeGoogleToolkitWrite(
   // A proven cut needs no browser approval on Databricks (zomaSpendDirection); a classification failure means it can raise spend.
   let cannotRise = false;
   try {
-    cannotRise = spendCannotRise(googleWriteToCampaignChanges(userId, cid, entity, action, validated, state.prior), Object.keys(args));
+    // ENG-3969: without a normal keyword fewer ads show; without a negative one, ads show for its searches again.
+    cannotRise = op === 'KEYWORD REMOVE'
+      ? (state.prior as GoogleKeywordState).negative === false
+      : spendCannotRise(googleWriteToCampaignChanges(userId, cid, entity, action, validated, state.prior), Object.keys(args));
   } catch {
     cannotRise = false;
   }
@@ -1378,7 +1412,7 @@ export async function executeGoogleToolkitWrite(
   }
 
   // A throw after the token was consumed is treated like a transport failure: outcome unknown.
-  const result = await dispatchOnce(deps, userId, validated.dispatchArgs);
+  const { result, accepted } = await watchChanges(async (isAccepted) => ({ result: await dispatchOnce(deps, userId, validated.dispatchArgs), accepted: isAccepted() }));
   const objectId = validated.target?.resourceName ?? validated.keywordList?.resourceName ?? null;
   if (result?.success === false && result?.errorType === 'unsupported_field') {
     // ENG-592: Google accepted the mutate but read-back shows it unchanged. Never success.
@@ -1387,7 +1421,8 @@ export async function executeGoogleToolkitWrite(
       message: String(result.error ?? 'Google accepted the change but read-back shows it did not apply.'),
     };
   }
-  if (result?.success !== true && outcomeUnknown(result)) {
+  // ENG-3449: Google accepted the change and a step after it failed (its read-back hit the rate limit), so it is not a refusal.
+  if (result?.success !== true && (accepted || outcomeUnknown(result))) {
     // The request may have reached Google and been applied (e.g. a timeout after Google
     // committed). "Did not apply" here invites a retry that double-applies a CREATE, so this
     // is UNCONFIRMED, metered as a write, with the current state read back when we can.
@@ -1399,7 +1434,9 @@ export async function executeGoogleToolkitWrite(
       id: objectId,
       status: readBack?.status ?? null,
       ...(Number.isFinite(readBack?.amountMicros) ? { amount_micros: readBack.amountMicros, amount: formatMicros(readBack.amountMicros, currency) } : {}),
-      message: `UNCONFIRMED: the ${action} ${entity} request failed without a definite answer from Google Ads (${String(result?.error ?? 'unknown error')}), so it may or may not have been applied. `
+      message: (accepted
+        ? `UNCONFIRMED: Google Ads accepted the ${action} ${entity}, but checking the result failed (${String(result?.error ?? 'unknown error')}). It was probably applied. `
+        : `UNCONFIRMED: the ${action} ${entity} request failed without a definite answer from Google Ads (${String(result?.error ?? 'unknown error')}), so it may or may not have been applied. `)
         + (validated.target
           ? `Do not retry blindly — check the current ${entity} state first${readBack ? ' (read back above)' : ''}.`
           : `Do not retry blindly — list the ${PLURAL[entity] ?? `${entity.toLowerCase()}s`} first to check whether ${what}.`),

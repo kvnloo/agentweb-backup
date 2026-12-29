@@ -239,6 +239,29 @@ export function assertGoogleToolkitCall(name: string, args: any): void {
   throw new MetaToolkitRefusal(`${entity} ${action} is not part of the Google Ads toolkit surface.`);
 }
 
+/** ENG-3821: the campaign or ad group a list is about, and where its rows are in the answer. */
+const GOOGLE_LIST_PARENTS: Record<string, { rows: string; from: 'campaign' | 'ad_group'; noun: string; name: (args: any) => unknown }> = {
+  AD_GROUP: { rows: 'adGroups', from: 'campaign', noun: 'Campaign', name: (a) => a.campaign_resource_name },
+  KEYWORD: { rows: 'keywords', from: 'ad_group', noun: 'Ad group', name: (a) => a.ad_group_resource_name },
+  AD: { rows: 'ads', from: 'ad_group', noun: 'Ad group', name: (a) => a.ad_group_resource_name },
+  CAMPAIGN_CONVERSION_GOAL: { rows: 'conversionGoals', from: 'campaign', noun: 'Campaign', name: (a) => a.campaign_id && `customers/${a.customer_id}/campaigns/${a.campaign_id}` },
+};
+
+/**
+ * ENG-3821: Google gives the same empty list for a campaign or ad group that isn't in the account as for an empty one, so an
+ * empty list asks which it is. Refuses when it isn't there; returns the failed answer when Google couldn't say.
+ */
+async function failedParentCheck(args: any, result: any, read: (query: string) => Promise<any>): Promise<any> {
+  const parent = Object.prototype.hasOwnProperty.call(GOOGLE_LIST_PARENTS, String(args?.entity_type)) ? GOOGLE_LIST_PARENTS[String(args.entity_type)] : undefined;
+  if (!parent || result?.success !== true || !Array.isArray(result[parent.rows]) || result[parent.rows].length) return undefined;
+  const name = parent.name(args);
+  if (typeof name !== 'string' || !/^customers\/\d+\/(campaigns|adGroups)\/\d+$/.test(name)) return undefined;
+  const found = await read(`SELECT ${parent.from}.resource_name FROM ${parent.from} WHERE ${parent.from}.resource_name = '${name}'`);
+  if (found?.success !== true) return found;
+  if (!found.results?.length) throw new MetaToolkitRefusal(`${parent.noun} ${name} was not found in this Google Ads account.`);
+  return undefined;
+}
+
 /** Execute a toolkit READ through the shared registry, flagged externalMcp. */
 export async function executeGoogleToolkitRead(
   name: string,
@@ -249,7 +272,12 @@ export async function executeGoogleToolkitRead(
   if (!context?.userId) throw new MetaToolkitRefusal('Google Ads toolkit calls require an authenticated user.');
   assertGoogleToolkitCall(name, args);
   if (isGoogleToolkitWrite(name, args)) throw new MetaToolkitRefusal('Writes go through the guarded write path.');
-  return shapeGoogleToolkitRead(name, args, await registry.execute(name, args, { ...context, externalMcp: true }));
+  const run = (tool: string, toolArgs: any) => registry.execute(tool, toolArgs, { ...context, externalMcp: true });
+  const result = await run(name, args);
+  const failed = name === GOOGLE_ADS_API_TOOL
+    ? await failedParentCheck(args, result, (query) => run('call_google_ads_reporting_api', { customer_id: args.customer_id, mode: 'raw', query }))
+    : undefined;
+  return failed ?? shapeGoogleToolkitRead(name, args, result);
 }
 
 const servingFields = (state: string) => ({ serving_state: state, serving: state === 'DELIVERING', ready: state === 'READY' || state === 'DELIVERING' });

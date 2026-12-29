@@ -19,9 +19,9 @@ jest.mock('../services/journeyMilestones', () => ({ noteProductUse: jest.fn(), n
 
 import { runZomaTool, type ZomaOnboardingDeps } from '../mcp/zomaOnboarding';
 import { parseZomaConnectFailure, type ZomaConnectFailure, type ZomaConnectFailureStore } from '../mcp/zomaConnectFailure';
-import { completeXAdsConnect, PendingXConnects, type ZomaXAdsConnectDeps } from '../mcp/zomaXAdsConnect';
-import { completeMetaConnect, type ZomaDeviceFlowDeps } from '../mcp/zomaDeviceFlow';
-import { completeGoogleConnect, type ZomaGoogleDeps } from '../mcp/zomaGoogleConnect';
+import { ApprovedXConnects, completeXAdsConnect, selectXAdsAccounts, PendingXConnects, type ZomaXAdsConnectDeps } from '../mcp/zomaXAdsConnect';
+import { completeMetaConnect, selectMetaAccounts, type ZomaDeviceFlowDeps } from '../mcp/zomaDeviceFlow';
+import { completeGoogleConnect, selectGoogleAccounts, type ZomaGoogleDeps } from '../mcp/zomaGoogleConnect';
 import { completeLinkedInAdsConnect, selectLinkedInAdsAccounts, type ZomaLinkedInAdsDeps } from '../mcp/zomaLinkedInAdsConnect';
 import { defaultZomaLinkCodec, ZOMA_MCP_SETUP } from '../mcp/zomaSetupLinks';
 
@@ -212,10 +212,18 @@ describe('X Ads callback', () => {
     encrypt: (p, u) => `enc(${p},${u})`,
     saveAccount: jest.fn().mockResolvedValue(undefined),
     pending: new PendingXConnects(),
+    approved: new ApprovedXConnects(),
+    getUserEmail: async () => 'owner@shop.example',
     now: () => NOW,
     fetchImpl: fetchImpl as any,
     connectFailures,
   });
+
+  /** What the person does on the page that names the Zoma account: Connect, with every offered ad account ticked. */
+  const connectX = async (d: ZomaXAdsConnectDeps) => {
+    const step: any = await completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d);
+    return step.kind === 'pick_account' ? selectXAdsAccounts({ t: step.token, account_id: step.accounts.map((a: any) => a.account_id) }, d) : step;
+  };
 
   it('no X Ads account: recorded for the user the link was for; the page is unchanged', async () => {
     const fetchImpl = jest.fn()
@@ -250,7 +258,7 @@ describe('X Ads callback', () => {
       .mockResolvedValueOnce(text({ data: [{ id: 'acc1', name: 'Acme', currency: 'USD' }] }));
     const d = xDeps(fetchImpl);
     d.pending.add('rt', 'u1', 'rts', NOW);
-    expect(await completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d)).toMatchObject({ title: 'X Ads connected' });
+    expect(await connectX(d)).toMatchObject({ title: 'X Ads connected' });
     expect(d.connectFailures.clear).toHaveBeenCalledWith('u1');
     expect(d.connectFailures.record).not.toHaveBeenCalled();
   });
@@ -316,7 +324,7 @@ describe('X Ads callback', () => {
     const d = xDeps(fetchImpl);
     (d.saveAccount as jest.Mock).mockRejectedValueOnce(new Error('ConditionalCheckFailedException on Dev-AW-ConnectedAccounts'));
     d.pending.add('rt', 'u1', 'rts', NOW);
-    const page: any = await completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d);
+    const page: any = await connectX(d);
     expect(page).toMatchObject({ status: 502, title: 'X Ads not connected' });
     expect(page.body).toContain('Zoma could not save your X Ads connection');
     expect(page.body).not.toMatch(/Conditional|Dev-AW/);
@@ -330,7 +338,7 @@ describe('X Ads callback', () => {
       .mockResolvedValueOnce(text({ data: [{ id: 'acc1', name: 'Acme', currency: 'USD' }] }));
     const d = xDeps(fetchImpl);
     d.pending.add('rt', 'u1', 'rts', NOW);
-    expect(await completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d)).toMatchObject({ title: 'X Ads connected' });
+    expect(await connectX(d)).toMatchObject({ title: 'X Ads connected' });
     const reload: any = await completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d);
     expect(reload.title).toBe('Link expired');
     expect(d.connectFailures.record).not.toHaveBeenCalled();
@@ -349,11 +357,18 @@ describe('Meta callback (link from zoma_status)', () => {
       mintMcpMetaLink: jest.fn().mockResolvedValue(CONNECT),
       finalizeMeta: jest.fn(),
       connectAdAccounts: jest.fn().mockResolvedValue(undefined),
+      getUserEmail: async () => 'owner@shop.example',
       readiness: jest.fn().mockResolvedValue({ blocker: null }),
       connectFailures,
       ...over,
     } as unknown as ZomaDeviceFlowDeps;
     return { d, connectFailures };
+  };
+
+  /** What the person does on the page that names the Zoma account: Connect, with every offered ad account ticked. */
+  const connectMeta = async (d: ZomaDeviceFlowDeps) => {
+    const step: any = await completeMetaConnect({ state: 's', code: 'c' }, d);
+    return step.kind === 'pick_account' ? selectMetaAccounts({ t: step.token, account_id: step.accounts.map((a: any) => a.account_id) }, d) : step;
   };
 
   it('declined on Meta: recorded', async () => {
@@ -409,7 +424,7 @@ describe('Meta callback (link from zoma_status)', () => {
       .mockResolvedValueOnce({ flow: 'marketing', adAccounts: [{ account_id: '111', name: 'Shop', currency: 'USD', account_status: 1 }], tokenSessionId: 't' })
       .mockRejectedValue(metaCodeUsed());
     const { d, connectFailures } = metaDeps({ finalizeMeta } as any);
-    expect((await completeMetaConnect({ state: 's', code: 'c' }, d) as any).title).toBe('Meta connected');
+    expect((await connectMeta(d)).title).toBe('Meta connected');
     expect((await completeMetaConnect({ state: 's', code: 'c' }, d) as any).title).toBe('Meta not connected');
     expect(connectFailures.record).not.toHaveBeenCalled();
     expect(connectFailures.clear).toHaveBeenCalledTimes(1);
@@ -427,7 +442,7 @@ describe('Meta callback (link from zoma_status)', () => {
     const { d, connectFailures } = metaDeps({
       finalizeMeta: jest.fn().mockResolvedValue({ flow: 'marketing', adAccounts: [{ account_id: '111', name: 'Shop', currency: 'USD', account_status: 1 }], tokenSessionId: 't' }),
     } as any);
-    const page: any = await completeMetaConnect({ state: 's', code: 'c' }, d);
+    const page: any = await connectMeta(d);
     expect(page.title).toBe('Meta connected');
     expect(connectFailures.clear).toHaveBeenCalledWith('u1');
     expect(connectFailures.record).not.toHaveBeenCalled();
@@ -443,6 +458,7 @@ describe('Google Ads callback (link from zoma_status)', () => {
       finalize: jest.fn(),
       connect: jest.fn().mockResolvedValue({ ok: true, connected: 1 }),
       mintLink: jest.fn().mockResolvedValue('https://accounts.google.com/o/oauth2/v2/auth?state=s'),
+      getUserEmail: async () => 'owner@shop.example',
       enabled: () => true,
       connectFailures,
       ...over,
@@ -450,6 +466,12 @@ describe('Google Ads callback (link from zoma_status)', () => {
     return { d, connectFailures };
   };
   const finalized = (leaves: any[]) => ({ tokenSessionId: 't', connectableLeaves: leaves, notEnabledCustomerIds: [], accountTree: [] });
+
+  /** What the person does on the page that names the Zoma account: Connect, with every offered ad account ticked. */
+  const connectGoogle = async (d: ZomaGoogleDeps) => {
+    const step: any = await completeGoogleConnect({ state: 's', code: 'c' }, d);
+    return step.kind === 'pick_account' ? selectGoogleAccounts({ t: step.token, account_id: step.accounts.map((a: any) => a.account_id) }, d) : step;
+  };
 
   it('declined on Google: recorded', async () => {
     const { d, connectFailures } = googleDeps();
@@ -473,13 +495,14 @@ describe('Google Ads callback (link from zoma_status)', () => {
       finalize: jest.fn().mockResolvedValue(finalized([{ customerId: '123', name: 'A', currency: 'USD' }])),
       connect: jest.fn().mockResolvedValue({ ok: false, reason: 'token_session_missing' }),
     });
-    await completeGoogleConnect({ state: 's', code: 'c' }, expired.d);
+    const expiredPage: any = await connectGoogle(expired.d);
+    expect(expiredPage.message).toContain('you are already done');
     expect(expired.connectFailures.record).not.toHaveBeenCalled();
   });
 
   it('connected: an earlier failure is cleared', async () => {
     const { d, connectFailures } = googleDeps({ finalize: jest.fn().mockResolvedValue(finalized([{ customerId: '123', name: 'A', currency: 'USD' }])) });
-    const page: any = await completeGoogleConnect({ state: 's', code: 'c' }, d);
+    const page: any = await connectGoogle(d);
     expect(page.title).toBe('Google Ads connected');
     expect(connectFailures.clear).toHaveBeenCalledWith('u1');
   });
@@ -502,7 +525,7 @@ describe('Google Ads callback (link from zoma_status)', () => {
   it('reloads: connected, then the reloaded page (code spent) neither records nor re-clears', async () => {
     const finalize = jest.fn().mockResolvedValueOnce(finalized([{ customerId: '123', name: 'A', currency: 'USD' }])).mockRejectedValue(oauthInvalidGrant());
     const { d, connectFailures } = googleDeps({ finalize });
-    expect((await completeGoogleConnect({ state: 's', code: 'c' }, d) as any).title).toBe('Google Ads connected');
+    expect((await connectGoogle(d)).title).toBe('Google Ads connected');
     expect((await completeGoogleConnect({ state: 's', code: 'c' }, d) as any).title).toBe('Google Ads not connected');
     expect(connectFailures.record).not.toHaveBeenCalled();
     expect(connectFailures.clear).toHaveBeenCalledTimes(1);

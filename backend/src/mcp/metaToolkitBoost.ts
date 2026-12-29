@@ -20,10 +20,11 @@
  */
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import { getJwtSecret } from '../config/jwt';
+import { applyMetaAdSetCreateRules } from '../services/agentMode/metaAdSetCreateRules';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { metaFailureReason } from '../utils/metaErrorDetail';
 import { MetaToolkitRefusal, requireMetaRows } from './metaToolkitErrors';
-import { readAllPages } from './metaToolkitPaging';
+import { nextCursor, readAllPages } from './metaToolkitPaging';
 import { assertAdsManagementGranted, spendCeilingPolicyFromEnv } from './metaToolkitWrites';
 import { assertZomaWriteReady, ZomaNotReadyError } from './zomaOnboarding';
 import {
@@ -217,8 +218,8 @@ export async function runMetaBoostTool(
   for (let i = 0; i < MEDIA_MAX_PAGES && !media; i += 1) {
     const res = await read(`${spec.ig_account_id}/media`, { fields: 'id,caption,media_type,permalink', limit: MEDIA_PAGE_SIZE, ...(after ? { after } : {}) });
     media = rows(res).find((m: any) => String(m?.id) === spec.ig_media_id);
-    const next = res?.paging?.next ? res?.paging?.cursors?.after : undefined;
-    if (typeof next !== 'string' || !next || next === after) break;
+    const next = nextCursor(res?.paging);
+    if (!next || next === after) break;
     after = next;
   }
   if (!media) {
@@ -257,6 +258,12 @@ export async function runMetaBoostTool(
   // The campaign is run through the shared gate now, so a refusal surfaces at preview.
   const campaignGate = await prepare('CAMPAIGN', campaignParams);
   if (!campaignGate.dispatch) throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${campaignGate.error}`);
+  // ENG-3950: the ad set's rules too. It is prepared only after the campaign exists, so a refusal there would leave an empty campaign behind.
+  try {
+    applyMetaAdSetCreateRules(adSetParams(), campaignParams);
+  } catch (error) {
+    throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${errorText(error)}`);
+  }
 
   const fingerprint = previewFingerprint({
     userId, tool: name, accountId, spec, money: money.confirmation,
@@ -316,9 +323,10 @@ export async function runMetaBoostTool(
     const stopped = (what: keyof typeof BOOST_STEPS, reason: string, unknown: boolean) => {
       const failed_step = BOOST_STEPS[what];
       if (unknown) {
+        // ENG-3784: without a campaign id, leftovers() says "Nothing was created", but here the campaign itself may exist.
         return {
           success: false, verification: 'UNCONFIRMED' as WriteVerification, id: created.campaign_id ?? null, created,
-          message: `UNCONFIRMED: the ${what} request failed without a definite answer from Meta (${reason}), so it may or may not exist. Do not retry blindly; check the ad account first.${leftovers()}`,
+          message: `UNCONFIRMED: the ${what} request failed without a definite answer from Meta (${reason}), so it may or may not exist. Do not retry blindly; check the ad account first.${created.campaign_id ? leftovers() : ''}`,
         };
       }
       if (!created.campaign_id) return { status: 'FAILED', success: false, failed_step, id: null, created, message: `The ${what} was refused (${reason}).${leftovers()}` };

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'async_hooks';
+import { noteChangeAccepted } from './acceptedChange';
 import axios from 'axios';
 import { parseBusinessUseCaseUsage } from './metaBusinessUsage';
 
@@ -11,9 +12,9 @@ const context = new AsyncLocalStorage<{
 }>();
 /** Meta's HTTP status for a limited call. A symbol, so it stays out of the JSON answer the agent gets (ENG-3638). */
 export const META_LIMITED_STATUS = Symbol('metaLimitedStatus');
-function limitedResult(minutes: number, status?: number) {
+function limitedResult(minutes: number, status?: number): { success: false; rate_limited: true; retryable?: true; retry_after_seconds: number; estimated_time_to_regain_access: number; retryAfterSeconds: number; message: string; [META_LIMITED_STATUS]?: number } {
   return { ...(status && status >= 400 ? { [META_LIMITED_STATUS]: status } : {}), success: false, rate_limited: true, estimated_time_to_regain_access: minutes,
-    retryAfterSeconds: Math.ceil(minutes * 60),
+    retryAfterSeconds: Math.ceil(minutes * 60), retry_after_seconds: Math.ceil(minutes * 60),
     message: `Meta rate limited this call. Estimated time to regain access: ${minutes} minute(s). Retry later.` };
 }
 function refusedForLimit(data: { error?: { code?: unknown } } | undefined, status?: number) {
@@ -39,16 +40,17 @@ async function retryAllowed(headers: any, data: any, status?: number, mutating =
   if (!state) return false;
   // ENG-3745: once a change was sent, high usage alone is no refusal. Meta's answer, with the new ID or the real error, is kept.
   if ((state.writeSent || mutating) && !refusedForLimit(data, status)) {
-    if (mutating && status !== undefined && status < 400) state.writeAccepted = true;
+    if (mutating && status !== undefined && status < 400) { state.writeAccepted = true; noteChangeAccepted(); }
     return false;
   }
   const limited = signal(headers, data, status);
   if (!limited) return false;
   const write = state.write || mutating;
-  // Warn only when a mutating request actually reached Meta; a throttled preview read changed nothing.
+  // Warn only when a mutating request actually reached Meta; a throttled preview read changed nothing (ENG-3449: retryable).
+  // Meta documents that limited requests fail, but a wrong "nothing was changed" would end in a second campaign.
   state.limited = state.writeSent || mutating
     ? { ...limited, message: `${limited.message} This write was not retried and may have executed; verify its state before trying again.` }
-    : limited;
+    : { ...limited, retryable: true };
   state.limitError = () => limitError(limited.message, data?.error?.code);
   if (write || (state.retried && !state.waiting)) throw state.limitError();
   state.retried = true;
@@ -113,6 +115,8 @@ export async function toolkitMetaFetch(url: string, options: { timeoutMs?: numbe
 export function inMetaToolkitBackoffContext() { return !!context.getStore(); }
 /** ENG-3673: the rate limit that will be this call's answer, whatever the handler made of the error. */
 export function metaToolkitLimit() { return context.getStore()?.limited; }
+/** ENG-3674: whether this call sent Meta a request that changes something. */
+export function metaToolkitWriteSent() { return !!context.getStore()?.writeSent; }
 export async function withMetaToolkitBackoff<T>(write: boolean, sleep: ((ms: number) => Promise<void>) | undefined, run: () => Promise<T>) {
   const state = { write, retried: false, writeAccepted: false, sleep: sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))), limited: undefined as ReturnType<typeof limitedResult> | undefined };
   return context.run(state, async () => {
