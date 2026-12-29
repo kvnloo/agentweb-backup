@@ -37,6 +37,7 @@ import { trackingMessageForZoma, ZOMA_NO_TRACKING_OVERRIDE } from '../services/g
 import { watchChanges } from '../utils/acceptedChange';
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, SPEND_CEILING_RAISE_PATH, type MetaSpendCeilingPolicy, type MetaSpendCeilingVerdict } from '../services/agentMode/metaSpendCeiling';
+import { describeGoogleConstants } from './googleConstantNames';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { spendCannotRise } from './zomaSpendDirection';
 import { youtubeAdsWritesEnabled } from './zomaToolDefinitions';
@@ -79,6 +80,8 @@ export interface GoogleCampaignBrand { businessName?: string; logoAssets: string
 export interface GoogleToolkitWriteDeps {
   assertReady: (userId: string) => Promise<void>;
   read: (userId: string, customerId: string, kind: GoogleReadKind, resourceName: string) => Promise<any | null>;
+  /** One GAQL query on the resolved customer, for the names of location ids. Without it the preview shows the ids. */
+  query?: (userId: string, customerId: string, gaql: string) => Promise<any[]>;
   /** The call_google_ads_api handler Emma registers (emma/googleAdsTools.ts). */
   dispatch: (userId: string, args: Record<string, unknown>) => Promise<any>;
   /** Staged file (caller's own) or public https image URL → the URL Google's uploader fetches. Defaults to the Meta creative rule. */
@@ -245,6 +248,7 @@ export const defaultGoogleToolkitWriteDeps: GoogleToolkitWriteDeps = {
     }
     return mapped;
   },
+  query: async (userId, customerId, gaql) => (await import('../services/googleAdsService')).googleAdsService.queryReporting(userId, customerId, gaql),
   dispatch: async (userId, args) => (await import('../emma/googleAdsTools')).callGoogleAdsApiTool.execute(args, { userId }),
   spendCeilingPolicy: () => googleSpendCeilingPolicyFromEnv(process.env.GOOGLE_TOOLKIT_SPEND_CEILING),
   secret: () => getJwtSecret(),
@@ -1156,8 +1160,9 @@ export async function executeGoogleToolkitWrite(
         + `${!d.target_search_network || !d.target_content_network ? ` (off: ${[!d.target_search_network && 'search partners', !d.target_content_network && 'Display Network'].filter(Boolean).join(', ')})` : ''}.`);
     }
     const locations = (d.location_target_ids as number[] | undefined) ?? [];
+    const askGoogle = async (gaql: string) => (deps.query ? deps.query(userId, cid, gaql) : Promise.reject(new Error('no query')));
     lines.push(locations.length
-      ? `Locations: ${locations.join(', ')} (Google location ids) — people in, or showing interest in, these locations (Google's default).`
+      ? `Locations: ${await describeGoogleConstants('location', locations, askGoogle)} — people in, or showing interest in, these locations (Google's default).`
       : 'Locations: none set — the campaign can serve in every country.');
     if (args.type === 'PERFORMANCE_MAX') {
       const logoRn = String(validated.dispatchArgs.brand_logo_asset_resource_name);
