@@ -39,6 +39,7 @@ import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../servic
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
 import type { LifecycleEntity } from '../services/agentMode/metaToolkitLifecycleGraph';
+import { CHECKED_ON_CONFIRM } from './zomaNextStep';
 import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { metaChangeReview } from './zomaChangeReview';
 import { spendCannotRise } from './zomaSpendDirection';
@@ -701,7 +702,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   }
   const freshPreview = async () => {
     const refusal = action === 'CREATE' ? await deps.createCheck?.(userId, dispatchCall) : undefined;
-    if (refusal) throw new MetaToolkitRefusal(`Meta rejected this request when checking it: ${errorText(refusal).replace(/\.$/, '')}. Nothing was created. Fix this and run the preview again.`, metaFailureReason(refusal));
+    if (refusal) throw new MetaToolkitRefusal(`Meta rejected this request when checking it: ${errorText(refusal).replace(/\.$/, '')}. ${confirm === true ? CHECKED_ON_CONFIRM : 'Nothing was created. Fix this and run the preview again.'}`, metaFailureReason(refusal));
     return previewResponse({ secret, userId, now, fingerprint, preview: previewText, review, spendCannotRise: cannotRise });
   };
 

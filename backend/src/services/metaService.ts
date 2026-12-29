@@ -399,6 +399,11 @@ export class MetaService {
     return MetaService.withReadDeadline(() => checkingOnly.run(true, create), 'check of a new object');
   }
 
+  /** Whether the current code runs inside `checkOnly`. */
+  isCheckOnly(): boolean {
+    return checkingOnly.getStore() !== undefined;
+  }
+
   private log(message: string, data?: any) {
     console.log(`[MetaService] ${message}`, data ? JSON.stringify(data, null, 2) : '');
   }

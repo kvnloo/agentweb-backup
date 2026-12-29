@@ -148,6 +148,17 @@ const OBJECT_GONE = new RegExp(
 const OBJECT_GONE_NEXT =
   'Do not retry this change. Tell the user what the message above says, and offer to use a different one or create a new one.';
 
+/**
+ * ENG-3960, ENG-3961: Meta or Google refused the request in the check before the preview. The same call would be refused
+ * again. After a confirm (CHECKED_ON_CONFIRM), an earlier confirm may have made the change already.
+ */
+const REFUSED_IN_CHECK = /^(Meta|Google Ads) rejected this request when checking it: /;
+export const CHECKED_ON_CONFIRM = 'This call changed nothing, but an earlier confirm may already have made this change. Look for it before trying again.';
+const REFUSED_IN_CHECK_NEXT =
+  'Do not repeat the same call: it would be refused again. Fix what the error names, and ask the user if that changes what they wanted. Then call again without confirm for a new preview.';
+const REFUSED_ON_CONFIRM_NEXT =
+  'Read the object back (GET), or list what is new, to see whether an earlier confirm already made this change. If it did, tell the user and stop. If it did not, fix what the error names, then call again without confirm for a new preview.';
+
 /** Next step after a refused / failed call, from its message. */
 export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions = {}): string {
   const step = baseErrorNextStep(message, options);
@@ -157,6 +168,8 @@ export function zomaErrorNextStep(message: string, options: ZomaNextStepOptions 
 function baseErrorNextStep(message: string, options: ZomaNextStepOptions): string {
   // First, because a name in the message ("PREVIEW", "Sign in") could match a pattern below.
   if (OBJECT_GONE.test(message)) return OBJECT_GONE_NEXT;
+  // Before the preview_token / PREVIEW rule below: that one says to call again, and unchanged arguments would only be refused again.
+  if (REFUSED_IN_CHECK.test(message)) return message.endsWith(CHECKED_ON_CONFIRM) ? REFUSED_ON_CONFIRM_NEXT : REFUSED_IN_CHECK_NEXT;
   // ENG-3226: a tool no customer can use yet (zomaUnavailableTools.ts). Its message says "permission", which
   // would otherwise route to zoma_status + retry: a dead end, since nothing on the user's side can fix it.
   if (isZomaUnavailableRefusal(message)) return UNAVAILABLE_NEXT;

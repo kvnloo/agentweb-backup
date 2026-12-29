@@ -7,6 +7,7 @@ jest.mock('../client/mcpClientService', () => ({ McpClientService: jest.fn().moc
 import axios from 'axios';
 import { FacebookAdsApi } from 'facebook-nodejs-business-sdk';
 import { executeMetaToolkitWrite, type MetaToolkitWriteDeps } from '../metaToolkitWrites';
+import { zomaErrorNextStep } from '../zomaNextStep';
 import { AgentModeService } from '../../services/agentModeService';
 import { metaService } from '../../services/metaService';
 import { metaToolkitWriteSent, withMetaToolkitBackoff } from '../../utils/metaToolkitBackoff';
@@ -94,6 +95,29 @@ describe('ENG-3961 Meta checks a create before the preview', () => {
     else await service.createMetaAdsAd('u1', { ...p, adset_id: '20' });
     expect(posts()).toHaveLength(1);
     expect(posts()[0].params).toEqual(check);
+  });
+
+  it('the next step after a refusal is to fix the request, not to repeat it', async () => {
+    answerPost = TOO_LOW;
+    const { message } = await executeMetaToolkitWrite('u1', call(CREATES[1][2]), deps()).catch((e) => e);
+    expect(zomaErrorNextStep(message)).toMatch(/^Do not repeat the same call: it would be refused again\. Fix what the error names/);
+  });
+
+  it('a confirm that no longer matches and is refused does not claim that nothing was created', async () => {
+    answerPost = TOO_LOW;
+    const { message } = await executeMetaToolkitWrite('u1', { ...call(CREATES[1][2]), confirm: true, preview_token: 'old' }, deps()).catch((e) => e);
+    expect(message).toMatch(/an earlier confirm may already have made this change/);
+    expect(message).not.toMatch(/Nothing was created/);
+    expect(zomaErrorNextStep(message)).toMatch(/^Read the object back \(GET\), or list what is new/);
+  });
+
+  it('the check of an ad set does not read the pixel for the warning, so a limit there cannot skip the check', async () => {
+    const warning = jest.spyOn(service as any, 'buildMetaOptimisationEventWarning').mockResolvedValue(undefined);
+    await executeMetaToolkitWrite('u1', call(CREATES[1][2]), deps());
+    expect(posts()).toHaveLength(1);
+    expect(warning).not.toHaveBeenCalled();
+    await service.createMetaAdsAdSet('u1', { ...structuredClone(CREATES[1][2].params), account_id: '111', campaign_id: '10' });
+    expect(warning).toHaveBeenCalledTimes(1);
   });
 
   it('does not check again on the confirm, nor an update', async () => {

@@ -13268,7 +13268,8 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
       if (sendBidStrategy) normalizedParams.bid_strategy = strategy;
       else delete normalizedParams.bid_strategy;
 
-      const optimisationEventWarning = await this.buildMetaOptimisationEventWarning(
+      // ENG-3961: a check doesn't use this warning, and a rate limit on its pixel read would stop the check itself.
+      const optimisationEventWarning = metaService.isCheckOnly() ? undefined : await this.buildMetaOptimisationEventWarning(
         accessToken,
         normalizedParams.promoted_object,
       );
