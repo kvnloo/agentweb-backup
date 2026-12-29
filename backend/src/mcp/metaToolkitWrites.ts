@@ -251,7 +251,9 @@ function validateWriteShape(entity: string, action: string, args: any): any {
     params.status = 'PAUSED';
     return params;
   }
-  // UPDATE
+  // UPDATE. ENG-3968: a setting that is null is not given. An unknown name is still refused, and so is end_time: null,
+  // which can mean "remove the end date".
+  params = Object.fromEntries(Object.entries(params).filter(([k, v]) => v !== null || k === 'end_time' || !UPDATE_FIELDS[entity].includes(k)));
   if (!targetId(entity, args)) {
     const field = entity === 'CAMPAIGN' ? 'campaign_id' : entity === 'AD_SET' ? 'ad_set_id' : 'ad_id';
     throw new MetaToolkitRefusal(`${entity} UPDATE requires ${field}.`);
