@@ -3,15 +3,36 @@ import { join } from 'node:path';
 import { mcpToolRegistry as registry } from '../registry';
 jest.mock('../../../services/evaluationPolicy', () => ({ enforceEvaluationTool: async () => {} }));
 jest.mock('../../../services/funding/runFunding', () => ({ currentRunFunding: () => ({}) }));
-test('reject conflicting persistence before registration', () => {
-  process.env.MANAGED_WORK_DB = 'invalid';
-  process.env.MANAGED_WORK_DYNAMO = '1';
+const TOOLS = ['request_work', 'get_work', 'revise_work', 'cancel_work'];
+function registeredWith(dynamo?: string, sqlite?: string) {
+  if (dynamo !== undefined) process.env.MANAGED_WORK_DYNAMO = dynamo;
+  if (sqlite !== undefined) process.env.MANAGED_WORK_DB = sqlite;
+  const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+  let names: string[] = [];
   try {
-    expect(() => jest.isolateModules(() => require('../managedWork'))).toThrow(/Conflicting/);
+    jest.isolateModules(() => {
+      const { mcpToolRegistry } = require('../registry');
+      require('../managedWork');
+      names = TOOLS.filter((name) => mcpToolRegistry.getTool(name));
+    });
+    return { names, logged: log.mock.calls.length };
   } finally {
+    log.mockRestore();
     delete process.env.MANAGED_WORK_DB;
     delete process.env.MANAGED_WORK_DYNAMO;
   }
+}
+test.each([undefined, '', '0', 'false', 'FALSE', 'off', ' no '])('MANAGED_WORK_DYNAMO=%p is off: the module loads without the tools', (value) => {
+  expect(registeredWith(value)).toEqual({ names: [], logged: 0 });
+});
+test.each([['true', undefined], ['2', undefined], ['1', 'invalid'], ['true', '/tmp/x.db']])(
+  'a wrong setting (%p with SQLite %p) is logged and registers nothing, but never stops the backend',
+  (dynamo, sqlite) => {
+    expect(registeredWith(dynamo, sqlite)).toEqual({ names: [], logged: 1 });
+  },
+);
+test('1 registers the four tools', () => {
+  expect(registeredWith('1').names).toEqual(TOOLS);
 });
 jest.unmock('aws-sdk');
 import AWS from 'aws-sdk';

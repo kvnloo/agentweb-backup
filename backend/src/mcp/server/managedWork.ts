@@ -289,11 +289,14 @@ function execute(op: Op, args: any, ctx: any) {
     return view(job);
   });
 }
-function configuredStore() {
-  const mode = process.env.MANAGED_WORK_DYNAMO;
-  if (!mode || mode === '0') return undefined;
-  if (mode !== '1' || process.env.MANAGED_WORK_DB)
-    throw new Error('Conflicting or invalid managed storage');
+// Runs while the backend loads, so a wrong setting must never throw: it leaves the draft tools off.
+function configuredStore(): ManagedStore | 'sqlite' | undefined {
+  const mode = (process.env.MANAGED_WORK_DYNAMO ?? '').trim().toLowerCase();
+  if (['', '0', 'false', 'off', 'no'].includes(mode)) return process.env.MANAGED_WORK_DB ? 'sqlite' : undefined;
+  if (mode !== '1' || process.env.MANAGED_WORK_DB) {
+    console.error('[managed-work] Conflicting or invalid managed storage settings. The draft tools stay off.');
+    return undefined;
+  }
   const AWS: typeof import('aws-sdk') = require('aws-sdk');
   const { TABLE_PREFIX } = require('../../config/constants');
   return new ManagedStore(
@@ -305,7 +308,7 @@ function configuredStore() {
   );
 }
 const managed = configuredStore();
-if (managed || process.env.MANAGED_WORK_DB) {
+if (managed) {
   for (const name of Object.keys(schemas) as Op[]) {
     const properties = schemas[name];
     mcpToolRegistry.register({
@@ -323,7 +326,7 @@ if (managed || process.env.MANAGED_WORK_DB) {
         },
       },
       execute: async (args, ctx) =>
-        managed ? managed.execute(name, args, ctx) : execute(name, args, ctx),
+        managed === 'sqlite' ? execute(name, args, ctx) : managed.execute(name, args, ctx),
     });
   }
 }
