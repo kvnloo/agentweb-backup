@@ -109,11 +109,8 @@ describe('ENG-3956 a daily budget that runs less than 24 hours', () => {
 
   /** The wall clock time in `timeZone`, `hours` from now, written without an offset. */
   const local = (hours: number, timeZone: string) => new Date(Date.now() + hours * 3_600_000).toLocaleString('sv-SE', { timeZone }).replace(' ', 'T');
-  const inZone = (campaign: Record<string, unknown>, timezone_name: string) => {
-    const d = deps(campaign);
-    d.listAccounts.mockResolvedValue([{ ...account, config: { ...account.config, timezone_name } }]);
-    return d;
-  };
+  const inZone = (campaign: Record<string, unknown>, timezone_name: string) =>
+    ({ ...deps(campaign), listAccounts: async () => [{ ...account, config: { ...account.config, timezone_name } }] }) as unknown as MetaToolkitWriteDeps;
 
   // Meta reads a time without an offset in the ad account's time zone; the server's clock must not decide.
   it.each<[string, string, Record<string, unknown>, Record<string, unknown>]>([
