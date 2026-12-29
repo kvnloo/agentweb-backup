@@ -101,7 +101,10 @@ export function applyMetaAdSetCreateRules(args: any, campaign: any): { campaignH
   }
 
   // ENG-3956: with a daily budget, on the ad set or on its campaign, Meta counts 24 hours from now or from a later start (100/1487793).
-  if (endTime && Number(campaignHasBudget ? campaign.daily_budget : dailyBudget) > 0
+  // Meta reads a time without an offset in the ad account's time zone, `new Date` in the server's: then Meta decides.
+  const hasOffset = (time: unknown) => /T.*(Z|[+-]\d{2}:?\d{2})$/i.test(String(time));
+  if (endTime && hasOffset(args.end_time) && (!args.start_time || hasOffset(args.start_time))
+    && Number(campaignHasBudget ? campaign.daily_budget : dailyBudget) > 0
     && endTime.getTime() - Math.max(startTime.getTime(), Date.now()) < 24 * 60 * 60 * 1000) {
     throw new Error('An ad set with a daily budget must run for at least 24 hours, counted from now or from a later start_time.');
   }

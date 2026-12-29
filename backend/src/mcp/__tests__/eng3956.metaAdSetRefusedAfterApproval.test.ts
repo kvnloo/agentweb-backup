@@ -107,6 +107,28 @@ describe('ENG-3956 a daily budget that runs less than 24 hours', () => {
     await expect(run(params, deps(campaign))).rejects.toThrow('An ad set with a daily budget must run for at least 24 hours');
   });
 
+  /** The wall clock time in `timeZone`, `hours` from now, written without an offset. */
+  const local = (hours: number, timeZone: string) => new Date(Date.now() + hours * 3_600_000).toLocaleString('sv-SE', { timeZone }).replace(' ', 'T');
+  const inZone = (campaign: Record<string, unknown>, timezone_name: string) => {
+    const d = deps(campaign);
+    d.listAccounts.mockResolvedValue([{ ...account, config: { ...account.config, timezone_name } }]);
+    return d;
+  };
+
+  // Meta reads a time without an offset in the ad account's time zone; the server's clock must not decide.
+  it.each<[string, string, Record<string, unknown>, Record<string, unknown>]>([
+    ['an end 28 hours away', 'America/Los_Angeles', { daily_budget: 20, end_time: local(28, 'America/Los_Angeles') }, OWN],
+    ['an end 28 hours away on the budget of the campaign', 'America/Los_Angeles', { end_time: local(28, 'America/Los_Angeles') }, CBO],
+    ['a start whose end, with an offset, is 26 hours later', 'Asia/Kolkata', { daily_budget: 20, start_time: local(48, 'Asia/Kolkata'), end_time: at(74) }, OWN],
+  ])('leaves %s to Meta when the time has no offset (%s account)', async (_what, zone, params, campaign) => {
+    expect(await run(params, inZone(campaign, zone))).toMatchObject({ status: 'PREVIEW' });
+  });
+
+  it('still refuses an end 10 hours away with the offset of a Los Angeles account', async () => {
+    const end_time = new Date(Date.now() + 2 * 3_600_000).toISOString().replace(/\.\d+Z$/, '-08:00');
+    await expect(run({ daily_budget: 20, end_time }, inZone(OWN, 'America/Los_Angeles'))).rejects.toThrow('must run for at least 24 hours');
+  });
+
   it.each<[string, Record<string, unknown>, Record<string, unknown>]>([
     ['a daily budget for more than a day', { daily_budget: 20, end_time: at(26) }, OWN],
     ['a daily budget without an end', { daily_budget: 20 }, OWN],
