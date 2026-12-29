@@ -27,6 +27,20 @@ export const BID_TARGET_SUPPORT: Record<string, { target: boolean; ceiling: bool
   MANUAL_CPC:                { target: false, ceiling: false, targetMeans: '' },
 };
 
+/** ENG-3939: channel types where Google refuses the standard TARGET_CPA / TARGET_ROAS schemes (OPERATION_NOT_PERMITTED_FOR_CONTEXT). */
+const TARGET_INSIDE_MAXIMIZE = ['SEARCH', 'PERFORMANCE_MAX'];
+
+/**
+ * ENG-3939: the strategy to send for the one that was asked for. On Search and Performance Max a target CPA or ROAS is the target
+ * of Maximize conversions or Maximize conversion value; Display still has its own schemes. Without a target nothing is swapped:
+ * that would turn a missing target into bidding without any.
+ * https://developers.google.com/google-ads/api/docs/campaigns/bidding/strategy-types
+ */
+export function sentBiddingStrategy<T extends string>(asked: T | undefined, target: number | undefined, channelType: unknown): T | 'MAXIMIZE_CONVERSIONS' | 'MAXIMIZE_CONVERSION_VALUE' | undefined {
+  if (!target || !TARGET_INSIDE_MAXIMIZE.includes(String(channelType))) return asked;
+  return asked === 'TARGET_CPA' ? 'MAXIMIZE_CONVERSIONS' : asked === 'TARGET_ROAS' ? 'MAXIMIZE_CONVERSION_VALUE' : asked;
+}
+
 /**
  * Refuse any bid target the selected strategy cannot store, BEFORE anything is sent.
  *

@@ -331,8 +331,10 @@ export async function runMetaEventSourceTool(
       const now = deps.now();
       const recommendations: Array<{ type: string; severity: string; message: string; pixel_id?: string }> = [];
       if (sources.length === 0) {
-        // Bounded: one stats read per stale pixel, for at most 20 pixels.
-        const states = await Promise.all([...pixels.values()].slice(0, 20).map(async (p) => ({ p, s: (await pixelState(p, now)).state })));
+        // Bounded: one stats read per stale pixel, for at most 20 pixels: those that fired last (ENG-3971), so an active one is not cut off.
+        const firedAt = (p: any) => parseFiredTime(p?.last_fired_time) || 0;
+        const newest = [...pixels.values()].filter((p) => p?.is_unavailable !== true).sort((a, b) => firedAt(b) - firedAt(a)).slice(0, 20);
+        const states = await Promise.all(newest.map(async (p) => ({ p, s: (await pixelState(p, now)).state })));
         const candidates = states.filter(({ s }) => s === 'ACTIVE').map(({ p }) => String(p.id));
         recommendations.push({
           type: 'NO_EVENT_SOURCE', severity: 'MUST_FIX',
