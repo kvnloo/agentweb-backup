@@ -16102,6 +16102,7 @@ Return ONLY a JSON object, no other text: {"decision": "proceed" | "skip", "conf
     const account_id = dispatch.resolvedAccountId || dispatch.account_id;
     // A copy: the create fills in defaults on what it gets.
     const params = structuredClone(dispatch.params ?? {});
+    delete params.budget_confirmation_token; // ours, never for Meta; the confirm drops it too
     const editId = dispatch.action !== 'UPDATE' ? undefined : String((entity === 'CAMPAIGN' ? campaign_id : entity === 'AD_SET' ? ad_set_id : ad_id) ?? '');
     const write = (): Promise<any> => {
       if (editId !== undefined) {

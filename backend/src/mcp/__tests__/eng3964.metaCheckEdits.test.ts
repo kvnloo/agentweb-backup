@@ -91,6 +91,18 @@ describe('ENG-3964 Meta checks an edit before the preview', () => {
     expect(posts()[0].params).toEqual(check);
   });
 
+  it('does not send Meta the code that ties a large budget increase to its approval', async () => {
+    const d: any = deps();
+    const preview = async (...a: unknown[]) => {
+      const shown = await d.preview(...a);
+      shown.metaWriteDispatch.params = { ...shown.metaWriteDispatch.params, budget_confirmation_token: 'ours' }; // as previewToolkitMetaWrite does
+      return shown;
+    };
+    expect(await executeMetaToolkitWrite('u1', call(EDITS[1][2]), { ...d, preview })).toMatchObject({ status: 'PREVIEW' });
+    expect(posts()).toHaveLength(1);
+    expect(posts()[0].params).not.toHaveProperty('budget_confirmation_token');
+  });
+
   it.each(['PAUSED', 'ACTIVE'])('does not check a change of only the status to %s', async (status) => {
     await executeMetaToolkitWrite('u1', call({ ...EDITS[2][2], params: { status } }), deps());
     expect(posts()).toEqual([]);
