@@ -39,7 +39,6 @@ import { isBillableResult } from '../mcp/zomaBilling';
 import { getMetaToolkitManifest, assertMetaToolkitV1Call } from '../mcp/metaToolkitManifest';
 import { handleMetaToolkitCall, type MetaToolkitGatewayDeps } from '../mcp/metaToolkitGateway';
 import { META_ADS_ASSET_ACCESS_MESSAGE } from '../utils/metaAdsScope';
-import { toolkitMetaFetch } from '../utils/metaToolkitBackoff';
 import { READ_ONLY_TOOLKIT_TOOLS } from '../mcp/toolkitToolAnnotations';
 import { ZOMA_USE_WHEN } from '../mcp/zomaUseWhen';
 import { ZOMA_META_PARITY_MATRIX, summarizeParity } from '../mcp/zomaMetaParityMatrix';
@@ -235,39 +234,35 @@ describe('ENG-3040 ads_get_ad_accounts', () => {
       expect(JSON.stringify(out)).not.toContain(token);
     });
 
-    it('a rate limit the runner swallowed on one account returns the rate-limit result and is not charged', async () => {
-      // Graph answers 429 on every read; the runner catches the per-account throw and returns normally.
+    it('a Meta 429 on one account still lists the others, after one retry of that read', async () => {
+      fetchSpy.mockImplementation(async (url: any) => (String(url).includes('act_222')
+        ? new Response(JSON.stringify({ error: { code: 17, message: 'limit' } }), { status: 429 })
+        : new Response(JSON.stringify(GRAPH), { status: 200 })));
+      const sleep = jest.fn().mockResolvedValue(undefined);
+      const deps = makeDeps({ sleep });
+      const out: any = await call(deps);
+      expect(out.rate_limited).toBeUndefined();
+      expect(out.accounts).toEqual([
+        expect.objectContaining({ account_id: '111', status: 'ACTIVE' }),
+        expect.objectContaining({ account_id: '222', status: 'UNREADABLE', read_error: expect.stringContaining('Meta rate limited this call') }),
+      ]);
+      expect(sleep).toHaveBeenCalledTimes(1);
+      expect(graphReads().filter((u) => u.pathname.endsWith('act_111'))).toHaveLength(1);
+      expect(graphReads().filter((u) => u.pathname.endsWith('act_222'))).toHaveLength(2);
+      expect(deps.recordUsage).toHaveBeenCalledTimes(1);
+    });
+
+    it('a Meta 429 on every account returns the rate-limit result and is not charged', async () => {
       fetchSpy.mockImplementation(async () => new Response(JSON.stringify({ error: { code: 17, message: 'limit' } }), { status: 429 }));
       const recordFailure = jest.fn().mockResolvedValue(undefined);
-      const deps = makeDeps({
-        sleep: jest.fn().mockResolvedValue(undefined),
-        recordFailure: recordFailure as any,
-        runAdAccountsTool: (async () => {
-          await toolkitMetaFetch('https://graph.facebook.com/v25.0/act_222?fields=name').catch(() => undefined);
-          return { accounts: [{ account_id: '111', status: 'ACTIVE' }, { account_id: '222', status: 'UNREADABLE' }], count: 2 };
-        }) as any,
-      });
+      const deps = makeDeps({ sleep: jest.fn().mockResolvedValue(undefined), recordFailure: recordFailure as any });
       const out: any = await call(deps);
-      expect(out).toMatchObject({ success: false, rate_limited: true });
+      expect(out).toMatchObject({ success: false, rate_limited: true, retry_after_seconds: expect.any(Number) });
       expect(out.accounts).toBeUndefined();
       expect(deps.recordUsage).not.toHaveBeenCalled();
       await new Promise((r) => setImmediate(r));
       expect(recordFailure).toHaveBeenCalledTimes(1);
       expect(recordFailure.mock.calls[0][0]).toMatchObject({ toolName: 'ads_get_ad_accounts', platform: 'meta' });
-    });
-
-    it('a Meta 429 on one account through the real runner returns the rate-limit result, retried once, not charged', async () => {
-      fetchSpy.mockImplementation(async (url: any) => (String(url).includes('act_222')
-        ? new Response(JSON.stringify({ error: { code: 17, message: 'limit' } }), { status: 429 })
-        : new Response(JSON.stringify(GRAPH), { status: 200 })));
-      const sleep = jest.fn().mockResolvedValue(undefined);
-      const deps = makeDeps({ sleep, recordFailure: jest.fn().mockResolvedValue(undefined) as any });
-      const out: any = await call(deps);
-      expect(out).toMatchObject({ success: false, rate_limited: true });
-      expect(out.accounts).toBeUndefined();
-      expect(sleep).toHaveBeenCalledTimes(1);
-      expect(graphReads().filter((u) => u.pathname.endsWith('act_222'))).toHaveLength(2);
-      expect(deps.recordUsage).not.toHaveBeenCalled();
     });
 
     it('a Meta 429 that clears on the one retry lists the account normally and meters once', async () => {
