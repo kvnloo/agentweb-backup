@@ -325,6 +325,11 @@ export async function runMetaEventSourceTool(
     const previewText = [
       'PREVIEW — nothing has been sent yet.',
       `Send one "${eventName}" event (${args.action_source}) to dataset ${pixelId} with test_event_code ${code}.`,
+      customData?.value !== undefined
+        ? `Value: ${customData.value}${customData.currency ? ` ${customData.currency}` : ' (no currency given)'}.`
+        : `Value: none.${customData?.currency ? ` Currency: ${customData.currency}.` : ''}`,
+      ...(url ? [`Page URL: ${url}`] : []),
+      ...(eventId ? [`Event id: ${eventId}`] : []),
       `User data fields: ${Object.keys(userData).join(', ')} (email, phone and external_id are sent hashed).`,
       'Meta: events sent with test_event_code are not dropped. They flow into Events Manager and are used for targeting and ads measurement. A test Purchase can count as a conversion.',
     ].join('\n');

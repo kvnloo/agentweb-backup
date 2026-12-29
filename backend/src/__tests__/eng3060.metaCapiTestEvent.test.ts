@@ -77,6 +77,18 @@ describe('ENG-3060 Conversions API test event', () => {
     expect(g.writes).toEqual([]);
   });
 
+  it('the preview shows everything that changes what Meta counts: value, currency, page URL and event id', async () => {
+    const lines = async (extra: any) => (await run({ ...BASE, ...extra }, graph().deps)).preview.split('\n');
+    const full = await lines({ action_source: 'website', event_source_url: 'https://shop.test/thanks', event_id: 'order-7', custom_data: { value: 50000, currency: 'usd' } });
+    expect(full).toEqual(expect.arrayContaining(['Value: 50000 USD.', 'Page URL: https://shop.test/thanks', 'Event id: order-7']));
+    expect(await lines({ custom_data: { value: 0, currency: 'EUR' } })).toContain('Value: 0 EUR.');
+    expect(await lines({ custom_data: { value: 12.5 } })).toContain('Value: 12.5 (no currency given).');
+    expect(await lines({ custom_data: { currency: 'EUR' } })).toContain('Value: none. Currency: EUR.');
+    const empty = await lines({});
+    expect(empty).toContain('Value: none.');
+    expect(empty.join(' ')).not.toMatch(/Page URL|Event id/);
+  });
+
   it('sends one event with the code and hashed user data; reports what Meta returned', async () => {
     const g = graph();
     const out = await confirmed(BASE, g);
