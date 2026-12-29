@@ -1124,21 +1124,17 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
   // answers "pass account_id", and this is how a caller finds the ids. It takes no account
   // argument, so it cannot be pointed at an account the caller has not connected.
   if (request.toolName === AD_ACCOUNTS_TOOL_NAME) {
-    // Metered on what the backoff wrapper returns, not inside it: a per-account read that hit a
-    // Meta rate limit is caught by the runner, and the wrapper then swaps the whole result for
-    // the rate-limit one. That call failed and must not be charged.
-    const outcome = await withMetaToolkitBackoff(false, deps.sleep, async () => {
-      const now = deps.now();
-      const own = (await deps.listAccounts(caller.userId)).filter((a) => META_PROVIDER.isAdAccount(a));
-      const connected = own
-        .filter((a) => META_PROVIDER.isUsable(a, now))
-        .map((a) => ({ accountId: META_PROVIDER.accountIds(a)[0], name: (a as any).account_name, currency: (a.config as any)?.currency, accessToken: (a.config as any)?.access_token }))
-        .filter((a) => !!a.accountId);
-      const notUsable = own.filter((a) => !META_PROVIDER.isUsable(a, now)).map((a) => META_PROVIDER.accountIds(a)[0]).filter(Boolean);
-      // Same rule as resolveProviderAccount: a lone connection that reconnecting cannot fix says who can.
-      const unusableReason = own.length === 1 ? META_PROVIDER.unusableMessage?.(own[0], now) : undefined;
-      return stripCredentials(await (deps.runAdAccountsTool ?? runMetaAdAccountsTool)(caller.userId, connected, args, undefined, unusableReason, notUsable));
-    });
+    // The runner gives each account's read its own rate-limit backoff.
+    const now = deps.now();
+    const own = (await deps.listAccounts(caller.userId)).filter((a) => META_PROVIDER.isAdAccount(a));
+    const connected = own
+      .filter((a) => META_PROVIDER.isUsable(a, now))
+      .map((a) => ({ accountId: META_PROVIDER.accountIds(a)[0], name: (a as any).account_name, currency: (a.config as any)?.currency, accessToken: (a.config as any)?.access_token }))
+      .filter((a) => !!a.accountId);
+    const notUsable = own.filter((a) => !META_PROVIDER.isUsable(a, now)).map((a) => META_PROVIDER.accountIds(a)[0]).filter(Boolean);
+    // Same rule as resolveProviderAccount: a lone connection that reconnecting cannot fix says who can.
+    const unusableReason = own.length === 1 ? META_PROVIDER.unusableMessage?.(own[0], now) : undefined;
+    const outcome = stripCredentials(await (deps.runAdAccountsTool ?? runMetaAdAccountsTool)(caller.userId, connected, args, undefined, unusableReason, notUsable, deps.sleep));
     // ENG-3623: as on the other reads, a login Meta says is gone is marked, so zoma_status asks for a reconnect.
     for (const row of ((outcome as any)?.accounts ?? []) as Array<{ account_id: string; read_error?: string }>) {
       if (!row.read_error) continue;

@@ -8,3 +8,4 @@
 - Totals from `summarizeParity`: covered 72 / gap 13 / n/a 3 (of 88). Main was 71 / 14 / 3.
 - A `read_error` goes through `redactMetaToken`: Meta can repeat the access token in its error text, and a list where only some accounts failed is a success, which `stripCredentials` does not touch (QA, 2026-12-25).
 - When Meta refuses an account's login (code 190), the login is marked as on every other read (ENG-3623), so `zoma_status` asks for a reconnect (Opslane run 3653, 2026-12-25).
+- Each account's read has its own rate-limit retry: when Meta limits one account, that row is `UNREADABLE` with the limit in `read_error` and the others are still listed. Only when every read is limited is the answer the usual rate-limit result (Opslane run 3911, 2026-12-29).
