@@ -296,7 +296,8 @@ export function buildSuggestedFilter(args: any): Record<string, unknown> {
   for (const [arg, op] of [['price_min', 'gte'], ['price_max', 'lte']] as const) {
     if (args[arg] === undefined) continue;
     if (!Number.isSafeInteger(args[arg]) || args[arg] < 0) throw new MetaToolkitRefusal(`${arg} must be a non-negative integer, the price multiplied by 100 in every currency (1299 = $12.99, 49000 = ¥490).`);
-    rules.push({ price: { [op]: args[arg] } });
+    // Meta documents the times-100 unit for price_amount, not for price (product_sets reference).
+    rules.push({ price_amount: { [op]: args[arg] } });
   }
   if (args.price_min !== undefined && args.price_max !== undefined && args.price_min > args.price_max) {
     throw new MetaToolkitRefusal('price_min must not exceed price_max.');

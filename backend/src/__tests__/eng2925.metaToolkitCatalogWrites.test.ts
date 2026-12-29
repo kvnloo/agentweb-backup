@@ -131,7 +131,7 @@ describe('ENG-2925 catalog writes', () => {
   it('suggested filter is a read: builds the filter and samples matches without writing', async () => {
     const g = graph();
     const out: any = await runMetaCatalogWriteTool('meta_get_suggested_filter', 'u', '111', { catalog_id: '501', brand: 'acme', price_max: 5000 }, g.deps);
-    expect(out.filter).toEqual({ and: [{ brand: { i_contains: 'acme' } }, { price: { lte: 5000 } }] });
+    expect(out.filter).toEqual({ and: [{ brand: { i_contains: 'acme' } }, { price_amount: { lte: 5000 } }] });
     expect(out.sample_matches).toHaveLength(1);
     expect(g.writeGraph).not.toHaveBeenCalled();
   });

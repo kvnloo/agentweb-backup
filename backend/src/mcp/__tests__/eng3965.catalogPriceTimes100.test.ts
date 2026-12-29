@@ -4,7 +4,7 @@
  */
 jest.mock('../../services/agentModeService', () => ({ agentModeService: {} }));
 
-import { META_CATALOG_WRITE_TOOL_DEFINITIONS, runMetaCatalogWriteTool } from '../metaToolkitCatalogWrites';
+import { buildSuggestedFilter, META_CATALOG_WRITE_TOOL_DEFINITIONS, runMetaCatalogWriteTool } from '../metaToolkitCatalogWrites';
 
 function harness(product: Record<string, unknown> = {}) {
   const nodes: Record<string, unknown> = {
@@ -49,6 +49,10 @@ it('Meta gets the number as it was given', async () => {
   const { preview_token } = await h.run('meta_product_create', args);
   await h.run('meta_product_create', { ...args, confirm: true, preview_token });
   expect(h.writes).toEqual([expect.objectContaining({ price: '49000', currency: 'JPY' })]);
+});
+
+it('a price range filters on price_amount, the field Meta documents as multiplied by 100', () => {
+  expect(buildSuggestedFilter({ price_min: 49000, price_max: 59000 })).toEqual({ and: [{ price_amount: { gte: 49000 } }, { price_amount: { lte: 59000 } }] });
 });
 
 it('no price argument is described in minor units, which the yen does not have', () => {
