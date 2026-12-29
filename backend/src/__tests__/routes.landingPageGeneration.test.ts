@@ -1,6 +1,6 @@
 import express from "express";
 import request from "supertest";
-import { extractTemplateOutline } from "../services/v0Service";
+import { extractTemplateOutline, getDeploymentStatus } from "../services/v0Service";
 
 // Mock aws-sdk
 jest.mock("aws-sdk", () => {
@@ -1927,6 +1927,21 @@ describe("GET /api/landing-pages/v0/generated", () => {
     expect(res.status).toBe(200);
     const page = res.body.pages.find((p: any) => p.id === "page-1");
     expect(page.customDomainUrl).toBe("https://everyio.agentwebforms.com");
+  });
+
+  it.each([
+    ["deployed", undefined],
+    ["failed", "old build error"],
+  ])("ENG-3888: a failed page that Vercel says is %s is listed with errorMessage %s", async (status, errorMessage) => {
+    mockGetLandingPagesByOwner.mockResolvedValueOnce([
+      { id: "page-1", name: "Page 1", userId: "test-user-id", vercelProjectId: "proj-1", status: "failed", errorMessage: "old build error" },
+    ]);
+    (getDeploymentStatus as jest.Mock).mockResolvedValueOnce({ status });
+
+    const res = await request(app).get("/api/landing-pages/v0/generated");
+
+    expect(res.body.pages[0].status).toBe(status);
+    expect(res.body.pages[0].errorMessage).toBe(errorMessage);
   });
 
   it("FAIL: domain lookup fails → still returns pages without crash", async () => {

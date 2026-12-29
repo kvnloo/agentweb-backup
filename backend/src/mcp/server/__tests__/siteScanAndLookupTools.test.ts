@@ -51,6 +51,14 @@ describe('scan_website_links', () => {
     expect(mockCrawl).not.toHaveBeenCalled();
   });
 
+  it('says why pages were not crawled when robots.txt could not be read (ENG-3849)', async () => {
+    const robotsError = 'robots.txt for https://example.com returned HTTP 503';
+    mockCrawl.mockResolvedValueOnce(scanResult({ success: false, pagesScanned: 0, robotsSkipped: ['https://example.com/'], robotsError }));
+    expect(parse(await call('scan_website_links', { url: 'https://example.com/' }))).toMatchObject({ success: false, pages_scanned: 0, robots_error: robotsError });
+    mockCrawl.mockResolvedValueOnce(scanResult());
+    expect(parse(await call('scan_website_links', { url: 'https://example.com/' }))).not.toHaveProperty('robots_error');
+  });
+
   it('cuts long lists but keeps the counts whole', async () => {
     const many = Array.from({ length: SCAN_MAX_LIST_ENTRIES + 20 }, (_, i) => ({ url: `https://x.com/${i}`, kind: 'outbound', error: 'ENOTFOUND', foundOn: Array(9).fill('https://example.com/') }));
     mockCrawl.mockResolvedValueOnce(scanResult({ brokenLinks: many, brokenLinkCount: many.length, truncated: true }));

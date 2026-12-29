@@ -36,16 +36,13 @@ import {
   type ZomaStateClaims,
 } from './zomaSetupLinks';
 import { ZOMA_AGENT_CONTINUES, ZOMA_BACK_TO_AGENT, type BrowserStep } from './zomaDeviceFlow';
+import { confirmConnectStep, zomaAccountEmail, zomaUserEmail } from './zomaConnectConfirm';
 import { clearZomaConnectFailure, defaultZomaConnectFailureStore, isSpentAuthorizationCode, noteZomaConnectFailure, type ZomaConnectFailureStore } from './zomaConnectFailure';
 import { logZomaSetup } from './zomaSetupLog';
 import { linkedInAdsToolkitEnabled, linkedInAdsWritesEnabled } from './zomaToolDefinitions';
 import type { LinkedInAdsAccountChoice, LinkedInAdsConnectResult, LinkedInAdsFinalizeResult } from '../services/linkedInAdsOAuthFinalize';
 
 type PageStep = Extract<BrowserStep, { kind: 'page' }>;
-
-/** A usable email address, trimmed; null when there is none. */
-const plainEmail = (email: unknown): string | null =>
-  (typeof email === 'string' && /^[^@\s]+@[^@\s]+$/.test(email.trim()) ? email.trim() : null);
 
 export interface ZomaLinkedInAdsDeps {
   links: ZomaLinkCodec;
@@ -86,10 +83,7 @@ export const defaultZomaLinkedInAdsDeps: ZomaLinkedInAdsDeps = {
     const { buildLinkedInAdsConnectUrl } = await import('../services/linkedInAdsConnectUrl');
     return buildLinkedInAdsConnectUrl(userId, zomaMcpStateClaims('linkedin_ads', chainIat), await currentScopes(userId));
   },
-  getUserEmail: async (userId) => {
-    const user = await (await import('../services/db')).userDb.getUserById(userId);
-    return typeof user?.email === 'string' ? user.email : undefined;
-  },
+  getUserEmail: zomaUserEmail,
   connectFailures: defaultZomaConnectFailureStore,
 };
 
@@ -168,20 +162,6 @@ const connectedPage = (savedCount: number, keptCount = 0, replacedCount = 0): Pa
   return { kind: 'page', status: 200, title: 'LinkedIn Ads connected', message: `Thank you. ${parts.join(' ')} ${NOTHING_CHANGED}\n\n${ZOMA_AGENT_CONTINUES}`, done: true };
 };
 
-/**
- * The FULL email of the Zoma account the link connects, shown on the confirm page so a link someone else sent cannot
- * look right to the person who opens it (a masked address matches every account that starts with the same letter at
- * the same domain). The link is already a secret bearer link, so showing the address to its holder discloses nothing
- * new. null when the account has no usable email or it cannot be read: the page then does not proceed.
- */
-async function accountEmail(userId: string, deps: ZomaLinkedInAdsDeps): Promise<string | null> {
-  try {
-    return plainEmail(await deps.getUserEmail?.(userId));
-  } catch {
-    return null;
-  }
-}
-
 /** GET /api/zoma/linkedin/callback — finalized server-side for the signed state's user. */
 export async function completeLinkedInAdsConnect(
   params: { code?: unknown; state?: unknown; error?: unknown },
@@ -214,7 +194,7 @@ export async function completeLinkedInAdsConnect(
 
   // Whose account this connects must be nameable on the confirm page. Without an email it cannot be, so do not proceed
   // (and do not exchange the OAuth code): the generic invalid-link page.
-  const email = await accountEmail(userId, deps);
+  const email = await zomaAccountEmail(userId, deps.getUserEmail);
   if (!email) {
     logZomaSetup({ userId, step: 'linkedin_callback', outcome: 'rejected', reason: 'no_account_email' });
     return EXPIRED;
@@ -278,21 +258,15 @@ export async function completeLinkedInAdsConnect(
   return picker(token, accounts, email);
 }
 
-const CONFIRM_WARNING = 'Only continue if that is your Zoma account: a link like this can be sent to you by someone else.';
-const CONFIRM_NOTE = 'Connecting only reads your accounts; nothing is created or changed in LinkedIn.';
-
 function picker(token: string, accounts: Array<{ account_id: string; name: string; currency: string }>, zomaAccount: string, problem?: string): BrowserStep {
-  return {
-    kind: 'pick_account',
+  return confirmConnectStep({
+    platform: 'LinkedIn',
     action: ZOMA_LINKEDIN_SELECT_PATH,
     token,
     accounts: accounts.map((a) => ({ account_id: a.account_id, name: a.name, currency: a.currency })),
-    title: 'Connect LinkedIn Ads',
-    ...(problem ? { message: problem, alert: true } : {}),
-    confirm: { zomaAccount, warning: CONFIRM_WARNING },
-    note: CONFIRM_NOTE,
-    submitLabel: 'Connect',
-  };
+    zomaAccount,
+    problem,
+  });
 }
 
 async function connectAccounts(
@@ -335,7 +309,7 @@ export async function selectLinkedInAdsAccounts(
   const wanted = new Set((Array.isArray(params.account_id) ? params.account_id : [params.account_id]).filter((v): v is string => typeof v === 'string'));
   const chosen = claims.linkedinAccounts.filter((a) => wanted.has(a.account_id));
   if (chosen.length === 0) {
-    const email = await accountEmail(claims.uid, deps);
+    const email = await zomaAccountEmail(claims.uid, deps.getUserEmail);
     if (!email) return { ...EXPIRED, message: `This page has expired.\n\n${ZOMA_BACK_TO_AGENT}` };
     return picker(params.t as string, claims.linkedinAccounts, email, 'Choose at least one LinkedIn ad account.');
   }

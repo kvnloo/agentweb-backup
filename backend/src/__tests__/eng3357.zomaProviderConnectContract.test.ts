@@ -14,7 +14,8 @@ import jwt from 'jsonwebtoken';
 import { getJwtSecret } from '../config/jwt';
 import { completeGoogleConnect, selectGoogleAccounts, type ZomaGoogleDeps } from '../mcp/zomaGoogleConnect';
 import {
-  buildXAdsConnectLink, completeXAdsConnect, PendingXConnects, startXAdsConnect, verifyXAdsConnectLink, type ZomaXAdsConnectDeps,
+  buildXAdsConnectLink, completeXAdsConnect,
+  selectXAdsAccounts, ApprovedXConnects, PendingXConnects, startXAdsConnect, verifyXAdsConnectLink, type ZomaXAdsConnectDeps,
 } from '../mcp/zomaXAdsConnect';
 import { completeLinkedInAdsConnect, selectLinkedInAdsAccounts, type ZomaLinkedInAdsDeps } from '../mcp/zomaLinkedInAdsConnect';
 import {
@@ -41,6 +42,7 @@ describe('Zoma Google connect contract', () => {
     finalize: jest.fn(),
     connect: jest.fn(),
     mintLink: jest.fn().mockResolvedValue('https://retry.example/link'),
+    getUserEmail: async () => 'owner@shop.example',
     enabled: () => true,
     ...over,
   });
@@ -85,10 +87,15 @@ describe('Zoma Google connect contract', () => {
   it('connect failure and not-ok result are structured pages', async () => {
     const leaf = { customerId: '111', name: 'A', currency: 'USD' };
     const fin = jest.fn().mockResolvedValue({ tokenSessionId: 'ts', connectableLeaves: [leaf] });
-    const thrown = await completeGoogleConnect({ state: 'good', code: SECRET_CODE }, deps({ finalize: fin, connect: jest.fn().mockRejectedValue(new Error(SECRET_TOKEN)) }));
+    const connectWith = async (d: ZomaGoogleDeps) => {
+      const confirm: any = await completeGoogleConnect({ state: 'good', code: SECRET_CODE }, d);
+      noLeak(confirm);
+      return selectGoogleAccounts({ t: confirm.token, account_id: '111' }, d);
+    };
+    const thrown = await connectWith(deps({ finalize: fin, connect: jest.fn().mockRejectedValue(new Error(SECRET_TOKEN)) }));
     expect(thrown).toMatchObject({ kind: 'page', status: 502 });
     noLeak(thrown);
-    const notOk = await completeGoogleConnect({ state: 'good', code: SECRET_CODE }, deps({ finalize: fin, connect: jest.fn().mockResolvedValue({ ok: false, reason: 'expired' }) }));
+    const notOk = await connectWith(deps({ finalize: fin, connect: jest.fn().mockResolvedValue({ ok: false, reason: 'expired' }) }));
     expect(notOk).toMatchObject({ kind: 'page', status: 400 });
   });
 
@@ -132,6 +139,8 @@ describe('Zoma X Ads connect contract', () => {
     encrypt: (p) => `enc(${p.length})`,
     saveAccount: jest.fn().mockResolvedValue(undefined),
     pending: new PendingXConnects(),
+    approved: new ApprovedXConnects(),
+    getUserEmail: async () => 'owner@shop.example',
     now: () => 1_000_000,
     fetchImpl: okFetch([]),
     ...over,
@@ -197,7 +206,11 @@ describe('Zoma X Ads connect contract', () => {
     ]);
     const d = deps({ fetchImpl });
     d.pending.add('rt', 'u1', 'rs', 1_000_000);
-    const step = await completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d);
+    const confirm: any = await completeXAdsConnect({ oauth_token: 'rt', oauth_verifier: 'v' }, d);
+    expect(confirm.kind).toBe('pick_account');
+    noLeak(confirm);
+    expect(JSON.stringify(confirm)).not.toContain('SECRET2');
+    const step = await selectXAdsAccounts({ t: confirm.token, account_id: 'acc1' }, d);
     expect(step).toMatchObject({ kind: 'page', status: 200 });
     noLeak(step);
     expect(d.saveAccount).toHaveBeenCalledTimes(1);
@@ -299,7 +312,7 @@ describe('Zoma Databricks approval contract', () => {
 
   it('deny-by-default: an unknown tool needs approval; spend-neutral tools do not', () => {
     expect(needsDatabricksApproval('some_future_tool', {})).toBe(true);
-    for (const t of ['meta_ads_delete', 'google_ads_remove', 'zoma_support_ticket']) expect(needsDatabricksApproval(t, {})).toBe(false);
+    for (const t of ['meta_ads_delete', 'zoma_support_ticket']) expect(needsDatabricksApproval(t, {})).toBe(false);
   });
 
   it('tool view lists every tool any client gets (parity), minus tools no customer can use', () => {

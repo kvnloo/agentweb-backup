@@ -70,6 +70,40 @@ describe('ENG-2980 experiment writes', () => {
       expect(JSON.parse(posts[0].params.cells)[0]).toEqual({ name: 'A', treatment_percentage: 50, campaigns: ['11'] });
     });
 
+  describe.each(['ads_experiment_abtest_create_test', 'ads_experiment_lift_create_test'] as const)('ENG-3812: %s and campaigns that cannot run', (tool) => {
+    const withStatus = (status: Record<string, string>) => {
+      const made = makeDeps();
+      const read = made.deps.graph;
+      made.deps.graph = async (...args) => {
+        const node = await read(...args);
+        return status[args[3]] ? { ...node, effective_status: status[args[3]] } : node;
+      };
+      return made;
+    };
+
+    it('refuses a deleted and an archived campaign before the preview', async () => {
+      const { deps, posts } = withStatus({ 11: 'DELETED', 12: 'ARCHIVED' });
+      await expect(runMetaExperimentWriteTool(tool, 'u1', '123', createArgs, deps))
+        .rejects.toThrow('11: Campaign is deleted. 12: Campaign is archived. Nothing was changed.');
+      expect(posts).toHaveLength(0);
+    });
+
+    it('refuses a campaign that was archived after the preview', async () => {
+      const status: Record<string, string> = {};
+      const { deps, posts } = withStatus(status);
+      const preview: any = await runMetaExperimentWriteTool(tool, 'u1', '123', createArgs, deps);
+      status['12'] = 'ARCHIVED';
+      await expect(runMetaExperimentWriteTool(tool, 'u1', '123', { ...createArgs, confirm: true, preview_token: preview.preview_token }, deps))
+        .rejects.toThrow('12: Campaign is archived. Nothing was changed.');
+      expect(posts).toHaveLength(0);
+    });
+
+    it('still previews paused campaigns', async () => {
+      const { deps } = withStatus({ 11: 'PAUSED', 12: 'PAUSED' });
+      expect(await runMetaExperimentWriteTool(tool, 'u1', '123', createArgs, deps)).toMatchObject({ status: 'PREVIEW' });
+    });
+  });
+
   // ENG-3802: a study was CONFIRMED on the names and percentages of its cells, whatever campaigns Meta had put in them.
   describe('compares the campaigns of every cell', () => {
     const cell = (name: string, ids?: string[], percentage = 50) => ({ name, treatment_percentage: percentage, ...(ids ? { campaigns: { data: ids.map((id) => ({ id })) } } : {}) });
@@ -291,5 +325,27 @@ describe('ENG-3596 checks against the account\'s studies', () => {
     const result = runMetaExperimentWriteTool('ads_experiment_abtest_update_test', 'u1', '123', { study_id: '555', ...change }, deps);
     if (allowed) await expect(result).resolves.toMatchObject({ status: 'PREVIEW' });
     else await expect(result).rejects.toThrow('A study must run 4 to 90 days (end_time - start_time).');
+  });
+});
+
+// ENG-3807: a study that was cancelled before its end_time kept its campaigns "already in study".
+describe('ENG-3807 a cancelled study', () => {
+  const study = (id: string, campaign: string, canceled?: boolean) => ({
+    id, end_time: iso(NOW_S + 20 * DAY), ...(canceled ? { canceled_time: iso(NOW_S - DAY) } : {}), cells: { data: [{ campaigns: { data: [{ id: campaign }] } }] },
+  });
+
+  it('does not block its campaigns, and a study that still runs does', async () => {
+    const { deps, graph } = makeDeps({ studies: [study('700', '11', true), study('701', '12', true), study('702', '12')] });
+    const res: any = await runMetaExperimentWriteTool('ads_experiment_check_eligibility', 'u1', '123', { campaign_ids: ['11', '12'] }, deps);
+    expect(res.campaigns.map((c: any) => [c.campaign_id, c.eligible, c.reasons])).toEqual([
+      ['11', true, []],
+      ['12', false, ['Campaign is already in study 702.']],
+    ]);
+    expect(graph.mock.calls.find((c) => c[3] === 'act_123/ad_studies')![4].fields).toContain('canceled_time');
+  });
+
+  it.each(['ads_experiment_abtest_create_test', 'ads_experiment_lift_create_test'] as const)('%s can use its campaigns again', async (tool) => {
+    const { deps } = makeDeps({ studies: [study('700', '11', true)] });
+    await expect(runMetaExperimentWriteTool(tool, 'u1', '123', createArgs, deps)).resolves.toMatchObject({ status: 'PREVIEW' });
   });
 });

@@ -6,6 +6,7 @@ jest.mock('axios', () => {
   return { __esModule: true, create, isAxiosError: jest.fn(), get: jest.fn(), put: jest.fn(), post: jest.fn(),
     default: { create, isAxiosError: jest.fn(), get: jest.fn(), put: jest.fn(), post: jest.fn() } };
 });
+jest.mock('dns/promises', () => ({ lookup: async () => [{ address: '93.184.216.34', family: 4 }] }));
 jest.mock('puppeteer-core', () => ({ __esModule: true, default: { launch: jest.fn() } }));
 
 import axios from 'axios';

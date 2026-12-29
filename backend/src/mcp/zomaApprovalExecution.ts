@@ -22,6 +22,8 @@ export interface ApprovalExecutionDeps extends Pick<DatabricksApprovalDeps, 'now
   store: () => ZomaApprovalStore;
   /** Runs the confirm as the previewing caller. */
   run: (caller: MetaToolkitCaller, toolName: string, args: Record<string, unknown>) => Promise<unknown>;
+  /** Pause before the result is saved again (tests set 0). */
+  saveRetryMs?: number;
 }
 
 export const defaultApprovalExecutionDeps: ApprovalExecutionDeps = {
@@ -72,6 +74,18 @@ export function outcomeOf(result: unknown): ApprovalOutcome {
   return { success: true, message: 'Done. Zoma made this change, and the ad platform confirmed it.', result: trimOutcomeResult(r) };
 }
 
+/** ENG-3974: the change may already be made, so a result that cannot be saved is logged, and the user still sees it. Saving twice is harmless. */
+async function saveOutcome(store: ZomaApprovalStore, previewToken: string, outcome: ApprovalOutcome, retryMs = 300): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await store.finish(previewToken, outcome);
+    } catch (error) {
+      if (attempt === 3) return console.error('[zoma-approve] saving the result of the approved change failed:', error instanceof Error ? error.message : error);
+      await new Promise((resolve) => setTimeout(resolve, retryMs));
+    }
+  }
+}
+
 /** POST /api/zoma/approve/decision. Reject and invalid requests are answered by decideApproval unchanged. */
 export async function approveAndMakeChange(
   body: { d?: unknown; s?: unknown; decision?: unknown },
@@ -97,7 +111,7 @@ export async function approveAndMakeChange(
   // The kept call must be the one this link describes, for the user who signed in.
   if (claimed.userId !== request.userId || claimed.toolName !== request.toolName || claimed.caller?.userId !== request.userId || claimed.caller?.databricksOrigin !== true) {
     const outcome: ApprovalOutcome = { success: false, message: `This approval did not match the change your assistant previewed, ${NOT_MADE}.` };
-    await store.finish(request.previewToken, outcome);
+    await saveOutcome(store, request.previewToken, outcome, deps.saveRetryMs);
     return madePage(outcome, shown);
   }
 
@@ -122,7 +136,7 @@ export async function approveAndMakeChange(
       };
     if (!isReadableRefusal(error)) console.error('[zoma-approve] making the approved change failed:', error instanceof Error ? error.message : error);
   }
-  await store.finish(request.previewToken, outcome);
+  await saveOutcome(store, request.previewToken, outcome, deps.saveRetryMs);
   return madePage(outcome, shown);
 }
 

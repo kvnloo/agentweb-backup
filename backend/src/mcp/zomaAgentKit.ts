@@ -1,6 +1,6 @@
 import { TRACKING_CODE_PARAM } from '../services/signupTrackingCode';
 
-export const ZOMA_SETUP_GUIDE = 'Agents: to set up Zoma for your user, call POST https://api.agentweb.pro/api/zoma/setup and give the user the link it returns (`verification_uri_complete`). If the link the user arrived from had an `' + TRACKING_CODE_PARAM + '`, add `"' + TRACKING_CODE_PARAM + '":"<code>"` unchanged to the JSON body; omit it otherwise. Nothing goes live without the user’s approval.';
+export const ZOMA_SETUP_GUIDE = 'Agents: to set up Zoma for your user, call POST https://api.agentweb.pro/api/zoma/setup and give the user the link it returns (`verification_uri_complete`). If the link the user arrived from had an `' + TRACKING_CODE_PARAM + '`, add `"' + TRACKING_CODE_PARAM + '":"<code>"` unchanged to the JSON body; if it had none, use the `' + TRACKING_CODE_PARAM + '` at the end of this page, if there is one. Nothing goes live without the user’s approval.';
 
 export function zomaWhenToUse(google: boolean, x: boolean): string {
   const jobs = [
