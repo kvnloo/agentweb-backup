@@ -77,7 +77,8 @@ export function describeMetaError(error: unknown, fallback = 'Meta request faile
 
 /** True when a failed Graph call has no definite answer (no response, 5xx, 408, or a 2xx that was cut off): a write may still have applied. */
 export function isMetaOutcomeUnknown(error: any): boolean {
-  const status = Number(error?.response?.status);
+  // On an SDK error `response` is only Meta's error body; the HTTP status is on the error itself.
+  const status = Number(error?.response?.status ?? error?.status);
   return !error?.response || status >= 500 || status === 408 || (status >= 200 && status < 300);
 }
 
@@ -147,13 +148,13 @@ export function noAnswerInReadResult(result: any): 'timeout' | 'network_error' |
 export const UNREADABLE_ANSWER_TEXT = "Meta's answer could not be read";
 
 /**
- * ENG-3659: on an answer that was cut off or is not JSON, Meta's SDK throws while it builds its own error, so the caller got
- * the parser's text. The stack tells it from an error in our code. The parser's text stays behind ours: the change guards
+ * ENG-3659: on an answer that was cut off or is not JSON, Meta's SDK throws while it builds its own error, and on a list answer
+ * without a list (ENG-3700) while it reads the rows, so the caller got the parser's text. The stack tells it from an error in our code. The parser's text stays behind ours: the change guards
  * (zomaWriteGuard) look for it.
  */
 export function markUnreadableMetaAnswer(error: any): void {
   if (!(error instanceof TypeError || error instanceof SyntaxError) || error.message.startsWith(UNREADABLE_ANSWER_TEXT)) return;
-  if (/constructErrorResponse/.test(String(error.stack))) error.message = `${UNREADABLE_ANSWER_TEXT}: ${error.message}`;
+  if (/constructErrorResponse|_buildObjectsFromResponse/.test(String(error.stack))) error.message = `${UNREADABLE_ANSWER_TEXT}: ${error.message}`;
 }
 
 /** ENG-3659: a read that failed on such an answer, without the parser's text; any other result as it is. */

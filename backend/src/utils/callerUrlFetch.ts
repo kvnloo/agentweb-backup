@@ -23,10 +23,13 @@
  * Kept out of `ssrfGuard.ts` on purpose: that file stays free of anything that logs or knows about tools.
  */
 import {
+  DEFAULT_MAX_IMAGE_BYTES,
   DEFAULT_MAX_REDIRECTS,
+  PublicStream,
   RedirectFetchDeps,
   SsrfBlockedError,
   fetchBufferFollowingRedirects,
+  openPublicStreamFollowingRedirects,
 } from './ssrfGuard';
 
 /** Default cap for a caller URL whose body is text we hand to a model or edit (HTML pages, research text). */
@@ -81,15 +84,8 @@ function refuse(opts: CallerUrlFetchOptions, host: string, notAUrl = false): nev
   throw new CallerUrlBlockedError();
 }
 
-/**
- * Fetch `rawUrl` as bytes. Throws `CallerUrlBlockedError` for anything the SSRF guard refuses (one generic message),
- * `CallerUrlTooLargeError` over the cap, and the underlying error unchanged for everything else (a 404, a timeout), so a tool keeps
- * telling those apart as it did before.
- */
-export async function fetchCallerUrlBuffer(
-  rawUrl: string,
-  opts: CallerUrlFetchOptions,
-): Promise<{ buffer: Buffer; contentType: string; finalUrl: string }> {
+/** Runs `fetchIt` for an http(s) address and turns every refusal of the guard into the one generic error. */
+async function guarded<T>(rawUrl: string, opts: CallerUrlFetchOptions, fetchIt: () => Promise<T>): Promise<T> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -99,18 +95,76 @@ export async function fetchCallerUrlBuffer(
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return refuse(opts, 'not-http');
 
   try {
-    return await fetchBufferFollowingRedirects(
-      rawUrl,
-      opts.deps ?? {},
-      DEFAULT_MAX_REDIRECTS,
-      opts.timeoutMs ?? CALLER_URL_TIMEOUT_MS,
-      opts.maxBytes,
-    );
+    return await fetchIt();
   } catch (error: any) {
     if (error instanceof SsrfBlockedError || NON_HTTP_REDIRECT.test(String(error?.message || ''))) return refuse(opts, parsed.hostname);
     if (TOO_LARGE.test(String(error?.message || ''))) throw new CallerUrlTooLargeError(opts.maxBytes);
     throw error;
   }
+}
+
+/**
+ * Fetch `rawUrl` as bytes. Throws `CallerUrlBlockedError` for anything the SSRF guard refuses (one generic message),
+ * `CallerUrlTooLargeError` over the cap, and the underlying error unchanged for everything else (a 404, a timeout), so a tool keeps
+ * telling those apart as it did before.
+ */
+export async function fetchCallerUrlBuffer(
+  rawUrl: string,
+  opts: CallerUrlFetchOptions,
+): Promise<{ buffer: Buffer; contentType: string; finalUrl: string }> {
+  return guarded(rawUrl, opts, () =>
+    fetchBufferFollowingRedirects(rawUrl, opts.deps ?? {}, DEFAULT_MAX_REDIRECTS, opts.timeoutMs ?? CALLER_URL_TIMEOUT_MS, opts.maxBytes),
+  );
+}
+
+/**
+ * Open `rawUrl` as a stream, for a file too big to hold in memory. Refuses like `fetchCallerUrlBuffer`. A body that turns out larger than
+ * the cap while it is read ends the stream with the helper's own "file too large" error.
+ */
+export async function openCallerUrlStream(
+  rawUrl: string,
+  opts: Omit<CallerUrlFetchOptions, 'deps'> & { idleTimeoutMs?: number },
+): Promise<PublicStream> {
+  return guarded(rawUrl, opts, () =>
+    openPublicStreamFollowingRedirects(rawUrl, opts.maxBytes, opts.timeoutMs ?? CALLER_URL_TIMEOUT_MS, { idleTimeoutMs: opts.idleTimeoutMs }),
+  );
+}
+
+/** Decodes %XX in place, byte by byte: String.replace with a callback runs out of memory on a body of 50 MB. */
+function percentDecode(bytes: Buffer): Buffer {
+  const hex = (c: number) => (c >= 48 && c <= 57 ? c - 48 : (c | 32) >= 97 && (c | 32) <= 102 ? (c | 32) - 87 : -1);
+  let end = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    const high = bytes[i] === 37 && i + 2 < bytes.length ? hex(bytes[i + 1]) : -1;
+    const low = high >= 0 ? hex(bytes[i + 2]) : -1;
+    if (low >= 0) i += 2;
+    bytes[end++] = low >= 0 ? high * 16 + low : bytes[i];
+  }
+  return bytes.subarray(0, end);
+}
+
+/**
+ * A picture an image tool was given. Some hosts (Wikimedia) refuse the HTTP client's own user agent, so this sends the one the image
+ * tools have always sent. An inline picture (data:) holds its bytes itself, so it is decoded and nothing is requested.
+ */
+export async function fetchCallerImage(
+  rawUrl: string,
+  opts: Pick<CallerUrlFetchOptions, 'tool' | 'userId' | 'timeoutMs' | 'deps'>,
+): Promise<{ buffer: Buffer; contentType: string; finalUrl: string }> {
+  const inline = /^data:([^;,]*)((?:;[^,]*)?),/i.exec(rawUrl);
+  if (inline) {
+    const body = rawUrl.slice(inline[0].length);
+    // Percent escapes stand for bytes, not for characters: a picture written that way isn't valid UTF-8.
+    const bytes = percentDecode(Buffer.from(body, 'utf8'));
+    const buffer = /; *base64 *$/i.test(inline[2]) ? Buffer.from(bytes.toString('latin1'), 'base64') : bytes;
+    if (buffer.length > DEFAULT_MAX_IMAGE_BYTES) throw new CallerUrlTooLargeError(DEFAULT_MAX_IMAGE_BYTES);
+    return { buffer, contentType: inline[1].toLowerCase(), finalUrl: rawUrl };
+  }
+  return fetchCallerUrlBuffer(rawUrl, {
+    ...opts,
+    maxBytes: DEFAULT_MAX_IMAGE_BYTES,
+    deps: { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; AgentWeb/1.0)' }, ...opts.deps },
+  });
 }
 
 /** Same as `fetchCallerUrlBuffer`, decoded as UTF-8 text. */

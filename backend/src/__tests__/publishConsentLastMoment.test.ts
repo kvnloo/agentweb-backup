@@ -11,6 +11,9 @@
  * undone.
  */
 
+// The download goes through utils/callerUrlFetch (guarded, covered in callerUrlFetch.test.ts); here it is handed to the axios mock.
+jest.mock('../utils/callerUrlFetch', () => require('./helpers/callerUrlFetchAxiosBridge').callerUrlFetchViaAxiosMock());
+
 import { PublishConsentWithdrawn, isPublishConsentWithdrawn } from '../utils/publishConsentWithdrawn';
 
 const WITHDRAWN = { success: false as const, error: 'This run is no longer authorized to publish.' };

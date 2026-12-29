@@ -13,6 +13,8 @@ const mockBrowser = {
   newPage: jest.fn().mockResolvedValue(mockPage),
   close: jest.fn(),
 };
+// The download goes through utils/callerUrlFetch (guarded, covered in callerUrlFetch.test.ts); here it is handed to the axios mock.
+jest.mock('../utils/callerUrlFetch', () => require('./helpers/callerUrlFetchAxiosBridge').callerUrlFetchViaAxiosMock());
 jest.mock('puppeteer-core', () => ({
   __esModule: true,
   default: {
@@ -955,10 +957,7 @@ describe('LinkedInService', () => {
 
       const result = await service.uploadImageFromUrl('token', 'urn:li:organization:123', 'https://example.com/image.png');
 
-      expect(axios.get).toHaveBeenCalledWith('https://example.com/image.png', {
-        responseType: 'arraybuffer',
-        timeout: 30000
-      });
+      expect(axios.get).toHaveBeenCalledWith('https://example.com/image.png', expect.objectContaining({ responseType: 'arraybuffer' }));
       expect(mockClient.post).toHaveBeenCalled();
       expect(axios.put).toHaveBeenCalledWith(
         'https://upload.linkedin.com/image/upload',

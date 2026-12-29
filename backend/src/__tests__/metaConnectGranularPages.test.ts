@@ -160,11 +160,16 @@ describe('Meta connect with Business Manager-granted Pages (/me/accounts empty)'
         expect(cap.capability_warning).toMatch(/Facebook Pages/);
     });
 
-    it.each([['omitted', 'omit' as const], ['empty', [] as unknown[]]])(
+    it.each([['omitted', 'omit' as const, 'has no target_ids'], ['empty', [] as unknown[], 'has no usable id in target_ids']])(
         'case 2: target_ids %s -> previous behaviour, the "no Page" blocker with fix steps',
-        async (_label, targetIds) => {
+        async (_label, targetIds, shape) => {
+            const log = jest.spyOn(console, 'log').mockImplementation(() => undefined);
             fetchSpy = graph({ targetIds, readable: [] });
             const { acc, cap, res } = await connect();
+            const lines = log.mock.calls.map((c) => String(c[0]));
+            log.mockRestore();
+            // ENG-3240: the log says which of the two Meta sent.
+            expect(lines).toContain(`[MetaService] getPages granular fallback: no Page ids, pages_show_list ${shape}`);
             expect(acc.config.has_meta_pages).toBe(false);
             expect(acc.config.meta_page_health_error).toBeUndefined();
             expect(cap.ads_capable).toBe(true);

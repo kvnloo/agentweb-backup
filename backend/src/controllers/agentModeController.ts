@@ -220,19 +220,15 @@ import { transcribeSpeech } from '../services/voiceService';
 import { summarizeSessionIfNeeded } from '../services/sessionSummaryService';
 import { DynamoDB } from 'aws-sdk';
 import { getEffectiveLlmUsagePolicy } from '../services/llmUsagePolicyResolverService';
-import { parseScheduledChatsPage, encodeScheduledChatsCursor } from '../utils/scheduledChatsPage';
+import { parseListPage, pageOf, newestFirst } from '../utils/listPage';
 import { describeScheduledRunFailureReasons } from '../utils/scheduledRunFailureReasons';
 import { resolveScheduleRunTime, formatRunTimeInZone } from '../utils/scheduleRunTime';
+import { chatUrl } from '../utils/chatUrl';
 import {
   selectPolicyModel,
   type ModelBackupSource,
   type PolicyModelDecision,
 } from '../services/llmUsagePolicyService';
-
-/** Where the person approves: the chat the card is in. */
-function approvalChatUrl(sessionId: string): string {
-  return `${(process.env.CUSTOMER_FRONTEND_URL || 'https://app.agentweb.pro').replace(/\/$/, '')}/agent-mode/${encodeURIComponent(sessionId)}`;
-}
 
 const ZERO_ASSISTANT_REQUEUE_BASE_MS = 15 * 60 * 1000;
 const ZERO_ASSISTANT_REQUEUE_MAX_MS = 2 * 60 * 60 * 1000;
@@ -3549,7 +3545,8 @@ async function syncEmailCampaignExecution(
     const assistantMessages = Array.isArray(session.messages)
       ? session.messages.filter((m: any) => m && m.role === 'assistant' && typeof m.content === 'string')
       : [];
-    const htmlUrlRegex = /(https?:\/\/[^\s\"]+\.amazonaws\.com\/[^\s\"]+\.html)/gi;
+    // ENG-3870: `amazonaws.com` has to be the host. The user can make Emma write any address, and the run's email downloads what is stored here.
+    const htmlUrlRegex = /(https?:\/\/[a-z0-9._-]+\.amazonaws\.com\/[^\s\"]+\.html)/gi;
     const foundUrlsSet = new Set<string>();
     assistantMessages.forEach((msg: any) => {
       let match;
@@ -8618,10 +8615,9 @@ export async function runScheduledChat(
     if (result.parked && result.pendingApprovalDeck) {
       const questionText = result.pendingApprovalDeck?.items?.[0]?.question;
       const questionLogId = result.pendingApprovalDeck?.deckId;
-      const scheduleUser = await userDb.getUserById(userId);
-      const notifyEmails = (schedule.emailNotifications && schedule.emailNotifications.length > 0)
-        ? schedule.emailNotifications
-        : (scheduleUser?.email ? [scheduleUser.email] : []);
+      const notifyEmails = await resolveScheduleAlertRecipients(
+        schedule, async () => (await userDb.getUserById(userId))?.email
+      );
       if (notifyEmails.length > 0 && questionText) {
         await emailService.sendScheduledChatPausedForInputEmail(
           notifyEmails,
@@ -8630,7 +8626,7 @@ export async function runScheduledChat(
           questionText,
           sessionId
         );
-      } else {
+      } else if (schedule.emailOptOut !== true || notifyEmails.length > 0) {
         // Parked but no recipient (no emailNotifications and no account email) — the
         // owner won't be notified. Surface it loudly rather than parking silently.
         console.warn(
@@ -11915,7 +11911,7 @@ export const agentModeController = {
           const blocked = personOnlyApprovalsIn(session.pendingApprovalDeck, deckAnswer.answers);
           if (blocked.length > 0) {
             console.warn(JSON.stringify({ event: 'approval_needs_person', sessionId, actions: blocked.map(b => b.action) }));
-            return res.status(403).json({ error: personOnlyRefusal(approvalChatUrl(sessionId)), code: 'APPROVAL_NEEDS_PERSON' });
+            return res.status(403).json({ error: personOnlyRefusal(chatUrl(sessionId)), code: 'APPROVAL_NEEDS_PERSON' });
           }
         }
         const result = await agentModeService.submitApprovalDeckAnswers(
@@ -11924,7 +11920,7 @@ export const agentModeController = {
         );
         if (result.outcome === 'needs_person') {
           console.warn(JSON.stringify({ event: 'approval_needs_person', sessionId, actions: result.actions, stage: 'submit' }));
-          return res.status(403).json({ error: personOnlyRefusal(approvalChatUrl(sessionId)), code: 'APPROVAL_NEEDS_PERSON' });
+          return res.status(403).json({ error: personOnlyRefusal(chatUrl(sessionId)), code: 'APPROVAL_NEEDS_PERSON' });
         }
         if (result.outcome === 'invalid') {
           return res.status(409).json({ error: result.reason, code: 'APPROVAL_DECK_INVALID' });
@@ -15929,11 +15925,7 @@ export const agentModeController = {
       ) || [];
 
       // Sort by creation time descending (newest first)
-      scheduledChats.sort((a, b) => {
-        const dateA = new Date(a.createdAt || 0).getTime();
-        const dateB = new Date(b.createdAt || 0).getTime();
-        return dateB - dateA;
-      });
+      scheduledChats.sort(newestFirst('scheduleId'));
 
       // Exclude runResults to keep response size manageable (run history is
       // available via the dedicated GET /scheduled-chats/:id/test-history endpoint),
@@ -15961,7 +15953,7 @@ export const agentModeController = {
       // ENG-1611: optional bounded pagination. With neither `limit` nor `cursor`
       // the legacy bare-array response is preserved for the portal; any caller
       // that opts in gets `{ items, nextCursor }` with a hard page-size cap.
-      const page = parseScheduledChatsPage(req.query);
+      const page = parseListPage(req.query);
       if (page === null) {
         res.json(scheduledChatsWithHealth);
         return;
@@ -15969,12 +15961,7 @@ export const agentModeController = {
       if ('error' in page) {
         return res.status(400).json({ error: page.error });
       }
-      const items = scheduledChatsWithHealth.slice(page.offset, page.offset + page.limit);
-      const nextOffset = page.offset + items.length;
-      res.json({
-        items,
-        nextCursor: nextOffset < scheduledChatsWithHealth.length ? encodeScheduledChatsCursor(nextOffset) : null,
-      });
+      res.json(pageOf(scheduledChatsWithHealth, page));
     } catch (error) {
       console.error('AgentMode: Get scheduled chats error:', error);
       res.status(500).json({ error: 'Failed to get scheduled chats' });
@@ -17696,9 +17683,9 @@ export const agentModeController = {
             });
 
             try {
-              const user = await userDb.getUserById(schedule.userId);
-              const emailNotifications = schedule.emailNotifications || [];
-              const recipients = emailNotifications.length > 0 ? emailNotifications : (user?.email ? [user.email] : []);
+              const recipients = await resolveScheduleAlertRecipients(
+                schedule, async () => (await userDb.getUserById(schedule.userId))?.email
+              );
 
               if (recipients.length > 0) {
                 await emailService.sendScheduledChatVariableRequestEmail(
