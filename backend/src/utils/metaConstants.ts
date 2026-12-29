@@ -228,13 +228,15 @@ export const ALLOWED_DATE_PRESETS = [
 
 /**
  * Meta v24 Objective to Optimization Goal Compatibility Matrix
+ *
+ * ENG-3953: a leads campaign takes link clicks and landing page views too (Meta accepted both with validate_only on 2026-12-28).
  */
 export const META_OBJ_GOAL_MAP: Record<string, string[]> = {
   OUTCOME_TRAFFIC: ['LINK_CLICKS', 'LANDING_PAGE_VIEWS'],
   OUTCOME_AWARENESS: ['REACH', 'IMPRESSIONS', 'THRUPLAY'],
   OUTCOME_ENGAGEMENT: ['POST_ENGAGEMENT', 'THRUPLAY', 'LINK_CLICKS'],
   OUTCOME_SALES: ['OFFSITE_CONVERSIONS', 'VALUE'],
-  OUTCOME_LEADS: ['OFFSITE_CONVERSIONS'],
+  OUTCOME_LEADS: ['OFFSITE_CONVERSIONS', 'LINK_CLICKS', 'LANDING_PAGE_VIEWS'],
   OUTCOME_APP_PROMOTION: ['APP_INSTALLS']
 };
 
