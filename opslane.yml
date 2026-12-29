@@ -52,8 +52,10 @@ verify_setup:
     validate_only on Meta requests: with "execution_options": ["validate_only"] in a POST, real Meta only
     checks the request and changes nothing (measured on a real ad account, 2026-12-28, ENG-3961 and
     ENG-3964). In run 3886 the twin carried such requests out, so a preview seemed to edit or create an
-    object, and the confirm after it seemed to fail. Make the twin answer {"success": true} to a POST with
-    this option and leave its data alone. If you can't, report what follows from it as something you
+    object, and the confirm after it seemed to fail. Only for campaigns, ad sets and ads (a POST to
+    act_<id>/campaigns, act_<id>/adsets or act_<id>/ads, or to the id of one of these objects), make the
+    twin answer {"success": true} to a POST with this option and leave its data alone. Any other POST with
+    this option is not a check: carry it out as usual and report it, because the app must not send it. If you can't, report what follows from it as something you
     couldn't test, not as a problem in the app. The option can arrive as JSON text (see above).
     There is no Postgres: check state through the API (and the logs), not SQL.
     Email addresses: the app treats test domains as unreachable (example.com/.net/.org/.edu and any

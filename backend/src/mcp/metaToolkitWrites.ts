@@ -39,6 +39,7 @@ import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../servic
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
 import type { LifecycleEntity } from '../services/agentMode/metaToolkitLifecycleGraph';
+import { CHECKED_ON_CONFIRM } from './zomaNextStep';
 import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { metaChangeReview } from './zomaChangeReview';
 import { spendCannotRise } from './zomaSpendDirection';
@@ -700,10 +701,13 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     cannotRise = false;
   }
   const freshPreview = async () => {
-    // Only pausing or activating is not checked: a pause must not wait, and a check counts toward Meta's limit on edits of one ad set.
+    // A check counts toward Meta's limit of one edit per object in 30 seconds. So an object that is ACTIVE, or whose status is unknown,
+    // is never checked: its next edit could be an urgent pause, which must not meet that limit. A change of only the status needs no check.
     const statusOnly = action === 'UPDATE' && Object.keys(params).every((k) => k === 'status' || params[k] === undefined);
-    const refusal = statusOnly ? undefined : await deps.metaCheck?.(userId, dispatchCall);
-    if (refusal) throw new MetaToolkitRefusal(`Meta rejected this request when checking it: ${errorText(refusal).replace(/\.$/, '')}. Nothing was ${action === 'CREATE' ? 'created' : 'changed'}. Fix this and run the preview again.`, metaFailureReason(refusal));
+    const mayNeedPause = action === 'UPDATE' && prior?.status !== 'PAUSED';
+    const refusal = statusOnly || mayNeedPause ? undefined : await deps.metaCheck?.(userId, dispatchCall);
+    if (refusal) throw new MetaToolkitRefusal(`Meta rejected this request when checking it: ${errorText(refusal).replace(/\.$/, '')}. ${
+      confirm === true ? CHECKED_ON_CONFIRM : `Nothing was ${action === 'CREATE' ? 'created' : 'changed'}. Fix this and run the preview again.`}`, metaFailureReason(refusal));
     return previewResponse({ secret, userId, now, fingerprint, preview: previewText, review, spendCannotRise: cannotRise });
   };
 

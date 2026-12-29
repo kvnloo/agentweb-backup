@@ -6,6 +6,7 @@ jest.mock('../client/mcpClientService', () => ({ McpClientService: jest.fn().moc
 
 import { FacebookAdsApi } from 'facebook-nodejs-business-sdk';
 import { executeMetaToolkitWrite, type MetaToolkitWriteDeps } from '../metaToolkitWrites';
+import { zomaErrorNextStep } from '../zomaNextStep';
 import { AgentModeService } from '../../services/agentModeService';
 import { metaService } from '../../services/metaService';
 
@@ -101,6 +102,23 @@ describe('ENG-3964 Meta checks an edit before the preview', () => {
     expect(await executeMetaToolkitWrite('u1', call(EDITS[1][2]), { ...d, preview })).toMatchObject({ status: 'PREVIEW' });
     expect(posts()).toHaveLength(1);
     expect(posts()[0].params).not.toHaveProperty('budget_confirmation_token');
+  });
+
+  it.each(['ACTIVE', undefined])('does not check an edit when the object is %s, so a pause right after it meets no limit', async (status) => {
+    for (const [, , args] of EDITS) {
+      const d: any = deps();
+      const readBack = async (...a: unknown[]) => ({ ...(await d.readBack(...a)), status });
+      expect(await executeMetaToolkitWrite('u1', call(args), { ...d, readBack })).toMatchObject({ status: 'PREVIEW' });
+    }
+    expect(posts()).toEqual([]);
+  });
+
+  it('a repeated confirm that Meta now refuses does not claim that nothing was changed', async () => {
+    answerPost = TOO_LOW;
+    const { message } = await executeMetaToolkitWrite('u1', { ...call(EDITS[1][2]), confirm: true, preview_token: 'old' }, deps()).catch((e) => e);
+    expect(message).toMatch(/an earlier confirm may already have made this change/);
+    expect(message).not.toMatch(/Nothing was changed/);
+    expect(zomaErrorNextStep(message)).toMatch(/^Read the object back \(GET\)/);
   });
 
   it.each(['PAUSED', 'ACTIVE'])('does not check a change of only the status to %s', async (status) => {
