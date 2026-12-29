@@ -664,6 +664,9 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     .filter((k) => summary.includes(`${k} → `) && params[k] && ['string', 'object'].includes(typeof params[k]) && !summary.includes(show(params[k])))
     .map((k) => `${k} in full: ${show(params[k])}`);
   const replacesTargeting = action === 'UPDATE' && params.targeting !== undefined;
+  // ENG-3978: a leads campaign takes these goals without a pixel, and then nothing measures its leads. Valid, so said and not refused.
+  const leadsNotMeasured = campaign?.objective === 'OUTCOME_LEADS' && ['LINK_CLICKS', 'LANDING_PAGE_VIEWS'].includes(params.optimization_goal)
+    && !params.promoted_object?.pixel_id && !params.promoted_object?.custom_conversion_id;
   const previewText = [
     'PREVIEW — nothing has changed yet.',
     String(preview.summary ?? `${action} ${entity}`),
@@ -673,6 +676,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     ...cutInSummary,
     replacesTargeting ? 'Targeting is replaced as a whole by the proposed spec; anything not in it is removed.' : '',
     scheduleChange && prior?.status === 'ACTIVE' ? 'This ad set is ACTIVE: the new schedule can start or extend delivery (and spend) as soon as it is applied.' : '',
+    leadsNotMeasured ? `${LEADS_NOT_MEASURED} Tell the user before they approve. To measure leads, set promoted_object with a pixel_id and custom_event_type LEAD.` : '',
     ...trackingLines,
     statusLine(action, params),
   ].filter(Boolean).join('\n');
@@ -684,6 +688,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     notes: [
       replacesTargeting ? 'The new targeting replaces the current targeting completely; anything not in it is removed.' : '',
       scheduleChange && prior?.status === 'ACTIVE' ? 'This ad set is running: the new schedule can start or extend delivery, and spending, as soon as it is applied.' : '',
+      leadsNotMeasured ? LEADS_NOT_MEASURED : '',
       tracking && 'waived' in tracking ? 'Meta\'s tracking check blocks this launch. Approving launches it anyway, so Meta may not be able to measure conversions from it.' : '',
     ],
   });
@@ -811,6 +816,8 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   if (action === 'CREATE') outcomes.get(previewToken)!.requestKey = createRequestKey(userId, args);
   return outcome;
 }
+
+const LEADS_NOT_MEASURED = 'This ad set is in a leads campaign but has no pixel, so the leads from its ads won\'t be measured.';
 
 interface ReadBackVerdict {
   verification: WriteVerification;
