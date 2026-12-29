@@ -1,3 +1,66 @@
+## ENG-3975: Zoma on Databricks: an unused budget sent as null no longer asks for a browser approval (2026-12-29)
+
+From Databricks, a Google, X or LinkedIn edit with an unused spend setting sent as `null` asked the user to approve it in the browser, although the tools drop such a `null` (ENG-3972). `needsDatabricksApproval` now ignores a `null` for the spend settings each tool drops, listed in `zomaDatabricksApproval.ts`. A `null` for any other name still counts: LinkedIn's `end_time`, an unknown name, or a setting added later without extending the list. Meta edits are unchanged.
+
+## ENG-3968: a null setting no longer gets a Meta edit or list refused (2026-12-28)
+
+- Some agents send `null` for a setting they don't use. A Meta edit with `status: null`, and a list with `limit: null`, were refused.
+- In an edit of a campaign, ad set or ad, a `null` in `params` now counts as left out. An edit with only `null` settings is refused as an empty one. A `null` inside `targeting` is passed on unchanged.
+- Still refused: a setting name Zoma doesn't know, also with `null`, and `end_time: null`, because it can mean "remove the end date".
+- `limit: null` in the Page, Instagram, Ad Library and catalog lists gives the default list, and `search_page_ids: null` in an Ad Library search counts as left out.
+- Not changed: creates, the tools for Google, YouTube, LinkedIn and X, and the other Meta reads (activity log, experiments, signals, opportunity score, learning phase). Existing contract tests of most of those reads expect a `null` to be refused.
+
+## ENG-3958: a one-day boost of an Instagram post reaches Meta with 24 hours left (2026-12-28)
+
+Meta takes a daily budget only when the ad set runs for at least 24 hours, counted when its request arrives (100/1487793).
+`ads_boost_ig_post` counted the end from the start of the confirm call, so a one-day boost was a few seconds short after the
+campaign had been created, and an empty campaign stayed behind. The end now counts from just before the ad set, plus 5 minutes.
+
+## ENG-3953: a Meta leads campaign can have ad sets for link clicks and landing page views (2026-12-28)
+
+`META_OBJ_GOAL_MAP` in `utils/metaConstants.ts` allowed only `OFFSITE_CONVERSIONS` in a leads campaign. Meta accepted `LINK_CLICKS` and `LANDING_PAGE_VIEWS` there too (`validate_only`, own ad account, 2026-12-28). `LEAD_GENERATION` (instant lead forms) is still refused, because Zoma can't attach a form to an ad (ENG-3735). Emma creates ad sets through the same map, so the change is for her too.
+
+Opslane found two older gaps on the same path, fixed here too. A caller could name another `campaign_objective` and get a goal the campaign can't take: the campaign's own objective now decides, and the caller's only counts when the table doesn't list the campaign's. An empty `destination_type` is treated like a missing one.
+
+## ENG-3948: the preview of a new LinkedIn campaign names its places and job titles (2026-12-28)
+
+The preview listed only URNs, for example `urn:li:geo:102095887`. `targetingNames` in `mcp/linkedInAdsToolkitWrites.ts` now asks LinkedIn for the names in one read (`adTargetingEntities?q=urns`). The names are not part of the preview token, and when the read fails, or a campaign has more than 100 targeting values, the preview shows the URNs as before. The answer's shape is from LinkedIn's reference: we have no LinkedIn Ads login of our own to try it with.
+
+## ENG-3944: An archive, delete or copy that Meta answers with an error without a message gets a clear answer (2026-12-28)
+
+Meta's SDK error has no message when Meta's answer has none, for example HTTP 408 with an empty body. Zoma then answered "Cannot read properties of undefined", did not read the status back and recorded nothing, although the change may have gone through. With an empty message it said Meta had accepted a change that Meta refused. Now such an error is treated like one with a message: refused is `FAILED`, unclear is `UNCONFIRMED`, and an archive or delete that did apply is confirmed by the read-back. Pause, budget and create (`metaToolkitWrites.ts`) already had a fallback text. When Meta's answer is not JSON, the caller no longer sees the parser's text ("Unexpected token ..."), only "Meta's answer could not be read".
+
+## ENG-3942: the preview of a Meta ad set names its cities and interests (2026-12-28)
+
+The preview showed a city as `{"key":"2478130"}`, and an interest with the name the agent sent, although Meta targets by the id. `mcp/metaTargetingNames.ts` reads Meta's names from `search?type=adgeolocationmeta` and `act_<id>/targetingvalidation` (`targeting_list`, each id with its list: by id alone Meta knows no employer, job title, school or field of study). These reads use their own HTTP client: with the toolkit's shared one, a rate limit on them would fail the whole preview. The names are not part of the preview token. Only Meta's detailed targeting lists (`DETAIL_LISTS`) are named; language ids (`locales`), audience ids and publisher lists get no line.
+
+## ENG-3940: Google campaigns that Google never accepts are refused before the preview (2026-12-28)
+
+Zoma showed a preview for some new Google campaigns that Google always refuses, so the user approved them for nothing. Now refused first: Performance Max with `TARGET_SPEND`, `MANUAL_CPC` or `TARGET_IMPRESSION_SHARE`; Performance Max on a shared budget; Search with `MAXIMIZE_CONVERSIONS` or `MAXIMIZE_CONVERSION_VALUE` without a target on a shared budget; an asset group with the same image twice in its square or landscape list (with a repeated logo it is still accepted). The list comes from Google's answers with `validateOnly`. A portfolio strategy is only checked for Performance Max on a shared budget.
+
+## ENG-3939: Google target CPA and target ROAS on Search and Performance Max (2026-12-28)
+
+- Google refuses the standard `target_cpa` and `target_roas` schemes on Search and Performance Max campaigns (`OPERATION_NOT_PERMITTED_FOR_CONTEXT`), so `TARGET_CPA` and `TARGET_ROAS` could never create one, for Zoma or Emma.
+- `sentBiddingStrategy` in `services/googleAdsBidTargets.ts` now sends the same target as `maximize_conversions.target_cpa_micros` or `maximize_conversion_value.target_roas` there. Google then lists the campaign as `MAXIMIZE_CONVERSIONS` or `MAXIMIZE_CONVERSION_VALUE`. Display is unchanged.
+- An update does not say which type the campaign is, so `updateCampaign` reads it first, only for these two strategies.
+- Checked against real Google with `validateOnly`: refused before, accepted now. No campaign was created.
+- Opslane can now see Google Ads requests: `.opslane/aws-local.cjs` answers the read of our Google Ads secret with placeholder values. Without it the app stopped before it sent or logged anything (run 3851).
+
+## ENG-3938: the preview of a new Google or YouTube campaign names its locations (2026-12-28)
+
+The preview listed locations (and for YouTube also languages) by Google id only, so the person approving it could not see which Springfield would get the budget. `mcp/googleConstantNames.ts` reads the names from `geo_target_constant` and `language_constant`. An id Google doesn't return is refused before the preview; when the read fails, the preview shows the ids as before. The names are not part of the preview token.
+
+## PR #4313: Zoma's tool descriptions and agent guide use buyers' words (2026-12-22)
+
+The "Use when" sentences now contain phrases people type, such as "report on Instagram ads" and "pause a campaign with my approval". The guide has a new section that maps those phrases to tools.
+
+Both guides, the next step after a read and the Databricks note in `zoma_status` said every change is previewed. That is wrong: uploads run straight away. The guides now say so, and the other two name the changes that are previewed.
+
+## ENG-3321: Zoma launch error-recovery contract tests (2026-12-18)
+
+- New suite `backend/src/__tests__/eng3321.zomaErrorRecoveryContract.test.ts` (12 tests) for CAMPAIGN CREATE on Meta, Google and X: a provider rate limit is never reported as success, sends one request, and re-confirming the same preview_token sends nothing more; auth and permission failures keep the provider's reason and carry none of the credentials Zoma holds.
+- Test-only. The `retryable` marker on a rate limit and the removal of credentials from provider error text came with ENG-3449 (#5166) and are tested there (`eng3449.*`).
+
 ## ENG-3974: after Approve on Databricks, the user sees the result even if saving it fails (2026-12-29)
 
 - When the user clicks Approve, Zoma makes the change and then saves the result for the agent. A failed save showed the user a general error page although the change was made. Now Zoma tries the save three times, logs the failure and shows the real result (`zomaApprovalExecution.ts`).
