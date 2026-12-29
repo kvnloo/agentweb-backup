@@ -140,7 +140,7 @@ export function getXAdsToolkitManifest(media: boolean = xAdsMediaEnabled()) {
     {
       name: X_ADS_WRITE_TOOL,
       description:
-        'X (Twitter) Ads guarded writes. Every write is two calls: first without confirm (returns a PREVIEW and preview_token, nothing changes), ' +
+        `X (Twitter) Ads guarded writes. Every write ${media ? 'except MEDIA UPLOAD ' : ''}is two calls: first without confirm (returns a PREVIEW and preview_token, nothing changes), ` +
         'show the preview to the user, then after their explicit approval repeat the exact same call with confirm=true and the preview_token. ' +
         'Budgets live on LINE ITEMS: X no longer accepts campaign budgets, so campaigns are created with budget_optimization=LINE_ITEM and no budget. ' +
         'CAMPAIGN CREATE (name, funding_instrument_id — the X ad account needs a payment method added at ads.x.com Billing, start_time?, end_time?; no budget) / ' +

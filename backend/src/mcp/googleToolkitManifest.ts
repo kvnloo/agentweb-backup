@@ -101,8 +101,8 @@ const API_ARGS = [
   'logo_assets', 'video_assets', 'asset_group_resource_name',
 ];
 
-const GOOGLE_PREVIEW_CONFIRM =
-  'Every write is two calls: first without confirm (returns a PREVIEW and preview_token, nothing changes), show the preview to the user, ' +
+const GOOGLE_PREVIEW_CONFIRM_STEPS =
+  'is two calls: first without confirm (returns a PREVIEW and preview_token, nothing changes), show the preview to the user, ' +
   'then after their explicit approval repeat the exact same call with confirm=true and the preview_token. ' +
   'A write is done only when the result says verification CONFIRMED.';
 
@@ -119,7 +119,7 @@ const GOOGLE_ADS_WRITE_DESCRIPTION =
   'AD_GROUP CREATE (name, campaign_resource_name, type SEARCH_STANDARD, cpc_bid?) / UPDATE (ad_group_resource_name, status | name? cpc_bid?). ' +
   'CAMPAIGN/AD_GROUP UPDATE: status is sent alone; a rename, network change or ad-group max CPC change is its own preview showing current vs new (cpc_bid also in micros). ' +
   'CAMPAIGN_CONVERSION_GOAL UPDATE (resource_name from LIST, biddable boolean only): preview shows campaign, category, origin and current/new biddable. ' +
-  `${GOOGLE_PREVIEW_CONFIRM} ` +
+  `Every write except ASSET UPLOAD ${GOOGLE_PREVIEW_CONFIRM_STEPS} ` +
   'New campaigns and ad groups are always created PAUSED; enabling (status=ENABLED) is its own separate preview and approval. Check intended Search ad groups, keywords and ads or Performance Max asset groups separately. ENABLED is not proof of delivery; check impressions. ' +
   'Budgets are in MAJOR units of the account currency (amount: 50 = $50.00/day); the preview echoes the micros. ' +
   'A shared budget (explicitly_shared) caps every campaign attached to it; the preview names how many. ' +
@@ -136,7 +136,7 @@ const GOOGLE_ADS_WRITE_DESCRIPTION =
 
 const GOOGLE_ADS_REMOVE_DESCRIPTION =
   'Google Ads removal: KEYWORD REMOVE (criterion_resource_name from KEYWORD LIST) permanently removes the keyword from its ad group. ' +
-  `To stop a keyword without removing it, use ${GOOGLE_ADS_WRITE_TOOL} KEYWORD UPDATE status=PAUSED. ${GOOGLE_PREVIEW_CONFIRM} ` +
+  `To stop a keyword without removing it, use ${GOOGLE_ADS_WRITE_TOOL} KEYWORD UPDATE status=PAUSED. Every write ${GOOGLE_PREVIEW_CONFIRM_STEPS} ` +
   'Removing other entities is not available.';
 
 /** Parameter descriptions written for the Zoma surface (the shared Emma ones name actions and tools Zoma does not offer). */

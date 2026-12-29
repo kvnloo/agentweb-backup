@@ -368,7 +368,7 @@ export function zomaMcpInstructions(
     'zoma_status shows the connection and setup state and the next setup step. Before anything is set up, that step is one question about ' +
       'how familiar the user is with ads; call zoma_status again with ads_experience set to their answer to get the following step (usually the Meta connect link). Setup links are made for this user; pass them on unchanged.',
     'Once an ad account is connected, zoma_ads_report answers spend, impressions, clicks, CTR, CPC, conversions and ROAS by campaign for any date range. ' +
-      'Every change to ads is a two-step preview → confirm; never confirm without the user\'s explicit approval. ' +
+      'Every change to ads is a two-step preview → confirm, except uploads of images, videos and creatives, which run without a preview. Never confirm without the user\'s explicit approval. ' +
       (databricks
         ? 'On this connection a change that can raise spend also needs the user\'s approval in their browser: its preview returns an approval_url; send it to the user. When they click Approve there, Zoma makes the change itself; then repeat the call with confirm=true and the preview_token to get the result. '
         : '') +

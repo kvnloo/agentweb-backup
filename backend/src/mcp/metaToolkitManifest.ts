@@ -44,8 +44,8 @@ import { assertCreativeListCursor, CREATIVE_LIST_AFTER_PROP } from './metaToolki
 
 export const CREATIVE_UPLOAD_ACTIONS = ['UPLOAD_IMAGE', 'UPLOAD_VIDEO', 'BULK_CREATE'] as const;
 
-const PREVIEW_CONFIRM =
-  'Every write is two calls: first without confirm (returns a PREVIEW and preview_token, nothing changes), show the preview to the user, ' +
+const PREVIEW_CONFIRM_STEPS =
+  'is two calls: first without confirm (returns a PREVIEW and preview_token, nothing changes), show the preview to the user, ' +
   'then after their explicit approval repeat the exact same call with confirm=true and the preview_token. ' +
   'A write is done only when the result says verification CONFIRMED.';
 
@@ -59,7 +59,7 @@ const META_ADS_READ_DESCRIPTION =
 const META_ADS_WRITE_DESCRIPTION =
   'Meta (Facebook / Instagram) Marketing API changes. Guarded writes (CAMPAIGN, AD_SET, AD only): CREATE, and UPDATE of status (ACTIVE/PAUSED), budget, name (CAMPAIGN, AD_SET, AD), CAMPAIGN bid_strategy/spend_cap, AD_SET bid_amount/bid_strategy/targeting/start_time/end_time, AD creative_id (swap), ' +
   'and COPY (params.deep_copy for CAMPAIGN/AD_SET, params.campaign_id = destination campaign for an AD_SET copy, params.adset_id = destination ad set for an AD copy; copies are created PAUSED). ' +
-  `${PREVIEW_CONFIRM} ` +
+  `Every write except creative uploads (AD_CREATIVE, below) ${PREVIEW_CONFIRM_STEPS} ` +
   'New campaigns, ad sets and ads are always created PAUSED; activating (status=ACTIVE) is its own separate preview and approval. ' +
   'Budgets are in MAJOR units of the ad account currency (e.g. 50 = $50.00); the preview echoes the converted amount. ' +
   'CREATIVES (no preview needed, they cannot spend until an ad uses them): AD_CREATIVE UPLOAD_IMAGE (params.image_url) → image_hash; ' +
@@ -74,7 +74,7 @@ const META_ADS_WRITE_DESCRIPTION =
 const META_ADS_DELETE_DESCRIPTION =
   'Meta (Facebook / Instagram) campaign, ad set and ad removal: ARCHIVE (keeps history) or DELETE of a CAMPAIGN, AD_SET or AD. Neither can be undone: delivery stops for good. ' +
   'Refused when the entity spent in the last 24 hours unless confirm_recent_spend=true after the user explicitly accepts it; prefer pausing first ' +
-  `(${META_ADS_WRITE_TOOL} UPDATE status=PAUSED). ${PREVIEW_CONFIRM}`;
+  `(${META_ADS_WRITE_TOOL} UPDATE status=PAUSED). Every write ${PREVIEW_CONFIRM_STEPS}`;
 
 export const META_TOOLKIT_V1_TOOL_NAMES = [
   'list_meta_ads_campaigns',
