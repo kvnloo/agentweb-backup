@@ -73,6 +73,21 @@ function upper(value: unknown): string {
 
 const hasSpendField = (value: Record<string, unknown>) => Object.keys(value).some((k) => SPEND_FIELD.test(k));
 
+/**
+ * ENG-3975: the spend settings each tool drops when they are null (withoutNullSettings), so such a null can't change spend.
+ * Any other name counts even when null: LinkedIn's end_time, which stays in the call, and a setting added later.
+ */
+const NULL_IS_LEFT_OUT: Readonly<Record<string, readonly string[]>> = {
+  google_ads_write: [
+    'amount', 'cpc_bid', 'cpc_bid_ceiling', 'biddable', 'budget_resource_name', 'bidding_strategy', 'bidding_strategy_resource_name',
+    'bidding_strategy_target', 'landscape_image_assets',
+  ],
+  x_ads_write: ['daily_budget', 'total_budget', 'bid_amount', 'start_time', 'end_time'],
+  linkedin_ads_write: ['daily_budget', 'total_budget', 'unit_cost', 'cost_type', 'start_time'],
+};
+const givenSettings = (toolName: string, a: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(a).filter(([k, v]) => v !== null || !NULL_IS_LEFT_OUT[toolName].includes(k)));
+
 /** X creates that deliver nothing by themselves. PROMOTED_TWEET is not one: on an ACTIVE line item it starts delivering. */
 const X_PAUSED_CREATES: ReadonlySet<string> = new Set(['CAMPAIGN', 'LINE_ITEM', 'AD_POST']);
 
@@ -90,14 +105,14 @@ function isSpendNeutralAdsWrite(toolName: string, a: Record<string, any>): boole
     case 'google_ads_write':
       if (isZomaPublishWrite('google_ads', a) || upper(a.status) === 'ENABLED') return false;
       if (['CREATE', 'ADD', 'ADD_NEGATIVE', 'UPLOAD'].includes(action)) return true;
-      return action === 'UPDATE' && !hasSpendField(a);
+      return action === 'UPDATE' && !hasSpendField(givenSettings(toolName, a));
     case 'x_ads_write':
     case 'linkedin_ads_write':
       if (isZomaPublishWrite(toolName === 'x_ads_write' ? 'x_ads' : 'linkedin_ads', a)) return false;
       // ENG-3814: a post promoted on a running X line item is live at once, so only the X creates known to be paused pass.
       if (action === 'CREATE') return toolName !== 'x_ads_write' || X_PAUSED_CREATES.has(upper(a.entity_type));
       if (action === 'PAUSE') return true;
-      return action === 'UPDATE' && !hasSpendField(a);
+      return action === 'UPDATE' && !hasSpendField(givenSettings(toolName, a));
     default:
       return false;
   }

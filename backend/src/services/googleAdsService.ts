@@ -27,7 +27,7 @@ import {
   type ConversionUploadFailure,
 } from '../utils/googleAdsOfflineConversions';
 import { googleAdsErrorCodes, googleAdsFailureReason } from './googleAdsOAuthErrors';
-import { assertBidTargetIsAddressable } from './googleAdsBidTargets';
+import { assertBidTargetIsAddressable, sentBiddingStrategy } from './googleAdsBidTargets';
 import { rethrowWithoutRequest, scrubRequestSecrets } from '../utils/scrubHttpError';
 
 const GOOGLE_ADS_API_BASE = 'https://googleads.googleapis.com/v24';
@@ -1330,6 +1330,7 @@ export class GoogleAdsService {
     if (!params.biddingStrategy && !params.biddingStrategyResourceName) {
       throw new Error('A campaign requires a bidding strategy: pass bidding_strategy (standard) or bidding_strategy_resource_name (portfolio/shared).');
     }
+    params = { ...params, biddingStrategy: sentBiddingStrategy(params.biddingStrategy, params.biddingStrategyTarget, params.type) };
 
     const biddingField: Record<string, any> = {};
     // Portfolio/shared strategy: attach by resource-name reference on campaign.bidding_strategy.
@@ -1562,6 +1563,10 @@ export class GoogleAdsService {
     }
     assertBidTargetIsAddressable(params);
     const { accessToken, loginCustomerId } = await this.getAccountCredentials(userId, customerId);
+    if (params.biddingStrategyTarget && ['TARGET_CPA', 'TARGET_ROAS'].includes(String(params.biddingStrategy)) && this.isValidGoogleAdsResourceName(campaignResourceName)) {
+      const [row] = await this.search(customerId, accessToken, `SELECT campaign.advertising_channel_type FROM campaign WHERE campaign.resource_name = '${campaignResourceName}'`, loginCustomerId);
+      params = { ...params, biddingStrategy: sentBiddingStrategy(params.biddingStrategy, params.biddingStrategyTarget, row?.campaign?.advertisingChannelType) };
+    }
     const updateMask: string[] = [];
     const update: any = { resourceName: campaignResourceName };
     if (params.name) { update.name = params.name; updateMask.push('name'); }
