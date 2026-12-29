@@ -105,6 +105,8 @@ export interface MetaToolkitWriteDeps {
   readBack: (userId: string, accountId: string, entity: string, id: string) => Promise<Record<string, any> | null>;
   /** ENG-3830: asked when an UPDATE target could not be read back; null = the account has no `entity` with this id. */
   readEntity?: (userId: string, accountId: string, entity: LifecycleEntity, id: string) => Promise<unknown>;
+  /** ENG-3942: preview lines with Meta's names for the places and interests in a targeting. Optional: without them the preview shows the ids. */
+  targetingNames?: (userId: string, accountId: string, targeting: any) => Promise<string[]>;
   /** ENG-2913: throws unless the creative belongs to the selected ad account (creative ids are global). */
   assertCreativeOwned: (userId: string, accountId: string, creativeId: string) => Promise<void>;
   /** ENG-3129: one-click Meta reconnect link for the Page-access refusal. */
@@ -197,6 +199,7 @@ const defaultDeps: MetaToolkitWriteDeps = {
   dispatch: async (userId, d) => (await ams()).dispatchToolkitConfirmedMetaWrite(userId, d),
   readBack: async (userId, accountId, entity, id) => (await ams()).readBackMetaWriteTarget(userId, accountId, entity, id),
   readEntity: async (...a) => (await import('./metaToolkitLifecycle')).readMetaEntity(...a),
+  targetingNames: async (...a) => (await import('./metaTargetingNames')).readMetaTargetingNames(...a),
   assertCreativeOwned: async (userId, accountId, creativeId) => (await ams()).assertToolkitMetaCreativeOwned(userId, accountId, creativeId),
   conversionLookup: async (userId, accountId) => (await ams()).toolkitMetaConversionLookup(userId, accountId),
   trackingCheck: async (userId, d) => (await ams()).toolkitMetaTrackingCheck(userId, d),
@@ -240,7 +243,7 @@ function validateWriteShape(entity: string, action: string, args: any): any {
       );
     }
     const settable = CREATE_FIELDS[entity];
-    // campaign_objective is only read to check the goal, never sent.
+    // campaign_objective is never sent. It is only read when the campaign's own objective can't decide which goals fit.
     const unused = settable ? unusedArgs(params, [...settable, ...CREATE_IDS, 'campaign_objective']) : [];
     if (unused.length) {
       throw new MetaToolkitRefusal(`${entity} CREATE via the Meta Toolkit can set only: ${settable.join(', ')}. Not allowed: ${unused.join(', ')}.`);
@@ -666,6 +669,9 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     .filter((k) => summary.includes(`${k} → `) && params[k] && ['string', 'object'].includes(typeof params[k]) && !summary.includes(show(params[k])))
     .map((k) => `${k} in full: ${show(params[k])}`);
   const replacesTargeting = action === 'UPDATE' && params.targeting !== undefined;
+  const confirmed = confirm === true && previewTokenMatches(previewToken, secret, userId, fingerprint, now);
+  // Read only for a preview that is shown, not for an approved change.
+  const targetingNames = params.targeting !== undefined && !confirmed ? await deps.targetingNames?.(userId, accountId, params.targeting).catch(() => []) ?? [] : [];
   const previewText = [
     'PREVIEW — nothing has changed yet.',
     String(preview.summary ?? `${action} ${entity}`),
@@ -673,6 +679,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     money.confirmation ? `Money${money.confirmation}` : '',
     diff.length ? `Changes (current → proposed):\n${diff.join('\n')}` : '',
     ...cutInSummary,
+    ...targetingNames,
     replacesTargeting ? 'Targeting is replaced as a whole by the proposed spec; anything not in it is removed.' : '',
     scheduleChange && prior?.status === 'ACTIVE' ? 'This ad set is ACTIVE: the new schedule can start or extend delivery (and spend) as soon as it is applied.' : '',
     ...trackingLines,
@@ -716,7 +723,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     return freshPreview();
   }
 
-  if (!previewTokenMatches(previewToken, secret, userId, fingerprint, now)) {
+  if (!confirmed) {
     return {
       ...freshPreview(),
       status: 'PREVIEW_MISMATCH',

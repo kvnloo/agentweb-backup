@@ -37,6 +37,7 @@ import { trackingMessageForZoma, ZOMA_NO_TRACKING_OVERRIDE } from '../services/g
 import { watchChanges } from '../utils/acceptedChange';
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, SPEND_CEILING_RAISE_PATH, type MetaSpendCeilingPolicy, type MetaSpendCeilingVerdict } from '../services/agentMode/metaSpendCeiling';
+import { describeGoogleConstants } from './googleConstantNames';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { spendCannotRise } from './zomaSpendDirection';
 import { youtubeAdsWritesEnabled } from './zomaToolDefinitions';
@@ -68,7 +69,7 @@ export interface GoogleCampaignState {
   googleSearch?: boolean; searchPartners?: boolean; displayNetwork?: boolean;
 }
 export interface GoogleAdGroupState { resourceName: string; name?: string; status: string; campaign?: string; cpcBidMicros?: number }
-export interface GoogleKeywordState { resourceName: string; text: string; matchType: string; status?: string; negative: boolean; adGroup?: string }
+export interface GoogleKeywordState { resourceName: string; text: string; matchType: string; status?: string; /** Undefined: Google's answer didn't say. */ negative?: boolean; adGroup?: string }
 export interface GoogleAdState { resourceName: string; status: string; type?: string; adGroup?: string; finalUrls?: string[]; headlines?: string[]; descriptions?: string[];
   /** ENG-3817: pinned position (HEADLINE_1, ...) by text. */
   headlinePins?: Record<string, string>; descriptionPins?: Record<string, string> }
@@ -79,6 +80,8 @@ export interface GoogleCampaignBrand { businessName?: string; logoAssets: string
 export interface GoogleToolkitWriteDeps {
   assertReady: (userId: string) => Promise<void>;
   read: (userId: string, customerId: string, kind: GoogleReadKind, resourceName: string) => Promise<any | null>;
+  /** One GAQL query on the resolved customer, for the names of location ids. Without it the preview shows the ids. */
+  query?: (userId: string, customerId: string, gaql: string) => Promise<any[]>;
   /** The call_google_ads_api handler Emma registers (emma/googleAdsTools.ts). */
   dispatch: (userId: string, args: Record<string, unknown>) => Promise<any>;
   /** Staged file (caller's own) or public https image URL → the URL Google's uploader fetches. Defaults to the Meta creative rule. */
@@ -179,8 +182,10 @@ export function mapGoogleReadRow(kind: GoogleReadKind, row: any): any | null {
   }
   if (kind === 'keyword' || kind === 'ad_group_keywords') {
     const k = row.adGroupCriterion;
+    // ENG-3973: for one keyword, a missing or unreadable field stays unknown, so its removal needs the user's approval.
+    const negative = kind === 'keyword' && typeof k?.negative !== 'boolean' ? undefined : k?.negative === true;
     return k?.resourceName && k.keyword?.text
-      ? ({ resourceName: k.resourceName, text: k.keyword.text, matchType: k.keyword.matchType, status: k.status, negative: k.negative === true, adGroup: k.adGroup } as GoogleKeywordState) : null;
+      ? ({ resourceName: k.resourceName, text: k.keyword.text, matchType: k.keyword.matchType, status: k.status, negative, adGroup: k.adGroup } as GoogleKeywordState) : null;
   }
   if (kind === 'campaign_negative_keywords') {
     const k = row.campaignCriterion;
@@ -243,6 +248,7 @@ export const defaultGoogleToolkitWriteDeps: GoogleToolkitWriteDeps = {
     }
     return mapped;
   },
+  query: async (userId, customerId, gaql) => (await import('../services/googleAdsService')).googleAdsService.queryReporting(userId, customerId, gaql),
   dispatch: async (userId, args) => (await import('../emma/googleAdsTools')).callGoogleAdsApiTool.execute(args, { userId }),
   spendCeilingPolicy: () => googleSpendCeilingPolicyFromEnv(process.env.GOOGLE_TOOLKIT_SPEND_CEILING),
   secret: () => getJwtSecret(),
@@ -252,6 +258,8 @@ export const defaultGoogleToolkitWriteDeps: GoogleToolkitWriteDeps = {
 
 const CPA_TARGETS = ['MAXIMIZE_CONVERSIONS', 'TARGET_CPA'];
 const ROAS_TARGETS = ['MAXIMIZE_CONVERSION_VALUE', 'TARGET_ROAS'];
+/** ENG-3940: Google takes none of these on Performance Max (checked with validateOnly). */
+const NOT_ON_PMAX = ['TARGET_SPEND', 'MANUAL_CPC', 'TARGET_IMPRESSION_SHARE'];
 /** Strategies whose target the service would otherwise default silently (0 CPA, 100% ROAS / share). */
 const TARGET_REQUIRED = ['TARGET_CPA', 'TARGET_ROAS', 'TARGET_IMPRESSION_SHARE'];
 
@@ -270,6 +278,17 @@ function bidTarget(strategy: unknown, raw: unknown, currency: string): number | 
   if (CPA_TARGETS.includes(s)) return positiveMicros(raw, currency, 'bidding_strategy_target') / 1_000_000;
   if (s === 'TARGET_IMPRESSION_SHARE' && raw > 1) throw new MetaToolkitRefusal('bidding_strategy_target for TARGET_IMPRESSION_SHARE is a fraction in (0, 1], e.g. 0.65 for 65%.');
   return raw;
+}
+
+/** ENG-3940: Google never accepts these on a shared budget (checked with validateOnly), so they are refused before the preview. */
+function refuseSharedBudget(budget: GoogleBudgetState, args: any): void {
+  if (!budget.explicitlyShared) return;
+  if (args.type === 'PERFORMANCE_MAX') {
+    throw new MetaToolkitRefusal('This budget is shared, and Performance Max needs its own. Create one with BUDGET CREATE without explicitly_shared. Nothing was sent.');
+  }
+  if (['MAXIMIZE_CONVERSIONS', 'MAXIMIZE_CONVERSION_VALUE'].includes(args.bidding_strategy) && args.bidding_strategy_target === undefined) {
+    throw new MetaToolkitRefusal(`This budget is shared, and Google does not allow ${args.bidding_strategy} without a target on a shared budget. Set bidding_strategy_target or use a budget of its own. Nothing was sent.`);
+  }
 }
 
 /** CAMPAIGN CREATE preview: the strategy with its target and CPC cap, from the dispatched values. */
@@ -621,6 +640,8 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
         need(typeof args.bidding_strategy_resource_name === 'string' && new RegExp(`^customers/${cid}/biddingStrategies/\\d+$`).test(args.bidding_strategy_resource_name),
           `bidding_strategy_resource_name must be in customer ${cid}.`);
       }
+      need(args.type !== 'PERFORMANCE_MAX' || !NOT_ON_PMAX.includes(args.bidding_strategy),
+        `Performance Max does not take ${args.bidding_strategy}. Use MAXIMIZE_CONVERSIONS or MAXIMIZE_CONVERSION_VALUE. Nothing was sent.`);
       need(args.location_target_ids === undefined || (Array.isArray(args.location_target_ids) && args.location_target_ids.every((n: unknown) => Number.isSafeInteger(n))),
         'location_target_ids must be an array of numeric location ids (from LOCATION SEARCH).');
       const target = bidTarget(args.bidding_strategy, args.bidding_strategy_target, currency);
@@ -755,6 +776,10 @@ export function validateGoogleWriteShape(args: any, currency: string): Validated
       const campaign = resource('campaign', 'campaign_resource_name');
       const descriptions = texts('descriptions', GOOGLE_TEXT_LIMITS.pmaxDescriptions);
       need(descriptions.some((d) => chars(d) <= 60), 'Performance Max needs at least one description of 60 characters or fewer.');
+      // ENG-3940: Google refuses the same image twice in one of these lists. With a repeated logo the asset group is still accepted.
+      for (const field of ['square_image_assets', 'landscape_image_assets']) {
+        need(!Array.isArray(args[field]) || new Set(args[field]).size === args[field].length, `${field} contains the same asset twice. Nothing was sent.`);
+      }
       return {
         dispatchArgs: {
           ...base, name: args.name, campaign_resource_name: campaign, final_url: httpsUrl('final_url'),
@@ -1140,6 +1165,7 @@ export async function executeGoogleToolkitWrite(
     if (!budget!.explicitlyShared && budget!.referenceCount > 0) {
       throw new MetaToolkitRefusal('That budget already belongs to another campaign and is not shared. Create a new BUDGET for this campaign (or use a shared one). Nothing was sent.');
     }
+    refuseSharedBudget(budget!, args);
     state = { budget };
     lines.push(`Create ${args.type} campaign "${args.name}" on budget "${budget!.name ?? budget!.resourceName}" (${money(budget!.amountMicros)}).`);
     const note = sharedNote(budget!);
@@ -1154,8 +1180,9 @@ export async function executeGoogleToolkitWrite(
         + `${!d.target_search_network || !d.target_content_network ? ` (off: ${[!d.target_search_network && 'search partners', !d.target_content_network && 'Display Network'].filter(Boolean).join(', ')})` : ''}.`);
     }
     const locations = (d.location_target_ids as number[] | undefined) ?? [];
+    const askGoogle = async (gaql: string) => (deps.query ? deps.query(userId, cid, gaql) : Promise.reject(new Error('no query')));
     lines.push(locations.length
-      ? `Locations: ${locations.join(', ')} (Google location ids) — people in, or showing interest in, these locations (Google's default).`
+      ? `Locations: ${await describeGoogleConstants('location', locations, askGoogle)} — people in, or showing interest in, these locations (Google's default).`
       : 'Locations: none set — the campaign can serve in every country.');
     if (args.type === 'PERFORMANCE_MAX') {
       const logoRn = String(validated.dispatchArgs.brand_logo_asset_resource_name);
@@ -1366,7 +1393,10 @@ export async function executeGoogleToolkitWrite(
   // A proven cut needs no browser approval on Databricks (zomaSpendDirection); a classification failure means it can raise spend.
   let cannotRise = false;
   try {
-    cannotRise = spendCannotRise(googleWriteToCampaignChanges(userId, cid, entity, action, validated, state.prior), Object.keys(args));
+    // ENG-3969: without a normal keyword fewer ads show; without a negative one, ads show for its searches again.
+    cannotRise = op === 'KEYWORD REMOVE'
+      ? (state.prior as GoogleKeywordState).negative === false
+      : spendCannotRise(googleWriteToCampaignChanges(userId, cid, entity, action, validated, state.prior), Object.keys(args));
   } catch {
     cannotRise = false;
   }
