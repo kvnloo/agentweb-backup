@@ -248,7 +248,8 @@ function validateWriteShape(entity: string, action: string, args: any): any {
     params.status = 'PAUSED';
     return params;
   }
-  // UPDATE
+  // UPDATE. ENG-3968: a setting that is null is not given; no setting takes null to remove its value.
+  params = Object.fromEntries(Object.entries(params).filter(([, v]) => v !== null));
   if (!targetId(entity, args)) {
     const field = entity === 'CAMPAIGN' ? 'campaign_id' : entity === 'AD_SET' ? 'ad_set_id' : 'ad_id';
     throw new MetaToolkitRefusal(`${entity} UPDATE requires ${field}.`);
