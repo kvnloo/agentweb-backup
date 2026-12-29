@@ -1,17 +1,22 @@
-import { redactMetaToken } from '../utils/metaReadErrorClass';
+import { redactCredentials } from '../utils/redactCredentials';
 
 /** Why an ad platform failed a call: its short code and HTTP status, never its text. */
-export interface PlatformFailure { errorCode?: string; code?: number }
+export interface PlatformFailure {
+  errorCode?: string;
+  code?: number;
+  /** ENG-3449: something was made before the platform refused the rest, so the call must not simply be repeated. */
+  partial?: true;
+}
 
 /**
  * A Meta Toolkit call outside the external surface or refused by a guard (tool-level error).
  * ENG-3459: many refusals quote Meta's own message, and Graph can echo the access token in it, so
- * the token is cut out here once instead of at every throw site.
+ * the token is cut out here once instead of at every throw site. ENG-3449: other platforms' credentials too.
  * ENG-3630: `failure` is set when the platform failed the call, not Zoma; such a call leaves a failed-call row.
  */
 export class MetaToolkitRefusal extends Error {
   constructor(message: string, readonly failure?: PlatformFailure) {
-    super(typeof message === 'string' ? redactMetaToken(message) : message);
+    super(typeof message === 'string' ? redactCredentials(message) : message);
     this.name = 'MetaToolkitRefusal';
   }
 }
