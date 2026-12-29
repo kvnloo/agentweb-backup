@@ -406,7 +406,10 @@ function audienceSummary(a: any) {
   };
 }
 
-/** `source` / `params` as an object, also when a client sends it as JSON text. Anything else is refused, never dropped. */
+/**
+ * `source` / `params` as an object, also when a client sends it as JSON text. Anything else is refused, never dropped.
+ * ENG-3966: a setting that is null is not given. Read as text, it became the word "null" in the audience.
+ */
 function objectArg(raw: unknown, field: string): Record<string, any> {
   if (raw === undefined || raw === null || raw === '') return {};
   let value: unknown = raw;
@@ -414,7 +417,7 @@ function objectArg(raw: unknown, field: string): Record<string, any> {
     try { value = JSON.parse(raw); } catch { value = undefined; }
   }
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new MetaToolkitRefusal(`${field} must be an object.`);
-  return { ...value };
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== null));
 }
 
 // ── actions ─────────────────────────────────────────────────────────────────────────

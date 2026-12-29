@@ -56,7 +56,6 @@ const SPEND_NEUTRAL_TOOLS: ReadonlySet<string> = new Set([
   'zoma_prepare_upload',
   'zoma_support_ticket',
   'meta_ads_delete',
-  'google_ads_remove',
   'meta_event_source_connect',
   'meta_event_source_disconnect',
 ]);

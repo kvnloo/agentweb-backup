@@ -373,7 +373,6 @@ describe('Databricks stage 2: which changes need the user\'s approval', () => {
     ['zoma_audiences_write', { action: 'DELETE' }],
     ['zoma_audiences_delete', { action: 'DELETE' }],
     ['meta_ads_delete', { action: 'DELETE' }],
-    ['google_ads_remove', { action: 'REMOVE' }],
     ['zoma_prepare_upload', {}],
     ['zoma_support_ticket', {}],
     ['meta_catalog_create', {}],
@@ -410,6 +409,8 @@ describe('Databricks stage 2: which changes need the user\'s approval', () => {
     ['call_meta_marketing_api', { action: 'UPDATE' }],
     ['brand_new_tool', {}],
     ['google_ads_write', { action: 'REMOVE', entity_type: 'KEYWORD' }],
+    // ENG-3969: a negative keyword limits spend, and the arguments don't show whether it is one
+    ['google_ads_remove', { action: 'REMOVE', entity_type: 'KEYWORD' }],
     ['meta_ads_write', { action: 'ARCHIVE', entity_type: 'AD' }],
     ['meta_ads_write', {}],
     ['meta_ads_write', { action: 'UPDATE', entity_type: 'AD', params: 'status=ACTIVE' }],
