@@ -208,7 +208,7 @@ export function getXAdsToolkitManifest(media: boolean = xAdsMediaEnabled()) {
             additionalProperties: false,
           },
           tweet_ids: { type: 'array', items: { type: 'string' }, description: 'PROMOTED_TWEET CREATE: 1-50 numeric post ids.' },
-          confirm: { type: 'boolean', description: 'Omit to get a PREVIEW (nothing changes). Set true only after the user explicitly approved that preview, together with its preview_token.' },
+          confirm: { type: 'boolean', description: `Omit to get a PREVIEW (nothing changes)${media ? '; MEDIA UPLOAD has none and runs at once' : ''}. Set true only after the user explicitly approved that preview, together with its preview_token.` },
           preview_token: { type: 'string', description: 'The preview_token returned by the preview the user approved. Single use, 15 minutes; the call must repeat the previewed arguments exactly.' },
         },
         required: ['entity_type', 'action'],

@@ -177,7 +177,7 @@ function narrowApiDefinition(definition: any): any {
     kept[key] = { ...(props[key] ?? {}), type: kept[key]?.type ?? props[key]?.type ?? (key.startsWith('target_') ? 'boolean' : 'string'), description };
   }
   kept.location_target_ids = { type: 'array', items: { type: 'number' }, description: ZOMA_PARAM_DESCRIPTIONS.location_target_ids };
-  kept.confirm = { type: 'boolean', description: 'Writes only. Omit to get a PREVIEW (nothing changes). Set true only after the user explicitly approved that preview, together with its preview_token.' };
+  kept.confirm = { type: 'boolean', description: 'Writes only. Omit to get a PREVIEW (nothing changes); ASSET UPLOAD has none and runs at once. Set true only after the user explicitly approved that preview, together with its preview_token.' };
   kept.preview_token = { type: 'string', description: 'Writes only. The preview_token returned by the preview the user approved. Single use, 15 minutes; the call must repeat the previewed arguments exactly.' };
   def.inputSchema = { ...def.inputSchema, properties: kept, required: ['customer_id', 'entity_type', 'action'] };
   return def;

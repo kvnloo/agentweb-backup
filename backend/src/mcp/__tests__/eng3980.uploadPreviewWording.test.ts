@@ -40,6 +40,23 @@ describe('ENG-3980 texts about the preview name the uploads that have none', () 
   });
 });
 
+describe('ENG-3980 the confirm argument does not promise a preview for an upload', () => {
+  const RULE = 'Set true only after the user explicitly approved that preview, together with its preview_token.';
+  it.each([
+    ['meta_ads_write', () => getMetaToolkitManifest(), '(nothing changes); creative uploads (AD_CREATIVE) have none and run at once.'],
+    ['google_ads_write', () => getGoogleToolkitManifest(), '(nothing changes); ASSET UPLOAD has none and runs at once.'],
+    ['x_ads_write', () => getXAdsToolkitManifest(true), '(nothing changes); MEDIA UPLOAD has none and runs at once.'],
+  ] as const)('%s', (name, manifest, exception) => {
+    const tool = (manifest() as Array<{ name: string; inputSchema: any }>).find((t) => t.name === name);
+    expect(tool?.inputSchema.properties.confirm.description).toContain(`Omit to get a PREVIEW ${exception} ${RULE}`);
+  });
+
+  it('x_ads_write without media uploads', () => {
+    const tool = getXAdsToolkitManifest(false).find((t) => t.name === 'x_ads_write') as { inputSchema: any } | undefined;
+    expect(tool?.inputSchema.properties.confirm.description).toBe(`Omit to get a PREVIEW (nothing changes). ${RULE}`);
+  });
+});
+
 describe('ENG-3980 tools without an upload still say every write is previewed', () => {
   it.each([
     ['meta_ads_delete', () => getMetaToolkitManifest()],

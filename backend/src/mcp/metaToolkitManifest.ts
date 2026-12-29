@@ -157,7 +157,7 @@ function narrowDefinition(definition: any): any {
       }
       props.confirm = {
         type: 'boolean',
-        description: 'Writes only. Omit to get a PREVIEW (nothing changes). Set true only after the user explicitly approved that preview, together with its preview_token.',
+        description: 'Writes only. Omit to get a PREVIEW (nothing changes); creative uploads (AD_CREATIVE) have none and run at once. Set true only after the user explicitly approved that preview, together with its preview_token.',
       };
       props.preview_token = {
         type: 'string',
