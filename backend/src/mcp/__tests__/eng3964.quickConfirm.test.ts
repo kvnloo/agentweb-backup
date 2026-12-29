@@ -60,9 +60,9 @@ beforeEach(() => {
 });
 afterEach(() => { axios.defaults.adapter = realAdapter; jest.restoreAllMocks(); });
 
-const previewThenConfirm = async () => {
+const EDIT = { entity_type: 'AD_SET', action: 'UPDATE', account_id: '111', ad_set_id: '20', params: { name: 'New' } };
+const previewThenConfirm = async (args: Record<string, unknown> = EDIT) => {
   const d = deps();
-  const args = { entity_type: 'AD_SET', action: 'UPDATE', account_id: '111', ad_set_id: '20', params: { name: 'New' } };
   const call = (a: any): Promise<any> => withMetaToolkitBackoff(true, sleep, () => executeMetaToolkitWrite('u1', a, d));
   const preview = await call(args);
   expect(preview).toMatchObject({ status: 'PREVIEW', preview_token: expect.any(String) });
@@ -94,6 +94,14 @@ describe('ENG-3964 a confirm soon after the check', () => {
     errors = [undefined, error];
     expect(await previewThenConfirm()).toMatchObject({ success: false, rate_limited: true, message: expect.stringContaining('was not retried') });
     expect(posts).toHaveLength(2);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('never sends a create again after the same limit, so one approval cannot make two campaigns', async () => {
+    errors = [undefined, TOO_CLOSE];
+    const answer = await previewThenConfirm({ entity_type: 'CAMPAIGN', action: 'CREATE', account_id: '111', params: { name: 'C', objective: 'OUTCOME_LEADS', status: 'PAUSED' } });
+    expect(answer).toMatchObject({ success: false, rate_limited: true, message: expect.stringContaining('was not retried') });
+    expect(posts.map((p) => [new URL(p.url).pathname.split('/').pop(), p.check])).toEqual([['campaigns', true], ['campaigns', false]]);
     expect(sleep).not.toHaveBeenCalled();
   });
 

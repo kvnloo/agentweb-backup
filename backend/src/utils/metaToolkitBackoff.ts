@@ -37,7 +37,7 @@ function signal(headers: any, data: any, status?: number) {
   const estimate = usage?.estimatedMinutesToRegainAccess;
   return limitedResult(typeof estimate === 'number' && Number.isFinite(estimate) && estimate >= 0 ? estimate : 1, status);
 }
-async function retryAllowed(headers: any, data: any, status?: number, mutating = false): Promise<boolean> {
+async function retryAllowed(headers: any, data: any, status?: number, mutating = false, edit = false): Promise<boolean> {
   const state = context.getStore();
   if (!state) return false;
   // ENG-3745: once a change was sent, high usage alone is no refusal. Meta's answer, with the new ID or the real error, is kept.
@@ -48,8 +48,8 @@ async function retryAllowed(headers: any, data: any, status?: number, mutating =
   const limited = signal(headers, data, status);
   if (!limited) return false;
   // ENG-3964: Zoma's own check before the preview counts as an edit, so a quick confirm can meet this limit. Meta refused the
-  // edit, so it is sent once more. No other limit on a change is: there it is not certain that nothing was changed.
-  if (mutating && !state.checkOnly && !state.editResent && Number(data?.error?.code) === 613 && Number(data?.error?.error_subcode) === EDITS_TOO_CLOSE_SUBCODE) {
+  // edit, so it is sent once more. A create never is, and no other limit on a change: a wrong guess there would make a second campaign.
+  if (edit && !state.checkOnly && !state.editResent && Number(data?.error?.code) === 613 && Number(data?.error?.error_subcode) === EDITS_TOO_CLOSE_SUBCODE) {
     state.editResent = true;
     await state.sleep(META_TOOLKIT_MAX_BACKOFF_MS);
     return true;
@@ -75,10 +75,12 @@ function startsReport(method = 'get', url = '') {
   return method.toUpperCase() === 'POST' && /^\/v[\d.]+\/(act_)?\d+\/insights\/?$/.test(new URL(url).pathname);
 }
 function mutates(method = 'get', url = '') { return method.toUpperCase() !== 'GET' && !startsReport(method, url); }
+/** A POST to `/<version>/<id>` edits that object; a create goes to a list under an account or object, such as `act_1/campaigns`. */
+function editsOneObject(method = 'get', url = '') { return method.toUpperCase() === 'POST' && /^\/v[\d.]+\/\d+\/?$/.test(new URL(url).pathname); }
 /** Whether to send an axios request again. A report that Meta accepted is not started twice because usage is high. */
 async function axiosRetry(config: { method?: string; url?: string }, response?: { headers?: unknown; data?: { error?: { code?: unknown } }; status?: number }) {
   if (!graph(config.url) || (startsReport(config.method, config.url) && !refusedForLimit(response?.data, response?.status))) return false;
-  return retryAllowed(response?.headers, response?.data, response?.status, mutates(config.method, config.url));
+  return retryAllowed(response?.headers, response?.data, response?.status, mutates(config.method, config.url), editsOneObject(config.method, config.url));
 }
 /** Attach toolkit backoff to an axios instance; requests outside toolkit context are untouched. */
 export function attachMetaToolkitBackoff<T extends typeof axios | ReturnType<typeof axios.create>>(client: T): T {
