@@ -1,0 +1,3 @@
+## ENG-3977: Zoma: null for an unused setting no longer schedules a feed at midnight or gets a Meta catalog, test or boost change refused (2026-12-29)
+
+A new or changed product feed with `interval: "DAILY"` and `hour: null` was scheduled for 00:00 UTC, because `Number(null)` is 0. Other catalog, product, event source, A/B and lift test and boost changes with an unused setting sent as `null` were refused. The Meta gateway now drops such a `null` before these tools run (`withoutNullSettings`, as ENG-3972 does for Google, YouTube, X and LinkedIn), so the feed is asked for its hour. A `null` for a name the tool doesn't have, and all reads, are handled as before.

@@ -23,7 +23,7 @@ import {
   type ConnectedAccount,
 } from '../services/connectedAccountsDb';
 import { recordMcpToolFailed, recordMcpToolRefused, recordMcpToolUse, recordMcpWriteExecuted, type McpAuthMethod } from '../services/mcpUsageEventsService';
-import { failedCallReason, previewFingerprint, previewMismatchReason, rememberTokenOutcome, replayTokenOutcome, unconfirmedReason, withTokenUse } from './zomaWriteGuard';
+import { failedCallReason, previewFingerprint, previewMismatchReason, rememberTokenOutcome, replayTokenOutcome, unconfirmedReason, withoutNullSettings, withTokenUse } from './zomaWriteGuard';
 import { assertMetaToolkitV1Call, executeMetaToolkitCall, getMetaToolkitManifest, MetaToolkitRefusal } from './metaToolkitManifest';
 import { META_ADS_READ_TOOL, META_MARKETING_API_TOOL, resolveSplitAdsToolCall, withMetaReadIds } from './zomaSplitAdsTools';
 import { pagedCreativeList } from './metaToolkitCreativeList';
@@ -1098,7 +1098,11 @@ async function runAuthenticatedMetaToolkitCall(caller: MetaToolkitCaller, advert
     }
   }
 
-  const args = { ...(request.args ?? {}) };
+  let args = { ...(request.args ?? {}) };
+  // ENG-3977: the same as in ENG-3972, for the Meta changes that take their settings directly (meta_ads_write has them in params).
+  if (isMetaCatalogWrite(toolName) || isMetaCatalogFeedWrite(toolName) || isMetaEventSourceWrite(toolName) || isMetaExperimentWrite(toolName) || isMetaBoostTool(toolName)) {
+    args = withoutNullSettings(args, getMetaToolkitManifest(undefined, { measurementReports: true }).filter((tool) => tool.name === toolName));
+  }
   assertMetaToolkitScope(
     caller,
     toolName,
