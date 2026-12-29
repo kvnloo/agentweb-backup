@@ -291,6 +291,16 @@ describe('MetaService', () => {
             expect(result).toEqual(mockAdSetData);
         });
 
+        it.each(['', null])('leaves an empty destination_type (%p) out of the Meta payload (ENG-3953)', async (destination_type) => {
+            const mockCreateAdSet = jest.fn().mockResolvedValue({ _data: { id: 'adset_dt' } });
+            (AdAccount as unknown as jest.Mock).mockImplementation(() => ({ createAdSet: mockCreateAdSet }));
+            await service.createAdSet(mockAdAccountId, mockAccessToken, {
+                name: 'AS', campaign_id: 'c1', billing_event: 'IMPRESSIONS', optimization_goal: 'REACH',
+                targeting: { geo_locations: { countries: ['US'] } }, daily_budget: 1000, destination_type,
+            } as any);
+            expect(mockCreateAdSet.mock.calls[0][1]).not.toHaveProperty('destination_type');
+        });
+
         it('forwards destination_type to the Meta payload when provided (ENG-415)', async () => {
             const mockCreateAdSet = jest.fn().mockResolvedValue({ _data: { id: 'adset_dt' } });
             (AdAccount as unknown as jest.Mock).mockImplementation(() => ({
