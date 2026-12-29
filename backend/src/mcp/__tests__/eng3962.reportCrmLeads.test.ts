@@ -1,5 +1,5 @@
 /**
- * ENG-3962: CRM leads that match no campaign are named in the report, and a teammate on the same ad
+ * ENG-3962: CRM leads that could not be matched to a campaign are named in the report, and a teammate on the same ad
  * account gets the same CRM figures as the user the cron saves the rows under. An outsider gets none.
  */
 const users: Record<string, any> = {};
@@ -98,7 +98,7 @@ describe('ENG-3962 whose CRM leads a report shows', () => {
   });
 });
 
-describe('ENG-3962 leads that match no campaign', () => {
+describe('ENG-3962 leads that could not be matched to a campaign', () => {
   const row = { campaign_id: 'c1', campaign_name: 'Leads', spend: 100, impressions: 1000, clicks: 50, ctr: 5, cpc: 2, conversions: 0, conversion_value: 0, roas: null };
   const build = (leads: LeadFigures | null, spent = true) =>
     buildZomaMeasurementReport('owner', { platform: 'meta', account_id: '111', config: { access_token: 't' } } as any, '111', range, {
@@ -118,17 +118,17 @@ describe('ENG-3962 leads that match no campaign', () => {
     ['when no campaign has a CRM row', { byCampaign: new Map(), unattributed: 11 }, true],
     ['when no campaign spent', { byCampaign: new Map(), unattributed: 11 }, false],
   ])('are named in the summary, the page and the email %s', async (_name, leads, spent) => {
-    for (const text of everywhere(await build(leads, spent))) expect(text).toContain('11 CRM leads came in that match no campaign');
+    for (const text of everywhere(await build(leads, spent))) expect(text).toContain('11 CRM leads in this period could not be matched to a campaign, so they are not counted in the campaign figures.');
   });
 
   it('are named in the singular when there is one', async () => {
-    for (const text of everywhere(await build({ byCampaign: new Map(), unattributed: 1 }))) expect(text).toContain('1 CRM lead came in that matches no campaign');
+    for (const text of everywhere(await build({ byCampaign: new Map(), unattributed: 1 }))) expect(text).toContain('1 CRM lead in this period could not be matched to a campaign, so it is not counted in the campaign figures.');
   });
 
   it.each<[string, LeadFigures | null]>([
     ['there is no CRM data', null],
     ['every lead matched a campaign', { byCampaign: new Map([['c1', 3]]), unattributed: 0 }],
   ])('are not mentioned when %s', async (_name, leads) => {
-    for (const text of everywhere(await build(leads))) expect(text).not.toMatch(/match(es)? no campaign/);
+    for (const text of everywhere(await build(leads))) expect(text).not.toMatch(/could not be matched/);
   });
 });

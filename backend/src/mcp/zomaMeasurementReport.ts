@@ -691,13 +691,17 @@ export async function runZomaMeasurementReport(
   return report;
 }
 
-/** What a person reads about CRM leads that match no campaign, or undefined when there are none (ENG-3962). */
+/**
+ * What a person reads about CRM leads that could not be matched to a campaign, or undefined when there are none (ENG-3962).
+ * It doesn't say they belong to no campaign: matching covers only campaigns that reported on the lead's day, a second ad
+ * account's leads count as unmatched, and so do leads whose campaign name is used twice.
+ */
 export function unmatchedLeadsLine(r: MeasurementReport): string | undefined {
   const n = r.unattributed_crm_leads ?? 0;
   if (n <= 0) return undefined;
   return n === 1
-    ? '1 CRM lead came in that matches no campaign, so it is not counted in the campaign figures.'
-    : `${n.toLocaleString('en-US')} CRM leads came in that match no campaign, so they are not counted in the campaign figures.`;
+    ? '1 CRM lead in this period could not be matched to a campaign, so it is not counted in the campaign figures.'
+    : `${n.toLocaleString('en-US')} CRM leads in this period could not be matched to a campaign, so they are not counted in the campaign figures.`;
 }
 
 export function measurementSummary(r: MeasurementReport): string {
