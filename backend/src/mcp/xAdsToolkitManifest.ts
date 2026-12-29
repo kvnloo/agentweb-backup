@@ -341,6 +341,11 @@ export function mergeStatsWindows(responses: any[], granularity: 'DAY' | 'TOTAL'
 
 const cutOff = (read: number) => `X has more than the first ${read} rows read here, so this list is not complete. Narrow it with the id filters where the action takes them.`;
 
+/** ENG-3822: the lists whose ids an X read can name. */
+const NAMED = { CAMPAIGN: { path: 'campaigns', ids: 'campaign_ids', noun: 'campaign' }, LINE_ITEM: { path: 'line_items', ids: 'line_item_ids', noun: 'line item' } } as const;
+
+const hasNumbers = (value: unknown): boolean => (value !== null && typeof value === 'object' ? Object.values(value).some(hasNumbers) : typeof value === 'number');
+
 /** Execute one x_ads_read call against the resolved account. */
 export async function executeXAdsRead(args: any, session: XAdsSession) {
   assertXAdsToolkitCall(X_ADS_READ_TOOL, args);
@@ -349,6 +354,20 @@ export async function executeXAdsRead(args: any, session: XAdsSession) {
   const list = async (path: string, query: Record<string, unknown> = {}) => {
     const { rows: data, truncated } = await xAdsListPages({ ...base, path, query });
     return { success: true, account_id: session.accountId, count: data.length, ...(truncated ? { truncated, note: cutOff(data.length) } : {}), data };
+  };
+  /**
+   * ENG-3822: X answers for an id that isn't in the account as for one that is empty or had no delivery. So the requested ids
+   * without a row (`seen`) are looked up, deleted and draft ones included, and the answer names those X doesn't have. A failed lookup fails the read.
+   */
+  const namingMissing = async (answer: Record<string, any>, kind: keyof typeof NAMED, requested: string[] | undefined, seen: unknown[]): Promise<Record<string, any>> => {
+    const { path, ids, noun } = NAMED[kind];
+    const unseen = [...new Set(requested)].filter((id) => !seen.includes(id));
+    if (!unseen.length) return answer;
+    const { rows, truncated } = await xAdsListPages({ ...base, path: `/accounts/${acct}/${path}`, query: { [ids]: unseen, with_deleted: true, with_draft: true } });
+    const missing = truncated ? [] : unseen.filter((id) => !rows.some((row) => row?.id === id));
+    if (!missing.length) return answer;
+    const note = missing.map((id) => `${noun} ${id} was not found on X Ads account ${session.accountId}.`).join(' ');
+    return { ...answer, [`${ids}_not_in_account`]: missing, note: [answer.note, note].filter(Boolean).join(' ') };
   };
 
   switch (args.action) {
@@ -359,15 +378,23 @@ export async function executeXAdsRead(args: any, session: XAdsSession) {
     }
     case 'LIST_FUNDING_INSTRUMENTS':
       return list(`/accounts/${acct}/funding_instruments`);
-    case 'LIST_CAMPAIGNS':
-      return list(`/accounts/${acct}/campaigns`, { campaign_ids: idList(args.campaign_ids, 'campaign_ids', 200) });
-    case 'LIST_LINE_ITEMS':
-      return list(`/accounts/${acct}/line_items`, {
-        campaign_ids: idList(args.campaign_ids, 'campaign_ids', 200),
-        line_item_ids: idList(args.line_item_ids, 'line_item_ids', 200),
-      });
-    case 'LIST_PROMOTED_TWEETS':
-      return list(`/accounts/${acct}/promoted_tweets`, { line_item_ids: idList(args.line_item_ids, 'line_item_ids', 200) });
+    case 'LIST_CAMPAIGNS': {
+      const campaign_ids = idList(args.campaign_ids, 'campaign_ids', 200);
+      const answer = await list(`/accounts/${acct}/campaigns`, { campaign_ids });
+      return namingMissing(answer, 'CAMPAIGN', campaign_ids, answer.data.map((row) => row?.id));
+    }
+    case 'LIST_LINE_ITEMS': {
+      const campaign_ids = idList(args.campaign_ids, 'campaign_ids', 200);
+      const line_item_ids = idList(args.line_item_ids, 'line_item_ids', 200);
+      const answer = await list(`/accounts/${acct}/line_items`, { campaign_ids, line_item_ids });
+      const named = await namingMissing(answer, 'CAMPAIGN', campaign_ids, answer.data.map((row) => row?.campaign_id));
+      return namingMissing(named, 'LINE_ITEM', line_item_ids, answer.data.map((row) => row?.id));
+    }
+    case 'LIST_PROMOTED_TWEETS': {
+      const line_item_ids = idList(args.line_item_ids, 'line_item_ids', 200);
+      const answer = await list(`/accounts/${acct}/promoted_tweets`, { line_item_ids });
+      return namingMissing(answer, 'LINE_ITEM', line_item_ids, answer.data.map((row) => row?.line_item_id));
+    }
     case 'GET_STATS': {
       if (!(X_ADS_STATS_ENTITIES as readonly string[]).includes(String(args.entity))) {
         throw new MetaToolkitRefusal(`entity must be one of ${X_ADS_STATS_ENTITIES.join(', ')}.`);
@@ -392,7 +419,7 @@ export async function executeXAdsRead(args: any, session: XAdsSession) {
           },
         }));
       }
-      return {
+      const answer = {
         success: true,
         account_id: session.accountId,
         entity: args.entity,
@@ -402,6 +429,10 @@ export async function executeXAdsRead(args: any, session: XAdsSession) {
         windows: windows.length,
         data: mergeStatsWindows(responses, granularity, granularity === 'DAY' ? windows.map((w) => (Date.parse(w.end) - Date.parse(w.start)) / DAY_MS) : undefined),
       };
+      const kind = String(args.entity);
+      return kind === 'CAMPAIGN' || kind === 'LINE_ITEM'
+        ? namingMissing(answer, kind, ids, answer.data.filter((row) => hasNumbers(row.metrics)).map((row) => row.id))
+        : answer;
     }
     default:
       throw new MetaToolkitRefusal(`x_ads_read action ${String(args.action)} is not supported.`);

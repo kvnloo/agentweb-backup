@@ -571,15 +571,12 @@ export class McpOAuthService {
     if (!await this.activeFamily(record)) return null;
     const familyId = record.familyId!;
     const { record: sibling, response } = this.newTokenPair(record, familyId, record.refreshExpiresAt);
-    try {
-      await dynamodb.put({
-        TableName: this.tokensTable,
-        Item: sibling,
-        ConditionExpression: 'attribute_not_exists(tokenHash)',
-      }).promise();
-    } catch {
-      return null;
-    }
+    // ENG-3831: a failed write must reach the caller as an error. Null would revoke the sign-in.
+    await dynamodb.put({
+      TableName: this.tokensTable,
+      Item: sibling,
+      ConditionExpression: 'attribute_not_exists(tokenHash)',
+    }).promise();
     return response;
   }
 

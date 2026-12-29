@@ -6,6 +6,7 @@
  */
 import crypto from 'crypto';
 import { zomaDeviceSignupAnswers } from '../mcp/zomaDeviceSignupAttribution';
+import { newSignInState } from '../mcp/zomaConnectConfirm';
 import { createJourneyAttribution, MCP_CONSENT_SIGNUP_SOURCE, type SignupAttribution } from '../services/journeyAttribution';
 
 const DEVICE_ID = 'a'.repeat(64);
@@ -24,6 +25,11 @@ describe('zomaDeviceSignupAnswers binds ref and choice to the device and its aut
   it('returns nothing when the PKCE challenge belongs to a different authorization', async () => {
     await expect(zomaDeviceSignupAnswers(DEVICE_ID, challengeOf('another-verifier'), storeWith(device()) as any)).resolves.toEqual({});
     await expect(zomaDeviceSignupAnswers(DEVICE_ID, 'ch', storeWith(device()) as any)).resolves.toEqual({});
+  });
+
+  it('finds the device from the state /activate really sends, which has a random part per visit (ENG-3808)', async () => {
+    const store = { getDevice: jest.fn(async (id: string) => (id === DEVICE_ID ? { deviceId: DEVICE_ID, pkceVerifier: VERIFIER, chose: 'searched' } : null)) };
+    await expect(zomaDeviceSignupAnswers(newSignInState(DEVICE_ID), challengeOf(VERIFIER), store as any)).resolves.toEqual({ choice: 'searched' });
   });
 
   it('returns nothing for an unknown device and never reads the store for a state that is not a device id', async () => {

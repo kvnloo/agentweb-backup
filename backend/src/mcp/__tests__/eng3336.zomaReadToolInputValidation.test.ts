@@ -113,7 +113,7 @@ describe('ads_get_activity_log limit, pagination and range', () => {
     const g = graph();
     await executeActivityLogRead({ limit: 100, after: 'cur', since: '2026-11-01', until: '2026-11-30' }, creds, g as any);
     expect(g.get).toHaveBeenCalledTimes(1);
-    expect(g.get.mock.calls[0][1].params).toMatchObject({ limit: 100, after: 'cur', since: '2026-11-01', until: '2026-11-30' });
+    expect(g.get.mock.calls[0][1].params).toMatchObject({ limit: 100, after: 'cur', since: '2026-11-01', until: '2026-12-01' });
   });
 });
 

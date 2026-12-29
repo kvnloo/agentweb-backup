@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
+import { cursorsOf, hasRowsAfter, nextCursor } from './metaToolkitPaging';
 import { validDate } from './zomaAdsReport';
 import { classifyMetaReadFailure, META_PERMISSION_MESSAGE, META_RECONNECT_MESSAGE, redactMetaToken } from '../utils/metaReadErrorClass';
 import { classifyThrownMetaRead, graphReadData } from '../utils/metaErrorDetail';
@@ -49,7 +50,7 @@ export function sanitizePaging<T>(body: T): T {
   const b: any = body;
   if (!b || typeof b !== 'object' || !b.paging) return body;
   const { paging, ...rest } = b;
-  const cursors = paging?.cursors;
+  const cursors = cursorsOf(paging);
   return {
     ...rest,
     paging: {
@@ -63,6 +64,14 @@ export function sanitizePaging<T>(body: T): T {
 /** Unix seconds or an ISO date; NaN when neither. ENG-3714: Meta reads a day that doesn't exist (2026-11-31) as another one. */
 function toEpochSeconds(v: string): number {
   return /^\d{9,10}$/.test(v) ? Number(v) : validDate(v.slice(0, 10)) ? Date.parse(v) / 1000 : NaN;
+}
+
+/**
+ * ENG-3916: Meta reads a day as its first second (UTC), so a window that ends on a day left that day out, and a window of one
+ * day was empty. A day becomes the start of the next one; a time or unix seconds stays as it is.
+ */
+export function endOfWindow(v: string): string {
+  return /^\d{4}-\d{2}-\d{2}$/.test(v) ? new Date(Date.parse(v) + 86_400_000).toISOString().slice(0, 10) : v;
 }
 
 // Only an upstream HTTP response or a recognized transport code is evidence of
@@ -144,11 +153,13 @@ async function runSignalsRead(
   }
   const base = `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}`;
   const account = `act_${credentials.accountId.replace(/^act_/, '')}`;
+  const getOnce = async (path: string, params: Record<string, unknown>) =>
+    graphReadData(await graph.get(`${base}/${path}`, { params: { ...params, access_token: credentials.accessToken }, timeout: 15_000 }));
   // A single transient Meta failure (5xx, throttle, timeout) is retried briefly, like the campaign list.
   const get = async (path: string, params: Record<string, unknown> = {}) => {
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return graphReadData(await graph.get(`${base}/${path}`, { params: { ...params, access_token: credentials.accessToken }, timeout: 15_000 }));
+        return await getOnce(path, params);
       } catch (error: any) {
         if (!isUpstreamFailure(error) || attempt >= 2 || classifyMetaReadFailure(error).kind !== 'transient') throw error;
         await new Promise((resolve) => setTimeout(resolve, process.env.NODE_ENV === 'test' ? 0 : 500 * (attempt + 1)));
@@ -169,11 +180,19 @@ async function runSignalsRead(
     if (!Array.isArray(owned?.data)) return signalsReadFailure({ response: { data: owned } });
     // An entry that is not an object is "not this pixel", never a TypeError (which would surface as a 500).
     if (owned.data.some((p: any) => String(p?.id) === args.pixel_id)) break;
-    const next = owned?.paging?.next ? owned?.paging?.cursors?.after : undefined;
-    if (typeof next !== 'string' || !next || seen.has(next)) throw new MetaToolkitRefusal('That pixel is not in the selected ad account.');
+    const next = nextCursor(owned.paging);
+    if (!next || seen.has(next)) throw new MetaToolkitRefusal('That pixel is not in the selected ad account.');
     seen.add(next); after = next;
   }
   if (name === 'ads_get_dataset_details') return get(args.pixel_id, { fields: SIGNAL_FIELDS.details });
   if (name === 'ads_pixel_event_read') return get(`${args.pixel_id}/event_rules`, page);
-  return get(`${args.pixel_id}/stats`, Object.fromEntries(['aggregation', 'start_time', 'end_time'].filter((k) => args[k] !== undefined).map((k) => [k, args[k]])));
+  if (args.end_time !== undefined) args.end_time = endOfWindow(args.end_time);
+  const path = `${args.pixel_id}/stats`;
+  const window = Object.fromEntries(['aggregation', 'start_time', 'end_time'].filter((k) => args[k] !== undefined).map((k) => [k, args[k]]));
+  const stats = await get(path, window);
+  // ENG-3933: Meta gives the whole window at once and still names a next page, which is empty. This tool takes no cursor, so "more" has to be true.
+  const more = Boolean(stats?.paging?.next) && await hasRowsAfter((p, { after: cursor }) => getOnce(p, { ...window, after: cursor }), path, stats.paging);
+  if (more || !Array.isArray(stats?.data)) return stats;
+  // Also without a paging section (a window without events), a complete answer says has_next: false.
+  return { ...stats, paging: { ...stats.paging, next: undefined } };
 }

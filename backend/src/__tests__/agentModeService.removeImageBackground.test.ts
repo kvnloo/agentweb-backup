@@ -10,6 +10,7 @@ import * as s3Utils from '../utils/s3Utils';
 jest.mock('../services/imageGeneration');
 jest.mock('../utils/s3Utils');
 jest.mock('axios');
+jest.mock('../utils/callerUrlFetch', () => require('./helpers/callerUrlFetchAxiosBridge').callerUrlFetchViaAxiosMock());
 
 // sharp is only used by the optional contrast check (re-reading the transparent
 // buffer's opaque pixels). Mock it to return a configurable foreground pixel so

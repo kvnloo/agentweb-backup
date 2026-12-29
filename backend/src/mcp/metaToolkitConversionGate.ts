@@ -24,6 +24,8 @@ export interface ConversionLookup {
   listPixelEventNames: (pixelId: string) => Promise<string[]>;
 }
 
+const PIXEL_EVENT_READS = 3;
+
 class LookupFailed extends Error {
   constructor(readonly reason: unknown) {
     super(reason instanceof Error ? reason.message : String(reason));
@@ -64,8 +66,12 @@ export async function assertOptimisationEventConfigured(promoted: any, lookup: C
     }
     if (eventType === 'OTHER' && customEvent) {
       if (!pixelId) throw new MetaToolkitRefusal('A custom pixel event (custom_event_str) needs the pixel_id it fires on. Nothing was sent to Meta.');
-      const names = await attempt(() => lookup.listPixelEventNames(pixelId));
-      if (!names.some((n) => n === customEvent)) {
+      // ENG-3918: Meta sometimes answers 200 with events left out, so only an event missing from every read is refused.
+      let reported = false;
+      for (let reads = 0; !reported && reads < PIXEL_EVENT_READS; reads += 1) {
+        reported = (await attempt(() => lookup.listPixelEventNames(pixelId))).includes(customEvent);
+      }
+      if (!reported) {
         throw new MetaToolkitRefusal(`Pixel ${pixelId} has not reported a "${customEvent}" event, so an ad set optimised for it would get no signal. Fire the event first (or use a custom conversion). Nothing was sent to Meta.`);
       }
     }

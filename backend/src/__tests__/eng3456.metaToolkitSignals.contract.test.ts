@@ -139,7 +139,7 @@ describe('sanitizePaging', () => {
     [{ cursors: { after: 'B' }, next }, { cursors: { after: 'B' }, has_next: true, has_previous: false }],
     [{ cursors: { before: 'A' }, previous }, { cursors: { before: 'A' }, has_next: false, has_previous: true }],
     [{ cursors: {} }, { cursors: {}, has_next: false, has_previous: false }],
-    [{ next }, { has_next: true, has_previous: false }],
+    [{ next }, { cursors: { after: 'B' }, has_next: true, has_previous: false }], // ENG-3970: the cursor in the link, not the link
     [{}, { has_next: false, has_previous: false }],
     [{ cursors: null, next: '' }, { has_next: false, has_previous: false }],
   ])('paging %j becomes %j', (paging, expected) => {
@@ -218,7 +218,17 @@ describe('executeSignalsRead: what is asked of Graph', () => {
     expect(Object.keys(callOf(graph, 1).params)).toEqual(['access_token']); // no keys sent with an undefined value
     const windowed = graphOf(owns456, { data: [] });
     await run('ads_get_dataset_stats', { pixel_id: '456', aggregation: 'url', end_time: '2027-02-10' }, windowed);
-    expect(lastCall(windowed).params).toEqual({ aggregation: 'url', end_time: '2027-02-10', access_token: TOKEN });
+    expect(lastCall(windowed).params).toEqual({ aggregation: 'url', end_time: '2027-02-11', access_token: TOKEN });
+  });
+
+  // ENG-3916: Meta reads a day as its first second, so the end of the window is the start of the next day.
+  it.each([
+    ['2026-12-25', '2026-12-26'], ['2026-12-31', '2027-01-01'], ['2028-02-28', '2028-02-29'],
+    ['2026-12-25T10:00:00Z', '2026-12-25T10:00:00Z'], ['1798185600', '1798185600'],
+  ])('a window that ends on %p asks Meta for %p', async (end_time, sent) => {
+    const graph = graphOf(owns456, { data: [] });
+    await run('ads_get_dataset_stats', { pixel_id: '456', start_time: '2026-12-25', end_time }, graph);
+    expect(lastCall(graph).params).toEqual({ start_time: '2026-12-25', end_time: sent, access_token: TOKEN });
   });
 
   it.each(['event', 'match_keys', 'url', 'host', 'device_type', 'pixel_fire'])('aggregation %s is passed through', async (aggregation) => {

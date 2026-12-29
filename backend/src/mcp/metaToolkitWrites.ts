@@ -33,9 +33,11 @@
 import { getJwtSecret } from '../config/jwt';
 import { getAccountsByUserIdIncludingOrgShared, type ConnectedAccount } from '../services/connectedAccountsDb';
 import { isMetaAdAccount } from '../services/metaTokenRefresh';
+import { applyMetaAdSetCreateRules, META_AD_SET_LOCATION_KINDS } from '../services/agentMode/metaAdSetCreateRules';
 import { evaluateMetaSpendCeiling, type MetaSpendCeilingPolicy } from '../services/agentMode/metaSpendCeiling';
 import { campaignBidStrategyDefault } from '../utils/metaCampaignBidStrategyDefault';
 import { metaFailureReason, unansweredChangeReason } from '../utils/metaErrorDetail';
+import type { LifecycleEntity } from '../services/agentMode/metaToolkitLifecycleGraph';
 import { MetaToolkitRefusal, unusedArgs } from './metaToolkitErrors';
 import { metaChangeReview } from './zomaChangeReview';
 import { spendCannotRise } from './zomaSpendDirection';
@@ -101,6 +103,8 @@ export interface MetaToolkitWriteDeps {
   ) => Promise<any>;
   dispatch: (userId: string, dispatch: any) => Promise<{ result: any; createdId?: string }>;
   readBack: (userId: string, accountId: string, entity: string, id: string) => Promise<Record<string, any> | null>;
+  /** ENG-3830: asked when an UPDATE target could not be read back; null = the account has no `entity` with this id. */
+  readEntity?: (userId: string, accountId: string, entity: LifecycleEntity, id: string) => Promise<unknown>;
   /** ENG-2913: throws unless the creative belongs to the selected ad account (creative ids are global). */
   assertCreativeOwned: (userId: string, accountId: string, creativeId: string) => Promise<void>;
   /** ENG-3129: one-click Meta reconnect link for the Page-access refusal. */
@@ -192,6 +196,7 @@ const defaultDeps: MetaToolkitWriteDeps = {
   preview: async (...a) => (await ams()).previewToolkitMetaWrite(...a),
   dispatch: async (userId, d) => (await ams()).dispatchToolkitConfirmedMetaWrite(userId, d),
   readBack: async (userId, accountId, entity, id) => (await ams()).readBackMetaWriteTarget(userId, accountId, entity, id),
+  readEntity: async (...a) => (await import('./metaToolkitLifecycle')).readMetaEntity(...a),
   assertCreativeOwned: async (userId, accountId, creativeId) => (await ams()).assertToolkitMetaCreativeOwned(userId, accountId, creativeId),
   conversionLookup: async (userId, accountId) => (await ams()).toolkitMetaConversionLookup(userId, accountId),
   trackingCheck: async (userId, d) => (await ams()).toolkitMetaTrackingCheck(userId, d),
@@ -303,7 +308,7 @@ function validateEditFields(params: any, keys: string[]) {
   // strip the ad set's country targeting (the spec replaces the current one as a whole).
   if (params.targeting !== undefined) {
     const geo = params.targeting.geo_locations;
-    const hasLocation = geo && typeof geo === 'object' && ['countries', 'regions', 'cities', 'zips', 'geo_markets', 'custom_locations', 'places']
+    const hasLocation = geo && typeof geo === 'object' && META_AD_SET_LOCATION_KINDS
       .some((k) => Array.isArray(geo[k]) && geo[k].length > 0);
     if (!hasLocation) {
       throw new MetaToolkitRefusal('targeting.geo_locations is required and cannot be empty: the targeting spec replaces the current one, so include the locations (e.g. {"countries": ["US"]}) along with any other changes.');
@@ -398,6 +403,20 @@ export async function assertMetaPageAccessForCreate(
   throw new MetaToolkitRefusal(metaPageAccessRefusalText(config, { pageId: blocked, link }));
 }
 
+/**
+ * ENG-3593: Meta still returns deleted and archived objects by id but refuses to change them, except renaming (or
+ * deleting) an archived one, so such an UPDATE is refused before a preview.
+ * https://developers.facebook.com/documentation/ads-commerce/marketing-api/best-practices/manage-your-ad-object-status
+ */
+function refuseGoneObject(entity: string, id: string | undefined, prior: Record<string, any> | null, params: any): void {
+  const what = `${entity} ${prior?.name ? `"${prior.name}" (${id})` : id}`;
+  if (prior?.status === 'DELETED') throw new MetaToolkitRefusal(`${what} is deleted and cannot be changed. Nothing was sent to Meta.`);
+  const renameOnly = Object.keys(params).every((k) => k === 'name' || params[k] === undefined);
+  if (prior?.status === 'ARCHIVED' && !renameOnly) {
+    throw new MetaToolkitRefusal(`${what} is archived. Meta only allows renaming or deleting it. Nothing was sent to Meta.`);
+  }
+}
+
 function errorText(result: any): string {
   return String(result?.error || result?.message || 'The change could not be prepared.');
 }
@@ -451,9 +470,11 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
 
   // ENG-3733: Meta takes a budget on the campaign or on its ad sets, not both, so the create drops this one. Say so before the preview promises it.
   const ownBudget = ['daily_budget', 'lifetime_budget'].filter((f) => params[f] !== undefined && params[f] !== null);
-  if (entity === 'AD_SET' && action === 'CREATE' && ownBudget.length && args.campaign_id) {
-    const campaign = await deps.readBack(userId, accountId, 'CAMPAIGN', String(args.campaign_id)).catch(() => null);
-    if (campaign?.id === String(args.campaign_id) && (Number(campaign.daily_budget) > 0 || Number(campaign.lifetime_budget) > 0)) {
+  let campaign: Record<string, any> | null = null;
+  if (entity === 'AD_SET' && action === 'CREATE' && args.campaign_id) {
+    const read = await deps.readBack(userId, accountId, 'CAMPAIGN', String(args.campaign_id)).catch(() => null);
+    if (read?.id === String(args.campaign_id)) campaign = read;
+    if (campaign && ownBudget.length && (Number(campaign.daily_budget) > 0 || Number(campaign.lifetime_budget) > 0)) {
       throw new MetaToolkitRefusal(
         `Campaign ${args.campaign_id} has its own budget, which its ad sets share, so a new ad set there can't have ${ownBudget.join(' or ')}. ` +
           'Nothing was sent. Tell the user, then send it without that budget, or use a campaign without one.',
@@ -488,6 +509,13 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   }
   const priorId = targetId(entity, args);
   const prior = action === 'UPDATE' && priorId ? await deps.readBack(userId, accountId, entity, priorId).catch(() => null) : null;
+  if (action === 'UPDATE') refuseGoneObject(entity, priorId, prior, params);
+  // ENG-3830: Meta would apply the change to whatever has this id, e.g. pause a whole campaign sent as an ad set. If Meta can't be read
+  // here either, the preview goes on without the current values, as before.
+  if (action === 'UPDATE' && priorId && !prior && deps.readEntity
+    && await deps.readEntity(userId, accountId, entity as LifecycleEntity, String(priorId)).catch(() => undefined) === null) {
+    throw new MetaToolkitRefusal(`${entity} ${priorId} was not found in ad account ${accountId}. Nothing was changed.`);
+  }
   const diff = action === 'UPDATE' ? fieldDiffLines(params, money.params, prior) : [];
   // ENG-2364: updateCampaign adds the no-cap bid strategy when a budget lands on a campaign
   // with no strategy; the preview names it so what is approved is what is written.
@@ -527,6 +555,11 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   let scheduleBudgetState: Record<string, any> | undefined;
   if (scheduleChange) {
     if (!prior?.status) throw new MetaToolkitRefusal('Could not read the current status of this ad set, so its schedule was not changed. Try again.');
+    // ENG-3901: with one new time, the other is the one Meta has stored. A stored end of 0 or before 1970 means no end
+    // (an epoch date can come back a second early); Date.parse reads "0" as the year 2000.
+    const [startMs, endMs] = TIME_FIELDS.map((f) => Date.parse(String(params[f] ?? prior[f]).replace(/^0$/, '')));
+    const noEnd = params.end_time !== undefined ? endMs === 0 : endMs <= 0;
+    if (!noEnd && endMs <= startMs) throw new MetaToolkitRefusal('end_time must be after start_time.');
     if (prior.status === 'ACTIVE') {
       const extra = Object.keys(params).filter((k) => params[k] !== undefined && !TIME_FIELDS.includes(k as any));
       if (extra.length) {
@@ -559,6 +592,20 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   );
   if (!preview?.awaitingUserConfirmation || !preview.metaWriteDispatch) {
     throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${errorText(preview)}`);
+  }
+  // ENG-3950: the create's own rules, on a copy because they fill in defaults. A campaign that couldn't be read is checked by the create, as before.
+  if (campaign?.objective) {
+    try {
+      applyMetaAdSetCreateRules(structuredClone(params), campaign);
+    } catch (error) {
+      throw new MetaToolkitRefusal(`Not prepared, nothing was sent to Meta: ${errorText(error)}`);
+    }
+  }
+  // ENG-3593: the object could be deleted. Checked after the gate, so a wrong id gets the gate's ad account message.
+  // Only an activation: a user must still be able to pause a running ad while Meta's reads fail.
+  // The text speaks for this call only: an earlier confirm of the same change may already have been sent.
+  if (action === 'UPDATE' && priorId && !prior && params.status === 'ACTIVE') {
+    throw new MetaToolkitRefusal(`Could not read the current status of ${entity} ${priorId}, so this call sent nothing to Meta. Try again.`);
   }
 
   /*
@@ -611,13 +658,20 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
   });
   const now = deps.now();
   const secret = deps.secret();
+  // ENG-3719: the summary cuts a long value (targeting, usually). An UPDATE shows it in full in its diff; a CREATE has no diff.
+  const summary = String(preview.summary ?? '');
+  const cutInSummary = action !== 'CREATE' ? [] : Object.keys(params)
+    .filter((k) => summary.includes(`${k} → `) && params[k] && ['string', 'object'].includes(typeof params[k]) && !summary.includes(show(params[k])))
+    .map((k) => `${k} in full: ${show(params[k])}`);
+  const replacesTargeting = action === 'UPDATE' && params.targeting !== undefined;
   const previewText = [
     'PREVIEW — nothing has changed yet.',
     String(preview.summary ?? `${action} ${entity}`),
     entity === 'CAMPAIGN' && action === 'CREATE' ? `Objective: ${params.objective} (cannot be changed after creation)` : '',
     money.confirmation ? `Money${money.confirmation}` : '',
     diff.length ? `Changes (current → proposed):\n${diff.join('\n')}` : '',
-    params.targeting !== undefined ? 'Targeting is replaced as a whole by the proposed spec; anything not in it is removed.' : '',
+    ...cutInSummary,
+    replacesTargeting ? 'Targeting is replaced as a whole by the proposed spec; anything not in it is removed.' : '',
     scheduleChange && prior?.status === 'ACTIVE' ? 'This ad set is ACTIVE: the new schedule can start or extend delivery (and spend) as soon as it is applied.' : '',
     ...trackingLines,
     statusLine(action, params),
@@ -628,7 +682,7 @@ export async function executeMetaToolkitWrite(userId: string, rawArgs: any, deps
     params, minorParams: money.params, currency: money.currency, prior,
     addedBidStrategy: action === 'UPDATE' && entity === 'CAMPAIGN' ? campaignBidStrategyDefault(params, prior) || undefined : undefined,
     notes: [
-      params.targeting !== undefined ? 'The new targeting replaces the current targeting completely; anything not in it is removed.' : '',
+      replacesTargeting ? 'The new targeting replaces the current targeting completely; anything not in it is removed.' : '',
       scheduleChange && prior?.status === 'ACTIVE' ? 'This ad set is running: the new schedule can start or extend delivery, and spending, as soon as it is applied.' : '',
       tracking && 'waived' in tracking ? 'Meta\'s tracking check blocks this launch. Approving launches it anyway, so Meta may not be able to measure conversions from it.' : '',
     ],

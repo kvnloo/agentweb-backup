@@ -119,15 +119,29 @@ export function getListedToolDefinitions(grantedScopes?: string[], connectedTool
 }
 
 function tokens(s: string): string[] {
-  return (s.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter(t => t.length > 1);
+  // Tool names say "org" (ENG-3857).
+  return (s.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter(t => t.length > 1).map(t => (/^organi[sz]ations?$/.test(t) ? 'org' : t));
+}
+
+/** Words of a question that say nothing about the tool. They are rare in descriptions, so their weight would be high. */
+const FILLER = new Set(
+  'an and any are as at be by can could did do does for from had has have how in into is it its me much my of on or our so that the their them these this to us was we what when where which who why will with would you your'.split(' '),
+);
+
+/** The same word, its plural, or a longer form of a word of four letters or more: "post" and "posts", not "me" and "memory" (ENG-3855). */
+function sameWord(a: string, b: string): boolean {
+  const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+  return short === long || `${short}s` === long || (short.length > 3 && long.startsWith(short));
 }
 
 /**
  * Rank externally visible, unlisted tools against a free-text query.
- * Name-token hits weigh more than description hits; ties keep registry order.
+ * A word in the name weighs more than one in the description, and a word that many tools have ("list") weighs less than a rare one
+ * (ENG-3855). That weight counts the tools the caller can't call too, so the order is the same for every API key (ENG-3857).
+ * A tool's exact name comes first; ties keep registry order.
  */
 export function searchTools(query: string, limit = 8, caller?: { externalMcp?: boolean; authMethod?: string; apiKeyScopes?: string[]; connectedTools?: ReadonlySet<string> }): any[] {
-  const q = tokens(query);
+  const q = Array.from(new Set(tokens(query))).filter(t => !FILLER.has(t));
   if (q.length === 0) return [];
   const listed = new Set(listedToolNames());
   // An `apiKeyOnly` tool (Smartlead) is shown only to an in-process caller or to an aw_ key holding its scope: a search must not
@@ -138,21 +152,20 @@ export function searchTools(query: string, limit = 8, caller?: { externalMcp?: b
     if (!h?.apiKeyOnly || caller?.externalMcp !== true) return true;
     return caller.authMethod === 'api_key' && !!h.requiredScope && (caller.apiKeyScopes ?? []).includes(h.requiredScope);
   };
-  const scored = mcpToolRegistry
+  const tools = mcpToolRegistry
     .getToolDefinitions()
-    .filter((d: any) => !listed.has(d.name) && callable(d.name))
+    .filter((d: any) => !listed.has(d.name))
     .map((d: any, i: number) => {
       const name = tokens(String(d.name).replace(/_/g, ' '));
       const desc = new Set(tokens(String(d.description ?? '')));
-      let score = 0;
-      for (const t of q) {
-        if (name.some(n => n === t || n.startsWith(t) || t.startsWith(n))) score += 3;
-        if (desc.has(t)) score += 1;
-      }
-      return { d, i, score };
-    })
-    .filter(x => x.score > 0)
-    .sort((a, b) => b.score - a.score || a.i - b.i);
+      const hits = q.map((t) => (name.some((n) => sameWord(n, t)) ? 3 : 0) + (desc.has(t) ? 1 : 0));
+      return { d, i, hits, score: query.toLowerCase().includes(d.name) ? 1000 : 0 };
+    });
+  q.forEach((_, w) => {
+    const weight = Math.log((tools.length + 1) / tools.filter((x) => x.hits[w] > 0).length);
+    for (const x of tools) if (x.hits[w] > 0) x.score += x.hits[w] * weight;
+  });
+  const scored = tools.filter(x => x.score > 0 && callable(x.d.name)).sort((a, b) => b.score - a.score || a.i - b.i);
   return scored.slice(0, Math.max(1, Math.min(limit, 20))).map(x => x.d);
 }
 

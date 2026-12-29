@@ -95,6 +95,20 @@ describe('billing-summary with a Zoma plan', () => {
     expect(mockStripe.subscriptions.list).not.toHaveBeenCalled();
   });
 
+  // ENG-3954: the owner pays for the Emma plan, but a member's own Zoma plan is the member's.
+  it.each([
+    ['with a plan', [{ status: 'active' }], { zomaPlan: { status: 'active', priceCents: 5000, periodEnd: '2027-01-24T00:00:00.000Z', cancelsAtPeriodEnd: false } }],
+    ['without a plan', [], {}],
+  ])('organization member %s: only their own plan, never a card', async (_name, subs, extra) => {
+    mockGetUserById.mockResolvedValue({ userId: 'u1', orgId: 'org1', stripe_customer_id: 'cus_row' });
+    zomaSubscriptions(...subs);
+    const res = await summary();
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ...NO_PLAN, ...extra });
+    expect(mockStripe.paymentMethods.list).not.toHaveBeenCalled();
+    expect(mockStripe.customers.search.mock.calls.every(([{ query }]: any) => query.includes("'u1'"))).toBe(true);
+  });
+
   it('Stripe cannot read the plan: 503, never an answer without a plan', async () => {
     zomaSubscriptions({ status: 'active' });
     mockStripe.subscriptions.list.mockRejectedValue(new Error('stripe down'));

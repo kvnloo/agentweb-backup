@@ -304,6 +304,19 @@ test('tool list reads are counted at most once a minute, and a made-up trail hea
   assert.deepEqual(out, { reads: 1, surface: 'mcp', page: 'mcp:tools/list', leaked: false });
 });
 
+test('a tool list read carries the name of the program that asked, never the rest of its user agent, and no name for a browser', () => {
+  const read = (userAgent) => runSignups(`
+    const sent = [];
+    globalThis.fetch = async (url, opts) => { sent.push(...(JSON.parse(opts.body).rows || []).map((r) => r.e)); return reply(200); };
+    toolListRead({ 'user-agent': ${JSON.stringify(userAgent)} });
+    await signup('after-read');
+    const reads = sent.filter((r) => r.type === 'doc.read');
+    out({ reads: reads.length, client: reads[0]?.data.mcp_client ?? null, leaked: /2\\.1\\.354|secret-device|Mozilla/.test(JSON.stringify(sent)) });
+  `);
+  assert.deepEqual(read('claude-code/2.1.354 (cli; secret-device)'), { reads: 1, client: 'claude-code', leaked: false });
+  assert.deepEqual(read('Mozilla/5.0 (X11; Linux x86_64; secret-device)'), { reads: 1, client: null, leaked: false });
+});
+
 test('a tool list read is written to the log only where there is a connection key', () => {
   const script = `
     const fs = (await import('node:fs')).default;

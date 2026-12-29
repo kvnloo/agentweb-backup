@@ -8,6 +8,7 @@
  * The transport is injectable; nothing here reads secrets or storage.
  */
 import { buildOAuth1Header, type OAuth1Credentials } from '../utils/oauth1';
+import { redactCredentials } from '../utils/redactCredentials';
 
 export const X_ADS_API_VERSION = '12';
 export const X_ADS_API_BASE = `https://ads-api.x.com/${X_ADS_API_VERSION}`;
@@ -53,20 +54,20 @@ async function answerText(res: { text: () => Promise<string> }, api: string): Pr
 }
 
 /** X Ads error body → one readable message. */
-function errorMessage(status: number, text: string): { message: string; code?: string } {
+function errorMessage(status: number, text: string, clean: (s: string) => string): { message: string; code?: string } {
   try {
     const body = JSON.parse(text);
     const first = Array.isArray(body?.errors) ? body.errors[0] : undefined;
     if (!first && Array.isArray(body?.operation_errors)) {
       // Batch endpoints: item-level errors, one array per input item (X preserves order).
       const items = (body.operation_errors as any[]).flatMap((errs, i) => (Array.isArray(errs) ? errs : []).map((e: any) => `item ${i + 1}: ${e?.code ?? ''} ${e?.message ?? ''}`.trim()));
-      if (items.length) return { message: `X Ads API ${status}: ${items.join('; ')}`.replace(/\s+/g, ' ').slice(0, 600), code: 'OPERATION_ERRORS' };
+      if (items.length) return { message: `X Ads API ${status}: ${clean(items.join('; '))}`.replace(/\s+/g, ' ').slice(0, 600), code: 'OPERATION_ERRORS' };
     }
-    if (first) return { message: `X Ads API ${status}: ${first.code ?? ''} ${first.message ?? ''}`.replace(/\s+/g, ' ').trim(), code: first.code };
+    if (first) return { message: `X Ads API ${status}: ${first.code ?? ''} ${clean(String(first.message ?? ''))}`.replace(/\s+/g, ' ').trim(), code: first.code };
   } catch {
     /* not JSON */
   }
-  return { message: `X Ads API ${status}: ${text.slice(0, 200)}` };
+  return { message: `X Ads API ${status}: ${clean(text).slice(0, 200)}` };
 }
 
 export interface XAdsRequestOptions {
@@ -95,7 +96,8 @@ export async function xAdsRequest<T = any>(opts: XAdsRequestOptions): Promise<T>
   }
   const text = await answerText(res, 'X Ads API');
   if (res.status < 200 || res.status >= 300) {
-    const { message, code } = errorMessage(res.status, text);
+    // Cleaned before errorMessage shortens it: half a credential would no longer be recognised (ENG-3449).
+    const { message, code } = errorMessage(res.status, text, (s) => redactCredentials(s, Object.values(opts.credentials)));
     throw new XAdsApiError(message, res.status, code);
   }
   try {
@@ -149,7 +151,7 @@ async function oauthStep(url: string, credentials: OAuth1Credentials, extra: Rec
     throw new XAdsApiError(`X OAuth: no response was received (${error instanceof Error ? error.message : String(error)})`, 0);
   }
   const text = await answerText(res, 'X OAuth');
-  if (res.status < 200 || res.status >= 300) throw new XAdsApiError(`X OAuth ${res.status}: ${text.slice(0, 200)}`, res.status);
+  if (res.status < 200 || res.status >= 300) throw new XAdsApiError(`X OAuth ${res.status}: ${redactCredentials(text, Object.values(credentials)).slice(0, 200)}`, res.status);
   return parseForm(text);
 }
 

@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'crypto';
 import { getSecret } from '../utils/secretsManager';
 import axios from 'axios';
 import { RESEND_SYSTEM_EMAIL, RESEND_SYSTEM_NAME } from '../config';
+import { markNotSent, provesNotSent } from './sendOutcome';
 import {
   isNonProdEmailGuardActive,
   partitionRecipients,
@@ -383,7 +384,7 @@ class ResendService {
     if (!this.resend) {
       // ENG-164: fail loudly — a missing/unfetchable API key must not turn
       // every send into a silent no-op.
-      throw new Error('Resend service not initialized — API key unavailable from Secrets Manager');
+      throw markNotSent(new Error('Resend service not initialized — API key unavailable from Secrets Manager'));
     }
 
     const emailOptions: any = {
@@ -427,8 +428,12 @@ class ResendService {
       console.log(`  Reply-To: ${replyTo}`);
     }
 
+    // ENG-3551: an attempt that may have landed stays so, whatever a later attempt answers (a 429 after a timeout does not mean "not sent").
+    let mayHaveLanded = false;
     const result = await this.retryWithBackoff(
       async () => {
+        const mayHaveLandedBefore = mayHaveLanded;
+        mayHaveLanded = true; // until this attempt is answered with a refusal
         // ENG-2984: the same key on every attempt — a timeout whose request actually landed is
         // replayed by Resend instead of delivered twice.
         const { data, error } = await this.resend!.emails.send(emailOptions, { idempotencyKey });
@@ -436,6 +441,8 @@ class ResendService {
         if (error) {
           const resendError: any = this.toErrorWithMetadata(error);
           resendError.message = `Resend API error: ${JSON.stringify(error)}`;
+          mayHaveLanded = mayHaveLandedBefore || !provesNotSent(resendError);
+          resendError.mayHaveBeenSent = mayHaveLanded;
           throw resendError;
         }
         

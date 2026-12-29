@@ -142,7 +142,7 @@ describe('ENG-3501 three fresh accounts in a row through the live write path (wa
     if (!campaign.success) return [campaign];
     const adSet = await write({
       entity_type: 'AD_SET', action: 'CREATE', account_id, campaign_id: campaign.id,
-      params: { name: 'First audience', billing_event: 'IMPRESSIONS', optimization_goal: 'LINK_CLICKS', targeting: { geo_locations: { countries: ['US'] } } },
+      params: { name: 'First audience', daily_budget: 20, billing_event: 'IMPRESSIONS', optimization_goal: 'LINK_CLICKS', targeting: { geo_locations: { countries: ['US'] } } },
     });
     return [campaign, adSet];
   }
