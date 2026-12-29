@@ -1,3 +1,40 @@
+## ENG-3970: Zoma reads the next page when Meta sends only a link (2026-12-29)
+
+- When Meta leaves `cursors` out, the checks that a pixel, A/B test or lift study belongs to the ad account, the search for the Instagram post to boost and the custom conversion check now take the cursor from the next-page link (`nextCursor` in `metaToolkitPaging.ts`), instead of stopping after page 1.
+- The pixel, custom conversion, experiment and activity lists give the agent that cursor as `paging.cursors.after` (`cursorsOf`).
+- Not changed: `metaLaunchGate.ts` and `metaService.ts`, which Emma also uses, still need `paging.cursors.after`.
+
+## ENG-3969: from Databricks, removing a negative Google keyword needs the user's approval (2026-12-28)
+
+- Without a negative keyword, ads show for its searches again, so its removal can raise spend. `google_ads_remove` is no longer on the list of tools that never need the browser approval (`zomaDatabricksApproval.ts`).
+- Removing a normal keyword still needs no browser step: the preview reads the keyword and carries the code, as for a budget cut (`googleToolkitWrites.ts`).
+
+## ENG-3967: a new X line item without a start can't end in the past (2026-12-28)
+
+- `x_ads_write` LINE_ITEM CREATE: without `start_time` Zoma sends the current time as the start, so an `end_time` that is now or earlier is refused before the preview, and at the confirm, with the existing "end_time must be after start_time." (`xAdsToolkitWrites.ts`).
+
+## ENG-3966: a setting sent as null no longer becomes the word "null" (2026-12-28)
+
+- `zoma_custom_audiences`: a setting in `source` or `params` that is `null` counts as not given (`objectArg` in `metaToolkitAudiences.ts`). Before, `url_contains: null` made an audience of people whose page address contains "null", `event: null` asked Meta for an event "null", and a null name or description was stored as "null".
+- `ads_library_search`: `search_terms: null` sends no search terms.
+- An empty text still clears a description. No texts changed.
+
+## ENG-3551: a CRM group email reaches nobody twice (ENG-3551, ENG-3633, ENG-3186 prepare) (2026-12-28)
+
+- Cause: the pending record was the only memory of who was sent to, and it was deleted when a run finished, so a late resume or a second click emailed every id given. In-request sends (50 leads or fewer, or Resend) took no claim, and the record was per user, so a teammate's send was not seen.
+- The model (header of `services/groupEmailPendingBatchService.ts`): a person is an address on a list; an email is one unit through all its stops and resumes; who it reached is remembered while it is unfinished and for 24 hours after it ENDS; only what the provider took is "already sent", what it may have taken is "uncertain", and neither is sent again by itself. After any failure, everyone who certainly did not get the email can still get it without anybody getting it twice.
+- `POST /api/crm/lists/:listId/group-email/send`: every send claims the list first (409 `GROUP_EMAIL_ALREADY_SENDING` while one runs). `resumeOf: <batch.createdAt>` sends only to people still owed, or answers 200 `{ alreadySent: true, sent: 0, total: 0 }`. The same subject and HTML to people who got it is 409 `GROUP_EMAIL_REPEAT` `{ alreadySentCount, uncertainCount, notYetSentCount }`; `repeat: 'skip' | 'send'` answers it. Unreadable records: 503, nothing sent.
+- New in the answer: `uncertain`, `uncertainEmails` (may have been delivered: not in `sent` or `failed`, not owed), `skippedDuplicate`, `skippedAlreadySent`, `skippedMaybeSent`, `skippedNoLongerOnList`. `skippedLeadIds` is everyone still owed, the same people `/pending` names, also those whose send failed. `/preview` and `/prepare` have `duplicateCount`; `/prepare` takes `leadIds`.
+- `services/sendOutcome.ts` decides which failed sends certainly did not go out: anything before the request, no connection made (name not found, refused, no route, bad certificate), and the provider's own refusal (most 4xx). Timeouts, dropped connections, 408, 409, 5xx and unknown errors may have gone out. A timed-out lead used to stay owed and was emailed again by a resume.
+- After 3 failures in a row that are not about the address: when the emails certainly did not go out (no connection, 429), the send pauses 5 s, 30 s and 60 s (or the provider's Retry-After, up to 60 s), trying one lead after each, and then stops; in a request it pauses once, for 5 s, if the answer still comes within 50 s. When they may have gone out (no answer, 5xx) or the sender may not send, it stops at once. `stopReason` is `provider_unreachable` or `sender_refused`, and everyone else stays owed. A resume of an email stopped by `provider_unreachable` stops at its first failure until one send works. While it pauses the batch has `pausedUntil` and can be dismissed.
+- `GET .../group-email/pending`: `uncertainSoFar`, `uncertainLeadIds`, `uncertainEmails` (50 at most, and not while a send is running) on the batch, and `lastFinished` when an email that ended in the last 24 hours left uncertain people. Somebody who can only view the list gets the counts, without the email or its sender.
+- Storage: additive items in AW-Configs, one partition per LIST (`__system__:groupEmail:<listId>`). Per lead only a progress item is written (under 1 KB; the whole email and id list before). No plain addresses: 11 characters of a hash each. One group email holds about 8,300 leads; more is 422 `group_email_too_large`. An email that does not fit beside its people (400 KB together) is sent and remembered but not kept: the batch has `contentNotKept` and no body, and sending the same email again goes on with it. Deleting a list deletes them.
+- Emails saved by the old version are read for every teammate (ConfigIdIndex), resumed and dismissed. They do not say who got them, so everyone else then on the list counts as uncertain, and a later send asks before it leaves them out.
+- An unfinished email is no longer lost when a different one is sent to the same list: it waits (30 days, 5 at most) and is shown again afterwards.
+- The same email to a DIFFERENT list is not asked about.
+- Deploy the portal first, then the backend, and the backend when no group email is running: while old and new servers run side by side, neither sees the other's sends.
+- Rollback: revert the PR. The old code does not read the new records. It does not show unfinished emails of this version, and it does not know who got what: sending an email again, or resuming one from a page that is still open, can then email people twice. Before a rollback, let running group emails finish, and do not repeat recent ones until this version is back.
+
 ## ENG-3449: Zoma says when a rate-limited call is safe to retry, and removes credentials from platform errors (2026-12-28)
 
 - A Zoma call that an ad platform refused for its rate limit, when nothing was changed, answers `retryable: true`, with `retry_after_seconds` when a wait is known. The next step says to wait, and after a confirm to start again from a new preview. A change made in part, or whose outcome is unknown, never gets it (`backend/src/mcp/zomaRetryable.ts`).
