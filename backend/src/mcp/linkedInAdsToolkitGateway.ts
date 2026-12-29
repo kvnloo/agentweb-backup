@@ -25,11 +25,11 @@ import { rateLimiter } from '../middleware/rateLimiter';
 import { markRevokedLogin } from './adsLoginMark';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import {
-  assertLinkedInAdsToolkitCall, executeLinkedInAdsRead, isLinkedInAdsToolkitTool, isLinkedInAdsToolkitWrite, LINKEDIN_ADS_WRITE_TOOL,
+  assertLinkedInAdsToolkitCall, executeLinkedInAdsRead, getLinkedInAdsToolkitManifest, isLinkedInAdsToolkitTool, isLinkedInAdsToolkitWrite, LINKEDIN_ADS_WRITE_TOOL,
 } from './linkedInAdsToolkitManifest';
 import { LINKEDIN_WRITES_NOT_AVAILABLE, LinkedInReconnectRefusal, linkedInThrottledResult, type LinkedInAdsSession } from './linkedInAdsCall';
 import { LINKEDIN_ADS_PROVIDER, resolveProviderAccount } from './zomaProviders';
-import { unconfirmedReason } from './zomaWriteGuard';
+import { unconfirmedReason, withoutNullSettings } from './zomaWriteGuard';
 import { linkedInAdsWritesEnabled } from './zomaToolDefinitions';
 
 export { assertLinkedInAdsToolkitCall, isLinkedInAdsToolkitTool, isLinkedInAdsToolkitWrite };
@@ -85,13 +85,15 @@ export async function handleLinkedInAdsToolkitCall(
   request: { toolName: string; args?: any; sessionId?: string; userAgent?: string },
   deps: LinkedInAdsToolkitGatewayDeps,
 ) {
-  const args = { ...(request.args ?? {}) };
+  let args = { ...(request.args ?? {}) };
   // Surface check first: nothing outside the curated list touches accounts or LinkedIn.
   assertLinkedInAdsToolkitCall(request.toolName, args);
 
   const write = isLinkedInAdsToolkitWrite(request.toolName);
   // Read mode: the write tool is neither advertised nor reachable. Refused before any lookup.
   if (write && !(deps.writesEnabled ?? linkedInAdsWritesEnabled)()) throw new MetaToolkitRefusal(LINKEDIN_WRITES_NOT_AVAILABLE);
+  // An edit's `end_time: null` can mean "remove the end date", which Zoma can't do, so it is still refused.
+  if (write) args = withoutNullSettings(args, getLinkedInAdsToolkitManifest(true).filter((tool) => tool.name === request.toolName), args.action === 'UPDATE' ? ['end_time'] : []);
 
   const throttle = deps.throttle ?? rateLimiter;
   const blocked = [

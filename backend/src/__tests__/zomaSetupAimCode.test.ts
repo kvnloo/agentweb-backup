@@ -127,13 +127,14 @@ describe('agents are told to pass aim_code', () => {
   it('GET /api/meta-toolkit/skill.md tells agents to pass aim_code on the setup call', async () => {
     const { text } = await served('skill.md');
     expect(text).toContain('POST https://api.agentweb.pro/api/zoma/setup');
-    expect(text).toContain('If the link the user arrived from had an `aim_code`, add `"aim_code":"<code>"` unchanged to the JSON body; omit it otherwise.');
+    expect(text).toContain('If the link the user arrived from had an `aim_code`, add `"aim_code":"<code>"` unchanged to the JSON body; if it had none, use the `aim_code` at the end of this page, if there is one.');
   });
 
   it('GET /api/meta-toolkit/reference.md documents aim_code on the device setup step', async () => {
     const { text } = await served('reference.md');
     expect(text).toContain('Optional `aim_code`: the tracking code from the link the user arrived from');
     expect(text).toContain('Pass it unchanged');
+    expect(text).toContain('if there was none, use the `aim_code` at the end of this page, if there is one.');
   });
 });
 

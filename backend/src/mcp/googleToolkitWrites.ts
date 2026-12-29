@@ -69,7 +69,7 @@ export interface GoogleCampaignState {
   googleSearch?: boolean; searchPartners?: boolean; displayNetwork?: boolean;
 }
 export interface GoogleAdGroupState { resourceName: string; name?: string; status: string; campaign?: string; cpcBidMicros?: number }
-export interface GoogleKeywordState { resourceName: string; text: string; matchType: string; status?: string; negative: boolean; adGroup?: string }
+export interface GoogleKeywordState { resourceName: string; text: string; matchType: string; status?: string; /** Undefined: Google's answer didn't say. */ negative?: boolean; adGroup?: string }
 export interface GoogleAdState { resourceName: string; status: string; type?: string; adGroup?: string; finalUrls?: string[]; headlines?: string[]; descriptions?: string[];
   /** ENG-3817: pinned position (HEADLINE_1, ...) by text. */
   headlinePins?: Record<string, string>; descriptionPins?: Record<string, string> }
@@ -182,8 +182,10 @@ export function mapGoogleReadRow(kind: GoogleReadKind, row: any): any | null {
   }
   if (kind === 'keyword' || kind === 'ad_group_keywords') {
     const k = row.adGroupCriterion;
+    // ENG-3973: for one keyword, a missing or unreadable field stays unknown, so its removal needs the user's approval.
+    const negative = kind === 'keyword' && typeof k?.negative !== 'boolean' ? undefined : k?.negative === true;
     return k?.resourceName && k.keyword?.text
-      ? ({ resourceName: k.resourceName, text: k.keyword.text, matchType: k.keyword.matchType, status: k.status, negative: k.negative === true, adGroup: k.adGroup } as GoogleKeywordState) : null;
+      ? ({ resourceName: k.resourceName, text: k.keyword.text, matchType: k.keyword.matchType, status: k.status, negative, adGroup: k.adGroup } as GoogleKeywordState) : null;
   }
   if (kind === 'campaign_negative_keywords') {
     const k = row.campaignCriterion;
@@ -1371,7 +1373,10 @@ export async function executeGoogleToolkitWrite(
   // A proven cut needs no browser approval on Databricks (zomaSpendDirection); a classification failure means it can raise spend.
   let cannotRise = false;
   try {
-    cannotRise = spendCannotRise(googleWriteToCampaignChanges(userId, cid, entity, action, validated, state.prior), Object.keys(args));
+    // ENG-3969: without a normal keyword fewer ads show; without a negative one, ads show for its searches again.
+    cannotRise = op === 'KEYWORD REMOVE'
+      ? (state.prior as GoogleKeywordState).negative === false
+      : spendCannotRise(googleWriteToCampaignChanges(userId, cid, entity, action, validated, state.prior), Object.keys(args));
   } catch {
     cannotRise = false;
   }
