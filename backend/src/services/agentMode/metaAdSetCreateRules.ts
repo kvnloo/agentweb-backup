@@ -19,7 +19,9 @@ export function applyMetaAdSetCreateRules(args: any, campaign: any): { campaignH
     args.pacing_type = ['day_parting'];
   }
 
-  const objective = args.campaign_objective || campaign.objective;
+  // ENG-3953: the campaign's own objective decides. The caller's only counts for a campaign whose objective the table doesn't list
+  // (an old objective, or none returned); otherwise claiming another one would let through a goal this campaign can't take.
+  const objective = META_OBJ_GOAL_MAP[campaign.objective] ? campaign.objective : args.campaign_objective || campaign.objective;
   const campaignHasBudget = !!(campaign.daily_budget || campaign.lifetime_budget);
 
   // ENG-842 dayparting gate (CodeRabbit finding on #2755):

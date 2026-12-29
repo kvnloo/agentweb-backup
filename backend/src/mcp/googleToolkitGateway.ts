@@ -13,17 +13,20 @@
  *      reached Google — both with platform 'google_ads'.
  */
 import type { ConnectedAccount } from '../services/connectedAccountsDb';
+import { googleAdsFailureReason, googleAdsLimitText } from '../services/googleAdsOAuthErrors';
+import { watchChanges } from '../utils/acceptedChange';
 import type { McpAuthMethod, recordMcpWriteExecuted } from '../services/mcpUsageEventsService';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import {
-  assertGoogleToolkitCall, executeGoogleToolkitRead, isGoogleGuardedWrite, isGoogleToolkitTool, isGoogleToolkitWrite,
+  assertGoogleToolkitCall, executeGoogleToolkitRead, getGoogleToolkitManifest, isGoogleGuardedWrite, isGoogleToolkitTool, isGoogleToolkitWrite,
 } from './googleToolkitManifest';
 import { executeGoogleToolkitWrite } from './googleToolkitWrites';
+import { GOOGLE_ADS_WRITE_TOOL } from './zomaSplitAdsTools';
 import { assertGoogleLoginAlive } from './googleAdsLogin';
 import { GOOGLE_ADS_PROVIDER, resolveProviderAccount } from './zomaProviders';
 import { withMissingCampaigns } from './zomaAdsReport';
 import { normalizeMetaCampaignIds } from '../utils/metaCampaignIds';
-import { unconfirmedReason } from './zomaWriteGuard';
+import { unconfirmedReason, withoutNullSettings } from './zomaWriteGuard';
 import { zomaWriteKindFor } from '../services/zomaWriteKind';
 
 export { isGoogleToolkitTool, isGoogleGuardedWrite, isGoogleToolkitWrite };
@@ -78,9 +81,11 @@ export async function handleGoogleToolkitCall(
   request: { toolName: string; args?: any; sessionId?: string; userAgent?: string },
   deps: GoogleToolkitGatewayDeps,
 ) {
-  const args = { ...(request.args ?? {}) };
+  let args = { ...(request.args ?? {}) };
   // Surface check first: nothing outside the curated list touches accounts or Google.
   assertGoogleToolkitCall(request.toolName, args);
+  const write = isGoogleToolkitWrite(request.toolName, args);
+  if (write) args = withoutNullSettings(args, getGoogleToolkitManifest().filter((tool) => tool.name === GOOGLE_ADS_WRITE_TOOL));
 
   const resolved = resolveProviderAccount(GOOGLE_ADS_PROVIDER, await deps.listAccounts(caller.userId), args.customer_id, deps.now(), caller.userId);
   if (!resolved.ok) {
@@ -91,11 +96,16 @@ export async function handleGoogleToolkitCall(
   await assertGoogleLoginAlive(caller.userId, resolved.account, deps);
   const currency = String((resolved.account.config as any)?.currency || 'USD');
 
-  const write = isGoogleToolkitWrite(request.toolName, args);
   const read = (readArgs: any) =>
     (deps.executeRead ?? executeGoogleToolkitRead)(request.toolName, readArgs, { userId: caller.userId, sessionId: request.sessionId });
   const result = write
-    ? await (deps.executeWrite ?? executeGoogleToolkitWrite)(caller.userId, args, currency)
+    ? await watchChanges((accepted) => (deps.executeWrite ?? executeGoogleToolkitWrite)(caller.userId, args, currency).catch(async (error: unknown) => {
+      // ENG-3449: a read before the change hit Google's rate limit. Nothing was sent, so it is a refusal that can be tried again.
+      const failure = googleAdsFailureReason(error);
+      if (failure.code !== 429 || accepted()) throw error;
+      await deps.meter({ success: false, ...failure });
+      throw new MetaToolkitRefusal(`Google Ads is limiting requests, so nothing was sent and nothing was changed. ${googleAdsLimitText(error)}`.trim(), failure);
+    }))
     : await noteCampaignsMissingFromDashboard(await read(args), args, read);
 
   // Same rule as Meta (ENG-2303 P4): only a write with a read-back verdict reached Google.

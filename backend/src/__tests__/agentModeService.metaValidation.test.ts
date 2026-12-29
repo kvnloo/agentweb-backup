@@ -1096,6 +1096,12 @@ describe('AgentModeService - Meta validation & error enrichment', () => {
       expect(calledWith.destination_type).toBe('WEBSITE');
     });
 
+    it.each(['', null])('defaults destination_type=WEBSITE when it is sent empty (%p, ENG-3953)', async (destination_type) => {
+      (metaService.getCampaign as jest.Mock).mockResolvedValue({ id: 'camp_123', objective: 'OUTCOME_TRAFFIC' });
+      await service.createMetaAdsAdSet('user123', { ...websiteGoalParams, optimization_goal: 'LINK_CLICKS', destination_type });
+      expect((metaService.createAdSet as jest.Mock).mock.calls[0][2].destination_type).toBe('WEBSITE');
+    });
+
     it('defaults destination_type=WEBSITE for a website conversion goal (OFFSITE_CONVERSIONS)', async () => {
       (metaService.getCampaign as jest.Mock).mockResolvedValue({ id: 'camp_123', objective: 'OUTCOME_LEADS' });
       await service.createMetaAdsAdSet('user123', {
