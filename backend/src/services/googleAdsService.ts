@@ -55,7 +55,7 @@ function isConcurrentModificationError(err: any): boolean {
     e?.errorCode && typeof e.errorCode === 'object' && Object.values(e.errorCode).includes('CONCURRENT_MODIFICATION')));
 }
 /** ENG-3960: set while `checkOnly` runs, so concurrent real calls are not affected. */
-const checkingOnly = new AsyncLocalStorage<true>();
+const checkingOnly = new AsyncLocalStorage<{ refused: boolean }>();
 
 /** Thrown under `checkOnly` once Google has accepted the request: nothing was applied, so there is no result to go on with. */
 export class GoogleAdsCheckAccepted extends Error {
@@ -380,9 +380,12 @@ export class GoogleAdsService {
   /**
    * ENG-3960: runs a write with everything but its reads sent as `validateOnly`, so Google checks the exact request
    * and applies none of it. Ends with GoogleAdsCheckAccepted at the first request Google accepts.
+   * `refused`: Google answered such a request with HTTP 400. A 400 from the login or from a read is not one.
    */
-  checkOnly<T>(write: () => Promise<T>): Promise<T> {
-    return checkingOnly.run(true, write);
+  async checkOnly<T>(write: () => Promise<T>): Promise<{ result: T; refused: boolean }> {
+    const state = { refused: false };
+    const result = await checkingOnly.run(state, write);
+    return { result, refused: state.refused };
   }
 
   private async callApi(
@@ -392,8 +395,14 @@ export class GoogleAdsService {
     body?: any,
     loginCustomerIdOverride?: string,
   ): Promise<any> {
-    if (!checkingOnly.getStore() || method === 'GET' || path.endsWith(':search')) return this.sendApi(method, path, accessToken, body, loginCustomerIdOverride);
-    await this.sendApi(method, path, accessToken, { ...body, validateOnly: true }, loginCustomerIdOverride);
+    const checking = checkingOnly.getStore();
+    if (!checking || method === 'GET' || path.endsWith(':search')) return this.sendApi(method, path, accessToken, body, loginCustomerIdOverride);
+    try {
+      await this.sendApi(method, path, accessToken, { ...body, validateOnly: true }, loginCustomerIdOverride);
+    } catch (error: any) {
+      if (error?.response?.status === 400) checking.refused = true;
+      throw error;
+    }
     throw new GoogleAdsCheckAccepted();
   }
 

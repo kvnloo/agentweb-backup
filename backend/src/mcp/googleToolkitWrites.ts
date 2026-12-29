@@ -38,6 +38,7 @@ import { trackingMessageForZoma, ZOMA_NO_TRACKING_OVERRIDE } from '../services/g
 import { watchChanges } from '../utils/acceptedChange';
 import { getJwtSecret } from '../config/jwt';
 import { evaluateMetaSpendCeiling, SPEND_CEILING_RAISE_PATH, type MetaSpendCeilingPolicy, type MetaSpendCeilingVerdict } from '../services/agentMode/metaSpendCeiling';
+import { CHECKED_ON_CONFIRM } from './zomaNextStep';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { spendCannotRise } from './zomaSpendDirection';
 import { youtubeAdsWritesEnabled } from './zomaToolDefinitions';
@@ -82,7 +83,7 @@ export interface GoogleToolkitWriteDeps {
   read: (userId: string, customerId: string, kind: GoogleReadKind, resourceName: string) => Promise<any | null>;
   /** The call_google_ads_api handler Emma registers (emma/googleAdsTools.ts). */
   dispatch: (userId: string, args: Record<string, unknown>) => Promise<any>;
-  /** ENG-3960: the same call as `dispatch`, checked by Google (validateOnly) and never applied. */
+  /** ENG-3960: the same call as `dispatch`, checked by Google (validateOnly) and never applied. The failed result only when Google refused that request. */
   check?: (userId: string, args: Record<string, unknown>) => Promise<any>;
   /** Staged file (caller's own) or public https image URL → the URL Google's uploader fetches. Defaults to the Meta creative rule. */
   resolveImageUrl?: (userId: string, raw: unknown, field: string) => Promise<string>;
@@ -251,7 +252,8 @@ export const defaultGoogleToolkitWriteDeps: GoogleToolkitWriteDeps = {
   dispatch: async (userId, args) => (await import('../emma/googleAdsTools')).callGoogleAdsApiTool.execute(args, { userId }),
   check: async (userId, args) => {
     const { googleAdsService } = await import('../services/googleAdsService');
-    return googleAdsService.checkOnly(() => defaultGoogleToolkitWriteDeps.dispatch(userId, args));
+    const { result, refused } = await googleAdsService.checkOnly(() => defaultGoogleToolkitWriteDeps.dispatch(userId, args));
+    return refused ? result : null; // any other failure (a login that can't be refreshed, a read) says nothing about the request
   },
   spendCeilingPolicy: () => googleSpendCeilingPolicyFromEnv(process.env.GOOGLE_TOOLKIT_SPEND_CEILING),
   secret: () => getJwtSecret(),
@@ -978,11 +980,12 @@ async function campaignTypeOf(
  * ENG-3960: Google's own check of the request before the user approves it. Only a clear refusal (HTTP 400) stops the
  * preview; without a clear answer it goes on, and the confirm reports what Google says then.
  */
-async function refuseWhatGoogleRefuses(deps: GoogleToolkitWriteDeps, userId: string, args: Record<string, unknown>): Promise<void> {
+async function refuseWhatGoogleRefuses(deps: GoogleToolkitWriteDeps, userId: string, args: Record<string, unknown>, onConfirm: boolean): Promise<void> {
   const result = await deps.check?.(userId, args).catch(() => null);
   // Two changes at the same moment: nothing in the request to fix.
   if (result?.success !== false || result.code !== 400 || /CONCURRENT_MODIFICATION/.test(String(result.error))) return;
-  throw new MetaToolkitRefusal(`Google Ads rejected this request when checking it: ${String(result.error).replace(/\.$/, '')}. Nothing was ${args.action === 'UPDATE' ? 'changed' : 'created'}. Fix this and run the preview again.`,
+  throw new MetaToolkitRefusal(`Google Ads rejected this request when checking it: ${String(result.error).replace(/\.$/, '')}. ${
+    onConfirm ? CHECKED_ON_CONFIRM : `Nothing was ${args.action === 'UPDATE' ? 'changed' : 'created'}. Fix this and run the preview again.`}`,
     { errorCode: result.errorCode, code: result.code });
 }
 
@@ -1396,7 +1399,7 @@ export async function executeGoogleToolkitWrite(
   }
   const freshPreview = async () => {
     const statusOnly = action === 'UPDATE' && validated.expectedStatus !== undefined;
-    if (action !== 'REMOVE' && !statusOnly) await refuseWhatGoogleRefuses(deps, userId, validated.dispatchArgs);
+    if (action !== 'REMOVE' && !statusOnly) await refuseWhatGoogleRefuses(deps, userId, validated.dispatchArgs, confirm === true);
     return previewResponse({ secret, userId, now, fingerprint, preview: lines.filter(Boolean).join('\n'), spendCannotRise: cannotRise });
   };
 

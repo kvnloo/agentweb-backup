@@ -10,6 +10,7 @@ jest.mock('../services/connectedAccountsDb', () => ({ getAccountsByUserIdIncludi
 
 import { defaultGoogleToolkitWriteDeps, executeGoogleToolkitWrite, type GoogleToolkitWriteDeps } from '../mcp/googleToolkitWrites';
 import { googleAdsService } from '../services/googleAdsService';
+import { zomaErrorNextStep } from '../mcp/zomaNextStep';
 
 const CID = '1234567890';
 const at = (path: string) => `customers/${CID}/${path}`;
@@ -87,6 +88,26 @@ describe('ENG-3960 google_ads_write asks Google before the preview', () => {
   ])('goes on with the preview after %s', async (_name, error) => {
     mockPost.mockRejectedValue(error);
     await expect(run(CASES[0][1])).resolves.toMatchObject({ status: 'PREVIEW' });
+  });
+
+  it('the next step after a refusal is to fix the request, not to repeat it', async () => {
+    mockPost.mockRejectedValue(refusal({ keywordError: 'KEYWORD_HAS_INVALID_CHARS' }, 'Keyword text has invalid characters.'));
+    const { message } = await run(CASES[7][1]).catch((e) => e);
+    expect(zomaErrorNextStep(message)).toMatch(/^Do not repeat the same call: it would be refused again\. Fix what the error names/);
+  });
+
+  it.each(['invalid_client', 'invalid_request'])('goes on with the preview when the login cannot be refreshed (HTTP 400 %s): no Ads request was sent', async (error) => {
+    jest.mocked(googleAdsService.getAccountCredentials).mockRejectedValue(Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: { error } } }));
+    for (const [, args] of [CASES[0], CASES[7]]) await expect(run(args)).resolves.toMatchObject({ status: 'PREVIEW' });
+    expect(mutates()).toEqual([]);
+  });
+
+  it('a repeated confirm that Google now refuses does not claim that nothing was changed', async () => {
+    mockPost.mockRejectedValue(refusal({ campaignError: 'DUPLICATE_CAMPAIGN_NAME' }, 'Duplicate name.'));
+    const { message } = await run({ ...CASES[4][1], confirm: true, preview_token: 'old' }).catch((e) => e);
+    expect(message).toMatch(/an earlier confirm may already have made this change/);
+    expect(message).not.toMatch(/Nothing was changed/);
+    expect(zomaErrorNextStep(message)).toMatch(/^Read the object back \(GET\)/);
   });
 
   it('does not check a status change', async () => {
