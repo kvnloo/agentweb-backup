@@ -139,7 +139,7 @@ describe('sanitizePaging', () => {
     [{ cursors: { after: 'B' }, next }, { cursors: { after: 'B' }, has_next: true, has_previous: false }],
     [{ cursors: { before: 'A' }, previous }, { cursors: { before: 'A' }, has_next: false, has_previous: true }],
     [{ cursors: {} }, { cursors: {}, has_next: false, has_previous: false }],
-    [{ next }, { has_next: true, has_previous: false }],
+    [{ next }, { cursors: { after: 'B' }, has_next: true, has_previous: false }], // ENG-3970: the cursor in the link, not the link
     [{}, { has_next: false, has_previous: false }],
     [{ cursors: null, next: '' }, { has_next: false, has_previous: false }],
   ])('paging %j becomes %j', (paging, expected) => {
