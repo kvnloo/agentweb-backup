@@ -13,7 +13,7 @@
 import { ACCOUNT_STATUS } from './metaToolkitHealth';
 import { MetaToolkitRefusal } from './metaToolkitErrors';
 import { redactMetaToken } from '../utils/metaReadErrorClass';
-import { toolkitMetaFetch, withMetaToolkitBackoff } from '../utils/metaToolkitBackoff';
+import { toolkitMetaFetch } from '../utils/metaToolkitBackoff';
 
 export const AD_ACCOUNTS_TOOL_NAME = 'ads_get_ad_accounts';
 
@@ -51,8 +51,8 @@ const defaultDeps: MetaAdAccountsDeps = {
     if (accessToken) {
       const base = `https://graph.facebook.com/${process.env.META_API_VERSION || 'v25.0'}`;
       const params = new URLSearchParams({ fields, access_token: accessToken });
-      // Through the toolkit fetch, not a bare fetch: a Meta rate limit is then retried once by the
-      // backoff around this read, like every other read.
+      // Through the toolkit fetch, not a bare fetch: a Meta rate limit must set the gateway's
+      // backoff state (one retry, then the unmetered rate-limit result), like every other read.
       const res = await toolkitMetaFetch(`${base}/act_${accountId}?${params.toString()}`, { timeoutMs: 20000 });
       // An error status may carry no JSON; a 200 must. An unparseable or non-object 200 is a
       // failed read (the per-account catch reports UNREADABLE), never an empty account.
@@ -83,8 +83,6 @@ export async function runMetaAdAccountsTool(
   unusableReason?: string,
   /** Connected accounts Zoma can't use right now, so the list never looks complete without them. */
   notUsable: string[] = [],
-  /** Waits before the one retry of a rate-limited read; tests replace it. */
-  sleep?: (ms: number) => Promise<void>,
 ) {
   const unknownArgs = Object.keys(args ?? {});
   if (unknownArgs.length) throw new MetaToolkitRefusal(`${AD_ACCOUNTS_TOOL_NAME} takes no arguments (got ${unknownArgs.join(', ')}).`);
@@ -107,17 +105,11 @@ export async function runMetaAdAccountsTool(
 
   const listed = unique.slice(0, MAX_AD_ACCOUNTS);
   let firstError = '';
-  const limits: unknown[] = [];
   const accounts = await Promise.all(listed.map(async (a) => {
     try {
-      // Each read has its own backoff, so a rate limit on one account does not replace the whole list.
-      const raw: any = await withMetaToolkitBackoff(false, sleep, () => (a.accessToken
-        ? deps.readAccount(userId, a.accountId, AD_ACCOUNT_LIST_FIELDS, a.accessToken)
-        : deps.readAccount(userId, a.accountId, AD_ACCOUNT_LIST_FIELDS)));
-      if (raw?.rate_limited === true) {
-        limits.push(raw);
-        throw new Error(raw.message);
-      }
+      const raw = a.accessToken
+        ? await deps.readAccount(userId, a.accountId, AD_ACCOUNT_LIST_FIELDS, a.accessToken)
+        : await deps.readAccount(userId, a.accountId, AD_ACCOUNT_LIST_FIELDS);
       // A reply with no account status (for example `{}`) is a failed read, not an account
       // with an unknown status. A status code Zoma has no name for still lists as UNKNOWN_<code>.
       // Number('') and Number(true) are finite, so the type is checked before converting.
@@ -143,9 +135,6 @@ export async function runMetaAdAccountsTool(
       return { account_id: a.accountId, name: a.name, status: 'UNREADABLE', currency: a.currency, read_error: message };
     }
   }));
-
-  // Every read hit the limit: the usual rate-limit answer, with the time to wait (never charged).
-  if (limits.length === listed.length) return limits[0];
 
   // Says so on both replies below when more accounts are connected than are listed.
   const cut = unique.length > listed.length;
