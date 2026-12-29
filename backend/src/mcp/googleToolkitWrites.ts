@@ -1366,7 +1366,10 @@ export async function executeGoogleToolkitWrite(
   // A proven cut needs no browser approval on Databricks (zomaSpendDirection); a classification failure means it can raise spend.
   let cannotRise = false;
   try {
-    cannotRise = spendCannotRise(googleWriteToCampaignChanges(userId, cid, entity, action, validated, state.prior), Object.keys(args));
+    // ENG-3969: without a normal keyword fewer ads show; without a negative one, ads show for its searches again.
+    cannotRise = op === 'KEYWORD REMOVE'
+      ? (state.prior as GoogleKeywordState).negative === false
+      : spendCannotRise(googleWriteToCampaignChanges(userId, cid, entity, action, validated, state.prior), Object.keys(args));
   } catch {
     cannotRise = false;
   }
