@@ -515,6 +515,10 @@ export async function executeXAdsWrite(
 ) {
   const { confirm, preview_token: previewToken, account_id: _ignored, ...args } = rawArgs ?? {};
   const v = validateXAdsWriteShape(args, currency, xAdsMediaEnabledForUser(userId));
+  // ENG-3967: a line item without a start is sent with the current time as its start.
+  if (v.op === 'LINE_ITEM CREATE' && !v.fields.start_time && v.fields.end_time && Date.parse(String(v.fields.end_time)) <= deps.now()) {
+    throw new MetaToolkitRefusal('end_time must be after start_time.');
+  }
   const acct = encodeURIComponent(session.accountId);
   const call = <T = any>(opts: Omit<XAdsRequestOptions, 'credentials' | 'fetchImpl'>) =>
     deps.request<T>({ ...opts, credentials: session.credentials, fetchImpl: session.fetchImpl });
@@ -828,7 +832,7 @@ export async function executeXAdsWrite(
     }
     if (cardUri) {
       throw new MetaToolkitRefusal(`X rejected the post, so no post was created: ${(error as Error).message}. `
-        + `An unused website card (${cardUri}) was created; it shows nowhere and spends nothing.`, xAdsFailureReason(error));
+        + `An unused website card (${cardUri}) was created; it shows nowhere and spends nothing.`, { ...xAdsFailureReason(error), partial: true });
     }
     throw new MetaToolkitRefusal(`X rejected the change, so nothing was changed: ${(error as Error).message}`, xAdsFailureReason(error));
   }
@@ -1194,7 +1198,7 @@ async function uploadXMedia(
         };
       }
       throw new MetaToolkitRefusal(`X processed the ${noun} as media_key ${mediaKey} but would not add it to the account media library: ${(error as Error).message}. `
-        + `Nothing needs uploading again; re-check later with ${recheck(mediaKey)}.`, xAdsFailureReason(error));
+        + `Nothing needs uploading again; re-check later with ${recheck(mediaKey)}.`, { ...xAdsFailureReason(error), partial: true });
     }
   }
 

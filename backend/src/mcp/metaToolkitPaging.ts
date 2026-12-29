@@ -14,6 +14,12 @@ export function nextCursor(paging: any): string | null {
   return typeof after === 'string' && after ? after : null;
 }
 
+/** ENG-3970: Meta's cursors, with `after` taken from the link to the next page when Meta sends only that. */
+export function cursorsOf(paging: any): any {
+  const after = paging?.cursors?.after ? null : nextCursor(paging);
+  return after ? { ...paging.cursors, after } : paging?.cursors;
+}
+
 /**
  * The first page's response with the rows of every later page added. `paging` is the last page's, so `paging.next` is
  * still set when not everything was read. A first page without a list is returned as it is, for the caller to judge.

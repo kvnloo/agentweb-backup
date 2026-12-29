@@ -57,6 +57,15 @@ export function previewedAt(token: unknown, now: number): number {
   return Number.isSafeInteger(exp) && exp > now && exp <= now + PREVIEW_TOKEN_TTL_MS ? exp - PREVIEW_TOKEN_TTL_MS : now;
 }
 
+/**
+ * ENG-3972: some clients send null for a setting they don't use. Such a null is the same as leaving the setting out. A null for
+ * a name the tool doesn't have stays, so the tool still names a typo, and so does a null for a name in `keep`.
+ */
+export function withoutNullSettings(args: Record<string, any>, tools: ReadonlyArray<{ inputSchema: any }>, keep: readonly string[] = []): Record<string, any> {
+  const known = new Set(tools.flatMap((tool) => Object.keys(tool.inputSchema.properties)));
+  return Object.fromEntries(Object.entries(args).filter(([key, value]) => value !== null || !known.has(key) || keep.includes(key)));
+}
+
 /** ENG-3757: why a confirm got PREVIEW_MISMATCH, for its failed-call row. A plain code, never the token. */
 export function previewMismatchReason(token: unknown, now: number): string {
   if (token === undefined || token === null || token === '') return 'preview_token_missing';
